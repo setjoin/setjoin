@@ -20,6 +20,14 @@
 //! `call::db::actor_arguments_are_seam_bound` enforce the rest.
 use crate::ports::JmapScope;
 use setjoin_contracts::go_time;
+pub(super) use setjoin_contracts::{
+    command::request_digest_v1,
+    ids::{parse_nonzero_uuid, parse_uuid},
+};
+pub(super) use setjoin_http_wire::{
+    input::{parse_json, Fields},
+    json_string,
+};
 
 use super::Method;
 
@@ -402,7 +410,7 @@ mod tests {
         "pub use seam::ContinuitySigner;",
         "pub(crate) use seam::Cx;",
         "crate::http::JmapServices",
-        "crate::http::reply::go_compact",
+        "crate::http::reply::compact_json",
         "crate::http::ws_request::metadata",
     ];
     /// Exceptions valid only inside the core file's `#[cfg(test)] mod tests { .. }`
@@ -702,7 +710,7 @@ mod tests {
             "use serde_json::{json, Value};",
             "use std::fmt::{self, Write};",
             "pub(super) const METHODS: &[super::Method] = &[];",
-            "fn f() -> String { crate::problem::go_string(\"x\") }",
+            "fn f() -> String { setjoin_http_wire::json_string(\"x\") }",
             "const S: Sql = read_sql/**/!(\"SELECT f($1,$3)::text\");",
             "const S: Sql = super::seam::write_sql!(\"SELECT f($1,$4)::text\");",
             "fn f(x: u8) -> String { format!(\"{x} /* not a comment */\") }",

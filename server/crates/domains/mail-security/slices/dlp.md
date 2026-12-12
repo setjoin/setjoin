@@ -10,12 +10,21 @@
 - Family 9 owns [unsaved DLP preview](../../rules/DOX.md#admin-policy-replay) at
   `POST /api/admin/dlp/replay`. Only a global `mail.security` grant can read its
   aggregate counts. This operation leaves the pattern list and violations unchanged.
-- Patterns: GET lists `is_pattern` rows by `priority,id` (a scoped admin sees global rows and its domain's;
-  severity maps `block/quarantine/notify_admin/warn` to `critical/high/medium/low`). PUT refuses a scoped admin
-  (403) before decoding, decodes `[]{id,name,regex,severity,enabled}` with Go's folding and null rules (1 MiB),
-  and calls `rust_mailsec_dlp_patterns_replace` (delete then insert in one transaction, priority = position;
-  Go's two 500 details are kept by re-raising `dlp_clear_failed` / `dlp_save_failed`). A foreign-key violation
-  from `dlp_violations` is `failed to clear patterns`. Success is a bare 200 with no body or content type.
+- Pattern GET lists `is_pattern` rows by priority and ID. A scoped admin sees
+  global rows and its domain's rows. Severity maps block, quarantine, notify
+  and warn actions to critical, high, medium and low.
+- PUT requires a global grant before decoding. Read one complete UTF-8 list
+  up to 1 MiB. Each element must be an object containing `name`, `regex`,
+  `severity` and boolean `enabled`. A returned positive `id` is accepted for
+  round trips and never supplies authority. Preserve meaningful regex spaces.
+  Reject blank names and expressions, unsupported severities, nulls, duplicate
+  or unknown properties, malformed text and trailing input with 400. Return
+  413 for oversized bodies. Only an explicit `[]` clears the list.
+- `rust_mailsec_dlp_patterns_replace` clears and inserts in one transaction.
+  Position determines priority. Any failed row rolls back the entire change.
+  Return 200 with an empty body on success. The PostgreSQL-backed
+  `dlp_replacement_requires_authority_and_a_complete_unambiguous_list` test
+  verifies readback after denial, validation errors, rollback and clearing.
 - Anti-phish: GET reads `antiphish_%` rows (value trimmed of `"`, `true`/`True` are true, a list that does not
   decode is `[]`, a stored `null` list renders `null`); PUT caps the body at 1 MiB (`#246`), is one upsert
   statement (Go's six upserts are one batch transaction), and a missing list marshals as `null`.

@@ -399,3 +399,14 @@ All database statements live as typed `SqlContract` entries in `src/sql.rs` (enf
 - `Email/get`, `Mailbox/get`, `EmailSubmission/get`, and JMAP family `parse_id_list` distinguish omitted/`null` `ids` (`None` = all) from `ids: []` (`Some([])` = empty).
 - WebSocket `/jmap/ws` checks primary mailbox lifecycle pre-upgrade (403 for mailbox-less guests or suspended mailboxes), uses an atomic `try_update` connection-cap reservation, honors configured `allowed_host` without a conflicting second Host check, and preserves exact 64-bit integers in result-reference resolution.
 - Reviewed divergences from immutable frozen-Go goldens are recorded in `server/tests/conformance/jmap/divergences.json`.
+
+## Request and response text (#760)
+
+Validate the full UTF-8 JSON document, including raw arguments and extension
+values. Match declared keys exactly. Reject repeated keys and malformed
+escapes. Undeclared method extensions cannot override a declared field.
+Keep JMAP request URNs, per-method errors and WebSocket RequestError formats.
+The REST focus mutation requires a `focused` boolean. Email submission
+rejects ambiguous signing or encryption intent as `invalidProperties`.
+[Persisted request digests](../../contracts/DOX.md#uuid-identifiers-760)
+remain stable independently of ordinary HTTP JSON escaping.

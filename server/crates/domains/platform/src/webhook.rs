@@ -17,7 +17,7 @@
 use crate::webhook_secret::sign;
 use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
-use setjoin_http_wire::go_string;
+use setjoin_http_wire::json_string;
 use std::{
     collections::HashMap,
     future::Future,
@@ -190,12 +190,12 @@ impl CloudEvent {
     pub fn marshal(&self) -> String {
         format!(
             "{{\"specversion\":\"1.0\",\"id\":{},\"source\":{},\"type\":{},\"time\":{},\"datacontenttype\":\"application/json\",\"data\":{}}}",
-            go_string(&self.id),
-            go_string(&self.source),
-            go_string(&self.kind),
-            go_string(&self.time),
+            json_string(&self.id),
+            json_string(&self.source),
+            json_string(&self.kind),
+            json_string(&self.time),
             match &self.raw_data {
-                Some(raw) => setjoin_http_wire::input::go_compact(raw).unwrap_or_else(|| "null".into()),
+                Some(raw) => setjoin_http_wire::input::compact_json(raw).unwrap_or_else(|| "null".into()),
                 None => go_value(&self.data),
             },
         )
@@ -208,7 +208,7 @@ fn go_value(value: &Value) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Number(n) if n.is_f64() => go_f64(n.as_f64().unwrap_or_default()),
         Value::Number(n) => n.to_string(),
-        Value::String(s) => go_string(s),
+        Value::String(s) => json_string(s),
         Value::Array(items) => format!(
             "[{}]",
             items.iter().map(go_value).collect::<Vec<_>>().join(",")
@@ -219,7 +219,7 @@ fn go_value(value: &Value) -> String {
             format!(
                 "{{{}}}",
                 keys.iter()
-                    .map(|k| format!("{}:{}", go_string(k), go_value(&map[*k])))
+                    .map(|k| format!("{}:{}", json_string(k), go_value(&map[*k])))
                     .collect::<Vec<_>>()
                     .join(",")
             )
@@ -545,7 +545,7 @@ impl DispatcherRunner {
 
     async fn dispatch_scoped(&self, event: &CloudEvent, user: Option<i64>, mailbox: Option<i64>) {
         let body = event.marshal();
-        let types = format!("[{}]", go_string(&event.kind));
+        let types = format!("[{}]", json_string(&event.kind));
         let rows = match self
             .inner
             .store
@@ -585,7 +585,7 @@ impl DispatcherRunner {
 
     pub async fn enqueue_durable(&self, event: &CloudEvent) -> Result<(), String> {
         let body = event.marshal();
-        let types = format!("[{}]", go_string(&event.kind));
+        let types = format!("[{}]", json_string(&event.kind));
         self.inner
             .store
             .enqueue_durable_deliveries(&types, &event.id, &event.kind, &body)
@@ -809,7 +809,7 @@ impl DispatcherRunner {
         let response = if refused {
             Err(format!(
                 "Post {}: dial tcp {}: URL is not allowed (must be http/https to a public host)",
-                go_string(&task.url),
+                json_string(&task.url),
                 request.url().host_str().unwrap_or("")
             ))
         } else {
@@ -903,10 +903,10 @@ fn error_text(url: &str, error: &reqwest::Error) -> String {
     if cause.contains("URL is not allowed") {
         return format!(
             "Post {}: dial tcp: URL is not allowed (must be http/https to a public host)",
-            go_string(url)
+            json_string(url)
         );
     }
-    format!("Post {}: {}", go_string(url), cause)
+    format!("Post {}: {}", json_string(url), cause)
 }
 
 pub struct RetryWorkerRunner {
@@ -1075,7 +1075,7 @@ mod tests {
     }
 
     #[test]
-    fn cloud_event_marshals_in_go_field_order_with_sorted_html_escaped_data() {
+    fn cloud_event_has_stable_field_order_and_preserves_text() {
         let mut event = CloudEvent::new(
             "mailserver/auth",
             "user.updated",
@@ -1085,7 +1085,7 @@ mod tests {
         event.time = "2026-10-01T10:00:00Z".into();
         assert_eq!(
             event.marshal(),
-            r#"{"specversion":"1.0","id":"evt_x","source":"mailserver/auth","type":"user.updated","time":"2026-10-01T10:00:00Z","datacontenttype":"application/json","data":{"a":"\u003cb\u003e\u0026","m":[true,null],"z":1}}"#
+            r#"{"specversion":"1.0","id":"evt_x","source":"mailserver/auth","type":"user.updated","time":"2026-10-01T10:00:00Z","datacontenttype":"application/json","data":{"a":"<b>&","m":[true,null],"z":1}}"#
         );
     }
 

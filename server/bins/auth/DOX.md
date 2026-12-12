@@ -29,8 +29,12 @@ A combined host routes identity requests in-process through `AuthAuthority`.
 A split HTTP node uses `AUTHSERVER_URL` and public verification keys. The
 [host](../setjoind/DOX.md) rejects private auth paths on public listeners.
 
-Go login accepts unknown fields, folded field names, null scalar values and one
-JSON value followed by trailing bytes; typed mismatches fail. Credential proof
+Login accepts one complete UTF-8 JSON object. Require `email` and `password`,
+match option names exactly, and reject duplicates, unknown fields, invalid
+types and trailing bytes. OIDC parses form and query parameters together,
+rejecting duplicate names and malformed percent-encoded UTF-8 in browser,
+callback and token requests. Preserve OAuth error, cache and challenge headers.
+WebAuthn and OIDC failures omit PostgreSQL diagnostics. Credential proof
 alone supplies identity. Force-password-change returns a five-minute restricted
 JWT and no session. Ordinary login commits the refresh family first, then Go's
 independent best-effort logs/session row, cookie and response. Password-policy
@@ -233,7 +237,7 @@ required everywhere except `GET/HEAD /auth/session/token`, #281).
 TOTP MFA slice (#334): [domain contract](../../crates/domains/identity/TOTP.md).
 The native removal adapter uses the same verified Session and process revocation
 snapshot as existing session routes, then CSRF and the unconditional impersonation
-refusal. Its bounded JSON decoder retains Go field folding/null/trailing semantics.
+refusal. It validates a complete bounded JSON object with exact field names.
 
 
 All seven TOTP registrations (#334) are native: GET/HEAD setup; POST confirm,

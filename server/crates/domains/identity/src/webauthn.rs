@@ -701,9 +701,6 @@ impl RelyingParty {
             setjoin_pg::CommandOutcome::Unknown { operation } => {
                 Err(LoginFailure::Unknown(operation))
             }
-            setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(failure)) => {
-                Err(refuse(&statement_error(&failure)))
-            }
             _ => Err(refuse("database error")),
         }
     }
@@ -1623,14 +1620,6 @@ fn verify_safetynet(
         return Err(invalid());
     }
     Ok(())
-}
-
-/// Match pgx's PostgreSQL error rendering at the frozen public error seam.
-pub fn statement_error(failure: &StatementFailure) -> String {
-    match &failure.sqlstate {
-        Some(code) => format!("ERROR: {} (SQLSTATE {code})", failure.message),
-        None => failure.message.clone(),
-    }
 }
 
 /// Go RawURLEncoding accepts unused trailing bits and CR/LF, but no padding.

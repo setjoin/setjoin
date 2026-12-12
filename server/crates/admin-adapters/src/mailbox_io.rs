@@ -8,7 +8,7 @@
 //! (`admin_can_reach_mailbox`), as Go's `ImportExportHandler`. The MIME work is
 //! `setjoin_mailboxes::mimeutil`, a port of Go's `mimeutil`; the export ZIP is
 //! `setjoin_mailboxes::ziparchive::ZipStream`. See the crate DOX.
-use crate::mailboxes::{bare, segment, segment_path, worker_write_contract};
+use crate::mailboxes::{segment, segment_path, worker_write_contract};
 use crate::recovery_worker::ObjectStore;
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use bytes::Bytes;
@@ -151,9 +151,7 @@ struct Failure {
 
 impl Failure {
     fn json(&self) -> String {
-        let q = |text: &str| {
-            setjoin_mailboxes::go_escape(&serde_json::to_string(text).expect("string"))
-        };
+        let q = |text: &str| serde_json::to_string(text).expect("string");
         let mut out = format!("{{\"error\":{}", q(self.error));
         if let Some(file) = &self.file {
             out.push_str(&format!(",\"file\":{}", q(&mimeutil::go_lossy(file))));
@@ -601,12 +599,12 @@ impl<K: KeySource + 'static, S: ObjectStore + 'static> Intercept for MailboxIoRo
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
             };
             let Some(operation) = crate::jmap::random() else {
-                return bare(503, "service unavailable", &c, "");
+                return c.problem(503, "service unavailable", "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let client_ip = c.identity.client_ip.to_string();
             let Ok(user) = factory.mint_user_from_authorized(&auth, &client_ip).await else {
-                return bare(500, "database error", &c, &id);
+                return c.problem(500, "database error", &id);
             };
             let actor = auth.context();
             let path = r.uri().path().to_owned();
@@ -636,7 +634,7 @@ impl<K: KeySource + 'static, S: ObjectStore + 'static> Intercept for MailboxIoRo
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             };
             let scope = admin.enforced_domain_scope().unwrap_or(0);
             let actor_id = proof.actor().get();
@@ -655,7 +653,7 @@ impl<K: KeySource + 'static, S: ObjectStore + 'static> Intercept for MailboxIoRo
                 response
             };
             // `httputil.WriteError`: a minimal problem, empty instance, no language.
-            let full = |status: u16, detail: &str| bare(status, detail, &c, &id);
+            let full = |status: u16, detail: &str| c.problem(status, detail, &id);
             let Ok(mailbox) = segment(&path, 4).parse::<i64>() else {
                 return full(400, "invalid mailbox id");
             };

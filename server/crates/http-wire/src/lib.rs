@@ -16,38 +16,19 @@ pub mod response;
 #[cfg(feature = "wire")]
 pub use range::{parse_ranges, preconditions};
 
-/// Go's encoding/json replaces each malformed UTF-8 byte with one replacement character.
-pub fn go_utf8(input: &[u8]) -> String {
-    let mut text = String::with_capacity(input.len());
-    for chunk in input.utf8_chunks() {
-        text.push_str(chunk.valid());
-        text.extend(std::iter::repeat_n('\u{fffd}', chunk.invalid().len()));
-    }
-    text
-}
-
-/// Apply Go encoding/json's HTML and line separator escapes to serialized JSON.
-pub fn go_escape(text: &str) -> String {
-    text.replace('&', "\\u0026")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-}
-
-/// Encode a JSON string with Go's HTML and line separator escaping.
+/// Quote a string for inclusion in JSON. HTML output uses separate escaping.
 #[cfg(feature = "wire")]
-pub fn go_string(value: &str) -> String {
-    go_escape(&serde_json::Value::from(value).to_string())
+pub fn json_string(value: &str) -> String {
+    serde_json::Value::from(value).to_string()
 }
 
-/// Encode a JSON value with the trailing newline emitted by Go's json.Encoder.
+/// Serialize one JSON value with a terminating newline.
 #[cfg(feature = "wire")]
-pub fn go_json(value: &serde_json::Value) -> String {
-    go_escape(&value.to_string()) + "\n"
+pub fn json_line(value: &serde_json::Value) -> String {
+    value.to_string() + "\n"
 }
 
-/// Escape HTML text as Go's html.EscapeString does.
+/// Escape text in HTML.
 pub fn html_escape(value: &str) -> String {
     escape_html(value, "&#34;")
 }

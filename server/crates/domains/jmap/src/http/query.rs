@@ -1,12 +1,12 @@
 //! General `Email/query` served by Rust (#315, #356): Go's `emailQuery`.
 //!
 //! [`classify_call`] accepts `Email/query` with Go struct arguments
-//! (`accountId`, `filter`, `sort`, `position`, `limit`, ASCII case-folded,
+//! (`accountId`, `filter`, `sort`, `position`, `limit`, exact keys,
 //! ignoring `calculateTotal`, `collapseThreads`, `anchor`, extra keys).
 //! `null` `position`/`limit` map to `0` (`limit` clamped to `50` outside
 //! `1..=256`); non-integer types return `invalidArguments`.
 
-use super::envelope::{go_i64_field, go_string_field, struct_arguments};
+use super::envelope::{i64_field, string_field, struct_arguments};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QueryArgs {
@@ -35,7 +35,7 @@ pub fn classify_call(raw_args: &str, client_id: &str) -> Option<QueryRequest> {
     )?;
     let raw_account_id = match fields.get("accountId") {
         None => String::new(),
-        Some(raw) => match go_string_field(raw.get()) {
+        Some(raw) => match string_field(raw.get()) {
             Ok(opt) => opt.unwrap_or_default(),
             Err(detail) => {
                 return Some(QueryRequest {
@@ -47,7 +47,7 @@ pub fn classify_call(raw_args: &str, client_id: &str) -> Option<QueryRequest> {
     };
     let position = match fields.get("position") {
         None => Ok(0),
-        Some(raw) => match go_i64_field(raw.get()) {
+        Some(raw) => match i64_field(raw.get()) {
             Ok(None) => Ok(0),
             Ok(Some(n)) => i32::try_from(n).map_err(|_| ()),
             Err(detail) => {
@@ -60,7 +60,7 @@ pub fn classify_call(raw_args: &str, client_id: &str) -> Option<QueryRequest> {
     };
     let limit = match fields.get("limit") {
         None => 50,
-        Some(raw) => match go_i64_field(raw.get()) {
+        Some(raw) => match i64_field(raw.get()) {
             Ok(Some(n)) if (1..=256).contains(&n) => n as i32,
             Ok(_) => 50,
             Err(detail) => {
@@ -90,7 +90,7 @@ mod tests {
     #[test]
     fn filter_and_sort_pass_through_and_extra_keys_ignored() {
         let r = classify_call(
-            r#"{"ACCOUNTID":"0012","filter":{"text":"a  b","minSize":12345678901234567890},"sort":null,"position":null,"limit":null,"calculateTotal":true,"collapseThreads":true,"anchor":"1"}"#,
+            r#"{"accountId":"0012","filter":{"text":"a  b","minSize":12345678901234567890},"sort":null,"position":null,"limit":null,"calculateTotal":true,"collapseThreads":true,"anchor":"1"}"#,
             "c1",
         )
         .unwrap();

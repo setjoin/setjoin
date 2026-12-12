@@ -19,46 +19,26 @@ pub enum BodyError {
     Invalid,
 }
 
-/// Go's `decodeIdentityJSON` (strict) for an object-shaped request: the first JSON value
-/// is a struct whose members are all among `names` (matched case-insensitively), then
-/// EOF. `null` decodes to the zero struct. Returns the raw member values by field name,
-/// the last duplicate winning.
+/// Decode a bounded object with unique, explicitly declared field names.
 pub fn strict_object(
     body: &[u8],
     names: &[&'static str],
 ) -> Result<BTreeMap<&'static str, Box<RawValue>>, BodyError> {
     let text = single_value(body)?;
-    if text.trim() == "null" {
-        return Ok(BTreeMap::new());
-    }
     fields(text, names)
 }
 
-/// Go's `Decode(&v)` then `Decode(&struct{})` is EOF: the body is exactly one JSON value
-/// within the 64 KiB cap; returns that value's text.
+/// Require the entire document, including any trailing bytes, to fit.
 pub fn single_value(body: &[u8]) -> Result<&str, BodyError> {
-    let limited = &body[..body.len().min(BODY_MAX + 1)];
-    let mut stream = serde_json::Deserializer::from_slice(limited).into_iter::<&RawValue>();
-    let first = match stream.next() {
-        Some(Ok(raw)) => raw,
-        Some(Err(e)) if e.is_eof() && body.len() > BODY_MAX => return Err(BodyError::TooLarge),
-        _ => return Err(BodyError::Invalid),
-    };
-    if body.len() > BODY_MAX && stream.byte_offset() > BODY_MAX {
+    if body.len() > BODY_MAX {
         return Err(BodyError::TooLarge);
     }
-    // The second Decode must report EOF; any other outcome (a value, bad syntax, or a
-    // read past the cap) is the route's 400.
-    if stream.next().is_some() {
-        return Err(BodyError::Invalid);
-    }
-    if body.len() > BODY_MAX {
-        return Err(BodyError::Invalid);
-    }
-    Ok(first.get())
+    setjoin_http_wire::input::json_text(body)
+        .map(str::trim)
+        .map_err(|_| BodyError::Invalid)
 }
 
-/// A struct's members (names matched case-insensitively, unknown ones refused).
+/// Use documented names only.
 fn fields(
     text: &str,
     names: &[&'static str],
@@ -66,10 +46,7 @@ fn fields(
     let members = members(text).ok_or(BodyError::Invalid)?;
     let mut out = BTreeMap::new();
     for (key, value) in members {
-        let wanted = names
-            .iter()
-            .find(|n| **n == key)
-            .or_else(|| names.iter().find(|n| super::fold(n) == super::fold(&key)));
+        let wanted = names.iter().find(|n| **n == key);
         let Some(name) = wanted else {
             return Err(BodyError::Invalid);
         };
@@ -78,33 +55,12 @@ fn fields(
     Ok(out)
 }
 
-/// The members of a JSON object in document order (duplicates kept, so the last wins when
-/// folded into a map); `None` when the text is not an object.
+/// Preserve the order and original JSON values of a validated object.
 pub fn members(text: &str) -> Option<Vec<(String, Box<RawValue>)>> {
-    struct Pairs(Vec<(String, Box<RawValue>)>);
-    impl<'de> serde::Deserialize<'de> for Pairs {
-        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            struct V;
-            impl<'de> serde::de::Visitor<'de> for V {
-                type Value = Pairs;
-                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    f.write_str("an object")
-                }
-                fn visit_map<A: serde::de::MapAccess<'de>>(
-                    self,
-                    mut map: A,
-                ) -> Result<Pairs, A::Error> {
-                    let mut out = Vec::new();
-                    while let Some(entry) = map.next_entry::<String, Box<RawValue>>()? {
-                        out.push(entry);
-                    }
-                    Ok(Pairs(out))
-                }
-            }
-            d.deserialize_map(V)
-        }
-    }
-    serde_json::from_str::<Pairs>(text).ok().map(|p| p.0)
+    // Source documents carry opaque policy numbers. Leave their range to the field validator.
+    serde_json::from_str::<setjoin_http_wire::input::Fields>(text)
+        .ok()
+        .map(|fields| fields.0)
 }
 
 /// A string member: absent or `null` is the zero value, any other type is a decode error.
@@ -270,70 +226,26 @@ pub struct DecideInput<'a> {
     pub unscoped_refusal: &'a str,
 }
 
-/// One `groupMapping` after Go's decode.
+/// Each row of a complete SSO group mapping replacement.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GroupMapping {
+    #[serde(rename = "idp_group")]
     pub group: String,
+    #[serde(rename = "distribution_group_id")]
     pub distribution: Option<i64>,
+    #[serde(rename = "admin_role")]
     pub role: Option<String>,
+    #[serde(rename = "department_id")]
     pub department: Option<i64>,
 }
 
-/// `json.NewDecoder(body).Decode(&[]groupMapping)`: the first value only (trailing bytes
-/// are never read); any type error is Go's "invalid JSON". `null` is an empty list.
+/// Only an explicit empty list may clear all mappings.
 pub fn decode_group_mappings(body: &[u8]) -> Option<Vec<GroupMapping>> {
-    use serde_json::Value;
-    let first = serde_json::Deserializer::from_slice(body)
-        .into_iter::<&RawValue>()
-        .next();
-    let Some(Ok(raw)) = first else {
-        return None;
-    };
-    let items = match serde_json::from_str::<Value>(raw.get()).ok()? {
-        Value::Null => return Some(Vec::new()),
-        Value::Array(items) => items,
-        _ => return None,
-    };
-    let text = |v: Option<&Value>| match v {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.clone())),
-        Some(_) => Err(()),
-    };
-    let number = |v: Option<&Value>| match v {
-        None | Some(Value::Null) => Ok(None),
-        Some(n @ Value::Number(_)) if n.is_i64() => Ok(n.as_i64()),
-        Some(_) => Err(()),
-    };
-    let mut out = Vec::with_capacity(items.len());
-    for item in &items {
-        let object = match item {
-            Value::Null => {
-                out.push(GroupMapping {
-                    group: String::new(),
-                    distribution: None,
-                    role: None,
-                    department: None,
-                });
-                continue;
-            }
-            Value::Object(object) => object,
-            _ => return None,
-        };
-        let member = |name: &str| {
-            object.get(name).or_else(|| {
-                object
-                    .iter()
-                    .find(|(k, _)| super::fold(k) == name)
-                    .map(|(_, v)| v)
-            })
-        };
-        out.push(GroupMapping {
-            group: text(member("idp_group")).ok()?.unwrap_or_default(),
-            distribution: number(member("distribution_group_id")).ok()?,
-            role: text(member("admin_role")).ok()?,
-            department: number(member("department_id")).ok()?,
-        });
-    }
-    Some(out)
+    use setjoin_http_wire::input::{parse_json, Object};
+    parse_json::<Vec<Object<GroupMapping>>>(body)
+        .ok()
+        .map(|rows| rows.into_iter().map(|Object(row)| row).collect())
 }
 
 /// `identity.ValidateSSOGroupMappings`: Go's 400 text for a bad entry.
@@ -402,4 +314,33 @@ pub fn parse_mapping_verdict(rows: &[setjoin_pg::Row]) -> Result<MappingVerdict,
         status: v["status"].as_u64().ok_or_else(invalid)? as u16,
         detail: v["detail"].as_str().unwrap_or_default().to_owned(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_mapping_replacement_requires_a_complete_unambiguous_list() {
+        for bad in [
+            b"null".as_slice(),
+            b"[null]",
+            b"[] []",
+            br#"[{"idp_group":"a","admin_role":"admin","admin_role":null}]"#,
+            br#"[{"idp_group":"a","Admin_Role":"admin"}]"#,
+            br#"[[ "a",null,null,null ]]"#,
+            br#"[{"idp_group":"a","extra":1}]"#,
+            b"[{\"idp_group\":\"\xf0\x9f\"}]",
+        ] {
+            assert!(decode_group_mappings(bad).is_none(), "{bad:?}");
+        }
+        assert!(decode_group_mappings(b"[]").is_some_and(|rows| rows.is_empty()));
+        let rows = decode_group_mappings(
+            br#"[{"idp_group":"ops","distribution_group_id":null,"admin_role":"auditor","department_id":7}]"#,
+        ).expect("valid group mapping");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].group, "ops");
+        assert_eq!(rows[0].role.as_deref(), Some("auditor"));
+        assert_eq!(rows[0].department, Some(7));
+    }
 }

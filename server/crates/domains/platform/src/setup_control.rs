@@ -72,7 +72,7 @@ fn problem(status: u16, detail: &str) -> Resp {
 
 /// Go's `httputil.WriteJSON` (encoder newline, HTML escaping).
 fn json_response(status: u16, value: &Value) -> Resp {
-    let body = setjoin_http_wire::go_json(value);
+    let body = setjoin_http_wire::json_line(value);
     finish_resp(
         Response::builder()
             .status(status)

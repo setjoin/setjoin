@@ -22,7 +22,6 @@ macro_rules! go_object {
                     fn visit_map<M:serde::de::MapAccess<'de>>(self,mut fields:M)->Result<Self::Value,M::Error>{
                         let mut body=$name::default();
                         while let Some(key)=fields.next_key::<String>()? {
-                            let key:String=key.chars().map(|c|match c {'ſ'=>'s','K'=>'k',_=>c.to_ascii_lowercase()}).collect();
                             match key.as_str() {$(stringify!($field)=>if let Some(value)=fields.next_value::<Option<$ty>>()? {body.$field=value;},)+
                                 _=>return Err(serde::de::Error::custom("unknown offline metadata field")),
                             }

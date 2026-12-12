@@ -2,11 +2,13 @@
 
 - Admin list and timeline need `requireMailPerm`, the CSV `requireMailExport`; none is org-wide
   only. Everything is a read on the worker credential (`message_trace` and `outbound_queue` are
-  global; `delivery_attempts` is forced RLS and Go reads it on the worker pool). Errors are bare
-  `WriteError` ("database error"); an invalid UTF-8 filter or path id is Go's PostgreSQL error (500).
+  global and `delivery_attempts` has forced RLS). Reject invalid UTF-8 before
+  querying. Complete the selected rows and CSV projection before returning a
+  successful response. A query or row decoding failure yields a generic
+  database error without partial content.
   List filters: `ILIKE %v%` for from/to/subject, `=` for event/status (`details->>'status'`),
   `dateFrom/dateTo` only when `time.Parse(RFC3339)` accepts them (`go_rfc3339`); `limit` 1..200 else 50.
-  `details` is a `json.RawMessage` (compacted, HTML-escaped; absent when NULL, `null` for JSON null);
+  `details` is compact JSON preserving strings. Omit it for SQL NULL and retain JSON null.
   `remoteHost` is omitted only for NULL. The CSV is Go's writer (header unescaped, cells formula
   escaped, `details` as PostgreSQL's jsonb text, seconds-precision UTC), 10,000 rows, no `no-store`.
 - Timeline: latest `outbound_queue` row per `message_id` by `queued_at`; with a `message_pk` it adds

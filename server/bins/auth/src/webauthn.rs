@@ -12,7 +12,7 @@ impl AuthServer {
                 Response::builder()
                     .status(200)
                     .header("content-type", "application/json"),
-                body(setjoin_http_wire::go_escape(&raw)),
+                body(raw),
             ),
             Err(_) => Self::failure(500, "database error", req.uri().path()),
         };
@@ -84,13 +84,6 @@ impl AuthServer {
                     &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 r
-            }
-            setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(failure)) => {
-                Self::failure(
-                    400,
-                    &format!("failed: {}", webauthn::statement_error(&failure)),
-                    &path,
-                )
             }
             _ => Self::failure(400, "failed: database error", &path),
         }
@@ -510,13 +503,7 @@ impl AuthServer {
                                     if secure { " Secure;" } else { "" }
                                 ),
                             ),
-                        body(
-                            v.options
-                                .unwrap_or_default()
-                                .replace('&', "\\u0026")
-                                .replace('<', "\\u003c")
-                                .replace('>', "\\u003e"),
-                        ),
+                        body(v.options.unwrap_or_default()),
                     )
                 }
                 Some("bound") => Self::json(200, json!({"status":"bound"})),

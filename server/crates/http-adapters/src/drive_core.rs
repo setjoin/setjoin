@@ -92,7 +92,7 @@ impl<K: KeySource + 'static> Intercept for CoreRoute<K> {
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &client_ip).await else {
                 return problem(500, "database error", None, &c, id);
             };
-            let decoded = go_utf8(&crate::routes::unescape(r.uri().path()));
+            let decoded = setjoin_http_wire::query::path_text(r.uri().path());
             let path = decoded.strip_prefix("/api").unwrap_or(&decoded).to_owned();
             if path.starts_with("/drive/versions/") {
                 let Some(version) = segment(&r,3).and_then(|s|s.parse::<i64>().ok())
@@ -396,7 +396,7 @@ impl<K: KeySource + 'static> Intercept for CoreRoute<K> {
                 };
                 let cursor = query(&r, "cursor").filter(|s| !s.trim().is_empty());
                 let cursor = match cursor {
-                    Some(v) => match parse_uuid(v.trim()) {
+                    Some(v) => match parse_uuid(&v) {
                         Some(v) => Some(v),
                         None => return problem(422, "invalid cursor", Some(&path), &c, id),
                     },
@@ -736,23 +736,15 @@ impl<K: KeySource + 'static> Intercept for CoreRoute<K> {
 }
 async fn body(r: &mut Request<Body>, fields: &[(&str, &str)]) -> Result<Value, ()> {
     let values = read_fields(r).await?;
-    // Match MaxBytesReader's first decoder value bound, including ignored trailers.
-    let fold = |s: &str| {
-        s.chars()
-            .map(|c| match c {
-                'ſ' => 'S',
-                'K' => 'K',
-                c => c.to_ascii_uppercase(),
-            })
-            .collect::<String>()
-    };
     let mut out = serde_json::Map::new();
     for (k, raw) in values.0 {
-        if let Some((name, ty)) = fields.iter().find(|(name, _)| fold(name) == fold(&k)) {
+        if let Some((name, ty)) = fields.iter().find(|(name, _)| **name == k) {
             let v: Value = serde_json::from_str(raw.get()).map_err(|_| ())?;
             if v.is_null() {
                 if ty.ends_with('?') || *ty == "v" {
                     out.insert((*name).into(), v);
+                } else {
+                    return Err(());
                 }
                 continue;
             }
@@ -765,26 +757,14 @@ async fn body(r: &mut Request<Body>, fields: &[(&str, &str)]) -> Result<Value, (
                 return Err(());
             }
             out.insert((*name).into(), v);
+        } else {
+            return Err(());
         }
     }
     Ok(Value::Object(out))
 }
 async fn read_fields(r: &mut Request<Body>) -> Result<Fields, ()> {
-    use serde::Deserialize;
-    let mut bytes = Vec::new();
-    while bytes.len() < 16 * 1024 {
-        let Some(frame) = r.body_mut().frame().await else {
-            break;
-        };
-        let frame = frame.map_err(|_| ())?;
-        if let Some(data) = frame.data_ref() {
-            let n = data.len().min(16 * 1024 - bytes.len());
-            bytes.extend_from_slice(&data[..n]);
-        }
-    }
-    let text = go_json_text(&bytes);
-    let mut d = serde_json::Deserializer::from_str(&text);
-    return Fields::deserialize(&mut d).map_err(|_| ());
+    setjoin_http_wire::input::read_json_body(r, 16 << 10).await
 }
 async fn raw_body(r: &mut Request<Body>) -> Result<Value, ()> {
     let mut out = serde_json::Map::new();
@@ -841,7 +821,7 @@ fn bounded_drive_body(
     max_bytes: usize,
 ) -> Result<String, (u16, &'static str)> {
     loop {
-        let body = crate::recovery::go_json(&page);
+        let body = crate::recovery::json_line(&page);
         if body.len() <= max_bytes {
             return Ok(body);
         }
@@ -871,7 +851,7 @@ fn result(
     match out {
         setjoin_pg::CommandOutcome::Committed(v) => {
             let mut r = if json_body {
-                crate::jmap::reply::response(crate::recovery::go_json(&v), c.identity.proto, id)
+                crate::jmap::reply::response(crate::recovery::json_line(&v), c.identity.proto, id)
             } else {
                 empty(status, c, id)
             };
@@ -976,44 +956,7 @@ fn page_size(r: &Request<Body>, fallback: i32, max: i32) -> Result<i32, ()> {
             .ok_or(()),
     }
 }
-fn parse_uuid(raw: &str) -> Option<String> {
-    let raw = if raw.len() == 45
-        && raw
-            .get(..9)
-            .is_some_and(|s| s.eq_ignore_ascii_case("urn:uuid:"))
-    {
-        &raw[9..]
-    } else if raw.len() == 38 && raw.starts_with('{') && raw.ends_with('}') {
-        &raw[1..37]
-    } else {
-        raw
-    };
-    let hex = if raw.len() == 36 {
-        let bytes = raw.as_bytes();
-        if [8, 13, 18, 23].iter().any(|i| bytes[*i] != b'-') {
-            return None;
-        }
-        raw.chars().filter(|c| *c != '-').collect::<String>()
-    } else if raw.len() == 32 {
-        raw.to_owned()
-    } else {
-        return None;
-    };
-    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    Some(
-        format!(
-            "{}-{}-{}-{}-{}",
-            &hex[..8],
-            &hex[8..12],
-            &hex[12..16],
-            &hex[16..20],
-            &hex[20..]
-        )
-        .to_ascii_lowercase(),
-    )
-}
+use setjoin_contracts::ids::parse_uuid;
 
 fn nonnegative_query(r: &Request<Body>, key: &str) -> Result<Option<i64>, ()> {
     match query(r, key) {
@@ -1301,7 +1244,7 @@ mod drive_page_tests {
     #[test]
     fn clipped_drive_change_page_resumes_at_the_last_emitted_sequence() {
         let prefix = json!({"newState":"9","changed":[{"seq":"9","op":"rename"}],"hasMore":true});
-        let bytes = crate::recovery::go_json(&prefix).len();
+        let bytes = crate::recovery::json_line(&prefix).len();
         let mut result = prefix.clone();
         result["newState"] = json!("13");
         result["hasMore"] = json!(false);
@@ -1317,7 +1260,7 @@ mod drive_page_tests {
     #[test]
     fn clipped_drive_tree_keeps_head_and_refuses_an_indivisible_row() {
         let prefix = json!({"head":"14","nodes":[{"name":"<設計>"}],"hasMore":true});
-        let bytes = crate::recovery::go_json(&prefix).len();
+        let bytes = crate::recovery::json_line(&prefix).len();
         let mut result = prefix.clone();
         result["nodes"]
             .as_array_mut()

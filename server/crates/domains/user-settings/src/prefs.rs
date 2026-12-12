@@ -13,44 +13,6 @@ pub fn valid_chat_notifications(v: &str) -> bool {
     matches!(v, "all" | "mentions" | "off")
 }
 
-pub fn go_uuid(raw: &str) -> Option<String> {
-    let b = raw.as_bytes();
-    let (text, plain): (&[u8], bool) = match b.len() {
-        36 => (b, false),
-        45 if b[..9].eq_ignore_ascii_case(b"urn:uuid:") => (&b[9..], false),
-        38 => (&b[1..], false),
-        32 => (b, true),
-        _ => return None,
-    };
-    let mut hex = Vec::with_capacity(32);
-    if plain {
-        for c in text {
-            hex.push(*c);
-        }
-    } else {
-        if [8, 13, 18, 23].iter().any(|i| text[*i] != b'-') {
-            return None;
-        }
-        for (i, c) in text.iter().take(36).enumerate() {
-            if ![8, 13, 18, 23].contains(&i) {
-                hex.push(*c);
-            }
-        }
-    }
-    if hex.len() != 32 || !hex.iter().all(u8::is_ascii_hexdigit) {
-        return None;
-    }
-    let l = String::from_utf8(hex).ok()?.to_ascii_lowercase();
-    Some(format!(
-        "{}-{}-{}-{}-{}",
-        &l[..8],
-        &l[8..12],
-        &l[12..16],
-        &l[16..20],
-        &l[20..]
-    ))
-}
-
 pub async fn notification_get(
     factory: &TxFactory,
     user: &UserPrincipal,

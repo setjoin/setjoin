@@ -349,11 +349,9 @@ fn slug(failure: &StatementFailure, code: &str) -> Option<String> {
         Value::Object(object) => object,
         _ => return None,
     };
-    let fold = crate::guests_input::fold;
     let mut kind = String::new();
     for (key, value) in &object {
-        let key = fold(key);
-        let is = |name: &str| key == fold(name);
+        let is = |name: &str| key == name;
         if is("type") || is("from_addr") || is("reason") || is("remediation") {
             match value {
                 Value::Null => {}

@@ -27,7 +27,6 @@ pub use config::Config;
 use http_body_util::{combinators::BoxBody, BodyExt, Full, Limited};
 use hyper::body::Body as _;
 use hyper::{Method, Request, Response};
-use serde::Deserialize;
 use serde_json::{json, Value};
 use setjoin_identity::login;
 use std::sync::Arc;
@@ -797,7 +796,7 @@ impl AuthServer {
         )
     }
     fn json(status: u16, v: Value) -> Response<Body> {
-        let text = setjoin_http_wire::go_json(&v);
+        let text = setjoin_http_wire::json_line(&v);
         finish_response(
             Response::builder()
                 .status(status)
@@ -2017,9 +2016,7 @@ impl AuthServer {
             Ok(b) => b.to_bytes(),
             Err(_) => return Self::failure(400, "invalid JSON", &path),
         };
-        let decode = ingress::go_decode_bytes(&raw);
-        let mut stream = serde_json::Deserializer::from_slice(&decode);
-        let input = match ingress::Login::deserialize(&mut stream) {
+        let input = match ingress::login(&raw) {
             Ok(v) => v,
             Err(_) => return Self::failure(400, "invalid JSON", &path),
         };

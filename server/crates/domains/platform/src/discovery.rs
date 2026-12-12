@@ -3,7 +3,6 @@
 use hickory_resolver::{proto::rr::RData, TokioResolver};
 use hyper::StatusCode;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use serde::Deserialize;
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
@@ -219,23 +218,18 @@ impl Discovery {
             return None;
         }
         let mut raw = Vec::new();
-        while raw.len() < 65536 {
-            let Some(chunk) = response.chunk().await.ok()? else {
-                break;
-            };
-            let take = (65536 - raw.len()).min(chunk.len());
-            raw.extend_from_slice(&chunk[..take]);
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if chunk.len() > 65536 - raw.len() {
+                return None;
+            }
+            raw.extend_from_slice(&chunk);
         }
-        let text = setjoin_http_wire::input::go_json_text(&raw);
-        let fields = setjoin_http_wire::input::Fields::deserialize(
-            &mut serde_json::Deserializer::from_str(&text),
-        )
-        .ok()?;
-        let login = setjoin_http_wire::input::text_field(&fields, "LOGIN_FIELD").ok()?;
-        let hint = setjoin_http_wire::input::text_field(&fields, "LOGIN_DOMAIN_HINT").ok()?;
+        let fields = setjoin_http_wire::input::parse_json(&raw).ok()?;
+        let login = setjoin_http_wire::input::text_field(&fields, "login_field").ok()?;
+        let hint = setjoin_http_wire::input::text_field(&fields, "login_domain_hint").ok()?;
         let mut features: Vec<Option<String>> = Vec::new();
         for (key, value) in &fields.0 {
-            if setjoin_http_wire::input::fold_upper(key) == "FEATURES" {
+            if key == "features" {
                 features = if value.get() == "null" {
                     vec![]
                 } else {
@@ -246,7 +240,7 @@ impl Discovery {
         if !features.iter().any(|f| f.as_deref() == Some("jmap")) {
             return None;
         }
-        let quote = setjoin_http_wire::go_string;
+        let quote = setjoin_http_wire::json_string;
         let optional = if hint.is_empty() {
             String::new()
         } else {

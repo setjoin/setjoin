@@ -349,7 +349,7 @@ impl Claims {
         }
         canonical.blobs = if blobs.is_empty() { None } else { Some(blobs) };
         serde_json::to_string(&canonical)
-            .map(|raw| setjoin_http_wire::go_escape(&raw).into_bytes())
+            .map(|raw| raw.into_bytes())
             .map_err(|_| ())
     }
 }
@@ -490,18 +490,7 @@ impl<'de> Deserialize<'de> for GoValue {
                 ];
                 let mut fields = serde_json::Map::new();
                 while let Some(raw) = a.next_key::<String>()? {
-                    let folded: String = raw
-                        .chars()
-                        .map(|c| match c {
-                            '\u{212a}' => 'k',
-                            '\u{017f}' => 's',
-                            _ => c.to_ascii_lowercase(),
-                        })
-                        .collect();
-                    let known = NAMES
-                        .iter()
-                        .find(|name| name.to_ascii_lowercase() == folded)
-                        .copied();
+                    let known = NAMES.iter().find(|name| **name == raw).copied();
                     let key = known.unwrap_or(&raw).to_owned();
                     let GoValue(value) = a.next_value()?;
                     if value.is_null()

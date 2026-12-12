@@ -3,8 +3,8 @@
 
 pub mod config;
 pub mod control;
+mod control_input;
 pub mod funasr;
-pub mod gojson;
 pub mod livekit;
 pub mod lk_proto;
 pub mod log;

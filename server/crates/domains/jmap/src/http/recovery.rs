@@ -42,8 +42,8 @@ fn decode_recovery_receipt_args(raw: &str) -> Result<RecoveryReceiptArgs, ()> {
         fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
             let mut out = RecoveryReceiptArgs::default();
             while let Some(key) = map.next_key::<String>()? {
-                match crate::guests_input::fold(&key).as_str() {
-                    "accountid" => {
+                match key.as_str() {
+                    "accountId" => {
                         if let Some(v) = map.next_value::<Option<String>>()? {
                             out.account_id = v;
                         }
@@ -486,7 +486,7 @@ impl JmapCommands {
             let Ok(claims_json) = serde_json::to_string(&canonical_claims(&claims)) else {
                 return server_fail_detail("recovery receipt signing failed");
             };
-            let Some(canonical) = reply::go_compact(&claims_json) else {
+            let Some(canonical) = reply::compact_json(&claims_json) else {
                 return server_fail_detail("recovery receipt signing failed");
             };
             let sig = signer.sign(canonical.as_bytes());
@@ -522,7 +522,7 @@ impl JmapCommands {
             "list": items,
             "notFound": not_found,
         });
-        match reply::go_compact(&response.to_string()) {
+        match reply::compact_json(&response.to_string()) {
             Some(json) => ("Email/recoveryReceipt".into(), json),
             None => ("error".into(), ws_request::server_fail()),
         }
@@ -555,9 +555,7 @@ impl JmapCommands {
         };
         let parts = rest
             .split('/')
-            .map(|s| {
-                String::from_utf8_lossy(&setjoin_http_wire::query::unescape_percent(s)).into_owned()
-            })
+            .map(|s| setjoin_http_wire::query::path_text(s))
             .collect::<Vec<_>>();
         let account = parts
             .first()
@@ -854,7 +852,8 @@ mod tests {
 
     #[test]
     fn strict_decode_rejects_unknown_fields_and_trailing_tokens() {
-        let ok = decode_recovery_receipt_args(r#"{"ACCOUNTID":"12","ids":["1","2"]}"#).unwrap();
+        assert!(decode_recovery_receipt_args(r#"{"ACCOUNTID":"12","ids":["1","2"]}"#).is_err());
+        let ok = decode_recovery_receipt_args(r#"{"accountId":"12","ids":["1","2"]}"#).unwrap();
         assert_eq!(ok.account_id, "12");
         assert_eq!(ok.ids, vec!["1", "2"]);
         assert!(

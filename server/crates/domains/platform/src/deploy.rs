@@ -10,7 +10,8 @@ use std::sync::{
 use tokio::sync::{watch, Mutex};
 use tokio_util::sync::CancellationToken;
 const WITHHELD:&str="[withheld: persisted step detail removed at restore — pre-redaction rows cannot be verified secret-free; reconcile on the target host]";
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Node {
     pub host: String,
     pub role: String,
@@ -53,61 +54,22 @@ impl Config {
         }
     }
 }
-// Go strings can retain arbitrary SSH bytes; encoding/json replaces each invalid
-// byte with the literal escape \ufffd while PostgreSQL rejects the same text.
-#[derive(Clone, Default)]
-struct GoText(Vec<u8>);
-impl GoText {
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
+/// An invalid byte sequence is not safe to expose as a fragment of a log.
+fn diagnostic(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) if !text.contains('\0') => text.to_owned(),
+        _ => "[withheld invalid diagnostic text]".into(),
     }
 }
-impl From<String> for GoText {
-    fn from(value: String) -> Self {
-        Self(value.into_bytes())
-    }
-}
-impl From<&str> for GoText {
-    fn from(value: &str) -> Self {
-        Self(value.as_bytes().to_vec())
-    }
-}
-impl Serialize for GoText {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::Error;
-        let mut remaining = self.0.as_slice();
-        let mut json = String::from("\"");
-        loop {
-            let (valid, invalid) = match std::str::from_utf8(remaining) {
-                Ok(valid) => (valid, false),
-                Err(error) => (
-                    std::str::from_utf8(&remaining[..error.valid_up_to()])
-                        .expect("validated prefix"),
-                    true,
-                ),
-            };
-            let encoded = serde_json::to_string(valid).map_err(S::Error::custom)?;
-            json.push_str(&encoded[1..encoded.len() - 1]);
-            if !invalid {
-                break;
-            }
-            json.push_str("\\ufffd");
-            remaining = &remaining[valid.len() + 1..];
-        }
-        json.push('"');
-        serde_json::value::RawValue::from_string(json)
-            .map_err(S::Error::custom)?
-            .serialize(serializer)
-    }
-}
+
 #[derive(Clone, Serialize)]
 struct Step {
     name: String,
     status: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     output: String,
-    #[serde(skip_serializing_if = "GoText::is_empty")]
-    error: GoText,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    error: String,
 }
 #[derive(Clone)]
 struct Run {
@@ -119,7 +81,7 @@ struct State {
     nodes: Vec<Node>,
     steps: Vec<Step>,
     status: String,
-    log: Vec<GoText>,
+    log: Vec<String>,
     started_at: String,
     run: Option<Run>,
     fenced: bool,
@@ -224,17 +186,9 @@ pub fn host_only(host: &str) -> &str {
         .unwrap_or(bare)
 }
 
-/// Sanitize arbitrary SSH output bytes to valid UTF-8 without NULs so PostgreSQL
-/// `convert_from(..., 'UTF8')` persists failed steps reliably (#323).
-fn sanitize_pg_utf8(bytes: &[u8]) -> Vec<u8> {
-    String::from_utf8_lossy(bytes)
-        .replace('\0', "")
-        .into_bytes()
-}
-
 /// Validate `psql` replication/recovery verification output (#323).
 fn verify_output(kind: commands::VerifyKind, output: &[u8]) -> Result<(), String> {
-    let text = String::from_utf8_lossy(output);
+    let text = std::str::from_utf8(output).map_err(|_| "invalid verification output".to_owned())?;
     let stdout = text.split("\n[stderr]\n").next().unwrap_or("");
     match kind {
         commands::VerifyKind::None => Ok(()),
@@ -374,7 +328,7 @@ impl Wizard {
                         WITHHELD.into()
                     },
                     error: if error.is_empty() {
-                        GoText::default()
+                        String::default()
                     } else {
                         WITHHELD.into()
                     },
@@ -515,7 +469,7 @@ impl Wizard {
             nodes: Vec<NodeStatus<'a>>,
             steps: Option<&'a Vec<Step>>,
             status: &'a str,
-            log: Option<&'a Vec<GoText>>,
+            log: Option<&'a Vec<String>>,
             started_at: &'a str,
         }
         let state = self.inner.state.lock().await;
@@ -531,18 +485,15 @@ impl Wizard {
                 has_inline_key: inline(&n.ssh_key),
             })
             .collect();
-        String::from_utf8(
-            setjoin_release_format::marshal_go(&Projection {
-                profile: 0,
-                nodes,
-                steps: (!state.steps.is_empty()).then_some(&state.steps),
-                status: &state.status,
-                log: (!state.log.is_empty()).then_some(&state.log),
-                started_at: &state.started_at,
-            })
-            .unwrap(),
-        )
-        .unwrap()
+        serde_json::to_string(&Projection {
+            profile: 0,
+            nodes,
+            steps: (!state.steps.is_empty()).then_some(&state.steps),
+            status: &state.status,
+            log: (!state.log.is_empty()).then_some(&state.log),
+            started_at: &state.started_at,
+        })
+        .expect("deployment status contains only JSON fields")
             + "\n"
     }
 }
@@ -593,8 +544,8 @@ impl Inner {
     }
     async fn persist(&self, step: &Step, user: &UserPrincipal, nodes: &[Node]) {
         let secret = secrets(nodes);
-        let output = sanitize_pg_utf8(&redact(step.output.as_bytes(), &secret));
-        let error = sanitize_pg_utf8(&redact(&step.error.0, &secret));
+        let output = diagnostic(&redact(step.output.as_bytes(), &secret)).into_bytes();
+        let error = diagnostic(&redact(step.error.as_bytes(), &secret)).into_bytes();
         // #323: deployment_steps CHECK permits ('pending','running','done','failed'); map "ok" -> "done".
         let db_status = if step.status == "ok" {
             "done"
@@ -632,7 +583,7 @@ impl Inner {
                     name: (*name).into(),
                     status: "running".into(),
                     output: String::new(),
-                    error: GoText::default(),
+                    error: String::default(),
                 });
                 state.log.push(format!("[{name}] {description}").into());
             }
@@ -686,17 +637,17 @@ impl Inner {
             }
             .await;
             let mut state = self.state.lock().await;
-            let failed = result.err().map(|error| redact(&error, &secrets(&nodes)));
+            let failed = result
+                .err()
+                .map(|error| diagnostic(&redact(&error, &secrets(&nodes))));
             let step = state.steps.last_mut().unwrap();
             step.status = if failed.is_some() { "failed" } else { "ok" }.into();
             if let Some(error) = &failed {
-                step.error = GoText(error.clone());
+                step.error.clone_from(error);
             }
             self.persist(step, user, &nodes).await;
             state.log.push(if let Some(error) = &failed {
-                let mut line = format!("[{name}] FAILED: ").into_bytes();
-                line.extend(error);
-                GoText(line)
+                format!("[{name}] FAILED: {error}")
             } else {
                 format!("[{name}] OK").into()
             });
@@ -712,6 +663,14 @@ impl Inner {
 #[cfg(test)]
 mod secfix11_tests {
     use super::*;
+    #[test]
+    fn diagnostics_preserve_text_or_withhold_the_entire_malformed_value() {
+        assert_eq!(diagnostic("a<&>雪".as_bytes()), "a<&>雪");
+        for bytes in [b"a\xffb".as_slice(), b"a\0b", b"a\xf0\x9f"] {
+            assert_eq!(diagnostic(bytes), "[withheld invalid diagnostic text]");
+        }
+    }
+
     fn node(host: &str, role: &str) -> Node {
         Node {
             host: host.into(),

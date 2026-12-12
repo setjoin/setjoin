@@ -1,5 +1,4 @@
 //! Thin gateway adapter for F08 `updates-deploy` (#300/#684) over `setjoin_platform::http::updates`.
-use crate::mailboxes::bare;
 use crate::platform::admit_platform_admin;
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Request, Response};
@@ -159,7 +158,7 @@ impl<K: KeySource + 'static> Intercept for PlatformUpdatesRoute<K> {
             };
             if matches!(what, Action::Appcast | Action::AirgapFile) {
                 let Some(operation) = crate::jmap::random() else {
-                    return bare(503, "service unavailable", &c, "");
+                    return c.problem(503, "service unavailable", "");
                 };
                 let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
                 return serve_public(what, &r, &ctx, &id, airgap.as_ref()).await;

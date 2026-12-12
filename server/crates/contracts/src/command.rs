@@ -1,5 +1,32 @@
 //! CON-01/02: operation recovery does not infer rollback from a missing response.
 use crate::{authority::AuthorityKey, error::ContractError, ids::*};
+
+/// Fingerprint a compact command for a persisted v1 idempotency record.
+/// These five code points were hashed as escapes when the first receipts
+/// were created. Hash that representation directly, without exposing an
+/// alternative JSON serializer to HTTP handlers.
+pub fn request_digest_v1(json: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let mut hash = Sha256::new();
+    let mut start = 0;
+    for (index, ch) in json.char_indices() {
+        let encoded = match ch {
+            '<' => br"\u003c",
+            '>' => br"\u003e",
+            '&' => br"\u0026",
+            '\u{2028}' => br"\u2028",
+            '\u{2029}' => br"\u2029",
+            _ => continue,
+        };
+        hash.update(&json.as_bytes()[start..index]);
+        hash.update(encoded);
+        start = index + ch.len_utf8();
+    }
+    hash.update(&json.as_bytes()[start..]);
+    format!("{:x}", hash.finalize())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContractBinding {
     pub major: u16,

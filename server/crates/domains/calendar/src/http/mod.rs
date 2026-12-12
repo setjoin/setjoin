@@ -10,8 +10,8 @@ mod dav_wire;
 
 use hyper::Response;
 use setjoin_http_wire::response::{
-    accept_language as language, bare_problem as bare, instance_problem, json_response,
-    reducer_problem, render_problem, unknown_outcome,
+    accept_language as language, instance_problem, json_response, reducer_problem, render_problem,
+    status_problem, unknown_outcome,
 };
 use setjoin_pg::{Rejection, StatementFailure};
 
@@ -31,7 +31,12 @@ pub fn request_operation(
     );
     match operation {
         Some(operation) => Ok((operation, id)),
-        None => Err(Box::new(bare(503, "service unavailable", c.scheme, &id))),
+        None => Err(Box::new(status_problem(
+            503,
+            "service unavailable",
+            c.scheme,
+            &id,
+        ))),
     }
 }
 
@@ -75,7 +80,7 @@ pub(crate) fn reducer(
     let (status, fallback, remediation) = match f.sqlstate.as_deref() {
         Some("BZ134") => {
             if public {
-                return bare(404, "not found", c.scheme, id);
+                return status_problem(404, "not found", c.scheme, id);
             }
             (
                 404,

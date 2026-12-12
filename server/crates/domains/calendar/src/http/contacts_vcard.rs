@@ -57,16 +57,9 @@ pub fn escape(s: &str) -> String {
         .replace('\n', "\\n")
 }
 
-/// Go's `strings.ToUpper` as far as the ASCII property names can see it.
+/// vCard property and parameter names use ASCII case insensitivity.
 fn upper(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            '\u{17f}' => 'S',
-            '\u{131}' => 'I',
-            c if c.is_ascii() => c.to_ascii_uppercase(),
-            c => c,
-        })
-        .collect()
+    s.to_ascii_uppercase()
 }
 
 fn unfold(data: &str) -> Vec<String> {
@@ -259,7 +252,7 @@ pub fn values_json(values: &[Value], key: &str) -> String {
     let items: Vec<String> = values
         .iter()
         .map(|v| {
-            let (a, b) = (go_string(&v.kind), go_string(&v.value));
+            let (a, b) = (json_string(&v.kind), json_string(&v.value));
             if key < "type" {
                 format!("{{\"{key}\":{b},\"type\":{a}}}")
             } else {
@@ -276,19 +269,19 @@ pub fn addresses_json(values: &[Address]) -> String {
         .map(|a| {
             format!(
                 "{{\"type\":{},\"street\":{},\"city\":{},\"region\":{},\"code\":{},\"country\":{}}}",
-                go_string(&a.kind),
-                go_string(&a.street),
-                go_string(&a.city),
-                go_string(&a.region),
-                go_string(&a.code),
-                go_string(&a.country)
+                json_string(&a.kind),
+                json_string(&a.street),
+                json_string(&a.city),
+                json_string(&a.region),
+                json_string(&a.code),
+                json_string(&a.country)
             )
         })
         .collect();
     format!("[{}]", items.join(","))
 }
 
-use setjoin_http_wire::go_string;
+use setjoin_http_wire::json_string;
 
 /// Go's `parseFirstName`: the Given part of `Family;Given;..`, trimmed.
 pub fn first_name(n: &str) -> String {
@@ -343,8 +336,7 @@ pub fn decode_objects(text: &str, fields: &[&str]) -> Option<Vec<Vec<String>>> {
             serde_json::Value::Null => {}
             serde_json::Value::Object(map) => {
                 for (key, value) in map {
-                    let folded = setjoin_http_wire::input::fold(&key);
-                    if let Some(at) = fields.iter().position(|f| *f == folded) {
+                    if let Some(at) = fields.iter().position(|f| *f == key) {
                         match value {
                             serde_json::Value::Null => {}
                             serde_json::Value::String(s) => row[at] = s,

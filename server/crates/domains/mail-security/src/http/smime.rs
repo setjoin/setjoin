@@ -1,7 +1,8 @@
 //! F06 slice `smime`: HTTP side of the admin S/MIME trust-anchor routes and
 //! the user client-certificate status (#684).
 
-use super::{bare, chunked_json_response, segment, unknown_outcome, Action, Body, RequestContext};
+use setjoin_http_wire::response::status_problem;
+use super::{chunked_json_response, segment, unknown_outcome, Action, Body, RequestContext};
 use crate::smime as db;
 use hyper::{Method, Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
@@ -91,20 +92,20 @@ pub async fn handle(
         )),
         Action::SmimeList => {
             let Some(admin) = admin else {
-                return bare(403, "Forbidden", c.scheme, id);
+                return status_problem(403, "Forbidden", c.scheme, id);
             };
             match db::list(factory, admin).await {
                 Ok(body) => reply(body),
-                Err(_) => bare(500, "database error", c.scheme, id),
+                Err(_) => status_problem(500, "database error", c.scheme, id),
             }
         }
         Action::SmimeImport => {
             let Some(admin) = admin else {
-                return bare(403, "Forbidden", c.scheme, id);
+                return status_problem(403, "Forbidden", c.scheme, id);
             };
             let domain_scope = admin.enforced_domain_scope().unwrap_or(0);
             let Ok(form) = parse_form(&mut r).await else {
-                return bare(400, "failed to parse form", c.scheme, id);
+                return status_problem(400, "failed to parse form", c.scheme, id);
             };
             let label = form.label.unwrap_or_default().trim().to_owned();
             let label = if label.is_empty() {
@@ -113,7 +114,7 @@ pub async fn handle(
                 label
             };
             let Some(cert) = form.cert else {
-                return bare(400, "missing cert file", c.scheme, id);
+                return status_problem(400, "missing cert file", c.scheme, id);
             };
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -121,16 +122,16 @@ pub async fn handle(
             let certs = match db::validate_chain(&cert, now) {
                 Ok(certs) => certs,
                 Err(db::ChainError::Expired) => {
-                    return bare(400, "certificate is already expired", c.scheme, id)
+                    return status_problem(400, "certificate is already expired", c.scheme, id)
                 }
                 Err(db::ChainError::Invalid) => {
-                    return bare(400, "not a valid PEM certificate", c.scheme, id)
+                    return status_problem(400, "not a valid PEM certificate", c.scheme, id)
                 }
             };
             match db::import(factory, user, &label, &certs, domain_scope, operation).await {
                 CommandOutcome::Committed(_) => reply(db::import_body(&certs[0].fingerprint)),
                 CommandOutcome::RolledBack(_) => {
-                    bare(500, "failed to store trust anchor", c.scheme, id)
+                    status_problem(500, "failed to store trust anchor", c.scheme, id)
                 }
                 CommandOutcome::Unknown { operation } => {
                     unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
@@ -139,19 +140,21 @@ pub async fn handle(
         }
         Action::SmimeDelete => {
             let Some(admin) = admin else {
-                return bare(403, "Forbidden", c.scheme, id);
+                return status_problem(403, "Forbidden", c.scheme, id);
             };
             let domain_scope = admin.enforced_domain_scope().unwrap_or(0);
             let seg = segment(r.uri().path(), 5);
             let Ok(target) = seg.parse::<i64>() else {
-                return bare(400, "invalid id", c.scheme, id);
+                return status_problem(400, "invalid id", c.scheme, id);
             };
             match db::delete(factory, user, target, domain_scope, operation).await {
                 CommandOutcome::Committed(true) => reply(db::ok_body()),
                 CommandOutcome::Committed(false) => {
-                    bare(404, "trust anchor not found", c.scheme, id)
+                    status_problem(404, "trust anchor not found", c.scheme, id)
                 }
-                CommandOutcome::RolledBack(_) => bare(500, "database error", c.scheme, id),
+                CommandOutcome::RolledBack(_) => {
+                    status_problem(500, "database error", c.scheme, id)
+                }
                 CommandOutcome::Unknown { operation } => {
                     unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
                 }

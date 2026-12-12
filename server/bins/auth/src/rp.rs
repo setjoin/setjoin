@@ -116,7 +116,7 @@ impl AuthServer {
 
 pub(super) fn cookie_value(headers: &hyper::HeaderMap, name: &str) -> Option<String> {
     for line in headers.get_all("cookie") {
-        let text = String::from_utf8_lossy(line.as_bytes());
+        let text = std::str::from_utf8(line.as_bytes()).ok()?;
         for part in text.split(';') {
             let part = part.trim();
             let (key, raw) = part.split_once('=').unwrap_or((part, ""));

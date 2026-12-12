@@ -32,12 +32,8 @@ impl JmapCommands {
         if segments.len() < 3 {
             return fail();
         }
-        let account =
-            String::from_utf8_lossy(&setjoin_http_wire::query::unescape_percent(segments[0]))
-                .into_owned();
-        let hash =
-            String::from_utf8_lossy(&setjoin_http_wire::query::unescape_percent(segments[1]))
-                .into_owned();
+        let account = setjoin_http_wire::query::path_text(segments[0]);
+        let hash = setjoin_http_wire::query::path_text(segments[1]);
         // Owner-approved security fix 2026-11-05 (#478): ownership is decided before the blob
         // metadata is read, so a foreign hash and an unknown hash both answer 404 (frozen Go
         // answered 403 for a known foreign hash, an existence oracle).

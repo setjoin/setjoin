@@ -60,32 +60,13 @@ pub async fn pending(
         .map_err(|_| invalid())
 }
 
-/// Preserve Go's duplicate non-pointer nulls, pointer resets and field folding.
 fn decode(
     body: &[u8],
-    schema: &[(&str, super::gojson::Kind)],
-    strict: bool,
-    one: bool,
-    pointers: &[&str],
+    schema: &[(&str, super::input::Kind)],
+    nullable: &[&str],
 ) -> Result<serde_json::Map<String, serde_json::Value>, String> {
-    use super::gojson::{self, J, V};
-    let value = if one {
-        gojson::one(body)?
-    } else {
-        gojson::first(body)?
-    };
-    if let J::Obj(ref fields) = value {
-        if strict
-            && fields.iter().any(|(k, _)| {
-                !schema
-                    .iter()
-                    .any(|(name, _)| gojson::fold(k) == gojson::fold(name))
-            })
-        {
-            return Err("invalid JSON".into());
-        }
-    }
-    let fields = gojson::fields_with_pointers(&value, schema, pointers, "", "")?;
+    use super::input::{self, V};
+    let fields = input::fields(body, schema, nullable)?;
     let mut out = serde_json::Map::new();
     for ((name, _), v) in schema.iter().zip(fields) {
         if let Some(v) = v {
@@ -103,11 +84,11 @@ fn decode(
 }
 
 pub fn policy_input(body: &[u8]) -> Result<serde_json::Value, String> {
-    use super::gojson::Kind::*;
+    use super::input::Kind::*;
     let schema = [
         ("name", Str),
         ("scope_type", Str),
-        ("scope_id", Int64),
+        ("scope_id", Int),
         ("enabled", Bool),
         ("max_offline_days", Int),
         ("require_approval", Bool),
@@ -117,13 +98,7 @@ pub fn policy_input(body: &[u8]) -> Result<serde_json::Value, String> {
         ("automatic_network_max", Str),
         ("attachment_prefetch_max", Str),
     ];
-    let mut out = decode(
-        body,
-        &schema,
-        true,
-        true,
-        &["scope_id", "background_sync_allowed"],
-    )?;
+    let mut out = decode(body, &schema, &["scope_id", "background_sync_allowed"])?;
     let connectivity = [
         "background_sync_allowed",
         "automatic_network_max",
@@ -252,13 +227,7 @@ pub async fn command(
 }
 
 pub fn toggle_input(body: &[u8]) -> Result<serde_json::Value, String> {
-    let mut out = decode(
-        body,
-        &[("enabled", super::gojson::Kind::Bool)],
-        false,
-        false,
-        &[],
-    )?;
+    let mut out = decode(body, &[("enabled", super::input::Kind::Bool)], &[])?;
     out.entry("enabled").or_insert(false.into());
     Ok(out.into())
 }
@@ -267,11 +236,9 @@ pub fn preview_input(body: &[u8]) -> Result<(i64, i64), String> {
     let out = decode(
         body,
         &[
-            ("targetUserId", super::gojson::Kind::Str),
-            ("deviceId", super::gojson::Kind::Str),
+            ("targetUserId", super::input::Kind::Str),
+            ("deviceId", super::input::Kind::Str),
         ],
-        true,
-        true,
         &[],
     )?;
     let parse = |key: &str, detail: &str| {
@@ -304,13 +271,7 @@ pub async fn preview(
 }
 
 pub fn ack_input(body: &[u8]) -> Result<serde_json::Value, String> {
-    let out = decode(
-        body,
-        &[("device_id", super::gojson::Kind::Int64)],
-        false,
-        false,
-        &[],
-    )?;
+    let out = decode(body, &[("device_id", super::input::Kind::Int)], &[])?;
     if out.get("device_id").and_then(|v| v.as_i64()).unwrap_or(0) == 0 {
         return Err("device_id required".into());
     }

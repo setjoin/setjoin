@@ -1,11 +1,5 @@
-//! Go `encoding/json` decoding into a handler's request struct: field names
-//! match exactly or case-folded, unknown keys are ignored, `null` keeps the
-//! zero value (slices become nil, a `json.RawMessage` keeps `null`), the last
-//! duplicate wins, and the first type error in document order is the result,
-//! worded as Go words it.
-use std::fmt;
-
-use serde::de::{MapAccess, Visitor};
+//! JMAP method argument decoding. Match declared names exactly, ignore
+//! unrelated extensions, and reject duplicate keys throughout the document.
 use serde_json::value::RawValue;
 
 use super::MethodError;
@@ -108,39 +102,12 @@ impl Args {
     }
 }
 
-struct Members(Vec<(String, Box<RawValue>)>);
-
-impl<'de> serde::Deserialize<'de> for Members {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Object;
-        impl<'de> Visitor<'de> for Object {
-            type Value = Members;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON object or null")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Members, E> {
-                Ok(Members(Vec::new()))
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Members, M::Error> {
-                let mut members = Vec::new();
-                while let Some(entry) = map.next_entry::<String, Box<RawValue>>()? {
-                    members.push(entry);
-                }
-                Ok(Members(members))
-            }
-        }
-        deserializer.deserialize_any(Object)
-    }
-}
-
-/// Decode `raw` (a JSON object or `null`) into the struct `owner` (Go's type
-/// name, `""` for an anonymous struct) with the declared `fields`.
 pub(crate) fn decode(
     raw: &str,
     owner: &str,
     fields: &'static [(&'static str, Kind)],
 ) -> Result<Args, MethodError> {
-    let members: Members = serde_json::from_str(raw)
+    let members: super::seam::Fields = super::seam::parse_json(raw.as_bytes())
         .map_err(|_| MethodError::new("invalidArguments", "args must be a JSON object"))?;
     let mut values: Vec<Option<Field>> = vec![None; fields.len()];
     let mut first_error: Option<String> = None;
@@ -167,17 +134,8 @@ pub(crate) fn decode(
     }
 }
 
-/// Go prefers an exact field name, then a case-folded one.
 fn position(fields: &[(&'static str, Kind)], key: &str) -> Option<usize> {
-    fields
-        .iter()
-        .position(|(name, _)| *name == key)
-        .or_else(|| {
-            let folded = crate::guests_input::fold(key);
-            fields
-                .iter()
-                .position(|(name, _)| crate::guests_input::fold(name) == folded)
-        })
+    fields.iter().position(|(name, _)| *name == key)
 }
 
 fn kind_of(raw: &str) -> &'static str {
@@ -194,7 +152,7 @@ fn string(raw: &str) -> Option<String> {
     if !raw.starts_with('"') {
         return None;
     }
-    serde_json::from_slice::<String>(&crate::guests_input::go_json_bytes(raw.as_bytes())).ok()
+    serde_json::from_str::<String>(raw).ok()
 }
 
 /// Go's integer decoding: the `UnmarshalTypeError` value on failure.
@@ -301,14 +259,15 @@ mod tests {
     }
 
     #[test]
-    fn names_fold_and_the_last_duplicate_wins() {
+    fn arguments_match_exact_names_and_reject_duplicates() {
         let args = decode(
             r#"{"accountId":"5","ACCOUNTID":"6","other":1}"#,
             "",
             ACCOUNT,
         )
         .expect("decoded");
-        assert_eq!(args.str("accountId"), "6");
+        assert_eq!(args.str("accountId"), "5");
+        assert!(decode(r#"{"accountId":"5","accountId":"6"}"#, "", ACCOUNT).is_err());
         const SINCE: &[(&str, Kind)] = &[("sinceState", Kind::Str), ("keywords", Kind::Raw)];
         let args = decode(
             "{\"\u{17f}inceState\":\"3\",\"\u{212a}eywords\":{\"a\":true}}",
@@ -316,8 +275,8 @@ mod tests {
             SINCE,
         )
         .expect("decoded");
-        assert_eq!(args.str("sinceState"), "3");
-        assert_eq!(args.raw("keywords"), Some(r#"{"a":true}"#));
+        assert_eq!(args.str("sinceState"), "");
+        assert_eq!(args.raw("keywords"), None);
     }
 
     #[test]
@@ -330,7 +289,8 @@ mod tests {
             ("e", Kind::Raw),
             ("f", Kind::Ints),
         ];
-        let args = decode("null", "", ALL).expect("null args");
+        assert!(decode("null", "", ALL).is_err());
+        let args = decode("{}", "", ALL).expect("empty args");
         assert_eq!(
             (args.str("a"), args.int("b"), args.bool("c")),
             ("", 0, false)
@@ -343,17 +303,14 @@ mod tests {
         assert!(args.strings("d").is_none());
         assert_eq!(args.raw("e"), Some("null"));
         assert_eq!(args.ints("f"), Some(&[1, 0][..]));
-        let args = decode(r#"{"a":"","b":1,"a":null}"#, "", ALL).expect("dup null");
-        assert_eq!(args.opt_str("a"), None);
+        assert!(decode(r#"{"a":"","b":1,"a":null}"#, "", ALL).is_err());
         let args = decode(r#"{"a":""}"#, "", ALL).expect("empty string");
         assert_eq!(args.opt_str("a"), Some(""));
     }
 
     #[test]
-    fn lone_surrogates_decode_like_go_and_non_objects_are_errors() {
-        // Go replaces an unpaired surrogate escape with U+FFFD (go_json_bytes).
-        let args = decode(r#"{"accountId":"\ud800"}"#, "", ACCOUNT).expect("decoded");
-        assert_eq!(args.str("accountId"), "\u{fffd}");
+    fn invalid_surrogates_and_non_objects_are_errors() {
+        assert!(decode(r#"{"accountId":"\ud800"}"#, "", ACCOUNT).is_err());
         assert!(decode("[1]", "", ACCOUNT).is_err());
     }
 }

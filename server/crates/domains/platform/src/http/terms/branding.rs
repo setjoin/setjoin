@@ -3,6 +3,7 @@
 //! `ParseMultipartForm(2 MiB)` does (query values count too), stores an optional logo under
 //! `branding/logo`, saves JSON-encoded `brand_name` / `brand_logo_url`, and propagates
 //! database errors (#243).
+use setjoin_http_wire::response::status_problem;
 use super::super::Body;
 use super::{Action, Env};
 use crate::branding;
@@ -70,7 +71,8 @@ async fn parse(r: &mut Request<Body>) -> Result<Form, ()> {
                 out.logo = Some((data.to_vec(), kind));
             }
         } else if name == "name" {
-            out.names.push(setjoin_http_wire::go_utf8(&data));
+            out.names
+                .push(std::str::from_utf8(&data).map_err(|_| ())?.to_owned());
         }
     }
     Ok(out)
@@ -83,10 +85,10 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
     let query_failed = query_error(r.uri());
     let query_name = setjoin_http_wire::query::query_param(r.uri().query(), "name");
     let Ok(form) = parse(&mut r).await else {
-        return e.bare(400, "invalid multipart form");
+        return status_problem(400, "invalid multipart form", e.c.scheme, e.id);
     };
     if query_failed {
-        return e.bare(400, "invalid multipart form");
+        return status_problem(400, "invalid multipart form", e.c.scheme, e.id);
     }
     let name = query_name
         .or_else(|| form.names.first().cloned())
@@ -94,7 +96,9 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
     if !name.is_empty() {
         match branding::set(e.factory, e.user, e.admin, "brand_name", &name, e.operation).await {
             CommandOutcome::Committed(()) => {}
-            CommandOutcome::RolledBack(_) => return e.bare(500, "database error"),
+            CommandOutcome::RolledBack(_) => {
+                return status_problem(500, "database error", e.c.scheme, e.id)
+            }
             CommandOutcome::Unknown { operation } => return e.unknown(operation),
         }
     }
@@ -109,10 +113,10 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
             None => Err("object storage is not configured".into()),
         };
         if stored.is_err() {
-            return e.bare(500, "logo upload failed");
+            return status_problem(500, "logo upload failed", e.c.scheme, e.id);
         }
         let Some(next) = super::super::random_operation() else {
-            return e.bare(503, "service unavailable");
+            return status_problem(503, "service unavailable", e.c.scheme, e.id);
         };
         match branding::set(
             e.factory,
@@ -125,7 +129,9 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
         .await
         {
             CommandOutcome::Committed(()) => {}
-            CommandOutcome::RolledBack(_) => return e.bare(500, "database error"),
+            CommandOutcome::RolledBack(_) => {
+                return status_problem(500, "database error", e.c.scheme, e.id)
+            }
             CommandOutcome::Unknown { operation } => return e.unknown(operation),
         }
     }

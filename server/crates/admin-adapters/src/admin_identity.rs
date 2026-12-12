@@ -5,6 +5,7 @@
 //! memberships, permission catalog, effective permissions) lives in `roles.rs`.
 mod roles;
 use crate::admin_identity_input as input;
+use crate::problems::{problem, reducer};
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
@@ -132,9 +133,7 @@ fn action(method: &Method, path: &str) -> Option<Action> {
 
 /// Go's `r.PathValue`: the percent-decoded segment at `index` of the full path.
 fn segment(path: &str, index: usize) -> String {
-    crate::guests_input::go_utf8(&crate::routes::unescape(
-        path.split('/').nth(index).unwrap_or(""),
-    ))
+    setjoin_http_wire::query::path_text(path.split('/').nth(index).unwrap_or(""))
 }
 
 impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
@@ -162,7 +161,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
         );
         Box::pin(async move {
             let Some(what) = action(r.method(), r.uri().path()) else {
-                return bare(404, "not found", &c, "");
+                return c.problem(404, "not found", "");
             };
             let verdict =
                 crate::deny::admit(&exec, &keys, &issuer, &r, crate::deny::Scope::Member).await;
@@ -171,13 +170,13 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
             };
             let Some(operation) = crate::jmap::random() else {
-                return bare(503, "service unavailable", &c, "");
+                return c.problem(503, "service unavailable", "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let actor = auth.context();
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
-                return bare(503, "service unavailable", &c, &id);
+                return c.problem(503, "service unavailable", &id);
             };
             let admin_principal = if actor.signed_admin() {
                 factory.mint_admin_from_authorized(&auth, &ip).await.ok()
@@ -214,7 +213,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             };
             let effective_required: &[&str] = if what == Action::Sessions
                 && admin_principal.enforced_domain_scope().is_some()
@@ -239,7 +238,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             }
             let Ok(admin_proof) = admin_principal.require_any_permission(effective_required) else {
                 let _ = setjoin_admin_identity::console_denied(
@@ -250,7 +249,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             };
             if roles::is_write(what)
                 && setjoin_admin_identity::roles::reason_required(&factory, &admin_proof).await
@@ -265,7 +264,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                     operation,
                 )
                 .await;
-                return bare(400, "reason_required", &c, &id);
+                return c.problem(400, "reason_required", &id);
             }
             if matches!(
                 what,
@@ -302,7 +301,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
             let db = || full(500, "database error");
             let internal = || internal_problem(&go_path, &c, &id);
             let unknown = |operation| {
-                let mut response = bare(503, "operation outcome unknown", &c, &id);
+                let mut response = c.problem(503, "operation outcome unknown", &id);
                 response.headers_mut().insert(
                     "x-operation-id",
                     setjoin_pg::operation_hex(operation)
@@ -514,13 +513,13 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                 }
                 Action::AppPasswords => {
                     let Some(user) = target(4) else {
-                        return bare(400, "invalid user id", &c, &id);
+                        return c.problem(400, "invalid user id", &id);
                     };
                     match setjoin_admin_identity::app_passwords(&factory, &admin_proof, scope, user)
                         .await
                     {
                         Ok(body) => reply(body),
-                        Err(_) => bare(500, "database error", &c, &id),
+                        Err(_) => c.problem(500, "database error", &id),
                     }
                 }
                 Action::AppAccess => {
@@ -556,28 +555,22 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                     };
                     let app = segment(&path, 6);
                     if !setjoin_admin_identity::APPS.contains(&app.as_str()) {
-                        let mut response = typed(
+                        let error = crate::problem::Problem::new(
                             422,
-                            "validation-failed",
-                            "Validation Failed",
                             "unknown app; must be one of mail, calendar, contacts, tasks, chat, drive, meet",
-                            &go_path,
-                            &c,
+                        )
+                        .kind("https://setjoin.com/errors/validation-failed")
+                        .title("Validation Failed")
+                        .instance(&go_path);
+                        return setjoin_http_wire::response::problem_response(
+                            error.invalid_parameter_body("app", "unknown app"),
+                            error.status(),
+                            Some("en"),
+                            c.identity.proto,
                             &id,
                         );
-                        // Go's NewValidationProblem adds the field list after instance.
-                        let body = format!(
-                            "{{\"type\":\"https://setjoin.com/errors/validation-failed\",\"title\":\"Validation Failed\",\"status\":422,\"detail\":\"unknown app; must be one of mail, calendar, contacts, tasks, chat, drive, meet\",\"instance\":{},\"invalid-params\":[{{\"field\":\"app\",\"message\":\"unknown app\"}}]}}\n",
-                            serde_json::to_string(&go_path).expect("path")
-                        );
-                        use http_body_util::BodyExt;
-                        *response.body_mut() = http_body_util::Full::new(bytes::Bytes::from(body))
-                            .map_err(|n| match n {})
-                            .boxed();
-                        return response;
                     }
-                    let Ok(body) = input::first::<input::Entitlement>(&mut r, usize::MAX).await
-                    else {
+                    let Ok(body) = input::first::<input::Entitlement>(&mut r, 1 << 20).await else {
                         return typed(
                             400,
                             "validation-failed",
@@ -640,17 +633,17 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                 }
                 Action::Sessions => {
                     let Some(user) = target(4) else {
-                        return bare(400, "bad id", &c, &id);
+                        return c.problem(400, "bad id", &id);
                     };
                     match setjoin_admin_identity::sessions(&factory, &admin_proof, scope, user)
                         .await
                     {
                         Ok(Some(body)) => reply(body),
-                        Ok(None) => bare(404, "not found", &c, &id),
-                        Err(_) => bare(500, "database error", &c, &id),
+                        Ok(None) => c.problem(404, "not found", &id),
+                        Err(_) => c.problem(500, "database error", &id),
                     }
                 }
-                _ => bare(404, "not found", &c, &id),
+                _ => c.problem(404, "not found", &id),
             }
         })
     }
@@ -658,9 +651,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
 
 /// Go sees the `/api`-stripped request path, decoded.
 fn segment_path(path: &str) -> String {
-    crate::guests_input::go_utf8(&crate::routes::unescape(
-        path.strip_prefix("/api").unwrap_or(path),
-    ))
+    setjoin_http_wire::query::path_text(path.strip_prefix("/api").unwrap_or(path))
 }
 
 fn code(error: &Rejection<setjoin_pg::StatementFailure>) -> Option<&str> {
@@ -670,60 +661,6 @@ fn code(error: &Rejection<setjoin_pg::StatementFailure>) -> Option<&str> {
     }
 }
 
-fn render(
-    status: u16,
-    body: String,
-    language: bool,
-    c: &RequestContext,
-    id: &str,
-) -> Response<Body> {
-    let code = hyper::StatusCode::from_u16(status).expect("status");
-    let encoded = setjoin_admin_identity::go_escape(&body) + "\n";
-    setjoin_http_wire::response::problem_response(
-        encoded,
-        code,
-        language.then_some("en"),
-        c.identity.proto,
-        id,
-    )
-}
-fn title(status: u16) -> &'static str {
-    crate::problem::title(status)
-}
-fn quote(text: &str) -> String {
-    serde_json::to_string(text).expect("string")
-}
-
-/// Go's `WriteProblemStatus`/`WriteError`: a minimal problem, empty instance, no language.
-fn bare(status: u16, detail: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    render(
-        status,
-        format!(
-            "{{\"type\":\"about:blank\",\"title\":{},\"status\":{status},\"detail\":{},\"instance\":\"\"}}",
-            quote(title(status)),
-            quote(detail)
-        ),
-        false,
-        c,
-        id,
-    )
-}
-/// Go's `WriteProblem` with a bare status and detail.
-fn problem(status: u16, detail: &str, path: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    render(
-        status,
-        format!(
-            "{{\"type\":\"about:blank\",\"title\":{},\"status\":{status},\"detail\":{},\"instance\":{}}}",
-            quote(title(status)),
-            quote(detail),
-            quote(path)
-        ),
-        true,
-        c,
-        id,
-    )
-}
-/// Go's `WriteProblem` with one of the `https://setjoin.com/errors/*` types.
 fn typed(
     status: u16,
     slug: &str,
@@ -733,16 +670,13 @@ fn typed(
     c: &RequestContext,
     id: &str,
 ) -> Response<Body> {
-    render(
-        status,
-        format!(
-            "{{\"type\":\"https://setjoin.com/errors/{slug}\",\"title\":{},\"status\":{status},\"detail\":{},\"instance\":{}}}",
-            quote(heading),
-            quote(detail),
-            quote(path)
-        ),
-        true,
-        c,
+    setjoin_http_wire::response::render_problem(
+        &crate::problem::Problem::new(status, detail)
+            .kind(&format!("https://setjoin.com/errors/{slug}"))
+            .title(heading)
+            .instance(path),
+        Some("en"),
+        c.identity.proto,
         id,
     )
 }
@@ -753,32 +687,6 @@ fn internal_problem(path: &str, c: &RequestContext, id: &str) -> Response<Body> 
         "Internal Server Error",
         "An unexpected error occurred. Please try again.",
         path,
-        c,
-        id,
-    )
-}
-/// Go's `reducererr.WriteClassified` for a known reducer code.
-fn reducer(
-    status: u16,
-    code: &str,
-    detail: &str,
-    remediation: &str,
-    path: &str,
-    c: &RequestContext,
-    id: &str,
-) -> Response<Body> {
-    render(
-        status,
-        format!(
-            "{{\"type\":\"https://setjoin.com/problems/reducer/{}\",\"title\":{},\"status\":{status},\"detail\":{},\"instance\":{},\"remediation\":{},\"code\":{},\"retryable\":false}}",
-            code.to_ascii_lowercase(),
-            quote(title(status)),
-            quote(detail),
-            quote(path),
-            quote(remediation),
-            quote(code)
-        ),
-        true,
         c,
         id,
     )

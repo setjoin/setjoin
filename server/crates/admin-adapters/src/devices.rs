@@ -4,11 +4,11 @@
 //! governed grants, then (MDM policy writes only) `requireOrgWideSurface`.
 //! Offline governance and user routes live in the sibling `offline` adapter (#312).
 use crate::admin_identity_input::query;
-use crate::mailboxes::{bare, parse_uuid, segment, segment_path, unknown_outcome};
+use crate::mailboxes::{parse_uuid, segment, segment_path, unknown_outcome};
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
-use setjoin_devices::gojson::{self, Kind, V};
+use setjoin_devices::input::{self, Kind, V};
 use setjoin_devices::{lockdown, mam, mdm};
 use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use std::sync::Arc;
@@ -154,7 +154,7 @@ async fn read_body(r: &mut Request<Body>, cap: usize) -> Option<Vec<u8>> {
 }
 
 fn json_string(text: &str) -> String {
-    setjoin_devices::go_escape(&serde_json::to_string(text).expect("string"))
+    serde_json::to_string(text).expect("string")
 }
 
 impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
@@ -189,12 +189,12 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
             };
             let Some(operation) = crate::jmap::random() else {
-                return bare(503, "service unavailable", &c, "");
+                return c.problem(503, "service unavailable", "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let client_ip = c.identity.client_ip.to_string();
             let Ok(user) = factory.mint_user_from_authorized(&auth, &client_ip).await else {
-                return bare(500, "database error", &c, &id);
+                return c.problem(500, "database error", &id);
             };
             let path = r.uri().path().to_owned();
             let go_path = segment_path(&path);
@@ -235,7 +235,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             };
             let scope = admin.enforced_domain_scope().unwrap_or(0);
             // `requireOrgWideSurface` guards the global policy writes only.
@@ -252,7 +252,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                 let _ =
                     setjoin_devices::console_denied(&factory, &user, &go_path, &detail, operation)
                         .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             }
             let head = r.method() == Method::HEAD;
             let reply = |status: u16, body: String| {
@@ -283,7 +283,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                 }
                 response
             };
-            let problem = |status: u16, detail: &str| bare(status, detail, &c, &id);
+            let problem = |status: u16, detail: &str| c.problem(status, detail, &id);
             match what {
                 Action::MamGroupDelete => {
                     let group = segment(&path, 6);
@@ -607,9 +607,8 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                         return problem(400, "invalid device_id");
                     };
                     let level = match read_body(&mut r, 16 << 20).await {
-                        Some(bytes) => gojson::first(&bytes)
+                        Some(bytes) => input::fields(&bytes, &[("level", Kind::Str)], &[])
                             .ok()
-                            .and_then(|v| gojson::fields(&v, &[("level", Kind::Str)], "", "").ok())
                             .map(|mut f| match f.remove(0) {
                                 Some(V::Str(s)) => s,
                                 _ => String::new(),
@@ -738,13 +737,11 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                 }
                 Action::PolicyReorder => {
                     let decoded = match read_body(&mut r, 16 << 20).await {
-                        Some(bytes) => {
-                            gojson::first(&bytes).and_then(|v| gojson::int_list(&v, "ids"))
-                        }
+                        Some(bytes) => input::ids(&bytes),
                         None => Err("http: request body too large".to_owned()),
                     };
                     let ids = match decoded {
-                        Ok(ids) => ids.unwrap_or_default(),
+                        Ok(ids) => ids,
                         Err(e) => return problem(400, &format!("invalid JSON: {e}")),
                     };
                     if ids.is_empty() {
@@ -797,9 +794,8 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                     };
                     // The body is optional: any decode error leaves the reason empty.
                     let reason = match read_body(&mut r, 1 << 16).await {
-                        Some(bytes) => gojson::first(&bytes)
+                        Some(bytes) => input::fields(&bytes, &[("reason", Kind::Str)], &[])
                             .ok()
-                            .and_then(|v| gojson::fields(&v, &[("reason", Kind::Str)], "", "").ok())
                             .and_then(|mut f| match f.remove(0) {
                                 Some(V::Str(s)) => Some(s),
                                 _ => None,

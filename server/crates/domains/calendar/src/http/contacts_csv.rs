@@ -200,8 +200,8 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+pub fn record_text(record: &Record) -> Result<Vec<String>, std::str::Utf8Error> {
+    record.iter().map(|f| std::str::from_utf8(f).map(str::to_owned)).collect()
 }
 
 /// Go's `csv.Writer.fieldNeedsQuotes` with comma `,`.
@@ -459,12 +459,10 @@ mod tests {
     fn all(text: &str) -> Result<Vec<Vec<String>>, String> {
         Reader::new(text.as_bytes())
             .read_all()
-            .map(|rows| {
-                rows.iter()
-                    .map(|r| r.iter().map(|f| super::text(f)).collect())
-                    .collect()
-            })
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?
+            .iter()
+            .map(|r| record_text(r).map_err(|e| e.to_string()))
+            .collect()
     }
 
     #[test]

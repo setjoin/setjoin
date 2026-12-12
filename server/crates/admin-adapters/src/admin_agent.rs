@@ -217,8 +217,8 @@ async fn read_optional_grant_revoke_reason(r: &mut Request<Body>) -> Result<Opti
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(None);
     }
-    let fixed = crate::guests_input::go_json_bytes(&bytes);
-    let parsed: AdminAgentGrantRevokeRequest = serde_json::from_slice(&fixed).map_err(|_| ())?;
+    let parsed: AdminAgentGrantRevokeRequest =
+        setjoin_http_wire::input::parse_json(&bytes).map_err(|_| ())?;
     Ok(parsed.reason)
 }
 

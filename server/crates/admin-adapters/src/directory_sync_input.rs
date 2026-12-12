@@ -1,61 +1,30 @@
-//! Go `json.NewDecoder(r.Body).Decode(&struct)` semantics for the F02 admin
-//! bodies: first value only, case-folded keys, null keeps zero values.
-use serde::de::{MapAccess, Visitor};
-use std::fmt;
+//! A complete request object with exact field names. Optional fields
+//! may be omitted and explicit null is valid only for nullable properties.
+pub use setjoin_http_wire::input::read_json_object as first;
 
-pub use crate::guests_input::fold;
-
-pub use setjoin_http_wire::input::read_first_json as first;
-
-macro_rules! body {
-    ($name:ident { $($field:ident : $ty:ty = $key:literal),+ $(,)? }) => {
-        #[derive(Default)]
-        pub struct $name { $(pub $field: $ty),+ }
-        impl<'de> serde::Deserialize<'de> for $name {
-            fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-                struct Fields;
-                impl<'de> Visitor<'de> for Fields {
-                    type Value = $name;
-                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        f.write_str("a JSON object")
-                    }
-                    fn visit_unit<E: serde::de::Error>(self) -> Result<$name, E> {
-                        Ok($name::default())
-                    }
-                    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<$name, M::Error> {
-                        let mut body = $name::default();
-                        while let Some(key) = map.next_key::<String>()? {
-                            match fold(&key).as_str() {
-                                $($key => {
-                                    if let Some(value) = map.next_value::<Option<$ty>>()? {
-                                        body.$field = value;
-                                    }
-                                })+
-                                _ => {
-                                    let _: serde::de::IgnoredAny = map.next_value()?;
-                                }
-                            }
-                        }
-                        Ok(body)
-                    }
-                }
-                decoder.deserialize_any(Fields)
-            }
-        }
-    };
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resolution {
+    pub resolution: String,
 }
-body!(Resolution {
-    resolution: String = "resolution"
-});
-body!(FieldPolicy {
-    user_id: i64 = "userid",
-    field: String = "field",
-    policy: String = "policy"
-});
-body!(Principal {
-    user_id: i64 = "userid",
-    krb5_principal: String = "krb5principal"
-});
+
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldPolicy {
+    #[serde(rename = "userId")]
+    pub user_id: i64,
+    pub field: String,
+    pub policy: String,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Principal {
+    #[serde(rename = "userId")]
+    pub user_id: i64,
+    #[serde(rename = "krb5Principal")]
+    pub krb5_principal: String,
+}
 
 /// `strconv.Atoi`/`ParseInt` with the error ignored: syntax errors give 0 and
 /// range errors saturate.

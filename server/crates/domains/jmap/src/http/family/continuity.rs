@@ -12,7 +12,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::args::{self, Kind};
 use super::seam::{resolve, write, write_sql, ContinuitySigner, Scope, Type};
-use super::{always, go_compact, go_map, Answer, Cx, Gate, Method, MethodError, Reply};
+use super::{always, compact_json, go_map, Answer, Cx, Gate, Method, MethodError, Reply};
 
 const CAPABILITY: &str = "urn:ietf:params:jmap:mail";
 
@@ -112,38 +112,7 @@ fn valid_identifier(value: &str, min: usize, max: usize) -> bool {
 }
 
 fn is_valid_uuid(value: &str) -> bool {
-    let s = match value.len() {
-        36 => value,
-        32 => return value.bytes().all(|b| b.is_ascii_hexdigit()),
-        45 => {
-            if value
-                .get(..9)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("urn:uuid:"))
-            {
-                &value[9..]
-            } else {
-                return false;
-            }
-        }
-        38 => match value
-            .strip_prefix('{')
-            .and_then(|rest| rest.strip_suffix('}'))
-        {
-            Some(rest) => rest,
-            None => return false,
-        },
-        _ => return false,
-    };
-    let bytes = s.as_bytes();
-    bytes.len() == 36
-        && bytes[8] == b'-'
-        && bytes[13] == b'-'
-        && bytes[18] == b'-'
-        && bytes[23] == b'-'
-        && bytes
-            .iter()
-            .enumerate()
-            .all(|(index, byte)| matches!(index, 8 | 13 | 18 | 23) || byte.is_ascii_hexdigit())
+    super::seam::parse_uuid(value).is_some()
 }
 
 fn validate_token_claims(claims: &TokenClaims) -> Option<Timestamp> {
@@ -403,7 +372,7 @@ fn present<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         response.insert("recoveryIntakeAllowed".to_owned(), Value::Bool(false));
         let serialized = serde_json::to_string(&response)
             .ok()
-            .and_then(|json| go_compact(&json))
+            .and_then(|json| compact_json(&json))
             .ok_or_else(|| MethodError::new("serverFail", "invalid continuity result"))?;
         Ok(Answer {
             name: "Continuity/present",

@@ -1051,8 +1051,8 @@ to the Rust auth owner with its method and query intact.
 
 `../../crates/domains/jmap/src/http/messages.rs` mounts `POST focus`, `GET|HEAD download`, `GET|HEAD attachments.zip` and
 `POST unsubscribe` under `/api/messages/{id}/` on `JmapCommands`, behind the same admission as undo/recall
-(unadmitted requests forward whole to Go, #331). Focus decodes its body like Go's `json.Decoder`
-(first value only, case-insensitive keys, `null` ignored). Download resolves the owned message, then
+(#331). Focus requires one complete object with an explicit `focused` boolean.
+Download resolves the owned message, then
 runs the native `/jmap/download` with only the Authorization header and answers `message/rfc822`
 (any non-200 inner status is Go's 404 `email not found`). `../../crates/domains/jmap/src/http/messages_zip.rs` streams the zip
 (`compliance_export::stream` framing, `async_zip`, one bounded S3 chunk at a time; a blob that cannot
@@ -1271,9 +1271,9 @@ and oracle cases/catalog entries live in `tests/jmap_family_373.rs` and
 `POST /jmap` and `/jmap/ws` share one native batch execution engine (`jmap/mod.rs`
 `execute_batch_verified`, `execute_batch`, `execute_call`):
 - **Auth-first HTTP:** `admit_http` (`deny::admit` + `deny::answer` + `SessionDenylist` checks) runs before buffering the body on `/jmap`, `/jmap/*` peripherals, `/api/messages/*/undo|recall`, and `/api/messages/*/{focus,download,attachments.zip,unsubscribe}`. Native refusals (`401`/`503`) answer directly without forwarding; only owner-deferred credential classes (`Basic`/`Negotiate`/guests/impersonation/no-mailbox/blocked) forward untouched. Verified callers buffer up to `JMAP_BODY_CAP` (10 MB; over-cap or unreadable streams return HTTP `400` `notJSON`, matching Go's `MaxBytesReader` + `json.NewDecoder` error), while Focus enforces `FOCUS_BODY_CAP` (64 KiB, returning `413` on overflow and `400` on invalid streams/JSON).
-- **Zero JMAP Go forwards (#356 Wave 3, #97):** Every registered JMAP call—including empty-`ids` `Email/recover`/`Email/purge`, `#`-result-referenced calls, Unicode case-folded or duplicate struct keys, `Continuity/*` without a loaded signer (`forbidden`), and `Request` frames on `/jmap/ws` (returning RFC 8887 `RequestError` with `status` 400/500 via `request_error_status`)—executes natively without `DeferToGo`, `preflight_batch`, `forward_unported`, `unported_push_target`, or raw WS `client_async`.
+- **Zero JMAP Go forwards (#356 Wave 3, #97):** Every registered JMAP call—including empty-`ids` `Email/recover`/`Email/purge`, `#`-result-referenced calls, `Continuity/*` without a loaded signer (`forbidden`), and `Request` frames on `/jmap/ws` (returning RFC 8887 `RequestError` with `status` 400/500 via `request_error_status`)—executes natively without `DeferToGo`, `preflight_batch`, `forward_unported`, `unported_push_target`, or raw WS `client_async`.
 - **Non-Family delegated accounts:** `jmap/account.rs` (`resolve_account`, shared by `family::seam::account::resolve`) re-reads the primary mailbox, queries `mailbox_delegates` under `exec.read_user_scoped(ActorId(user_id), ...)` (V090 FORCE-RLS), enforces `Gate` (`Personal` on `Identity/set`, `Read`/`Mutate`/`Submit` per method; `Identity/{get,changes}`, `Core/echo`, `Blob/*` keep primary-only `Gate::Personal` without `resolve_account`; `Email/recoveryReceipt` checks its toggle first), checks `mailbox_lifecycle_access_allowed`, and scopes domain calls by `target_auth`.
-- **Widened classifiers:** `struct_arguments` (exact or Unicode case-folded, unknown/non-ASCII keys ignored, last duplicate wins), `go_string`-escaped arbitrary `client_id`s, `raw_account_id` echoing, removed 256-item destroy/recover/purge caps, and shared HTTP/WS `createdIds` envelope collection (`reply::http_batch_response` always includes `methodResponses`). Tests: `tests/jmap_batch_delegate.rs`.
+- **Widened classifiers:** `struct_arguments` (exact names, unknown extensions ignored, duplicates rejected), JSON-encoded `client_id`s, `raw_account_id` echoing, removed 256-item destroy/recover/purge caps, and shared HTTP/WS `createdIds` envelope collection (`reply::http_batch_response` always includes `methodResponses`). Tests: `tests/jmap_batch_delegate.rs`.
 
 ## Native DAV and Drive Kerberos/SPNEGO (`Authorization: Negotiate`, #355b)
 

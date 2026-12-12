@@ -284,8 +284,7 @@ pub fn problem_language(headers: &hyper::HeaderMap) -> String {
 }
 
 pub fn decoded_api_path(raw_path: &str) -> String {
-    let decoded =
-        String::from_utf8_lossy(&setjoin_http_wire::query::unescape_percent(raw_path)).into_owned();
+    let decoded = setjoin_http_wire::query::path_text(raw_path);
     decoded.strip_prefix("/api").unwrap_or(&decoded).to_owned()
 }
 
@@ -404,10 +403,6 @@ pub fn api_mount_rejected(scheme: &'static str, id: String) -> Response<Body> {
     )
 }
 
-pub(crate) fn fold_upper(key: &str) -> String {
-    setjoin_http_wire::input::fold(key).to_ascii_uppercase()
-}
-
 pub(crate) struct Fields(pub(crate) Vec<(String, Box<serde_json::value::RawValue>)>);
 
 impl<'de> serde::Deserialize<'de> for Fields {
@@ -457,18 +452,13 @@ pub(crate) async fn read_body(r: &mut Request<Body>) -> Result<Vec<u8>, ReadErro
 }
 
 pub(crate) fn decode_fields(bytes: &[u8]) -> Result<Fields, ()> {
-    use serde::Deserialize;
-    let text = setjoin_http_wire::input::go_json_bytes(bytes);
-    let mut d = serde_json::Deserializer::from_slice(&text);
-    let fields = Fields::deserialize(&mut d).map_err(|_| ())?;
-    d.end().map_err(|_| ())?;
-    Ok(fields)
+    setjoin_http_wire::input::parse_json(bytes).map_err(|_| ())
 }
 
 pub(crate) fn text_field(fields: &Fields, key: &str) -> Result<String, ()> {
     let mut value = String::new();
     for (k, v) in &fields.0 {
-        if fold_upper(k) == key && v.get() != "null" {
+        if k == key && v.get() != "null" {
             value = serde_json::from_str(v.get()).map_err(|_| ())?;
         }
     }
@@ -478,7 +468,7 @@ pub(crate) fn text_field(fields: &Fields, key: &str) -> Result<String, ()> {
 pub(crate) fn number_field(fields: &Fields, key: &str) -> Result<i64, ()> {
     let mut value = 0;
     for (k, v) in &fields.0 {
-        if fold_upper(k) == key && v.get() != "null" {
+        if k == key && v.get() != "null" {
             value = serde_json::from_str(v.get()).map_err(|_| ())?;
         }
     }
@@ -491,7 +481,7 @@ pub(crate) fn optional_field<T: serde::de::DeserializeOwned>(
 ) -> Result<Option<T>, ()> {
     let mut value = None;
     for (k, v) in &fields.0 {
-        if fold_upper(k) == key {
+        if k == key {
             value = serde_json::from_str(v.get()).map_err(|_| ())?;
         }
     }
@@ -501,7 +491,7 @@ pub(crate) fn optional_field<T: serde::de::DeserializeOwned>(
 pub(crate) fn strings_field(fields: &Fields, key: &str) -> Result<Option<Vec<String>>, ()> {
     let mut value = None;
     for (k, v) in &fields.0 {
-        if fold_upper(k) == key {
+        if k == key {
             value = serde_json::from_str::<Option<Vec<Option<String>>>>(v.get())
                 .map_err(|_| ())?
                 .map(|v| v.into_iter().map(|s| s.unwrap_or_default()).collect());
@@ -513,7 +503,7 @@ pub(crate) fn strings_field(fields: &Fields, key: &str) -> Result<Option<Vec<Str
 pub(crate) fn bool_field(fields: &Fields, key: &str) -> Result<bool, ()> {
     let mut value = false;
     for (k, v) in &fields.0 {
-        if fold_upper(k) == key && v.get() != "null" {
+        if k == key && v.get() != "null" {
             value = serde_json::from_str(v.get()).map_err(|_| ())?;
         }
     }
@@ -569,12 +559,12 @@ fn new_meeting(fields: &Fields) -> Result<crate::NewMeeting, ()> {
         Ok(value)
     };
     Ok(crate::NewMeeting {
-        title: text_field(fields, "TITLE")?,
-        start: time("SCHEDULEDSTART")?,
-        end: time("SCHEDULEDEND")?,
-        chat_channel: optional_field(fields, "CHATCHANNELID")?,
-        calendar_event: optional_field(fields, "CALENDAREVENTID")?,
-        guest_allowed: optional_field(fields, "GUESTALLOWED")?,
+        title: text_field(fields, "title")?,
+        start: time("scheduledStart")?,
+        end: time("scheduledEnd")?,
+        chat_channel: optional_field(fields, "chatChannelId")?,
+        calendar_event: optional_field(fields, "calendarEventId")?,
+        guest_allowed: optional_field(fields, "guestAllowed")?,
     })
 }
 
@@ -586,7 +576,7 @@ fn read(
     language: &str,
 ) -> Response<Body> {
     match result {
-        Ok(raw) => match setjoin_http_wire::input::go_compact(&raw) {
+        Ok(raw) => match setjoin_http_wire::input::compact_json(&raw) {
             Some(body) => json_reply(200, body + "\n", scheme, id),
             None => problem(500, "request failed", path, scheme, id, language),
         },
@@ -779,7 +769,7 @@ impl Authed<'_> {
 
     /// A raw reducer JSON value in Go's compact form with a trailing newline.
     pub(crate) fn json(&self, status: u16, raw: &str) -> Response<Body> {
-        match setjoin_http_wire::input::go_compact(raw) {
+        match setjoin_http_wire::input::compact_json(raw) {
             Some(body) => json_reply(status, body + "\n", self.scheme, self.id.clone()),
             None => self.problem(500, "request failed"),
         }
@@ -830,7 +820,7 @@ impl Authed<'_> {
                 .map_err(|_| self.problem(400, "invalid meeting id"))
         };
         let compact = |raw: &str| {
-            setjoin_http_wire::input::go_compact(raw)
+            setjoin_http_wire::input::compact_json(raw)
                 .ok_or_else(|| self.problem(500, "request failed"))
         };
         match kind {
@@ -868,7 +858,7 @@ impl Authed<'_> {
             Kind::Kick => {
                 let meeting = meeting_id()?;
                 let fields = self.fields(r).await?;
-                let identity = text_field(&fields, "IDENTITY")
+                let identity = text_field(&fields, "identity")
                     .map_err(|()| self.problem(400, "invalid JSON"))?;
                 let room = self
                     .commit(crate::kick(factory, user, meeting, &identity, operation()?).await)?;
@@ -938,7 +928,7 @@ impl Authed<'_> {
                     .and_then(|v| v.parse::<i64>().ok())
                     .ok_or_else(|| self.problem(400, "invalid request id"))?;
                 let fields = self.fields(r).await?;
-                let action = text_field(&fields, "ACTION")
+                let action = text_field(&fields, "action")
                     .map_err(|()| self.problem(400, "invalid JSON"))?;
                 match action.as_str() {
                     "admit" => {
@@ -963,9 +953,9 @@ impl Authed<'_> {
                 let meeting = meeting_id()?;
                 let fields = self.fields(r).await?;
                 let invalid = |()| self.problem(400, "invalid JSON");
-                let count = number_field(&fields, "COUNT").map_err(invalid)?;
-                let titles = strings_field(&fields, "TITLES").map_err(invalid)?;
-                let auto = bool_field(&fields, "AUTOASSIGN").map_err(invalid)?;
+                let count = number_field(&fields, "count").map_err(invalid)?;
+                let titles = strings_field(&fields, "titles").map_err(invalid)?;
+                let auto = bool_field(&fields, "autoAssign").map_err(invalid)?;
                 let out = self.commit(
                     crate::breakout_open(
                         factory,
@@ -1000,8 +990,8 @@ impl Authed<'_> {
                 let meeting = meeting_id()?;
                 let fields = self.fields(r).await?;
                 let invalid = |()| self.problem(400, "invalid JSON");
-                let target = number_field(&fields, "TARGETUSERID").map_err(invalid)?;
-                let breakout = optional_field::<i64>(&fields, "BREAKOUTID").map_err(invalid)?;
+                let target = number_field(&fields, "targetUserId").map_err(invalid)?;
+                let breakout = optional_field::<i64>(&fields, "breakoutId").map_err(invalid)?;
                 let room = self.commit(
                     crate::breakout_assign(factory, user, meeting, target, breakout, operation()?)
                         .await,
@@ -1043,7 +1033,7 @@ impl Authed<'_> {
             Kind::BreakoutJoin => {
                 let meeting = meeting_id()?;
                 let fields = self.fields(r).await?;
-                let breakout = optional_field::<i64>(&fields, "BREAKOUTID")
+                let breakout = optional_field::<i64>(&fields, "breakoutId")
                     .map_err(|()| self.problem(400, "invalid JSON"))?;
                 let spec = self.commit(
                     crate::breakout_join(factory, user, meeting, breakout, operation()?).await,
@@ -1087,10 +1077,7 @@ async fn handle_authed(
     path: &str,
 ) -> Response<Body> {
     let segments: Vec<&str> = r.uri().path().split('/').collect();
-    let unescaped = |i: usize| {
-        String::from_utf8_lossy(&setjoin_http_wire::query::unescape_percent(segments[i]))
-            .into_owned()
-    };
+    let unescaped = |i: usize| setjoin_http_wire::query::path_text(segments[i]);
     match kind {
         Kind::List => read(crate::list(factory, user).await, path, scheme, id, language),
         Kind::BySlug => read(
@@ -1125,7 +1112,7 @@ async fn handle_authed(
             };
             match crate::create(factory, user, &meeting, operation).await {
                 setjoin_pg::CommandOutcome::Committed(raw) => {
-                    match setjoin_http_wire::input::go_compact(&raw) {
+                    match setjoin_http_wire::input::compact_json(&raw) {
                         Some(body) => json_reply(201, body + "\n", scheme, id),
                         None => problem(500, "request failed", path, scheme, id, language),
                     }
@@ -1182,15 +1169,15 @@ async fn handle_authed(
                 return problem(500, "request failed", path, scheme, id, language);
             };
             let result = match kind {
-                Kind::Lock => match bool_field(&fields, "LOCKED") {
+                Kind::Lock => match bool_field(&fields, "locked") {
                     Ok(v) => crate::lock(factory, user, meeting, v, operation).await,
                     Err(()) => return problem(400, "invalid JSON", path, scheme, id, language),
                 },
-                Kind::Settings => match bool_field(&fields, "GUESTALLOWED") {
+                Kind::Settings => match bool_field(&fields, "guestAllowed") {
                     Ok(v) => crate::set_guest_allowed(factory, user, meeting, v, operation).await,
                     Err(()) => return problem(400, "invalid JSON", path, scheme, id, language),
                 },
-                _ => match (text_field(&fields, "IDENTITY"), text_field(&fields, "ROLE")) {
+                _ => match (text_field(&fields, "identity"), text_field(&fields, "role")) {
                     (Ok(identity), Ok(role)) => {
                         crate::set_role(factory, user, meeting, &identity, &role, operation).await
                     }
@@ -1345,9 +1332,7 @@ pub async fn handle_public(
         .uri()
         .path()
         .split('/')
-        .map(|s| {
-            String::from_utf8_lossy(&setjoin_http_wire::query::unescape_percent(s)).into_owned()
-        })
+        .map(|s| setjoin_http_wire::query::path_text(s))
         .collect();
     let slug = segments[4].clone();
     if kind == Kind::PublicCreate {
@@ -1355,31 +1340,14 @@ pub async fn handle_public(
             Ok(true) => {}
             Ok(false) | Err(_) => return plain(404, "not found", scheme, id),
         }
-        // Go's MaxBytesReader(4 KiB) plus a one-value Decoder: the first JSON
-        // value must complete inside the cap; anything after it is ignored.
-        let mut raw = Vec::new();
-        {
-            use http_body_util::BodyExt;
-            while raw.len() < 4096 {
-                match r.body_mut().frame().await {
-                    Some(Ok(frame)) => {
-                        if let Some(data) = frame.data_ref() {
-                            raw.extend_from_slice(data);
-                        }
-                    }
-                    Some(Err(_)) => return plain(400, "invalid JSON", scheme, id),
-                    None => break,
-                }
-            }
-        }
-        raw.truncate(4096);
-        let Ok(name) =
-            first_value_fields(&raw).and_then(|fields| text_field(&fields, "DISPLAYNAME"))
+        let Ok(name) = setjoin_http_wire::input::read_json_body::<Fields>(&mut r, 4096)
+            .await
+            .and_then(|fields| text_field(&fields, "displayName"))
         else {
             return plain(400, "invalid JSON", scheme, id);
         };
         return match exec.public_lobby_create(&slug, &name).await {
-            Ok(out) => match setjoin_http_wire::input::go_compact(&out) {
+            Ok(out) => match setjoin_http_wire::input::compact_json(&out) {
                 Some(body) => json_reply(201, body + "\n", scheme, id),
                 None => problem(500, "request failed", &path, scheme, id, language),
             },
@@ -1403,14 +1371,6 @@ pub async fn handle_public(
         Ok(body) => json_reply(200, body, scheme, id),
         Err(()) => plain(500, "internal error", scheme, id),
     }
-}
-
-/// `json.NewDecoder(r).Decode(&struct)`: only the first value, no trailing check.
-fn first_value_fields(bytes: &[u8]) -> Result<Fields, ()> {
-    use serde::Deserialize;
-    let text = setjoin_http_wire::input::go_json_bytes(bytes);
-    let mut d = serde_json::Deserializer::from_slice(&text);
-    Fields::deserialize(&mut d).map_err(|_| ())
 }
 
 /// Go's `stripAndMintPoll`: pass every reducer key through, except the grant,
@@ -1440,7 +1400,10 @@ pub(crate) fn strip_and_mint(
     }
     let mut merged: BTreeMap<String, String> = BTreeMap::new();
     for (k, v) in fields {
-        merged.insert(k, setjoin_http_wire::input::go_compact(v.get()).ok_or(())?);
+        merged.insert(
+            k,
+            setjoin_http_wire::input::compact_json(v.get()).ok_or(())?,
+        );
     }
     for (k, v) in extra {
         merged.insert(k.into(), v);

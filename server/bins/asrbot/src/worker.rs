@@ -4,7 +4,6 @@
 //! seams so it is testable with no LiveKit, FunASR or libopus.
 
 use crate::funasr::{FunResult, Recognizer, StreamHandle};
-use crate::gojson;
 use crate::log::{self, s};
 use crate::opus;
 use crate::vad::{self, TrackArbiter};
@@ -311,9 +310,9 @@ async fn read_results(
 pub fn cc_payload(sid: &str, identity: &str, text: &str, is_final: bool) -> String {
     format!(
         "{{\"t\":\"cc\",\"sid\":{},\"p\":{},\"text\":{},\"final\":{}}}",
-        gojson::encode_string(sid),
-        gojson::encode_string(identity),
-        gojson::encode_string(text),
+        setjoin_http_wire::json_string(sid),
+        setjoin_http_wire::json_string(identity),
+        setjoin_http_wire::json_string(text),
         is_final
     )
 }

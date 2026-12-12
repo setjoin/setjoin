@@ -121,8 +121,8 @@ The gateway installs one intercept in `crates/admin-adapters/src/platform_terms.
   `rust_platform_tou.pg`). A database error (duplicate name/version/lang, an `int4`
   overflowing `version`, a NUL byte) is Go's 500 `request failed`; a missing id is 404
   `terms_of_use not found` with nothing written.
-- Bodies decode like `json.Decoder.Decode` (case-folded keys, `null` keeps the zero value,
-  only integer versions, first value only, 1 MiB cap). `created_at` renders as Postgres'
+- Terms bodies require one UTF-8 object within 1 MiB. Match field names exactly,
+  reject duplicates and require integer versions. `created_at` renders as Postgres'
   `created_at::text`. The oracle pins the next generated id at 9200 and seeds 9101+.
 
 ### Groups added by #443 (all 27 system-features routes are ON)
@@ -159,7 +159,7 @@ another admin's subscription is a 404). Non-numeric `{id}` segments on deliverie
 return 400 `invalid webhook id` (#240). Responses use Go's struct order and
 `omitempty` rules (`userId`, `responseCode`, `latencyMs`; `errorMessage` only when non-NULL);
 `eventTypes` decodes like `json.Unmarshal` into `[]string` (non-string elements become `""`,
-anything but an array `null`). Create validates in Go's order, decodes with case-folded keys,
+anything but an array `null`). Create matches exact keys,
 and enforces SSRF/scheme URL validation (400 `invalid webhook url` for non-http(s), loopback,
 private, metadata, or `localhost` targets, #240).
 
@@ -232,8 +232,7 @@ org-wide-only, so a domain-scoped admin passes the gate and the reducers refuse 
   `reducererr.WriteClassified`; any other fault is the fixed 500. `requireReason` reads
   `audit_policy.reason_required_areas` for `system` and writes the durable
   `sensitive_action.reason_missing` row before its 400. The body decoder mirrors
-  `decodeUpgradeJSON` (64 KiB, one object, case-folded strict fields, RFC 3339 times,
-  Go `uuid.Parse` forms). `preview` success is recorded with a seeded release; challenge and
+  one object up to 64 KiB with exact fields, RFC 3339 times and strict UUIDs. `preview` success is recorded with a seeded release; challenge and
   intent success need the preview digest of a live run and are recorded only as the reducer's
   refusals (no signed catalog is seeded). `challenges/complete` ports Go's
   `VerifyFreshAAL2` over the verified token (`acr` aal2, `jti`, `iat` within 5 min, `mfa`
@@ -252,7 +251,7 @@ queue reads and the storage reads, `requireQueueWrite` for the journal retry,
 
 - `jobs`: summary and list call the F3 reducers (`get_queue_summary`, `list_queue`) on the
   worker executor (cross-tenant by design). List items are the reducer's jsonb text,
-  compacted and HTML-escaped as `json.Marshal` renders a `RawMessage`; `limit` and
+  compacted without rewriting strings. `limit` and
   `offset` follow `ParseLimitOffset(50, 200)`. Journal retry is one receipted
   `repend_dead_journal_row` call (0 rows is 404). Bulk-role detail writes `row_to_json`
   bytes verbatim. Bulk-role retry is Go's `UPDATE .. WHERE id AND status='error'` plus the
@@ -345,10 +344,9 @@ limit, scoped denial, populated filtering and status mutant). These adapters are
 `platform_qualification` HTTP floors. All 35 updates-deploy registrations are ON.
 
 The native read adapter also serves continuity signals and incident artifacts using their
-worker-only reducers. The read oracle has ten tests, including the three floor cases and
-status mutants for every read, missing incidents, and Go's compact/URN/wrapped UUID aliases
-plus nil rejection. Identifier parsing is shared through `contracts::ids::go_uuid`; no
-family crate supplies this helper. All updates-deploy requests use native Rust adapters.
+worker-only reducers. Validate identifiers with `contracts::ids::parse_uuid` and
+reject nil where required. Arbitrary wrapper bytes are invalid.
+All updates-deploy requests use native Rust adapters.
 
 
 Approval and closure are native writes through the same adapter. Go's reason-policy
@@ -460,13 +458,12 @@ repeated mutators. Replays check responses and native metrics.
 Each route also has a changed-status mutant; recovery open/close/accept plant real
 notification suppression and prove that the immutable effect oracle rejects it.
 
-Deployment JSON consumes Go's first value and preserves existing struct fields when a
-repeated `nodes` array omits them or supplies null. The duplicate-array recording checks
-both the public node projection and the resulting SSH commands and failed-step row.
-SSH output and failed-step/log strings retain raw bytes through structural redaction,
-exact-secret replacement and Go's 4096-byte retention limit. Status JSON uses Go's
-per-invalid-byte `\ufffd` escapes; the one-statement upsert binds bytes and validates them
-with PostgreSQL `convert_from(..., 'UTF8')`, preserving Go's rejection of invalid text.
+Deployment requests must be one UTF-8 object within 1 MiB, with exactly
+three named node objects. Reject duplicate fields, positional arrays and
+unknown properties before changing wizard state. Check verification output
+as UTF-8. Redact diagnostics before projection. Withhold malformed text in
+full and serialize status with ordinary JSON. Signed release bytes keep their
+own format.
 The RSA peer case authenticates only the public half of the checked-in 2048-bit
 `tests/conformance/platform/ssh/client-rsa.pem` test key, generated with OpenSSL. It runs
 all seven stages through Go and Rust; production RSA private operations stay in OpenSSL.

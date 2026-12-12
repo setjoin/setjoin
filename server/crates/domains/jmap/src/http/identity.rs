@@ -1,4 +1,4 @@
-use super::envelope::{go_i64_field, go_string_array_field, go_string_field, struct_arguments};
+use super::envelope::{i64_field, string_array_field, string_field, struct_arguments};
 use super::reply;
 use serde_json::{json, Value};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
@@ -60,20 +60,20 @@ pub fn classify_call(method: &str, raw_args: &str, _client_id: &str) -> Option<R
         let fields = struct_arguments(raw_args, &["accountId", "sinceState", "maxChanges"])?;
         let raw_account_id = match fields.get("accountId") {
             None => String::new(),
-            Some(raw) => match go_string_field(raw.get()) {
+            Some(raw) => match string_field(raw.get()) {
                 Ok(opt) => opt.unwrap_or_default(),
                 Err(msg) => return invalid(msg),
             },
         };
         let since = match fields.get("sinceState") {
             None => String::new(),
-            Some(raw) => match go_string_field(raw.get()) {
+            Some(raw) => match string_field(raw.get()) {
                 Ok(opt) => opt.unwrap_or_default(),
                 Err(msg) => return invalid(msg),
             },
         };
         if let Some(raw) = fields.get("maxChanges") {
-            if let Err(msg) = go_i64_field(raw.get()) {
+            if let Err(msg) = i64_field(raw.get()) {
                 return invalid(msg);
             }
         }
@@ -86,21 +86,21 @@ pub fn classify_call(method: &str, raw_args: &str, _client_id: &str) -> Option<R
         let fields = struct_arguments(raw_args, &["accountId", "ids", "properties"])?;
         let raw_account_id = match fields.get("accountId") {
             None => String::new(),
-            Some(raw) => match go_string_field(raw.get()) {
+            Some(raw) => match string_field(raw.get()) {
                 Ok(opt) => opt.unwrap_or_default(),
                 Err(msg) => return invalid(msg),
             },
         };
         let ids = match fields.get("ids") {
             None => None,
-            Some(raw) => match go_string_array_field(raw.get()) {
+            Some(raw) => match string_array_field(raw.get()) {
                 Ok(opt) => opt,
                 Err(msg) => return invalid(msg),
             },
         };
         let properties = match fields.get("properties") {
             None => None,
-            Some(raw) => match go_string_array_field(raw.get()) {
+            Some(raw) => match string_array_field(raw.get()) {
                 Ok(opt) => opt,
                 Err(msg) => return invalid(msg),
             },
@@ -143,7 +143,18 @@ pub async fn response_call(
             json!({"created":[],"destroyed":[],"hasMoreChanges":false,"newState":state,"oldState":since,"updated":updated})
         }
         Args::Get { ids, properties } => {
-            let primary = crate::identity::primary(tx_factory, user).await;
+            let unavailable = || {
+                (
+                    "error",
+                    reply::jmap_error_json("serverFail", 500, "identity unavailable"),
+                )
+            };
+            let Some(state_str) = state else {
+                return unavailable();
+            };
+            let Ok(primary) = crate::identity::primary(tx_factory, user).await else {
+                return unavailable();
+            };
             let mut p = json!({"id":format!("i{uid}"),"name":primary.name,"email":primary.email,"isDefault":true,"mayDelete":false});
             for (name, value) in [
                 ("givenName", primary.given),
@@ -172,6 +183,9 @@ pub async fn response_call(
                     false,
                 ),
             ] {
+                let Ok(entries) = entries else {
+                    return unavailable();
+                };
                 for a in entries {
                     let mut row = json!({"id":format!("{prefix}{}",a.id),"name":a.name,"email":a.email,"isDefault":false,"mayDelete":delete});
                     for (name, value) in [("signature", a.signature), ("replyTo", a.reply)] {
@@ -207,7 +221,6 @@ pub async fn response_call(
                     }
                 }
             }
-            let state_str = state.unwrap_or_else(|| "unavailable".into());
             match not_found {
                 Some(nf) => json!({"list":list,"notFound":nf,"state":state_str}),
                 None => json!({"list":list,"state":state_str}),

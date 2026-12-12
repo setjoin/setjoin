@@ -224,8 +224,7 @@ bit for bit: the raw JSON text (a number, or a string holding a valid JSON
 number) is parsed like `strconv.ParseFloat`, split with `math.Modf`, converted
 with amd64 `int64()` semantics (out of range is `i64::MIN`), normalised by
 `time.Unix` and truncated to seconds; `expired`/`not_yet_valid` compare the
-wrapped internal seconds as the validator does. Claim keys fold case like
-encoding/json (`EXP` fills `exp`; every match decodes in order, last wins).
+wrapped internal seconds as the validator does. Reject repeated claim names and alternate spellings of `exp`, `nbf` and `iat` before projecting the signed dates.
 `normalize_token_claims` is the one public entry for every first-party verifier
 (including push, #356a).
 `go_url::mailserver_handler_path(method, raw)` derives the `r.URL.Path` a

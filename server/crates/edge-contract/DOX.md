@@ -30,3 +30,10 @@ Edge-only plain `serde` DTOs generated from `contracts/edge/openapi/edge.v1.yaml
 - `bash scripts/guards/check-edge-contract-ratchet.sh`
 - `bash scripts/guards/check-openapi-proc-macro-ban.sh`
 - `python3 scripts/guards/check-rust-family-isolation.py`
+
+## HTTP errors and path bytes (#760)
+
+The generated `ProblemDetails` type is the schema for the [HTTP problem
+builder](../http-wire/DOX.md#errors-and-json-output). `routes::unescape_percent`
+decodes path bytes without interpreting plus signs as spaces. The wire layer
+validates text and reuses this decoder. Routing stays independent of Hyper.

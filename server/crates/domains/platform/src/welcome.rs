@@ -56,11 +56,11 @@ pub fn marshal(config: &Config) -> String {
                 .join(",")
         ),
     };
-    super::go_escape(&format!(
+    format!(
         "{{\"enabled\":{},\"default_locale\":{},\"locales\":{locales}}}",
         config.enabled,
         s(&config.default_locale)
-    ))
+    )
 }
 
 pub enum Read {

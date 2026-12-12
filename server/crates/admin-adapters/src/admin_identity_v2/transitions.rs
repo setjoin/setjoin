@@ -5,8 +5,8 @@
 //! and answers Go's bare problems or `writeIdentityRawJSON` documents.
 #![allow(clippy::result_large_err)]
 use super::{
-    bare, body_refusal, header_text, mutation_key, raw_json, raw_json_as, read_body,
-    reason_matches, refusal, rejection, segment, unknown_outcome,
+    body_refusal, header_text, mutation_key, raw_json, raw_json_as, read_body, reason_matches,
+    refusal, rejection, segment, unknown_outcome,
 };
 use crate::{Body, RequestContext};
 use hyper::{Request, Response};
@@ -84,13 +84,7 @@ async fn list(r: Request<Body>, call: &Call<'_>) -> Response<Body> {
     )
     .await
     {
-        Ok(body) => raw_json(
-            setjoin_admin_identity::go_escape(&body),
-            r.method(),
-            r.headers().get("if-none-match"),
-            c,
-            id,
-        ),
+        Ok(body) => raw_json(body, r.method(), r.headers().get("if-none-match"), c, id),
         Err(e) => refusal(e, call.go_path, c, id),
     }
 }
@@ -129,18 +123,18 @@ fn read_failure(
 ) -> Response<Body> {
     match ops::classify(&f) {
         Some(e) => refusal(e, call.go_path, call.c, call.id),
-        None => bare(500, fallback, call.c, call.id),
+        None => call.c.problem(500, fallback, call.id),
     }
 }
 
 async fn read(r: &Request<Body>, call: &Call<'_>) -> Response<Body> {
     let Call { c, id, .. } = call;
     let Some(transition) = uuid(&segment(call.path, 6)) else {
-        return bare(400, "invalid transition id", c, id);
+        return c.problem(400, "invalid transition id", id);
     };
     match tr::reachable(call.factory, call.admin, call.actor.user_id(), &transition).await {
-        Err(e) => return bare(500, &e.detail, c, id),
-        Ok(false) => return bare(404, "identity transition not found", c, id),
+        Err(e) => return c.problem(500, &e.detail, id),
+        Ok(false) => return c.problem(404, "identity transition not found", id),
         Ok(true) => {}
     }
     let raw = match tr::read(call.factory, call.admin, call.actor.user_id(), &transition).await {
@@ -149,7 +143,7 @@ async fn read(r: &Request<Body>, call: &Call<'_>) -> Response<Body> {
     };
     let generation = match generation_of(raw.as_deref().unwrap_or("")) {
         Ok(g) => g,
-        Err(detail) => return bare(500, detail, c, id),
+        Err(detail) => return c.problem(500, detail, id),
     };
     raw_json_as(
         raw.unwrap_or_default(),
@@ -165,13 +159,13 @@ async fn read(r: &Request<Body>, call: &Call<'_>) -> Response<Body> {
 async fn report(r: &Request<Body>, call: &Call<'_>) -> Response<Body> {
     let Call { c, id, .. } = call;
     let Some(transition) = uuid(&segment(call.path, 6)) else {
-        return bare(400, "invalid transition id", c, id);
+        return c.problem(400, "invalid transition id", id);
     };
     let (raw, etag) =
         match tr::report(call.factory, call.admin, call.actor.user_id(), &transition).await {
             Ok(Some(pair)) => pair,
-            Ok(None) => return bare(404, "identity transition not found", c, id),
-            Err(e) => return bare(500, &e.detail, c, id),
+            Ok(None) => return c.problem(404, "identity transition not found", id),
+            Err(e) => return c.problem(500, &e.detail, id),
         };
     let mut response = raw_json_as(
         raw,
@@ -201,7 +195,7 @@ async fn decode(
     call: &Call<'_>,
 ) -> Result<Members, Response<Body>> {
     let Some(bytes) = read_body(r).await else {
-        return Err(bare(400, detail, call.c, call.id));
+        return Err(call.c.problem(400, detail, call.id));
     };
     wr::strict_object(&bytes, names).map_err(|e| body_refusal(e, detail, call.c, call.id))
 }
@@ -212,11 +206,11 @@ fn text(
     detail: &str,
     call: &Call<'_>,
 ) -> Result<String, Response<Body>> {
-    wr::text(members, name).map_err(|_| bare(400, detail, call.c, call.id))
+    wr::text(members, name).map_err(|_| call.c.problem(400, detail, call.id))
 }
 
 fn fail(status: u16, detail: &str, call: &Call<'_>) -> Response<Body> {
-    bare(status, detail, call.c, call.id)
+    call.c.problem(status, detail, call.id)
 }
 
 /// `identityTransitionDigestFence`.
@@ -275,7 +269,7 @@ fn outcome(
     let Call { c, id, .. } = call;
     match done {
         CommandOutcome::Committed(v) if v.status == 404 => {
-            bare(404, "identity transition not found", c, id)
+            c.problem(404, "identity transition not found", id)
         }
         CommandOutcome::Committed(v) => {
             let raw = v.body.unwrap_or_default();
@@ -283,7 +277,7 @@ fn outcome(
                 Some(digest) => digest,
                 None => match generation_of(&raw) {
                     Ok(g) => g,
-                    Err(detail) => return bare(500, detail, c, id),
+                    Err(detail) => return c.problem(500, detail, id),
                 },
             };
             raw_json_as(

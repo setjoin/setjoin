@@ -381,9 +381,9 @@ impl Authed<'_> {
                 let id = self.id_of(meeting, "meeting")?;
                 let fields = self.fields(r).await?;
                 let invalid = |()| self.problem(400, "invalid JSON");
-                let node = number_field(&fields, "NODEID").map_err(invalid)?;
-                let version = number_field(&fields, "VERSIONID").map_err(invalid)?;
-                let digest = text_field(&fields, "MANIFESTDIGEST").map_err(invalid)?;
+                let node = number_field(&fields, "nodeId").map_err(invalid)?;
+                let version = number_field(&fields, "versionId").map_err(invalid)?;
+                let digest = text_field(&fields, "manifestDigest").map_err(invalid)?;
                 let created = self.commit(
                     crate::presentation_prepare(
                         factory,
@@ -469,7 +469,7 @@ impl Authed<'_> {
         let (outcome, frame_kind, payload): (_, &str, fn(&Fact) -> Option<String>) = match kind {
             Kind::Ready => {
                 let digest =
-                    optional_field::<String>(&fields, "MANIFESTDIGEST").map_err(invalid)?;
+                    optional_field::<String>(&fields, "manifestDigest").map_err(invalid)?;
                 (
                     crate::presentation_ready(factory, user, id, pid, digest.as_deref(), op).await,
                     "ready",
@@ -477,7 +477,7 @@ impl Authed<'_> {
                 )
             }
             Kind::PresStart => {
-                let gen = optional_field::<i64>(&fields, "PRESENTERGENERATION").map_err(invalid)?;
+                let gen = optional_field::<i64>(&fields, "presenterGeneration").map_err(invalid)?;
                 (
                     crate::presentation_start(factory, user, id, pid, gen, op).await,
                     "start",
@@ -485,9 +485,9 @@ impl Authed<'_> {
                 )
             }
             Kind::Page => {
-                let gen = optional_field::<i64>(&fields, "PRESENTERGENERATION").map_err(invalid)?;
-                let seq = optional_field::<i64>(&fields, "CHECKPOINTSEQ").map_err(invalid)?;
-                let page = optional_field::<i64>(&fields, "PAGEINDEX").map_err(invalid)?;
+                let gen = optional_field::<i64>(&fields, "presenterGeneration").map_err(invalid)?;
+                let seq = optional_field::<i64>(&fields, "checkpointSeq").map_err(invalid)?;
+                let page = optional_field::<i64>(&fields, "pageIndex").map_err(invalid)?;
                 let (Some(gen), Some(seq), Some(page)) = (gen, seq, page) else {
                     return Err(required(
                         "presenterGeneration, checkpointSeq and pageIndex are required",
@@ -508,9 +508,9 @@ impl Authed<'_> {
                 )
             }
             Kind::Presenter => {
-                let target = number_field(&fields, "TARGETPARTICIPANTID").map_err(invalid)?;
-                let takeover = bool_field(&fields, "TAKEOVER").map_err(invalid)?;
-                let gen = optional_field::<i64>(&fields, "PRESENTERGENERATION").map_err(invalid)?;
+                let target = number_field(&fields, "targetParticipantId").map_err(invalid)?;
+                let takeover = bool_field(&fields, "takeover").map_err(invalid)?;
+                let gen = optional_field::<i64>(&fields, "presenterGeneration").map_err(invalid)?;
                 (
                     crate::presentation_presenter(
                         factory, user, id, pid, target, takeover, gen, op,
@@ -525,11 +525,11 @@ impl Authed<'_> {
                 )
             }
             Kind::Source => {
-                let node = number_field(&fields, "NODEID").map_err(invalid)?;
-                let version = number_field(&fields, "VERSIONID").map_err(invalid)?;
-                let digest = text_field(&fields, "MANIFESTDIGEST").map_err(invalid)?;
-                let gen = optional_field::<i64>(&fields, "PRESENTERGENERATION").map_err(invalid)?;
-                let seq = optional_field::<i64>(&fields, "CHECKPOINTSEQ").map_err(invalid)?;
+                let node = number_field(&fields, "nodeId").map_err(invalid)?;
+                let version = number_field(&fields, "versionId").map_err(invalid)?;
+                let digest = text_field(&fields, "manifestDigest").map_err(invalid)?;
+                let gen = optional_field::<i64>(&fields, "presenterGeneration").map_err(invalid)?;
+                let seq = optional_field::<i64>(&fields, "checkpointSeq").map_err(invalid)?;
                 (
                     crate::presentation_source(
                         factory, user, id, pid, node, version, &digest, gen, seq, op,
@@ -545,8 +545,8 @@ impl Authed<'_> {
                 )
             }
             Kind::Degrade => {
-                let gen = optional_field::<i64>(&fields, "PRESENTERGENERATION").map_err(invalid)?;
-                let reason = optional_field::<String>(&fields, "REASON").map_err(invalid)?;
+                let gen = optional_field::<i64>(&fields, "presenterGeneration").map_err(invalid)?;
+                let reason = optional_field::<String>(&fields, "reason").map_err(invalid)?;
                 (
                     crate::presentation_degrade(factory, user, id, pid, gen, reason.as_deref(), op)
                         .await,
@@ -555,7 +555,7 @@ impl Authed<'_> {
                 )
             }
             Kind::Recover => {
-                let gen = optional_field::<i64>(&fields, "PRESENTERGENERATION").map_err(invalid)?;
+                let gen = optional_field::<i64>(&fields, "presenterGeneration").map_err(invalid)?;
                 (
                     crate::presentation_recover(factory, user, id, pid, gen, op).await,
                     "fallback.changed",
@@ -563,7 +563,7 @@ impl Authed<'_> {
                 )
             }
             Kind::PresEnd => {
-                let gen = optional_field::<i64>(&fields, "PRESENTERGENERATION").map_err(invalid)?;
+                let gen = optional_field::<i64>(&fields, "presenterGeneration").map_err(invalid)?;
                 (
                     crate::presentation_end(factory, user, id, pid, gen, op).await,
                     "end",
@@ -571,7 +571,7 @@ impl Authed<'_> {
                 )
             }
             Kind::Revoke => {
-                let reason = optional_field::<String>(&fields, "REASON").map_err(invalid)?;
+                let reason = optional_field::<String>(&fields, "reason").map_err(invalid)?;
                 (
                     crate::presentation_revoke(factory, user, id, pid, reason.as_deref(), op).await,
                     "end",
@@ -618,10 +618,10 @@ impl Authed<'_> {
         op: [u8; 16],
     ) -> Result<Response<Body>, Response<Body>> {
         let invalid = |()| self.problem(400, "invalid JSON");
-        let gen = optional_field::<i64>(fields, "PRESENTERGENERATION").map_err(invalid)?;
-        let seq = optional_field::<i64>(fields, "CHECKPOINTSEQ").map_err(invalid)?;
-        let clear = bool_field(fields, "CLEAR").map_err(invalid)?;
-        let snapshot = optional_field::<String>(fields, "SNAPSHOT").map_err(invalid)?;
+        let gen = optional_field::<i64>(fields, "presenterGeneration").map_err(invalid)?;
+        let seq = optional_field::<i64>(fields, "checkpointSeq").map_err(invalid)?;
+        let clear = bool_field(fields, "clear").map_err(invalid)?;
+        let snapshot = optional_field::<String>(fields, "snapshot").map_err(invalid)?;
         let (Some(gen), Some(seq)) = (gen, seq) else {
             return Err(self.problem(400, "presenterGeneration and checkpointSeq are required"));
         };

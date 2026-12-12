@@ -1,12 +1,12 @@
 //! Per-command reducer authority. Every publishing statement rechecks the
 //! verified actor's current collection owner. Recurrence calls stay independent
 //! best-effort transactions, as Go does; uncertain commits never claim success.
+use setjoin_http_wire::response::status_problem;
 use super::super::{random_operation, Body, RequestContext};
 use super::{read_body, reply, MOUNT};
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
-use setjoin_http_wire::go_utf8;
 use setjoin_http_wire::problem::Problem;
 use setjoin_http_wire::response::request_id;
 use setjoin_pg::CommandOutcome;
@@ -73,7 +73,10 @@ pub(super) async fn put(
         Ok(b) => b,
         Err(status) => return MOUNT.body_error(status, &r, &c, id),
     };
-    let objects = match setjoin_calendar_format::parse_objects(&go_utf8(&bytes)) {
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return reply(400, String::new(), None, c.scheme, id);
+    };
+    let objects = match setjoin_calendar_format::parse_objects(text) {
         Ok(events) => events,
         Err(_) => return reply(400, String::new(), None, c.scheme, id),
     };
@@ -120,12 +123,7 @@ pub(super) async fn put(
         return reply(412, String::new(), None, c.scheme, id);
     }
     let Some(operation) = random_operation() else {
-        return setjoin_http_wire::response::bare_problem(
-            503,
-            "service unavailable",
-            c.scheme,
-            &id,
-        );
+        return status_problem(503, "service unavailable", c.scheme, &id);
     };
     let mut value = object(event);
     let outcome = if let Some(existing) = &existing {
@@ -212,12 +210,7 @@ pub(super) async fn put(
             }
             for (instant, patch) in patches {
                 let Some(operation) = random_operation() else {
-                    return setjoin_http_wire::response::bare_problem(
-                        503,
-                        "service unavailable",
-                        c.scheme,
-                        &id,
-                    );
+                    return status_problem(503, "service unavailable", c.scheme, &id);
                 };
                 if let CommandOutcome::Unknown { operation } = crate::dav::occurrence(
                     tx,
@@ -304,12 +297,7 @@ pub(super) async fn delete(
         return reply(404, String::new(), None, c.scheme, id);
     }
     let Some(operation) = random_operation() else {
-        return setjoin_http_wire::response::bare_problem(
-            503,
-            "service unavailable",
-            c.scheme,
-            &id,
-        );
+        return status_problem(503, "service unavailable", c.scheme, &id);
     };
     match crate::dav::destroy(
         tx,
@@ -491,12 +479,7 @@ pub(super) async fn mkcalendar(
         );
     };
     let Some(op_bytes) = random_operation() else {
-        return setjoin_http_wire::response::bare_problem(
-            503,
-            "service unavailable",
-            c.scheme,
-            &id,
-        );
+        return status_problem(503, "service unavailable", c.scheme, &id);
     };
     let external = OperationId(op_bytes);
     let payload_tag = format!("mkcalendar:{mb_raw}:{name}:{color}:{timezone}");

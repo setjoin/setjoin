@@ -96,7 +96,7 @@ pub async fn simple_read(
             let rows = tx
                 .query_contract(&sql::LIST_VERSIONS, &[&actor, &target])
                 .await?;
-            let _ = tx.finish().await;
+            tx.finish().await?;
             rows
         }
         "list_branches" => {

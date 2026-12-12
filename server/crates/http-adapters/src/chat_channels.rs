@@ -159,8 +159,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
             }
             let conversation =
                 crate::routes::path_score("/api/chat/conversations", r.uri().path()).is_some();
-            let decoded =
-                String::from_utf8_lossy(&crate::routes::unescape(r.uri().path())).into_owned();
+            let decoded = setjoin_http_wire::query::path_text(r.uri().path());
             let path = decoded.strip_prefix("/api").unwrap_or(&decoded).to_owned();
             let client_ip = c.identity.client_ip.to_string();
             let Ok(user) = factory.mint_user_from_authorized(&auth, &client_ip).await else {
@@ -173,11 +172,13 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 )
                 .is_some()
             {
-                let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::routes::unescape(s))
-                        .parse::<i64>()
-                        .ok()
-                }) {
+                let channel = match r
+                    .uri()
+                    .path()
+                    .split('/')
+                    .nth(4)
+                    .and_then(|s| setjoin_http_wire::query::path_text(s).parse::<i64>().ok())
+                {
                     Some(v) => v,
                     None => return problem(400, "invalid channel id", &path, &c, id, &language),
                 };
@@ -190,11 +191,11 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     Err(()) => return problem(400, "invalid JSON", &path, &c, id, &language),
                 };
                 let (body, parent, mentions, broadcast, fire) = match (
-                    text_field(&fields, "BODY"),
-                    optional_field::<i64>(&fields, "PARENTID"),
-                    ids_field(&fields, "MENTIONS"),
-                    optional_field::<String>(&fields, "BROADCAST"),
-                    optional_field::<String>(&fields, "FIREAT"),
+                    text_field(&fields, "body"),
+                    optional_field::<i64>(&fields, "parentId"),
+                    ids_field(&fields, "mentions"),
+                    optional_field::<String>(&fields, "broadcast"),
+                    optional_field::<String>(&fields, "fireAt"),
                 ) {
                     (Ok(b), Ok(p), Ok(m), Ok(t), Ok(f)) => (b, p, m.unwrap_or_default(), t, f),
                     _ => return problem(400, "invalid JSON", &path, &c, id, &language),
@@ -225,11 +226,13 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 && crate::routes::path_score("/api/chat/channels/{id}/polls", r.uri().path())
                     .is_some()
             {
-                let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::routes::unescape(s))
-                        .parse::<i64>()
-                        .ok()
-                }) {
+                let channel = match r
+                    .uri()
+                    .path()
+                    .split('/')
+                    .nth(4)
+                    .and_then(|s| setjoin_http_wire::query::path_text(s).parse::<i64>().ok())
+                {
                     Some(v) => v,
                     None => return problem(400, "invalid channel id", &path, &c, id, &language),
                 };
@@ -242,10 +245,10 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     Err(()) => return problem(400, "invalid JSON", &path, &c, id, &language),
                 };
                 let (question, options, multi, closes) = match (
-                    text_field(&fields, "QUESTION"),
-                    strings_field(&fields, "OPTIONS"),
-                    bool_field(&fields, "MULTI"),
-                    optional_field::<String>(&fields, "CLOSESAT"),
+                    text_field(&fields, "question"),
+                    strings_field(&fields, "options"),
+                    bool_field(&fields, "multi"),
+                    optional_field::<String>(&fields, "closesAt"),
                 ) {
                     (Ok(q), Ok(o), Ok(m), Ok(t)) => (q, o, m, t),
                     _ => return problem(400, "invalid JSON", &path, &c, id, &language),
@@ -269,11 +272,13 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 && crate::routes::path_score("/api/chat/channels/{id}/messages", r.uri().path())
                     .is_some()
             {
-                let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::routes::unescape(s))
-                        .parse::<i64>()
-                        .ok()
-                }) {
+                let channel = match r
+                    .uri()
+                    .path()
+                    .split('/')
+                    .nth(4)
+                    .and_then(|s| setjoin_http_wire::query::path_text(s).parse::<i64>().ok())
+                {
                     Some(v) => v,
                     None => return problem(400, "invalid channel id", &path, &c, id, &language),
                 };
@@ -286,25 +291,26 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     Ok(v) => v,
                     Err(()) => return invalid_json(&path, &c, id, &language),
                 };
-                let body = match text_field(&fields, "BODY") {
+                let body = match text_field(&fields, "body") {
                     Ok(v) => v,
                     Err(()) => return invalid_json(&path, &c, id, &language),
                 };
                 let (parent, mentions, broadcast, msg_type) = match (
-                    optional_field::<i64>(&fields, "PARENTID"),
-                    ids_field(&fields, "MENTIONS"),
-                    optional_field::<String>(&fields, "BROADCAST"),
-                    optional_field::<String>(&fields, "MSGTYPE"),
+                    optional_field::<i64>(&fields, "parentId"),
+                    ids_field(&fields, "mentions"),
+                    optional_field::<String>(&fields, "broadcast"),
+                    optional_field::<String>(&fields, "msgType"),
                 ) {
                     (Ok(p), Ok(m), Ok(b), Ok(t)) => (p, m.unwrap_or_default(), b, t),
                     _ => return invalid_json(&path, &c, id, &language),
                 };
-                let attachments = raw_field(&bytes, "ATTACHMENTS")
+                let attachments = raw_field(&bytes, "attachments")
                     .filter(|v| *v != b"null")
                     .unwrap_or(b"[]");
-                let array = match serde_json::from_str::<Vec<Box<serde_json::value::RawValue>>>(
-                    &crate::chat::go_json_text(attachments),
-                ) {
+                let array = match setjoin_http_wire::input::parse_json::<
+                    Vec<Box<serde_json::value::RawValue>>,
+                >(attachments)
+                {
                     Ok(v) => v,
                     Err(_) => return problem(400, "invalid attachments", &path, &c, id, &language),
                 };
@@ -329,7 +335,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     Ok(v) => v.to_owned(),
                     Err(_) => return problem(500, "request failed", &path, &c, id, &language),
                 };
-                let payload = match raw_field(&bytes, "PAYLOAD")
+                let payload = match raw_field(&bytes, "payload")
                     .filter(|v| *v != b"null")
                     .map(std::str::from_utf8)
                     .transpose()
@@ -366,11 +372,13 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 && crate::routes::path_score("/api/chat/channels/{id}/join", r.uri().path())
                     .is_some()
             {
-                let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::routes::unescape(s))
-                        .parse::<i64>()
-                        .ok()
-                }) {
+                let channel = match r
+                    .uri()
+                    .path()
+                    .split('/')
+                    .nth(4)
+                    .and_then(|s| setjoin_http_wire::query::path_text(s).parse::<i64>().ok())
+                {
                     Some(v) => v,
                     None => return problem(400, "invalid channel id", &path, &c, id, &language),
                 };
@@ -389,11 +397,13 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 && crate::routes::path_score("/api/chat/channels/{id}/typing", r.uri().path())
                     .is_some()
             {
-                let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::routes::unescape(s))
-                        .parse::<i64>()
-                        .ok()
-                }) {
+                let channel = match r
+                    .uri()
+                    .path()
+                    .split('/')
+                    .nth(4)
+                    .and_then(|s| setjoin_http_wire::query::path_text(s).parse::<i64>().ok())
+                {
                     Some(v) => v,
                     None => return problem(400, "invalid channel id", &path, &c, id, &language),
                 };
@@ -421,11 +431,13 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 && crate::routes::path_score("/api/chat/channels/{id}/read", r.uri().path())
                     .is_some()
             {
-                let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::routes::unescape(s))
-                        .parse::<i64>()
-                        .ok()
-                }) {
+                let channel = match r
+                    .uri()
+                    .path()
+                    .split('/')
+                    .nth(4)
+                    .and_then(|s| setjoin_http_wire::query::path_text(s).parse::<i64>().ok())
+                {
                     Some(v) => v,
                     None => return problem(400, "invalid id", &path, &c, id, &language),
                 };
@@ -437,7 +449,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     Ok(v) => v,
                     Err(()) => return problem(400, "invalid JSON", &path, &c, id, &language),
                 };
-                let value = match number_field(&fields, "SEQ") {
+                let value = match number_field(&fields, "seq") {
                     Ok(v) => v,
                     Err(()) => return problem(400, "invalid JSON", &path, &c, id, &language),
                 };
@@ -457,11 +469,13 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 && crate::routes::path_score("/api/chat/channels/{id}/notif", r.uri().path())
                     .is_some()
             {
-                let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::routes::unescape(s))
-                        .parse::<i64>()
-                        .ok()
-                }) {
+                let channel = match r
+                    .uri()
+                    .path()
+                    .split('/')
+                    .nth(4)
+                    .and_then(|s| setjoin_http_wire::query::path_text(s).parse::<i64>().ok())
+                {
                     Some(v) => v,
                     None => return problem(400, "invalid id", &path, &c, id, &language),
                 };
@@ -473,7 +487,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     Ok(v) => v,
                     Err(()) => return problem(400, "invalid JSON", &path, &c, id, &language),
                 };
-                let value = match text_field(&fields, "LEVEL") {
+                let value = match text_field(&fields, "level") {
                     Ok(v) => v,
                     Err(()) => return problem(400, "invalid JSON", &path, &c, id, &language),
                 };
@@ -492,11 +506,13 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 && crate::routes::path_score("/api/chat/channels/{id}/members", r.uri().path())
                     .is_some()
             {
-                let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::routes::unescape(s))
-                        .parse::<i64>()
-                        .ok()
-                }) {
+                let channel = match r
+                    .uri()
+                    .path()
+                    .split('/')
+                    .nth(4)
+                    .and_then(|s| setjoin_http_wire::query::path_text(s).parse::<i64>().ok())
+                {
                     Some(v) => v,
                     None => return problem(400, "invalid id", &path, &c, id, &language),
                 };
@@ -508,7 +524,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     Ok(v) => v,
                     Err(()) => return problem(400, "invalid JSON", &path, &c, id, &language),
                 };
-                let value = match number_field(&fields, "USERID") {
+                let value = match number_field(&fields, "userId") {
                     Ok(v) => v,
                     Err(()) => return problem(400, "invalid JSON", &path, &c, id, &language),
                 };
@@ -527,11 +543,13 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
             if r.method() == Method::PATCH
                 && crate::routes::path_score("/api/chat/channels/{id}", r.uri().path()).is_some()
             {
-                let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::routes::unescape(s))
-                        .parse::<i64>()
-                        .ok()
-                }) {
+                let channel = match r
+                    .uri()
+                    .path()
+                    .split('/')
+                    .nth(4)
+                    .and_then(|s| setjoin_http_wire::query::path_text(s).parse::<i64>().ok())
+                {
                     Some(v) => v,
                     None => return problem(400, "invalid id", &path, &c, id, &language),
                 };
@@ -544,11 +562,11 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     Err(()) => return problem(400, "invalid JSON", &path, &c, id, &language),
                 };
                 let patch = match (
-                    optional_field(&fields, "NAME"),
-                    optional_field(&fields, "TOPIC"),
-                    optional_field(&fields, "ARCHIVED"),
-                    optional_field(&fields, "POSTPERMISSION"),
-                    optional_field(&fields, "BROADCASTPERMISSION"),
+                    optional_field(&fields, "name"),
+                    optional_field(&fields, "topic"),
+                    optional_field(&fields, "archived"),
+                    optional_field(&fields, "postPermission"),
+                    optional_field(&fields, "broadcastPermission"),
                 ) {
                     (
                         Ok(name),
@@ -584,19 +602,23 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 )
                 .is_some()
             {
-                let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::routes::unescape(s))
-                        .parse::<i64>()
-                        .ok()
-                }) {
+                let channel = match r
+                    .uri()
+                    .path()
+                    .split('/')
+                    .nth(4)
+                    .and_then(|s| setjoin_http_wire::query::path_text(s).parse::<i64>().ok())
+                {
                     Some(v) => v,
                     None => return problem(400, "invalid channel id", &path, &c, id, &language),
                 };
-                let target = match r.uri().path().split('/').nth(6).and_then(|s| {
-                    String::from_utf8_lossy(&crate::routes::unescape(s))
-                        .parse::<i64>()
-                        .ok()
-                }) {
+                let target = match r
+                    .uri()
+                    .path()
+                    .split('/')
+                    .nth(6)
+                    .and_then(|s| setjoin_http_wire::query::path_text(s).parse::<i64>().ok())
+                {
                     Some(v) => v,
                     None => return problem(400, "invalid user id", &path, &c, id, &language),
                 };
@@ -626,18 +648,20 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                         return reply;
                     }
                 }
-                let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::routes::unescape(s))
-                        .parse::<i64>()
-                        .ok()
-                }) {
+                let channel = match r
+                    .uri()
+                    .path()
+                    .split('/')
+                    .nth(4)
+                    .and_then(|s| setjoin_http_wire::query::path_text(s).parse::<i64>().ok())
+                {
                     Some(v) => v,
                     None => return problem(400, "invalid channel id", &path, &c, id, &language),
                 };
                 return match setjoin_chat::channels::federation_roster(&factory, &user, channel)
                     .await
                 {
-                    Ok(raw) => match crate::jmap::reply::go_compact(&raw) {
+                    Ok(raw) => match crate::jmap::reply::compact_json(&raw) {
                         Some(body) => {
                             crate::jmap::reply::response(body + "\n", c.identity.proto, id)
                         }
@@ -661,11 +685,13 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                         return reply;
                     }
                 }
-                let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::routes::unescape(s))
-                        .parse::<i64>()
-                        .ok()
-                }) {
+                let channel = match r
+                    .uri()
+                    .path()
+                    .split('/')
+                    .nth(4)
+                    .and_then(|s| setjoin_http_wire::query::path_text(s).parse::<i64>().ok())
+                {
                     Some(v) => v,
                     None => return problem(400, "invalid id", &path, &c, id, &language),
                 };
@@ -677,7 +703,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     Ok(v) => v,
                     Err(()) => return problem(400, "invalid JSON", &path, &c, id, &language),
                 };
-                let domain = match text_field(&fields, "MEMBERDOMAIN") {
+                let domain = match text_field(&fields, "memberDomain") {
                     Ok(v) => v,
                     Err(()) => return problem(400, "invalid JSON", &path, &c, id, &language),
                 };
@@ -710,11 +736,13 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                         return reply;
                     }
                 }
-                let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::routes::unescape(s))
-                        .parse::<i64>()
-                        .ok()
-                }) {
+                let channel = match r
+                    .uri()
+                    .path()
+                    .split('/')
+                    .nth(4)
+                    .and_then(|s| setjoin_http_wire::query::path_text(s).parse::<i64>().ok())
+                {
                     Some(v) => v,
                     None => return problem(400, "invalid id", &path, &c, id, &language),
                 };
@@ -727,8 +755,8 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     Err(()) => return problem(400, "invalid JSON", &path, &c, id, &language),
                 };
                 let (domain, contact) = match (
-                    text_field(&fields, "MEMBERDOMAIN"),
-                    text_field(&fields, "CONTACTADDR"),
+                    text_field(&fields, "memberDomain"),
+                    text_field(&fields, "contactAddr"),
                 ) {
                     (Ok(d), Ok(c)) => (d, c),
                     _ => return problem(400, "invalid JSON", &path, &c, id, &language),
@@ -759,11 +787,13 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                         return reply;
                     }
                 }
-                let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::routes::unescape(s))
-                        .parse::<i64>()
-                        .ok()
-                }) {
+                let channel = match r
+                    .uri()
+                    .path()
+                    .split('/')
+                    .nth(4)
+                    .and_then(|s| setjoin_http_wire::query::path_text(s).parse::<i64>().ok())
+                {
                     Some(v) => v,
                     None => return problem(400, "invalid channel id", &path, &c, id, &language),
                 };
@@ -805,7 +835,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     Ok(v) => v,
                     Err(()) => return problem(400, "invalid JSON", &path, &c, id, &language),
                 };
-                let remote = match text_field(&fields, "REMOTEADDR") {
+                let remote = match text_field(&fields, "remoteAddr") {
                     Ok(v) => v,
                     Err(()) => return problem(400, "invalid JSON", &path, &c, id, &language),
                 };
@@ -836,7 +866,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     Ok(v) => v,
                     Err(()) => return problem(400, "invalid JSON", &path, &c, id, &language),
                 };
-                let others = match ids_field(&fields, "USERIDS") {
+                let others = match ids_field(&fields, "userIds") {
                     Ok(v) => v,
                     Err(()) => return problem(400, "invalid JSON", &path, &c, id, &language),
                 };
@@ -865,11 +895,13 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                         return response;
                     }
                 }
-                let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::routes::unescape(s))
-                        .parse::<i64>()
-                        .ok()
-                }) {
+                let channel = match r
+                    .uri()
+                    .path()
+                    .split('/')
+                    .nth(4)
+                    .and_then(|s| setjoin_http_wire::query::path_text(s).parse::<i64>().ok())
+                {
                     Some(v) => v,
                     None => return problem(400, "invalid channel id", &path, &c, id, &language),
                 };
@@ -893,11 +925,13 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 )
                 .is_some()
             {
-                let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::routes::unescape(s))
-                        .parse::<i64>()
-                        .ok()
-                }) {
+                let channel = match r
+                    .uri()
+                    .path()
+                    .split('/')
+                    .nth(4)
+                    .and_then(|s| setjoin_http_wire::query::path_text(s).parse::<i64>().ok())
+                {
                     Some(v) => v,
                     None => return problem(400, "invalid channel id", &path, &c, id, &language),
                 };
@@ -909,10 +943,10 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     Ok(v) => v,
                     Err(()) => return problem(400, "invalid JSON", &path, &c, id, &language),
                 };
-                if fields.0.iter().any(|(k, _)| fold(k) != "EMAIL") {
+                if fields.0.iter().any(|(k, _)| k != "email") {
                     return problem(400, "invalid JSON", &path, &c, id, &language);
                 }
-                let email = match text_field(&fields, "EMAIL") {
+                let email = match text_field(&fields, "email") {
                     Ok(v) => v,
                     Err(()) => return problem(400, "invalid JSON", &path, &c, id, &language),
                 };
@@ -928,7 +962,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 return match setjoin_chat::channels::preview(&factory, &user, channel, &email).await
                 {
                     Ok(raw) => crate::jmap::reply::response(
-                        crate::jmap::reply::go_compact(&raw).expect("reducer JSON") + "\n",
+                        crate::jmap::reply::compact_json(&raw).expect("reducer JSON") + "\n",
                         c.identity.proto,
                         id,
                     ),
@@ -947,9 +981,9 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     Err(()) => return problem(400, "invalid JSON", &path, &c, id, &language),
                 };
                 let (name, topic, visibility) = match (
-                    text_field(&fields, "NAME"),
-                    text_field(&fields, "TOPIC"),
-                    text_field(&fields, "VISIBILITY"),
+                    text_field(&fields, "name"),
+                    text_field(&fields, "topic"),
+                    text_field(&fields, "visibility"),
                 ) {
                     (Ok(a), Ok(b), Ok(d)) => (a, b, d),
                     _ => return problem(400, "invalid JSON", &path, &c, id, &language),
@@ -1009,11 +1043,13 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 crate::routes::path_score("/api/chat/channels/{id}/changes", r.uri().path())
                     .is_some();
             let channel = if roster || search || pins || readers || messages || since || changes {
-                match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::routes::unescape(s))
-                        .parse::<i64>()
-                        .ok()
-                }) {
+                match r
+                    .uri()
+                    .path()
+                    .split('/')
+                    .nth(4)
+                    .and_then(|s| setjoin_http_wire::query::path_text(s).parse::<i64>().ok())
+                {
                     Some(v) => v,
                     None => return problem(400, "invalid channel id", &path, &c, id, &language),
                 }
@@ -1151,7 +1187,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     let body = if more.is_some() {
                         Some(raw)
                     } else {
-                        crate::jmap::reply::go_compact(&raw)
+                        crate::jmap::reply::compact_json(&raw)
                     };
                     match body {
                         Some(body) => {
@@ -1231,7 +1267,7 @@ pub(crate) fn failure(
     };
     let mut response = problem(status, detail, path, c, id, language);
     if let Some(slug) = slug {
-        let body = crate::chat::go_problem_json(
+        let body = crate::chat::problem_json(
             &format!("https://setjoin.com/problems/chat/{slug}"),
             crate::problem::title(status),
             status,
@@ -1326,14 +1362,9 @@ pub(crate) async fn read_body(r: &mut Request<Body>) -> Result<Vec<u8>, ReadErro
     Ok(out)
 }
 pub(crate) fn decode_fields(bytes: &[u8]) -> Result<crate::chat::Fields, ()> {
-    use serde::Deserialize;
-    let text = crate::chat::go_json_text(bytes);
-    let mut d = serde_json::Deserializer::from_str(&text);
-    let fields = crate::chat::Fields::deserialize(&mut d).map_err(|_| ())?;
-    d.end().map_err(|_| ())?;
-    Ok(fields)
+    setjoin_http_wire::input::parse_json(bytes).map_err(|_| ())
 }
-pub(crate) use setjoin_http_wire::input::{fold_upper as fold, number_field, text_field};
+pub(crate) use setjoin_http_wire::input::{number_field, text_field};
 fn rejected(
     error: &setjoin_pg::Rejection<setjoin_pg::StatementFailure>,
     path: &str,
@@ -1389,7 +1420,7 @@ pub(crate) fn optional_field<T: serde::de::DeserializeOwned>(
 ) -> Result<Option<T>, ()> {
     let mut value = None;
     for (k, v) in &fields.0 {
-        if fold(k) == key {
+        if k == key {
             value = serde_json::from_str(v.get()).map_err(|_| ())?;
         }
     }
@@ -1399,7 +1430,7 @@ pub(crate) fn optional_field<T: serde::de::DeserializeOwned>(
 fn ids_field(fields: &crate::chat::Fields, key: &str) -> Result<Option<Vec<i64>>, ()> {
     let mut value = None;
     for (k, v) in &fields.0 {
-        if fold(k) == key {
+        if k == key {
             value = serde_json::from_str::<Option<Vec<Option<i64>>>>(v.get())
                 .map_err(|_| ())?
                 .map(|v| v.into_iter().map(|n| n.unwrap_or_default()).collect());
@@ -1472,8 +1503,7 @@ fn raw_field<'a>(input: &'a [u8], key: &str) -> Option<&'a [u8]> {
         }
         let start = p;
         p = string_end(input, start)?;
-        let name: String =
-            serde_json::from_str(&crate::chat::go_json_text(&input[start..p])).ok()?;
+        let name: String = setjoin_http_wire::input::parse_json(&input[start..p]).ok()?;
         whitespace(input, &mut p);
         if input.get(p) != Some(&b':') {
             return None;
@@ -1511,7 +1541,7 @@ fn raw_field<'a>(input: &'a [u8], key: &str) -> Option<&'a [u8]> {
         while end > start && input[end - 1].is_ascii_whitespace() {
             end -= 1;
         }
-        if fold(&name) == key {
+        if name == key {
             found = Some(&input[start..end]);
         }
         match input.get(p) {
@@ -1533,7 +1563,7 @@ fn json_response(
 ) -> Response<Body> {
     match result {
         setjoin_pg::CommandOutcome::Committed(value) => {
-            let Some(body) = crate::jmap::reply::go_compact(&value) else {
+            let Some(body) = crate::jmap::reply::compact_json(&value) else {
                 return problem(500, "request failed", path, c, id, language);
             };
             let mut response = crate::jmap::reply::response(body + "\n", c.identity.proto, id);
@@ -1553,7 +1583,7 @@ pub(crate) fn strings_field(
 ) -> Result<Option<Vec<String>>, ()> {
     let mut value = None;
     for (k, v) in &fields.0 {
-        if fold(k) == key {
+        if k == key {
             value = serde_json::from_str::<Option<Vec<Option<String>>>>(v.get())
                 .map_err(|_| ())?
                 .map(|v| v.into_iter().map(|s| s.unwrap_or_default()).collect());
@@ -1564,7 +1594,7 @@ pub(crate) fn strings_field(
 pub(crate) fn bool_field(fields: &crate::chat::Fields, key: &str) -> Result<bool, ()> {
     let mut value = false;
     for (k, v) in &fields.0 {
-        if fold(k) == key && v.get() != "null" {
+        if k == key && v.get() != "null" {
             value = serde_json::from_str(v.get()).map_err(|_| ())?;
         }
     }

@@ -271,7 +271,7 @@ impl Intercept for CatchallRoute {
                                 crate::jmap::random().unwrap_or([0; 16]),
                             );
                             return crate::meet::unconfigured(
-                                &String::from_utf8_lossy(&crate::routes::unescape(&stripped)),
+                                &setjoin_http_wire::query::path_text(&stripped),
                                 &c,
                                 id,
                                 &crate::chat_channels::problem_language(r.headers()),
@@ -367,7 +367,7 @@ async fn not_entitled(
             .await;
         }
     }
-    let path = String::from_utf8_lossy(&crate::routes::unescape(stripped)).into_owned();
+    let path = setjoin_http_wire::query::path_text(stripped);
     let id = crate::jmap::reply::request_id(
         r.headers().get("x-request-id"),
         crate::jmap::random().unwrap_or([0; 16]),

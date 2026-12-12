@@ -65,19 +65,19 @@ pub async fn list(
 ) -> Result<String, StatementFailure> {
     let mut tx = tx_factory.begin_user_read(user).await?;
     let rows = if admin_view {
-        tx.query_iterated_contract(&crate::sql::TEMPLATE_LIST_ADMIN, &[])
+        tx.query_contract(&crate::sql::TEMPLATE_LIST_ADMIN, &[])
             .await?
     } else {
         let uid = user.user().get();
-        tx.query_iterated_contract(&crate::sql::TEMPLATE_LIST_USER, &[&uid])
+        tx.query_contract(&crate::sql::TEMPLATE_LIST_USER, &[&uid])
             .await?
     };
     tx.finish().await?;
     Ok(done(format!(
         "[{}]",
         rows.iter()
-            .filter_map(|r| item(r, false).ok())
-            .collect::<Vec<_>>()
+            .map(|r| item(r, false))
+            .collect::<Result<Vec<_>, _>>()?
             .join(",")
     )))
 }
@@ -233,21 +233,21 @@ pub async fn visibility(
 ) -> Result<String, StatementFailure> {
     let mut tx = tx_factory.begin_user_read(user).await?;
     let rows = tx
-        .query_iterated_contract(&crate::sql::TEMPLATE_VISIBILITY_LIST, &[&id])
+        .query_contract(&crate::sql::TEMPLATE_VISIBILITY_LIST, &[&id])
         .await?;
     tx.finish().await?;
     let items = rows
         .iter()
-        .filter_map(|r| {
+        .map(|r| {
             let user = r
                 .try_get::<_, Option<i64>>(0)
-                .ok()?
+                .map_err(|_| invalid())?
                 .map(|v| v.to_string())
                 .unwrap_or("null".into());
-            let hidden = r.try_get::<_, bool>(1).ok()?;
-            Some(format!("{{\"hidden\":{hidden},\"userId\":{user}}}"))
+            let hidden = r.try_get::<_, bool>(1).map_err(|_| invalid())?;
+            Ok(format!("{{\"hidden\":{hidden},\"userId\":{user}}}"))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, StatementFailure>>()?;
     Ok(done(format!("[{}]", items.join(","))))
 }
 

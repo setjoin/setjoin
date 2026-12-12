@@ -235,3 +235,10 @@ contacts and GAL authority, serialization, journal effects and qualification.
 - CalDAV timezone cache (#426/#512): keyed by (calendar, TZID); `timezone_catalog` returns the calendar id. Mutant `caldav-tz-global-key` (golden `propfind-timezone-foreign` re-baselined).
 - GAL (#427/#512): `gal_users` shows a manager's name only when the manager is itself in `directory_visible_users` for the caller. Mutant `gal-manager-disclosed`.
 - Tests: `bins/setjoind/tests/secfix6.rs`, `scripts/dev/test-secfix6-mutants.py`.
+
+## Contact import text (#760)
+
+Validate multipart fields and uploaded CSV or vCard text as UTF-8 before
+mutation. Require unique field names and a single file. Mapping uses exact
+property names and integer indexes. A per-row database failure produces a
+generic import error. Preserve the existing independent row transactions.

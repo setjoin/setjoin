@@ -115,8 +115,8 @@ outside the tree (`tmp/gofree/settings1/catalog.py`, one `SLICES` entry per slic
   empty body is 400 `invalid JSON`; `null`, `""` and whitespace-only after Go's `TrimSpace`
   (Unicode White_Space, same set as Rust `trim`) is 400 `display name is required`; more than 255
   runes after trimming is 400 `display name is too long`). The reply is the trimmed name,
-  HTML-escaped. A NUL byte reaches Postgres and is Go's 500 `failed to update profile`.
-  Problems are Go's `WriteProblemStatus` bodies (`instance` is empty).
+  encoded as ordinary JSON. A NUL byte reaches PostgreSQL and yields 500
+  `failed to update profile`. Status-only errors have an empty `instance`.
 - `GET /user/quota` sums `used_bytes`/`quota_bytes` over every mailbox of the verified user
   (disabled included; other users' mailboxes never) and answers `{"quotaBytes","usedBytes"}`.
   Go scans the numeric sums into `int64`, so a sum beyond `int64` is its 500 `database error`;

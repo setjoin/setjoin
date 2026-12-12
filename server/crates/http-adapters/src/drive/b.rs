@@ -39,7 +39,7 @@ pub(super) async fn handle<K: KeySource + 'static>(
         return problem(503, "service unavailable", None, &c, id);
     };
     let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), random);
-    let path = String::from_utf8_lossy(&crate::routes::unescape(r.uri().path()))
+    let path = setjoin_http_wire::query::path_text(r.uri().path())
         .strip_prefix("/api")
         .unwrap_or("")
         .to_owned();
@@ -592,7 +592,7 @@ async fn simple(
     }
     let restore_source = if spec.name == "restore_version" {
         let raw = r.uri().path().split('/').nth(6).unwrap_or("");
-        let raw = go_utf8(&crate::routes::unescape(raw));
+        let raw = setjoin_http_wire::query::path_text(raw);
         let source = match raw.parse::<i64>() {
             Ok(v) => v,
             Err(_) => return problem(400, "invalid version id", Some(path), c, id),
@@ -660,7 +660,7 @@ async fn simple(
             }
         }
     } else {
-        json!({"label":go_utf8(&crate::routes::unescape(r.uri().path().rsplit('/').next().unwrap_or(""))),"space":query(&r,"space"),"all":query(&r,"all").as_deref()==Some("1")})
+        json!({"label":setjoin_http_wire::query::path_text(r.uri().path().rsplit('/').next().unwrap_or("")),"space":query(&r,"space"),"all":query(&r,"all").as_deref()==Some("1")})
     };
     if spec.name == "history" {
         let limit = match query(&r, "limit").filter(|s| !s.is_empty()) {
@@ -704,9 +704,8 @@ async fn simple(
         body["sourceVersionId"] = json!(source);
     }
     if spec.name == "office_revoke" {
-        let raw = go_utf8(&crate::routes::unescape(
-            r.uri().path().rsplit('/').next().unwrap_or(""),
-        ));
+        let raw =
+            setjoin_http_wire::query::path_text(r.uri().path().rsplit('/').next().unwrap_or(""));
         let Some(uuid) = launch_uuid(&raw) else {
             return problem(400, "invalid launch id", None, c, id);
         };
@@ -848,22 +847,10 @@ async fn simple(
 }
 
 fn structured_decode(bytes: &[u8], known: &[(&str, bool)]) -> Result<Value, ()> {
-    use serde::Deserialize;
-    let text = go_json_text(bytes);
-    let mut decoder = serde_json::Deserializer::from_str(&text);
-    let Fields(fields) = Fields::deserialize(&mut decoder).map_err(|_| ())?;
-    let fold = |s: &str| {
-        s.chars()
-            .map(|c| match c {
-                'ſ' => 'S',
-                'K' => 'K',
-                c => c.to_ascii_uppercase(),
-            })
-            .collect::<String>()
-    };
+    let Fields(fields) = setjoin_http_wire::input::parse_json::<Fields>(bytes).map_err(|_| ())?;
     let mut out = serde_json::Map::new();
     for (key, raw) in fields {
-        if let Some((name, integer)) = known.iter().find(|(name, _)| fold(name) == fold(&key)) {
+        if let Some((name, integer)) = known.iter().find(|(name, _)| **name == key) {
             if *name == "manifest" {
                 out.insert("manifestRaw".into(), json!(raw.get()));
                 continue;
@@ -972,25 +959,9 @@ enum PatchError {
     Field,
 }
 async fn branch_patch_body(r: &mut Request<Body>) -> Result<Value, PatchError> {
-    use serde::Deserialize;
-    let mut bytes = Vec::new();
-    let mut parsed = None;
-    while bytes.len() < 16 << 10 {
-        let Some(frame) = r.body_mut().frame().await else {
-            break;
-        };
-        let frame = frame.map_err(|_| PatchError::Json)?;
-        if let Some(data) = frame.data_ref() {
-            bytes.extend_from_slice(&data[..data.len().min((16 << 10) - bytes.len())]);
-            let text = go_json_text(&bytes);
-            let mut decoder = serde_json::Deserializer::from_str(&text);
-            if let Ok(v) = Fields::deserialize(&mut decoder) {
-                parsed = Some(v);
-                break;
-            }
-        }
-    }
-    let Fields(fields) = parsed.ok_or(PatchError::Json)?;
+    let Fields(fields) = setjoin_http_wire::input::read_json_body(r, 16 << 10)
+        .await
+        .map_err(|_| PatchError::Json)?;
     let fields: std::collections::BTreeMap<_, _> = fields.into_iter().collect();
     let name = fields.contains_key("name");
     if name == fields.contains_key("status") {
@@ -1043,40 +1014,7 @@ async fn alarm_patch_body(r: &mut Request<Body>) -> Result<Value, ()> {
     Ok(json!({"_rawPatch":patch.get()}))
 }
 
-fn launch_uuid(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let middle = match bytes.len() {
-        32 => bytes,
-        36 => bytes,
-        38 => &bytes[1..37],
-        45 if bytes[..9].eq_ignore_ascii_case(b"urn:uuid:") => &bytes[9..],
-        _ => return None,
-    };
-    let mut hex = String::new();
-    for (i, b) in middle.iter().enumerate() {
-        if middle.len() == 36 && matches!(i, 8 | 13 | 18 | 23) {
-            if *b != b'-' {
-                return None;
-            }
-        } else {
-            if !b.is_ascii_hexdigit() {
-                return None;
-            }
-            hex.push((*b as char).to_ascii_lowercase());
-        }
-    }
-    if hex.len() != 32 {
-        return None;
-    }
-    Some(format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    ))
-}
+use setjoin_contracts::ids::parse_uuid as launch_uuid;
 
 static HISTORY_KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
 fn history_key() -> ring::hmac::Key {
@@ -1132,9 +1070,7 @@ fn sign_history_cursor(next: &Value) -> String {
 }
 
 fn path_value(r: &Request<Body>, index: usize) -> String {
-    go_utf8(&crate::routes::unescape(
-        r.uri().path().split('/').nth(index).unwrap_or(""),
-    ))
+    setjoin_http_wire::query::path_text(r.uri().path().split('/').nth(index).unwrap_or(""))
 }
 
 fn audit_csv(

@@ -38,7 +38,7 @@ impl Signer {
     fn sign(&self, claims: &Claims<'_>) -> Option<String> {
         let header = URL_SAFE_NO_PAD
             .encode(br#"{"alg":"HS256","kid":"mailserver-mail-attachment-1","typ":"JWT"}"#);
-        let raw = reply::go_compact(&serde_json::to_string(claims).ok()?)?;
+        let raw = reply::compact_json(&serde_json::to_string(claims).ok()?)?;
         let data = format!("{header}.{}", URL_SAFE_NO_PAD.encode(raw));
         let sig = ring::hmac::sign(&self.key, data.as_bytes());
         Some(format!("{data}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref())))
@@ -125,19 +125,14 @@ impl<'de> Deserialize<'de> for Args {
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Args, M::Error> {
                 let mut args = Args::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    // Go's EqualFold has two non-ASCII folds into ASCII.
-                    let folded = key.replace('ſ', "s").replace('K', "k");
-                    let field = if folded.eq_ignore_ascii_case("accountId") {
+                    let field = if key == "accountId" {
                         &mut args.account
-                    } else if folded.eq_ignore_ascii_case("sha256") {
+                    } else if key == "sha256" {
                         &mut args.hash
                     } else {
                         return Err(de::Error::unknown_field(&key, &["accountId", "sha256"]));
                     };
-                    // JSON null leaves a Go scalar field unchanged; later duplicates win.
-                    if let Some(value) = map.next_value::<Option<String>>()? {
-                        *field = value;
-                    }
+                    *field = map.next_value()?;
                 }
                 Ok(args)
             }
@@ -328,7 +323,7 @@ impl JmapCommands {
         };
         let Some(json_body) = serde_json::to_string(&result)
             .ok()
-            .and_then(|s| reply::go_compact(&s))
+            .and_then(|s| reply::compact_json(&s))
         else {
             return fail(500, "attachment transfer unavailable");
         };

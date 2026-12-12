@@ -135,7 +135,7 @@ pub(super) async fn serve(
         response
     };
     let unknown = |operation| {
-        let mut response = bare(503, "operation outcome unknown", c, id);
+        let mut response = c.problem(503, "operation outcome unknown", id);
         response.headers_mut().insert(
             "x-operation-id",
             setjoin_pg::operation_hex(operation)
@@ -193,7 +193,7 @@ pub(super) async fn serve(
             if let Some(reason) = db::resource_name_problem(&body.name) {
                 return full(400, reason);
             }
-            let wanted = input::strings(body.permissions);
+            let wanted = body.permissions;
             if wanted.is_empty() {
                 return full(400, "at least one permission is required");
             }
@@ -252,7 +252,7 @@ pub(super) async fn serve(
                         problem: problem_for(400, "invalid JSON"),
                     },
                     Ok(body) => {
-                        let wanted = input::strings(body.permissions);
+                        let wanted = body.permissions;
                         let problem = body
                             .name
                             .as_ref()
@@ -439,7 +439,7 @@ pub(super) async fn serve(
                 }
             }
             let mut users: Vec<i64> = Vec::new();
-            for user in body.user_ids.into_iter().map(Option::unwrap_or_default) {
+            for user in body.user_ids {
                 if !users.contains(&user) {
                     users.push(user);
                 }

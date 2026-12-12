@@ -294,7 +294,7 @@ async fn try_commit(
             "replayed": true
         });
         return setjoin_http_wire::response::json_response(
-            setjoin_http_wire::go_json(&value),
+            setjoin_http_wire::json_line(&value),
             StatusCode::OK,
             scheme,
             &request_id,
@@ -392,7 +392,7 @@ async fn try_commit(
                 Ok(mut value) => {
                     value["objectRef"] = meta.digest.into();
                     setjoin_http_wire::response::json_response(
-                        setjoin_http_wire::go_json(&value),
+                        setjoin_http_wire::json_line(&value),
                         StatusCode::OK,
                         scheme,
                         &request_id,

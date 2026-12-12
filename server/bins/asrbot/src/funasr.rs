@@ -7,7 +7,6 @@
 //! (bounded by `FINAL_DRAIN_GRACE`) for the 2pass final the server flushes
 //! about 400 ms later, then closes itself.
 
-use crate::gojson;
 use crate::log::{self, s};
 use crate::wsdial::{self, Socket};
 use async_trait::async_trait;
@@ -163,7 +162,7 @@ impl Run {
         let (mut sink, mut stream) = socket.split();
         let config = format!(
             "{{\"mode\":\"2pass\",\"chunk_size\":[5,10,5],\"chunk_interval\":10,\"wav_name\":{},\"wav_format\":\"pcm\",\"audio_fs\":{},\"is_speaking\":true}}",
-            gojson::encode_string(&self.wav_name),
+            setjoin_http_wire::json_string(&self.wav_name),
             self.sample_rate
         );
         if let Err(err) = sink.send(Message::text(config)).await {

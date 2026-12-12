@@ -182,9 +182,9 @@ pub async fn security_score(factory: &TxFactory, user: &UserPrincipal) -> String
     .unwrap_or(0);
     if devices <= 5 {
         score += 5;
-        checks.push(format!("{{\"device_count\":{devices},\"name\":\"Device count \\u003c= 5\",\"pass\":true,\"points\":5}}"));
+        checks.push(format!("{{\"device_count\":{devices},\"name\":\"Device count <= 5\",\"pass\":true,\"points\":5}}"));
     } else {
-        checks.push(format!("{{\"action\":\"Review and remove unused devices\",\"device_count\":{devices},\"name\":\"Device count \\u003c= 5\",\"pass\":false,\"points\":0}}"));
+        checks.push(format!("{{\"action\":\"Review and remove unused devices\",\"device_count\":{devices},\"name\":\"Device count <= 5\",\"pass\":false,\"points\":0}}"));
     }
     done(format!(
         "{{\"checks\":[{}],\"score\":{}}}",

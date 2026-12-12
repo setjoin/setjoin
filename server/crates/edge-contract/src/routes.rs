@@ -1,7 +1,27 @@
 //! Registration metadata and matching shared by the Setjoin HTTP listeners.
 //! The gateway applies admission, budgets and feature configuration after matching.
 
-use setjoin_http_wire::query::unescape_percent;
+/// Decode valid percent escapes in a gateway path. Malformed escapes and plus signs stay literal.
+pub fn unescape_percent(segment: &str) -> Vec<u8> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(a), Some(b)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push((a * 16 + b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
 
 pub use crate::route_catalog::{
     registrations, rule_registrations, App, Middleware, Mount, RouteGroup, RouteLimit, Scope,

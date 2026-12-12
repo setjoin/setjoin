@@ -6,7 +6,7 @@ use crate::command::{CommandEnvelope, ContractBinding, OperationRecord, Operatio
 use crate::csv::{escape_formula, record};
 use crate::error::ContractError;
 use crate::go_quote::quote;
-use crate::ids::{go_uuid, ActorId, Digest, Generation, MailboxId, OperationId};
+use crate::ids::{parse_uuid, ActorId, Digest, Generation, MailboxId, OperationId};
 use crate::rfc3339::{is_strict, parse_strict, StrictParts};
 
 fn cfg() -> ProptestConfig {
@@ -120,15 +120,18 @@ proptest! {
     }
 
     #[test]
-    fn go_uuid_and_digest_hex_round_trip(bytes in any::<[u8; 16]>(), digest_bytes in any::<[u8; 32]>()) {
+    fn parse_uuid_and_digest_hex_round_trip(bytes in any::<[u8; 16]>(), digest_bytes in any::<[u8; 32]>()) {
         let hex32: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        let canonical = go_uuid(&hex32).expect("32 hex chars parse as UUID");
+        let canonical = parse_uuid(&hex32).expect("32 hex chars parse as UUID");
         prop_assert_eq!(canonical.len(), 36);
         let lower = canonical.to_ascii_lowercase();
         prop_assert_eq!(canonical.as_str(), lower.as_str());
-        prop_assert_eq!(go_uuid(&canonical), Some(canonical.clone()));
-        prop_assert_eq!(go_uuid(&format!("urn:uuid:{}", canonical.to_ascii_uppercase())), Some(canonical.clone()));
-        prop_assert_eq!(go_uuid(&format!("{{{canonical}}}")), Some(canonical));
+        prop_assert_eq!(parse_uuid(&canonical), Some(canonical.clone()));
+        prop_assert_eq!(parse_uuid(&format!("urn:uuid:{}", canonical.to_ascii_uppercase())), Some(canonical.clone()));
+        prop_assert_eq!(parse_uuid(&format!("{{{canonical}}}")), Some(canonical.clone()));
+        for wrapper in [format!("x{canonical}y"), format!("{{{canonical}x"), format!("[{canonical}]"), format!(" {canonical} ")] {
+            prop_assert_eq!(parse_uuid(&wrapper), None);
+        }
 
         let d_hex: String = digest_bytes.iter().map(|b| format!("{b:02x}")).collect();
         let parsed = Digest::from_hex(&d_hex).expect("64 hex chars parse as Digest");
@@ -136,10 +139,10 @@ proptest! {
     }
 
     #[test]
-    fn go_uuid_arbitrary_input_never_panics_and_outputs_canonical(raw in "\\PC{0,64}") {
-        if let Some(out) = go_uuid(&raw) {
+    fn parse_uuid_arbitrary_input_never_panics_and_outputs_canonical(raw in "\\PC{0,64}") {
+        if let Some(out) = parse_uuid(&raw) {
             prop_assert_eq!(out.len(), 36);
-            prop_assert_eq!(go_uuid(&out), Some(out));
+            prop_assert_eq!(parse_uuid(&out), Some(out));
         }
     }
 
@@ -204,6 +207,17 @@ proptest! {
 }
 mod fuzz_regressions {
     use super::*;
+
+    #[test]
+    fn uuid_rejects_unmatched_wrappers_even_around_nil() {
+        let nil = "00000000-0000-0000-0000-000000000000";
+        assert_eq!(parse_uuid("x00000000-0000-0000-0000-000000000000y"), None);
+        assert_eq!(parse_uuid(&format!("{{{nil}x")), None);
+        assert_eq!(parse_uuid(&format!("x{nil}}}")), None);
+        assert_eq!(parse_uuid(&format!("{{{nil}}}")).as_deref(), Some(nil));
+        assert_eq!(crate::ids::parse_nonzero_uuid(nil), None);
+        assert_eq!(parse_uuid(&format!("é{nil}")), None);
+    }
 
     #[test]
     fn leap_second_and_non_utc_z_suffix_variants() {

@@ -135,19 +135,16 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                 if crate::routes::path_score("/api/admin/sharing/users/{id}", r.uri().path())
                     .is_some()
                 {
-                    let unescaped = crate::routes::unescape(r.uri().path());
-                    let decoded = String::from_utf8_lossy(&unescaped);
-                    let path = decoded.strip_prefix("/api").unwrap_or(&decoded).to_owned();
+                    let path = setjoin_http_wire::query::segment_path(r.uri().path());
                     let Some(proof) = sharing_admin_proof(&factory, &auth, &client_ip, false).await
                     else {
                         setjoin_drive::denied(&factory, &user_principal, &path, false, random)
                             .await;
                         return problem(403, "Forbidden", None, &c, id);
                     };
-                    let value = String::from_utf8_lossy(&crate::routes::unescape(
+                    let value = setjoin_http_wire::query::path_text(
                         r.uri().path().rsplit('/').next().unwrap_or(""),
-                    ))
-                    .into_owned();
+                    );
                     let Ok(target) = value.parse::<i64>() else {
                         return problem(400, "invalid user id", Some(&path), &c, id);
                     };
@@ -163,9 +160,7 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                     && crate::routes::path_score("/api/admin/sharing/defaults/{id}", r.uri().path())
                         .is_some()
                 {
-                    let unescaped = crate::routes::unescape(r.uri().path());
-                    let decoded = String::from_utf8_lossy(&unescaped);
-                    let path = decoded.strip_prefix("/api").unwrap_or(&decoded).to_owned();
+                    let path = setjoin_http_wire::query::segment_path(r.uri().path());
                     let Some(proof) = sharing_admin_proof(&factory, &auth, &client_ip, true).await
                     else {
                         setjoin_drive::denied(&factory, &user_principal, &path, true, random).await;
@@ -185,10 +180,9 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                         .await;
                         return problem(400, "reason_required", None, &c, id);
                     }
-                    let value = String::from_utf8_lossy(&crate::routes::unescape(
+                    let value = setjoin_http_wire::query::path_text(
                         r.uri().path().rsplit('/').next().unwrap_or(""),
-                    ))
-                    .into_owned();
+                    );
                     let Ok(target) = value.parse::<i64>() else {
                         return problem(400, "invalid id", Some(&path), &c, id);
                     };
@@ -326,10 +320,9 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                     };
                 }
                 if r.method() == hyper::Method::DELETE {
-                    let value = String::from_utf8_lossy(&crate::routes::unescape(
+                    let value = setjoin_http_wire::query::path_text(
                         r.uri().path().rsplit('/').next().unwrap_or(""),
-                    ))
-                    .into_owned();
+                    );
                     let is_default =
                         crate::routes::path_score("/api/me/sharing/default/{id}", r.uri().path())
                             .is_some();
@@ -448,7 +441,7 @@ async fn sharing_worker_read_json(
     values: &[&(dyn setjoin_pg::ToSql + Sync)],
 ) -> Result<Value, setjoin_pg::StatementFailure> {
     let mut tx = worker.begin_repeatable_read_only().await?;
-    let rows = tx.query_iterated_contract(contract, values).await?;
+    let rows = tx.query_contract(contract, values).await?;
     tx.commit().await?;
     setjoin_drive::decode_json_rows(&rows)
 }
@@ -846,22 +839,10 @@ impl<'de> serde::Deserialize<'de> for Fields {
     }
 }
 fn decode_body(bytes: &[u8], known: &[(&str, bool)]) -> Result<Value, ()> {
-    use serde::Deserialize;
-    let text = go_json_text(bytes);
-    let mut decoder = serde_json::Deserializer::from_str(&text);
-    let fields = Fields::deserialize(&mut decoder).map_err(|_| ())?;
-    let fold = |s: &str| {
-        s.chars()
-            .map(|c| match c {
-                'ſ' => 'S',
-                'K' => 'K',
-                c => c.to_ascii_uppercase(),
-            })
-            .collect::<String>()
-    };
+    let fields = setjoin_http_wire::input::parse_json::<Fields>(bytes).map_err(|_| ())?;
     let mut out = serde_json::Map::new();
     for (key, raw) in fields.0 {
-        if let Some((name, integer)) = known.iter().find(|(name, _)| fold(name) == fold(&key)) {
+        if let Some((name, integer)) = known.iter().find(|(name, _)| **name == key) {
             if raw.get() == "null" {
                 continue;
             }
@@ -875,9 +856,6 @@ fn decode_body(bytes: &[u8], known: &[(&str, bool)]) -> Result<Value, ()> {
     }
     Ok(Value::Object(out))
 }
-
-use setjoin_http_wire::{go_utf8, input::go_json_text};
-
 
 fn locale(headers: &hyper::HeaderMap) -> String {
     let raw = headers

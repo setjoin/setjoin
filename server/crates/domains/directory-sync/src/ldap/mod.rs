@@ -162,14 +162,6 @@ pub fn go_quote(s: &str) -> String {
     out
 }
 
-/// Go `json.Marshal` of a string/value: compact, HTML-escaped.
-pub fn go_json_string(s: &str) -> String {
-    crate::go_escape(&serde_json::to_string(s).expect("string"))
-}
-pub fn go_json(v: &serde_json::Value) -> String {
-    crate::go_escape(&serde_json::to_string(v).expect("value"))
-}
-
 /// `time.Now().UTC().Format(time.RFC3339)`.
 pub fn rfc3339_now() -> String {
     let secs = SystemTime::now()

@@ -421,6 +421,23 @@ async fn handle(
             return response;
         }
     }
+    // Validate the whole target before a missing or ill-formed value can be
+    // mistaken for a default. Auth owns its protocol-specific query denials.
+    let valid_text = setjoin_http_wire::query::valid_url_text;
+    if !valid_text(req.uri().path())
+        || (!auth_target && req.uri().query().is_some_and(|query| !valid_text(query)))
+    {
+        let id = setjoin_http_wire::response::request_id(
+            req.headers().get("x-request-id"),
+            jmap::random().unwrap_or([0; 16]),
+        );
+        return setjoin_http_wire::response::status_problem(
+            400,
+            "invalid URL encoding",
+            identity.proto,
+            &id,
+        );
+    }
     let mut csrf_verified = false;
     // Owner-approved security fix 2026-11-05 (#491): the global CSRF gate runs
     // before the over-budget branch. An over-budget request that is not answered

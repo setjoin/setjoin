@@ -5,7 +5,7 @@
 //! token forwards the untouched request to Go, as every family adapter does, so Go keeps
 //! answering 401 and any state it alone can judge. Errors are Go's bare `WriteError`.
 use crate::admin_identity_input::query;
-use crate::mailboxes::{bare, unknown_outcome};
+use crate::mailboxes::unknown_outcome;
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use serde::de::{MapAccess, Visitor};
@@ -151,7 +151,7 @@ impl<'de> serde::Deserialize<'de> for PolicyBody {
                             }
                         };
                     }
-                    match crate::guests_input::fold(&key).as_str() {
+                    match key.as_str() {
                         "priority" => {
                             if let Some(value) = map.next_value::<Option<i64>>()? {
                                 body.priority = Some(value);
@@ -202,7 +202,7 @@ impl<'de> serde::Deserialize<'de> for AuditBody {
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<AuditBody, M::Error> {
                 let mut body = AuditBody::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if crate::guests_input::fold(&key) == "audit_id" {
+                    if key == "audit_id" {
                         if let Some(value) = map.next_value::<Option<i64>>()? {
                             body.audit_id = value;
                         }
@@ -236,7 +236,7 @@ impl<'de> serde::Deserialize<'de> for ConfirmBody {
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<ConfirmBody, M::Error> {
                 let mut body = ConfirmBody::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if crate::guests_input::fold(&key) == "confirm" {
+                    if key == "confirm" {
                         if let Some(value) = map.next_value::<Option<bool>>()? {
                             body.confirm = value;
                         }
@@ -251,18 +251,8 @@ impl<'de> serde::Deserialize<'de> for ConfirmBody {
     }
 }
 
-/// `[]int64`: `null` is empty, a `null` element is zero, a non-array is a decode error.
+#[derive(serde::Deserialize)]
 struct Ids(Vec<i64>);
-impl<'de> serde::Deserialize<'de> for Ids {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        let list = Option::<Vec<Option<i64>>>::deserialize(decoder)?;
-        Ok(Ids(list
-            .unwrap_or_default()
-            .into_iter()
-            .map(|id| id.unwrap_or(0))
-            .collect()))
-    }
-}
 
 impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
     fn requires_session(&self, _req: &Request<Body>) -> bool {
@@ -296,12 +286,12 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
             };
             let Some(operation) = crate::jmap::random() else {
-                return bare(503, "service unavailable", &c, "");
+                return c.problem(503, "service unavailable", "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
-                return bare(500, "database error", &c, &id);
+                return c.problem(500, "database error", &id);
             };
             let actor = auth.context();
             let required = gate(what);
@@ -319,7 +309,7 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             };
             let domain_scope = admin_principal.enforced_domain_scope().unwrap_or(0);
             if admin_principal.refused_for_scope(required) {
@@ -336,7 +326,7 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             }
             let Ok(admin) = admin_principal.require_any_permission(required) else {
                 let _ = setjoin_conditional_access::console_denied(
@@ -347,7 +337,7 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             };
             let head = r.method() == Method::HEAD;
             let reply = |body: String, status: u16| {
@@ -365,7 +355,7 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                 response
             };
             let no_content = || setjoin_http_wire::response::no_content(c.identity.proto, &id);
-            let failed = |p: db::Projected| bare(p.status, &p.detail, &c, &id);
+            let failed = |p: db::Projected| c.problem(p.status, &p.detail, &id);
             let refused = |e: &setjoin_pg::Rejection<setjoin_pg::StatementFailure>| {
                 failed(db::project_rejection(e))
             };
@@ -393,14 +383,14 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                     let include = query(r.uri(), "include_deleted").as_deref() == Some("1");
                     match db::list(&factory, &admin, include).await {
                         Ok(body) => reply(body, 200),
-                        Err(_) => bare(500, "database error", &c, &id),
+                        Err(_) => c.problem(500, "database error", &id),
                     }
                 }
                 Action::PolicyCreate | Action::PolicyUpdate => {
                     let update = what == Action::PolicyUpdate;
                     let target = if update {
                         let Some(target) = policy_id() else {
-                            return bare(400, "invalid policy ID", &c, &id);
+                            return c.problem(400, "invalid policy ID", &id);
                         };
                         Some(target)
                     } else {
@@ -409,14 +399,14 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                     let Ok(body) =
                         crate::admin_identity_input::first::<PolicyBody>(&mut r, 1 << 20).await
                     else {
-                        return bare(400, "invalid JSON", &c, &id);
+                        return c.problem(400, "invalid JSON", &id);
                     };
                     if body.name.is_empty() {
-                        return bare(400, "name is required", &c, &id);
+                        return c.problem(400, "name is required", &id);
                     }
                     // #249: reject out-of-range priorities before PostgreSQL integer cast (22003 -> 500).
                     if body.priority.is_some_and(|p| i32::try_from(p).is_err()) {
-                        return bare(400, "priority must be a 32-bit integer", &c, &id);
+                        return c.problem(400, "priority must be a 32-bit integer", &id);
                     }
                     // F6 + #249: validate policy document shape before the reducer; reject explicit
                     // JSON `null` for conditions/actions rather than failing a DB NOT NULL/object CHECK.
@@ -431,14 +421,14 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                         _ => Ok(None),
                     };
                     let Ok(conditions) = parse(&body.conditions) else {
-                        return bare(400, "conditions: invalid JSON object", &c, &id);
+                        return c.problem(400, "conditions: invalid JSON object", &id);
                     };
                     let Ok(actions) = parse(&body.actions) else {
-                        return bare(400, "actions: invalid JSON object", &c, &id);
+                        return c.problem(400, "actions: invalid JSON object", &id);
                     };
                     if let Err(e) = policy::validate_document(conditions.as_ref(), actions.as_ref())
                     {
-                        return bare(400, &e.to_string(), &c, &id);
+                        return c.problem(400, &e.to_string(), &id);
                     }
                     let request = db::Policy {
                         name: &body.name,
@@ -473,28 +463,26 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                         Ok(db::Gate::Allowed) => {}
                         Ok(db::Gate::NotFound) => return failed(db::not_found()),
                         Ok(db::Gate::Forbidden) => {
-                            return bare(
+                            return c.problem(
                                 403,
                                 "policy scope is outside your administrative scope",
-                                &c,
                                 &id,
                             )
                         }
-                        Err(_) => return bare(500, "database error", &c, &id),
+                        Err(_) => return c.problem(500, "database error", &id),
                     }
                     // Owner decision 2026-11-06: a domain-limited admin's policy cannot take
                     // effect before an org-wide policy.
                     match db::priority_allowed(&factory, &admin, body.priority, None).await {
                         Ok(true) => {}
                         Ok(false) => {
-                            return bare(
+                            return c.problem(
                                 403,
                                 "priority must come after every organization-wide policy",
-                                &c,
                                 &id,
                             )
                         }
-                        Err(_) => return bare(500, "database error", &c, &id),
+                        Err(_) => return c.problem(500, "database error", &id),
                     }
                     match db::save(&factory, &admin, &ip, target, &request, operation).await {
                         CommandOutcome::Committed(out) => {
@@ -508,12 +496,12 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                 }
                 Action::PolicyDelete | Action::PolicyRestore => {
                     let Some(target) = policy_id() else {
-                        return bare(400, "invalid policy ID", &c, &id);
+                        return c.problem(400, "invalid policy ID", &id);
                     };
                     match db::gate(&factory, &admin, Some(target), None, None, false).await {
                         Ok(db::Gate::Allowed) => {}
                         Ok(_) => return failed(db::not_found()),
-                        Err(_) => return bare(500, "database error", &c, &id),
+                        Err(_) => return c.problem(500, "database error", &id),
                     }
                     let outcome = if what == Action::PolicyDelete {
                         db::soft_delete(&factory, &admin, target, operation).await
@@ -532,27 +520,26 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                     let Ok(body) =
                         crate::admin_identity_input::first::<AuditBody>(&mut r, 1 << 16).await
                     else {
-                        return bare(400, "invalid JSON", &c, &id);
+                        return c.problem(400, "invalid JSON", &id);
                     };
                     if body.audit_id == 0 {
-                        return bare(400, "audit_id is required", &c, &id);
+                        return c.problem(400, "audit_id is required", &id);
                     }
                     match db::gate(&factory, &admin, None, Some(body.audit_id), None, false).await {
                         Ok(db::Gate::Allowed) => {}
                         Ok(_) => return failed(db::not_found()),
-                        Err(_) => return bare(500, "database error", &c, &id),
+                        Err(_) => return c.problem(500, "database error", &id),
                     }
                     match db::priority_allowed(&factory, &admin, None, Some(body.audit_id)).await {
                         Ok(true) => {}
                         Ok(false) => {
-                            return bare(
+                            return c.problem(
                                 403,
                                 "priority must come after every organization-wide policy",
-                                &c,
                                 &id,
                             )
                         }
-                        Err(_) => return bare(500, "database error", &c, &id),
+                        Err(_) => return c.problem(500, "database error", &id),
                     }
                     match db::restore_from_audit(&factory, &admin, body.audit_id, operation).await {
                         CommandOutcome::Committed(new) => reply(
@@ -566,18 +553,19 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                     }
                 }
                 Action::PolicyReorder => {
-                    let Ok(ids) = crate::admin_identity_input::first::<Ids>(&mut r, 1 << 20).await
+                    let Ok(ids) =
+                        setjoin_http_wire::input::read_json_body::<Ids>(&mut r, 1 << 20).await
                     else {
-                        return bare(400, "invalid JSON: expected array of policy IDs", &c, &id);
+                        return c.problem(400, "invalid JSON: expected array of policy IDs", &id);
                     };
                     if ids.0.is_empty() {
-                        return bare(400, "at least one policy ID required", &c, &id);
+                        return c.problem(400, "at least one policy ID required", &id);
                     }
                     for policy in &ids.0 {
                         match db::gate(&factory, &admin, Some(*policy), None, None, false).await {
                             Ok(db::Gate::Allowed) => {}
                             Ok(_) => return failed(db::not_found()),
-                            Err(_) => return bare(500, "database error", &c, &id),
+                            Err(_) => return c.problem(500, "database error", &id),
                         }
                     }
                     match db::reorder(&factory, &admin, &ip, &ids.0, operation).await {
@@ -590,17 +578,17 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                 }
                 Action::PolicyPromote => {
                     let Some(target) = policy_id() else {
-                        return bare(400, "invalid policy ID", &c, &id);
+                        return c.problem(400, "invalid policy ID", &id);
                     };
                     let Ok(body) =
                         crate::admin_identity_input::first::<ConfirmBody>(&mut r, 1 << 16).await
                     else {
-                        return bare(400, "invalid JSON", &c, &id);
+                        return c.problem(400, "invalid JSON", &id);
                     };
                     match db::gate(&factory, &admin, Some(target), None, None, false).await {
                         Ok(db::Gate::Allowed) => {}
                         Ok(_) => return failed(db::not_found()),
-                        Err(_) => return bare(500, "database error", &c, &id),
+                        Err(_) => return c.problem(500, "database error", &id),
                     }
                     // Step 1: the 7d impact summary, read before any decision.
                     let summary = match db::impact(&factory, &admin, target, None).await {
@@ -608,7 +596,7 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                         Err(e) => return failed(db::project(&e)),
                     };
                     let Some((would_block, admins, window)) = db::parse_summary(&summary) else {
-                        return bare(500, "impact read failed", &c, &id);
+                        return c.problem(500, "impact read failed", &id);
                     };
                     if !body.confirm {
                         // Preview only: a read, never a mutation.
@@ -621,7 +609,7 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                                     Err(e) => return failed(db::project(&e)),
                                 };
                             let Some(mut preview) = db::parse_list(&list) else {
-                                return bare(500, "impact read failed", &c, &id);
+                                return c.problem(500, "impact read failed", &id);
                             };
                             preview.would_block_users = would_block;
                             preview.would_block_admins = admins;

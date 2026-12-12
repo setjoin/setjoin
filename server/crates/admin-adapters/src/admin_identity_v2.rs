@@ -266,9 +266,7 @@ fn action(method: &Method, path: &str) -> Option<Action> {
 
 /// Go's `r.PathValue`: the percent-decoded segment at `index` of the full path.
 pub(crate) fn segment(path: &str, index: usize) -> String {
-    crate::guests_input::go_utf8(&crate::routes::unescape(
-        path.split('/').nth(index).unwrap_or(""),
-    ))
+    setjoin_http_wire::query::path_text(path.split('/').nth(index).unwrap_or(""))
 }
 
 impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
@@ -297,7 +295,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
         let factory = self.tx_factory.clone();
         Box::pin(async move {
             let Some(what) = action(r.method(), r.uri().path()) else {
-                return bare(404, "not found", &c, "");
+                return c.problem(404, "not found", "");
             };
             let verdict =
                 crate::deny::admit(&exec, &keys, &issuer, &r, crate::deny::Scope::Member).await;
@@ -306,13 +304,13 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
             };
             let Some(operation) = crate::jmap::random() else {
-                return bare(503, "service unavailable", &c, "");
+                return c.problem(503, "service unavailable", "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let actor = auth.context();
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
-                return bare(503, "service unavailable", &c, &id);
+                return c.problem(503, "service unavailable", &id);
             };
             let admin_principal = if actor.signed_admin() {
                 factory.mint_admin_from_authorized(&auth, &ip).await.ok()
@@ -321,7 +319,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
             };
             let path = r.uri().path().to_owned();
             let go_path = path.strip_prefix("/api").unwrap_or(&path).to_owned();
-            let go_path = crate::guests_input::go_utf8(&crate::routes::unescape(&go_path));
+            let go_path = setjoin_http_wire::query::path_text(&go_path);
             // Go's audited route guard: `RequirePermAudited` (users.read, audit.read),
             // `RequireAnyPermAudited` (the Auth console set) or
             // `RequireAnyPermissionSetAudited` (the job access sets).
@@ -361,7 +359,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             };
             let passed = match what {
                 Action::Job | Action::JobResults | Action::JobCancel => {
@@ -386,7 +384,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             }
             if !authority.allows_any(required) {
                 let _ = setjoin_admin_identity::console_denied(
@@ -397,7 +395,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             }
             let scope = authority.enforced_domain_scope().unwrap_or(0);
             if authority.refused_for_scope(required) {
@@ -414,7 +412,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             }
             let Ok(admin_proof) = authority.require_any_permission(required) else {
                 let _ = setjoin_admin_identity::console_denied(
@@ -425,7 +423,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             };
             // The handlers' own source-wide gates (`requireUnscopedIdentityAdmin`: every
             // permission, then scope; `requireAnyUnscopedIdentityAdmin`: scope, then one).
@@ -473,7 +471,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                 _ => None,
             };
             if let Some(detail) = handler_gate {
-                return bare(403, detail, &c, &id);
+                return c.problem(403, detail, &id);
             }
             // Go's `RequireReason(identity.write)` in front of the source, decision and
             // diagnostic writes.
@@ -502,7 +500,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                     .is_none_or(|v| v.as_bytes().is_empty())
             {
                 wr::missing_reason(&factory, &user_principal, &ip, operation).await;
-                return bare(400, "reason_required", &c, &id);
+                return c.problem(400, "reason_required", &id);
             }
             let user = actor.user_id();
             let now = std::time::SystemTime::now()
@@ -568,7 +566,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                     let Some(job) = db::parse_uuid(&segment(&path, 6))
                         .filter(|u| u != "00000000-0000-0000-0000-000000000000")
                     else {
-                        return bare(400, "invalid identity job id", &c, &id);
+                        return c.problem(400, "invalid identity job id", &id);
                     };
                     let held = |kind: &str| match kind {
                         "diagnostics" => authority.global_any(&["audit.export"]),
@@ -588,7 +586,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         }
                     };
                     if raw.is_empty() || raw == "null" {
-                        return bare(404, "identity job not found", &c, &id);
+                        return c.problem(404, "identity job not found", &id);
                     }
                     let state: Option<(String, bool)> =
                         serde_json::from_str::<serde_json::Value>(&raw)
@@ -617,10 +615,18 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                             });
                     if what == Action::Job {
                         let Some((kind, terminal)) = state else {
-                            return bare(500, "identity job returned an invalid response", &c, &id);
+                            return c.problem(
+                                500,
+                                "identity job returned an invalid response",
+                                &id,
+                            );
                         };
                         if !held(&kind) {
-                            return bare(403, "identity job permission is no longer held", &c, &id);
+                            return c.problem(
+                                403,
+                                "identity job permission is no longer held",
+                                &id,
+                            );
                         }
                         let mut response =
                             raw_json(raw, r.method(), r.headers().get("if-none-match"), &c, &id);
@@ -633,7 +639,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         return response;
                     }
                     if !state.as_ref().is_some_and(|(kind, _)| held(kind)) {
-                        return bare(403, "identity job permission is no longer held", &c, &id);
+                        return c.problem(403, "identity job permission is no longer held", &id);
                     }
                     let mut after = 0i64;
                     let mut limit = 100i32;
@@ -641,17 +647,16 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                     if let Some(value) = pairs.get("after").filter(|v| !v.is_empty()) {
                         match value.parse::<i64>() {
                             Ok(n) if n >= 0 => after = n,
-                            _ => return bare(400, "invalid identity job result cursor", &c, &id),
+                            _ => return c.problem(400, "invalid identity job result cursor", &id),
                         }
                     }
                     if let Some(value) = pairs.get("limit").filter(|v| !v.is_empty()) {
                         match value.parse::<i64>() {
                             Ok(n) if (1..=500).contains(&n) => limit = n as i32,
                             _ => {
-                                return bare(
+                                return c.problem(
                                     400,
                                     "identity job result limit must be between 1 and 500",
-                                    &c,
                                     &id,
                                 )
                             }
@@ -661,7 +666,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         .await
                     {
                         Ok(raw) if raw.is_empty() || raw == "null" => {
-                            bare(404, "identity job not found", &c, &id)
+                            c.problem(404, "identity job not found", &id)
                         }
                         Ok(raw) => {
                             raw_json(raw, r.method(), r.headers().get("if-none-match"), &c, &id)
@@ -672,22 +677,21 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                 Action::SourceDetail => {
                     let key = segment(&path, 6);
                     if !db::valid_source_key(&key) {
-                        return bare(400, "invalid identity source key", &c, &id);
+                        return c.problem(400, "invalid identity source key", &id);
                     }
                     let row = match ops::load_source(&factory, &admin_proof, &key).await {
                         Ok(Some(row)) => row,
-                        Ok(None) => return bare(404, "identity source not found", &c, &id),
-                        Err(_) => return bare(500, "identity source lookup failed", &c, &id),
+                        Ok(None) => return c.problem(404, "identity source not found", &id),
+                        Err(_) => return c.problem(500, "identity source lookup failed", &id),
                     };
                     let stored = match secrets.codec(&worker).await {
                         Some(codec) => ops::decode_stored(&codec, &key, &row.envelope),
                         None => None,
                     };
                     let Some(stored) = stored else {
-                        return bare(
+                        return c.problem(
                             500,
                             "identity source stored document cannot be decrypted",
-                            &c,
                             &id,
                         );
                     };
@@ -696,7 +700,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                 }
                 Action::Lifecycle(name) => {
                     let Some(bytes) = read_body(&mut r).await else {
-                        return bare(400, "invalid identity source lifecycle request", &c, &id);
+                        return c.problem(400, "invalid identity source lifecycle request", &id);
                     };
                     let members = match wr::strict_object(
                         &bytes,
@@ -717,29 +721,29 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         wr::text(&members, "idempotencyKey"),
                         wr::text(&members, "reason"),
                     ) else {
-                        return bare(400, "invalid identity source lifecycle request", &c, &id);
+                        return c.problem(400, "invalid identity source lifecycle request", &id);
                     };
                     let expected = match expected_generation(&r, &expected_text) {
                         Ok(n) => n,
-                        Err((status, detail)) => return bare(status, detail, &c, &id),
+                        Err((status, detail)) => return c.problem(status, detail, &id),
                     };
                     let idempotency = match mutation_key(&r, &key_text) {
                         Ok(k) => k,
-                        Err((status, detail)) => return bare(status, detail, &c, &id),
+                        Err((status, detail)) => return c.problem(status, detail, &id),
                     };
                     if let Err((status, detail)) = reason_matches(&r, &reason) {
-                        return bare(status, detail, &c, &id);
+                        return c.problem(status, detail, &id);
                     }
                     // `requireUnscopedIdentityAdmin()`: identity.write, then scope.
                     if !authority.global_any(&["identity.write"]) {
-                        return bare(403, LIVE, &c, &id);
+                        return c.problem(403, LIVE, &id);
                     }
                     if scope != 0 {
-                        return bare(403, UNSCOPED, &c, &id);
+                        return c.problem(403, UNSCOPED, &id);
                     }
                     let key = segment(&path, 6);
                     if !db::valid_source_key(&key) {
-                        return bare(400, "invalid identity source key", &c, &id);
+                        return c.problem(400, "invalid identity source key", &id);
                     }
                     let outcome = wr::lifecycle(
                         &factory,
@@ -786,10 +790,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                             }
                         });
                     let Some(generation) = generation else {
-                        return bare(
+                        return c.problem(
                             500,
                             "identity source lifecycle returned invalid result",
-                            &c,
                             &id,
                         );
                     };
@@ -813,35 +816,15 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                 Action::MappingsPut => {
                     // `requireUnscopedIdentityAdmin()` opens the handler.
                     if let Some(refused) = unscoped_all_identity(&authority) {
-                        return bare(403, refused, &c, &id);
+                        return c.problem(403, refused, &id);
                     }
                     let (provider_type, provider_id) = (segment(&path, 5), segment(&path, 6));
-                    // `http.MaxBytesReader(1 MiB)` then a first-value decode: any failure is
-                    // "invalid JSON".
-                    let bytes = {
-                        use http_body_util::BodyExt;
-                        let mut bytes = Vec::new();
-                        let mut over = false;
-                        while let Some(frame) = r.body_mut().frame().await {
-                            let Ok(frame) = frame else {
-                                over = true;
-                                break;
-                            };
-                            if let Ok(data) = frame.into_data() {
-                                bytes.extend_from_slice(&data);
-                                if bytes.len() > 1 << 20 {
-                                    over = true;
-                                    break;
-                                }
-                            }
-                        }
-                        (!over).then(|| crate::guests_input::go_json_bytes(&bytes))
-                    };
+                    let bytes = setjoin_http_wire::input::read_body(&mut r, 1 << 20).await.ok();
                     let Some(list) = bytes.and_then(|b| wr::decode_group_mappings(&b)) else {
-                        return bare(400, "invalid JSON", &c, &id);
+                        return c.problem(400, "invalid JSON", &id);
                     };
                     if let Err(detail) = wr::validate_group_mappings(&list) {
-                        return bare(400, &detail, &c, &id);
+                        return c.problem(400, &detail, &id);
                     }
                     let rendered = wr::render_group_mappings(&list);
                     let permissions: Vec<String> =
@@ -861,8 +844,8 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         CommandOutcome::Committed(v) if v.status == 204 => {
                             setjoin_http_wire::response::no_content(c.identity.proto, &id)
                         }
-                        CommandOutcome::Committed(v) => bare(v.status, &v.detail, &c, &id),
-                        CommandOutcome::RolledBack(_) => bare(500, "update failed", &c, &id),
+                        CommandOutcome::Committed(v) => c.problem(v.status, &v.detail, &id),
+                        CommandOutcome::RolledBack(_) => c.problem(500, "update failed", &id),
                         CommandOutcome::Unknown { operation } => {
                             unknown_outcome(operation, &c, &id)
                         }
@@ -870,7 +853,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                 }
                 Action::Plan => {
                     let Some(bytes) = read_body(&mut r).await else {
-                        return bare(400, "invalid identity source document", &c, &id);
+                        return c.problem(400, "invalid identity source document", &id);
                     };
                     let text = match wr::single_value(&bytes) {
                         Ok(text) => text.to_owned(),
@@ -880,14 +863,14 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                     };
                     let document = match src::validate(&text) {
                         src::Validation::Valid(d) => d,
-                        src::Validation::Refuse(detail) => return bare(400, &detail, &c, &id),
+                        src::Validation::Refuse(detail) => return c.problem(400, &detail, &id),
                     };
                     if let Some(refused) = unscoped_all_identity(&authority) {
-                        return bare(403, refused, &c, &id);
+                        return c.problem(403, refused, &id);
                     }
                     let row = match ops::load_source(&factory, &admin_proof, &document.key).await {
                         Ok(row) => row,
-                        Err(_) => return bare(500, "identity source plan failed", &c, &id),
+                        Err(_) => return c.problem(500, "identity source plan failed", &id),
                     };
                     let mut changed = true;
                     let mut operations = "[\"create_draft\"]".to_owned();
@@ -898,10 +881,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                             None => None,
                         };
                         let Some(stored) = stored else {
-                            return bare(
+                            return c.problem(
                                 500,
                                 "identity source stored document cannot be decrypted",
-                                &c,
                                 &id,
                             );
                         };
@@ -913,18 +895,18 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         };
                         current = format!(",\"currentGeneration\":\"{}\"", row.generation);
                     }
-                    let body = setjoin_admin_identity::go_escape(&format!(
+                    let body = format!(
                         "{{\"sourceKey\":{},\"create\":{},\"changed\":{changed}{current},\"desired\":{},\"operations\":{operations}}}",
                         serde_json::to_string(&document.key).expect("string"),
                         row.is_none(),
                         document.canonical
-                    ));
+                    );
                     return raw_json(body, r.method(), r.headers().get("if-none-match"), &c, &id);
                 }
                 Action::Apply => {
                     const BAD: &str = "invalid identity source apply request";
                     let Some(bytes) = read_body(&mut r).await else {
-                        return bare(400, BAD, &c, &id);
+                        return c.problem(400, BAD, &id);
                     };
                     let members = match wr::strict_object(
                         &bytes,
@@ -937,7 +919,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         wr::text(&members, "reason"),
                         wr::text(&members, "idempotencyKey"),
                     ) else {
-                        return bare(400, BAD, &c, &id);
+                        return c.problem(400, BAD, &id);
                     };
                     let raw_document = members
                         .get("document")
@@ -945,7 +927,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         .unwrap_or_default();
                     let document = match src::validate(&raw_document) {
                         src::Validation::Valid(d) => d,
-                        src::Validation::Refuse(detail) => return bare(400, &detail, &c, &id),
+                        src::Validation::Refuse(detail) => return c.problem(400, &detail, &id),
                     };
                     let path_key = if r.method() == Method::PUT {
                         segment(&path, 6)
@@ -953,22 +935,21 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         String::new()
                     };
                     if !path_key.is_empty() && path_key != document.key {
-                        return bare(
+                        return c.problem(
                             400,
                             "path sourceKey must match document metadata.sourceKey",
-                            &c,
                             &id,
                         );
                     }
                     let idempotency = match mutation_key(&r, &key_text) {
                         Ok(k) => k,
-                        Err((status, detail)) => return bare(status, detail, &c, &id),
+                        Err((status, detail)) => return c.problem(status, detail, &id),
                     };
                     if let Err((status, detail)) = reason_matches(&r, &reason) {
-                        return bare(status, detail, &c, &id);
+                        return c.problem(status, detail, &id);
                     }
                     if let Some(refused) = unscoped_all_identity(&authority) {
-                        return bare(403, refused, &c, &id);
+                        return c.problem(403, refused, &id);
                     }
                     let mut expected: Option<i64> = None;
                     let mut kept: std::collections::BTreeMap<String, String> = Default::default();
@@ -977,7 +958,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         Ok(Some(row)) => {
                             match expected_generation(&r, &row.generation.to_string()) {
                                 Ok(n) => expected = Some(n),
-                                Err((status, detail)) => return bare(status, detail, &c, &id),
+                                Err((status, detail)) => return c.problem(status, detail, &id),
                             }
                             let stored = match secrets.codec(&worker).await {
                                 Some(codec) => {
@@ -986,10 +967,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                                 None => None,
                             };
                             let Some(stored) = stored else {
-                                return bare(
+                                return c.problem(
                                     500,
                                     "identity source stored document cannot be decrypted",
-                                    &c,
                                     &id,
                                 );
                             };
@@ -998,15 +978,14 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         }
                         Ok(None) => {
                             if !header_text(&r, "if-match").trim().is_empty() {
-                                return bare(
+                                return c.problem(
                                     412,
                                     "new identity source must not send If-Match",
-                                    &c,
                                     &id,
                                 );
                             }
                         }
-                        Err(_) => return bare(500, "identity source lookup failed", &c, &id),
+                        Err(_) => return c.problem(500, "identity source lookup failed", &id),
                     }
                     let sealed = match secrets.codec(&worker).await {
                         Some(codec) => codec
@@ -1019,7 +998,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         None => None,
                     };
                     let Some((envelope, key_version)) = sealed else {
-                        return bare(503, "identity source encryption is unavailable", &c, &id);
+                        return c.problem(503, "identity source encryption is unavailable", &id);
                     };
                     let input = src::Apply {
                         document: &document,
@@ -1043,44 +1022,42 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                 }
                 Action::Secret(rotate) => {
                     if let Some(refused) = unscoped_all_identity(&authority) {
-                        return bare(403, refused, &c, &id);
+                        return c.problem(403, refused, &id);
                     }
                     let content_type = header_text(&r, "content-type");
                     if !is_octet_stream(&content_type) {
-                        return bare(
+                        return c.problem(
                             415,
                             "identity source secrets require application/octet-stream",
-                            &c,
                             &id,
                         );
                     }
                     let (key, name) = (segment(&path, 6), segment(&path, 8));
                     if !db::valid_source_key(&key) || !src::bounded(&name, 64) {
-                        return bare(400, "invalid identity source secret path", &c, &id);
+                        return c.problem(400, "invalid identity source secret path", &id);
                     }
                     let row = match ops::load_source(&factory, &admin_proof, &key).await {
                         Ok(Some(row)) => row,
-                        Ok(None) => return bare(404, "identity source not found", &c, &id),
-                        Err(_) => return bare(500, "identity source lookup failed", &c, &id),
+                        Ok(None) => return c.problem(404, "identity source not found", &id),
+                        Err(_) => return c.problem(500, "identity source lookup failed", &id),
                     };
                     if !ops::secret_catalog(&row.kind).contains(&name.as_str()) {
-                        return bare(
+                        return c.problem(
                             400,
                             "secret name is not valid for this source kind",
-                            &c,
                             &id,
                         );
                     }
                     let expected = match expected_generation(&r, &row.generation.to_string()) {
                         Ok(n) => n,
-                        Err((status, detail)) => return bare(status, detail, &c, &id),
+                        Err((status, detail)) => return c.problem(status, detail, &id),
                     };
                     let idempotency =
                         match db::parse_uuid(header_text(&r, "idempotency-key").trim())
                             .filter(|u| u != "00000000-0000-0000-0000-000000000000")
                         {
                             Some(k) => k,
-                            None => return bare(400, "invalid Idempotency-Key", &c, &id),
+                            None => return c.problem(400, "invalid Idempotency-Key", &id),
                         };
                     // Binary secret endpoints have no JSON body; accept X-Audit-Reason directly
                     // when X-Identity-Reason is omitted, and require exact equality when
@@ -1089,25 +1066,29 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                     let reason = if r.headers().contains_key("x-identity-reason") {
                         let identity_reason = header_text(&r, "x-identity-reason");
                         if let Err((status, detail)) = reason_matches(&r, &identity_reason) {
-                            return bare(status, detail, &c, &id);
+                            return c.problem(status, detail, &id);
                         }
                         identity_reason
                     } else if wr::valid_reason(&audit_reason) {
                         audit_reason
                     } else {
-                        return bare(400, "invalid X-Audit-Reason", &c, &id);
+                        return c.problem(400, "invalid X-Audit-Reason", &id);
                     };
                     let secret = match read_secret(&mut r).await {
                         Ok(bytes) => bytes,
                         Err(SecretError::TooLarge) => {
-                            return bare(413, "identity source secret exceeds 65536 bytes", &c, &id)
+                            return c.problem(
+                                413,
+                                "identity source secret exceeds 65536 bytes",
+                                &id,
+                            )
                         }
                         Err(SecretError::Unreadable) => {
-                            return bare(400, "identity source secret could not be read", &c, &id)
+                            return c.problem(400, "identity source secret could not be read", &id)
                         }
                     };
                     if secret.is_empty() {
-                        return bare(400, "identity source secret must be non-empty", &c, &id);
+                        return c.problem(400, "identity source secret must be non-empty", &id);
                     }
                     let codec = secrets.codec(&worker).await;
                     let stored = match &codec {
@@ -1115,18 +1096,16 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         None => None,
                     };
                     let Some(mut stored) = stored else {
-                        return bare(
+                        return c.problem(
                             500,
                             "identity source stored document cannot be decrypted",
-                            &c,
                             &id,
                         );
                     };
                     if rotate && stored.secrets.get(&name).is_none_or(|v| v.is_empty()) {
-                        return bare(
+                        return c.problem(
                             409,
                             "cannot rotate an identity source secret that is not configured",
-                            &c,
                             &id,
                         );
                     }
@@ -1152,7 +1131,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                             .map(|envelope| (envelope, i64::from(codec.active_version())))
                     });
                     let Some((envelope, key_version)) = sealed else {
-                        return bare(503, "identity source encryption is unavailable", &c, &id);
+                        return c.problem(503, "identity source encryption is unavailable", &id);
                     };
                     return finish_generation(
                         src::set_secret(
@@ -1181,11 +1160,11 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                 }
                 Action::DryRun => {
                     if let Some(refused) = unscoped_all_identity(&authority) {
-                        return bare(403, refused, &c, &id);
+                        return c.problem(403, refused, &id);
                     }
                     const BAD: &str = "invalid identity source dry-run request";
                     let Some(bytes) = read_body(&mut r).await else {
-                        return bare(400, BAD, &c, &id);
+                        return c.problem(400, BAD, &id);
                     };
                     let members = match wr::strict_object(
                         &bytes,
@@ -1199,45 +1178,44 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         wr::text(&members, "idempotencyKey"),
                         wr::text(&members, "reason"),
                     ) else {
-                        return bare(400, BAD, &c, &id);
+                        return c.problem(400, BAD, &id);
                     };
                     let expected = match expected_generation(&r, &expected_text) {
                         Ok(n) => n,
-                        Err((status, detail)) => return bare(status, detail, &c, &id),
+                        Err((status, detail)) => return c.problem(status, detail, &id),
                     };
                     let idempotency = match mutation_key(&r, &key_text) {
                         Ok(k) => k,
-                        Err((status, detail)) => return bare(status, detail, &c, &id),
+                        Err((status, detail)) => return c.problem(status, detail, &id),
                     };
                     if let Err((status, detail)) = reason_matches(&r, &reason) {
-                        return bare(status, detail, &c, &id);
+                        return c.problem(status, detail, &id);
                     }
                     let key = segment(&path, 6);
                     if !db::valid_source_key(&key) {
-                        return bare(400, "invalid identity source key", &c, &id);
+                        return c.problem(400, "invalid identity source key", &id);
                     }
                     let row = match ops::load_source(&factory, &admin_proof, &key).await {
                         Ok(Some(row)) => row,
-                        Ok(None) => return bare(404, "identity source not found", &c, &id),
-                        Err(_) => return bare(500, "identity source lookup failed", &c, &id),
+                        Ok(None) => return c.problem(404, "identity source not found", &id),
+                        Err(_) => return c.problem(500, "identity source lookup failed", &id),
                     };
                     if expected != row.generation {
-                        return bare(412, "identity source generation is stale", &c, &id);
+                        return c.problem(412, "identity source generation is stale", &id);
                     }
                     let stored = match secrets.codec(&worker).await {
                         Some(codec) => ops::decode_stored(&codec, &key, &row.envelope),
                         None => None,
                     };
                     let Some(stored) = stored else {
-                        return bare(
+                        return c.problem(
                             500,
                             "identity source stored document cannot be decrypted",
-                            &c,
                             &id,
                         );
                     };
                     if !matches!(src::validate(&stored.raw), src::Validation::Valid(_)) {
-                        return bare(409, "stored identity source document is invalid", &c, &id);
+                        return c.problem(409, "stored identity source document is invalid", &id);
                     }
                     let mut posture: Vec<(&str, bool)> = ops::secret_catalog(&row.kind)
                         .iter()
@@ -1263,10 +1241,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         // The directory transport probe (Go `h.sourceProbe`); fail
                         // closed with 503 when no probe is wired.
                         let Some(probe) = secrets.probe.clone() else {
-                            return bare(
+                            return c.problem(
                                 503,
                                 "identity source directory probe is unavailable",
-                                &c,
                                 &id,
                             );
                         };
@@ -1301,7 +1278,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                             serde_json::to_string(&key).expect("string")
                         );
                         return raw_json(
-                            setjoin_admin_identity::go_escape(&body),
+                            body,
                             r.method(),
                             r.headers().get("if-none-match"),
                             &c,
@@ -1361,7 +1338,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                     let Some(job) = db::parse_uuid(&segment(&path, 6))
                         .filter(|u| u != "00000000-0000-0000-0000-000000000000")
                     else {
-                        return bare(400, "invalid identity job id", &c, &id);
+                        return c.problem(400, "invalid identity job id", &id);
                     };
                     let mut held: Vec<String> = Vec::new();
                     if authority.global_any(&["audit.export"]) {
@@ -1384,10 +1361,10 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                     .await
                     {
                         CommandOutcome::Committed(v) => match v.status {
-                            404 => bare(404, "identity job not found", &c, &id),
-                            403 => bare(403, "identity job permission is no longer held", &c, &id),
+                            404 => c.problem(404, "identity job not found", &id),
+                            403 => c.problem(403, "identity job permission is no longer held", &id),
                             _ => match v.body.filter(|b| !b.is_empty() && b != "null") {
-                                None => bare(404, "identity job not found", &c, &id),
+                                None => c.problem(404, "identity job not found", &id),
                                 Some(raw) => raw_json_as(
                                     raw,
                                     202,
@@ -1411,10 +1388,10 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                     let Some(conflict) = db::parse_uuid(&segment(&path, 6))
                         .filter(|u| u != "00000000-0000-0000-0000-000000000000")
                     else {
-                        return bare(400, "invalid conflict id", &c, &id);
+                        return c.problem(400, "invalid conflict id", &id);
                     };
                     let Some(bytes) = read_body(&mut r).await else {
-                        return bare(400, "invalid identity conflict decision", &c, &id);
+                        return c.problem(400, "invalid identity conflict decision", &id);
                     };
                     let members = match wr::strict_object(
                         &bytes,
@@ -1445,38 +1422,37 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         wr::text(&members, "idempotencyKey"),
                     )
                     else {
-                        return bare(400, "invalid identity conflict decision", &c, &id);
+                        return c.problem(400, "invalid identity conflict decision", &id);
                     };
                     let decision_ok = decision == decision.trim()
                         && matches!(decision.as_str(), "link" | "create" | "reject" | "defer");
                     if !wr::valid_reason(&reason) || !decision_ok {
-                        return bare(400, "invalid identity conflict decision", &c, &id);
+                        return c.problem(400, "invalid identity conflict decision", &id);
                     }
                     if header_text(&r, "x-audit-reason") != reason {
-                        return bare(
+                        return c.problem(
                             400,
                             "body reason must exactly match X-Audit-Reason",
-                            &c,
                             &id,
                         );
                     }
                     let idempotency = match mutation_key(&r, &key_text) {
                         Ok(k) => k,
-                        Err((status, detail)) => return bare(status, detail, &c, &id),
+                        Err((status, detail)) => return c.problem(status, detail, &id),
                     };
                     let generation = match expected_generation(&r, &expected_text) {
                         Ok(n) => n,
-                        Err((status, detail)) => return bare(status, detail, &c, &id),
+                        Err((status, detail)) => return c.problem(status, detail, &id),
                     };
                     let mut person: Option<i64> = None;
                     if !person_text.is_empty() {
                         match person_text.parse::<i64>() {
                             Ok(n) if n > 0 => person = Some(n),
-                            _ => return bare(400, "invalid personId", &c, &id),
+                            _ => return c.problem(400, "invalid personId", &id),
                         }
                     }
                     if (decision == "link") != person.is_some() {
-                        return bare(400, "personId is required only for link decisions", &c, &id);
+                        return c.problem(400, "personId is required only for link decisions", &id);
                     }
                     let refusal_detail = if !authority.global_any(&["identity.write"]) {
                         LIVE
@@ -1507,8 +1483,8 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                     .await
                     {
                         CommandOutcome::Committed(v) => match v.status {
-                            404 => bare(404, "identity conflict not found", &c, &id),
-                            403 => bare(403, &v.body.unwrap_or_default(), &c, &id),
+                            404 => c.problem(404, "identity conflict not found", &id),
+                            403 => c.problem(403, &v.body.unwrap_or_default(), &id),
                             _ => raw_json_as(
                                 v.body.unwrap_or_default(),
                                 200,
@@ -1562,11 +1538,11 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                     // Go's `strconv.ParseInt(.., 10, 64)` and `id <= 0`.
                     let Some(person) = segment(&path, 6).parse::<i64>().ok().filter(|n| *n > 0)
                     else {
-                        return bare(400, "invalid person id", &c, &id);
+                        return c.problem(400, "invalid person id", &id);
                     };
                     match db::person(&factory, &admin_proof, user, person).await {
                         Ok(Some(raw)) if raw != "null" && !raw.is_empty() => raw,
-                        Ok(_) => return bare(404, "identity person not found", &c, &id),
+                        Ok(_) => return c.problem(404, "identity person not found", &id),
                         Err(e) => return refuse(e),
                     }
                 }
@@ -1584,16 +1560,16 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                 | Action::Secret(_)
                 | Action::MappingsPut
                 | Action::DryRun
-                | Action::Transition(_) => return bare(404, "not found", &c, &id),
+                | Action::Transition(_) => return c.problem(404, "not found", &id),
                 Action::Conflict => {
                     let Some(conflict) = db::parse_uuid(&segment(&path, 6))
                         .filter(|u| u != "00000000-0000-0000-0000-000000000000")
                     else {
-                        return bare(400, "invalid conflict id", &c, &id);
+                        return c.problem(400, "invalid conflict id", &id);
                     };
                     match db::conflict(&factory, &admin_proof, user, &conflict).await {
                         Ok(Some(raw)) => raw,
-                        Ok(None) => return bare(404, "identity conflict not found", &c, &id),
+                        Ok(None) => return c.problem(404, "identity conflict not found", &id),
                         Err(e) => return refuse(e),
                     }
                 }
@@ -1603,7 +1579,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
             let body = if matches!(what, Action::Person | Action::Conflict) {
                 body
             } else {
-                setjoin_admin_identity::go_escape(&body)
+                body
             };
             raw_json(body, r.method(), r.headers().get("if-none-match"), &c, &id)
         })
@@ -1624,38 +1600,12 @@ pub(crate) fn json_reply(body: String, c: &RequestContext, id: &str) -> Response
     response
 }
 
-/// A refusal as Go writes it: a bare problem, or `reducererr.WriteClassified`'s full one.
+/// Only classified reducer refusals include a public code and remediation.
 pub(crate) fn refusal(e: db::Refusal, path: &str, c: &RequestContext, id: &str) -> Response<Body> {
     let Some((code, remediation)) = e.reducer else {
-        return bare(e.status, &e.detail, c, id);
+        return c.problem(e.status, &e.detail, id);
     };
-    let quote = |t: &str| serde_json::to_string(t).expect("string");
-    let body = format!(
-        "{{\"type\":\"https://setjoin.com/problems/reducer/{}\",\"title\":{},\"status\":{},\"detail\":{},\"instance\":{},\"remediation\":{},\"code\":{},\"retryable\":false}}",
-        code.to_ascii_lowercase(),
-        quote(title(e.status)),
-        e.status,
-        quote(&e.detail),
-        quote(path),
-        quote(&remediation),
-        quote(&code)
-    );
-    let mut r = crate::jmap::reply::response(
-        setjoin_admin_identity::go_escape(&body) + "\n",
-        c.identity.proto,
-        id.to_owned(),
-    );
-    *r.status_mut() = hyper::StatusCode::from_u16(e.status).expect("status");
-    let headers = r.headers_mut();
-    headers.insert(
-        "content-type",
-        hyper::header::HeaderValue::from_static("application/problem+json"),
-    );
-    headers.insert(
-        "content-language",
-        hyper::header::HeaderValue::from_static("en"),
-    );
-    r
+    crate::problems::reducer(e.status, &code, &e.detail, &remediation, path, c, id)
 }
 
 /// Go's `requireUnscopedIdentityAdmin()` for `identity.write`: the refusal detail, if any.
@@ -1705,7 +1655,7 @@ fn finish_generation(
             }
         });
     let Some(generation) = generation else {
-        return bare(500, invalid, c, id);
+        return c.problem(500, invalid, id);
     };
     raw_json_as(
         raw,
@@ -1763,28 +1713,28 @@ pub(crate) const LIVE: &str =
     "source-wide identity operations require a live unscoped permission grant";
 pub(crate) const UNSCOPED: &str = "source-wide identity operations require unscoped authority";
 
-/// The request body up to one byte past Go's 64 KiB cap, UTF-8 repaired as `encoding/json` reads it.
+/// Reject invalid JSON before the identity decoder handles typed fields.
 pub(crate) async fn read_body(r: &mut Request<Body>) -> Option<Vec<u8>> {
     use http_body_util::BodyExt;
     let mut bytes = Vec::new();
     while let Some(frame) = r.body_mut().frame().await {
         let frame = frame.ok()?;
         if let Ok(data) = frame.into_data() {
-            bytes.extend_from_slice(&data);
+            let remaining = wr::BODY_MAX + 1 - bytes.len();
+            bytes.extend_from_slice(&data[..data.len().min(remaining)]);
             if bytes.len() > wr::BODY_MAX {
-                bytes.truncate(wr::BODY_MAX + 1);
                 break;
             }
         }
     }
-    Some(crate::guests_input::go_json_bytes(&bytes))
+    if !bytes.is_empty() && bytes.len() <= wr::BODY_MAX {
+        setjoin_http_wire::input::json_text(&bytes).ok()?;
+    }
+    Some(bytes)
 }
 
 pub(crate) fn header_text(r: &Request<Body>, name: &str) -> String {
-    r.headers()
-        .get(name)
-        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
-        .unwrap_or_default()
+    setjoin_http_wire::input::header_text(r, name)
 }
 
 pub(crate) fn body_refusal(
@@ -1794,8 +1744,8 @@ pub(crate) fn body_refusal(
     id: &str,
 ) -> Response<Body> {
     match e {
-        wr::BodyError::TooLarge => bare(413, "identity request body exceeds 65536 bytes", c, id),
-        wr::BodyError::Invalid => bare(400, detail, c, id),
+        wr::BodyError::TooLarge => c.problem(413, "identity request body exceeds 65536 bytes", id),
+        wr::BodyError::Invalid => c.problem(400, detail, id),
     }
 }
 
@@ -1844,11 +1794,11 @@ pub(crate) fn rejection(
     id: &str,
 ) -> Response<Body> {
     let (setjoin_pg::Rejection::Statement(f) | setjoin_pg::Rejection::Body(f)) = e else {
-        return bare(500, fallback, c, id);
+        return c.problem(500, fallback, id);
     };
     match ops::classify(f) {
         Some(refusal_) => refusal(refusal_, path, c, id),
-        None => bare(500, fallback, c, id),
+        None => c.problem(500, fallback, id),
     }
 }
 
@@ -1857,7 +1807,7 @@ pub(crate) fn unknown_outcome(
     c: &RequestContext,
     id: &str,
 ) -> Response<Body> {
-    let mut response = bare(503, "operation outcome unknown", c, id);
+    let mut response = c.problem(503, "operation outcome unknown", id);
     response.headers_mut().insert(
         "x-operation-id",
         setjoin_pg::operation_hex(operation)
@@ -1932,29 +1882,4 @@ pub(crate) fn raw_json_as(
         *response.status_mut() = hyper::StatusCode::from_u16(status).expect("status");
     }
     response
-}
-
-fn title(status: u16) -> &'static str {
-    crate::problem::title(status)
-}
-
-/// Go's `WriteProblemStatus`: a minimal problem, empty instance, no language.
-pub(crate) fn bare(status: u16, detail: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    let quote = |t: &str| serde_json::to_string(t).expect("string");
-    let body = format!(
-        "{{\"type\":\"about:blank\",\"title\":{},\"status\":{status},\"detail\":{},\"instance\":\"\"}}",
-        quote(title(status)),
-        quote(detail)
-    );
-    let mut r = crate::jmap::reply::response(
-        setjoin_admin_identity::go_escape(&body) + "\n",
-        c.identity.proto,
-        id.to_owned(),
-    );
-    *r.status_mut() = hyper::StatusCode::from_u16(status).expect("status");
-    r.headers_mut().insert(
-        "content-type",
-        hyper::header::HeaderValue::from_static("application/problem+json"),
-    );
-    r
 }

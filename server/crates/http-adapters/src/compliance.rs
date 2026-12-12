@@ -307,11 +307,11 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                     scalar::<String>(&fields.0, "name"),
                     scalar::<String>(&fields.0, "keywords"),
                     scalar::<String>(&fields.0, "kql"),
-                    scalar::<String>(&fields.0, "fromaddr"),
-                    scalar::<String>(&fields.0, "datefrom"),
-                    scalar::<String>(&fields.0, "dateto"),
-                    pointer::<Vec<Option<i64>>>(&fields.0, "mailboxids"),
-                    pointer::<i64>(&fields.0, "caseid"),
+                    scalar::<String>(&fields.0, "fromAddr"),
+                    scalar::<String>(&fields.0, "dateFrom"),
+                    scalar::<String>(&fields.0, "dateTo"),
+                    pointer::<Vec<Option<i64>>>(&fields.0, "mailboxIds"),
+                    pointer::<i64>(&fields.0, "caseId"),
                 )
                 else {
                     return problem(400, "invalid request", &c, &id);
@@ -371,15 +371,16 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                     .and_then(|s| s.parse::<i64>().ok())
                     .unwrap_or(0);
                 match db::get_search(&factory, &admin, target).await {
-                    Ok(body) => json_response(200, body, &c, id),
+                    Ok(Some(body)) => json_response(200, body, &c, id),
                     Err(error) if error.hint.as_deref() == Some("kql-validation") => {
                         problem(400, &error.message, &c, &id)
                     }
-                    Err(_) => problem(404, "not found", &c, &id),
+                    Ok(None) => problem(404, "not found", &c, &id),
+                    Err(_) => problem(500, "database error", &c, &id),
                 }
             } else if hold || release {
                 let Ok(fields) =
-                    crate::admin_identity_input::first::<crate::chat::Fields>(&mut r, usize::MAX)
+                    crate::admin_identity_input::first::<crate::chat::Fields>(&mut r, 1 << 20)
                         .await
                 else {
                     return problem(400, "invalid request", &c, &id);
@@ -440,7 +441,7 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                 }
             } else if create {
                 let Ok(fields) =
-                    crate::admin_identity_input::first::<crate::chat::Fields>(&mut r, usize::MAX)
+                    crate::admin_identity_input::first::<crate::chat::Fields>(&mut r, 1 << 20)
                         .await
                 else {
                     return problem(400, "invalid JSON", &c, &id);
@@ -475,7 +476,7 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                     return problem(400, "invalid case id", &c, &id);
                 };
                 let Ok(fields) =
-                    crate::admin_identity_input::first::<crate::chat::Fields>(&mut r, usize::MAX)
+                    crate::admin_identity_input::first::<crate::chat::Fields>(&mut r, 1 << 20)
                         .await
                 else {
                     return problem(400, "invalid JSON", &c, &id);
@@ -503,14 +504,14 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                 }
             } else if associate {
                 let Ok(fields) =
-                    crate::admin_identity_input::first::<crate::chat::Fields>(&mut r, usize::MAX)
+                    crate::admin_identity_input::first::<crate::chat::Fields>(&mut r, 1 << 20)
                         .await
                 else {
                     return problem(400, "invalid JSON", &c, &id);
                 };
                 let (Ok(search), Ok(case)) = (
-                    scalar::<i64>(&fields.0, "searchid"),
-                    scalar::<i64>(&fields.0, "caseid"),
+                    scalar::<i64>(&fields.0, "searchId"),
+                    scalar::<i64>(&fields.0, "caseId"),
                 ) else {
                     return problem(400, "invalid JSON", &c, &id);
                 };
@@ -554,7 +555,7 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                     return problem(400, "invalid case id", &c, &id);
                 };
                 let Ok(fields) =
-                    crate::admin_identity_input::first::<crate::chat::Fields>(&mut r, usize::MAX)
+                    crate::admin_identity_input::first::<crate::chat::Fields>(&mut r, 1 << 20)
                         .await
                 else {
                     return problem(400, "invalid JSON", &c, &id);
@@ -598,8 +599,9 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                     return problem(400, "invalid case id", &c, &id);
                 };
                 match db::get_case(&factory, &admin, target).await {
-                    Ok(body) => json_response(200, body, &c, id),
-                    Err(_) => problem(404, "case not found", &c, &id),
+                    Ok(Some(body)) => json_response(200, body, &c, id),
+                    Ok(None) => problem(404, "case not found", &c, &id),
+                    Err(_) => problem(500, "database error", &c, &id),
                 }
             }
         })
@@ -724,7 +726,7 @@ pub(crate) fn scalar<T: serde::de::DeserializeOwned + Default>(
 ) -> Result<T, ()> {
     let mut value = T::default();
     for (k, v) in fields {
-        if crate::guests_input::fold(k) == name && v.get() != "null" {
+        if k == name && v.get() != "null" {
             value = serde_json::from_str(v.get()).map_err(|_| ())?;
         }
     }
@@ -768,7 +770,7 @@ pub(crate) fn pointer<T: serde::de::DeserializeOwned>(
 ) -> Result<Option<T>, ()> {
     let mut value = None;
     for (k, v) in fields {
-        if crate::guests_input::fold(k) == name {
+        if k == name {
             value = serde_json::from_str(v.get()).map_err(|_| ())?;
         }
     }
@@ -986,12 +988,7 @@ async fn search_fields(r: &mut Request<Body>) -> Result<(crate::chat::Fields, by
         }
     }
     let original = bytes::Bytes::from(bytes);
-    let fixed = crate::guests_input::go_json_bytes(&original);
-    let fields = serde_json::Deserializer::from_slice(&fixed)
-        .into_iter::<crate::chat::Fields>()
-        .next()
-        .ok_or(())?
-        .map_err(|_| ())?;
+    let fields = setjoin_http_wire::input::parse_json(&original).map_err(|_| ())?;
     Ok((fields, original))
 }
 

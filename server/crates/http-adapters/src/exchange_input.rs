@@ -1,5 +1,5 @@
 //! Strict, single-value Go struct request decoding for Exchange handlers.
-use crate::{guests_input, Body};
+use crate::Body;
 use http_body_util::BodyExt;
 use hyper::Request;
 use serde::{
@@ -49,7 +49,7 @@ impl Fields {
                 )
             })
             .collect();
-        setjoin_mailboxes::go_escape(&format!("{{{}}}", fields.join(",")))
+        format!("{{{}}}", fields.join(","))
     }
 }
 struct Members(Vec<(String, Box<RawValue>)>);
@@ -89,29 +89,8 @@ pub async fn read(
             bytes.extend_from_slice(&b);
         }
     }
-    let fixed = guests_input::go_json_bytes(&bytes);
-    let mut stream = serde_json::Deserializer::from_slice(&fixed).into_iter::<Box<RawValue>>();
-    let first = match stream.next() {
-        None => return Err("EOF".into()),
-        Some(Ok(v)) => v,
-        Some(Err(e)) => return Err(syntax_error(&e, &fixed)),
-    };
-    let members: Members = serde_json::from_str(first.get()).map_err(|_| {
-        let value: Value = serde_json::from_str(first.get()).expect("validated JSON value");
-        let typ = if value.is_array() {
-            "array"
-        } else if value.is_boolean() {
-            "bool"
-        } else if value.is_string() {
-            "string"
-        } else {
-            "number"
-        };
-        format!(
-            "json: cannot unmarshal {typ} into Go value of type {}",
-            go_struct(schema)
-        )
-    })?;
+    let members: Members = setjoin_http_wire::input::parse_json(&bytes)
+        .map_err(|_| "invalid JSON object".to_owned())?;
     let mut values = BTreeMap::new();
     let mut order = vec![];
     let mut raw_values = BTreeMap::new();
@@ -127,10 +106,7 @@ pub async fn read(
         order.push(*key);
     }
     for (key, raw) in members.0 {
-        let Some((name, kind)) = schema
-            .iter()
-            .find(|(name, _)| guests_input::fold(name) == guests_input::fold(&key))
-        else {
+        let Some((name, kind)) = schema.iter().find(|(name, _)| **name == key) else {
             return Err(format!(
                 "json: unknown field {}",
                 serde_json::to_string(&key).unwrap_or_else(|_| format!("{key:?}"))
@@ -172,82 +148,13 @@ pub async fn read(
             } else {
                 "string"
             };
-            return Err(format!(
-                "json: cannot unmarshal {typ} into Go struct field .{name} of type {wanted}"
-            ));
+            return Err(format!("invalid {name}: expected {wanted}, got {typ}"));
         }
         values.insert(*name, v);
-    }
-    if stream.next().is_some() {
-        return Err("invalid syntax".into());
     }
     Ok(Fields {
         values,
         order,
         raw: raw_values,
     })
-}
-
-// encoding/json reports the offending byte and scanner context. Keep these
-// protocol details at the decoder seam; serde remains the JSON parser.
-fn syntax_error(e: &serde_json::Error, bytes: &[u8]) -> String {
-    if e.is_eof() {
-        return "unexpected EOF".into();
-    }
-    let offset = bytes
-        .split(|b| *b == b'\n')
-        .take(e.line().saturating_sub(1))
-        .map(|s| s.len() + 1)
-        .sum::<usize>()
-        + e.column().saturating_sub(1);
-    let ch = char::from(bytes.get(offset).copied().unwrap_or(b'?'));
-    let message = e.to_string();
-    let context = if message.starts_with("key must be a string") {
-        "looking for beginning of object key string"
-    } else if message.starts_with("expected `:`") {
-        "after object key"
-    } else if message.starts_with("expected `,` or `}`") {
-        "after object key:value pair"
-    } else if message.starts_with("expected `,` or `]`") {
-        "after array element"
-    } else if message.starts_with("invalid escape") {
-        "in string escape code"
-    } else if message.starts_with("control character") {
-        "in string literal"
-    } else {
-        "looking for beginning of value"
-    };
-    format!("invalid character {ch:?} {context}")
-}
-
-fn go_struct(schema: &[(&str, Kind)]) -> String {
-    let fields = schema
-        .iter()
-        .map(|(name, kind)| {
-            let field = match *name {
-                "domainId" => "DomainID".into(),
-                "supportCellId" => "SupportCellID".into(),
-                "capabilityId" => "CapabilityID".into(),
-                "runId" => "RunID".into(),
-                "artifactId" => "ArtifactID".into(),
-                _ => format!("{}{}", name[..1].to_ascii_uppercase(), &name[1..]),
-            };
-            let typ = match kind {
-                Kind::Int => {
-                    if matches!(*name, "registryVersion" | "catalogVersion") {
-                        "int"
-                    } else {
-                        "int64"
-                    }
-                }
-                Kind::OptionalInt => "*int64",
-                Kind::Text => "string",
-                Kind::OptionalText => "*string",
-                Kind::Json => "json.RawMessage",
-            };
-            let tag = serde_json::to_string(&format!("json:\"{name}\"")).expect("field tag");
-            format!("{field} {typ} {tag}")
-        })
-        .collect::<Vec<_>>();
-    format!("struct {{ {} }}", fields.join("; "))
 }

@@ -138,7 +138,7 @@ pub async fn response_call(
             for id in &a.ids {
                 if let Some(info) = found.get(id) {
                     // Go's blobInfo is a struct: retain its declared field order.
-                    let q = setjoin_http_wire::problem::go_string;
+                    let q = setjoin_http_wire::json_string;
                     list.push(format!(
                         r#"{{"id":{},"blobId":{},"size":{},"contentType":{},"accountId":{}}}"#,
                         q(id),
@@ -153,7 +153,7 @@ pub async fn response_call(
             }
             format!(
                 r#"{{"accountId":{},"list":[{}],"notFound":{},"state":"0"}}"#,
-                setjoin_http_wire::problem::go_string(&a.account),
+                setjoin_http_wire::json_string(&a.account),
                 list.join(","),
                 serde_json::to_string(&missing).unwrap_or_else(|_| "[]".to_owned())
             )

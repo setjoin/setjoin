@@ -41,4 +41,4 @@ pub use sql::SQL_CONTRACTS;
 
 pub use ports::{Body, BoxError, RequestContext};
 pub type BoxFuture<T> = ports::BoxFuture<'static, T>;
-use setjoin_http_wire::{input as guests_input, problem};
+use setjoin_http_wire::problem;

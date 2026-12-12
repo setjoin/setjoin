@@ -10,11 +10,13 @@ regression tests. The authenticated `GET /readyz` switch observation probes the 
 
 ## Layout
 
-- `src/control.rs`, `serve.rs`, `gojson.rs` — the control HTTP surface: `net/http` ServeMux
-  behaviour (307 for unclean paths, 404, 405 with `Allow`, HEAD), `requireAuth` (exact `Bearer `
-  prefix required, constant-time compare via `subtle`, #211), Go `encoding/json` decode/encode
-  subset (case-insensitive keys, `null` ignored, single value only with trailing non-whitespace
-  rejected #211, depth 10000, U+FFFD repair, HTML-escaped output), 8 KiB body bound, Read/Header/Idle
+- `src/control.rs`, `serve.rs` and `control_input.rs` implement the control API.
+  Keep 307 redirects, 404, 405 with `Allow` and HEAD suppression. The bearer
+  prefix is exact and token comparison is constant time. Start requires `room`
+  and `token`. Stop requires `room`. Each command is one UTF-8 object up to
+  8 KiB. Reject aliases, unknown fields, duplicates, positional arrays and
+  trailers before touching room state. Return the control JSON error format.
+  Status and caption JSON retain literal text. Preserve read, header and idle
   timeouts. On bind failure `main.rs` logs `"control server failed"` and exits 1 without logging
   `"asrbotd listening"` or `"shutting down"` (#211). The daemon installs the SIGTERM and
   SIGINT handlers before binding so an immediate stop on the listening socket drains normally.
@@ -51,7 +53,7 @@ regression tests. The authenticated `GET /readyz` switch observation probes the 
 
 ## Verification
 
-- `cargo test -p setjoin-asrbot -- --test-threads=1`: unit tests (VAD, registry, gojson, worker,
+- `cargo test -p setjoin-asrbot -- --test-threads=1`: unit tests (VAD, registry, control input, worker,
   heartbeat, redaction), `funasr_client`, `room_session` (bot vs fake SFU + FunASR) and the
   recorded oracles below. No real LiveKit, FunASR or network service is contacted.
 - `control_oracle` (+ `tests/goldens/control-*.json`, `startup.json`, `graceful-stop.json`) runs

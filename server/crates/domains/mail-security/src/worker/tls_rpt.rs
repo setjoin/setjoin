@@ -301,9 +301,7 @@ impl<S: TlsRptStore> TlsRptRunner<S> {
                 "failure-details": if failures.is_empty() { Value::Null } else { Value::Array(failures) },
             }],
         });
-        Some(crate::go_escape(
-            &serde_json::to_string_pretty(&report).ok()?,
-        ))
+        Some(serde_json::to_string_pretty(&report).ok()?)
     }
 
     async fn submit(&self, domain: &str, uri: &str, data: String, date: &str) {

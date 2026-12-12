@@ -69,7 +69,7 @@ or inline business write is introduced. Unknown commits return the shared 503
 operation-lookup response. Create-project/run use canonical UUID headers and the
 SHA-256 of Go's typed JSON field order. Raw attestation JSON stays raw through the
 SQL binding (including number spellings). Bodies are strict single objects with
-Go's null and case-folded field behavior, bounded at 1 MiB.
+exact field names and unique keys, bounded at 1 MiB.
 
 Every sensitive Exchange permission (including the audit GET) also requires Go's
 fresh AAL2 recipe: signed `iat` within five minutes, at most 30 seconds future,

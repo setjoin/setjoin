@@ -99,9 +99,9 @@ failures separately. Guest completion itself stays with #406.
 
 ## Token issuance slice (#333)
 
-`issuance` owns frozen authserver discovery/version projections. Ordered struct
-fields differ from sorted Go maps; HTML escaping and transport newline remain
-byte significant. Public reads use no user identity. Version publication queries `client_versions` and fails closed (`500`) on query/decode errors (#277). WebPush device registration (`POST /auth/device/register`) requires an HTTPS endpoint and deduplicates identical subscriptions via `rust_identity_webpush_register` (#277). The oracle creates and removes a legacy-table fixture for published versions without changing the canonical schema.
+`issuance` owns discovery and version projections. JSON uses the shared
+UTF-8 encoder. The form decoder rejects ambiguous names and malformed text.
+Public reads use no user identity. Version publication queries `client_versions` and fails closed (`500`) on query/decode errors (#277). WebPush device registration (`POST /auth/device/register`) requires an HTTPS endpoint and deduplicates identical subscriptions via `rust_identity_webpush_register` (#277). The oracle creates and removes a legacy-table fixture for published versions without changing the canonical schema.
 
 `issuance::ClientProof` seals internal-key or verified OAuth-client authority.
 Introspection reads only after this proof and possession of the token string;
@@ -488,3 +488,11 @@ OIDC/SAML/RP, and service-authority paths run through `setjoin_pg::AuthDb`, whic
 `SqlScope::UserScoped` contracts onto `AppPool` (`setjoin_app` + `app.current_user_id`) and
 `SqlScope::{AuthPreScope,WorkerBypass}` contracts onto the private `WorkerPool` (`setjoin_worker`),
 avoiding any `setjoin_app`-callable broad `users` lookup oracle under `V288` `FORCE RLS`.
+
+## Request decoding (#760)
+
+[Authentication](../../../bins/auth/DOX.md) uses shared strict JSON and form
+readers. OIDC browser, callback and token inputs reject duplicate names and
+malformed text. OIDC and WebAuthn errors omit database diagnostics. See the
+[self-service contract](SELF_SERVICE.md) for the documented migration aliases,
+certificate queries and advisory checks.

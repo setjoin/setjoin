@@ -1871,15 +1871,12 @@ fn json_error(
     instance: &str,
     proto: &'static str,
 ) -> Response<Body> {
-    let bytes = serde_json::to_vec(&json!({
-        "type": code,
-        "title": crate::problem::title(status),
-        "status": status,
-        "detail": detail,
-        "code": code,
-        "instance": instance,
-    }))
-    .unwrap_or_else(|_| b"{}".to_vec());
+    let bytes = crate::problem::Problem::new(status, detail)
+        .kind(code)
+        .code(code)
+        .instance(instance)
+        .body()
+        .into_bytes();
     let mut res = Response::new(full_body(bytes));
     *res.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     res.headers_mut().insert(

@@ -65,7 +65,7 @@ fn raw_map(account_id: i64, key: &str, raw: &str) -> Result<String, MethodError>
     map.insert("accountId", account_raw);
     map.insert(key, value_raw);
     let json = serde_json::to_string(&map).map_err(|_| MethodError::server_fail())?;
-    super::go_compact(&json).ok_or_else(MethodError::server_fail)
+    super::compact_json(&json).ok_or_else(MethodError::server_fail)
 }
 
 fn answer(name: &'static str, args: String) -> Handled {
@@ -323,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_map_preserves_inner_order_and_escapes_html() {
+    fn raw_map_preserves_inner_order_and_html_text() {
         let out = raw_map(
             12,
             "created",
@@ -332,7 +332,7 @@ mod tests {
         .expect("raw_map");
         assert_eq!(
             out,
-            r#"{"accountId":"12","created":{"id":"27000001","name":"T","subject":"S","bodyHtml":"\u003cp\u003ea \u0026 b\u003c/p\u003e"}}"#
+            r#"{"accountId":"12","created":{"id":"27000001","name":"T","subject":"S","bodyHtml":"<p>a & b</p>"}}"#
         );
         assert_eq!(raw_map(12, "list", "{bad"), Err(MethodError::server_fail()));
     }

@@ -1,6 +1,7 @@
 //! Group `monitor`: `GET /admin/monitor/live` and `GET /admin/reports/summary`, both
 //! behind `requireMailPerm` and read-only. Go answers a failed summary with a minimal
 //! problem; the live counters never fail.
+use setjoin_http_wire::response::status_problem;
 use super::super::Body;
 use super::{Action, Env};
 use hyper::Request;
@@ -24,7 +25,7 @@ pub(super) async fn run(what: Action, r: Request<Body>, e: &Env<'_>) -> Response
             let period = if raw.is_empty() { "7" } else { raw.as_str() };
             match crate::monitor::summary(e.factory, e.admin, period, days).await {
                 Ok(body) => e.reply(body, 200),
-                Err(_) => e.bare(500, "database error"),
+                Err(_) => status_problem(500, "database error", e.c.scheme, e.id),
             }
         }
     }

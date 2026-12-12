@@ -52,9 +52,9 @@ to infer success. Classification's preset and reducer each have a separate ID.
 HTTP wire-cut tests resolve the receipt and assert the actual persisted effects
 at each boundary, including the preset that survives a second-phase rollback.
 
-The compliance CSV uses `setjoin_contracts::csv`; JSON decoding preserves Go's
-case-folding, duplicate/null fields, ignored unknown numbers and replacement of
-unpaired UTF-16 escapes. Recorded errors include malformed bodies, integer range,
+The compliance CSV uses `setjoin_contracts::csv`. JSON commands require
+complete UTF-8 with exact field names. Duplicate keys and unpaired UTF-16
+escapes fail before mutation. Recorded errors include malformed bodies, integer range,
 GxP retention floors, federation rejection, query faults and audit rollback.
 Read audit faults remain best effort; CSV chain-summary faults preserve its rows.
 

@@ -5,6 +5,7 @@
 //! Authentication is the shared request chain; an unauthenticated or
 //! unverifiable caller is handled by shared admission. Provider secrets use
 //! the foundation config-secret codec; decrypt failures fail closed.
+use setjoin_http_wire::json_string;
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -12,7 +13,6 @@ use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
 use setjoin_pg::{AppPool, Type};
 use setjoin_static::assist as logic;
-use setjoin_static::wellknown::go_json_string;
 use std::sync::Arc;
 
 pub struct AssistRoute<K: KeySource + 'static> {
@@ -105,15 +105,15 @@ fn decode(bytes: &[u8]) -> Result<logic::Request, ()> {
             }
             let m = crate::chat_channels::decode_fields(item.get().as_bytes())?;
             messages.push(logic::Message {
-                role: text_of(&m, "ROLE")?,
-                content: text_of(&m, "CONTENT")?,
+                role: text_of(&m, "role")?,
+                content: text_of(&m, "content")?,
             });
         }
     }
     Ok(logic::Request {
         messages,
-        context: text_of(&fields, "CONTEXT")?,
-        locale: text_of(&fields, "LOCALE")?,
+        context: text_of(&fields, "context")?,
+        locale: text_of(&fields, "locale")?,
     })
 }
 
@@ -174,7 +174,7 @@ impl<K: KeySource + 'static> Intercept for AssistRoute<K> {
                 );
                 return response;
             }
-            let decoded = crate::chat::go_utf8(&crate::routes::unescape(r.uri().path()));
+            let decoded = setjoin_http_wire::query::path_text(r.uri().path());
             let instance = decoded.strip_prefix("/api").unwrap_or(&decoded).to_owned();
             let verdict =
                 crate::deny::admit(&exec, &*keys, &issuer, &r, crate::deny::Scope::Member).await;
@@ -245,7 +245,7 @@ impl<K: KeySource + 'static> Intercept for AssistRoute<K> {
             };
             match logic::complete(&config, &request).await {
                 Ok(content) => {
-                    let body = format!("{{\"content\":{}}}\n", go_json_string(&content));
+                    let body = format!("{{\"content\":{}}}\n", json_string(&content));
                     crate::jmap::reply::response(body, c.identity.proto, id)
                 }
                 Err(logic::UpstreamError) => bad_gateway(&instance, &language, &c, id),

@@ -128,26 +128,15 @@ pub async fn load_policy(factory: &TxFactory, admin: &AdminPermissionProof) -> P
     }
 }
 
-/// Go's `strings.ToLower` applies the simple case mapping rune by rune.
-fn go_lower(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            let mut lower = c.to_lowercase();
-            match (lower.next(), lower.next()) {
-                (Some(one), None) => one,
-                _ => 'i', // U+0130 is the only rune whose full mapping is two runes; Go maps it to 'i'.
-            }
-        })
-        .collect()
-}
-
 /// `pwhash.CheckCommonPassword`; fails closed on DB or decode error (#458).
 pub async fn is_common_password(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
     password: &str,
 ) -> Result<bool, StatementFailure> {
-    let digest: Vec<u8> = Sha256::digest(go_lower(password.trim()).as_bytes()).to_vec();
+    // The persisted common-password index uses Unicode simple lowercase.
+    let normalized = setjoin_authz::address::lower(password.trim());
+    let digest: Vec<u8> = Sha256::digest(normalized.as_bytes()).to_vec();
     let rows = factory
         .run_admin_read_contract(admin, &sql::COMMON_PASSWORD_EXISTS, &[&digest])
         .await?;

@@ -7,7 +7,6 @@
 //!   authenticate as a member via `deny::admit` + `deny::native_or_unauthorized` (`401`/`503`).
 //! - Live governed permissions require `identity.write` (`403` + durable `console.denied`).
 //! - Authorized requests receive Go `authserverd`'s bare `404 page not found\n`.
-use crate::mailboxes::bare;
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
@@ -65,7 +64,7 @@ fn matches_request(method: &Method, path: &str) -> bool {
 }
 
 fn segment_path(path: &str) -> String {
-    crate::guests_input::go_utf8(&setjoin_http_wire::query::unescape_percent(strip_api_mount(path)))
+    setjoin_http_wire::query::path_text(strip_api_mount(path))
 }
 
 fn redirect_location(r: &Request<Body>) -> String {
@@ -127,17 +126,17 @@ impl<K: KeySource + 'static> Intercept for AuthAdminRoute<K> {
                     }
                 };
             let Some(operation) = crate::jmap::random() else {
-                return bare(503, "service unavailable", &c, "");
+                return c.problem(503, "service unavailable", "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
-                return bare(503, "service unavailable", &c, &id);
+                return c.problem(503, "service unavailable", &id);
             };
             let admin_opt = if auth.context().signed_admin() {
                 match factory.mint_admin_from_authorized(&auth, &ip).await {
                     Ok(p) => Some(p),
-                    Err(_) => return bare(503, "service unavailable", &c, &id),
+                    Err(_) => return c.problem(503, "service unavailable", &id),
                 }
             } else {
                 None
@@ -152,7 +151,7 @@ impl<K: KeySource + 'static> Intercept for AuthAdminRoute<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             }
             crate::catchall::not_found(&r, &c)
         })

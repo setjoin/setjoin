@@ -355,7 +355,7 @@ pub fn field(v: &Value, name: &str) -> Result<String, Decode> {
     let mut out = String::new();
     if let Value::Object(map) = v {
         for (k, x) in map {
-            if crate_fold(k) == crate_fold(name) {
+            if k == name {
                 match x {
                     Value::String(t) => out = t.clone(),
                     Value::Null => {}
@@ -372,7 +372,7 @@ pub fn bool_field(v: &Value, name: &str) -> Result<bool, Decode> {
     let mut out = false;
     if let Value::Object(map) = v {
         for (k, x) in map {
-            if crate_fold(k) == crate_fold(name) {
+            if k == name {
                 match x {
                     Value::Bool(b) => out = *b,
                     Value::Null => {}
@@ -387,7 +387,7 @@ pub fn list_field(v: &Value, name: &str) -> Result<Vec<String>, Decode> {
     let mut out = Vec::new();
     if let Value::Object(map) = v {
         for (k, x) in map {
-            if crate_fold(k) == crate_fold(name) {
+            if k == name {
                 match x {
                     Value::Array(items) => {
                         out = items
@@ -407,16 +407,6 @@ pub fn list_field(v: &Value, name: &str) -> Result<Vec<String>, Decode> {
     }
     Ok(out)
 }
-fn crate_fold(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            'ſ' => 's',
-            'K' => 'k',
-            _ => c.to_ascii_lowercase(),
-        })
-        .collect()
-}
-
 fn strings(items: &[String]) -> String {
     format!(
         "[{}]",
@@ -438,7 +428,7 @@ pub fn imap_json(host: &str, port: i64, tls: &str, hosts: &[String], cidrs: &[St
         out.push_str(&format!(",\"private_cidrs\":{}", strings(cidrs)));
     }
     out.push('}');
-    super::go_escape(&out)
+    out
 }
 
 pub struct Ews {
@@ -464,7 +454,7 @@ impl Ews {
             out.push_str(&format!(",\"privateCIDRs\":{}", strings(&self.cidrs)));
         }
         out.push('}');
-        super::go_escape(&out)
+        out
     }
     pub fn from_value(v: &Value) -> Result<Ews, Decode> {
         Ok(Ews {
@@ -499,7 +489,7 @@ impl M365 {
             out.push_str(&format!(",\"source_user_id\":{}", s(&self.source_user_id)));
         }
         out.push('}');
-        super::go_escape(&out)
+        out
     }
     pub fn from_value(v: &Value) -> Result<M365, Decode> {
         Ok(M365 {
@@ -608,10 +598,10 @@ mod tests {
     }
 
     #[test]
-    fn marshal_matches_go_field_order_and_escaping() {
+    fn marshal_has_stable_field_order_and_preserves_text() {
         assert_eq!(
             imap_json("a&b", 993, "tls", &[], &["10.0.0.0/8".into()]),
-            "{\"host\":\"a\\u0026b\",\"port\":993,\"tls_mode\":\"tls\",\"private_cidrs\":[\"10.0.0.0/8\"]}"
+            "{\"host\":\"a&b\",\"port\":993,\"tls_mode\":\"tls\",\"private_cidrs\":[\"10.0.0.0/8\"]}"
         );
         let e = Ews {
             url: "u".into(),

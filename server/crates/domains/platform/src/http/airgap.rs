@@ -298,7 +298,10 @@ pub async fn upload(
                         file = Some((filename, bytes.to_vec()));
                     }
                 }
-                None => values.push((name, setjoin_http_wire::go_utf8(&bytes))),
+                None => values.push((
+                    name,
+                    std::str::from_utf8(&bytes).map_err(|_| ())?.to_owned(),
+                )),
             }
         }
         if bad_query {

@@ -1,11 +1,10 @@
 //! Device telemetry keeps feature gating, decoding, authentication, quota and
 //! recording in that order. The host supplies the verifier and worker store.
 use hyper::{Request, Response};
-use serde::Deserialize;
 use setjoin_authz::device::{DeviceRequest, VerifiedDevice};
 use setjoin_http_wire::{
     input::read_body,
-    response::{bare_problem, no_content, Body, BoxFuture},
+    response::{no_content, status_problem, Body, BoxFuture},
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -41,15 +40,11 @@ pub trait TelemetryStore: Send + Sync {
     reason = "The public telemetry endpoint has one rejection for any malformed report."
 )]
 pub fn decode_report(bytes: &[u8]) -> Result<(i64, TelemetryReport), ()> {
-    let text = setjoin_http_wire::input::go_json_text(bytes);
-    // Go decodes the first JSON value and leaves any trailing value unread.
-    let fields = setjoin_http_wire::input::Fields::deserialize(
-        &mut serde_json::Deserializer::from_str(&text),
-    )
-    .map_err(|_| ())?;
+    let fields: setjoin_http_wire::input::Fields =
+        setjoin_http_wire::input::parse_json(bytes).map_err(|_| ())?;
     let mut usage = BTreeMap::new();
     for (key, raw) in &fields.0 {
-        if setjoin_http_wire::input::fold_upper(key) != "FEATURE_USAGE" {
+        if key != "feature_usage" {
             continue;
         }
         if raw.get() == "null" {
@@ -61,12 +56,12 @@ pub fn decode_report(bytes: &[u8]) -> Result<(i64, TelemetryReport), ()> {
         usage.extend(values.into_iter().map(|(k, v)| (k, v.unwrap_or(0))));
     }
     Ok((
-        setjoin_http_wire::input::number_field(&fields, "DEVICE_ID")?,
+        setjoin_http_wire::input::number_field(&fields, "device_id")?,
         TelemetryReport {
-            app_version: setjoin_http_wire::input::text_field(&fields, "APP_VERSION")?,
-            os_version: setjoin_http_wire::input::text_field(&fields, "OS_VERSION")?,
-            crash_count: setjoin_http_wire::input::number_field(&fields, "CRASH_COUNT")?,
-            uptime_hours: setjoin_http_wire::input::number_field(&fields, "UPTIME_HOURS")?,
+            app_version: setjoin_http_wire::input::text_field(&fields, "app_version")?,
+            os_version: setjoin_http_wire::input::text_field(&fields, "os_version")?,
+            crash_count: setjoin_http_wire::input::number_field(&fields, "crash_count")?,
+            uptime_hours: setjoin_http_wire::input::number_field(&fields, "uptime_hours")?,
             feature_usage: usage,
         },
     ))
@@ -113,13 +108,13 @@ pub async fn serve(
         return no_content(scheme, id);
     }
     let Ok(bytes) = read_body(&mut request, 64 * 1024).await else {
-        return bare_problem(400, "invalid JSON", scheme, id);
+        return status_problem(400, "invalid JSON", scheme, id);
     };
     let Ok((claimed, report)) = decode_report(&bytes) else {
-        return bare_problem(400, "invalid JSON", scheme, id);
+        return status_problem(400, "invalid JSON", scheme, id);
     };
     if claimed <= 0 {
-        return bare_problem(400, "device_id is required", scheme, id);
+        return status_problem(400, "device_id is required", scheme, id);
     }
     let target = request.uri().path_and_query().map_or("/", |p| p.as_str());
     let signed = DeviceRequest {
@@ -129,13 +124,13 @@ pub async fn serve(
         body: &bytes,
     };
     let Some(device) = store.verify(claimed, signed).await else {
-        return bare_problem(401, "device authentication failed", scheme, id);
+        return status_problem(401, "device authentication failed", scheme, id);
     };
     if !limiter.admitted(device.id()) {
-        return bare_problem(429, "rate limit exceeded", scheme, id);
+        return status_problem(429, "rate limit exceeded", scheme, id);
     }
     if store.record(&device, &report).await.is_err() {
-        return bare_problem(500, "internal server error", scheme, id);
+        return status_problem(500, "internal server error", scheme, id);
     }
     no_content(scheme, id)
 }

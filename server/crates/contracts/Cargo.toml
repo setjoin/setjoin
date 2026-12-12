@@ -17,6 +17,7 @@ oracle-mutants = []
 
 [dependencies]
 jiff = { version = "=0.2.39", default-features = false, features = ["alloc"] }
+sha2 = "=0.10.9"
 uuid = { version = "=1.29.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]

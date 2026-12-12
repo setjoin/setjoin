@@ -1,6 +1,6 @@
 //! Go's SetRequest / dispatchSet input contract, including ignored ifInState.
 use super::envelope::{
-    go_string_array_field, go_string_field, single_call_with_capability, struct_arguments,
+    single_call_with_capability, string_array_field, string_field, struct_arguments,
 };
 
 pub enum MailboxSetArgs {
@@ -51,13 +51,13 @@ pub fn classify_call(method: &str, raw_args: &str, client_id: &str) -> Option<Re
     };
     let raw_account_id = match fields.get("accountId") {
         None => String::new(),
-        Some(raw) => match go_string_field(raw.get()) {
+        Some(raw) => match string_field(raw.get()) {
             Ok(opt) => opt.unwrap_or_default(),
             Err(msg) => return invalid(String::new(), msg),
         },
     };
     if let Some(raw) = fields.get("ifInState") {
-        if let Err(msg) = go_string_field(raw.get()) {
+        if let Err(msg) = string_field(raw.get()) {
             return invalid(raw_account_id, msg);
         }
     }
@@ -85,7 +85,7 @@ pub fn classify_call(method: &str, raw_args: &str, client_id: &str) -> Option<Re
     let mut bad = Vec::new();
     let destroy = match fields.get("destroy") {
         None => None,
-        Some(raw) => match go_string_array_field(raw.get()) {
+        Some(raw) => match string_array_field(raw.get()) {
             Ok(None) => None,
             Ok(Some(items)) if items.is_empty() => None,
             Ok(Some(items)) => {

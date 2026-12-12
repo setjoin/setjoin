@@ -38,6 +38,7 @@ pub mod platform_storage;
 pub mod platform_terms;
 pub mod platform_updates;
 pub mod platform_webhooks;
+mod problems;
 pub mod rules;
 pub mod scim;
 pub mod smime_trust;

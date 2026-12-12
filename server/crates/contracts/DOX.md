@@ -21,13 +21,16 @@ controls, nonprintable BMP/supplementary runes and malformed UTF-8 query bytes.
 transactions. Actor and scope are checked by the existing command lifecycle;
 mail commands continue requiring `ResourceScope::Mailbox(real_mailbox)`.
 
-## Go UUID identifiers (#455)
+## UUID identifiers (#760)
 
-`ids::go_uuid` uses the unmodified `uuid` parser and canonical lowercase output.
-Its input adapter matches frozen `google/uuid.Parse`: compact, hyphenated,
-case-insensitive URN and 38-byte wrapped forms (Go ignores both wrapper bytes).
-Callers reject nil when their HTTP contract requires it. This pure format helper
-grants no authority and performs no I/O; recovery-admin HTTP goldens exercise it.
+`ids::parse_uuid` delegates to `uuid::Uuid::parse_str` and returns lowercase
+hyphenated text. The library accepts simple, hyphenated, braced and UUID URN
+forms. Arbitrary wrappers fail. Use `parse_nonzero_uuid` when nil is invalid.
+Parsing grants no authority.
+
+`command::request_digest_v1` hashes the established compact JSON encoding
+for persisted idempotency records. Its output is only a digest. HTTP replies
+use the [wire encoder](../http-wire/DOX.md).
 
 ## Strict RFC 3339 validation
 

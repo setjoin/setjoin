@@ -7,7 +7,7 @@ use hyper::{Request, Response};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
-use setjoin_http_wire::go_utf8;
+use setjoin_http_wire::response::status_problem;
 use setjoin_pg::CommandOutcome;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -84,7 +84,10 @@ pub(super) async fn handle(
             Ok(b) => b,
             Err(status) => return MOUNT.body_error(status, &r, c, id),
         };
-        match contacts_vcard::parse(&go_utf8(&bytes)) {
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return empty(400, id);
+        };
+        match contacts_vcard::parse(text) {
             Ok(vc) => Some(vc),
             Err(_) => return empty(400, id),
         }
@@ -131,12 +134,7 @@ pub(super) async fn handle(
         .map(|vc| json!({key.clone():payload(vc,book)}).to_string())
         .unwrap_or_default();
     let Some(operation) = random_operation() else {
-        return setjoin_http_wire::response::bare_problem(
-            503,
-            "service unavailable",
-            c.scheme,
-            &id,
-        );
+        return status_problem(503, "service unavailable", c.scheme, &id);
     };
     let raw = match carddav::publish(tx, user, book, contact, &payload, kind, operation).await {
         CommandOutcome::Committed(raw) => raw,

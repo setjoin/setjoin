@@ -676,17 +676,13 @@ Email/set and Email/query service is independent of their values.
 
 ## Problem bodies (#364, #394)
 
-Every Rust `application/problem+json` body is built by `crates/http-wire/src/problem.rs`
-(`Problem` builder, `title`, `set_body`), never from `serde_json::json!` (it sorts keys).
-It writes Go's `httputil.Problem` bytes: key order `type,title,status,detail,instance,
-invalid-params,remediation,remediation_tou_id,code,retryable,holderId`, HTML-escaped
-strings, trailing newline. Office and curated apps use `Problem::json_body`
-to preserve plain JSON escaping under their existing wire contract.
-The default title is Go's `http.StatusText` (413 is "Request
-Entity Too Large", not hyper's "Payload Too Large"); never use `canonical_reason()`.
-Replays check the raw bytes: `tests/common/problem_bytes.rs` runs inside
-`common::body_bytes` for every problem response (`tests/problem_bytes.rs` pins the
-checker). A new family builds problems through the helper and reads bodies with it.
+[HTTP wire](crates/http-wire/DOX.md) builds RFC 9457 errors from the
+[Edge](crates/edge-contract/DOX.md) `ProblemDetails` type. Use `status_problem`
+for a status and public detail, `instance_problem` for a request path, or
+`render_problem` for typed errors and extensions. Keep authentication challenges,
+method lists, retry advice and operation IDs. Keep JMAP, OAuth and DAV protocol
+responses in their own formats. Test the status, headers, decoded fields and
+HEAD body suppression. Never expose database diagnostics or credentials.
 
 ## Admin identity job workers (#412)
 
@@ -1652,7 +1648,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - Direct-DB oracle restoration releases partition locks between DDL statements; see the [mailctl contract](bins/mailctl/DOX.md#direct-database-commands-354).
 - `crates/domains/approvals` (`setjoin-approvals`, #269) — F10; read its [DOX.md](crates/domains/approvals/DOX.md).
 - `crates/domains/chat` (`setjoin-chat`, #266) — F12 slices and compliance adapters; [contract](crates/domains/chat/DOX.md).
-- Shared [CSV and timestamp formats](crates/contracts/DOX.md) (#266, #682).
+- Shared [UUID, command digest, CSV and timestamp formats](crates/contracts/DOX.md) (#266, #682).
 - Conformance fixture boundaries: [contract](tests/conformance/DOX.md) (#266).
 - F12 user channel scope and HTTP oracle: [Chat contract](crates/domains/chat/DOX.md#user-channel-scope-267) (#267).
 - `crates/domains/guests` (`setjoin-guests`, #272) — F11; [contract](crates/domains/guests/DOX.md).
@@ -1663,7 +1659,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - `crates/domains/meet` (`setjoin-meet`, #285) — F13 HTTP, RTC, LiveKit and supervised reconciliation. [Contract](crates/domains/meet/DOX.md).
 - `crates/domains/mailboxes` (`setjoin-mailboxes`, #292) — F05 slices (#293 migration); [contract](crates/domains/mailboxes/DOX.md).
 - `crates/domains/devices` (`setjoin-devices`, #310–#312) — F07 MDM/MAM/offline; [contract](crates/domains/devices/DOX.md).
-- Go list handlers that ignore Rows.Err: see the [iterated-read contract](crates/pg/DOX.md#frozen-go-row-iteration-reads-273).
+- [Complete query results](crates/pg/DOX.md#complete-query-results-760) are required before returning a successful list.
 - `crates/config-secret` — EK01 codec; [DOX](crates/config-secret/DOX.md).
 - `crates/protocols/ldap` (`setjoin-ldap`, #342) — inbound GAL listener; [contract](crates/protocols/ldap/DOX.md).
 - `crates/protocols/imap` (`setjoin-imap`, #343–#345) — IMAP listener (all commands, Inbox MOVE attribution, shared threat admission #202); [contract](crates/protocols/imap/DOX.md).
@@ -1689,11 +1685,11 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - `bins/release` (`setjoin-release`, #357) — CI-only release publisher; [contract](crates/release/DOX.md).
 - `bins/updater` (`setjoin-updater`, #358–#359) — privileged updater/recovery process; [contract](bins/updater/DOX.md), [security divergences](bins/updater/SECURITY.md).
 - `crates/threat` (`setjoin-threat`, #202) — shared auth runtime, protocol admission and fallible HTTP IP-rule lookup; [contract](crates/threat/DOX.md).
-- `crates/http-wire` (`setjoin-http-wire`, #681) — shared HTTP response framing, Problem bodies, Go JSON encoding and bounded request decoding, query handling, conditional requests, byte ranges and HTML escaping. [Contract](crates/http-wire/DOX.md).
+- `crates/http-wire` (`setjoin-http-wire`, #681) — shared HTTP response framing, Edge Problem Details, ordinary JSON encoding and bounded request decoding, query handling, conditional requests, byte ranges and HTML escaping. [Contract](crates/http-wire/DOX.md).
   - `crates/boot` (`setjoin-boot`, #415/#681) — host configuration, private auth paths, pre-listener checks and notification drain. See the [boot contract](crates/boot/DOX.md).
 - Shared mailbox mail-read grants (#419): [authz contract](crates/authz/DOX.md#mailbox-mail-read-grants-419).
 - Mailserver-local F21 self-service (#494): [identity contract](crates/domains/identity/SELF_SERVICE.md).
-- Shared Go UUID identifiers (#455): [contracts](crates/contracts/DOX.md#go-uuid-identifiers-455).
+- [Strict UUID parsing](crates/contracts/DOX.md#uuid-identifiers-760) and persisted command fingerprints.
 - `crates/spam` (`setjoin-spam`, #526) — shared keyed FTRL model and inbound batch scorer; [contract](crates/spam/DOX.md).
 - `crates/certificates` — shared Go certificate/PEM profile and recipient trust cache; [contract](crates/certificates/DOX.md).
 - `crates/calendar-format` — shared Go calendar parser; [contract](crates/calendar-format/DOX.md).

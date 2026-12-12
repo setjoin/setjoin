@@ -2,63 +2,82 @@
 //! worker/config composition belongs to this gateway, beside the existing runner.
 use crate::{Body, RequestContext};
 use hyper::{Method, Request, Response};
-use serde::de::{DeserializeSeed, MapAccess, Visitor};
 use serde_json::json;
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
+use setjoin_http_wire::input::{parse_json, Object};
 use setjoin_pg::CommandOutcome;
-use std::fmt;
 
-// Schema-directed serde visitors implement Go's merge semantics: scalar null
-// is a no-op, slice null clears, duplicate nested objects merge into the same
-// struct, and RawMessage preserves explicit null versus an absent config.
-macro_rules! input {
-    ($name:ident,$seed:ident { fields {$($field:ident:$ty:ty=$key:literal),* $(,)?}
-      lists {$($list:ident:$elem:ty=$listkey:literal),* $(,)?}
-      nested {$($nested:ident:$nestedty:ty=>$nestedseed:ident=$nestedkey:literal),* $(,)?}
-      raw {$($raw:ident=$rawkey:literal),* $(,)?} }) => {
-        #[derive(Default)]
-        struct $name { $($field:$ty,)* $($list:Vec<Option<$elem>>,)* $($nested:$nestedty,)* $($raw:Option<Box<serde_json::value::RawValue>>,)* }
-        struct $seed<'a>(&'a mut $name);
-        impl<'de> serde::Deserialize<'de> for $name {
-            fn deserialize<D:serde::Deserializer<'de>>(d:D)->Result<Self,D::Error> {
-                let mut value=Self::default();$seed(&mut value).deserialize(d)?;Ok(value)
-            }
-        }
-        impl<'a,'de> DeserializeSeed<'de> for $seed<'a> {
-            type Value=();
-            fn deserialize<D:serde::Deserializer<'de>>(self,d:D)->Result<(),D::Error> {
-                struct Fields<'a>(&'a mut $name);
-                impl<'a,'de> Visitor<'de> for Fields<'a> {
-                    type Value=();
-                    fn expecting(&self,f:&mut fmt::Formatter<'_>)->fmt::Result {f.write_str("a JSON object")}
-                    fn visit_unit<E:serde::de::Error>(self)->Result<(),E> {Ok(())}
-                    fn visit_map<M:MapAccess<'de>>(self,mut map:M)->Result<(),M::Error> {
-                        while let Some(key)=map.next_key::<String>()? {
-                            match crate::guests_input::fold(&key).as_str() {
-                                $($key=>if let Some(value)=map.next_value::<Option<$ty>>()? {self.0.$field=value;},)*
-                                $($listkey=>self.0.$list=map.next_value::<Option<Vec<Option<$elem>>>>()?.unwrap_or_default(),)*
-                                $($nestedkey=>map.next_value_seed($nestedseed(&mut self.0.$nested))?,)*
-                                $($rawkey=>self.0.$raw=Some(map.next_value()?),)*
-                                _=>{let _:serde::de::IgnoredAny=map.next_value()?;}
-                            }
-                        }
-                        Ok(())
-                    }
-                }
-                d.deserialize_any(Fields(self.0))
-            }
-        }
-    };
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Credentials {
+    username: String,
+    password: String,
 }
-input!(Credentials,CredentialsSeed {fields {username:String="username",password:String="password"} lists {} nested {} raw {}});
-input!(ImapInput,ImapSeed {fields {host:String="host",port:i64="port",tls:String="tls_mode"}
-    lists {hosts:String="private_hosts",cidrs:String="private_cidrs"} nested {credentials:Credentials=>CredentialsSeed="credentials"} raw {}});
-input!(Target,TargetSeed {fields {_source:String="sourceemail",_target:String="targetemail"} lists {} nested {} raw {}});
-input!(StartInput,StartSeed {fields {source:String="sourcetype",strategy:String="conflictstrategy"}
-    lists {targets:Target="targets"} nested {imap:ImapInput=>ImapSeed="imapconfig"} raw {config="config"}});
-input!(EwsInput,EwsSeed {fields {url:String="serverurl",username:String="username",password:String="password",impersonate:String="impersonateas",
-    insecure:bool="insecureskipverify",mail:bool="includemail",calendar:bool="includecalendar",contacts:bool="includecontacts"}
-    lists {hosts:String="privatehosts",cidrs:String="privatecidrs"} nested {} raw {}});
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ImapInput {
+    host: String,
+    port: i64,
+    #[serde(rename = "tls_mode")]
+    tls: String,
+    #[serde(rename = "private_hosts")]
+    hosts: Vec<String>,
+    #[serde(rename = "private_cidrs")]
+    cidrs: Vec<String>,
+    credentials: Object<Credentials>,
+}
+
+// The web client uses snake_case and existing API clients use camelCase.
+// The two spellings identify one field, so supplying both is an error.
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct StartInput {
+    #[serde(rename = "sourceType", alias = "source_type")]
+    source: String,
+    #[serde(rename = "conflictStrategy", alias = "conflict_strategy")]
+    strategy: String,
+    targets: Vec<serde_json::Value>,
+    #[serde(rename = "imapConfig", alias = "imap_config")]
+    imap: Object<ImapInput>,
+    #[serde(alias = "ews_config")]
+    config: Option<Box<serde_json::value::RawValue>>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct EwsInput {
+    #[serde(rename = "serverURL", alias = "server_url")]
+    url: String,
+    username: Option<String>,
+    password: Option<String>,
+    credentials: Option<Object<Credentials>>,
+    #[serde(rename = "impersonateAs")]
+    impersonate: String,
+    #[serde(rename = "insecureSkipVerify")]
+    insecure: bool,
+    #[serde(rename = "includeMail")]
+    mail: bool,
+    #[serde(rename = "includeCalendar")]
+    calendar: bool,
+    #[serde(rename = "includeContacts")]
+    contacts: bool,
+    #[serde(rename = "privateHosts")]
+    hosts: Vec<String>,
+    #[serde(rename = "privateCIDRs")]
+    cidrs: Vec<String>,
+}
+
+impl EwsInput {
+    fn credentials(&self) -> Option<(&str, &str)> {
+        match (&self.username, &self.password, &self.credentials) {
+            (Some(user), Some(password), None) => Some((user, password)),
+            (None, None, Some(Object(c))) => Some((&c.username, &c.password)),
+            _ => None,
+        }
+    }
+}
+
 /// Owner-approved security fix 2026-11-05 (#547): a user's source password never travels in
 /// clear on the self-service routes. test-imap refuses `none` (the connector rejects any other
 /// unknown mode itself); an IMAP start allows only `tls` or `starttls`, so an omitted mode cannot
@@ -156,24 +175,24 @@ pub(crate) async fn handle(
         )
         .await
         else {
-            return crate::mailboxes::bare(400, "invalid JSON body", c, &id);
+            return c.problem(400, "invalid JSON body", &id);
         };
         if !input.hosts.is_empty() || !input.cidrs.is_empty() {
-            return crate::mailboxes::bare(400, PRIVATE_POLICY, c, &id);
+            return c.problem(400, PRIVATE_POLICY, &id);
         }
         if plaintext(&input.tls) {
-            return crate::mailboxes::bare(400, PLAINTEXT, c, &id);
+            return c.problem(400, PLAINTEXT, &id);
         }
         let Some(runner) = runner else {
-            return crate::mailboxes::bare(503, "service unavailable", c, &id);
+            return c.problem(503, "service unavailable", &id);
         };
         let connector = crate::migration_runner::ImapConnector::new(
             crate::migration_runner::ImapConfig {
                 host: input.host,
                 port: input.port,
                 tls_mode: input.tls,
-                username: input.credentials.username,
-                password: input.credentials.password,
+                username: input.credentials.0.username,
+                password: input.credentials.0.password,
                 ..Default::default()
             },
             runner.orchestrator.dialer(),
@@ -202,19 +221,19 @@ pub(crate) async fn handle(
         let job = crate::admin_identity_input::query(r.uri(), "job_id")
             .and_then(|text| text.parse::<i64>().ok());
         let Some(job) = job else {
-            return crate::mailboxes::bare(400, "invalid job_id", c, &id);
+            return c.problem(400, "invalid job_id", &id);
         };
         if !setjoin_identity::self_service::migration_job_owned(factory, principal, job).await {
-            return crate::mailboxes::bare(404, "migration job not found", c, &id);
+            return c.problem(404, "migration job not found", &id);
         }
         let Ok((ics, vcf)) = upload_form(&mut r).await else {
-            return crate::mailboxes::bare(400, "failed to parse multipart form", c, &id);
+            return c.problem(400, "failed to parse multipart form", &id);
         };
         if ics.is_none() && vcf.is_none() {
-            return crate::mailboxes::bare(400, "no ICS or VCF file provided", c, &id);
+            return c.problem(400, "no ICS or VCF file provided", &id);
         }
         let Some(runner) = runner else {
-            return crate::mailboxes::bare(503, "service unavailable", c, &id);
+            return c.problem(503, "service unavailable", &id);
         };
         if runner
             .orchestrator
@@ -222,7 +241,7 @@ pub(crate) async fn handle(
             .await
             .is_err()
         {
-            return crate::mailboxes::bare(500, "failed to store upload", c, &id);
+            return c.problem(500, "failed to store upload", &id);
         }
         return crate::jmap::reply::response(
             format!(
@@ -240,13 +259,13 @@ pub(crate) async fn handle(
         let Some(job) =
             setjoin_identity::self_service::migration_pause_job(factory, principal).await
         else {
-            return crate::mailboxes::bare(404, "no active migration job", c, &id);
+            return c.problem(404, "no active migration job", &id);
         };
         let Some(runner) = runner else {
-            return crate::mailboxes::bare(503, "service unavailable", c, &id);
+            return c.problem(503, "service unavailable", &id);
         };
         if runner.orchestrator.pause_job(job).is_err() {
-            return crate::mailboxes::bare(500, "failed to pause job", c, &id);
+            return c.problem(500, "failed to pause job", &id);
         }
         let mut response = crate::jmap::reply::response(String::new(), c.identity.proto, id);
         *response.status_mut() = hyper::StatusCode::ACCEPTED;
@@ -259,13 +278,13 @@ pub(crate) async fn handle(
         let Some(job) =
             setjoin_identity::self_service::migration_cancel_job(factory, principal).await
         else {
-            return crate::mailboxes::bare(404, "no active migration job", c, &id);
+            return c.problem(404, "no active migration job", &id);
         };
         let Some(runner) = runner else {
-            return crate::mailboxes::bare(503, "service unavailable", c, &id);
+            return c.problem(503, "service unavailable", &id);
         };
         if runner.orchestrator.cancel_job(job).is_err() {
-            return crate::mailboxes::bare(500, "failed to cancel job", c, &id);
+            return c.problem(500, "failed to cancel job", &id);
         }
         return setjoin_http_wire::response::no_content(c.identity.proto, &id);
     }
@@ -275,13 +294,13 @@ pub(crate) async fn handle(
         let Some(job) =
             setjoin_identity::self_service::migration_paused_job(factory, principal).await
         else {
-            return crate::mailboxes::bare(404, "no paused migration job", c, &id);
+            return c.problem(404, "no paused migration job", &id);
         };
         let Some(runner) = runner else {
-            return crate::mailboxes::bare(503, "service unavailable", c, &id);
+            return c.problem(503, "service unavailable", &id);
         };
         if runner.orchestrator.resume_job(job).is_err() {
-            return crate::mailboxes::bare(500, "failed to resume job", c, &id);
+            return c.problem(500, "failed to resume job", &id);
         }
         let mut response = crate::jmap::reply::response(String::new(), c.identity.proto, id);
         *response.status_mut() = hyper::StatusCode::ACCEPTED;
@@ -289,7 +308,7 @@ pub(crate) async fn handle(
         return response;
     }
     if r.method() == Method::POST {
-        let fail = |status, message| crate::mailboxes::bare(status, message, c, &id);
+        let fail = |status, message| c.problem(status, message, &id);
         let Ok(input) = crate::admin_identity_input::first::<StartInput>(
             &mut r,
             crate::identity_self_service::body_cap(),
@@ -323,7 +342,7 @@ pub(crate) async fn handle(
             let Some(raw) = input.config.as_ref() else {
                 return fail(400, "config is required for EWS migration");
             };
-            let Ok(ews) = serde_json::from_str::<EwsInput>(raw.get()) else {
+            let Ok(Object(ews)) = parse_json::<Object<EwsInput>>(raw.get().as_bytes()) else {
                 return fail(400, "invalid EWS config JSON");
             };
             if ews.url.is_empty() {
@@ -338,15 +357,18 @@ pub(crate) async fn handle(
             if !ews.hosts.is_empty() || !ews.cidrs.is_empty() {
                 return fail(400, PRIVATE_POLICY);
             }
-            if ews.username.is_empty() || ews.password.is_empty() {
+            let Some((username, password)) = ews
+                .credentials()
+                .filter(|(user, pass)| !user.is_empty() && !pass.is_empty())
+            else {
                 return fail(
                     400,
                     "self-service EWS migration requires your own username and password",
                 );
-            }
+            };
             let global = setjoin_mailboxes::migration::has_global(factory, "ews").await;
             let value = json!({"use_global_auth":global,"source_type":"ews","self_service":true,"ews":{
-                "serverURL":ews.url,"username":ews.username,"password":ews.password,"insecureSkipVerify":ews.insecure,
+                "serverURL":ews.url,"username":username,"password":password,"insecureSkipVerify":ews.insecure,
                 "includeMail":ews.mail,"includeCalendar":ews.calendar,"includeContacts":ews.contacts}});
             let Some(sealed) = runner.orchestrator.encryption_key().and_then(|key| {
                 setjoin_mailboxes::migration::seal(value.to_string().as_bytes(), &key)
@@ -386,19 +408,21 @@ pub(crate) async fn handle(
             };
             mailbox = owned;
             if parts.contains(&"imap") {
-                if input.imap.host.is_empty() {
+                let Object(imap) = input.imap;
+                let Object(creds) = imap.credentials;
+                if imap.host.is_empty() {
                     return fail(400, "imapConfig.host is required for IMAP migration");
                 }
-                if !input.imap.hosts.is_empty() || !input.imap.cidrs.is_empty() {
+                if !imap.hosts.is_empty() || !imap.cidrs.is_empty() {
                     return fail(400, PRIVATE_POLICY);
                 }
-                if let Some(why) = start_refusal(&input.imap.tls) {
+                if let Some(why) = start_refusal(&imap.tls) {
                     return fail(400, why);
                 }
                 let global = setjoin_mailboxes::migration::has_global(factory, "imap").await;
                 let value = json!({"use_global_auth":global,"source_type":"imap","self_service":true,"imap":{
-                    "host":input.imap.host,"port":input.imap.port,"tls_mode":input.imap.tls,
-                    "credentials":{"username":input.imap.credentials.username,"password":input.imap.credentials.password}}});
+                    "host":imap.host,"port":imap.port,"tls_mode":imap.tls,
+                    "credentials":{"username":creds.username,"password":creds.password}}});
                 let Some(sealed) = runner.orchestrator.encryption_key().and_then(|key| {
                     setjoin_mailboxes::migration::seal(value.to_string().as_bytes(), &key)
                 }) else {
@@ -459,7 +483,7 @@ pub(crate) async fn handle(
             CommandOutcome::Unknown { operation } => {
                 crate::mailboxes::unknown_outcome(operation, c, &id)
             }
-            _ => crate::mailboxes::bare(500, "delete failed", c, &id),
+            _ => c.problem(500, "delete failed", &id),
         };
     }
     match setjoin_identity::self_service::migration_status(factory, principal).await {
@@ -467,6 +491,6 @@ pub(crate) async fn handle(
         Ok(None) => {
             crate::jmap::reply::response("{\"status\":\"none\"}\n".into(), c.identity.proto, id)
         }
-        Err(_) => crate::mailboxes::bare(500, "database error", c, &id),
+        Err(_) => c.problem(500, "database error", &id),
     }
 }

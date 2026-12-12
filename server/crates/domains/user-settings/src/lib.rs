@@ -73,10 +73,9 @@ pub(crate) fn command(name: &'static str) -> ReceiptCommand {
 }
 
 /// encoding/json HTML escaping of an already rendered document.
-pub use setjoin_http_wire::go_escape;
 /// A JSON string as `encoding/json` writes it (HTML-escaped).
 pub fn s(text: &str) -> String {
-    go_escape(&serde_json::to_string(text).expect("string"))
+    serde_json::to_string(text).expect("string")
 }
 /// Go's `Encoder` output: the document plus its trailing newline.
 pub fn done(text: String) -> String {

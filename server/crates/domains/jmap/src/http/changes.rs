@@ -1,13 +1,13 @@
 //! `Email/changes` served by Rust (#315, #356): Go's `emailChanges`.
 //!
 //! [`classify_call`] accepts `Email/changes` with Go struct arguments
-//! (`accountId`, `sinceState`, `maxChanges`, case-folded ASCII keys, extra keys
+//! (`accountId`, `sinceState`, `maxChanges`, exact keys, extra keys
 //! ignored). `sinceState: null`/absent defaults to `""` (native
 //! `cannotCalculateChanges`); `maxChanges: null`/`<= 0` (within `i32`) maps to
 //! `None`. Out-of-range `i32` `maxChanges` defers; non-integer/non-string
 //! field types return `invalidArguments`.
 
-use super::envelope::{go_i64_field, go_string_field, struct_arguments};
+use super::envelope::{i64_field, string_field, struct_arguments};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChangesArgs {
@@ -31,7 +31,7 @@ pub fn classify_call(raw_args: &str, client_id: &str) -> Option<ChangesRequest> 
     let fields = struct_arguments(raw_args, &["accountId", "sinceState", "maxChanges"])?;
     let raw_account_id = match fields.get("accountId") {
         None => String::new(),
-        Some(raw) => match go_string_field(raw.get()) {
+        Some(raw) => match string_field(raw.get()) {
             Ok(opt) => opt.unwrap_or_default(),
             Err(detail) => {
                 return Some(ChangesRequest {
@@ -43,7 +43,7 @@ pub fn classify_call(raw_args: &str, client_id: &str) -> Option<ChangesRequest> 
     };
     let since_state = match fields.get("sinceState") {
         None => String::new(),
-        Some(raw) => match go_string_field(raw.get()) {
+        Some(raw) => match string_field(raw.get()) {
             Ok(opt) => opt.unwrap_or_default(),
             Err(detail) => {
                 return Some(ChangesRequest {
@@ -55,7 +55,7 @@ pub fn classify_call(raw_args: &str, client_id: &str) -> Option<ChangesRequest> 
     };
     let max_changes = match fields.get("maxChanges") {
         None => None,
-        Some(raw) => match go_i64_field(raw.get()) {
+        Some(raw) => match i64_field(raw.get()) {
             Ok(None) => None,
             Ok(Some(n)) => {
                 let n = i32::try_from(n).ok()?;
@@ -92,7 +92,7 @@ mod tests {
     fn widened_changes_accepts_nulls_extra_and_negative_i32() {
         assert_eq!(
             classify_call(
-                r#"{"ACCOUNTID":"0012","sinceState":null,"maxChanges":null,"extra":true}"#,
+                r#"{"accountId":"0012","sinceState":null,"maxChanges":null,"extra":true}"#,
                 "c1",
             )
             .unwrap()

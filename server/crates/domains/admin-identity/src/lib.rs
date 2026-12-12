@@ -152,17 +152,15 @@ pub async fn console_denied(
 }
 
 /// encoding/json HTML escaping of an already rendered document.
-pub use setjoin_http_wire::go_escape;
 
 /// Go's `encoding/json` key folding for the characters that fold across ASCII.
-pub(crate) use setjoin_http_wire::input::fold;
 
 pub(crate) fn s(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
 }
 
 pub(crate) fn done(text: String) -> String {
-    go_escape(&text) + "\n"
+    text + "\n"
 }
 
 /// Escape LIKE/ILIKE metacharacters (`\`, `%`, `_`) so user queries match literals.

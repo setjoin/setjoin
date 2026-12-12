@@ -1,4 +1,5 @@
 //! F08 slice `jobs-storage` HTTP handlers (#301/#684).
+use setjoin_http_wire::response::status_problem;
 use super::{language, render, segment, unknown_outcome, Body, RequestContext};
 use crate::storage_runtime::{StorageFailure, StorageRuntime};
 use crate::{jobs as jobs_db, storage as storage_db};
@@ -124,7 +125,7 @@ pub async fn handle_authorized(
             gate(what).join("|")
         );
         let _ = crate::console_denied(factory, user_principal, go_path, &detail, operation).await;
-        return super::bare(403, "Forbidden", c.scheme, id);
+        return status_problem(403, "Forbidden", c.scheme, id);
     }
     let head = r.method() == Method::HEAD;
     let reply = |body: String, status: u16| {

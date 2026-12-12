@@ -177,8 +177,7 @@ fn verify_with(token: &str, key: &[u8], now: i64) -> Option<Claims> {
     mac.update(payload_b64.as_bytes());
     mac.verify_slice(&sig).ok()?;
     let payload = b64url(payload_b64)?;
-    let fixed = setjoin_http_wire::input::go_json_bytes(&payload);
-    let raw: super::input::LinkClaims = serde_json::from_slice(&fixed).ok()?;
+    let raw: super::input::LinkClaims = setjoin_http_wire::input::parse_json(&payload).ok()?;
     if now > raw.expires {
         return None;
     }
@@ -357,7 +356,7 @@ async fn spamhaus(dns: &dyn Dns, url: &str) -> Result<Verdict, String> {
 async fn safe_browsing(endpoint: &str, key: &str, url: &str) -> Result<Verdict, String> {
     let body = format!(
         "{{\"client\":{{\"clientId\":\"mailserver\",\"clientVersion\":\"1.0.0\"}},\"threatInfo\":{{\"threatTypes\":[\"MALWARE\",\"SOCIAL_ENGINEERING\",\"UNWANTED_SOFTWARE\",\"POTENTIALLY_HARMFUL_APPLICATION\"],\"platformTypes\":[\"ANY_PLATFORM\"],\"threatEntryTypes\":[\"URL\"],\"threatEntries\":[{{\"url\":{}}}]}}}}",
-        setjoin_http_wire::go_string(url)
+        setjoin_http_wire::json_string(url)
     );
     setjoin_tls::install_default_provider();
     let client = reqwest::Client::builder()

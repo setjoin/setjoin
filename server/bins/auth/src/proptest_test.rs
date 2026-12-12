@@ -2,9 +2,9 @@ use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 
 use crate::dpop::{forwarded_proto_token, sanitized_forwarded_host};
-use crate::oidc::{form_error, valid_form};
 use crate::rp::cookie_value;
 use setjoin_boot::AuthPath;
+use setjoin_identity::issuance::form;
 
 fn cfg() -> ProptestConfig {
     ProptestConfig {
@@ -38,10 +38,11 @@ proptest! {
 
         let _ = forwarded_proto_token(&raw);
         let _ = sanitized_forwarded_host(&raw);
-        let _ = form_error(&raw);
-        let filtered = valid_form(&raw);
-        for part in filtered.split('&').filter(|p| !p.is_empty()) {
-            prop_assert_eq!(form_error(part), None);
+        if let Ok(fields) = form(raw.as_bytes()) {
+            let encoded = form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(&fields)
+                .finish();
+            prop_assert_eq!(form(encoded.as_bytes()), Ok(fields));
         }
 
         let mut headers = hyper::HeaderMap::new();

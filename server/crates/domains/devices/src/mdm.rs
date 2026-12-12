@@ -1,7 +1,7 @@
 //! MDM console (Go's `admin.MDMHandler` and `mdm.Engine`): device state reads,
 //! the wipe arm and the policy CRUD.
-use super::{command, deadline, done, envelope, gojson, invalid, opt, s, sql, StatementFailure};
-use gojson::{Kind, V};
+use super::{command, deadline, done, envelope, input, invalid, opt, s, sql, StatementFailure};
+use input::{Kind, V};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, Rejection, Row};
 
@@ -252,7 +252,7 @@ const SCHEMA: [(&str, Kind); 20] = [
     ("description", Kind::Str),
     ("priority", Kind::Int),
     ("scope_type", Kind::Str),
-    ("scope_id", Kind::Int64),
+    ("scope_id", Kind::Int),
     ("enabled", Kind::Bool),
     ("passcode_min_length", Kind::Int),
     ("passcode_complexity", Kind::Str),
@@ -271,11 +271,10 @@ const SCHEMA: [(&str, Kind); 20] = [
 ];
 
 impl PolicyFields {
-    /// Go's `Decode(&policyRequest)`: `Err` is the decoder's error text.
-    /// Every field in `policyRequest` is a pointer, so `null` resets it to `None`.
+    /// All MDM fields are optional, including explicit resets.
     pub fn decode(body: &[u8]) -> Result<PolicyFields, String> {
-        let value = gojson::first(body)?;
-        let mut v = gojson::pointer_fields(&value, &SCHEMA, "policyRequest", "admin.")?;
+        let nullable: Vec<_> = SCHEMA.iter().map(|(name, _)| *name).collect();
+        let mut v = input::fields(body, &SCHEMA, &nullable)?;
         let mut take = |i: usize| std::mem::take(&mut v[i]);
         let str_of = |x: Option<V>| match x {
             Some(V::Str(s)) => Some(s),

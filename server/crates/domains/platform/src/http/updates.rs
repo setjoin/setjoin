@@ -1,6 +1,7 @@
 //! F08 updates, deploy wizard, air-gapped bundles, recovery admin, and server upgrades (#684).
+use setjoin_http_wire::response::status_problem;
 use super::{
-    airgap, bare, deploy, language,
+    airgap, deploy, language,
     recovery_admin::{self, Kind as RecoveryKind, RecoveryAdminStore},
     render, segment_path, unknown_outcome,
     upgrades::{self, Kind},
@@ -234,12 +235,12 @@ pub async fn handle_authorized(
             );
             let _ =
                 crate::console_denied(factory, user_principal, go_path, &detail, operation).await;
-            return bare(403, "Forbidden", c.scheme, id);
+            return status_problem(403, "Forbidden", c.scheme, id);
         }
     }
     if matches!(what, Action::DeployStart | Action::DeployCancel) {
         let Some(wizard) = deploy_wizard else {
-            return bare(
+            return status_problem(
                 500,
                 "Deploy failed. Check the server logs for details.",
                 c.scheme,
@@ -259,7 +260,7 @@ pub async fn handle_authorized(
     }
     if what == Action::DeployStatus {
         let Some(wizard) = deploy_wizard else {
-            return bare(
+            return status_problem(
                 500,
                 "Deploy failed. Check the server logs for details.",
                 c.scheme,
@@ -296,7 +297,7 @@ pub async fn handle_authorized(
                 operation,
             )
             .await;
-            return bare(400, "reason_required", c.scheme, id);
+            return status_problem(400, "reason_required", c.scheme, id);
         }
         return recovery_admin::serve(kind, recovery, &mut r, auth, &c, operation, id).await;
     }
@@ -315,7 +316,7 @@ pub async fn handle_authorized(
                 operation,
             )
             .await;
-            return bare(400, "reason_required", c.scheme, id);
+            return status_problem(400, "reason_required", c.scheme, id);
         }
         return upgrades::serve(kind, r, &c, factory, admin, auth, operation, id, go_path).await;
     }
@@ -342,15 +343,15 @@ pub async fn handle_authorized(
             let offset = number("offset").clamp(0, 1_000_000);
             match updates::devices(factory, admin, reach, limit, offset).await {
                 Ok(body) => reply(body, 200),
-                Err(_) => bare(500, "database error", c.scheme, id),
+                Err(_) => status_problem(500, "database error", c.scheme, id),
             }
         }
         Action::UpdatesPush => {
             let Ok(body) = super::json_body::<PushBody>(&mut r, 16 << 20).await else {
-                return bare(400, "invalid JSON", c.scheme, id);
+                return status_problem(400, "invalid JSON", c.scheme, id);
             };
             if body.device_ids.is_empty() {
-                return bare(400, "device_ids is required", c.scheme, id);
+                return status_problem(400, "device_ids is required", c.scheme, id);
             }
             let actor_id = user_principal.user().get();
             let count_str = body.device_ids.len().to_string();
@@ -367,7 +368,7 @@ pub async fn handle_authorized(
                 .await
             {
                 Ok(CommandOutcome::Committed(_)) => setjoin_http_wire::response::no_content(c.scheme, id),
-                Ok(CommandOutcome::RolledBack(_)) | Err(()) => bare(500, "database error", c.scheme, id),
+                Ok(CommandOutcome::RolledBack(_)) | Err(()) => status_problem(500, "database error", c.scheme, id),
                 Ok(CommandOutcome::Unknown { operation }) => unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id),
             }
         }
@@ -448,7 +449,7 @@ impl<'de> serde::Deserialize<'de> for PushBody {
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<PushBody, M::Error> {
                 let mut body = PushBody::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    match setjoin_http_wire::input::fold(&key).as_str() {
+                    match key.as_str() {
                         "device_ids" => {
                             body.device_ids = map
                                 .next_value::<Option<Vec<Option<i64>>>>()?

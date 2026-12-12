@@ -1,15 +1,17 @@
 //! F06 slice `dlp`: HTTP side of the DLP pattern list/replace, anti-phishing
 //! configuration and link-protect audit list routes (#684).
 
+use setjoin_http_wire::response::status_problem;
 use super::{
-    bare, chunked_json_response, input, unknown_outcome, Action, Body, MailSecurityWorkerPort,
+    chunked_json_response, input, unknown_outcome, Action, Body, MailSecurityWorkerPort,
     RequestContext,
 };
 use crate::dlp as db;
 use hyper::{Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_contracts::ids::OperationId;
-use setjoin_http_wire::input::read_first_json as read_json_first;
+use setjoin_http_wire::input::Object;
+use setjoin_http_wire::input::{read_bounded_json, JsonBodyError};
 use setjoin_http_wire::query::{atoi, query_param};
 use setjoin_pg::CommandOutcome;
 
@@ -45,25 +47,37 @@ pub async fn handle(
     match what {
         Action::DlpGet => match db::patterns_get(factory, admin).await {
             Ok(body) => reply(body, 200),
-            Err(_) => bare(500, "failed to load patterns", c.scheme, id),
+            Err(_) => status_problem(500, "failed to load patterns", c.scheme, id),
         },
         Action::DlpPut => {
             if domain_scope > 0 {
-                return bare(
+                return status_problem(
                     403,
                     "scoped admins cannot modify global DLP patterns",
                     c.scheme,
                     id,
                 );
             }
-            let Ok(rows) = read_json_first::<Option<Vec<input::DlpPattern>>>(&mut r, 1 << 20).await
-            else {
-                return bare(400, "invalid JSON", c.scheme, id);
-            };
+            let rows =
+                match read_bounded_json::<Vec<Object<input::DlpPattern>>>(&mut r, 1 << 20).await {
+                    Ok(rows) => rows,
+                    Err(JsonBodyError::TooLarge) => {
+                        return status_problem(413, "pattern list too large", c.scheme, id)
+                    }
+                    Err(_) => return status_problem(400, "invalid JSON", c.scheme, id),
+                };
+            // Only an explicit empty array clears the list. Validate every row
+            // before starting the replacement and keep meaningful regex spaces.
+            if rows.iter().any(|Object(p)| {
+                p.name.trim().is_empty()
+                    || p.regex.trim().is_empty()
+                    || !matches!(p.severity.as_str(), "low" | "medium" | "high" | "critical")
+            }) {
+                return status_problem(400, "invalid DLP pattern", c.scheme, id);
+            }
             let patterns: Vec<_> = rows
-                .unwrap_or_default()
                 .into_iter()
-                .map(|p| db::Pattern {
+                .map(|Object(p)| db::Pattern {
                     name: p.name,
                     regex: p.regex,
                     severity: p.severity,
@@ -74,8 +88,12 @@ pub async fn handle(
                 Ok(()) => {
                     setjoin_http_wire::response::empty_response(hyper::StatusCode::OK, c.scheme, id)
                 }
-                Err(db::ReplaceError::Clear) => bare(500, "failed to clear patterns", c.scheme, id),
-                Err(db::ReplaceError::Save) => bare(500, "failed to save patterns", c.scheme, id),
+                Err(db::ReplaceError::Clear) => {
+                    status_problem(500, "failed to clear patterns", c.scheme, id)
+                }
+                Err(db::ReplaceError::Save) => {
+                    status_problem(500, "failed to save patterns", c.scheme, id)
+                }
                 Err(db::ReplaceError::Unknown(operation)) => unknown_outcome(
                     &setjoin_pg::operation_hex(OperationId(operation)),
                     c.scheme,
@@ -85,12 +103,17 @@ pub async fn handle(
         }
         Action::AntiPhishGet => match db::antiphish_get(factory, admin).await {
             Ok(body) => reply(body, 200),
-            Err(_) => bare(500, "database error", c.scheme, id),
+            Err(_) => status_problem(500, "database error", c.scheme, id),
         },
         Action::AntiPhishPut => {
-            let Ok(body) = read_json_first::<input::AntiPhishBody>(&mut r, 1 << 20).await else {
-                return bare(400, "invalid JSON", c.scheme, id);
-            };
+            let body =
+                match read_bounded_json::<Object<input::AntiPhishBody>>(&mut r, 1 << 20).await {
+                    Ok(Object(body)) => body,
+                    Err(JsonBodyError::TooLarge) => {
+                        return status_problem(413, "configuration too large", c.scheme, id)
+                    }
+                    Err(_) => return status_problem(400, "invalid JSON", c.scheme, id),
+                };
             let body = db::AntiPhish {
                 display_name: body.display_name,
                 lookalike: body.lookalike,
@@ -104,7 +127,9 @@ pub async fn handle(
                 CommandOutcome::Committed(()) => {
                     setjoin_http_wire::response::no_content(c.scheme, id)
                 }
-                CommandOutcome::RolledBack(_) => bare(500, "database error", c.scheme, id),
+                CommandOutcome::RolledBack(_) => {
+                    status_problem(500, "database error", c.scheme, id)
+                }
                 CommandOutcome::Unknown { operation } => {
                     unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
                 }
@@ -120,10 +145,7 @@ pub async fn handle(
             let mut since = None;
             if !since_text.is_empty() {
                 let Ok(parsed) = setjoin_contracts::go_time::parse_rfc3339(&since_text) else {
-                    return reply(
-                        crate::done("{\"error\":\"invalid since format, use RFC 3339\"}".into()),
-                        400,
-                    );
+                    return status_problem(400, "invalid since format, use RFC 3339", c.scheme, id);
                 };
                 let utc = parsed.utc();
                 if utc.as_second() != -62_135_596_800 || utc.subsec_nanosecond() != 0 {
@@ -140,7 +162,7 @@ pub async fn handle(
                     .await
                 {
                     Ok(rows) => rows,
-                    Err(_) => return bare(500, "database error", c.scheme, id),
+                    Err(_) => return status_problem(500, "database error", c.scheme, id),
                 };
             let s = crate::s;
             let items = rows

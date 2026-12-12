@@ -162,6 +162,7 @@ impl Unfurl {
             return Err(());
         }
         let html = read_response(response, 2 << 20).await?;
+        std::str::from_utf8(&html).map_err(|_| ())?;
         use html5gum::{
             emitters::callback::{CallbackEmitter, CallbackEvent},
             Span, Tokenizer,
@@ -215,24 +216,25 @@ impl Unfurl {
                         } else {
                             property.as_slice()
                         };
+                        let content = std::str::from_utf8(&content).ok()?;
                         match key {
-                            b"og:title" => title = crate::chat::go_utf8(&content),
+                            b"og:title" => title = content.to_owned(),
                             b"og:image" | b"og:image:url" => {
-                                if let Ok(value) = url::Url::parse(url)
-                                    .and_then(|base| base.join(&crate::chat::go_utf8(&content)))
+                                if let Ok(value) =
+                                    url::Url::parse(url).and_then(|base| base.join(content))
                                 {
                                     image = value.into();
                                 }
                             }
                             b"og:description" | b"description" if description.is_empty() => {
-                                description = crate::chat::go_utf8(&content)
+                                description = content.to_owned()
                             }
                             _ => {}
                         }
                     }
                     CallbackEvent::EndTag { name } if name == b"title" => in_title = false,
                     CallbackEvent::String { value } if in_title && title.is_empty() => {
-                        title = crate::chat::go_utf8(value).trim().to_owned()
+                        title = std::str::from_utf8(value).ok()?.trim().to_owned()
                     }
                     _ => {}
                 }

@@ -23,41 +23,21 @@ pub async fn list_policies(
     ))
 }
 
-/// Go's map[string]string decoder: first JSON value, case-folded field name,
-/// null map/values, and duplicate fields retain encoding/json's map merge.
-pub fn policies(body: &[u8]) -> Result<Option<serde_json::Map<String, Value>>, String> {
-    use super::gojson::{self, J};
-    let value = gojson::first(body)?;
-    let fields = match value {
-        J::Null => return Ok(None),
-        J::Obj(fields) => fields,
-        _ => return Err("invalid JSON".into()),
-    };
-    let mut out = None;
-    for (key, value) in fields {
-        if gojson::fold(&key) != "policies" {
-            continue;
-        }
-        match value {
-            J::Null => out = None,
-            J::Obj(pairs) => {
-                let map = out.get_or_insert_with(serde_json::Map::new);
-                for (k, v) in pairs {
-                    match v {
-                        J::Str(s) => {
-                            map.insert(k, Value::String(s));
-                        }
-                        J::Null => {
-                            map.insert(k, Value::String(String::new()));
-                        }
-                        _ => return Err("invalid JSON".into()),
-                    }
-                }
-            }
-            _ => return Err("invalid JSON".into()),
-        }
+fn policy_values(value: Option<Value>) -> Result<Option<serde_json::Map<String, Value>>, String> {
+    match value {
+        Some(Value::Object(map)) if map.values().all(Value::is_string) => Ok(Some(map)),
+        Some(Value::Null) => Ok(None),
+        _ => Err("invalid policies".into()),
     }
-    Ok(out)
+}
+
+pub fn policies(body: &[u8]) -> Result<Option<serde_json::Map<String, Value>>, String> {
+    let mut fields = super::input::object(body)?;
+    let values = fields.remove("policies");
+    if !fields.is_empty() {
+        return Err("unknown field".into());
+    }
+    policy_values(values)
 }
 
 pub async fn set_global(
@@ -122,25 +102,20 @@ pub async fn notify(
 
 #[allow(clippy::type_complexity)]
 pub fn group(body: &[u8]) -> Result<(String, i64, Option<serde_json::Map<String, Value>>), String> {
-    use super::gojson::{self, Kind, V};
-    // `gojson::fields` natively ignores `null` for non-pointer scalar fields,
-    // retaining an earlier duplicate's value (#217).
-    let value = gojson::first(body)?;
-    let fields = gojson::fields(
-        &value,
-        &[("group_type", Kind::Str), ("group_id", Kind::Int64)],
-        "",
-        "",
-    )?;
-    let group = match &fields[0] {
-        Some(V::Str(s)) => s.clone(),
-        _ => String::new(),
-    };
-    let id = match fields[1] {
-        Some(V::Int(n)) => n,
-        _ => 0,
-    };
-    Ok((group, id, policies(body)?))
+    let mut fields = super::input::object(body)?;
+    let group = fields
+        .remove("group_type")
+        .and_then(|s| s.as_str().map(str::to_owned))
+        .ok_or("invalid group_type")?;
+    let id = fields
+        .remove("group_id")
+        .and_then(|n| n.as_i64())
+        .ok_or("invalid group_id")?;
+    let policies = policy_values(fields.remove("policies"))?;
+    if !fields.is_empty() {
+        return Err("unknown field".into());
+    }
+    Ok((group, id, policies))
 }
 
 pub async fn set_group(

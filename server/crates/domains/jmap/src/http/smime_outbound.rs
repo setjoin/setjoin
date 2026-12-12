@@ -17,7 +17,6 @@ use super::reply;
 
 use crate::ports::{JmapScope, Worker};
 use crate::submission::ProcessedSize;
-use serde::de::{MapAccess, Visitor};
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
 use setjoin_pg::Type;
@@ -28,7 +27,6 @@ use setjoin_smtp::smime::{
 };
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, HashSet};
-use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_SIGN_SIZE: usize = 50 << 20;
@@ -55,187 +53,74 @@ pub struct ProcessedSubmissions {
     pub not_created: BTreeMap<String, Value>,
 }
 
-struct OrderedFields(Vec<(String, Box<RawValue>)>);
-impl<'de> serde::Deserialize<'de> for OrderedFields {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Obj;
-        impl<'de> Visitor<'de> for Obj {
-            type Value = OrderedFields;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON object")
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let mut fields = Vec::new();
-                while let Some(entry) = map.next_entry()? {
-                    fields.push(entry);
-                }
-                Ok(OrderedFields(fields))
-            }
-        }
-        d.deserialize_map(Obj)
-    }
-}
-
-#[derive(Default)]
 struct CreationFlags {
-    email_id: String,
-    email_id_present: bool,
-    email_id_invalid: bool,
+    email_id: Option<i64>,
     sign_smime: bool,
     encrypt_smime: bool,
     envelope_rcpts: Vec<String>,
 }
 
-fn parse_envelope_rcpts(raw_env: &str) -> Vec<String> {
-    let Ok(OrderedFields(fields)) = serde_json::from_str::<OrderedFields>(raw_env) else {
-        return Vec::new();
+/// Validate before removing encryption and signing intents. A misspelling or
+/// invalid flag must never turn an intended protected submission into plain mail.
+fn submission(raw: &str) -> Option<(CreationFlags, Box<RawValue>)> {
+    let mut fields: BTreeMap<String, Box<RawValue>> =
+        setjoin_http_wire::input::parse_json(raw.as_bytes()).ok()?;
+    let mut flag = |name| -> Option<bool> {
+        match fields.remove(name) {
+            None => Some(false),
+            Some(raw) => serde_json::from_str(raw.get()).ok(),
+        }
     };
-    let mut out = Vec::new();
-    for (k, v) in fields {
-        if crate::guests_input::fold(&k) == "rcptto" {
-            if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(v.get()) {
-                for item in items {
-                    if let Some(obj) = item.as_object() {
-                        for (rk, rv) in obj {
-                            if crate::guests_input::fold(rk) == "email" {
-                                if let Some(addr) = rv.as_str() {
-                                    if !addr.is_empty() {
-                                        out.push(addr.to_owned());
-                                    }
-                                }
-                            }
+    let sign_smime = flag("signSMIME")?;
+    let encrypt_smime = flag("encryptSMIME")?;
+    for name in fields.keys() {
+        match name.as_str() {
+            "emailId"
+            | "identityId"
+            | "envelope"
+            | "sendAt"
+            | "undoStatus"
+            | "onSendUndoWindowSeconds"
+            | "onSuccessUpdateEmail"
+            | "draftSessionId"
+            | "draftLeaseEpoch"
+            | "draftRevision" => {}
+            _ => return None,
+        }
+    }
+    let email_id = fields
+        .get("emailId")
+        .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
+        .and_then(|id| id.parse::<i64>().ok());
+    let mut envelope_rcpts = Vec::new();
+    if let Some(raw) = fields.get("envelope").filter(|v| v.get() != "null") {
+        let envelope: Value = serde_json::from_str(raw.get()).ok()?;
+        for (name, value) in envelope.as_object()? {
+            match name.as_str() {
+                "mailFrom" => {}
+                "rcptTo" => {
+                    for recipient in value.as_array()? {
+                        let email = recipient.get("email")?.as_str()?;
+                        if email.is_empty() {
+                            return None;
                         }
+                        envelope_rcpts.push(email.to_owned());
                     }
                 }
+                _ => return None,
             }
         }
     }
-    out
-}
-
-fn parse_creation_flags(raw: &str) -> CreationFlags {
-    let mut flags = CreationFlags::default();
-    let Ok(OrderedFields(fields)) = serde_json::from_str::<OrderedFields>(raw) else {
-        return flags;
-    };
-    let (mut valid_sign, mut valid_encrypt) = (true, true);
-    for (k, v) in fields {
-        let vr = v.get();
-        match crate::guests_input::fold(&k).as_str() {
-            "emailid" => {
-                flags.email_id_present = true;
-                if vr == "null" {
-                    flags.email_id.clear();
-                    flags.email_id_invalid = true;
-                } else {
-                    let bytes = crate::guests_input::go_json_bytes(vr.as_bytes());
-                    if let Ok(s) = serde_json::from_slice::<String>(&bytes) {
-                        flags.email_id = s;
-                        flags.email_id_invalid = false;
-                    } else {
-                        flags.email_id.clear();
-                        flags.email_id_invalid = true;
-                    }
-                }
-            }
-            "signsmime" if vr != "null" => match serde_json::from_str::<bool>(vr) {
-                Ok(b) => flags.sign_smime = b,
-                Err(_) => valid_sign = false,
-            },
-            "encryptsmime" if vr != "null" => match serde_json::from_str::<bool>(vr) {
-                Ok(b) => flags.encrypt_smime = b,
-                Err(_) => valid_encrypt = false,
-            },
-            "envelope" if vr != "null" => {
-                flags.envelope_rcpts = parse_envelope_rcpts(vr);
-            }
-            _ => {}
-        }
-    }
-    if !valid_sign {
-        flags.sign_smime = false;
-    }
-    if !valid_encrypt {
-        flags.encrypt_smime = false;
-    }
-    flags
-}
-
-fn normalize_envelope_value(val: Value) -> Value {
-    let Value::Object(map) = val else {
-        return val;
-    };
-    let mut out = serde_json::Map::with_capacity(map.len());
-    for (k, v) in map {
-        let canonical = match crate::guests_input::fold(&k).as_str() {
-            "mailfrom" => "mailFrom".to_owned(),
-            "rcptto" => "rcptTo".to_owned(),
-            _ => k,
-        };
-        let norm_v = match canonical.as_str() {
-            "mailFrom" => normalize_addr_obj(v),
-            "rcptTo" => match v {
-                Value::Array(arr) => {
-                    Value::Array(arr.into_iter().map(normalize_addr_obj).collect())
-                }
-                other => other,
-            },
-            _ => v,
-        };
-        out.insert(canonical, norm_v);
-    }
-    Value::Object(out)
-}
-
-fn normalize_addr_obj(val: Value) -> Value {
-    let Value::Object(map) = val else {
-        return val;
-    };
-    let mut out = serde_json::Map::with_capacity(map.len());
-    for (k, v) in map {
-        let canonical = if crate::guests_input::fold(&k) == "email" {
-            "email".to_owned()
-        } else {
-            k
-        };
-        out.insert(canonical, v);
-    }
-    Value::Object(out)
-}
-
-fn strip_smime_keys(raw: &str) -> String {
-    let Ok(OrderedFields(fields)) = serde_json::from_str::<OrderedFields>(raw) else {
-        return raw.to_owned();
-    };
-    let mut kept = serde_json::Map::with_capacity(fields.len());
-    for (k, v) in fields {
-        let folded = crate::guests_input::fold(&k);
-        if folded == "signsmime" || folded == "encryptsmime" {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(v.get()) else {
-            continue;
-        };
-        let canonical = match folded.as_str() {
-            "emailid" => "emailId".to_owned(),
-            "identityid" => "identityId".to_owned(),
-            "draftsessionid" => "draftSessionId".to_owned(),
-            "draftleaseepoch" => "draftLeaseEpoch".to_owned(),
-            "draftrevision" => "draftRevision".to_owned(),
-            "envelope" => "envelope".to_owned(),
-            "sendat" => "sendAt".to_owned(),
-            "onsendundowindowseconds" => "onSendUndoWindowSeconds".to_owned(),
-            "onsuccessupdateemail" => "onSuccessUpdateEmail".to_owned(),
-            _ => k,
-        };
-        let norm_val = if canonical == "envelope" {
-            normalize_envelope_value(val)
-        } else {
-            val
-        };
-        kept.insert(canonical, norm_val);
-    }
-    serde_json::to_string(&Value::Object(kept)).unwrap_or_else(|_| raw.to_owned())
+    let payload = serde_json::value::to_raw_value(&fields).ok()?;
+    Some((
+        CreationFlags {
+            email_id,
+            sign_smime,
+            encrypt_smime,
+            envelope_rcpts,
+        },
+        payload,
+    ))
 }
 
 fn smime_description(reason: &str) -> &'static str {
@@ -990,24 +875,15 @@ pub async fn process_submissions(
     let mut not_created: BTreeMap<String, Value> = BTreeMap::new();
 
     for (cid, raw_val) in map {
-        let raw = raw_val.get();
-        let flags = parse_creation_flags(raw);
-        let stripped = strip_smime_keys(raw);
-        let stripped_box = RawValue::from_string(stripped).unwrap_or_else(|_| raw_val.clone());
-
-        let email_id_opt = if flags.email_id.is_empty() || flags.email_id_invalid {
-            None
-        } else {
-            flags.email_id.parse::<i64>().ok()
+        let Some((flags, stripped_box)) = submission(raw_val.get()) else {
+            not_created.insert(cid, json!({"type":"invalidProperties"}));
+            continue;
         };
+        let email_id_opt = flags.email_id;
 
         if flags.encrypt_smime {
             let Some(email_id) = email_id_opt else {
-                if flags.email_id_present {
-                    not_created.insert(cid, smime_not_created(smime::REASON_ENCRYPT_NO_CERT, &[]));
-                    continue;
-                }
-                modified.insert(cid, stripped_box);
+                not_created.insert(cid, smime_not_created(smime::REASON_ENCRYPT_NO_CERT, &[]));
                 continue;
             };
             match encrypt_one(
@@ -1043,11 +919,7 @@ pub async fn process_submissions(
 
         if flags.sign_smime {
             let Some(email_id) = email_id_opt else {
-                if flags.email_id_present {
-                    not_created.insert(cid, smime_not_created(smime::REASON_SIGN_FAILED, &[]));
-                    continue;
-                }
-                modified.insert(cid, stripped_box);
+                not_created.insert(cid, smime_not_created(smime::REASON_SIGN_FAILED, &[]));
                 continue;
             };
             match sign_one(worker, store, auth, email_id).await {
@@ -1149,20 +1021,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strip_smime_keys_handles_ascii_and_unicode_folded_keys() {
-        let out = strip_smime_keys(r#"{"emailId":"42","signSMIME":true,"encryptſMIME":true}"#);
-        let v: Value = serde_json::from_str(&out).unwrap();
+    fn valid_submission_extracts_intents_before_sending_the_reducer_payload() {
+        let (flags, raw) = submission(r#"{"emailId":"42","signSMIME":true,"encryptSMIME":true,"envelope":{"rcptTo":[{"email":"user@example.com"}]}}"#).expect("valid submission");
+        assert_eq!(flags.email_id, Some(42));
+        assert!(flags.sign_smime && flags.encrypt_smime);
+        assert_eq!(flags.envelope_rcpts, ["user@example.com"]);
+        let v: Value = serde_json::from_str(raw.get()).unwrap();
         assert_eq!(v["emailId"], "42");
         assert!(v.get("signSMIME").is_none());
-        assert!(v.get("encryptſMIME").is_none());
+        assert!(v.get("encryptSMIME").is_none());
     }
 
     #[test]
-    fn parse_creation_flags_matches_unicode_fold() {
-        let f = parse_creation_flags(r#"{"emailId":"42","encryptſMIME":true,"signSMIME":null}"#);
-        assert_eq!(f.email_id, "42");
-        assert!(f.encrypt_smime);
-        assert!(!f.sign_smime);
+    fn invalid_smime_intents_cannot_be_downgraded_to_plain_mail() {
+        for raw in [
+            r#"{"emailId":"42","encrypt\u017fMIME":true}"#,
+            r#"{"emailId":"42","signSMIME":true,"encrypt\u017fMIME":true}"#,
+            r#"{"emailId":"42","encryptSMIME":true,"signSMIME":null}"#,
+            r#"{"emailId":"42","encryptSMIME":"true"}"#,
+            r#"{"emailId":"42","encryptSMIME":true,"encryptSMIME":false}"#,
+            r#"{"emailId":"42","encryptSMIME":true,"envelope":{"RCPTTO":[]}}"#,
+        ] {
+            assert!(submission(raw).is_none(), "{raw}");
+        }
     }
 
     #[test]

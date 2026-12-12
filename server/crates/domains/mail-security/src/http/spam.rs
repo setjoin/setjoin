@@ -1,14 +1,15 @@
 //! F06 slice `spam`: HTTP side of the spam dashboard, sender lists,
 //! trusted senders, sender control center and the user report (#684).
 
+use setjoin_http_wire::response::status_problem;
 use super::{
-    bare, chunked_json_response, input, render_problem, segment, segment_path, unknown_outcome,
-    Action, Body, MailSecurityWorkerPort, RequestContext,
+    chunked_json_response, input, render_problem, segment, segment_path, unknown_outcome, Action,
+    Body, MailSecurityWorkerPort, RequestContext,
 };
 use crate::spam as db;
 use hyper::{Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
-use setjoin_contracts::ids::go_uuid as parse_uuid;
+use setjoin_contracts::ids::parse_nonzero_uuid as real_uuid;
 use setjoin_http_wire::problem::Problem;
 use setjoin_http_wire::query::query_param;
 use setjoin_http_wire::response::accept_language;
@@ -35,9 +36,6 @@ impl Out<'_> {
     }
     fn no_content(&self) -> Response<Body> {
         setjoin_http_wire::response::no_content(self.c.scheme, self.id)
-    }
-    fn bare(&self, status: u16, detail: &str) -> Response<Body> {
-        bare(status, detail, self.c.scheme, self.id)
     }
 }
 
@@ -72,7 +70,7 @@ fn classified(code: &str, fallback: &str, path: &str, lang: &str, out: &Out<'_>)
             "stateMismatch",
             "Refresh current state, resolve the conflict, and retry.",
         ),
-        _ => return out.bare(500, fallback),
+        _ => return status_problem(500, fallback, out.c.scheme, out.id),
     };
     let kind = format!(
         "https://setjoin.com/problems/reducer/{}",
@@ -113,10 +111,6 @@ fn target(
     let message = int(message).filter(|n| *n > 0).ok_or("invalid messageId")?;
     let at = input::rfc3339(received).ok_or("invalid receivedAt")?;
     Ok((mailbox, message, input::timestamptz(at)))
-}
-
-fn real_uuid(text: &str) -> Option<String> {
-    parse_uuid(text).filter(|u| u != "00000000-0000-0000-0000-000000000000")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -205,8 +199,8 @@ pub async fn handle(
             ),
         },
         A::SendersPut => {
-            let Ok(body) = input::lenient::<input::SenderList>(&mut r).await else {
-                return out.bare(400, "invalid json");
+            let Ok(body) = input::request::<input::SenderList>(&mut r).await else {
+                return status_problem(400, "invalid json", out.c.scheme, out.id);
             };
             let Some((operation_id, generation)) = real_uuid(&body.operation_id)
                 .zip(int(&body.expected_generation))
@@ -216,25 +210,30 @@ pub async fn handle(
                         && header(&r, "if-match") == format!("\"{}\"", body.expected_generation)
                 })
             else {
-                return out.bare(
+                return status_problem(
                     428,
                     "operationId/Idempotency-Key and expectedGeneration/If-Match are required",
+                    out.c.scheme,
+                    out.id,
                 );
             };
             // json.Marshal(req): struct order, omitempty on the two trailing strings.
             let mut encoded = format!(
                 "{{\"safe\":{},\"blocked\":{}",
-                input::go_strings(&body.safe),
-                input::go_strings(&body.blocked)
+                input::string_list_json(&body.safe),
+                input::string_list_json(&body.blocked)
             );
             if !body.expected_generation.is_empty() {
                 encoded += &format!(
                     ",\"expectedGeneration\":{}",
-                    input::go_string(&body.expected_generation)
+                    input::json_string(&body.expected_generation)
                 );
             }
             if !body.operation_id.is_empty() {
-                encoded += &format!(",\"operationId\":{}", input::go_string(&body.operation_id));
+                encoded += &format!(
+                    ",\"operationId\":{}",
+                    input::json_string(&body.operation_id)
+                );
             }
             encoded.push('}');
             match db::sender_list_replace(
@@ -260,7 +259,12 @@ pub async fn handle(
                 CommandOutcome::Unknown { operation } => unknown(operation),
             }
         }
-        A::SendersNeverBlock => out.bare(409, "use the message-bound sender control action"),
+        A::SendersNeverBlock => status_problem(
+            409,
+            "use the message-bound sender control action",
+            out.c.scheme,
+            out.id,
+        ),
         A::ControlGet => {
             let value = |name: &str| query_param(r.uri().query(), name).unwrap_or_default();
             let (mailbox, message, at) = match target(
@@ -269,7 +273,7 @@ pub async fn handle(
                 &value("receivedAt"),
             ) {
                 Ok(t) => t,
-                Err(detail) => return out.bare(400, detail),
+                Err(detail) => return status_problem(400, detail, out.c.scheme, out.id),
             };
             match db::sender_control_read(factory, user, mailbox, message, &at).await {
                 Ok(raw) => control_write(&out, raw),
@@ -285,43 +289,72 @@ pub async fn handle(
         A::ControlAction => {
             let body = match input::strict_one::<input::ControlAction>(&mut r).await {
                 Ok(b) => b,
-                Err(true) => return out.bare(400, "invalid sender control request"),
+                Err(true) => {
+                    return status_problem(
+                        400,
+                        "invalid sender control request",
+                        out.c.scheme,
+                        out.id,
+                    )
+                }
                 Err(false) => {
-                    return out.bare(400, "sender control request must contain one JSON object")
+                    return status_problem(
+                        400,
+                        "sender control request must contain one JSON object",
+                        out.c.scheme,
+                        out.id,
+                    )
                 }
             };
             let (mailbox, message, at) =
                 match target(&body.mailbox_id, &body.message_id, &body.received_at) {
                     Ok(t) => t,
-                    Err(detail) => return out.bare(400, detail),
+                    Err(detail) => return status_problem(400, detail, out.c.scheme, out.id),
                 };
             let Some(operation_id) = real_uuid(&body.operation_id)
                 .filter(|_| header(&r, "idempotency-key").trim() == body.operation_id)
             else {
-                return out.bare(400, "operationId must exactly match Idempotency-Key");
+                return status_problem(
+                    400,
+                    "operationId must exactly match Idempotency-Key",
+                    out.c.scheme,
+                    out.id,
+                );
             };
             let Some(generation) = int(&body.expected_generation).filter(|g| {
                 *g > 0 && header(&r, "if-match") == format!("\"{}\"", body.expected_generation)
             }) else {
-                return out.bare(428, "expectedGeneration must exactly match If-Match");
+                return status_problem(
+                    428,
+                    "expectedGeneration must exactly match If-Match",
+                    out.c.scheme,
+                    out.id,
+                );
             };
             let target_operation = if body.target_operation_id.is_empty() {
                 None
             } else {
                 match real_uuid(&body.target_operation_id) {
                     Some(u) => Some(u),
-                    None => return out.bare(400, "invalid targetOperationId"),
+                    None => {
+                        return status_problem(
+                            400,
+                            "invalid targetOperationId",
+                            out.c.scheme,
+                            out.id,
+                        )
+                    }
                 }
             };
             let encoded = format!(
                 "{{\"MailboxID\":{},\"MessageID\":{},\"ReceivedAt\":{},\"OperationID\":{},\"Action\":{},\"ExpectedGeneration\":{},\"TargetOperationID\":{}}}",
-                input::go_string(&body.mailbox_id),
-                input::go_string(&body.message_id),
-                input::go_string(&body.received_at),
-                input::go_string(&body.operation_id),
-                input::go_string(&body.action),
-                input::go_string(&body.expected_generation),
-                input::go_string(&body.target_operation_id),
+                input::json_string(&body.mailbox_id),
+                input::json_string(&body.message_id),
+                input::json_string(&body.received_at),
+                input::json_string(&body.operation_id),
+                input::json_string(&body.action),
+                input::json_string(&body.expected_generation),
+                input::json_string(&body.target_operation_id),
             );
             let digest = sha_hex(&encoded);
             let action = db::ControlAction {
@@ -348,13 +381,13 @@ pub async fn handle(
         }
         A::TrustedList => match db::trusted_list(factory, user).await {
             Ok(body) => out.json(body, 200),
-            Err(_) => out.bare(500, "database error"),
+            Err(_) => status_problem(500, "database error", out.c.scheme, out.id),
         },
         A::TrustedAdd | A::TrustedRemove => {
             let add = what == A::TrustedAdd;
             let raw = if add {
-                let Ok(body) = input::lenient::<input::Sender>(&mut r).await else {
-                    return out.bare(400, "invalid request body");
+                let Ok(body) = input::request::<input::Sender>(&mut r).await else {
+                    return status_problem(400, "invalid request body", out.c.scheme, out.id);
                 };
                 body.sender
             } else {
@@ -362,7 +395,7 @@ pub async fn handle(
             };
             let sender = input::normalize_sender(&raw);
             if sender.is_empty() {
-                return out.bare(400, "invalid sender address");
+                return status_problem(400, "invalid sender address", out.c.scheme, out.id);
             }
             match db::trusted_write(factory, user, &sender, add, operation).await {
                 CommandOutcome::Committed(_) if add => out.json(
@@ -370,25 +403,34 @@ pub async fn handle(
                     200,
                 ),
                 CommandOutcome::Committed(_) => out.no_content(),
-                CommandOutcome::RolledBack(_) => out.bare(500, "database error"),
+                CommandOutcome::RolledBack(_) => {
+                    status_problem(500, "database error", out.c.scheme, out.id)
+                }
                 CommandOutcome::Unknown { operation } => unknown(operation),
             }
         }
         A::ExternalGet => out.json(db::external_get(factory, user).await, 200),
         A::ExternalPut => {
-            let Ok(body) = input::lenient::<input::External>(&mut r).await else {
-                return out.bare(400, "invalid json");
+            let Ok(body) = input::request::<input::External>(&mut r).await else {
+                return status_problem(400, "invalid json", out.c.scheme, out.id);
             };
             let Some(enabled) = body.enabled else {
-                return out.bare(400, "enabled is required");
+                return status_problem(400, "enabled is required", out.c.scheme, out.id);
             };
             match db::external_put(factory, user, enabled, operation).await {
                 CommandOutcome::Committed(_) => out.json("{\"status\":\"ok\"}\n".into(), 200),
-                CommandOutcome::RolledBack(_) => out.bare(500, "database error"),
+                CommandOutcome::RolledBack(_) => {
+                    status_problem(500, "database error", out.c.scheme, out.id)
+                }
                 CommandOutcome::Unknown { operation } => unknown(operation),
             }
         }
-        A::Report => out.bare(409, "use the message-bound sender control report action"),
+        A::Report => status_problem(
+            409,
+            "use the message-bound sender control report action",
+            out.c.scheme,
+            out.id,
+        ),
         _ => unreachable!("not a spam action"),
     }
 }

@@ -50,7 +50,9 @@ cleanup runs after errors and unwinding. Route status mutants affect actual
 HTTP replies; family SQL mutants use owned private schemas and never alter
 the observer or canonical database definitions.
 
-List reads use the foundation's [iterated-read compatibility seam](../../pg/DOX.md#frozen-go-row-iteration-reads-273). Frozen Go ignores deferred Rows.Err in these handlers; their per-row JSON projections preserve delivered rows and ordering. Authority and single-row ownership lookups retain ordinary fail-closed reads.
+List reads require [complete query results](../../pg/DOX.md#complete-query-results-760).
+Propagate statement, decode and transaction-end errors before returning any
+rows. Apply the same rule to authority and ownership lookups.
 
 ## Qualified cutover
 
@@ -79,9 +81,9 @@ rather than forwarding to Go. Shared-authz unsupported token/guest/security case
 retain ARCH-027 forwarding pending identity #112–#114. Drive workers: #276
 (watch) and #409 (maintenance, preview; see the gateway DOX).
 
-Admin JSON reads preserve Go's first-value, 1 MiB decoder bound: a complete
-value with a larger ignored trailer succeeds; an oversized value is rejected.
-Both cases have frozen-Go HTTP/effect recordings.
+Admin JSON requires one complete UTF-8 document within 1 MiB. Reject
+oversized trailers and duplicate fields. Drive commands use the specified
+object schema and strictly parsed UUIDs.
 
 `cargo test -p setjoind --test suite_misc -- inventory_guard::` checks the four disjoint slice
 counts across all 79 F14 registrations and this ticket's exact ten route keys.

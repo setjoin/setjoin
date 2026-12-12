@@ -32,6 +32,13 @@ pub struct RequestContext {
     pub identity: ClientIdentity,
 }
 
+impl RequestContext {
+    /// Render the shared HTTP problem using the verified listener scheme.
+    pub fn problem(&self, status: u16, detail: &str, request_id: &str) -> Response<Body> {
+        setjoin_http_wire::response::status_problem(status, detail, self.identity.proto, request_id)
+    }
+}
+
 /// A native HTTP adapter.
 pub trait Intercept: Send + Sync + 'static {
     /// Close upgraded/streaming sessions when front-door acceptance stops.

@@ -200,7 +200,7 @@ pub async fn why(
             }
             user_id = id;
         } else {
-            let lowered = go_lower(user);
+            let lowered = user.to_lowercase();
             let rows = factory
                 .run_admin_read_contract(admin, &sql::USER_ID_BY_EMAIL, &[&lowered])
                 .await?;
@@ -235,11 +235,6 @@ pub async fn why(
         "{{\"found\":true,\"rows\":[{}],\"user_id\":{user_id}}}",
         signin_rows(&rows)?.join(",")
     ))))
-}
-
-/// Go's `strings.ToLower` (full Unicode case mapping).
-pub fn go_lower(text: &str) -> String {
-    text.to_lowercase()
 }
 
 /// Rule B reach check of `POST .../sessions/{userId}/revoke`.
@@ -532,7 +527,7 @@ pub async fn doctor(
     out.push_str("\n  },\n  \"time_to_first_policy_sec\": ");
     out.push_str(&ttfp.map_or("null".to_string(), |v| v.to_string()));
     out.push_str("\n}\n");
-    Ok(super::go_escape(&out))
+    Ok(out)
 }
 
 /// First `ca_policy_create` to first `ca_policy_promote`, whole seconds, only when the promote

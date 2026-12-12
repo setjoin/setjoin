@@ -1,6 +1,7 @@
 //! Group `alerts`: Go's `AlertsHandler` (`/admin/alerts*`). Reads need `audit.read`
 //! (`requireLogsPerm`, refused to a domain-scoped principal), writes `security.write`.
 //! Every refusal is `httputil.WriteError`, a minimal problem.
+use setjoin_http_wire::response::status_problem;
 use super::super::Body;
 use super::{Action, Env};
 use crate::alerts;
@@ -29,7 +30,7 @@ impl<'de> serde::Deserialize<'de> for CheckName {
             ) -> Result<CheckName, M::Error> {
                 let mut name = String::new();
                 while let Some(key) = map.next_key::<String>()? {
-                    if setjoin_http_wire::input::fold(&key) == "checkname" {
+                    if key == "checkName" {
                         if let Some(v) = map.next_value::<Option<String>>()? {
                             name = v;
                         }
@@ -59,18 +60,18 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
     match what {
         Action::AlertList => match alerts::list(e.factory, e.admin).await {
             Ok(body) => e.reply(body, 200),
-            Err(_) => e.bare(500, "database error"),
+            Err(_) => status_problem(500, "database error", e.c.scheme, e.id),
         },
         Action::AlertConfigGet => match alerts::config(e.factory, e.admin).await {
             Ok(body) => e.reply(body, 200),
-            Err(_) => e.bare(500, "database error"),
+            Err(_) => status_problem(500, "database error", e.c.scheme, e.id),
         },
         Action::AlertAck | Action::AlertUnsuppress => {
             let Ok(name) = check_name(&mut r).await else {
-                return e.bare(400, "invalid JSON");
+                return status_problem(400, "invalid JSON", e.c.scheme, e.id);
             };
             if name.is_empty() {
-                return e.bare(400, "checkName required");
+                return status_problem(400, "checkName required", e.c.scheme, e.id);
             }
             let outcome = if what == Action::AlertAck {
                 alerts::acknowledge(e.factory, e.user, e.admin, &name, e.operation).await
@@ -79,31 +80,37 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
             };
             match outcome {
                 CommandOutcome::Committed(()) => e.no_content(),
-                CommandOutcome::RolledBack(_) => e.bare(500, "database error"),
+                CommandOutcome::RolledBack(_) => {
+                    status_problem(500, "database error", e.c.scheme, e.id)
+                }
                 CommandOutcome::Unknown { operation } => e.unknown(operation),
             }
         }
         _ => {
             let Ok(value) = super::json_body::<Value>(&mut r, ALERT_CONFIG_BODY_CAP).await else {
-                return e.bare(400, "invalid JSON");
+                return status_problem(400, "invalid JSON", e.c.scheme, e.id);
             };
             let map = match value {
                 Value::Object(map) => map,
                 Value::Null => serde_json::Map::new(),
-                _ => return e.bare(400, "invalid JSON"),
+                _ => return status_problem(400, "invalid JSON", e.c.scheme, e.id),
             };
             if let Some(key) = map
                 .keys()
                 .find(|k| !k.starts_with("hc_") && !k.starts_with("alert_"))
             {
-                return e.bare(
+                return status_problem(
                     400,
                     &format!("config key not writable via alerts API: {key}"),
+                    e.c.scheme,
+                    e.id,
                 );
             }
             match alerts::set_config(e.factory, e.user, e.admin, &map, e.operation).await {
                 CommandOutcome::Committed(()) => e.no_content(),
-                CommandOutcome::RolledBack(_) => e.bare(500, "database error"),
+                CommandOutcome::RolledBack(_) => {
+                    status_problem(500, "database error", e.c.scheme, e.id)
+                }
                 CommandOutcome::Unknown { operation } => e.unknown(operation),
             }
         }

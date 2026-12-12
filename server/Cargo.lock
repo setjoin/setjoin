@@ -5857,6 +5857,7 @@ version = "0.0.0"
 dependencies = [
  "jiff",
  "proptest",
+ "sha2 0.10.9",
  "uuid",
 ]
 
@@ -5927,7 +5928,6 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
- "setjoin-http-wire",
 ]
 
 [[package]]
@@ -6056,6 +6056,7 @@ dependencies = [
  "multer",
  "serde",
  "serde_json",
+ "setjoin-edge-contract",
  "tokio",
 ]
 
@@ -6092,6 +6093,7 @@ dependencies = [
  "setjoin-config-secret",
  "setjoin-contracts",
  "setjoin-db",
+ "setjoin-http-wire",
  "setjoin-pg",
  "setjoin-push",
  "setjoin-sql-catalog",

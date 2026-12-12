@@ -420,13 +420,24 @@ impl AuthServer {
             }
         };
         let (mut response, mut relay) = (None::<String>, None::<String>);
-        for (key, value) in form_urlencoded::parse(&raw) {
+        let Ok(text) = std::str::from_utf8(&raw) else {
+            return self
+                .acs_refuse(&reg, 400, "malformed", "invalid form", &path, &ip, None)
+                .await;
+        };
+        let (fields, malformed) = setjoin_http_wire::query::parse_query(Some(text));
+        if malformed {
+            return self
+                .acs_refuse(&reg, 400, "malformed", "invalid form", &path, &ip, None)
+                .await;
+        }
+        for (key, value) in fields {
             let slot = match &*key {
                 "SAMLResponse" => &mut response,
                 "RelayState" => &mut relay,
                 _ => continue,
             };
-            if slot.replace(value.into_owned()).is_some() {
+            if slot.replace(value).is_some() {
                 return self
                     .acs_refuse(
                         &reg,

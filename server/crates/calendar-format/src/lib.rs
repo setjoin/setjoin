@@ -30,31 +30,6 @@ pub struct Event {
     pub recurrence_id: Option<i64>,
 }
 
-/// `strings.ToUpper`: Go maps each rune through the simple case table.
-fn go_upper(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            let mut up = c.to_uppercase();
-            match (up.next(), up.next()) {
-                (Some(u), None) => u,
-                _ => c,
-            }
-        })
-        .collect()
-}
-
-fn go_lower(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            let mut low = c.to_lowercase();
-            match (low.next(), low.next()) {
-                (Some(l), None) => l,
-                _ => c,
-            }
-        })
-        .collect()
-}
-
 fn trim_space(text: &str) -> &str {
     text.trim_matches(char::is_whitespace)
 }
@@ -226,7 +201,7 @@ fn strip<'a>(line: &'a str, prefix: &str) -> &'a str {
 }
 
 fn component_line(ev: &mut Event, line: &str) {
-    let upper = go_upper(line);
+    let upper = line.to_ascii_uppercase();
     let is = |p: &str| upper.starts_with(p);
     if is("UID:") {
         ev.uid = unescape(strip(line, "UID:"));
@@ -237,7 +212,7 @@ fn component_line(ev: &mut Event, line: &str) {
     } else if is("LOCATION:") {
         ev.location = unescape(strip(line, "LOCATION:"));
     } else if is("STATUS:") {
-        ev.status = go_lower(strip(line, "STATUS:"));
+        ev.status = strip(line, "STATUS:").to_ascii_lowercase();
     } else if is("RRULE:") {
         ev.rrule = strip(line, "RRULE:").to_owned();
     } else if is("SEQUENCE:") {
@@ -267,17 +242,17 @@ fn component_line(ev: &mut Event, line: &str) {
             );
             for param in name.split(';') {
                 if let Some((key, value)) = param.split_once('=') {
-                    match go_upper(key).as_str() {
+                    match key.to_ascii_uppercase().as_str() {
                         "CN" => cn = value.to_owned(),
                         "ROLE" => {
-                            role = match go_lower(value).as_str() {
+                            role = match value.to_ascii_lowercase().as_str() {
                                 "req-participant" => "required".into(),
                                 "opt-participant" => "optional".into(),
-                                _ => go_lower(value),
+                                _ => value.to_ascii_lowercase(),
                             }
                         }
-                        "PARTSTAT" => status = go_lower(value),
-                        "RSVP" => rsvp = go_upper(value) == "TRUE",
+                        "PARTSTAT" => status = value.to_ascii_lowercase(),
+                        "RSVP" => rsvp = value.to_ascii_uppercase() == "TRUE",
                         _ => {}
                     }
                 }
@@ -611,7 +586,7 @@ fn rfc3339(unix: i64) -> String {
 
 /// `migration.EventsToJSON` (`json.Marshal` of maps: sorted keys, HTML escapes).
 pub fn events_to_json(events: &[Event]) -> String {
-    use go_string as s;
+    use json_string as s;
     let items: Vec<String> = events
         .iter()
         .map(|e| {
@@ -628,7 +603,7 @@ pub fn events_to_json(events: &[Event]) -> String {
             if let Some(start) = e.start.filter(|t| *t != ZERO_UNIX) {
                 m.push_str(&format!(",\"start\":{}", s(&rfc3339(start))));
             }
-            let status = go_lower(trim_space(&e.status));
+            let status = trim_space(&e.status).to_ascii_lowercase();
             if matches!(
                 status.as_str(),
                 "confirmed"
@@ -694,18 +669,21 @@ fn recurrence_dates(line: &str) -> Vec<i64> {
         .collect()
 }
 
-use setjoin_http_wire::go_string;
+use setjoin_http_wire::json_string;
 /// Frozen Go ParseITIP: duplicate METHOD rejects; the first VEVENT is used.
 pub fn parse_itip(data: &str) -> Result<(String, Event), &'static str> {
     let (mut method, mut seen, mut inside, mut lines) = (String::new(), false, false, Vec::new());
     for line in unfold(data) {
         let line = trim_space(&line);
-        if go_upper(line).starts_with("METHOD:") {
+        if line.to_ascii_uppercase().starts_with("METHOD:") {
             if seen {
                 return Err("duplicate METHOD");
             }
             seen = true;
-            method = go_upper(line.strip_prefix("METHOD:").unwrap_or(line));
+            method = line
+                .strip_prefix("METHOD:")
+                .unwrap_or(line)
+                .to_ascii_uppercase();
             if !matches!(method.as_str(), "REQUEST" | "REPLY" | "CANCEL" | "COUNTER") {
                 return Err("unsupported METHOD");
             }

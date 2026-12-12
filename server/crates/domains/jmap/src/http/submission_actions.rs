@@ -1,5 +1,6 @@
 //! The submission family's mounted REST actions (#317). The body has no
 //! meaning to Go's handlers; identity and resource scope come from admission.
+use setjoin_http_wire::response::status_problem;
 use super::{reply, JmapCommands};
 use crate::ports::JmapScope;
 use crate::{Body, RequestContext};
@@ -26,10 +27,7 @@ pub(super) fn target(path: &str) -> Option<(Action, String)> {
     if id.is_empty() || id.contains('/') {
         return None;
     }
-    Some((
-        action,
-        String::from_utf8_lossy(&setjoin_http_wire::query::unescape_percent(id)).into_owned(),
-    ))
+    Some((action, setjoin_http_wire::query::path_text(id)))
 }
 
 impl JmapCommands {
@@ -57,10 +55,10 @@ impl JmapCommands {
     ) -> Response<Body> {
         let fallback_id = reply::request_id(parts.headers.get("x-request-id"), [0; 16]);
         let Some((action, raw)) = target(parts.uri.path()) else {
-            return crate::http::errors::bare(404, "not found", ctx, &fallback_id);
+            return status_problem(404, "not found", ctx.identity.proto, &fallback_id);
         };
         let Ok(rand_bytes) = super::random_bytes() else {
-            return crate::http::errors::bare(500, "internal error", ctx, &fallback_id);
+            return status_problem(500, "internal error", ctx.identity.proto, &fallback_id);
         };
         let request_id = reply::request_id(parts.headers.get("x-request-id"), rand_bytes);
         let identity = authorized.context();
@@ -69,17 +67,17 @@ impl JmapCommands {
             .ok()
             .filter(|id| action == Action::Recall || *id > 0);
         let Some(email_id) = email_id else {
-            return crate::http::errors::bare(400, "invalid message id", ctx, &request_id);
+            return status_problem(400, "invalid message id", ctx.identity.proto, &request_id);
         };
         if ActorId::new(identity.user_id()).is_err() {
-            return crate::http::errors::bare(500, "internal error", ctx, &request_id);
+            return status_problem(500, "internal error", ctx.identity.proto, &request_id);
         }
         if action == Action::Undo && identity.mailbox_id() == 0 {
-            return crate::http::errors::bare(404, "mailbox not found", ctx, &request_id);
+            return status_problem(404, "mailbox not found", ctx.identity.proto, &request_id);
         }
         let auth = JmapScope::from_session(identity.database_scope());
         let Ok(op_bytes) = super::random_bytes() else {
-            return crate::http::errors::bare(500, "internal error", ctx, &request_id);
+            return status_problem(500, "internal error", ctx.identity.proto, &request_id);
         };
         let envelope = CommandEnvelope {
             operation: OperationId(op_bytes),
@@ -106,10 +104,10 @@ impl JmapCommands {
             .mint_primary_mailbox_from_authorized(authorized, &ctx.identity.client_ip.to_string())
             .await
         else {
-            return crate::http::errors::bare(404, "mailbox not found", ctx, &request_id);
+            return status_problem(404, "mailbox not found", ctx.identity.proto, &request_id);
         };
         let Ok(submit_cap) = mb.require_submit() else {
-            return crate::http::errors::bare(403, "forbidden", ctx, &request_id);
+            return status_problem(403, "forbidden", ctx.identity.proto, &request_id);
         };
         match crate::submission::undo(
             tx,
@@ -120,9 +118,9 @@ impl JmapCommands {
         )
         .await
         {
-            CommandOutcome::Committed(raw) => match reply::go_compact(&raw) {
+            CommandOutcome::Committed(raw) => match reply::compact_json(&raw) {
                 Some(raw) => reply::response(raw + "\n", ctx.identity.proto, request_id),
-                None => crate::http::errors::bare(500, "undo failed", ctx, &request_id),
+                None => status_problem(500, "undo failed", ctx.identity.proto, &request_id),
             },
             CommandOutcome::Unknown { operation } => {
                 crate::http::errors::unknown_outcome(operation, ctx, &request_id)
@@ -133,10 +131,10 @@ impl JmapCommands {
                     Some("BZ022") => (410, "undo window has expired"),
                     other => (reducer_status(other), "undo failed"),
                 };
-                crate::http::errors::bare(status, detail, ctx, &request_id)
+                status_problem(status, detail, ctx.identity.proto, &request_id)
             }
             CommandOutcome::RolledBack(_) => {
-                crate::http::errors::bare(500, "undo failed", ctx, &request_id)
+                status_problem(500, "undo failed", ctx.identity.proto, &request_id)
             }
         }
     }
@@ -152,7 +150,7 @@ impl JmapCommands {
         request_id: &str,
     ) -> Response<Body> {
         let Some(worker) = self.worker.as_ref() else {
-            return crate::http::errors::bare(500, "database error", ctx, request_id);
+            return status_problem(500, "database error", ctx.identity.proto, request_id);
         };
         let actor_id = primary.actor().get();
         let source = match super::worker_read_contract(
@@ -164,18 +162,18 @@ impl JmapCommands {
         .and_then(|rows| crate::submission::decode_recall_source(&rows))
         {
             Ok(Some(source)) => source,
-            _ => return crate::http::errors::bare(404, "message not found", ctx, request_id),
+            _ => return status_problem(404, "message not found", ctx.identity.proto, request_id),
         };
         let tx = &self.tx_factory;
         let client_ip = ctx.identity.client_ip.to_string();
         let Ok(user) = tx.mint_user_from_authorized(authorized, &client_ip).await else {
-            return crate::http::errors::bare(500, "database error", ctx, request_id);
+            return status_problem(500, "database error", ctx.identity.proto, request_id);
         };
         if source.from != email && !crate::submission::sender_alias(tx, &user, &source.from).await {
-            return crate::http::errors::bare(
+            return status_problem(
                 403,
                 "only the sender can recall this message",
-                ctx,
+                ctx.identity.proto,
                 request_id,
             );
         }
@@ -183,22 +181,27 @@ impl JmapCommands {
             .duration_since(source.received_at)
             .is_ok_and(|age| age > std::time::Duration::from_secs(300))
         {
-            return crate::http::errors::bare(410, "recall window has expired", ctx, request_id);
+            return status_problem(
+                410,
+                "recall window has expired",
+                ctx.identity.proto,
+                request_id,
+            );
         }
         let Ok(mailbox) = MailboxId::new(source.mailbox) else {
-            return crate::http::errors::bare(500, "database error", ctx, request_id);
+            return status_problem(500, "database error", ctx.identity.proto, request_id);
         };
         let Ok(mb) = tx
             .mint_mailbox_from_authorized(authorized, mailbox, &client_ip)
             .await
         else {
-            return crate::http::errors::bare(404, "message not found", ctx, request_id);
+            return status_problem(404, "message not found", ctx.identity.proto, request_id);
         };
         let Ok(owner_cap) = mb.require_owner() else {
-            return crate::http::errors::bare(
+            return status_problem(
                 403,
                 "only the sender can recall this message",
-                ctx,
+                ctx.identity.proto,
                 request_id,
             );
         };
@@ -258,18 +261,25 @@ impl JmapCommands {
                     recalled: bool,
                 }
                 let Ok(verdict) = serde_json::from_str::<Verdict>(&raw) else {
-                    return crate::http::errors::bare(500, "database error", ctx, request_id);
+                    return status_problem(500, "database error", ctx.identity.proto, request_id);
                 };
                 let status = match verdict.kind.as_str() {
                     "success" => 200,
                     "notFound" | "disabled" => 404,
                     "alreadyRecalled" => 409,
-                    _ => return crate::http::errors::bare(500, "database error", ctx, request_id),
+                    _ => {
+                        return status_problem(
+                            500,
+                            "database error",
+                            ctx.identity.proto,
+                            request_id,
+                        )
+                    }
                 };
                 let body = format!(
                     "{{\"recalled\":{},\"status\":{}}}\n",
                     verdict.recalled,
-                    crate::problem::go_string(&verdict.kind)
+                    setjoin_http_wire::json_string(&verdict.kind)
                 );
                 let mut response = reply::response(body, ctx.identity.proto, request_id.to_owned());
                 *response.status_mut() =
@@ -279,14 +289,14 @@ impl JmapCommands {
             CommandOutcome::Unknown { operation } => {
                 crate::http::errors::unknown_outcome(operation, ctx, request_id)
             }
-            CommandOutcome::RolledBack(Rejection::Statement(failure)) => crate::http::errors::bare(
+            CommandOutcome::RolledBack(Rejection::Statement(failure)) => status_problem(
                 reducer_status(failure.sqlstate.as_deref()),
                 "database error",
-                ctx,
+                ctx.identity.proto,
                 request_id,
             ),
             CommandOutcome::RolledBack(_) => {
-                crate::http::errors::bare(500, "database error", ctx, request_id)
+                status_problem(500, "database error", ctx.identity.proto, request_id)
             }
         }
     }

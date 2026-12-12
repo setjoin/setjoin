@@ -51,15 +51,21 @@ impl Session {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_policy_replay_is_audited_scoped_and_read_only() {
-    let _guard = common::AGENT_E2E_LOCK.lock().await;
+struct PolicyServer {
+    session: Session,
+    db: tokio_postgres::Client,
+    actor: i64,
+    role: i64,
+    _server: common::OwnedChild,
+    _tmp: tempfile::TempDir,
+}
+
+async fn start_policy_server(email: &str) -> PolicyServer {
     let dsn = common::test_db_dsn();
     let (db, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
         .await
         .unwrap();
     tokio::spawn(async move { connection.await.unwrap() });
-    let email = "replay769@org769.test";
     let password = "PolicyReplay769!";
     let actor = common::seed_test_user(&dsn, email, password).await;
     db.execute("UPDATE users SET is_admin=TRUE WHERE id=$1", &[&actor])
@@ -68,9 +74,9 @@ async fn admin_policy_replay_is_audited_scoped_and_read_only() {
     let role: i64 = db
         .query_one(
             "INSERT INTO admin_role_groups (name,description,permissions)
-         VALUES ('Replay 769','test',ARRAY['mail.pipeline'])
+         VALUES ($1,'test',ARRAY['mail.pipeline'])
          ON CONFLICT (name) DO UPDATE SET permissions=excluded.permissions RETURNING id",
-            &[],
+            &[&email],
         )
         .await
         .unwrap()
@@ -83,19 +89,6 @@ async fn admin_policy_replay_is_audited_scoped_and_read_only() {
     )
     .await
     .unwrap();
-    let mb: i64 = db
-        .query_one("SELECT public.mk_account('replay-recipient')", &[])
-        .await
-        .unwrap()
-        .get(0);
-    let subject = format!("replay-{mb}");
-    db.execute(
-        "INSERT INTO public.messages(mailbox_id,folder_id,message_id,subject,from_addr,thread_id,
-            raw_ref,body_text,is_flagged,received_at)
-         VALUES ($1,get_tag_id('Inbox',$1),$2,$2,'sender@org769.test','reply','raw','private-body',true,now())",
-        &[&mb,&subject],
-    ).await.unwrap();
-
     let tmp = tempfile::tempdir().unwrap();
     let (notify_path, notify) = common::bind_notify_socket(tmp.path());
     let addr = common::free_addr();
@@ -138,6 +131,40 @@ async fn admin_policy_replay_is_audited_scoped_and_read_only() {
         base,
         jwt: login["access_token"].as_str().unwrap().to_owned(),
     };
+
+    PolicyServer {
+        session,
+        db,
+        actor,
+        role,
+        _server: proc,
+        _tmp: tmp,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_policy_replay_is_audited_scoped_and_read_only() {
+    let _guard = common::AGENT_E2E_LOCK.lock().await;
+    let PolicyServer {
+        session,
+        db,
+        actor,
+        role,
+        _server,
+        _tmp,
+    } = start_policy_server("replay769@org769.test").await;
+    let mb: i64 = db
+        .query_one("SELECT public.mk_account('replay-recipient')", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let subject = format!("replay-{mb}");
+    db.execute(
+        "INSERT INTO public.messages(mailbox_id,folder_id,message_id,subject,from_addr,thread_id,
+            raw_ref,body_text,is_flagged,received_at)
+         VALUES ($1,get_tag_id('Inbox',$1),$2,$2,'sender@org769.test','reply','raw','private-body',true,now())",
+        &[&mb,&subject],
+    ).await.unwrap();
 
     let draft = json!({
         "conditions":{"operator":"AND","conditions":[
@@ -314,4 +341,137 @@ async fn admin_policy_replay_is_audited_scoped_and_read_only() {
     .await
     .map(|n| assert_eq!(n, 1, "replay must not discard"))
     .unwrap();
+}
+
+const PATTERNS: &str = "/api/admin/dlp/patterns";
+
+impl Session {
+    async fn replace_patterns(&self, body: impl Into<reqwest::Body>, status: u16) {
+        let reply = self
+            .http
+            .put(format!("{}{PATTERNS}", self.base))
+            .bearer_auth(&self.jwt)
+            .header("content-type", "application/json")
+            .header("sec-fetch-site", "same-origin")
+            .header("x-request-id", "dlp-replace")
+            .body(body)
+            .send()
+            .await
+            .expect("DLP replacement");
+        assert_eq!(reply.status().as_u16(), status);
+        assert_eq!(reply.headers()["x-request-id"], "dlp-replace");
+        assert_eq!(reply.headers()["cache-control"], "no-store");
+        if status == 200 {
+            assert!(reply.bytes().await.unwrap().is_empty());
+            return;
+        }
+        assert_eq!(reply.headers()["content-type"], "application/problem+json");
+        let text = reply.text().await.unwrap();
+        assert!(!text.contains("private-"));
+        let problem: setjoin_edge_contract::ProblemDetails = serde_json::from_str(&text).unwrap();
+        assert_eq!(problem.status, i32::from(status));
+        assert_eq!(problem.r#type.as_deref(), Some("about:blank"));
+        assert!(problem.detail.is_some_and(|s| !s.is_empty()));
+        assert!(problem.title.is_some_and(|s| !s.is_empty()));
+    }
+
+    async fn patterns(&self) -> Value {
+        let reply = self
+            .http
+            .get(format!("{}{PATTERNS}", self.base))
+            .bearer_auth(&self.jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status().as_u16(), 200);
+        let text = reply.text().await.unwrap();
+        assert!(!text.contains("\\u003c"));
+        serde_json::from_str(&text).unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dlp_replacement_requires_authority_and_a_complete_unambiguous_list() {
+    let _guard = common::AGENT_E2E_LOCK.lock().await;
+    let PolicyServer {
+        session,
+        db,
+        actor,
+        role,
+        _server,
+        _tmp,
+    } = start_policy_server("dlp760@org760.test").await;
+    let valid =
+        json!([{"name":"雪<&>", "regex":"  private-body  ", "severity":"high", "enabled":true}]);
+    session.replace_patterns(valid.to_string(), 403).await;
+    db.execute(
+        "UPDATE admin_role_groups SET permissions=ARRAY['mail.security'] WHERE id=$1",
+        &[&role],
+    )
+    .await
+    .unwrap();
+    session.replace_patterns(valid.to_string(), 200).await;
+    session.replace_patterns("null", 400).await;
+    let saved = session.patterns().await;
+    assert_eq!(saved[0]["name"], "雪<&>");
+    assert_eq!(saved[0]["regex"], "  private-body  ");
+    assert_eq!(saved[0]["severity"], "high");
+    assert_eq!(saved[0]["enabled"], true);
+    assert!(saved[0]["id"].as_i64().unwrap() > 0);
+    session.replace_patterns(saved.to_string(), 200).await;
+    let saved = session.patterns().await;
+
+    for bytes in [
+        b"[null]".as_slice(),
+        b"[{}]",
+        b"[] []",
+        b"[] trailing",
+        br#"[[1,"x","regex","high",true]]"#,
+        br#"[{"name":"x","regex":"x","severity":"high","enabled":null}]"#,
+        br#"[{"name":"x","regex":"x","severity":"high","enabled":true,"enabled":false}]"#,
+        br#"[{"name":"x","regex":"x","severity":"high","enabled":true,"owner":1}]"#,
+        br#"[{"name":"x","regex":"x","severity":"other","enabled":true}]"#,
+        br#"[{"name":"x","regex":"x","severity":"high","ENABLED":true}]"#,
+        br#"[{"name":"x","regex":"x","\u017feverity":"high","enabled":true}]"#,
+        br#"[{"name":"\ud800","regex":"x","severity":"high","enabled":true}]"#,
+        b"[{\"name\":\"x\",\"regex\":\"\xf0\x9f\x92\",\"severity\":\"high\",\"enabled\":true}]",
+    ] {
+        session.replace_patterns(bytes.to_vec(), 400).await;
+        assert_eq!(session.patterns().await, saved);
+    }
+    session
+        .replace_patterns(format!("[]{}", " ".repeat(1 << 20)), 413)
+        .await;
+    assert_eq!(session.patterns().await, saved);
+    db.execute(
+        "UPDATE admin_role_assignments SET domain_override=(SELECT domain_id FROM mailboxes WHERE user_id=$1 LIMIT 1)
+         WHERE user_id=$1 AND role_group_id=$2", &[&actor, &role],
+    ).await.unwrap();
+    session.replace_patterns("[]", 403).await;
+    db.execute(
+        "UPDATE admin_role_assignments SET domain_override=NULL WHERE user_id=$1 AND role_group_id=$2",
+        &[&actor, &role],
+    ).await.unwrap();
+    assert_eq!(session.patterns().await, saved);
+
+    db.batch_execute(
+        "CREATE FUNCTION dlp_760_refusal() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'private-database-detail'; END; $$;
+         CREATE TRIGGER dlp_760_refusal BEFORE INSERT ON public.dlp_policies
+            FOR EACH ROW WHEN (NEW.name='private-refused') EXECUTE FUNCTION dlp_760_refusal();",
+    )
+    .await
+    .unwrap();
+    let replacement =
+        json!([valid[0], {"name":"private-refused","regex":"x","severity":"low","enabled":false}]);
+    session.replace_patterns(replacement.to_string(), 500).await;
+    assert_eq!(session.patterns().await, saved);
+    db.batch_execute(
+        "DROP TRIGGER dlp_760_refusal ON public.dlp_policies;
+         DROP FUNCTION dlp_760_refusal();",
+    )
+    .await
+    .unwrap();
+    session.replace_patterns("[]", 200).await;
+    assert_eq!(session.patterns().await, json!([]));
 }

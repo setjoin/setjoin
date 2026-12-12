@@ -54,7 +54,7 @@ pub(super) fn seen_call(
                 r#"{{"accountId":"{mailbox}","newState":"{state}","notUpdated":{{"{message}":{{"type":"notFound"}}}},"oldState":"{state}","updated":{{}}}}"#
             ),
         ),
-        Outcome::NotUpdated { state, set_error } => match go_compact(set_error) {
+        Outcome::NotUpdated { state, set_error } => match compact_json(set_error) {
             Some(entry) => (
                 "Email/set",
                 format!(
@@ -88,12 +88,8 @@ pub fn body(
     ) + "\n"
 }
 
-/// What Go's `json.Encoder` writes for a `json.RawMessage`: the text
-/// compacted (whitespace outside strings removed, nothing reordered or
-/// re-escaped) with `<`, `>`, `&`, U+2028 and U+2029 inside strings written
-/// as `\u003c`, `\u003e`, `\u0026`, `\u2028`, `\u2029`. `None` when `raw`
-/// is not JSON.
-pub use setjoin_http_wire::input::go_compact;
+/// Compact JSON while preserving string contents, key order and numeric spelling.
+pub use setjoin_http_wire::input::compact_json;
 
 /// Go's `json.Marshal` of a `map[string]json.RawMessage`: keys sorted bytewise
 /// and escaped as Go escapes strings, each raw value compacted.
@@ -105,9 +101,9 @@ pub fn marshal_sorted(
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&go_compact(&serde_json::to_string(key).ok()?)?);
+        out.push_str(&compact_json(&serde_json::to_string(key).ok()?)?);
         out.push(':');
-        out.push_str(&go_compact(value.get())?);
+        out.push_str(&compact_json(value.get())?);
     }
     out.push('}');
     Some(out)
@@ -127,7 +123,7 @@ pub fn method_response(
     raw: &str,
     client_id: &str,
 ) -> Option<String> {
-    let args = go_compact(raw)?;
+    let args = compact_json(raw)?;
     Some(
         format!(
             r#"{{"sessionState":"{session_state}","methodResponses":[["{name}",{args},"{client_id}"]]}}"#
@@ -241,7 +237,7 @@ pub(super) fn http_batch_response(
 ) -> String {
     let mut out = format!(
         "{{\"sessionState\":{},\"methodResponses\":[",
-        setjoin_http_wire::problem::go_string(session_state)
+        setjoin_http_wire::json_string(session_state)
     );
     for (index, call) in calls.iter().enumerate() {
         if index > 0 {
@@ -249,9 +245,9 @@ pub(super) fn http_batch_response(
         }
         out.push_str(&format!(
             "[{},{},{}]",
-            setjoin_http_wire::problem::go_string(&call.name),
+            setjoin_http_wire::json_string(&call.name),
             call.args.get(),
-            setjoin_http_wire::problem::go_string(&call.id)
+            setjoin_http_wire::json_string(&call.id)
         ));
     }
     out.push(']');
@@ -259,7 +255,7 @@ pub(super) fn http_batch_response(
     if !created_ids.is_empty() {
         out.push_str(",\"createdIds\":");
         out.push_str(
-            &go_compact(&serde_json::to_string(&created_ids).expect("created IDs"))
+            &compact_json(&serde_json::to_string(&created_ids).expect("created IDs"))
                 .expect("created IDs JSON"),
         );
     }
@@ -361,20 +357,17 @@ mod tests {
         }
     }
 
-    /// Go's `json.Encoder` compacts a `json.RawMessage` and HTML-escapes it
-    /// (`<`, `>`, `&`, U+2028, U+2029 → `\u003c` …); escapes already in the
-    /// text and key order are kept.
     #[test]
-    fn raw_entries_are_compacted_as_go_compacts_them() {
+    fn raw_entries_are_compacted_without_rewriting_strings() {
         assert_eq!(
-            go_compact(r#"{"type": "x", "description": "a <b> & \"c\"   d"}"#).as_deref(),
-            Some(r#"{"type":"x","description":"a \u003cb\u003e \u0026 \"c\"   d"}"#)
+            compact_json(r#"{"type": "x", "description": "a <b> & \"c\"   d"}"#).as_deref(),
+            Some(r#"{"type":"x","description":"a <b> & \"c\"   d"}"#)
         );
         assert_eq!(
-            go_compact("{\"d\": \"line\u{2028}sep\"}").as_deref(),
-            Some(r#"{"d":"line\u2028sep"}"#)
+            compact_json("{\"d\": \"line\u{2028}sep\"}").as_deref(),
+            Some("{\"d\":\"line\u{2028}sep\"}")
         );
-        assert_eq!(go_compact("{not json"), None);
+        assert_eq!(compact_json("{not json"), None);
     }
 
     #[test]
