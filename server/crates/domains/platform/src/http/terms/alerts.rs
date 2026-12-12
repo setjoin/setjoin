@@ -1,47 +1,29 @@
-//! Group `alerts`: Go's `AlertsHandler` (`/admin/alerts*`). Reads need `audit.read`
-//! (`requireLogsPerm`, refused to a domain-scoped principal), writes `security.write`.
-//! Every refusal is `httputil.WriteError`, a minimal problem.
-use setjoin_http_wire::response::status_problem;
+//! Health checks are visible to organization-wide audit readers. Mutations
+//! require security.write and accept one bounded JSON document.
 use super::super::Body;
 use super::{Action, Env};
 use crate::alerts;
 use hyper::Request;
 use hyper::Response;
 use serde_json::Value;
+use setjoin_http_wire::response::status_problem;
 use setjoin_pg::CommandOutcome;
 
-/// `{"checkName": ..}` decoded like Go: case-folded keys, a wrongly typed value fails,
-/// `null` keeps what is there, the last string wins.
-struct CheckName(String);
-impl<'de> serde::Deserialize<'de> for CheckName {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = CheckName;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a JSON object")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<CheckName, E> {
-                Ok(CheckName(String::new()))
-            }
-            fn visit_map<M: serde::de::MapAccess<'de>>(
-                self,
-                mut map: M,
-            ) -> Result<CheckName, M::Error> {
-                let mut name = String::new();
-                while let Some(key) = map.next_key::<String>()? {
-                    if key == "checkName" {
-                        if let Some(v) = map.next_value::<Option<String>>()? {
-                            name = v;
-                        }
-                    } else {
-                        let _: serde::de::IgnoredAny = map.next_value()?;
-                    }
-                }
-                Ok(CheckName(name))
-            }
-        }
-        decoder.deserialize_any(V)
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct CheckName {
+    #[serde(default)]
+    check_name: String,
+}
+
+/// PostgreSQL text and JSONB cannot represent a zero byte. Check decoded strings
+/// so a quoted backslash followed by the characters u0000 stays valid.
+fn has_nul(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(a) => a.iter().any(has_nul),
+        Value::Object(m) => m.iter().any(|(k, v)| k.contains('\0') || has_nul(v)),
+        _ => false,
     }
 }
 
@@ -53,7 +35,14 @@ const ALERT_CONFIG_BODY_CAP: usize = 1 << 20;
 async fn check_name(r: &mut Request<Body>) -> Result<String, ()> {
     super::json_body::<CheckName>(r, ALERT_ACTION_BODY_CAP)
         .await
-        .map(|c| c.0)
+        .map(|v| v.check_name)
+        .and_then(|name| {
+            if name.contains('\0') {
+                Err(())
+            } else {
+                Ok(name)
+            }
+        })
 }
 
 pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Response<Body> {
@@ -87,14 +76,23 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
             }
         }
         _ => {
-            let Ok(value) = super::json_body::<Value>(&mut r, ALERT_CONFIG_BODY_CAP).await else {
+            // Validate structure while retaining the exact JSON numbers for JSONB.
+            let Ok(document) = setjoin_http_wire::input::read_json_body::<
+                Box<serde_json::value::RawValue>,
+            >(&mut r, ALERT_CONFIG_BODY_CAP)
+            .await
+            else {
                 return status_problem(400, "invalid JSON", e.c.scheme, e.id);
             };
-            let map = match value {
-                Value::Object(map) => map,
-                Value::Null => serde_json::Map::new(),
-                _ => return status_problem(400, "invalid JSON", e.c.scheme, e.id),
+            let Ok(Value::Object(map)) = serde_json::from_str(document.get()) else {
+                return status_problem(400, "invalid JSON", e.c.scheme, e.id);
             };
+            if map
+                .iter()
+                .any(|(key, value)| key.contains('\0') || has_nul(value))
+            {
+                return status_problem(400, "invalid JSON", e.c.scheme, e.id);
+            }
             if let Some(key) = map
                 .keys()
                 .find(|k| !k.starts_with("hc_") && !k.starts_with("alert_"))
@@ -106,7 +104,8 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
                     e.id,
                 );
             }
-            match alerts::set_config(e.factory, e.user, e.admin, &map, e.operation).await {
+            match alerts::set_config(e.factory, e.user, e.admin, document.get(), e.operation).await
+            {
                 CommandOutcome::Committed(()) => e.no_content(),
                 CommandOutcome::RolledBack(_) => {
                     status_problem(500, "database error", e.c.scheme, e.id)

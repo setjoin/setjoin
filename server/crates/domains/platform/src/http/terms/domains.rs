@@ -1,92 +1,58 @@
-//! Group `domains`: Go's `DomainsHandler` (`/admin/domains*`). Gates are
-//! `requireMailPerm` (reads) and `requireDomainsWrite`; the handler then applies the
-//! principal's domain scope. Bodies decode like `json.Decoder.Decode` into a struct:
-//! case-folded keys, `null` leaves a field unset, unknown keys are ignored and a wrongly
-//! typed field (including a non-integer number) fails the decode.
+//! Scoped domain administration. Only the documented camelCase mutation
+//! fields are accepted. SQL owns uniqueness and the scope predicate.
 use super::super::Body;
 use super::{path_id, Action, Env};
 use crate::domains::{self, Created, New, Patch, Updated};
 use hyper::Request;
 use hyper::Response;
-use serde::de::{MapAccess, Visitor};
 use setjoin_pg::CommandOutcome;
 
-#[derive(Default)]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Raw {
     name: Option<String>,
     is_local: Option<bool>,
     is_primary: Option<bool>,
+    #[serde(rename = "catchAllMailboxId")]
     catch_all: Option<i64>,
+    #[serde(rename = "dmarcPolicy")]
     dmarc: Option<String>,
+    #[serde(rename = "mtaStsPolicy")]
     mta_sts: Option<String>,
+    #[serde(rename = "maxMessageBytes")]
     max_bytes: Option<i64>,
+    #[serde(rename = "quotaBytes")]
     quota: Option<i64>,
 }
-impl<'de> serde::Deserialize<'de> for Raw {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        fn integer<E: serde::de::Error>(n: serde_json::Number) -> Result<i64, E> {
-            n.as_i64().ok_or_else(|| E::custom("not an integer"))
-        }
-        impl<'de> Visitor<'de> for Fields {
-            type Value = Raw;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a JSON object")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Raw, E> {
-                Ok(Raw::default())
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Raw, M::Error> {
-                let mut raw = Raw::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "name" => raw.name = map.next_value::<Option<String>>()?.or(raw.name),
-                        "isLocal" => {
-                            raw.is_local = map.next_value::<Option<bool>>()?.or(raw.is_local)
-                        }
-                        "isPrimary" => {
-                            raw.is_primary = map.next_value::<Option<bool>>()?.or(raw.is_primary)
-                        }
-                        "catchAllMailboxId" => {
-                            if let Some(n) = map.next_value::<Option<serde_json::Number>>()? {
-                                raw.catch_all = Some(integer(n)?);
-                            }
-                        }
-                        "dmarcPolicy" => {
-                            raw.dmarc = map.next_value::<Option<String>>()?.or(raw.dmarc)
-                        }
-                        "mtaStsPolicy" => {
-                            raw.mta_sts = map.next_value::<Option<String>>()?.or(raw.mta_sts)
-                        }
-                        "maxMessageBytes" => {
-                            if let Some(n) = map.next_value::<Option<serde_json::Number>>()? {
-                                raw.max_bytes = Some(integer(n)?);
-                            }
-                        }
-                        "quotaBytes" => {
-                            if let Some(n) = map.next_value::<Option<serde_json::Number>>()? {
-                                raw.quota = Some(integer(n)?);
-                            }
-                        }
-                        _ => {
-                            let _: serde::de::IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-                Ok(raw)
-            }
-        }
-        decoder.deserialize_any(Fields)
+
+impl Raw {
+    fn valid_policies(&self) -> bool {
+        matches!(
+            self.dmarc.as_deref(),
+            None | Some("" | "none" | "quarantine" | "reject")
+        ) && matches!(
+            self.mta_sts.as_deref(),
+            None | Some("" | "none" | "testing" | "enforce")
+        )
     }
 }
 
-/// `strings.ToLower(strings.TrimSpace(..))` then Go's `validate.ValidateDomain`.
-fn canonical(name: &str) -> Result<String, &'static str> {
-    let name = name.trim().to_lowercase();
-    setjoin_http_wire::input::domain(name.trim())?;
+pub(super) fn canonical(name: &str) -> Result<String, &'static str> {
+    let name = name.trim_ascii().to_ascii_lowercase();
+    setjoin_http_wire::input::domain(&name)?;
+    // V325 accepts alphabetic and ASCII-encoded internationalized suffixes.
+    let tld = name.rsplit('.').next().ok_or("invalid domain suffix")?;
+    let ascii = tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic());
+    let idn = tld.strip_prefix("xn--").is_some_and(|payload| {
+        payload.len() >= 2
+            && payload.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && payload.ends_with(|c: char| c.is_ascii_alphabetic())
+    });
+    if !ascii && !idn {
+        return Err("invalid domain suffix");
+    }
     Ok(name)
 }
-
 pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Response<Body> {
     let scope = e.domain_scope;
     let target = |r: &Request<Body>| path_id(r.uri().path(), 4);
@@ -115,6 +81,9 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
             let Ok(body) = super::json_body::<Raw>(&mut r, 1 << 20).await else {
                 return e.problem(400, "invalid JSON");
             };
+            if !body.valid_policies() {
+                return e.problem(400, "invalid domain policy");
+            }
             let name = body.name.unwrap_or_default();
             if name.is_empty() {
                 return e.problem(400, "domain name is required");
@@ -160,6 +129,9 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
             let Ok(body) = super::json_body::<Raw>(&mut r, 1 << 20).await else {
                 return e.problem(400, "invalid JSON");
             };
+            if !body.valid_policies() {
+                return e.problem(400, "invalid domain policy");
+            }
             let name = match body.name.as_deref().map(canonical) {
                 None => None,
                 Some(Ok(n)) => Some(n),

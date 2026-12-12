@@ -1,12 +1,11 @@
-//! F08 slice `terms-remaining`, group `apps`: the curated-application console, replayed
-//! without a Go upstream.
+//! Live platform apps contracts through the HTTP host and PostgreSQL.
 use crate::common;
 use crate::platform_oracle;
 macro_rules! case {
     ($name:ident, $action:literal, $kind:literal) => {
         #[tokio::test]
         async fn $name() -> Result<(), common::BoxError> {
-            platform_oracle::terms::run($action, $kind, None).await
+            platform_oracle::terms::run($action, $kind).await
         }
     };
 }
@@ -22,7 +21,6 @@ case!(list_delivery_off, "apps-list", "delivery-off");
 case!(list_active_operation, "apps-list", "active-operation");
 case!(list_installed, "apps-list", "installed");
 case!(list_ignored_query, "apps-list", "ignored-query");
-case!(list_status_mutant, "apps-list", "success-status-mutant");
 
 case!(request_success, "apps-request", "success");
 case!(request_denied, "apps-request", "denied");
@@ -180,12 +178,7 @@ case!(recover_not_recoverable, "apps-recover", "not-recoverable");
 case!(recover_failed_rollback, "apps-recover", "failed-rollback");
 
 case!(
-    request_status_mutant,
-    "apps-request",
-    "success-status-mutant"
-);
-case!(
-    recover_status_mutant,
+    recover_operation_wrapped,
     "apps-recover",
-    "success-status-mutant"
+    "operation-wrapped"
 );

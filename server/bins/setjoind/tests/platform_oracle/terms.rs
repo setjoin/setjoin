@@ -1,43 +1,17 @@
-//! F08 slice `terms-remaining` (#303) oracle: a table-driven runner over the shared
-//! Platform harness. Each case names one request, its persona, its seed rows and the
-//! table whose rows are the observed effect. Record mode runs frozen Go behind the front
-//! door; replay serves the same request from Rust with no Go upstream.
-#![allow(dead_code)]
-use super::{masked, pin_load_values, record, SERIAL};
+//! Platform administration through the native host. Each request checks
+//! its HTTP contract, state, audit, receipts, notifications and object writes.
+use super::{commands, Effects, SERIAL};
+use crate::common::admin_cases as admin;
 use crate::common::{self, BoxError};
-use hyper::{Request, Response};
+use hyper::Request;
+use hyper::Response;
 use serde_json::{json, Value};
 use setjoin_admin_adapters::platform_terms::PlatformTermsRoute;
-use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
-use setjoin_pg::AppPool;
+use setjoin_conformance::{check, fixture, harness::Db};
+use setjoin_http_adapters::Body;
+use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
-
-struct Probe {
-    inner: PlatformTermsRoute<setjoin_http_adapters::jmap::jwks::Jwks>,
-    changed_status: bool,
-}
-impl Intercept for Probe {
-    fn matches(&self, r: &Request<Body>) -> bool {
-        self.inner.matches(r)
-    }
-    fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
-        self.inner.admits_member(h, s)
-    }
-    fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let future = self.inner.handle(r, c);
-        let changed = self.changed_status;
-        Box::pin(async move {
-            let mut response = future.await;
-            if changed {
-                *response.status_mut() = hyper::StatusCode::IM_A_TEAPOT;
-            }
-            response
-        })
-    }
-}
-
 /// One request and what it must observe.
 pub struct Case {
     pub method: &'static str,
@@ -48,7 +22,7 @@ pub struct Case {
     pub perm: &'static str,
     pub body: String,
     pub headers: Vec<(&'static str, String)>,
-    /// SQL executed (as the owner) before the request, after Go has started.
+    /// Fixture rows installed before the request.
     pub seed: Vec<String>,
     /// SQL executed afterwards on every path.
     pub cleanup: Vec<String>,
@@ -56,28 +30,33 @@ pub struct Case {
     pub effects: &'static str,
     pub table: &'static str,
     pub channels: Vec<&'static str>,
-    pub status: u16,
-    /// `(from, to)` text substitutions applied to the response body before comparing.
-    pub replace: Vec<(String, String)>,
-    /// `(from, to)` substitutions applied to the whole observation (request, response, effects)
-    /// to map ids seeded above the lane's sequence offsets back to the recorded literals.
-    pub unshift: Vec<(String, String)>,
 }
 
-pub fn group(action: &str) -> &'static str {
-    match action {
-        a if a.starts_with("domains-") => "domains",
-        a if a.starts_with("alerts-") => "alerts",
-        a if a.starts_with("apps-") => "apps",
-        a if a.starts_with("branding-") => "branding",
-        a if a.starts_with("dns-") => "dns",
-        a if a.starts_with("federation-") => "federation",
-        a if a.starts_with("monitor-") || a.starts_with("reports-") => "monitor",
-        a if a.starts_with("setup-") => "setup",
-        _ => "terms",
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Terms,
+    Domains,
+    Apps,
+    Alerts,
+    Branding,
+    Dns,
+    Federation,
+    Monitor,
+    Setup,
+}
+fn group(action: &str) -> Group {
+    match action.split_once('-').map(|(prefix, _)| prefix) {
+        Some("domains") => Group::Domains,
+        Some("apps") => Group::Apps,
+        Some("alerts") => Group::Alerts,
+        Some("branding") => Group::Branding,
+        Some("dns") => Group::Dns,
+        Some("federation") => Group::Federation,
+        Some("monitor" | "reports") => Group::Monitor,
+        Some("setup") => Group::Setup,
+        _ => Group::Terms,
     }
 }
-
 /// The run's own rows, for the `{a_user}` style placeholders a table may use.
 pub struct Ids {
     pub a_user: i64,
@@ -102,91 +81,9 @@ impl Ids {
     }
 }
 
-/// Replace `"key":<n>` numbers that are this run's generated ids by a stable name.
-fn mask_ids(text: &str, keys: &[&str], ids: &[(i64, &str)]) -> String {
-    let mut out = text.to_owned();
-    for key in keys {
-        for (n, name) in ids {
-            let from = format!("\"{key}\":{n}");
-            let mut at = 0;
-            while let Some(i) = out[at..].find(&from) {
-                let end = at + i + from.len();
-                if out.as_bytes().get(end).is_some_and(|b| b.is_ascii_digit()) {
-                    at = end;
-                    continue;
-                }
-                let to = format!("\"{key}\":\"{name}\"");
-                out.replace_range(at + i..end, &to);
-                at += i + to.len();
-            }
-        }
-    }
-    out
-}
-
-/// Dates of the monitor seeds (hours ago) and the process task count, both run-specific.
-fn mask_run(text: &str, dates: &[(String, String)]) -> String {
-    let mut out = text.to_owned();
-    for (date, token) in dates {
-        out = out.replace(
-            &format!("\"date\":\"{date}\""),
-            &format!("\"date\":\"{token}\""),
-        );
-    }
-    // The MTA-STS policy id is the generation time.
-    let marker = "v=STSv1; id=";
-    let mut at = 0;
-    while let Some(i) = out[at..].find(marker) {
-        let start = at + i + marker.len();
-        let len = out[start..]
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric())
-            .count();
-        out.replace_range(start..start + len, "<stamp>");
-        at = start + 7;
-    }
-    for key in ["goroutines", "lastAckAgeSeconds"] {
-        let marker = format!("\"{key}\":");
-        let mut at = 0;
-        while let Some(i) = out[at..].find(&marker) {
-            let start = at + i + marker.len();
-            let len = out[start..]
-                .bytes()
-                .take_while(|b| b.is_ascii_digit())
-                .count();
-            out.replace_range(start..start + len, "\"<n>\"");
-            at = start + 5;
-        }
-    }
-    out
-}
-
-/// Run-time timestamps in a rendered body (`2026-10-0x` seeds stay).
-fn mask_stamps(text: &str, keys: &[&str]) -> String {
-    let mut out = text.to_owned();
-    for key in keys {
-        for marker in [format!("\"{key}\":\""), format!("\"{key}\": \"")] {
-            let mut at = 0;
-            while let Some(i) = out[at..].find(&marker) {
-                let start = at + i + marker.len();
-                let Some(len) = out[start..].find('"') else {
-                    break;
-                };
-                if !out[start..].starts_with("2026-10-0") {
-                    out.replace_range(start..start + len, "<timestamp>");
-                    at = start + "<timestamp>".len();
-                } else {
-                    at = start + len;
-                }
-            }
-        }
-    }
-    out
-}
-
 const EFFECTS: &str = "SELECT j FROM (SELECT 1 k, id, to_jsonb(t)::text j FROM terms_of_use t UNION ALL SELECT 2, tou_id, to_jsonb(a)::text FROM terms_of_use_acceptance a) x ORDER BY k, id";
 const FIRST: i64 = 9101;
-/// Fixed ids keep goldens stable; the next generated id is pinned too.
+/// Reserve a deterministic ID for the first create in this isolated database.
 const NEXT_ID: &str = "SELECT setval(pg_get_serial_sequence('terms_of_use','id'), 9200, false)";
 const DOC: &str = "INSERT INTO terms_of_use(id,name,version,body_md,lang,require_scroll,enabled,created_at) OVERRIDING SYSTEM VALUE VALUES ";
 
@@ -206,7 +103,7 @@ fn docs(rows: &[(&str, i32, &str, &str)]) -> String {
 }
 
 fn specs(action: &str, label: &str, user: i64) -> Option<Case> {
-    let base = |method, pattern, perm, status| Case {
+    let base = |method, pattern, perm| Case {
         method,
         pattern,
         fill: vec![],
@@ -219,25 +116,12 @@ fn specs(action: &str, label: &str, user: i64) -> Option<Case> {
         effects: EFFECTS,
         table: "terms_of_use",
         channels: vec![],
-        status,
-        replace: vec![],
-        unshift: vec![],
     };
     let mut c = match action {
-        "terms-list" => base("GET", "/admin/terms-of-use", "access.policy_read", 200),
-        "terms-create" => base("POST", "/admin/terms-of-use", "access.policy_write", 201),
-        "terms-update" => base(
-            "PUT",
-            "/admin/terms-of-use/{id}",
-            "access.policy_write",
-            204,
-        ),
-        "terms-delete" => base(
-            "DELETE",
-            "/admin/terms-of-use/{id}",
-            "access.policy_write",
-            204,
-        ),
+        "terms-list" => base("GET", "/admin/terms-of-use", "access.policy_read"),
+        "terms-create" => base("POST", "/admin/terms-of-use", "access.policy_write"),
+        "terms-update" => base("PUT", "/admin/terms-of-use/{id}", "access.policy_write"),
+        "terms-delete" => base("DELETE", "/admin/terms-of-use/{id}", "access.policy_write"),
         _ => return None,
     };
     let three = docs(&[
@@ -311,35 +195,9 @@ fn specs(action: &str, label: &str, user: i64) -> Option<Case> {
                 }
                 "oversize" => {
                     c.body = format!("{{\"name\":\"n\",\"version\":1,\"body_md\":\"{}\"}}", "a".repeat((1 << 20) + 16));
-                    c.status = 400;
                 }
                 "denied" | "scoped" | "success" => {}
                 _ => return None,
-            }
-            if label == "denied" {
-                c.status = 403;
-            }
-            if label != "success"
-                && !matches!(
-                    label,
-                    "denied"
-                        | "scoped"
-                        | "repeat"
-                        | "default-lang"
-                        | "flags-off"
-                        | "version-max-int"
-                        | "unknown-key"
-                        | "folded"
-                        | "duplicate-key"
-                        | "null-field-keeps"
-                        | "escaped"
-                        | "trailing-data"
-                        | "trailing-junk"
-                        | "same-name-other-lang"
-                        | "bad-utf8"
-                )
-            {
-                c.status = 0;
             }
         }
         "terms-update" | "terms-delete" => {
@@ -415,45 +273,8 @@ fn specs(action: &str, label: &str, user: i64) -> Option<Case> {
                 "others-untouched" => {}
                 _ => return None,
             }
-            if label == "denied" {
-                c.status = 403;
-            } else if matches!(
-                label,
-                "missing"
-                    | "zero-id"
-                    | "negative-id"
-                    | "huge-id"
-                    | "bad-id"
-                    | "float-id"
-                    | "padded-id"
-                    | "plus-id"
-                    | "missing-bad-body"
-                    | "missing-version-overflow"
-                    | "bad-id-bad-json"
-                    | "repeat"
-            ) || (action == "terms-update"
-                && !matches!(
-                    label,
-                    "success"
-                        | "scoped"
-                        | "default-lang"
-                        | "folded"
-                        | "unknown-key"
-                        | "null-field-keeps"
-                        | "same-values"
-                        | "others-untouched"
-                ))
-            {
-                c.status = 0;
-            }
         }
         _ => {}
-    }
-    if label == "denied" {
-        c.status = 403;
-    }
-    if label == "repeat" {
-        c.status = 0;
     }
     if label == "ignored-query" && action != "terms-list" {
         c.query = "?limit=-1&q=%00&x=%zz".into();
@@ -465,13 +286,10 @@ fn specs(action: &str, label: &str, user: i64) -> Option<Case> {
 fn token(user: i64) -> String {
     super::admin_token(user)
 }
-
-pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), BoxError> {
+pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let mutant = kind.ends_with("-status-mutant");
-    let label = kind.strip_suffix("-status-mutant").unwrap_or(kind);
     let Some(db) = Db::for_case("plat5-http") else {
-        return Ok(());
+        return Err("dedicated test DB required".into());
     };
     let owner = db.connect().await?;
     let a = fixture::account(&owner, "plat5-admin").await?;
@@ -479,28 +297,12 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
     if label.starts_with("self-domain") {
         std::env::set_var("FEDERATION_LOCAL_DOMAIN", "self.test");
     }
-    let zone = if group(action) == "dns" {
-        let zone = super::dns::Zone::start()
-            .await
-            .map_err(|e| format!("fake DNS needs 127.0.0.77:53 (run as root): {e}"))?;
-        let resolv = std::env::temp_dir().join("setjoin-plat5-resolv.conf");
-        std::fs::write(
-            &resolv,
-            "nameserver 127.0.0.77\noptions timeout:2 attempts:1\n",
-        )?;
-        std::env::set_var("GOFREE_ORACLE_RESOLV_CONF", &resolv);
-        Some(zone)
+    let group = group(action);
+    let zone = if group == Group::Dns {
+        Some(super::dns::Zone::start().await?)
     } else {
         None
     };
-    let mut dates = vec![];
-    for hours in super::monitor::OFFSETS {
-        let text: String = owner
-            .query_one("SELECT to_char((now() - make_interval(hours => $1::int)) AT TIME ZONE 'UTC','YYYY-MM-DD')", &[&(hours as i32)])
-            .await?
-            .get(0);
-        dates.push((text, format!("<date-{hours}h>")));
-    }
     let ids = Ids {
         a_user: a.user,
         b_user: b.user,
@@ -511,16 +313,16 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
         a_msg1: a.two_labels,
         a_msg2: a.inbox_only,
     };
-    let case = match group(action) {
-        "domains" => super::domains::specs(action, label),
-        "alerts" => super::alerts::specs(action, label),
-        "apps" => super::apps::specs(action, label),
-        "branding" => super::branding::specs(action, label),
-        "dns" => super::dns::specs(action, label),
-        "federation" => super::federation::specs(action, label),
-        "monitor" => super::monitor::specs(action, label),
-        "setup" => super::setup::specs(action, label),
-        _ => specs(action, label, a.user),
+    let case = match group {
+        Group::Domains => super::domains::specs(action, label),
+        Group::Alerts => super::alerts::specs(action, label),
+        Group::Apps => super::apps::specs(action, label),
+        Group::Branding => super::branding::specs(action, label),
+        Group::Dns => super::dns::specs(action, label),
+        Group::Federation => super::federation::specs(action, label),
+        Group::Monitor => super::monitor::specs(action, label),
+        Group::Setup => super::setup::specs(action, label),
+        Group::Terms => specs(action, label, a.user),
     }
     .ok_or(());
     let Ok(case) = case else {
@@ -537,38 +339,6 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
         seed: case.seed.iter().map(|v| ids.subst(v)).collect(),
         cleanup: case.cleanup.iter().map(|v| ids.subst(v)).collect(),
         ..case
-    };
-    let domain_of = |id: i64| {
-        let owner = &owner;
-        async move {
-            Ok::<String, BoxError>(
-                owner
-                    .query_one("SELECT name FROM domains WHERE id=$1", &[&id])
-                    .await?
-                    .get(0),
-            )
-        }
-    };
-    let domain_names = [
-        (domain_of(a.domain).await?, "host-a.test"),
-        (domain_of(b.domain).await?, "host-b.test"),
-    ];
-    let id_names = [(a.domain, "<domain-a>"), (b.domain, "<domain-b>")];
-    let mailbox_names = [(a.mailbox, "<mailbox-a>"), (b.mailbox, "<mailbox-b>")];
-    let names = |text: &str| {
-        let mut out = text.to_owned();
-        for (domain, name) in &domain_names {
-            out = out.replace(domain.as_str(), name);
-        }
-        for (n, name) in &id_names {
-            out = out.replace(&format!("domain={n}"), &format!("domain={name}"));
-        }
-        out = mask_ids(&out, &["id", "domain_id", "host_domain_id"], &id_names);
-        mask_ids(
-            &out,
-            &["catch_all_mailbox_id", "catchAllMailboxId", "mailbox_id"],
-            &mailbox_names,
-        )
     };
     let sent_body = case.body.clone();
     let (permissions, scope): (Vec<&str>, Option<i64>) = match label {
@@ -599,7 +369,6 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
         .iter()
         .map(|r| r.get::<_, String>(0))
         .collect::<Vec<_>>();
-    let users: Vec<(i64, &str)> = vec![(a.user, "<admin>"), (b.user, "<other>")];
     let result = async {
         let uploads: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(vec![]));
         let seen = uploads.clone();
@@ -622,12 +391,6 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
             }
         })
         .await;
-        let go = if label.starts_with("self-domain") {
-            common::go_oracle::start_named_with_federation_domain(&db, s3, "gofree-plat5-http", "self.test").await?
-        } else {
-            common::go_oracle::start_named(&db, s3, None, "gofree-plat5-http").await?
-        };
-        let recording = go.is_some();
         let patient = std::time::Duration::from_secs(30);
         let exec = setjoin_pg::AppPool::from_dsn_with(
             db.app.as_deref().unwrap_or(&db.dsn),
@@ -636,23 +399,18 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
         )
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
-        let adapter = Probe {
-            inner: PlatformTermsRoute::new(exec, Arc::new(common::recovery_keys()), "mailserver".into())
+        let adapter = PlatformTermsRoute::new(exec, Arc::new(common::recovery_keys()), "mailserver".into())
                 .with_store(Arc::new(setjoin_worker_adapters::recovery_worker::S3Store::new(&format!("http://{s3}"), "mailblobs", "test-access", "test-secret")?))
-                .with_resolver(setjoin_platform::dns::Resolver::Server(super::dns::ADDRESS.parse().expect("address")))
-                .with_worker(setjoin_pg::WorkerPool::from_dsn_with(&db.dsn, 4, setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient }).map_err(|e| e.0)?),
-            changed_status: mutant,
-        };
+                .with_resolver(zone.as_ref().map(|dns|setjoin_platform::dns::Resolver::Server(dns.address)).unwrap_or(setjoin_platform::dns::Resolver::System))
+                .with_worker(setjoin_pg::WorkerPool::from_dsn_with(&db.dsn, 4, setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient }).map_err(|e| e.0)?);
 
-        // A rate-limit replay needs the front door's route budgets (Go's defaults); recording
-        // leaves every budget to Go.
-        let edge_limit = (!recording && burst(action, label).is_some()).then(|| {
+        let edge_limit = (group==Group::Setup && label=="rate-limit").then(|| {
             setjoin_http_adapters::jmap::limit::EdgeLimit::new(
                 setjoin_http_adapters::jmap::limit::Limiter::new(100_000, 60),
             )
         });
         let table = RouteTable::default().with(adapter);
-        let table = if !recording && native_mux(action) {
+        let table = if group==Group::Setup {
             table.with_catchall(setjoin_http_adapters::catchall::CatchallRoute::new())
         } else {
             table
@@ -668,187 +426,145 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
-        for statement in &case.seed {
-            owner.batch_execute(statement).await?;
-        }
-        let mut concrete = case.pattern.to_owned();
-        let mut verbatim = false;
-        for value in &case.fill {
-            if let Some(raw) = value.strip_prefix('!') {
-                // A verbatim request path (escaped or unclean spellings).
-                concrete = raw.to_owned();
-                verbatim = true;
-            } else if let (Some(open), Some(close)) = (concrete.find('{'), concrete.find('}')) {
-                // The first remaining `{placeholder}` of the route pattern takes the value.
-                concrete.replace_range(open..=close, value);
-            } else if concrete.ends_with('/') {
-                // A subtree registration (`/auth/admin/`) takes the rest of the path.
-                concrete.push_str(value);
+let response = async {
+            for statement in &case.seed {
+                owner.batch_execute(statement).await?;
             }
-        }
-        let external = external_path(&concrete, label, verbatim);
-        let effects = async |c: &tokio_postgres::Client| -> Result<Value, BoxError> {
-            Ok(json!(super::rows(c, case.effects).await?))
-        };
-        if label == "repeat" {
+            let mut concrete = case.pattern.to_owned();
+            let mut verbatim = false;
+            for value in &case.fill {
+                if let Some(raw) = value.strip_prefix('!') {
+                    // A verbatim request path (escaped or unclean spellings).
+                    concrete = raw.to_owned();
+                    verbatim = true;
+                } else if let (Some(open), Some(close)) = (concrete.find('{'), concrete.find('}')) {
+                    // The first remaining `{placeholder}` of the route pattern takes the value.
+                    concrete.replace_range(open..=close, value);
+                } else if concrete.ends_with('/') {
+                    // A subtree registration (`/auth/admin/`) takes the rest of the path.
+                    concrete.push_str(value);
+                }
+            }
+            let external = external_path(&concrete, label, verbatim);
+            let effects = async |c: &tokio_postgres::Client| -> Result<Value, BoxError> {
+                Ok(json!(super::rows(c, case.effects).await?))
+            };
+
+            let mut listeners = vec![];
+            for channel in &case.channels {
+                listeners.push((*channel, db.listen(channel).await?));
+            }
             let uri = format!("{external}{}", case.query);
-            let first = common::send(address, request(&case, &uri, a.user, sent_body.clone())?).await;
-            let first_status = first.status().as_u16();
-            let data = common::body_bytes(first).await;
-            if recording && case.status != 0 && first_status != case.status {
-                return Err(format!("initial {action}: {first_status} {data:?}").into());
-            }
-        }
-        let before = effects(&owner).await?;
-        let last: i64 = owner.query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[]).await?.get(0);
-        let mut listeners = vec![];
-        for channel in &case.channels {
-            listeners.push((*channel, db.listen(channel).await?));
-        }
-        let uri = format!("{external}{}", case.query);
-        let build = || request(&case, &uri, a.user, sent_body.clone());
-        if let Some(spend) = burst(action, label) {
-            whole_window(if group(action) == "setup" { 60 } else { 900 }).await?;
-            for _ in 0..spend {
-                let spent = common::send(address, build()?).await;
-                let spent_status = spent.status().as_u16();
-                let _ = common::body_bytes(spent).await;
-                if spent_status == 429 {
-                    return Err(format!("{action}/{label}: budget spent before the burst ended").into());
+            let build = || request(&case, &uri, a.user, sent_body.clone());
+            if group == Group::Setup && label == "rate-limit" {
+                whole_window(60).await?;
+                for _ in 0..60 {
+                    let spent = common::send(address, build()?).await;
+                    let spent_status = spent.status().as_u16();
+                    let _ = common::body_bytes(spent).await;
+                    if spent_status != 404 {
+                        return Err(format!("{action}/{label}: expected unavailable status before rate limit, got {spent_status}").into());
+                    }
                 }
             }
-        }
-        let response = common::send(address, build()?).await;
-        let status = response.status().as_u16();
-        let mut headers = serde_json::Map::new();
-        for name in response.headers().keys() {
-            headers.insert(name.to_string(), json!(response.headers().get_all(name).iter().map(|v| v.to_str().unwrap().to_owned()).collect::<Vec<_>>()));
-        }
-        let raw = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-        let after = effects(&owner).await?;
-        let mut audit: Vec<Value> = owner
-            .query("SELECT to_jsonb(a)::text FROM admin_audit_log a WHERE id>$1 ORDER BY id", &[&last])
-            .await?
-            .iter()
-            .map(|r| serde_json::from_str(&r.get::<_, String>(0)))
-            .collect::<Result<_, _>>()?;
-        for row in &mut audit {
-            if row["id"].as_i64().is_none_or(|n| n <= 0) {
-                return Err("invalid audit id".into());
-            }
-            row["id"] = json!("<audit>");
-            for key in ["checksum", "prev_checksum"] {
-                if row[key].as_str().is_some_and(|s| !s.is_empty()) {
-                    row[key] = json!("<checksum>");
+
+            for turn in 0..=usize::from(label == "repeat") {
+                let before = effects(&owner).await?;
+                let prior = commands(&owner).await?;
+                let started = admin::Window::open(&db, &owner).await?;
+                let reply = admin::Reply::read(common::send(address, build()?).await).await?;
+                let window = started.collect().await?;
+                let after = effects(&owner).await?;
+                let mut notify = vec![];
+                for (channel, listener) in &mut listeners {
+                    for event in listener.drain(&owner).await? {
+                        let payload = serde_json::from_str::<Value>(&event).unwrap_or(json!(event));
+                        notify.push(json!({"channel":channel,"payload":payload}));
+                    }
+                }
+                let mut expected = Effects::default();
+                let mut state = before;
+                let mut wanted_uploads: Vec<Value> = vec![];
+                let events = std::mem::take(&mut *uploads.lock().expect("uploads"));
+                let check = RequestCheck {
+                    action,
+                    label,
+                    again: turn == 1,
+                    case: &case,
+                    actor: &ids,
+                    path: &concrete,
+                    external: &external,
+                    window: &window,
+                    reply: &reply,
+                    after: &after,
+                };
+                if label == "denied" {
+                    reply.problem(&check::problem(403, "", "Forbidden"))?;
+                    let permission = match action {
+                        "reports-summary" | "monitor-live" | "dns-records" | "dns-verify"
+                        | "branding-get" | "domains-list" | "domains-get" => {
+                            "domains.read|queue.read|reports.read|mail.pipeline|mail.security"
+                        }
+                        "apps-list" => "apps.view|apps.manage",
+                        _ => case.perm,
+                    };
+                    expected.denied(&concrete, permission);
+                } else if case.query.contains("%zz") {
+                    check.fail(400, "invalid URL encoding")?;
+                } else {
+                    match group {
+                        Group::Terms => check.terms(&mut state, &mut expected).await?,
+                        Group::Domains => check.domains(&mut state, &mut expected).await?,
+                        Group::Apps => check.apps(&mut state, &mut expected).await?,
+                        Group::Alerts => check.alerts(&mut state, &mut expected).await?,
+                        Group::Branding => {
+                            check
+                                .branding(&mut state, &mut expected, &mut wanted_uploads)
+                                .await?
+                        }
+                        Group::Dns => check.dns(&state).await?,
+                        Group::Federation => check.federation(&mut state, &mut expected).await?,
+                        Group::Monitor => check.monitor().await?,
+                        Group::Setup => check.setup()?,
+                    }
+                }
+                if let Some(zone) = &zone {
+                    zone.queries(action, label, &state)?;
+                }
+                check::same(case.table, &state, &after)?;
+                check::same("object writes", &json!(wanted_uploads), &json!(events))?;
+                window.verify(&expected.audit, &expected.alerts)?;
+                check::same("notifications", &json!(expected.notify), &json!(notify))?;
+                let now = commands(&owner).await?;
+                let mut added: Vec<_> = now
+                    .iter()
+                    .filter(|(k, _)| !prior.contains_key(*k))
+                    .map(|(_, v)| v.as_str())
+                    .collect();
+                added.sort();
+                expected.commands.sort();
+                if added != expected.commands || prior.iter().any(|(k, v)| now.get(k) != Some(v)) {
+                    return Err(format!("expected {:?}, got {added:?}", expected.commands).into());
                 }
             }
-            *row = masked(row.clone(), &users, &names)?;
-        }
-        let mut notify = vec![];
-        for (channel, listener) in &mut listeners {
-            for event in listener.drain(&owner).await? {
-                let payload = serde_json::from_str::<Value>(&event).unwrap_or(json!(event));
-                notify.push(json!({"channel":channel,"payload":masked(payload, &users, &names)?}));
+            let metrics = common::send(
+                address,
+                Request::get("/_gateway/metrics").body(common::full(""))?,
+            )
+            .await;
+            if !setjoin_conformance::active_metrics(&String::from_utf8(
+                common::body_bytes(metrics).await.to_vec(),
+            )?) {
+                return Err("invalid host metrics".into());
             }
-        }
-        if recording && case.status != 0 && status != case.status {
-            return Err(format!("Go {action}/{label}: expected {}, got {status}: {raw}", case.status).into());
-        }
-        let mut text = names(&raw);
-        for (from, to) in &case.replace {
-            text = text.replace(from.as_str(), to);
-        }
-        text = super::mask_uuids(&mask_run(&mask_stamps(&pin_load_values(&text), &["createdAt", "updatedAt", "lastChecked"]), &dates));
-        if let Some(date) = headers.get_mut("date") {
-            *date = json!(["<timestamp>"]);
-        }
-        // A HEAD answer has no body: its Content-Length is the one Go advertised, so keep it.
-        if case.method != "HEAD" {
-            if let Some(length) = headers.get_mut("content-length") {
-                *length = json!([text.len().to_string()]);
-            }
-        }
-        let (before, after) = (masked(before, &users, &names)?, masked(after, &users, &names)?);
-        let effects = json!([{"table":case.table,"before":before,"after":after}]);
-        let mut req = json!({"method":case.method,"path":case.pattern,"external_path":external.clone()});
-        if !case.body.is_empty() {
-            req["body"] = json!(names(&case.body));
-        }
-        if !case.query.is_empty() {
-            req["query"] = json!(case.query);
-        }
-        let mut observation = json!({"request":req,"response":{"status":status,"headers":headers,"body":text},"effects":effects,"audit":audit,"notify":notify});
-        // The goldens name the actor's own domain by the id it had on the recording database
-        // (101); a seasoned clone creates it at a different id, so the path maps back.
-        let unshift = case.unshift.clone();
-        let mut unshift_domain: Option<(String, String)> = None;
-        if case.pattern.starts_with("/admin/domains/") && ids.a_domain != 101 {
-            // Boundary-aware: the id must end at `/`, `"`, `?`, `\\` (escaped quote) or the end.
-            unshift_domain = Some((format!("/domains/{}", ids.a_domain), "/domains/101".to_owned()));
-        }
-        if !unshift.is_empty() || unshift_domain.is_some() {
-            let mut whole = observation.to_string();
-            for (from, to) in &unshift {
-                whole = whole.replace(from.as_str(), to);
-            }
-            if let Some((from, to)) = &unshift_domain {
-                whole = replace_bounded(&whole, from, to);
-            }
-            observation = serde_json::from_str(&whole)?;
-            let length = observation["response"]["body"].as_str().map(|b| b.len().to_string());
-            if let (Some(length), Some(slot)) = (length, observation["response"]["headers"].get_mut("content-length")) {
-                *slot = json!([length]);
-            }
-        }
-        if group(action) == "branding" {
-            observation["s3"] = json!(uploads.lock().expect("uploads").clone());
-        }
-        if !recording {
-            let metrics = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
-            let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
-        }
-        server.abort();
-        let stem = if action.starts_with(group(action)) { format!("{action}-{label}") } else { format!("{}-{action}-{label}", group(action)) };
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/platform/goldens");
-        std::fs::create_dir_all(&dir)?;
-        let file = dir.join(format!("{stem}.json"));
-        let row_file = dir.join(format!("{stem}-row-effects.json"));
-        let route_name = format!("{} {}", case.method, case.pattern);
-        if recording {
-            let source = std::env::var("GOFREE_GO_SOURCE")?;
-            record(&file, &json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation}))?;
-            record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
-        } else {
-            let mut expected: Value = common::golden_doc(&file, "observation", &observation);
-            if let Some(body) = expected["observation"]["response"]["body"].as_str() {
-                expected["observation"]["response"]["body"] = json!(mask_stamps(&pin_load_values(body), &["createdAt", "updatedAt", "lastChecked"]));
-            }
-            let compared = golden::compare(&expected["observation"], &observation);
-            if mutant {
-                let error = compared.err().ok_or("planted status mutant survived")?;
-                if !error.contains("/response/status") {
-                    return Err(format!("mutant failed outside response status: {error}").into());
-                }
-                eprintln!("MUTANT-REJECTED: {route_name} :: changed-status");
-                return Ok(());
-            }
-            if let Some(fault) = fault {
-                eprintln!("FAULT-OBSERVED {fault}: {status}");
-                compared.err().ok_or("planted family fault survived")?;
-                eprintln!("MUTANT-REJECTED: {route_name} :: {fault}");
-                return Ok(());
-            }
-            compared?;
-            let expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
-            golden::compare(&expected["effects"], &observation["effects"])?;
-            eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
-        }
-        Ok::<_, BoxError>(())
+            Ok::<_, BoxError>(())
+        }.await;
+ server.abort();
+ let _=server.await;
+ response
     }
     .await;
     std::env::remove_var("FEDERATION_LOCAL_DOMAIN");
-    std::env::remove_var("GOFREE_ORACLE_RESOLV_CONF");
     drop(zone);
     for statement in &case.cleanup {
         owner.batch_execute(statement).await?;
@@ -869,11 +585,7 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
     owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;")).await?;
     result
 }
-
-/// The request path on the wire. Go serves its pinned prefixes
-/// (`scripts/api-pinned-prefixes.txt`) at the root and everything else under the `/api`
-/// mount; an `api-alias` case sends a pinned route through the mount, and a verbatim (`!`)
-/// path goes out as written.
+/// Pinned routes accept a root path. Exercise literal aliases and explicit malformed paths separately.
 fn external_path(concrete: &str, label: &str, verbatim: bool) -> String {
     let pinned = include_str!("../../../../../scripts/api-pinned-prefixes.txt")
         .lines()
@@ -893,8 +605,6 @@ fn external_path(concrete: &str, label: &str, verbatim: bool) -> String {
     }
 }
 
-/// The oracle request. An `origin` or `authorization` entry in `case.headers` replaces the
-/// default (an empty value omits the header); `authorization` expands [`expand`]'s markers.
 fn request(case: &Case, uri: &str, user: i64, body: String) -> Result<Request<Body>, BoxError> {
     let named = |wanted: &str| case.headers.iter().find(|(name, _)| *name == wanted);
     let mut request = Request::builder()
@@ -905,7 +615,7 @@ fn request(case: &Case, uri: &str, user: i64, body: String) -> Result<Request<Bo
     if !origin.is_empty() {
         request = request.header("origin", origin);
     }
-    request = request.header("x-request-id", "gofree-plat5-oracle");
+    request = request.header("x-request-id", admin::REQUEST);
     let authorization =
         named("authorization").map_or(format!("Bearer {}", token(user)), |(_, v)| expand(v, user));
     if !authorization.is_empty() {
@@ -922,7 +632,6 @@ fn request(case: &Case, uri: &str, user: i64, body: String) -> Result<Request<Bo
     Ok(request.body(common::full(body))?)
 }
 
-/// `{token}` is the persona's admin token; the other markers are forgeries Go must refuse,
 /// or claims it must ignore.
 pub(super) fn expand(value: &str, user: i64) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -959,25 +668,6 @@ pub(super) fn expand(value: &str, user: i64) -> String {
     }
 }
 
-/// Requests sent before the observed one to spend a route budget: Go's `setupLimit` is 60 per
-/// minute and `authLimit` 20 per 15 minutes, per client IP.
-fn burst(action: &str, label: &str) -> Option<usize> {
-    if label != "rate-limit" {
-        return None;
-    }
-    match group(action) {
-        "setup" => Some(60),
-        "auth-admin" => Some(20),
-        _ => None,
-    }
-}
-
-/// Root-pinned groups whose replay installs the native root mux and must reach Go zero times.
-fn native_mux(action: &str) -> bool {
-    matches!(group(action), "setup" | "auth-admin")
-}
-
-/// Waits out a window that would end during a burst (Go's buckets are epoch aligned).
 pub(super) async fn whole_window(window_secs: u64) -> Result<(), BoxError> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -989,26 +679,144 @@ pub(super) async fn whole_window(window_secs: u64) -> Result<(), BoxError> {
     Ok(())
 }
 
-/// Replaces `from` only where the next character ends the id (`/`, `"`, `?`, an escaping `\\`
-/// or the end of the text), so `/domains/16457` never rewrites the front of `/domains/164577`.
-fn replace_bounded(text: &str, from: &str, to: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(from) {
-        let (head, tail) = rest.split_at(at);
-        let after = &tail[from.len()..];
-        out.push_str(head);
-        if after
-            .chars()
-            .next()
-            .is_none_or(|c| matches!(c, '/' | '"' | '?' | '\\'))
-        {
-            out.push_str(to);
-        } else {
-            out.push_str(from);
-        }
-        rest = after;
+pub(super) struct RequestCheck<'a> {
+    pub(super) action: &'a str,
+    pub(super) label: &'a str,
+    pub(super) again: bool,
+    pub(super) actor: &'a Ids,
+    pub(super) path: &'a str,
+    pub(super) external: &'a str,
+    pub(super) case: &'a Case,
+    pub(super) window: &'a admin::Window<'a>,
+    pub(super) reply: &'a admin::Reply,
+    pub(super) after: &'a Value,
+}
+impl RequestCheck<'_> {
+    pub(super) fn fail(&self, status: u16, detail: &str) -> Result<(), BoxError> {
+        self.reply.problem(&check::problem(status, "", detail))
     }
-    out.push_str(rest);
-    out
+
+    async fn terms(&self, state: &mut Value, e: &mut Effects) -> Result<(), BoxError> {
+        let Self {
+            action,
+            label,
+            actor,
+            reply,
+            ..
+        } = self;
+        let (action, label) = (*action, *label);
+        let rows = state.as_array_mut().ok_or("terms rows")?;
+        if action == "terms-list" {
+            let mut list = rows.clone();
+            // ORDER BY name follows the cluster collation, which varies between CI and local PostgreSQL.
+            let names: Vec<String> = self
+                .window
+                .db
+                .query("SELECT name FROM terms_of_use ORDER BY name", &[])
+                .await?
+                .into_iter()
+                .map(|r| r.get(0))
+                .collect();
+            list.sort_by_key(|v| names.iter().position(|n| &v["name"] == n));
+            list.truncate(match label {
+                "limit-one" => 1,
+                "limit-two" | "limit-padded" => 2,
+                _ => list.len(),
+            });
+            for term in &mut list {
+                let date = term["created_at"].as_str().ok_or("creation time")?;
+                term["created_at"] = json!(date.replace("T", " ").replace("+00:00", "+00"));
+            }
+            return reply.expect(200, &json!(list));
+        }
+        match label {
+            "bad-id" | "float-id" | "huge-id" | "bad-id-bad-json" => {
+                return self.fail(400, "invalid ToU ID")
+            }
+            "missing-name" | "missing-body" | "empty-name" | "version-zero" | "version-missing"
+            | "version-negative" | "missing-bad-body" | "nul-name" => {
+                return self.fail(400, "name, body_md, and version >= 1 are required")
+            }
+            "bad-json"
+            | "empty-body"
+            | "null-body"
+            | "array-body"
+            | "string-body"
+            | "version-float"
+            | "version-whole-float"
+            | "version-exponent"
+            | "version-string"
+            | "version-null"
+            | "version-huge"
+            | "flag-string"
+            | "name-number"
+            | "oversize"
+            | "folded"
+            | "unknown-key"
+            | "duplicate-key"
+            | "null-field-keeps"
+            | "trailing-junk"
+            | "trailing-data"
+            | "version-overflow"
+            | "missing-version-overflow" => return self.fail(400, "invalid JSON"),
+            "duplicate" => return self.fail(500, "request failed"),
+            "repeat" if action == "terms-create" && self.again => {
+                return self.fail(500, "request failed")
+            }
+            _ => {}
+        }
+        let create = action == "terms-create";
+        let delete = action == "terms-delete";
+        let id = if create { 9200 } else { 9102 };
+        if matches!(label, "missing" | "zero-id" | "negative-id") || delete && self.again {
+            return self.fail(404, "terms_of_use not found");
+        }
+        let (event, command) = match action {
+            "terms-create" => ("tou.create", "tou_create"),
+            "terms-update" => ("tou.update", "tou_update"),
+            "terms-delete" => ("tou.delete", "tou_delete"),
+            _ => return Err("unknown policy operation".into()),
+        };
+        let mut audit = admin::audit(actor.a_user, event, "terms_of_use", id);
+        audit["ip"] = json!("127.0.0.1");
+        audit["notes"] = json!("");
+        if delete {
+            audit["before_state"] = json!({"name":"Alpha","version":2});
+            rows.retain(|r| r["id"] != id && r["tou_id"] != id);
+            reply.empty(204)?;
+        } else {
+            let input: Value = serde_json::from_str(&self.case.body)?;
+            let created_at = if create {
+                reply.expect(201, &json!({"id":id}))?;
+                let actual = self
+                    .after
+                    .as_array()
+                    .and_then(|r| r.iter().find(|row| row["id"] == id))
+                    .ok_or("no new policy")?;
+                self.window.timestamp(&actual["created_at"]).await?
+            } else {
+                reply.empty(204)?;
+                rows.iter()
+                    .find(|t| t["id"] == id)
+                    .ok_or("no seed policy")?["created_at"]
+                    .clone()
+            };
+            let document = json!({"id":id,"name":input["name"],"version":input["version"],"body_md":input["body_md"],
+      "lang":input.get("lang").and_then(Value::as_str).filter(|s|!s.is_empty()).unwrap_or("en"),
+      "require_scroll":input.get("require_scroll").and_then(Value::as_bool).unwrap_or(false),
+      "enabled":input.get("enabled").and_then(Value::as_bool).unwrap_or(false),"created_at":created_at});
+            audit["after_state"] = json!({"name":input["name"],"version":input["version"]});
+            if create {
+                rows.push(document)
+            } else {
+                *rows
+                    .iter_mut()
+                    .find(|t| t["id"] == id)
+                    .ok_or("policy missing")? = document;
+            }
+        }
+        e.commands.push(command);
+        e.audit.push(audit);
+        Ok(())
+    }
 }

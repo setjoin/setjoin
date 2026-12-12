@@ -1,25 +1,35 @@
-//! Group `dns`: Go's `DNSHandler` (`/admin/dns/records`, `/admin/dns/verify`), both behind
-//! `requireMailPerm`. A domain-scoped principal may only ask about its own domain.
-use setjoin_http_wire::response::status_problem;
+//! Generate records or verify exactly one canonical domain in the actor's scope.
 use super::super::Body;
 use super::{Action, Env};
 use crate::dns;
 use hyper::Request;
 use hyper::Response;
+use setjoin_http_wire::response::status_problem;
 
 pub(super) async fn run(what: Action, r: Request<Body>, e: &Env<'_>) -> Response<Body> {
-    let raw = setjoin_http_wire::query::query_param(r.uri().query(), "domain").unwrap_or_default();
-    let domain = raw.trim().to_owned();
-    if domain.is_empty() {
+    let (pairs, invalid) = setjoin_http_wire::query::parse_query(r.uri().query());
+    let mut domains = pairs
+        .iter()
+        .filter(|(k, _)| k == "domain")
+        .map(|(_, v)| v.as_str());
+    let raw = domains.next().unwrap_or_default();
+    if invalid || domains.next().is_some() {
+        return status_problem(400, "invalid domain", e.c.scheme, e.id);
+    }
+    if raw.trim_ascii().is_empty() {
         return status_problem(400, "domain required", e.c.scheme, e.id);
     }
-    let scope = e.domain_scope;
-    if scope > 0 {
-        let Ok(Some(name)) = dns::scope_name(e.factory, e.admin, scope).await else {
-            return status_problem(403, "domain not found", e.c.scheme, e.id);
-        };
-        if domain.to_lowercase() != name.to_lowercase() {
-            return status_problem(403, "access denied: domain not in scope", e.c.scheme, e.id);
+    let Ok(domain) = super::domains::canonical(raw) else {
+        return status_problem(400, "invalid domain", e.c.scheme, e.id);
+    };
+    if e.domain_scope > 0 {
+        match dns::scope_name(e.factory, e.admin, e.domain_scope).await {
+            Ok(Some(name)) if name.eq_ignore_ascii_case(&domain) => {}
+            Ok(Some(_)) => {
+                return status_problem(403, "access denied: domain not in scope", e.c.scheme, e.id)
+            }
+            Ok(None) => return status_problem(403, "domain not found", e.c.scheme, e.id),
+            Err(_) => return status_problem(500, "database error", e.c.scheme, e.id),
         }
     }
     let body = if what == Action::DnsRecords {

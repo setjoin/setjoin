@@ -1,10 +1,6 @@
-//! Platform slice `terms-remaining`, group `dns`: record generation and DNS health
-//! (`/admin/dns/records`, `/admin/dns/verify`), Go's `DNSHandler`.
-//!
-//! Generation is reads plus fixed text. Verification asks a resolver for MX and TXT records;
-//! Go uses the process resolver (`net.LookupMX`), so the production resolver reads
-//! `/etc/resolv.conf` and a fixed name server is available for tests. Lookup failures render
-//! Go's `DNSError` text (`lookup <name> on <server>: <reason>`).
+//! Generate DNS publication instructions and compare health checks against
+//! DNS records. Missing data and lookup failures are distinct from query
+//! errors, which must fail the entire request.
 use super::{done, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_pg::StatementFailure;
@@ -13,73 +9,13 @@ use std::net::SocketAddr;
 /// Where lookups go.
 #[derive(Clone, Debug)]
 pub enum Resolver {
-    /// `/etc/resolv.conf`, as Go's resolver.
+    /// Configured system resolver.
     System,
     /// One UDP name server.
     Server(SocketAddr),
 }
 
-/// Go's `net.isDomainName`.
-fn is_domain_name(name: &str) -> bool {
-    if name == "." {
-        return true;
-    }
-    let b = name.as_bytes();
-    let l = b.len();
-    if l == 0 || l > 254 || (l == 254 && b[l - 1] != b'.') {
-        return false;
-    }
-    let (mut last, mut non_numeric, mut part) = (b'.', false, 0usize);
-    for &c in b {
-        match c {
-            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
-                non_numeric = true;
-                part += 1;
-            }
-            b'0'..=b'9' => part += 1,
-            b'-' => {
-                if last == b'.' {
-                    return false;
-                }
-                part += 1;
-                non_numeric = true;
-            }
-            b'.' => {
-                if last == b'.' || last == b'-' || part > 63 || part == 0 {
-                    return false;
-                }
-                part = 0;
-            }
-            _ => return false,
-        }
-        last = c;
-    }
-    !(last == b'-' || part > 63) && non_numeric
-}
-
 impl Resolver {
-    fn server_text(&self) -> String {
-        match self {
-            Resolver::Server(addr) => addr.to_string(),
-            Resolver::System => std::fs::read_to_string("/etc/resolv.conf")
-                .ok()
-                .and_then(|text| {
-                    text.lines()
-                        .filter_map(|l| l.trim().strip_prefix("nameserver"))
-                        .map(|rest| rest.trim().to_owned())
-                        .next()
-                })
-                .map(|ip| {
-                    if ip.contains(':') {
-                        format!("[{ip}]:53")
-                    } else {
-                        format!("{ip}:53")
-                    }
-                })
-                .unwrap_or_default(),
-        }
-    }
-
     async fn ask(
         &self,
         name: &str,
@@ -87,22 +23,13 @@ impl Resolver {
     ) -> Result<hickory_resolver::lookup::Lookup, String> {
         use hickory_resolver::config::{NameServerConfig, ResolverConfig};
         use hickory_resolver::net::runtime::TokioRuntimeProvider;
-        let failed = |reason: &str| {
-            let server = self.server_text();
-            if server.is_empty() {
-                format!("lookup {name}: {reason}")
-            } else {
-                format!("lookup {name} on {server}: {reason}")
-            }
-        };
-        if !is_domain_name(name) {
-            return Err(format!("lookup {name}: no such host"));
-        }
+
+        let failed = || "DNS lookup failed".to_string();
         let resolver = match self {
             Resolver::System => hickory_resolver::TokioResolver::builder_tokio()
-                .map_err(|_| failed("server misbehaving"))?
+                .map_err(|_| failed())?
                 .build()
-                .map_err(|_| failed("server misbehaving"))?,
+                .map_err(|_| failed())?,
             Resolver::Server(addr) => {
                 let mut server = NameServerConfig::udp(addr.ip());
                 for connection in &mut server.connections {
@@ -113,7 +40,7 @@ impl Resolver {
                     TokioRuntimeProvider::default(),
                 )
                 .build()
-                .map_err(|_| failed("server misbehaving"))?
+                .map_err(|_| failed())?
             }
         };
         let absolute = if name.ends_with('.') {
@@ -123,14 +50,14 @@ impl Resolver {
         };
         match resolver.lookup(absolute, kind).await {
             Ok(found) if !found.answers().is_empty() => Ok(found),
-            Ok(_) => Err(failed("no such host")),
-            Err(e) if e.is_no_records_found() => Err(failed("no such host")),
-            Err(hickory_resolver::net::NetError::Timeout) => Err(failed("i/o timeout")),
-            Err(_) => Err(failed("server misbehaving")),
+            Ok(_) => Err("no records found".into()),
+            Err(e) if e.is_no_records_found() => Err("no records found".into()),
+            Err(hickory_resolver::net::NetError::Timeout) => Err("DNS lookup timed out".into()),
+            Err(_) => Err(failed()),
         }
     }
 
-    /// `net.LookupMX`: records by ascending preference, hosts with their trailing dot.
+    /// MX hosts by ascending preference with their trailing dot.
     pub async fn mx(&self, name: &str) -> Result<Vec<String>, String> {
         let found = self
             .ask(name, hickory_resolver::proto::rr::RecordType::MX)
@@ -146,32 +73,31 @@ impl Resolver {
             })
             .collect();
         if hosts.is_empty() {
-            return Err(format!("lookup {name}: no such host"));
+            return Err("no records found".into());
         }
         hosts.sort_by_key(|(p, _)| *p);
         Ok(hosts.into_iter().map(|(_, h)| h).collect())
     }
 
-    /// `net.LookupTXT`: one string per record, its character strings concatenated.
+    /// Concatenate the segments of a single TXT record before decoding so a
+    /// valid code point can cross the boundary between character strings.
     pub async fn txt(&self, name: &str) -> Result<Vec<String>, String> {
         let found = self
             .ask(name, hickory_resolver::proto::rr::RecordType::TXT)
             .await?;
-        let out: Vec<String> = found
-            .answers()
-            .iter()
-            .filter_map(|r| match &r.data {
-                hickory_resolver::proto::rr::RData::TXT(txt) => Some(
-                    txt.txt_data
-                        .iter()
-                        .map(|part| String::from_utf8_lossy(part).into_owned())
-                        .collect::<String>(),
-                ),
-                _ => None,
-            })
-            .collect();
+
+        let mut out = Vec::new();
+        for record in found.answers() {
+            if let hickory_resolver::proto::rr::RData::TXT(txt) = &record.data {
+                let mut bytes = Vec::new();
+                for part in &txt.txt_data {
+                    bytes.extend_from_slice(part);
+                }
+                out.push(String::from_utf8(bytes).map_err(|_| "invalid TXT encoding")?);
+            }
+        }
         if out.is_empty() {
-            return Err(format!("lookup {name}: no such host"));
+            return Err("no records found".into());
         }
         Ok(out)
     }
@@ -186,7 +112,11 @@ pub async fn scope_name(
     let rows = factory
         .run_admin_read_contract(admin, &sql::DNS_SCOPE_NAME, &[&domain_scope])
         .await?;
-    Ok(rows.first().and_then(|r| r.try_get::<_, String>(0).ok()))
+    match rows.as_slice() {
+        [] => Ok(None),
+        [row] => row.try_get(0).map(Some).map_err(|_| super::invalid()),
+        _ => Err(super::invalid()),
+    }
 }
 
 /// First active selector row of `domain_signing_keys`, or every active one.
@@ -218,10 +148,14 @@ pub async fn records(
     let host_rows = factory
         .run_admin_read_contract(admin, &sql::DNS_GATEWAY_HOSTNAME, &[])
         .await?;
-    let host = host_rows
-        .first()
-        .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
-        .unwrap_or_default();
+    let host = match host_rows.as_slice() {
+        [] => None,
+        [row] => row
+            .try_get::<_, Option<String>>(0)
+            .map_err(|_| super::invalid())?,
+        _ => return Err(super::invalid()),
+    }
+    .unwrap_or_default();
     let host = if host.is_empty() {
         format!("mail.{domain}")
     } else {
@@ -230,10 +164,10 @@ pub async fn records(
     let stamp_rows = factory
         .run_admin_read_contract(admin, &sql::DNS_UTC_STAMP, &[])
         .await?;
-    let stamp = stamp_rows
-        .first()
-        .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
-        .unwrap_or_default();
+    let [row] = stamp_rows.as_slice() else {
+        return Err(super::invalid());
+    };
+    let stamp: String = row.try_get(0).map_err(|_| super::invalid())?;
     let mut dkim: Vec<String> = selectors(factory, admin, domain, false)
         .await?
         .iter()

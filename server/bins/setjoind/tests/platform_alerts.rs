@@ -1,12 +1,11 @@
-//! F08 slice `terms-remaining`, group `alerts`: health alerts and their configuration, replayed
-//! without a Go upstream.
+//! Live platform alerts contracts through the HTTP host and PostgreSQL.
 use crate::common;
 use crate::platform_oracle;
 macro_rules! case {
     ($name:ident, $action:literal, $kind:literal) => {
         #[tokio::test]
         async fn $name() -> Result<(), common::BoxError> {
-            platform_oracle::terms::run($action, $kind, None).await
+            platform_oracle::terms::run($action, $kind).await
         }
     };
 }
@@ -218,24 +217,6 @@ case!(
 );
 case!(config_set_large_value, "alerts-config-set", "large-value");
 
-case!(list_status_mutant, "alerts-list", "success-status-mutant");
-case!(ack_status_mutant, "alerts-ack", "success-status-mutant");
-case!(
-    unsuppress_status_mutant,
-    "alerts-unsuppress",
-    "success-status-mutant"
-);
-case!(
-    config_get_status_mutant,
-    "alerts-config-get",
-    "success-status-mutant"
-);
-case!(
-    config_set_status_mutant,
-    "alerts-config-set",
-    "success-status-mutant"
-);
-
 /// #243: `POST /admin/alerts/ack`, `POST /admin/alerts/unsuppress` (64 KiB cap), and
 /// `PUT /admin/alerts/config` (1 MiB cap) must reject oversized request bodies with 400.
 #[tokio::test]
@@ -334,3 +315,5 @@ async fn oversize_bodies_rejected_for_ack_unsuppress_and_set_config() -> Result<
     common::remove_blob_account(&owner, &admin).await?;
     result
 }
+
+case!(config_get_read_failure, "alerts-config-get", "read-failure");

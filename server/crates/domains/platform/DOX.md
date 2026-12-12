@@ -100,28 +100,26 @@ stay at the root); `inventory.rs` mounts family 8's `/admin/` entries accordingl
 
 Gateway `/terms/*` aliases (#363): `GET /terms/pending` and `POST /terms/accept` are ON via `rust-auth` (`setjoin-auth` owns the handlers; gateway `inventory.rs` `PINNED_AND_MOUNTED` mounts both root and `/api/terms/*` and strips `/api` before forwarding). Note `IDENTITY_WRITE` is also exported in `setjoin_platform` for `#365` (`crates/admin-adapters/src/auth_admin.rs`).
 
-`GET /setup/status` (#364) is public (no session, no gate) under Go's `setupLimit` (60 per
-minute per IP, the front-door bucket). It counts `users` on the worker credential
-(`DB_WORKER_DSN`, so a native-RLS request pool cannot make a configured system look empty):
-`{"initialized":false}` only for an empty table, the mux's bare 404 for any user or a failed
-count. Go pins `/setup` at the root and also serves it through the literal `/api` mount, so
-`inventory.rs` (`PINNED_AND_MOUNTED`) claims both spellings for the native row.
-The gateway installs one intercept in `crates/admin-adapters/src/platform_terms.rs`.
-`src/http/terms/mod.rs` maps routes to handlers in `src/http/terms/<group>.rs`.
+The public `GET /setup/status` route (#364) allows 60 requests per minute per IP at
+the front door. The worker checks the number of users before exposing the probe
+and reads again to cover initialization in flight. An existing account on the first
+read or a failure on either read returns 404. The JSON flag `initialized` is false
+after two empty reads and true if an account appeared between reads. The root
+and literal `/api` mounts use the same handler. HEAD omits the body.
+`crates/admin-adapters/src/platform_terms.rs` dispatches to the handlers in
+`src/http/terms/`.
 
 ### Group `terms`
 
-- Gates mirror `RequirePermAudited`: reads need `access.policy_read`, writes
-  `access.policy_write`; a refusal writes the durable `console.denied` row and answers the
-  bare 403. The oracle adapter is its own intercept (`PlatformTermsRoute`).
-- Create, update and delete are Go's whole transaction (row write plus core audit row), so
-  each is one reducer call (`rust_platform_tou_create|update|delete`, pgTAP
-  `rust_platform_tou.pg`). A database error (duplicate name/version/lang, an `int4`
-  overflowing `version`, a NUL byte) is Go's 500 `request failed`; a missing id is 404
-  `terms_of_use not found` with nothing written.
-- Terms bodies require one UTF-8 object within 1 MiB. Match field names exactly,
-  reject duplicates and require integer versions. `created_at` renders as Postgres'
-  `created_at::text`. The oracle pins the next generated id at 9200 and seeds 9101+.
+- Reads require `access.policy_read` and writes require `access.policy_write`.
+  A refusal records `console.denied` and returns 403.
+- Each write uses its `rust_platform_tou_create`, `rust_platform_tou_update` or
+  `rust_platform_tou_delete` reducer to commit the document and audit together.
+  A missing document returns 404. A duplicate name, version and language fails
+  the transaction and returns 500. See `rust_platform_tou.pg`.
+- Require one UTF-8 object up to 1 MiB with exact field names, no duplicates,
+  no embedded NUL and a positive signed 32-bit integer version. Invalid input
+  returns 400. Render `created_at` with PostgreSQL's `created_at::text`.
 
 ### Groups added by #443 (all 27 system-features routes are ON)
 
@@ -280,52 +278,42 @@ by `scripts/guards/check-gofree-oracle-adequacy.py` like the captions bot). Buil
 
 ## Terms-remaining groups (#303)
 
-Shared: gates are Go's per-route middleware, resolved live by `authority()` (`MAIL_CONSOLE`,
-`DOMAINS_WRITE`, `LOGS_CONSOLE` (`audit.read`, org-wide only: a domain-scoped admin is refused
-with the durable `console.denied` row), `SECURITY_WRITE`, `APPS_VIEW`, `APPS_MANAGE`,
-`FEDERATION_MANAGE`, `MAIL_PIPELINE`). No new reducer: every write is Go's single statement or
-one existing reducer, run as a receipted command with the verified actor.
+Each handler resolves live permissions and runs its writes as receipted commands
+for the verified actor. Domain scope applies in both the handler and the SQL
+predicate. An organization-wide console denial records `console.denied`.
 
-- `domains`: Go writes through the pool with no audit; a domain-scoped principal is checked in
-  the handler and again in the write's WHERE (R3). Names are trimmed and lower-cased, then
-  `validate.ValidateDomain`. Post-Go fixes (#243, pinned in `divergences.json`): `Get` scans
-  nullable DNS columns (`dkim_selector`, `spf_record`, `dmarc_rua`, `dmarc_ruf`) as optional
-  fields and answers 200 instead of 500; `PUT` maps SQLSTATE `23505` unique violations
-  (duplicate name or second primary domain) to `409 Conflict`; `DELETE` of a missing id returns
-  `404 Not Found` instead of `204`.
-- `alerts`: reads are `audit.read`; `config` is one `jsonb_each` upsert standing for Go's pgx
-  batch (one implicit transaction); values are re-marshalled like `json.Marshal` of a decoded
-  `any`. Post-Go fixes (#243, pinned in `divergences.json`): `List` scans nullable `details`
-  as optional (omitting `lastError` instead of truncating the list) and propagates scan errors
-  as 500; `GetConfig` escapes `_` (`LIKE 'hc\_%' ESCAPE '\' OR key LIKE 'alert\_%' ESCAPE '\'`)
-  so `hcX*`/`alertX*` keys do not leak; `ack`/`unsuppress` enforce a 64 KiB body cap and
-  `SetConfig` enforces a 1 MiB body cap.
-- `monitor`: live counters run on the worker credential (`messages` is RLS) and ignore errors
-  as Go does (zero, `null` lists). Post-Go fix (#243): live threat counters query real schema
-  columns/tables (`auth_event_log` `event = 'login_failed'` on `occurred_at` for `authFailures`,
-  and `message_trace` `event = 'spam_filtered'` on `occurred_at` plus `messages.spam_headers`
-  `RBL_*` entries for `rblBlocks`) instead of nonexistent `traced_at` / invalid enum values.
-- `apps`: one reducer call per route; reads need `apps.view|apps.manage`, writes
-  `apps.manage` plus the `apps` required-reason policy. Bodies are strict (unknown field,
-  trailing value, 64 KiB cap), the raw `request` member is passed to the reducer verbatim.
-- `federation`: reads on the worker credential (the table is deny-all RLS), writes are the
-  existing `federation_peer_set` and `federation_peer_delete` reducers; the real X.509 parse
-  (`x509-parser`, Go's `pem.Decode` first-block rule) and the `FEDERATION_LOCAL_DOMAIN` refusal
-  stay in the adapter. The list writes its `federation_peers_list` audit row best effort.
-- `dns`: verification asks `dns::Resolver` (hickory; `/etc/resolv.conf` in production, one
-  fixed server in tests) and renders Go's `lookup <name> on <server>: <reason>` text.
-  Post-Go fix (#243, #303 item 3): DKIM selector reads join `domain_signing_keys.domain_id`
-  against `domains.id` (`lower(d.name) = lower($1)` and `active = true`) and propagate DB
-  errors as 500 instead of querying a nonexistent `domain` column and ignoring errors.
-- `branding`: multipart read as `ParseMultipartForm(2 MiB)` (query values come first; a bad
-  query escape fails the form), logo to `branding/logo` in object storage. Post-Go fix (#243,
-  pinned in `divergences.json`): `brand_name` and `brand_logo_url` are JSON-string-encoded
-  before upserting into `system_config.value` (`jsonb`), and DB errors / unknown commit outcomes
-  propagate instead of being silently ignored.
+- Domain names use lowercase ASCII with validated labels, including the V325
+  internationalized suffix form. Optional DNS columns may be null. Conflicting
+  names and a second primary domain return 409. Missing deletes return 404.
+- Alert reads require organization-wide `audit.read`. Missing details omit
+  `lastError`. Read or decode failures return 500. Config uses literal `hc_`
+  and `alert_` prefixes. One `jsonb_each` upsert preserves numeric precision.
+  Acknowledgement and unsuppression accept up to 64 KiB. Config accepts 1 MiB.
+- Monitor sections use exact comma-separated names. A missing or empty selector
+  requests all sections. The report period defaults to seven days and accepts
+  one integer from 1 through 90. Reject repeated or invalid selectors. Both
+  endpoints fail the request on any query or decode failure. The dashboard
+  timestamp is UTC. The published `goroutines` count measures live Tokio tasks.
+  Authentication failures come from `auth_event_log`. RBL counts use
+  `message_trace` and the messages' `RBL_*` headers.
+- Curated app reads require `apps.view` or `apps.manage`. Writes require
+  `apps.manage` and an audit reason under the apps policy. The 64 KiB request
+  accepts one typed object and preserves the raw `request` member for the reducer.
+- Federation requires `federation.manage`. A list requires a committed
+  `federation_peers_list` audit. Peer writes use `federation_peer_set` and
+  `federation_peer_delete`. The handler rejects the local domain and verifies
+  that a supplied anchor is one complete PEM-encoded X.509 certificate.
+- DNS reads require a single canonical domain. Verification uses the system
+  resolver and reports public errors. The active signing key joins by domain ID.
+  Test resolvers use assigned loopback UDP ports.
+- Branding requires a bounded multipart form. Upload the logo to `branding/logo`.
+  Save the name and URL as JSON strings. Propagate read, write and uncertain
+  commit results.
 
-Oracle (the `dns` cases need root for the fake zone server on 127.0.0.77:53): `tests/platform_oracle/<group>.rs` hold the case tables, `terms.rs::run` is the shared
-runner (placeholders `{a_domain}`..., run-specific ids/dates/uuids masked, fake zone server
-for DNS, fake S3 capture for branding). Pinned routes (`scripts/api-pinned-prefixes.txt`) are sent at the root (`api-alias` labels through `/api`); a `!` fill is a verbatim path, a subtree pattern takes the fill as its rest; `origin`/`authorization` case headers replace the defaults (empty omits; `{token-…}` markers expand to forged tokens); `rate-limit` cases spend Go's budget first (the replay installs the front door's route budgets); `setup`/`auth-admin` replays install the native root mux and assert nothing reached Go. `setup.rs` stages the empty table by moving `users` aside and the failed count with a raising view; cleanup restores both.
+The native platform tests use actual HTTP replies and PostgreSQL rows. They
+compare final state, audit, receipts, notifications and object writes for each
+request. Root and alias routes follow `scripts/api-pinned-prefixes.txt`.
+The local S3 fixture records the bytes sent by the branding handler.
 
 ## Security fix (#456, owner-approved 2026-11-05)
 `updates::summary` and `updates::devices` take `reach` (the caller's user id when it is domain scoped, else 0) and count only devices of users it reaches (`admin_can_reach_perm` with `SYSTEM_CONSOLE`); Go listed every tenant's devices. Mutant `updates-devices-unscoped`; test `secfix6.rs::update_devices_are_confined_to_the_callers_reach`. Upgrade intents are system objects, not tenant data, and stay readable by any `system.upgrade` holder.

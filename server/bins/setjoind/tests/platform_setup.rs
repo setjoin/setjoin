@@ -1,12 +1,11 @@
-//! F08 slice `terms-remaining`, group `setup`: the unauthenticated `GET /setup/status`
-//! first-boot probe (#364), replayed without a Go upstream.
+//! Live platform setup contracts through the HTTP host and PostgreSQL.
 use crate::common;
 use crate::platform_oracle;
 macro_rules! case {
     ($name:ident, $action:literal, $kind:literal) => {
         #[tokio::test]
         async fn $name() -> Result<(), common::BoxError> {
-            platform_oracle::terms::run($action, $kind, None).await
+            platform_oracle::terms::run($action, $kind).await
         }
     };
 }
@@ -45,8 +44,3 @@ case!(status_post, "setup-status", "post");
 case!(status_post_empty_db, "setup-status", "post-empty-db");
 case!(status_trailing_slash, "setup-status", "trailing-slash");
 case!(status_rate_limit, "setup-status", "rate-limit");
-case!(
-    status_initialized_status_mutant,
-    "setup-status",
-    "initialized-status-mutant"
-);

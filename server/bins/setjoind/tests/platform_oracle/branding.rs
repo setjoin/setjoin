@@ -1,6 +1,7 @@
-//! Group `branding` cases for the `terms-remaining` oracle: `/admin/branding`. The logo
-//! goes to a fake S3 whose PUT requests become part of the observation (`s3`).
+//! Branding persistence and object writes observed over loopback HTTP.
 use super::terms::Case;
+use super::{terms::RequestCheck, Effects};
+use crate::common::BoxError;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -89,9 +90,6 @@ fn base(method: &'static str, perm: &'static str) -> Case {
         effects: EFFECTS,
         table: "system_config",
         channels: vec![],
-        status: 200,
-        replace: vec![],
-        unshift: vec![],
     }
 }
 
@@ -106,6 +104,11 @@ pub fn specs(action: &str, label: &str) -> Option<Case> {
     let seed = |c: &mut Case, text: &str| c.seed.push(text.into());
     if action == "branding-get" {
         match label {
+        "read-failure"=>{
+          // A failed configuration read must not look like the default installation.
+          c.seed.push("ALTER TABLE system_config RENAME COLUMN value TO unavailable_value".into());
+          c.cleanup.insert(0,"ALTER TABLE system_config RENAME COLUMN unavailable_value TO value".into());
+        }
             "success" | "denied" | "scoped" => {
                 seed(&mut c, "INSERT INTO system_config(key,value,description,updated_at) VALUES ('brand_name','\"Acme <Mail>\"','d','2026-10-01 10:00:00+00'),('brand_logo_url','\"/blob/branding/logo\"','d','2026-10-01 10:00:00+00')");
             }
@@ -121,6 +124,7 @@ pub fn specs(action: &str, label: &str) -> Option<Case> {
         c.body = form(&[part("name", None, "\"Acme\"")]);
         match label {
             "success" | "denied" | "scoped" | "repeat" => {}
+            "name-nul" => c.body = form(&[part("name", None, "Acme\0bad")]),
             "name-bare" => c.body = form(&[part("name", None, "Acme")]),
             "name-number" => c.body = form(&[part("name", None, "42")]),
             "name-null" => c.body = form(&[part("name", None, "null")]),
@@ -210,6 +214,88 @@ pub fn specs(action: &str, label: &str) -> Option<Case> {
             _ => return None,
         }
     }
-    c.status = if label == "denied" { 403 } else { 0 };
     Some(c)
+}
+
+impl RequestCheck<'_> {
+    pub(super) async fn branding(
+        &self,
+        state: &mut Value,
+        e: &mut Effects,
+        uploads: &mut Vec<Value>,
+    ) -> Result<(), BoxError> {
+        let rows = state.as_array_mut().ok_or("brand rows")?;
+        if self.action == "branding-get" {
+            if self.label == "read-failure" {
+                return self.fail(500, "database error");
+            }
+            let val = |field: &str, fallback: &str| match rows
+                .iter()
+                .find(|r| r["key"] == field)
+                .map(|r| &r["value"])
+            {
+                None | Some(Value::Null) => fallback.to_owned(),
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Object(_)) => r#"{"a": 1}"#.to_owned(),
+                Some(other) => other.to_string(),
+            };
+            return self.reply.expect(
+                200,
+                &json!({"name":val("brand_name","SetJoin"),"logoUrl":val("brand_logo_url","")}),
+            );
+        }
+        let name = match self.label {
+            "success" | "scoped" | "repeat" | "logo-and-name" => Some("\"Acme\""),
+            "name-bare" => Some("Acme"),
+            "name-overwrites" => Some("\"New\""),
+            "name-unicode" => Some("\"Café 😀 <b>&\""),
+            "name-number" => Some("42"),
+            "name-null" => Some("null"),
+            "name-escaped" => Some(r#""a\u0000b""#),
+            "logo" | "logo-default-type" | "just-under" => None,
+            _ => return self.fail(400, "invalid multipart form"),
+        };
+        let mut changes = vec![];
+        if let Some(name) = name {
+            changes.push(("brand_name", name, "Brand display name"));
+        }
+        if matches!(
+            self.label,
+            "logo" | "logo-default-type" | "logo-and-name" | "just-under"
+        ) {
+            let bytes = if self.label == "just-under" {
+                vec![b'x'; (2 << 20) - 512]
+            } else {
+                PNG.as_bytes().to_vec()
+            };
+            let media = if self.label == "logo" {
+                "image/svg+xml"
+            } else {
+                "image/png"
+            };
+            uploads.push(
+                json!({"method":"PUT","path":"/mailblobs/branding/logo","content_type":media,
+        "bytes":bytes.len(),"sha256":format!("{:x}",Sha256::digest(&bytes))}),
+            );
+            changes.push(("brand_logo_url", "/blob/branding/logo", "Brand logo URL"));
+        }
+        self.reply.expect(200, &json!({"status":"ok"}))?;
+        for (key, value, description) in changes {
+            e.commands.push("branding_set");
+            let saved = self
+                .after
+                .as_array()
+                .and_then(|r| r.iter().find(|row| row["key"] == key))
+                .ok_or("brand missing")?;
+            let now = self.window.timestamp(&saved["updated_at"]).await?;
+            if let Some(old) = rows.iter_mut().find(|r| r["key"] == key) {
+                old["updated_at"] = now;
+                old["value"] = json!(value);
+            } else {
+                rows.push(json!({"key":key,"value":value,"description":description,"updated_at":now,"updated_by":null,"encrypted":false}));
+            }
+        }
+        rows.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
+        Ok(())
+    }
 }

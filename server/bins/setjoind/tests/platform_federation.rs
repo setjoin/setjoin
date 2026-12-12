@@ -1,12 +1,11 @@
-//! F08 slice `terms-remaining`, group `federation`: the admin federation allow-list console,
-//! replayed without a Go upstream.
+//! Live platform federation contracts through the HTTP host and PostgreSQL.
 use crate::common;
 use crate::platform_oracle;
 macro_rules! case {
     ($name:ident, $action:literal, $kind:literal) => {
         #[tokio::test]
         async fn $name() -> Result<(), common::BoxError> {
-            platform_oracle::terms::run($action, $kind, None).await
+            platform_oracle::terms::run($action, $kind).await
         }
     };
 }
@@ -17,11 +16,6 @@ case!(list_scoped, "federation-list", "scoped");
 case!(list_empty, "federation-list", "empty");
 case!(list_no_transport, "federation-list", "no-transport");
 case!(list_ignored_query, "federation-list", "ignored-query");
-case!(
-    list_status_mutant,
-    "federation-list",
-    "success-status-mutant"
-);
 
 case!(upsert_success, "federation-upsert", "success");
 case!(upsert_denied, "federation-upsert", "denied");
@@ -125,11 +119,6 @@ case!(upsert_null_body, "federation-upsert", "null-body");
 case!(upsert_array_body, "federation-upsert", "array-body");
 case!(upsert_oversize, "federation-upsert", "oversize");
 
-case!(
-    upsert_status_mutant,
-    "federation-upsert",
-    "success-status-mutant"
-);
 case!(delete_success, "federation-delete", "success");
 case!(delete_denied, "federation-delete", "denied");
 case!(delete_scoped, "federation-delete", "scoped");
@@ -140,8 +129,5 @@ case!(delete_missing, "federation-delete", "missing");
 case!(delete_uppercase, "federation-delete", "uppercase");
 case!(delete_padded, "federation-delete", "padded");
 case!(delete_blank, "federation-delete", "blank");
-case!(
-    delete_status_mutant,
-    "federation-delete",
-    "success-status-mutant"
-);
+
+case!(list_failed_audit, "federation-list", "failed-audit");

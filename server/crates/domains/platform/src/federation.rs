@@ -1,5 +1,4 @@
-//! Platform slice `terms-remaining`, group `federation`: the admin federation allow-list
-//! console (`/admin/federation/peers*`), Go's `FederationHandler`.
+//! Administrative federation peers and change notifications.
 use super::{command, deadline, done, envelope, invalid, s, sql};
 use serde_json::Value;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
@@ -58,7 +57,7 @@ pub async fn list(
     Ok(done(format!("[{}]", out.join(","))))
 }
 
-/// The audited read: Go writes `federation_peers_list` after the reads and ignores a failure.
+/// A list result may be returned only after this audit entry commits.
 pub async fn audit_list(
     factory: &TxFactory,
     user: &UserPrincipal,

@@ -7,13 +7,12 @@ mod domains;
 mod federation;
 mod monitor;
 
-use setjoin_http_wire::response::status_problem;
 use super::{json_body, segment_path, unknown_outcome, Body, BoxFuture, RequestContext};
 use crate::terms::{self, Document, Done};
 use hyper::{Method, Request, Response};
-use serde::de::{MapAccess, Visitor};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_contracts::ids::OperationId;
+use setjoin_http_wire::response::status_problem;
 use setjoin_pg::CommandOutcome;
 
 pub trait PlatformTermsLogoStore: Send + Sync {
@@ -35,7 +34,7 @@ pub struct Env<'a> {
     pub c: &'a RequestContext<'a>,
     pub id: &'a str,
     pub operation: [u8; 16],
-    pub go_path: &'a str,
+    pub instance_path: &'a str,
     pub raw_path: String,
     pub language: String,
     pub head: bool,
@@ -60,7 +59,7 @@ impl Env<'_> {
         setjoin_http_wire::response::instance_problem(
             status,
             detail,
-            self.go_path,
+            self.instance_path,
             Some(&self.language),
             self.c.scheme,
             self.id,
@@ -291,7 +290,9 @@ pub fn setup_status_response(
     if first_count != Some(0) {
         return None;
     }
-    let initialized = second_count != Some(0);
+    // A second read closes the gap if initialization completed while this
+    // request was in flight. Failed reads keep the public probe unavailable.
+    let initialized = second_count? != 0;
     let id = setjoin_http_wire::response::request_id(
         headers.get("x-request-id"),
         super::random_operation().unwrap_or([0; 16]),
@@ -324,7 +325,7 @@ pub async fn handle_authorized(
     operation: [u8; 16],
     id: &str,
 ) -> Response<Body> {
-    let go_path = segment_path(r.uri().path());
+    let instance_path = segment_path(r.uri().path());
     let head = r.method() == Method::HEAD;
     let language = super::language(r.headers());
     let env = Env {
@@ -338,7 +339,7 @@ pub async fn handle_authorized(
         c: &c,
         id,
         operation,
-        go_path: &go_path,
+        instance_path: &instance_path,
         raw_path: r.uri().path().to_owned(),
         language,
         head,
@@ -398,10 +399,9 @@ pub async fn handle_authorized(
             }
         }
         Action::Create => {
-            let Ok(body) = json_body::<TouBody>(&mut r, 1 << 20).await else {
+            let Ok(doc) = json_body::<Document>(&mut r, 1 << 20).await else {
                 return status_problem(400, "invalid JSON", c.scheme, id);
             };
-            let doc = body.0;
             if !doc.valid() {
                 return status_problem(
                     400,
@@ -426,10 +426,9 @@ pub async fn handle_authorized(
             let Some(target) = path_id(r.uri().path(), 4) else {
                 return status_problem(400, "invalid ToU ID", c.scheme, id);
             };
-            let Ok(body) = json_body::<TouBody>(&mut r, 1 << 20).await else {
+            let Ok(doc) = json_body::<Document>(&mut r, 1 << 20).await else {
                 return status_problem(400, "invalid JSON", c.scheme, id);
             };
-            let doc = body.0;
             if !doc.valid() {
                 return status_problem(
                     400,
@@ -468,75 +467,5 @@ pub async fn handle_authorized(
                 }
             }
         }
-    }
-}
-
-struct TouBody(Document);
-impl<'de> serde::Deserialize<'de> for TouBody {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        fn zero() -> Document {
-            Document {
-                name: String::new(),
-                version: 0,
-                body_md: String::new(),
-                lang: String::new(),
-                require_scroll: false,
-                enabled: false,
-            }
-        }
-        impl<'de> Visitor<'de> for Fields {
-            type Value = TouBody;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a JSON object")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<TouBody, E> {
-                Ok(TouBody(zero()))
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<TouBody, M::Error> {
-                let mut doc = zero();
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "name" => {
-                            if let Some(v) = map.next_value::<Option<String>>()? {
-                                doc.name = v;
-                            }
-                        }
-                        "body_md" => {
-                            if let Some(v) = map.next_value::<Option<String>>()? {
-                                doc.body_md = v;
-                            }
-                        }
-                        "lang" => {
-                            if let Some(v) = map.next_value::<Option<String>>()? {
-                                doc.lang = v;
-                            }
-                        }
-                        "version" => {
-                            if let Some(n) = map.next_value::<Option<serde_json::Number>>()? {
-                                doc.version = n
-                                    .as_i64()
-                                    .ok_or_else(|| serde::de::Error::custom("not an integer"))?;
-                            }
-                        }
-                        "require_scroll" => {
-                            if let Some(v) = map.next_value::<Option<bool>>()? {
-                                doc.require_scroll = v;
-                            }
-                        }
-                        "enabled" => {
-                            if let Some(v) = map.next_value::<Option<bool>>()? {
-                                doc.enabled = v;
-                            }
-                        }
-                        _ => {
-                            let _: serde::de::IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-                Ok(TouBody(doc))
-            }
-        }
-        decoder.deserialize_any(Fields)
     }
 }
