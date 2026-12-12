@@ -236,16 +236,8 @@ SELECT 99002, 'e2e-require-risk', 'on', TRUE, 'user', u.id::text, '{}'::jsonb,
        jsonb_build_object('action', 'require_risk_remediation')
 FROM users u WHERE u.email = 'risky@test.local';
 
--- ── Device-lockdown: an enrolled+approved device for device@ with a known HMAC ──
--- secret. The device-lockdown spec flips the two toggles ON and proves
--- X-Device-HMAC(id:timestamp) → 200 / no-proof → 403 BZ095. Fixed id + secret so
--- the spec can sign without an extra round-trip.
-INSERT INTO devices (id, user_id, device_name, platform, fingerprint, hmac_secret, enroll_state, credential_kind)
-SELECT 990001, u.id, 'E2E Approved Device', 'test', 'e2e-device-fp-990001',
-       'e2e-device-hmac-secret-990001', 'approved', 'hmac'
-FROM users u WHERE u.email = 'device@test.local'
-ON CONFLICT (id) DO UPDATE SET enroll_state = 'approved', revoked_at = NULL, hmac_secret = EXCLUDED.hmac_secret;
-SELECT setval(pg_get_serial_sequence('devices', 'id'), GREATEST((SELECT MAX(id) FROM devices), 990001));
+-- Device lockdown uses a fresh public registration and administrator
+-- enrollment, approval and revocation in device-lockdown.spec.ts.
 
 -- ── Seed inbound messages to alice's inbox so the mail surface (list, reading
 --    pane, reply/forward, triage, snooze) is exercisable end to end. deliver() is

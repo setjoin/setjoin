@@ -39,6 +39,7 @@ import { parseSearch } from '$lib/stores/searchQuery';
 import {
 	computeCounts,
 	computeListFilter,
+	inQueryOrder,
 	resolveViewMailbox,
 	type MailCounts,
 } from '$lib/stores/inboxModel';
@@ -359,7 +360,7 @@ export class InboxStore {
 					// A load-more page leaves the anchor at the first page's state.
 					if (this.accountOverride) this.#emailState = null;
 					else if (anchor) this.#emailState = got.state || null;
-					let fetched = got.list;
+					let fetched = inQueryOrder(result.ids, got.list);
 					// A text query gets highlighted subject/preview snippets (SearchSnippet/
 					// get, BM25 <mark> highlights) attached per email. Best-effort: fall back
 					// to the plain preview if the snippet fetch fails. Only when `text` is set

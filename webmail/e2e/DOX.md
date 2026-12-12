@@ -105,6 +105,7 @@ The serial `admin-switches.spec.ts` toggles the seeded Drive switch through the 
 
 ## Browser coverage details
 
+- The CA phase registers a fresh desktop for the dedicated device member. The test administrator enrolls and approves that device through the console API, then revokes it in teardown. The member sends one authenticated Core/echo. Plain-browser rejection, report-only success and the visible banner remain separate checks. This exercises the server contract using a test client. Packaged native client qualification is separate.
 - With no external Assist provider, the summary test requires the specific unconfigured-provider response and the visible failure message in the Summary panel.
 - The admin route matrix derives the list from the console catalog. DMARC, MAM, Terms, Drive and System require successful initial reads and matching rendered content after loading.
 - The parallel contact journey checks the local photo preview, the save response and the decoded photo after reload. It removes the created contact with `ContactCard/set`. The 401 recovery case starts in a separate browser session and expires only that context. A slow mutation stays intercepted through its response.
