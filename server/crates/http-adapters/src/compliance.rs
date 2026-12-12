@@ -1,8 +1,10 @@
-//! F04 eDiscovery HTTP adapter; organization-wide permission gates mirror Go.
+//! F04 organization-wide eDiscovery HTTP adapter.
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
+use serde::Deserialize;
 use setjoin_authz::token::KeySource;
 use setjoin_compliance as db;
+use setjoin_http_wire::input::read_json_object;
 use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use std::sync::Arc;
 
@@ -28,6 +30,52 @@ impl WormConfig {
             legal_hold_enabled: worm_legal_hold_enabled(),
         }
     }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct Search {
+    name: String,
+    keywords: String,
+    kql: String,
+    from_addr: String,
+    date_from: String,
+    date_to: String,
+    mailbox_ids: Option<Vec<i64>>,
+    case_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageHold {
+    ids: Option<Vec<i64>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct CreateCase {
+    name: String,
+    description: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditCase {
+    name: Option<String>,
+    description: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct CloseCase {
+    reason: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct AssociateSearch {
+    search_id: i64,
+    case_id: i64,
 }
 
 pub struct ComplianceRoute<K: KeySource + 'static> {
@@ -291,46 +339,27 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                     }
                 }
             } else if start {
-                let Ok((fields, _original)) = search_fields(&mut r).await else {
-                    return problem(400, "invalid request", &c, &id);
-                };
-                let (
-                    Ok(name),
-                    Ok(keywords),
-                    Ok(kql),
-                    Ok(from),
-                    Ok(date_from),
-                    Ok(date_to),
-                    Ok(mailboxes),
-                    Ok(case),
-                ) = (
-                    scalar::<String>(&fields.0, "name"),
-                    scalar::<String>(&fields.0, "keywords"),
-                    scalar::<String>(&fields.0, "kql"),
-                    scalar::<String>(&fields.0, "fromAddr"),
-                    scalar::<String>(&fields.0, "dateFrom"),
-                    scalar::<String>(&fields.0, "dateTo"),
-                    pointer::<Vec<Option<i64>>>(&fields.0, "mailboxIds"),
-                    pointer::<i64>(&fields.0, "caseId"),
-                )
+                let Ok(Search {
+                    name,
+                    keywords,
+                    kql,
+                    from_addr: from,
+                    date_from,
+                    date_to,
+                    mailbox_ids: mailboxes,
+                    case_id: case,
+                }) = read_json_object(&mut r, 1 << 20).await
                 else {
                     return problem(400, "invalid request", &c, &id);
                 };
                 if keywords.is_empty() && from.is_empty() && kql.is_empty() {
-                    return json_response(
-                        400,
-                        "{\"error\":\"keywords, fromAddr, or kql required\"}\n".into(),
-                        &c,
-                        id,
-                    );
+                    return problem(400, "keywords, fromAddr, or kql required", &c, &id);
                 }
                 if !kql.is_empty() {
                     if let Err(error) = db::kql::parse(&kql) {
                         return problem(400, &format!("invalid KQL query: {error}"), &c, &id);
                     }
                 }
-                let mailboxes =
-                    mailboxes.map(|xs| xs.into_iter().map(|x| x.unwrap_or(0)).collect::<Vec<_>>());
                 let query = serde_json::json!({"keywords":keywords,"kql":kql,"fromAddr":from,"dateFrom":date_from,"dateTo":date_to,"mailboxIds":mailboxes}).to_string();
                 let actor_id = admin.actor().get();
                 match worker_i64_command(
@@ -379,16 +408,9 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                     Err(_) => problem(500, "database error", &c, &id),
                 }
             } else if hold || release {
-                let Ok(fields) =
-                    crate::admin_identity_input::first::<crate::chat::Fields>(&mut r, 1 << 20)
-                        .await
-                else {
+                let Ok(MessageHold { ids }) = read_json_object(&mut r, 1 << 20).await else {
                     return problem(400, "invalid request", &c, &id);
                 };
-                let Ok(ids) = pointer::<Vec<Option<i64>>>(&fields.0, "ids") else {
-                    return problem(400, "invalid request", &c, &id);
-                };
-                let ids = ids.map(|xs| xs.into_iter().map(|x| x.unwrap_or(0)).collect::<Vec<_>>());
                 let total = ids.as_ref().map_or(0, Vec::len);
                 let actor_id = admin.actor().get();
                 match worker_text_command(
@@ -440,16 +462,8 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                     CommandOutcome::RolledBack(_) => problem(500, "database error", &c, &id),
                 }
             } else if create {
-                let Ok(fields) =
-                    crate::admin_identity_input::first::<crate::chat::Fields>(&mut r, 1 << 20)
-                        .await
+                let Ok(CreateCase { name, description }) = read_json_object(&mut r, 1 << 20).await
                 else {
-                    return problem(400, "invalid JSON", &c, &id);
-                };
-                let (Ok(name), Ok(description)) = (
-                    scalar::<String>(&fields.0, "name"),
-                    scalar::<String>(&fields.0, "description"),
-                ) else {
                     return problem(400, "invalid JSON", &c, &id);
                 };
                 if name.is_empty() {
@@ -475,13 +489,7 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                 let Some(target) = case_id(&r) else {
                     return problem(400, "invalid case id", &c, &id);
                 };
-                let Ok(fields) =
-                    crate::admin_identity_input::first::<crate::chat::Fields>(&mut r, 1 << 20)
-                        .await
-                else {
-                    return problem(400, "invalid JSON", &c, &id);
-                };
-                let Ok(reason) = scalar::<String>(&fields.0, "reason") else {
+                let Ok(CloseCase { reason }) = read_json_object(&mut r, 1 << 20).await else {
                     return problem(400, "invalid JSON", &c, &id);
                 };
                 match db::close_case(
@@ -503,16 +511,11 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                     CommandOutcome::RolledBack(_) => problem(500, "database error", &c, &id),
                 }
             } else if associate {
-                let Ok(fields) =
-                    crate::admin_identity_input::first::<crate::chat::Fields>(&mut r, 1 << 20)
-                        .await
+                let Ok(AssociateSearch {
+                    search_id: search,
+                    case_id: case,
+                }) = read_json_object(&mut r, 1 << 20).await
                 else {
-                    return problem(400, "invalid JSON", &c, &id);
-                };
-                let (Ok(search), Ok(case)) = (
-                    scalar::<i64>(&fields.0, "searchId"),
-                    scalar::<i64>(&fields.0, "caseId"),
-                ) else {
                     return problem(400, "invalid JSON", &c, &id);
                 };
                 if search <= 0 || case <= 0 {
@@ -554,16 +557,8 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                 let Some(target) = case_id(&r) else {
                     return problem(400, "invalid case id", &c, &id);
                 };
-                let Ok(fields) =
-                    crate::admin_identity_input::first::<crate::chat::Fields>(&mut r, 1 << 20)
-                        .await
+                let Ok(EditCase { name, description }) = read_json_object(&mut r, 1 << 20).await
                 else {
-                    return problem(400, "invalid JSON", &c, &id);
-                };
-                let (Ok(name), Ok(description)) = (
-                    pointer::<String>(&fields.0, "name"),
-                    pointer::<String>(&fields.0, "description"),
-                ) else {
                     return problem(400, "invalid JSON", &c, &id);
                 };
                 if name.as_ref().is_none_or(|s| s.is_empty()) && description.is_none() {
@@ -720,18 +715,6 @@ pub fn problem(status: u16, detail: &str, c: &RequestContext, id: &str) -> Respo
     response
 }
 
-pub(crate) fn scalar<T: serde::de::DeserializeOwned + Default>(
-    fields: &[(String, Box<serde_json::value::RawValue>)],
-    name: &str,
-) -> Result<T, ()> {
-    let mut value = T::default();
-    for (k, v) in fields {
-        if k == name && v.get() != "null" {
-            value = serde_json::from_str(v.get()).map_err(|_| ())?;
-        }
-    }
-    Ok(value)
-}
 pub(crate) fn json_response(
     status: u16,
     body: String,
@@ -764,18 +747,6 @@ pub(crate) fn unknown(operation: [u8; 16], c: &RequestContext, id: &str) -> Resp
     r
 }
 
-pub(crate) fn pointer<T: serde::de::DeserializeOwned>(
-    fields: &[(String, Box<serde_json::value::RawValue>)],
-    name: &str,
-) -> Result<Option<T>, ()> {
-    let mut value = None;
-    for (k, v) in fields {
-        if k == name {
-            value = serde_json::from_str(v.get()).map_err(|_| ())?;
-        }
-    }
-    Ok(value)
-}
 fn case_id(r: &Request<Body>) -> Option<i64> {
     let part = crate::routes::unescape(r.uri().path().split('/').nth(5)?);
     std::str::from_utf8(&part)
@@ -873,55 +844,45 @@ async fn execute_search_job(
             .first()
             .and_then(|r| r.try_get::<_, String>(0).ok())
             .ok_or("missing search query")?;
-        let query: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-        let (predicate, values) = if let Some(kql) = query["kql"].as_str().filter(|s| !s.is_empty()) {
-            let parsed = db::kql::parse(kql)?;
+        // SEARCH_START persists the canonical request filters. Reuse their
+        // typed decoder so mailbox IDs are bound without floating-point loss.
+        let query: Search = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let (predicate, values) = if !query.kql.is_empty() {
+            let parsed = db::kql::parse(&query.kql)?;
             (parsed.sql, parsed.values)
         } else {
             let mut values = Vec::new();
             let mut clauses = Vec::new();
-            if let Some(keywords) = query["keywords"].as_str().filter(|s| !s.is_empty()) {
-                values.push(keywords.to_owned());
+            if !query.keywords.is_empty() {
+                values.push(query.keywords);
                 let i = values.len();
                 clauses.push(format!(
                     "(m.body_tsv @@ websearch_to_tsquery('simple',($1::text[])[{i}]) OR m.subject_tsv @@ websearch_to_tsquery('simple',($1::text[])[{i}]) OR m.from_tsv @@ websearch_to_tsquery('simple',($1::text[])[{i}]))"
                 ));
             }
-            if let Some(from) = query["fromAddr"].as_str().filter(|s| !s.is_empty()) {
-                values.push(from.to_owned());
+            if !query.from_addr.is_empty() {
+                values.push(query.from_addr);
                 clauses.push(format!(
                     "m.from_addr ILIKE '%' || ($1::text[])[{}] || '%'",
                     values.len()
                 ));
             }
-            if let Some(date) = query["dateFrom"].as_str().filter(|s| !s.is_empty()) {
-                values.push(date.to_owned());
+            if !query.date_from.is_empty() {
+                values.push(query.date_from);
                 clauses.push(format!(
                     "m.received_at >= (($1::text[])[{}])::timestamptz",
                     values.len()
                 ));
             }
-            if let Some(date) = query["dateTo"].as_str().filter(|s| !s.is_empty()) {
-                values.push(date.to_owned());
+            if !query.date_to.is_empty() {
+                values.push(query.date_to);
                 clauses.push(format!(
                     "m.received_at <= (($1::text[])[{}])::timestamptz",
                     values.len()
                 ));
             }
-            if let Some(ids) = query["mailboxIds"].as_array().filter(|ids| !ids.is_empty()) {
-                let ids = ids
-                    .iter()
-                    .map(|v| {
-                        v.as_f64().map_or(0, |f| {
-                            if f >= i64::MAX as f64 || f < i64::MIN as f64 {
-                                i64::MIN
-                            } else {
-                                f as i64
-                            }
-                        })
-                    })
-                    .map(|n| n.to_string())
-                    .collect::<Vec<_>>();
+            if let Some(ids) = query.mailbox_ids.filter(|ids| !ids.is_empty()) {
+                let ids = ids.iter().map(i64::to_string).collect::<Vec<_>>();
                 values.push(format!("{{{}}}", ids.join(",")));
                 clauses.push(format!(
                     "m.mailbox_id = ANY((($1::text[])[{}])::bigint[])",
@@ -977,19 +938,6 @@ async fn execute_search_job(
         }
     }
     result
-}
-
-async fn search_fields(r: &mut Request<Body>) -> Result<(crate::chat::Fields, bytes::Bytes), ()> {
-    use http_body_util::BodyExt;
-    let mut bytes = Vec::new();
-    while let Some(frame) = r.body_mut().frame().await {
-        if let Ok(data) = frame.map_err(|_| ())?.into_data() {
-            bytes.extend_from_slice(&data);
-        }
-    }
-    let original = bytes::Bytes::from(bytes);
-    let fields = setjoin_http_wire::input::parse_json(&original).map_err(|_| ())?;
-    Ok((fields, original))
 }
 
 fn worm_mode_enabled() -> bool {
@@ -1066,8 +1014,7 @@ async fn apply_legal_hold(
     n
 }
 
-// Go flushes a large single JSON write before completion. Hide the known
-// Full length so Hyper also omits Content-Length on HEAD for that response.
+// Large JSON responses are chunked. Omit a synthesized Content-Length on HEAD.
 struct UnknownLength(Body);
 impl hyper::body::Body for UnknownLength {
     type Data = bytes::Bytes;

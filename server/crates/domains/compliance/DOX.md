@@ -2,245 +2,234 @@
 
 `setjoin-compliance` depends only on foundation crates. Gateway adapters are
 `crates/http-adapters/src/compliance.rs` (mail), `retention_audit.rs` (retention/audit)
-and `chat_compliance.rs` (chat). Frozen Go is authoritative (ARCH-029/030).
+and `chat_compliance.rs` (chat). See ARCH-041 for HTTP contracts.
 
 ## Slice ownership
 
-All 39 F04 registrations have exactly one slice, checked through the public
-inventory by `python3 server/tests/conformance/compliance/slice_map.py`:
+The `suite_chat` test `compliance_routes::every_f04_route_has_exactly_one_owner`
+checks all 39 registrations against the compiled edge catalog and the route
+tables used by the live HTTP fixtures.
 
-- `ediscovery` (#289): 12 `/admin/ediscovery*` routes (case CRUD/close/associate,
+- `ediscovery` (#289) covers 12 `/admin/ediscovery*` routes (case CRUD/close/associate,
   search start/read, litigation hold/release, case-bound MBOX/PST export).
-- `retention-audit` (#290): 14 audit, retention and content-search routes.
-- `chat-compliance` (#291): 13 `/admin/chat-*` routes.
+- `retention-audit` (#290) covers 14 audit, retention and content-search routes.
+- `chat-compliance` (#291) covers 13 `/admin/chat-*` routes.
 
-All 39 F04 routes (12 eDiscovery, 14 retention/audit and 13 chat compliance)
-are ON by default after HTTP/effect, mutant and commit-loss qualification. Slices append
-modules to this crate and disjoint adapter registrations; never add family
-crate dependencies.
+Each slice registers its own adapters and domain modules. Keep domain
+dependencies within the foundation layer.
 
 ## Authorization
 
-eDiscovery is an organization-wide admin surface. Go rejects every domain-scoped
-principal with an audited 403 before handler execution. Case reads use the Mail
-console permission set, content reads/export use `mail.export`, writes use
-`compliance.write`. The verified actor supplies ownership/audit identity. Message
-operations explicitly use the worker credential, as frozen Go does, never a
-request-selected credential or SET ROLE. Cases use the request credential.
+eDiscovery is organization-wide. A domain-scoped principal receives an audited
+403 before handler execution. Case reads use the Mail console permission set,
+content reads and exports require `mail.export` and writes require
+`compliance.write`. The verified actor supplies ownership and audit identity.
+Message operations use the worker credential. Cases use the request credential.
 
-## eDiscovery case reads
+## eDiscovery cases and message holds
 
-List and detail preserve Go struct field order, HTML escaping, RFC3339 seconds,
-optional closed/description fields and search counts. NULL `description` values
-are decoded as `Option<String>` and omitted from JSON (200, #218). Detail's
-child-search query is best-effort. Case listing ignores query input.
+List and detail return RFC3339 seconds, optional description and closure fields,
+and search counts. A NULL description is omitted (#218). Listing ignores query
+parameters. Each write reads one complete UTF-8 JSON object within 1 MiB. Use
+exact field names. Duplicate, unknown and malformed fields, invalid list
+entries and trailing input fail before mutation. The server supplies `createdBy`.
 
-## eDiscovery case writes and message holds
+Create, update, delete and search association bind the verified actor and write
+an operation receipt without additional audit, state or notification changes.
+Closed cases may be edited and searches may be associated with them. Closing
+uses `rust_compliance_case_close`. Holds and releases use the worker-owned
+`rust_compliance_message_hold`. Both reducers commit the audit and change
+together. Update or audit failure rolls back with 500 (#218). An unknown
+outcome returns 503 and `X-Operation-ID`.
 
-CreateCase, UpdateCase, DeleteCase and AssociateSearch are each Go's single
-statement, with no audit/state/notify. Rust binds the verified actor in its
-statement and uses the foundation receipt transaction. CloseCase calls
-`rust_compliance_case_close`; hold/release call `rust_compliance_message_hold`
-on the explicit worker credential. Both reducers commit data and audit atomically
-and propagate UPDATE/audit failures (rolling back and returning 500, #218).
-Unknown commit outcomes return 503 with `X-Operation-ID`, per the foundation rail.
+WORM uses the five-argument overload from `V283__compliance_message_hold_refs.sql`.
+With `WORM_MODE` enabled, `WORM_LEGAL_HOLD_ENABLED` defaults on. The adapter
+calls `S3Store::legal_hold_with_retries` for `PutObjectLegalHold`. With uploads
+disabled, the response still counts distinct attachment objects. F16 also
+covers `PutObjectRetention` (#301 and #419).
 
-Read one complete UTF-8 object within 1 MiB. Duplicate properties, malformed
-strings and trailing input fail before mutation. Match names exactly.
-Case edits may target a
-closed case; search association may target a closed case.
+## Search results and jobs
 
-## Search results
+`GET /admin/ediscovery/{id}` uses `mail.export`. Results are nullable and
+come from at most 500 persisted bindings for a completed, case-bound search.
+Missing optional query fields default to empty strings (#218). The reader and
+the asynchronous filter both decode stored mailbox IDs directly as signed
+64-bit integers. Values above 2^53 and through `i64::MAX` retain every digit.
+An invalid list, non-integral ID or out-of-range ID fails decoding. A stored
+query that fails decoding returns 500 and cannot yield a partial page.
 
-`GET /admin/ediscovery/{id}` uses `mail.export` and the worker pool. It renders
-Go's search struct and its nullable results list; content comes only from the
-persisted result binding of a case-bound completed search, capped at 500 rows.
-Absent optional JSONB query keys default cleanly to empty strings (200, #218).
-Stored mailbox IDs follow Go's float64-to-int64 conversion.
+Search start stores its query before returning 202. The bounded process-local
+worker has a two-hour deadline. Running and failed transitions use creator
+predicates. `rust_compliance_search_complete` joins `mailboxes` for `mailbox:`
+and commits the count, replacement results and completion status atomically.
+A `fromAddr`-only search omits the full-text clause (#218).
 
-## Search jobs and KQL
-
-SearchStart commits its one INSERT before launching a process-local, bounded
-2-hour worker job. The request selects its writer. Running and failed
-transitions are individual statements with creator predicates. Completion calls
-`rust_compliance_search_complete` (joining `mailboxes mb` so KQL `mailbox:`
-predicates work, #218) for count, persisted result replacement and complete
-status atomically. When `keywords` is empty, legacy search omits the FTS clause
-so `fromAddr`-only searches match messages (#218). Terms use bound text-array
-parameters; only allowlisted parser operators/columns enter SQL. Go's 4096-char,
-32-depth, and 128-term limits remain. `kql::parse` rejects NUL (#436), trailing
-`AND`/`OR` operators, and unterminated quoted strings with 400, and negated
-`subject:`/`body:` emit valid `NOT (col @@ plainto_tsquery(...))` SQL (#218).
+KQL allows 4,096 characters, 32 nested levels and 128 terms. Values are bound
+text-array parameters. Only fixed columns and operators enter SQL. A NUL
+(#436), trailing operator or unclosed quote returns 400. Unexpected input
+reports its character position. A missing field value names the field.
+Negated `subject:` and `body:` predicates use `NOT (col @@ plainto_tsquery(...))`
+(#218).
 
 ## Export
 
-Export requires `mail.export`, an active case and completed persisted coverage
-for every deduplicated positive numeric ID. `ids` must be valid UTF-8
-comma-separated positive integers (1..=500); malformed, non-positive, or
-non-UTF-8 `ids` return 400 `invalid ids`, and duplicate IDs are deduplicated
-preserving order before custody headers, checksum, and audit (#218).
-`rust_compliance_export_authorize` rejects empty IDs and commits its mandatory
-audit before any custody or object byte; audit failure returns 500 with no
-outbound object request. Organization-wide worker reads then stream message
-metadata and signed S3 bytes through a bounded channel (using `blob_object` so
-valid 200 OK blobs without `Last-Modified` export cleanly while 404/read errors
-fail with 500 before headers flush or abort the stream after flush, #218).
-Client disconnect cancels pending reads; HEAD drains object reads. PST remains
-an audited 501.
+Export requires `mail.export`, an active case and completed search coverage
+for every positive numeric ID. Accept 1–500 comma-separated values. Reject
+malformed URL text, non-numeric and non-positive IDs with 400. Deduplicate
+IDs in encounter order before forming the custody header, checksum and audit
+(#218). `rust_compliance_export_authorize` commits the mandatory audit before
+any object read. An audit failure returns 500. PST returns an audited 501.
 
-## Oracle
+The bounded MBOX stream includes message metadata and signed S3 bytes. A 200
+object without `Last-Modified` remains valid. A missing blob or read error
+returns 500 before header flush, or aborts a flushed stream (#218). A client
+disconnect cancels outstanding work. HEAD drains object reads.
 
-`cargo test --locked -p setjoind --test suite_chat -- compliance_recorded:: --test-threads=1`
-needs the disposable schema and documented owner/app/direct DSNs with
-`REQUIRE_DB=1`. There are 167 immutable frozen-Go HTTP/effect cases across all
-12 routes plus seven HEAD recordings, 12 route-status mutants, three family mutants (audit, state and domain
-scope), eight before/after COMMIT wire faults, both kill switches and deferred
-request forwarding. Every native replay has no Go upstream, uses bundled ON
-entries, and asserts zero F04 proxy attempts. Recordings retain response bytes,
-all headers, persisted rows, mailbox state, audit, notifications and signed S3
-calls. No recorded notification exists, so no-notify is inapplicable.
+## eDiscovery verification
 
-SQL seam: `sql/tests/rust_compliance.pg` (28 checks); `V283__compliance_message_hold_refs.sql` ships the 5-arg `rust_compliance_message_hold(..., p_with_refs boolean)` overload for flat upgrades. WORM hold/release
-calls S3 `PutObjectLegalHold` natively (`compliance.rs` + `S3Store::legal_hold_with_retries`)
-when `WORM_MODE` is enabled and `WORM_LEGAL_HOLD_ENABLED` defaults on. Platform #301 and Blobs
-#419 qualify F16 PutObjectRetention independently. Full corpus and recording instructions: `tests/conformance/compliance/CASES.md`.
+Use [the HTTP cases](../../../tests/conformance/compliance/CASES.md) and
+`sql/tests/rust_compliance.pg`. Native `suite_chat` tests exercise all 12
+routes, compare HTTP responses and database state, verify audit chains and
+notifications, and resolve COMMIT faults by receipt.
 
 ## Chat compliance (#291)
 
-`src/chat.rs` and gateway `src/chat_compliance.rs` own this slice without a
-family dependency. The HTTP/effect oracle is
-[chat-compliance/CASES.md](../../../tests/conformance/chat-compliance/CASES.md).
-These are organization-wide consoles: view/manage grants admit metadata reads;
-content access requires the separate `chat.ediscovery` permission. Resolve live
-admin grants before the feature gate, preserving the audited middleware denial.
-The slice's inventory is ON after the qualification below.
-Per-channel F12 administration stays in the Chat crate.
+`src/chat.rs` and `crates/http-adapters/src/chat_compliance.rs` own the
+[13 organization-wide console routes](../../../tests/conformance/chat-compliance/CASES.md).
+Resolve live admin grants before checking the feature toggle. Metadata reads
+admit view or manage grants. Content access requires the separate
+`chat.ediscovery` permission. The middleware audits denied access.
+Per-channel F12 administration stays with [Chat](../chat/DOX.md).
 
-Policy/case reads use the request pool; hold, preview and overview reads use the
-explicit worker pool, matching Go's RLS authority. Hold browsing adds a separate
-best-effort core audit. Preview calls the existing purge reducer with dry-run
-true and never destroys content. JSON keeps Go struct/map order, HTML escaping,
-raw JSONB order and timestamp shapes.
+Policy and case reads use the request pool. Hold, preview and overview reads
+use the explicit worker pool. Listing holds adds a separate best-effort
+core audit. Preview calls the existing purge reducer with dry-run enabled
+and preserves all content. JSON commands require one complete UTF-8 object
+within 1 MiB. Use exact field names. Duplicate or unknown keys, null list
+elements, invalid scalar types and trailing input fail before mutation.
 
-Policy create/update/delete call `rust_compliance_chat_policy` on the request
-credential. The worker-owned DEFINER function performs Go's organization-wide
-exposure read, fences the authenticated manage grant in each mutation, and
-contains core audit failures in a savepoint. Preserve the seven-day re-arm and
-`confirm=DESTROY`; updating a pending (`effective_at > now()`) policy includes
-the target policy in its pre-update baseline so no-op updates keep
-`moreDestructive = false` and do not restart its grace window (#220). No state
-bump or notification is added. SQL seam: `sql/tests/rust_compliance_chat.pg`.
-Grace cases preserve deadline change bits and remaining grace hours before
-normalizing timestamps, so an omitted or unnecessary re-arm remains observable.
+### Policy exposure and case holds
 
-Case-bound holds call `rust_compliance_chat_command`, which invokes the canonical
-set/release reducer with the authenticated manage-grant predicate and then attempts
-Go's best-effort global audit. Mandatory channel-chain errors roll everything back.
-Custodian placement checks `admin_can_reach`; channel placement remains org-wide.
-Release keeps Go's empty-reason and closed-case allowances, repeat refusal, and
-last-coverage audit rule. The 14 placement and 12 release HTTP/effect recordings
-observe all hold/coverage rows and independently verify the chain before masking
-its digests. SQL seam: `sql/tests/rust_compliance_chat_holds.pg`.
+Create, update and delete call `rust_compliance_chat_policy` with the request
+credential. The worker-owned definer function reads organization-wide
+exposure, checks the authenticated manage grant in each mutation and isolates
+core audit failures in a savepoint. The client consumes the typed 409 JSON
+object with `code: "exposure"` and `exposedChannels`. An explicit
+`confirm=DESTROY` permits the protected action. A more destructive change
+re-arms a seven-day grace window. The pre-update baseline includes the
+target when its `effective_at` is still pending. Repeating an unchanged
+update preserves the deadline and returns `moreDestructive=false` (#220).
+The policy mutation emits no mailbox state bump or notification.
+See `sql/tests/rust_compliance_chat.pg`.
 
-Chat search and channel read require the separate `chat.ediscovery` grant, never
-manage alone. The oversight wrapper calls canonical `chat_ediscovery_search/read`
-and best-effort core audit in one request-owned transaction on the explicit worker
-credential. Persisted search/read actors come only from auth; DTOs build an
-allowlisted query. Go's Han property comes from `setjoin_contracts::han`. Raw JSONB
-field order and arbitrarily large numeric tokens survive response compaction.
-Date validation uses shared `setjoin_contracts::go_time::parse_rfc3339` (`GoTime` preserving
-±24:00..±24:60 UTC offsets across all callers, #220) while sending the
-unchanged bound to PostgreSQL.
-The matcher decodes resource segments and preserves Go StripPrefix's encoded-API
-mount404. The HTTP corpus covers cursors/limits, nonmembers, SOD, decoded paths,
-canonical/optional audit faults and the1001-digit stored-payload regression.
+Case-bound holds use `rust_compliance_chat_command`. The authenticated manage
+grant gates the canonical set or release reducer. A mandatory channel-chain
+error rolls back the change. The global audit is best effort.
+Custodian placement checks `admin_can_reach`. A global grant can create a
+hold with no current channel coverage, including the zero-custodian fixture.
+Channel placement is organization-wide. Release permits an empty reason and
+a closed case, refuses a repeated release and audits the end of coverage
+when the last applicable hold ends. See `sql/tests/rust_compliance_chat_holds.pg`.
 
-Chat ZIP export first commits the live `chat.ediscovery`-gated canonical
-`chat_ediscovery_export_begin` and best-effort core audit through the oversight
-reducer. `chat_export::Snapshot` then owns one worker-credential REPEATABLE READ
-READ ONLY connection; counts, content and manifest provenance share that
-snapshot. Row streams are bounded and cancellation drops the connection. ZIP
-peripheral output starts only after a known committed command outcome; Unknown
-returns the operation handle without object reads or success bytes.
+### Content and evidence
 
-Qualification is173 ordinary Go recordings plus13 per-route status mutants,
-16 real COMMIT cuts with authenticated receipt resolution, both switches and
-shared-auth deferral byte preservation. All13 chat inventory routes are ON;
-the retention/audit slice (#290) is also ON in the integrated family.
-ZIP records independently verify CRC/content SHA and committed chain pins;
-normalization and HEAD alias coverage are specified in the corpus CASES.md.
-SQL seams cover policy9 and oversight24 assertions, including content grant
-revocation and zero actors. No worker ownership changes in this slice.
+Chat search and channel reads require `chat.ediscovery`. The oversight command
+calls the canonical search or read reducer and attempts a core audit in one
+request-owned transaction on the explicit worker credential. Auth supplies the
+actor. The typed command selects the query fields. Han search uses
+`setjoin_contracts::han`. JSON compaction preserves large numeric tokens,
+including the 1,001-digit stored payload in the HTTP tests. Time bounds must
+pass `setjoin_contracts::rfc3339` before the adapter sends them to PostgreSQL.
+A malformed offset such as `+24:00` is invalid. Use a literal API mount.
+
+ZIP export commits `chat_ediscovery_export_begin` through the oversight reducer
+with a live content grant and best-effort core audit. Only a known commit can
+start the download. One worker-owned, read-only repeatable-read snapshot binds
+counts, JSON Lines, attachment references, provenance and manifest chain pins.
+Federation coverage follows V140. An empty array means no known gaps. Each
+entry needs a valid `parkedAt` and a reason of `backpressure`, `removed` or
+`revoked`. An open gap omits `resumedAt`. Reject malformed histories before
+completing the manifest.
+The HTTP adapter waits for the ZIP writer and snapshot close as well as EOF.
+An error in any of them fails the transfer.
+
+Both ZIP and MBOX buffer the first 2 KiB. A producer error before the headers
+returns a 500 problem response. After the first flush it terminates the HTTP
+body with a transport error. Cancellation drops pending work. HEAD drains
+the same producer and advertises a length only for small complete outputs.
+The tests independently open ZIP archives, verify CRCs, member order, message
+and attachment hashes, and compare the manifest with the committed chains.
 
 ## Retention and audit (#290)
 
-`retention.rs` and gateway `retention_audit.rs` own the second slice, including
-`/admin/content-search/*`. Qualification lives in
-`tests/conformance/retention-audit/CASES.md` and `tests/retention_audit_recorded.rs`.
-Policy reads decode nullable `description` as `Option<String>` and omit empty
-strings (#219). Creation and updates both accept `delete`, `archive`, and `hold`
-(#219). A null patch field is ignored, including retainDays.
-Verified live authority supplies the domain predicate; global admins may target
-any domain, and domain admins see global policies but cannot mutate them.
-The three `rust_compliance_retention_*` reducers commit Go's returning-row audit
-and policy change together. Update locks the scoped pre-image; mutation repeats
-the ownership predicate. Audit failure rolls the change back. Scoped creation
-uses the authenticated domain, never the requested identity. No extra JMAP state,
-journal or notification is added.
+`src/retention.rs`, `src/audit.rs`, `src/content.rs` and the
+`retention_audit.rs` HTTP adapter own the
+[14 retention, audit and content routes](../../../tests/conformance/retention-audit/CASES.md).
+Policy and configuration commands accept a complete, exact-key JSON object
+within 1 MiB. Content search and purge have a 64 KiB limit. Reject unknown
+or duplicate fields, invalid list elements and extra documents.
 
-Log retention get/set/prune uses the Mail console, compliance.write, and
-org-wide-only gates: domain-scoped principals are rejected with an audited 403
-`console.denied` (#219). Missing, non-integer or non-positive settings read as
-null. Setting replaces all four values, treating omitted/null/non-positive values
-as zero. The four ordered upserts run in `rust_compliance_log_retention_set`;
-table triggers publish four `config_changed` events in that transaction. Prune
-calls `prune_log_tables` through `rust_compliance_log_prune`, preserving WORM
-audit-table exclusion and propagating DB errors as 500 (#219).
+### Retention policies and logs
+
+Retention reads omit empty or null descriptions. Creation and updates accept
+`delete`, `archive` and `hold` (#219). A null patch field leaves the stored
+value unchanged, including `retainDays`. Global admins may target any domain.
+Domain admins can read global policies and can change only their own.
+Scoped creation takes its domain from authenticated authority.
+The three `rust_compliance_retention_*` reducers commit the returning-row audit
+and policy change together. Update locks the scoped pre-image and repeats the
+ownership predicate. Audit failure rolls back the change. These writes add
+no JMAP state change, journal entry or notification.
+
+Log retention get, set and prune require the Mail console, `compliance.write`
+and global authority. A domain-scoped principal receives an audited 403
+`console.denied` (#219). Absent, non-integer or nonpositive settings read as
+null. A database query or column decoding failure fails the complete read.
+Setting replaces all four values. Omitted, null and nonpositive values become
+zero. The ordered upserts in `rust_compliance_log_retention_set` publish four
+`config_changed` events in that transaction. Prune calls `prune_log_tables`
+through `rust_compliance_log_prune`, honors the WORM audit-table exclusion and
+reports database errors as 500.
 
 ### Global audit console
 
-`audit.rs` owns list, CSV, chain verification and audit policy. Reads require
-`audit.read`; CSV and policy writes require `audit.export`. Domain-scoped principals are refused by the central global-only permission
-guard, with a distinct audited reason before handler execution. Policy PUT applies the live header reason
-gate before decoding, always requires its body reason, records the verified actor,
-and commits audit atomically in `rust_compliance_audit_policy_set` (#437).
-Missing header denials commit their own best-effort sensitive-action audit.
+Reads require `audit.read`. CSV and policy writes require `audit.export`.
+The global permission guard rejects domain-scoped principals with an audited
+reason before handler execution. Policy PUT checks the live reason-header
+requirement before decoding and always requires its body reason. Failure to
+read or decode the reason policy returns 500. A missing required header
+produces a separate best-effort sensitive-action audit.
+`rust_compliance_audit_policy_set` records the verified actor and commits the
+policy change and audit atomically. Audit failure aborts the change (#437).
 
-List preserves Go struct order, omitted fields, raw JSON image key order and
-nullable empty lists; invalid UTF-8 query encoding or malformed `user_id` return
-400 (#219). CSV uses the foundation Go format, renders nullable `target_type` as
-an empty string instead of truncating on scan error (#219), and preserves formula
-escaping and multiline output. Chain verification calls the existing verifier
-through a scoped read so trusted audit keys apply; the gateway parses optional
-ID bounds exactly as Go does.
+List preserves optional response fields and nullable empty lists. Invalid
+UTF-8 query encoding or malformed `user_id` returns 400 (#219). CSV uses the
+foundation formatter, renders null `target_type` as an empty string and
+preserves formula escaping and multiline output. Chain verification uses
+the existing verifier through a scoped read with trusted audit keys.
 
 ### Content search and purge
 
-`content.rs` uses the explicit worker credential after compliance.write and an
-org-wide-only gate. Legacy FTS/from/date/mailbox filters and the KQL compiler
-support `fromAddr`-only searches (omitting FTS when keywords are empty), return
-400 on invalid dates/query data and unclosed/trailing KQL, and emit valid negated
-KQL SQL (#218, #219). Arguments remain bound text-array values, including
-integer-exact mailbox IDs. The 64 KiB body cap, first JSON value, folded keys
-and null slice elements match Go. A NUL-bearing KQL request is a local 400 (#436).
+`src/content.rs` uses the explicit worker credential after global
+`compliance.write` admission. The full-text, sender, date, mailbox and KQL
+filters accept sender-only searches without a text clause. Invalid dates,
+NUL input, unclosed quotes and trailing operators return 400 (#218, #219,
+#436). Bound text-array values preserve exact signed mailbox IDs.
 
-Purge calls `content_purge_messages` through the foundation receipt transaction.
-Actor ID/email come from the verified token. It preserves held messages/mailboxes,
-duplicate/missing counts, audit and rollback on any non-hold error, emits JMAP
-`destroyed` journal rows, bumps `mailboxes.jmap_email_state`, and pushes
-`tag:<mailbox>` `state_change` notifications (Wave 2.7 #554). Reason minimum
-length counts Unicode characters (`chars().count() < 10`), not UTF-8 bytes (#219).
-Case/ownership IDs supplied in the body never select actor authority.
+Purge calls `content_purge_messages` in the foundation receipt transaction.
+The verified token supplies actor ID and email. The reason requires at least
+ten Unicode characters. Purge checks per-message hold state, which includes
+holds stamped at delivery. Changing only a mailbox flag later does not
+retroactively stamp existing messages. The reducer accounts for duplicate,
+missing and held IDs and rolls back on non-hold errors. Successful deletion
+adds `destroyed` journal rows, advances `mailboxes.jmap_email_state` and sends
+`tag:<mailbox>` state changes (#554). See `sql/tests/rust_retention_audit.pg`.
 
-### Retention/audit qualification
+## Verification
 
-All 14 second-slice entries are bundled ON. Native replay requires those exact
-bundled decisions and no Go upstream; every local case checks F04 proxy count zero.
-The corpus is 150 immutable Go observations (149 catalog cases plus a redundant
-empty-GET smoke case), with row projections derived only from those observations.
-Qualification has 14 route status mutants, four database/authority effect mutants,
-14 before/after COMMIT cuts, both 14-route kill switches and original-byte NUL
-forwarding. No behavior divergence is accepted. SQL ownership/rollback seam:
-`sql/tests/rust_retention_audit.pg` (20 checks).
-
-Security (#437, owner-approved 2026-11-05): `rust_compliance_audit_policy_set` writes its audit row in the same transaction; an audit failure aborts the policy change (Go swallowed it). Mutant `sql:audit-policy-swallows-failure`.
+Run `suite_chat` against disposable PostgreSQL databases. The `ediscovery`,
+`retention_audit` and `chat_compliance` modules check complete replies, scoped
+state, actor-bound audits, notifications, receipts and local object requests.
+Cases with lost COMMIT acknowledgements resolve the operation under the same
+principal, compare the committed or rolled-back state and send a distinct
+operation over a fresh connection. Never replay an uncertain write.

@@ -1,67 +1,42 @@
 # F04 eDiscovery (#289)
 
-Frozen Go source `1d9d2b58caa0c73bac2eba9331414c8bf411b1e8`, covered Go 1.26.6
-binary; handlers unchanged at integration base `61fde0967`. No frozen Go code is
-changed by this ticket. All 174 cases (167 registered-route cases and seven HEAD cases) record actual
-HTTP plus committed effects.
+The [eDiscovery tests](../../../bins/setjoind/tests/ediscovery/mod.rs) send
+real HTTP requests to a local Setjoin host. Use a disposable PostgreSQL schema
+with owner, app, direct and worker connections configured as described in
+[the verification guide](../../../../docs/guides/VERIFICATION_COMMANDS.md).
+From `server/`, run the group with the database test wrapper.
 
-| Routes | Observable coverage |
+```sh
+REQUIRE_DB=1 cargo nextest run --locked --profile lane -p setjoind --test suite_chat ediscovery::
+```
+
+Run `sql/tests/rust_compliance.pg` for reducer checks. The `suite_chat` test
+`compliance_routes::every_f04_route_has_exactly_one_owner` compares the
+compiled edge registrations with the 39 public HTTP fixture routes.
+Twelve routes belong to eDiscovery.
+
+| Surface | Public checks |
 | --- | --- |
-| Cases list/detail | Success, domain-scoped denial, invalid/ignored query, missing, NULL description, large chunked JSON, search count/order |
-| Case create/update/delete | Verified actor, spoofed identity, malformed/folded/null/trailing JSON, empty/clear fields, closed cases, repeats, associated searches |
-| Close/associate | Reason/audit, repeat, closed/missing, association/FK rejection, best-effort audit fault |
-| Hold/release | Changed flags, duplicates, null/empty/foreign IDs, repeat, swallowed UPDATE/audit faults; no added JMAP state/notify |
-| Search start | Legacy keyword/from/date/mailbox filters; KQL Boolean/group/field/date/bounds/quote quirks; async complete/failed state and persisted bindings |
-| Search read | Persisted results only, unbound/pending/zero/missing fields, mailbox float conversion, stored KQL validation |
-| Export | Active case/completed bound IDs, mandatory audit failure, original-ID digest/count, duplicates/nonnumeric IDs, PST 501, raw/binary/large/missing object bytes, independent SigV4 verification |
+| Case list and detail | Domain-scoped denial, invalid or ignored query, missing case, nullable description, large JSON, search counts, ordering and HEAD |
+| Create, update and delete | Verified actor, extra identity field, malformed or ambiguous JSON, empty and cleared fields, closed cases, repeats and associated searches |
+| Close and associate | Reason, mandatory audit, repeat, closed or missing case, search association and foreign key rejection |
+| Hold and release | Changed flags, duplicate, empty, null and missing IDs, repeated requests, update and audit rollback, unchanged JMAP state and notifications |
+| Search start | Keyword, sender, date and mailbox filters, Boolean KQL, grouping, negation, depth, length, quotes, NUL and trailing operators, final asynchronous status and result bindings |
+| Search read | Completed, bound results only, nullable fields and results, invalid stored KQL and exact signed 64-bit mailbox IDs |
+| Export | Active case, completed coverage, audit failure, canonical ID digest and count, duplicates, malformed IDs, PST 501, raw, binary, large and missing objects, GET and HEAD |
 
-Cross-tenant means Go's organization-wide admin boundary: domain-scoped admins
-receive audited 403 before the target is touched. Global admins are allowed to
-operate across creators/mailboxes; adding a creator restriction would break parity.
-Some invalid inputs deliberately return success because frozen Go ignores them.
+The tests check each request, including the first request of a repeat and the
+GET paired with a HEAD. They compare scoped database rows before and after,
+verify the audit chain, inspect operation receipts and listen for notifications.
+A domain-scoped principal gets an audited 403 before dispatch. Eight tests
+interrupt COMMIT before delivery or after acknowledgement and resolve the
+returned handle through the caller's scoped lookup, then issue a distinct
+operation on a fresh connection. A 503 for export leaves storage untouched.
 
-Native replay (no Go binary/upstream):
-```
-REQUIRE_DB=1 cargo test --locked -p setjoind --test suite_chat -- compliance_recorded:: --test-threads=1 --nocapture
-```
-Use the assigned disposable schema and owner/app/direct DSNs. `REQUIRE_DB=1`
-makes missing DB fatal. SQL seam: `pg_prove ... sql/tests/rust_compliance.pg`.
-
-Recording uses `GOFREE_RECORD_GO_BINARY`, `GOFREE_GO_SOURCE` and
-`GOFREE_RESOURCE_LEDGER`, with the CI image and named `gofree-compl1` containers.
-Set `GOFREE_GO_COVERAGE_DIR` for the covered binary. Recording creates each file
-exclusively. `GOFREE_VERIFY_GO=1` compares live Go without writing. Run ordinary
-case selectors when recording/verifying; mutants, COMMIT faults and switch proofs
-are Rust-only qualifications and must never be Go-recorded. Run the entire target
-for native qualification. `catalog.py` derives immutable row projections from Go
-observations and appends this slice's catalog entries; it never manufactures
-expected responses or effects from Rust.
-
-Volatile normalization checks syntax before replacing timestamps, request filename,
-fixture IDs and audit digests. Raw MBOX bytes are retained (base64 for binary),
-including literal SHA-256 digests for constant-ID and invalid UTF-8 ID cases. Query masking only touches
-the `ids` parameter. Successful/failed background jobs settle before observation.
-Row projections keep exactly the Go HTTP recording's effects.
-
-The 15 planted mutants change the running adapter/DB boundary and use the normal
-comparator: each route's status, a suppressed audit INSERT, an extra mailbox state
-bump and a PostgreSQL Parse rewrite removing the domain scope projection. Eight
-wire faults cut actual COMMIT before delivery/after acknowledgement, verify 503
-and X-Operation-ID, resolve the receipt and compare durable whole effects without
-replaying a mutation. No-notify is inapplicable: all recorded notification lists
-are empty, including observed admin and tag channels.
-
-Native WORM hold/release (#289): when `WORM_MODE` is non-empty, `apply_legal_hold` executes
-`PUT ?legal-hold` (`ON`/`OFF`) via `S3Store::legal_hold_with_retries` when `WORM_LEGAL_HOLD_ENABLED`
-is enabled (or counts attached blobs as a no-op when disabled), keeping Go out of the path. A NUL
-KQL (Go's parser hung) is a local 400, #436. No reviewed behavior divergence is accepted
-(`divergences.json` is empty).
-
-Coverage: the catalog lists the adapter and family handlers, KQL/search/export
-modules and the shared S3 transport used by this slice. Integration runs Rust
-line/region coverage with the adequacy gate; the implementer was explicitly
-instructed not to run its hours-long execute/coverage modes. The reused Go
-recorder binary's profiles cover `cmd/mailserverd` only, so they do **not** prove
-F04 Go handler coverage (the existing T3 recorder limitation). All 164 original
-ordinary recordings were separately verified against live Go without rewriting;
-the seven HEAD and three query-byte cases were captured directly from Go too.
+The signed object peer verifies requests against the fixture bytes. The MBOX
+check reconstructs custody headers and message content from case, message and
+object inputs. An early object failure returns a 500 problem. A later failure,
+injected after the HTTP client has received over 2 KiB, must interrupt the body.
+WORM checks include timeout, slowdown, two region changes,
+terminal denial, release and disabled upload. The local authentication probe
+receives no traffic for any of the twelve application routes.

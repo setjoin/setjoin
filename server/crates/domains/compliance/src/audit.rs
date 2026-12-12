@@ -20,17 +20,16 @@ pub async fn policy(
     )))
 }
 
-pub async fn reason_required(factory: &TxFactory, admin: &AdminPermissionProof) -> bool {
-    factory
+pub async fn reason_required(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+) -> Result<bool, StatementFailure> {
+    let rows = factory
         .run_admin_read_contract(admin, &sql::AUDIT_REASON_REQUIRED, &[])
-        .await
-        .ok()
-        .and_then(|rows| {
-            rows.first()
-                .and_then(|r| r.try_get::<_, Option<Vec<String>>>(0).ok())
-                .flatten()
-        })
-        .is_some_and(|areas| areas.iter().any(|s| s == "audit"))
+        .await?;
+    let row = rows.first().ok_or_else(invalid)?;
+    let areas: Option<Vec<String>> = row.try_get(0).map_err(|_| invalid())?;
+    Ok(areas.is_some_and(|areas| areas.iter().any(|area| area == "audit")))
 }
 
 pub async fn missing_reason(
@@ -106,7 +105,7 @@ pub fn policy_body(level: &str, areas: &[String]) -> String {
 }
 
 /// PostgreSQL jsonb text is valid JSON. Compact outside strings while retaining
-/// its key order, as Go's json.RawMessage encoder does.
+/// numeric precision and key order.
 fn compact(raw: &str) -> String {
     let (mut quoted, mut escape) = (false, false);
     let mut out = String::new();
@@ -251,7 +250,10 @@ pub async fn csv(
             let ip: String = row.try_get(3).ok()?;
             let action: String = row.try_get(4).ok()?;
             // Treat SQL NULL target_type as empty string so CSV export never truncates (#219).
-            let target: String = row.try_get::<_, Option<String>>(5).ok()?.unwrap_or_default();
+            let target: String = row
+                .try_get::<_, Option<String>>(5)
+                .ok()?
+                .unwrap_or_default();
             let target_id: Option<i64> = row.try_get(6).ok()?;
             let notes: String = row.try_get(7).ok()?;
             Some([

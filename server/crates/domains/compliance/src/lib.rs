@@ -24,8 +24,7 @@ use sha2::{Digest as _, Sha256};
 
 pub const FAMILY: &str = "F04";
 
-/// Go's `admin.ConsoleScopes[ConsoleMail]`, in registration order
-/// (`requireMailPerm`, any-of).
+/// Any one of these permissions admits the Mail console.
 pub const MAIL_CONSOLE: [&str; 5] = [
     "domains.read",
     "queue.read",
@@ -72,7 +71,7 @@ pub(crate) fn command(name: &'static str) -> ReceiptCommand {
     }
 }
 
-/// Go writes the same durable console-denial audit row, best effort.
+/// Write a best-effort audit for denied console access.
 pub async fn console_denied(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -418,24 +417,19 @@ pub async fn get_search(
             search += &format!(",\"{key}\":{}", quote(&value));
         }
     }
-    let query: serde_json::Value = serde_json::from_str(&query).map_err(|_| invalid())?;
-    let ids = query["mailboxIds"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_f64())
-        .map(|f| {
-            if f >= i64::MAX as f64 || f < i64::MIN as f64 {
-                i64::MIN
-            } else {
-                f as i64
-            }
-        })
-        .collect::<Vec<_>>();
+    // Read the optional list directly as integers. A malformed stored ID
+    // invalidates the search projection before any result rows are emitted.
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct StoredQuery {
+        mailbox_ids: Option<Vec<i64>>,
+    }
+    let stored: StoredQuery = serde_json::from_str(&query).map_err(|_| invalid())?;
+    let ids = stored.mailbox_ids.unwrap_or_default();
     if !ids.is_empty() {
         search += &format!(
             ",\"mailboxIds\":{}",
-            serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into())
+            serde_json::to_string(&ids).map_err(|_| invalid())?
         );
     }
     if let Some(case) = case {

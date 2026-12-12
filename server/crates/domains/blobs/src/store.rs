@@ -476,8 +476,9 @@ impl S3Store {
         }
         Ok(response.to_vec())
     }
-    /// Cached unfurl assets use a fresh object GET, never the mail download
-    /// cache or ServeContent/range behavior. Go's fetch path bounds images.
+    /// Chat uses a fresh GET for every preview, including HEAD. Return bytes
+    /// only when the complete object has arrived, so a read failure can
+    /// still become an HTTP problem before the response headers are sent.
     pub async fn unfurl_image(&self, key: &str) -> Result<Vec<u8>, String> {
         let bucket = self.bucket().await?;
         use futures_util::StreamExt;
@@ -490,12 +491,9 @@ impl S3Store {
         }
         let mut copied = Vec::new();
         while let Some(chunk) = response.bytes.next().await {
-            match chunk {
-                Ok(bytes) => copied.extend_from_slice(&bytes),
-                Err(_) => break,
-            }
+            let bytes = chunk.map_err(|e| e.to_string())?;
+            copied.extend_from_slice(&bytes);
         }
-        // Go ignores io.Copy's error after forwarding its successfully read prefix.
         Ok(copied)
     }
 
