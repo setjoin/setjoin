@@ -4714,7 +4714,7 @@ const en: Record<string, string> = {
   "rules.applyRunning": "Applying…",
   "rules.applyProgress": "Processed {count} / {total} messages",
   "rules.applyQueued": "Queued — applying this rule to existing mail…",
-  "rules.applyDone": "Applied to {count} message(s).",
+  "rules.applyDone": "Checked {count, plural, one{# message} other{# messages}}.",
   "rules.applyTruncated": " Reached the 5,000-message limit.",
   "rules.applyStillRunning": "The sweep is still running.",
   "rules.applyFailed": "Could not apply the rule to existing mail.",

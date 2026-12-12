@@ -79,7 +79,7 @@ describe('/settings/rules', () => {
 
 		api.getApplyStatus.mockResolvedValue({ status: 'done', processed: 405, totalEstimate: 405 });
 		await vi.advanceTimersByTimeAsync(2_500);
-		expect(screen.getByRole('status')).toHaveTextContent('Applied to 405 message(s).');
+		expect(screen.getByRole('status')).toHaveTextContent('Checked 405 messages.');
 		const calls = api.getApplyStatus.mock.calls.length;
 		await vi.advanceTimersByTimeAsync(10_000);
 		expect(api.getApplyStatus).toHaveBeenCalledTimes(calls);
@@ -120,7 +120,7 @@ describe('/settings/rules', () => {
 		}, expect.any(AbortSignal));
 		await fireEvent.click(apply);
 		expect(api.applyRuleRetro).toHaveBeenCalledWith(7, '90d', expect.any(AbortSignal));
-		expect(await screen.findByText('Applied to 2 message(s).')).toBeVisible();
+		expect(await screen.findByText('Checked 2 messages.')).toBeVisible();
 		expect(api.updateRule).not.toHaveBeenCalled();
 	});
 

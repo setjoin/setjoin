@@ -4866,7 +4866,7 @@ const de: Record<string, string> = {
   "rules.applyProgress": "{count} / {total} E-Mails verarbeitet",
   "rules.applyQueued":
     "In Warteschlange — Regel wird auf vorhandene E-Mails angewendet…",
-  "rules.applyDone": "Auf {count} Nachricht(en) angewendet.",
+  "rules.applyDone": "{count, plural, one{# Nachricht} other{# Nachrichten}} geprüft.",
   "rules.applyTruncated": " Das Limit von 5.000 E-Mails wurde erreicht.",
   "rules.applyStillRunning": "Die Regel wird noch angewendet.",
   "rules.applyFailed":

@@ -71,7 +71,8 @@ alice/bob/admin (+ terms/risky/device for CA specs and `e2e-w0`..`e2e-w3` for `u
 `rule-replay.spec.ts` uses `@user-parallel` and two messages delivered to
 the current worker. A real Email/set flags one message. The journey checks
 advisory saves, keyboard narrowing, reopening, the sweep preview and a
-completed job with only the ordinary message archived. Delete the rule by
+completed job with only the ordinary message archived. The UI reports the
+worker's inspected count, including the protected message. Delete the rule by
 its acknowledged ID and remove both messages through the JMAP Trash and
 destroy steps.
 

@@ -120,12 +120,16 @@ test.describe('Personal rule preview @user-parallel', () => {
 			const queued = await enqueue;
 			expect(queued.status()).toBe(202);
 			const { actionId } = await queued.json() as { actionId: string };
+			let processed = 0;
 			await expect.poll(async () => {
 				const status = await page.request.get(`${rules}/apply/${actionId}`);
 				expect(status.status()).toBe(200);
-				return (await status.json() as { status: string }).status;
+				const progress = await status.json() as { status: string; processed?: number };
+				processed = progress.processed ?? 0;
+				return progress.status;
 			}, { timeout: 30_000 }).toBe('done');
-			await expect(row.getByRole('status')).toContainText('Applied to', { timeout: 10_000 });
+			expect(processed).toBeGreaterThanOrEqual(ids.length);
+			await expect(row.getByRole('status')).toContainText(`Checked ${processed} messages.`, { timeout: 10_000 });
 			expect(psql(`SELECT m.id FROM messages m JOIN message_tags mt
 				ON mt.message_id=m.id AND mt.received_at=m.received_at
 				WHERE m.mailbox_id=${mailbox} AND m.id IN (${ids.join(',')})
