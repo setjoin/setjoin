@@ -3,6 +3,8 @@ set -euo pipefail
 source "$(dirname "$0")/refresh-fixture.sh"
 cat >> "$C/config.env" <<'EOF'
 SMTP_INBOUND_ADDR=:9025
+JWT_LINK_PROTECT_TOKEN_VERSION=2
+JWT_LINK_PROTECT_TOKEN_PREVIOUS_SECRET=previous-fixture
 SMTP_SUBMISSION_ADDR=:9587
 UPDATER_DSN=must-not-reach
 JWT_PRIVATE_KEY=must-not-reach
@@ -25,11 +27,32 @@ if grep -Eq 'OWNER|UPDATER|JWT_PRIVATE_KEY|JWT_SECRET|must-not-reach|fixture-jwt
 grep -Eqx 'SMTP_LINK_PROTECT_KEY=[0-9a-f]{64}' "$C/smtp.env"
 [ "$(stat -c %a "$C/smtp.env")" = 640 ]
 printf 'SMTP_INBOUND_ADDR=\nSMTP_SUBMISSION_ADDR=\n' >> "$C/config.env"
-touch "$S/setjoin-smtp.socket.active"
+grep -Fxq 'JWT_LINK_PROTECT_TOKEN_VERSION=2' "$C/setjoind-auth.env"
+grep -Fxq 'JWT_LINK_PROTECT_TOKEN_PREVIOUS_SECRET=previous-fixture' "$C/setjoind-auth.env"
+grep -Fxq 'SMTP_LINK_PROTECT_VERSION=2' "$C/smtp.env"
+if grep -Fq 'previous-fixture' "$C/smtp.env"; then exit 1; fi
+# An active server brings up every Wanted socket at startup. Refuse a
+# partial set before publication, since rollback cannot recreate it.
+rm -f "$S/setjoin-submission.socket.active"
+snapshot > "$FX/prior"
+: > "$A"
+refuse refresh-setjoind-env
+grep -Fq 'inactive setjoin-submission.socket' "$FX/out"
+expect_prior
+if grep -E '^(stop|disable|start|enable) ' "$A"; then exit 1; fi
+touch "$S/setjoin-submission.socket.active"
+snapshot > "$FX/prior"
+: > "$A"
 refresh
+first_http=$(grep -nFx 'stop setjoind.socket' "$A" | head -1 | cut -d: -f1)
+for kind in smtp submission; do
+  test "$(grep -nFx "stop setjoin-$kind.socket" "$A" | head -1 | cut -d: -f1)" -lt "$first_http"
+done
 [ ! -s "$C/smtp.env" ]
 for kind in smtp submission; do
   [ ! -e "$S/setjoin-$kind.socket.active" ] && [ ! -e "$S/setjoin-$kind.socket.enabled" ]
   [ ! -e "$U/setjoin-$kind.socket" ]
 done
+operator rollback
+expect_prior
 echo 'Unified SMTP refresh, disabled listeners and failed readiness rollback: PASS'

@@ -8,6 +8,30 @@ grep -Fx 'GET http://127.0.0.1:18090/.well-known/jwks.json' "$A"
 grep -Fx 'preflight' "$A"
 [ "$(stat -c %a "$C/setjoind-auth.env")" = 600 ]
 if grep -Eq 'OWNER_DSN|fixture/owner' "$C"/{setjoind,setjoind-auth,storage,smtp,tls,federation}.env; then exit 1; fi
+# A missing marker, added marker, altered mode or changed enablement
+# invalidates the complete receipt before any controller state changes.
+receipt="$I/.refresh-previous"
+mv "$receipt/setjoind.socket.active" "$FX/hold"
+refuse rollback
+mv "$FX/hold" "$receipt/setjoind.socket.active"
+touch "$receipt/setjoin-smtp.socket.active"
+refuse rollback
+rm "$receipt/setjoin-smtp.socket.active"
+echo enabled-runtime >"$receipt/setjoind.socket.enabled"
+refuse rollback
+echo enabled >"$receipt/setjoind.socket.enabled"
+chmod 0644 "$receipt/config/setjoind-auth.env"
+refuse rollback
+chmod 0600 "$receipt/config/setjoind-auth.env"
+# Retain the receipt when the service manager reports success without applying the change.
+IGNORE_AT='enable setjoind.socket' refuse rollback
+[ -d "$I/.refresh-pending" ]
+IGNORE_AT='start setjoind.service' refuse recover
+[ -d "$I/.refresh-pending" ]
+operator recover
+expect_prior
+refresh
+rm "$S/setjoind.service.enabled"
 operator rollback
 expect_prior
 

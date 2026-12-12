@@ -96,12 +96,16 @@ Treat data recovery as a separate operation with an explicit loss window.
 
 ## Refresh installed settings
 
-After editing approved configuration, render the projected environments and
-socket units with the installed controller. It records the prior state, restarts
-the service and checks readiness.
+From the root of the extracted release matching the installed version,
+run the upgrade helper after editing the approved configuration. Keep the
+helper with its templates and unit catalog. It records the prior configuration
+and socket state, restarts the service and checks readiness. If the service
+is active with any configured listener stopped, start that listener or stop
+the service before refreshing. A restart would activate all configured sockets.
+Use the same extracted release for the recovery commands below.
 
 ```bash
-sudo /opt/setjoin/deploy/scripts/upgrade.sh refresh-setjoind-env
+sudo ./deploy/scripts/upgrade.sh refresh-setjoind-env
 ```
 
 Use `upgrade.sh recover` to finish recovery from an interrupted refresh. Use
@@ -150,10 +154,10 @@ Preserve evidence first. Follow the release's manifest-verified
 evidence before deciding whether to activate the complete previous release.
 
 ```bash
-sudo /opt/setjoin/deploy/scripts/upgrade.sh status
-sudo /opt/setjoin/deploy/scripts/upgrade.sh evidence \
+sudo ./deploy/scripts/upgrade.sh status
+sudo ./deploy/scripts/upgrade.sh evidence \
   --reason "capture evidence before recovery"
-sudo /opt/setjoin/deploy/scripts/upgrade.sh activate-previous \
+sudo ./deploy/scripts/upgrade.sh activate-previous \
   --reason "new release failed readiness"
 ```
 
