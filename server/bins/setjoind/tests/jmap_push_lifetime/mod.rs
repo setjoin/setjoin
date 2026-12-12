@@ -165,7 +165,7 @@ pub async fn run(case: &str) -> Result<(), BoxError> {
         let response=match tokio_tungstenite::connect_async(request).await {
             Err(tokio_tungstenite::tungstenite::Error::Http(response))=>{
                 let body=response.body().clone().unwrap_or_default();
-                common::problem_bytes::check_if_problem(response.headers().get("content-type").and_then(|v|v.to_str().ok()),&body);
+                common::problem_bytes::check_if_problem(response.status().as_u16(),response.headers().get("content-type").and_then(|v|v.to_str().ok()),&body);
                 let headers:std::collections::BTreeMap<_,_>=response.headers().iter().filter(|(k,_)|!matches!(k.as_str(),"date"|"content-length"|"x-request-id"|"connection")).map(|(k,v)|(k.to_string(),v.to_str().unwrap().to_owned())).collect();
                 json!({"status":response.status().as_u16(),"headers":headers,"body":String::from_utf8(body)?})
             }

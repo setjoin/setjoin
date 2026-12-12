@@ -58,6 +58,12 @@ A stored request and its cancellation each enqueue once for the attendee.
 
 ## HTTP and worker contracts
 
+[Admin user cases](tests/admin_identity.rs) exercise the live host and PostgreSQL.
+They check every response against request-specific expectations and verify
+all scoped rows, audit and alerts after each attempt, including repeats.
+[Problem Details checks](tests/common/problem_bytes.rs) compare HTTP status
+and the Edge schema, validate unique fields and allow the JMAP projection.
+
 [Calendar](../../crates/domains/calendar/DOX.md),
 [Mail Security](../../crates/domains/mail-security/DOX.md) and
 [Platform](../../crates/domains/platform/DOX.md) own their HTTP handlers,

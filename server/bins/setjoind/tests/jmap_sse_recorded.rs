@@ -300,7 +300,7 @@ async fn run_inner(case: &str, mutant: bool) -> Result<(), BoxError> {
             };
             body=body.replace(&format!("\"{}\"",account.mailbox),"\"<mailbox>\"");
             if rows(&owner,&account,&foreign).await?!=before {return Err("SSE changed persisted mailbox/user/message/tag/journal/audit/receipt rows".into())}
-            common::problem_bytes::check_if_problem(headers.get("content-type").map(String::as_str),body.as_bytes());
+            common::problem_bytes::check_if_problem(status,headers.get("content-type").map(String::as_str),body.as_bytes());
             if !recording {
                 let response=common::send(address,Request::builder().uri(format!("http://{address}/_gateway/metrics")).body(common::full(""))?).await;
                 let metrics=String::from_utf8(common::body_bytes(response).await.to_vec())?;

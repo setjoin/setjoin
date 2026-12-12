@@ -1,5 +1,6 @@
 //! Database-backed parity oracles for commands moving to Rust authority
 //! (ARCH-026). Not runtime code: nothing here is linked into a gateway.
+pub mod check;
 pub mod db_gate;
 pub mod dns_fake;
 pub mod email_list;

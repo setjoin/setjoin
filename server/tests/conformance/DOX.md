@@ -1,5 +1,14 @@
 # Conformance fixture transaction boundaries
 
+## Live response and state assertions (#760)
+
+Use [check](src/check.rs) for complete HTTP headers, wire length, JSON fields
+and arrays. Build the expected committed state from the independent seed or
+a pre-call query across all affected principals. Use `row_mut` for one
+unique match and `same` to compare the full result. Subscribe before sending,
+check the audit window and notifications after each call, and release the
+fixture on failure. See the [admin user cases](../../bins/setjoind/tests/admin_identity.rs).
+
 F21 SAML SP HTTP/binding, shared-link/COMMIT and worker seams (#341): [identity-saml](identity-saml/README.md); immutable qualification covers all10 entries and the all38 federation-ON audit.
 
 The recorded-oracle contract remains in `../../DOX.md`. Fixture identities have

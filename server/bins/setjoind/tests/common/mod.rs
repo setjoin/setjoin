@@ -332,19 +332,20 @@ async fn send_inner(addr: SocketAddr, req: Request<TestBody>) -> Response<Incomi
     sender.send_request(req).await.unwrap()
 }
 
-/// Unchecked read, for bodies a fake Go upstream replays (not Rust-written).
+/// Read a raw body for tests that verify their own framing and format.
 pub async fn body_bytes_unchecked(resp: Response<Incoming>) -> Bytes {
     resp.into_body().collect().await.unwrap().to_bytes()
 }
 
 pub async fn body_bytes(resp: Response<Incoming>) -> Bytes {
+    let status=resp.status().as_u16();
     let content_type = resp
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    problem_bytes::check_if_problem(content_type.as_deref(), &bytes);
+    problem_bytes::check_if_problem(status,content_type.as_deref(), &bytes);
     bytes
 }
 

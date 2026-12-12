@@ -13,7 +13,7 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
   - [HTTP adapters](crates/http-adapters/DOX.md) bind requests to domain interfaces. [Administration](crates/admin-adapters/DOX.md) supplies account, directory and platform handlers. [Workers](crates/worker-adapters/DOX.md) bind leased jobs and worker stores. Keep route order and process lifetime in `bins/setjoind`.
   - `crates/` (foundations `authz`, `contracts`, `http-wire`, `db`, `pg`, `pg-mint`, `schema`, `sql-catalog`, `config-secret`, `boot`, `threat`, `tls`, `push`, `backup`, `workqueue`, `search`, `edge-contract`, `release-format`, `mime`, `spam`, `certificates`, `calendar-format`; `domains/*`; `protocols/*`).
   - [Blobs](crates/domains/blobs/DOX.md) owns HTTP, S3, recovery and GC. [Meet](crates/domains/meet/DOX.md) owns HTTP, RTC, LiveKit and reconciliation. The host binds verified identities, worker credentials and supervision.
-  - `tests/conformance` and `tests/sql-contracts` — DB-backed parity/golden harness and disposable-Postgres SQL verifier (`DOX.md#conformance-harness-contract`).
+  - [Conformance](tests/conformance/DOX.md) and `tests/sql-contracts` — HTTP and database assertions and the disposable PostgreSQL verifier (`DOX.md#conformance-harness-contract`).
 - `fuzz/` — standalone libFuzzer parser harness (excluded from main workspace); see [fuzz/README.md](fuzz/README.md).
 - `tools/bench-mark-read/` — standalone benchmark package; see [benchmark details](DOX.md#benchmark-details).
 - Full per-crate/per-binary ownership catalog and companion `DOX.md` links: [DOX.md](DOX.md#workspace-layout-and-crate-ownership).

@@ -10,6 +10,8 @@ rust-version.workspace = true
 # the reducer today and the Rust command later (#214).
 autotests = false
 [dependencies]
+http = "=1.5.0"
+httpdate = "=1.0.3"
 setjoin-authz = { path = "../../crates/authz" }
 setjoin-contracts = { path = "../../crates/contracts" }
 setjoin-pg = { path = "../../crates/pg" }

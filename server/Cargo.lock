@@ -5839,6 +5839,8 @@ name = "setjoin-conformance"
 version = "0.0.0"
 dependencies = [
  "futures-util",
+ "http",
+ "httpdate",
  "serde_json",
  "setjoin-authz",
  "setjoin-contracts",

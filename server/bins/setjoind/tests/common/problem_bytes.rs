@@ -1,133 +1,87 @@
-//! Byte-level check of every `application/problem+json` body a replay reads
-//! (#364). Recorded observations hold parsed JSON, which hides key order, so
-//! this inspects the raw wire text: Go's `json.Encoder` writes struct field
-//! order and a trailing newline, and a title that is not `http.StatusText`
-//! for a struct `about:blank` problem is a divergence. Runtime middleware maps
-//! have separate frozen machine titles and sorted key shapes, checked explicitly.
-use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
-use setjoin_http_adapters::problem::{title, KEY_ORDER};
+//! Check the HTTP status, required Problem Details fields, extensions and framing.
+//! Object member order is immaterial. The JMAP transport uses its registered URNs.
+use serde_json::Value;
+use setjoin_edge_contract::ProblemDetails;
 
-struct Keys(Vec<String>);
-
-impl<'de> serde::Deserialize<'de> for Keys {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = Keys;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a JSON object")
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Keys, A::Error> {
-                let mut keys = Vec::new();
-                while let Some(key) = m.next_key::<String>()? {
-                    m.next_value::<IgnoredAny>()?;
-                    keys.push(key);
-                }
-                Ok(Keys(keys))
-            }
-        }
-        d.deserialize_map(V)
+pub fn check(status: u16, raw: &[u8]) -> Result<(), String> {
+    let mut doc: Value = setjoin_http_wire::input::parse_json(raw).map_err(|e| e.to_string())?;
+    if doc["status"] != status || !(400..600).contains(&status) {
+        return Err(format!("problem status disagrees with HTTP {status}"));
     }
-}
-
-/// Panics (test code) when `raw` is not byte-for-byte shaped like Go's problem.
-pub fn assert_go_problem_bytes(raw: &[u8]) {
-    let text = String::from_utf8_lossy(raw);
-    assert!(
-        raw.ends_with(b"}\n") && !raw[..raw.len() - 1].contains(&b'\n'),
-        "problem body must be one line ending in a newline: {text:?}"
-    );
-    let Keys(keys) = serde_json::from_slice(raw)
-        .unwrap_or_else(|e| panic!("problem body is not a JSON object ({e}): {text:?}"));
-    let value: serde_json::Value = serde_json::from_slice(raw).unwrap();
-    // shared/middleware.denyJSON and denyJSONRemediation encode maps, rather
-    // than httputil.Problem structs. These exact runtime shapes are frozen Go.
-    let runtime_status = match value["title"].as_str().unwrap_or("") {
-        "session_revoked" | "sign_in_frequency" | "step_up_required" | "token_binding_failed" => {
-            Some(401)
-        }
-        "access_blocked" | "device_compliance_unverifiable" | "csrf_failed" => Some(403),
-        "Forbidden"
-            if matches!(
-                value["detail"].as_str(),
-                Some(
-                    "Device has been wiped. Contact your administrator."
-                        | "Device is quarantined. Check compliance status in device settings."
-                )
-            ) =>
+    let kind = doc["type"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("missing problem type")?;
+    if let Some(name) = kind.strip_prefix("urn:ietf:params:jmap:error:") {
+        if name.is_empty()
+            || doc.get("detail").is_some_and(|v| !v.is_string())
+            || doc.as_object().is_none_or(|m| {
+                m.keys()
+                    .any(|k| !matches!(k.as_str(), "type" | "status" | "detail"))
+            })
         {
-            Some(403)
+            return Err("invalid JMAP request problem".into());
         }
-        _ => None,
-    };
-    if let Some(status) = runtime_status {
-        assert_eq!(value["status"], status);
-        assert_eq!(value["type"], "about:blank");
-        let expected = if value["title"] == "access_blocked" {
-            assert!(value["remediation"].is_string());
-            if value.get("remediation_tou_id").is_some() {
-                assert!(value["remediation_tou_id"].as_i64().is_some_and(|n| n != 0));
-                vec![
-                    "detail",
-                    "remediation",
-                    "remediation_tou_id",
-                    "status",
-                    "title",
-                    "type",
-                ]
-            } else {
-                vec!["detail", "remediation", "status", "title", "type"]
+        return Ok(());
+    }
+    if !raw.ends_with(b"}\n") || raw[..raw.len() - 1].contains(&b'\n') {
+        return Err("expected a single JSON line".into());
+    }
+    if !doc["detail"].is_string() || !doc["instance"].is_string() {
+        return Err("problem requires detail and instance".into());
+    }
+    let title = doc["title"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("missing problem title")?;
+    if kind == "about:blank" {
+        let valid = match title {
+            "session_revoked" | "sign_in_frequency" | "step_up_required" => status == 401,
+            "token_binding_failed" => status == 401 && doc["code"] == "dpop_admission",
+            "access_blocked" => {
+                status == 403
+                    && doc["remediation"].is_string()
+                    && doc
+                        .get("remediation_tou_id")
+                        .is_none_or(|v| v.as_i64().is_some_and(|n| n != 0))
             }
-        } else if value["title"] == "token_binding_failed" {
-            assert_eq!(value["code"], "dpop_admission");
-            vec!["code", "detail", "status", "title", "type"]
-        } else {
-            vec!["detail", "status", "title", "type"]
+            "device_compliance_unverifiable" | "csrf_failed" => status == 403,
+            _ => {
+                hyper::StatusCode::from_u16(status)
+                    .ok()
+                    .and_then(|s| s.canonical_reason())
+                    == Some(title)
+            }
         };
-        assert_eq!(keys, expected, "runtime map keys: {text:?}");
-        assert!(value["detail"].is_string());
-        if keys == ["detail", "status", "title", "type"] {
-            assert_eq!(
-                text,
-                setjoin_http_adapters::problem::middleware(
-                    status as u16,
-                    value["title"].as_str().unwrap(),
-                    value["detail"].as_str().unwrap(),
-                )
-            );
+        if !valid {
+            return Err(format!("unexpected title for HTTP {status}"));
         }
-        return;
     }
-    let mut last = None;
-    for key in &keys {
-        let rank = KEY_ORDER
-            .iter()
-            .position(|k| k == key)
-            .unwrap_or_else(|| panic!("unknown problem key {key:?}: {text:?}"));
-        assert!(
-            last.is_none_or(|l| l < rank),
-            "problem keys out of Go order ({keys:?}): {text:?}"
-        );
-        last = Some(rank);
+    if let Some(fields) = doc.as_object_mut().and_then(|v| v.remove("invalid-params")) {
+        let params = fields.as_array().ok_or("invalid-params must be an array")?;
+        if params.is_empty()
+            || params.iter().any(|p| {
+                p.as_object().is_none_or(|m| m.len() != 2)
+                    || !p["field"].is_string()
+                    || !p["message"].is_string()
+            })
+        {
+            return Err("invalid parameter details".into());
+        }
     }
-    let value: serde_json::Value = serde_json::from_slice(raw).unwrap();
-    if value["type"] == "about:blank" {
-        let status = value["status"].as_u64().unwrap_or(0) as u16;
-        assert_eq!(
-            value["title"],
-            title(status),
-            "about:blank title is not Go's http.StatusText({status}): {text:?}"
-        );
+    let fields: ProblemDetails = serde_json::from_value(doc.clone()).map_err(|e| e.to_string())?;
+    if serde_json::to_value(&fields).map_err(|e| e.to_string())? != doc {
+        return Err("unexpected fields outside the Edge problem schema".into());
     }
+    Ok(())
 }
 
-/// Check `bytes` when the response declared a problem body.
-pub fn check_if_problem(content_type: Option<&str>, bytes: &[u8]) {
-    // A HEAD answer carries the problem headers and no body.
-    if bytes.is_empty() {
-        return;
-    }
-    if content_type.is_some_and(|c| c.starts_with("application/problem+json")) {
-        assert_go_problem_bytes(bytes);
+/// A HEAD response may carry the media type with no bytes. The route test
+/// verifies whether an empty body is appropriate for its method.
+pub fn check_if_problem(status: u16, content_type: Option<&str>, bytes: &[u8]) {
+    if !bytes.is_empty()
+        && content_type.is_some_and(|c| c.split(';').next() == Some("application/problem+json"))
+    {
+        check(status, bytes).expect("invalid Problem Details response");
     }
 }

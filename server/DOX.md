@@ -349,6 +349,8 @@ through a registered callback and a second scheduler connection.
 
 ## Conformance harness contract
 
+For PostgreSQL-backed integrations, see [live response and state assertions](tests/conformance/DOX.md#live-response-and-state-assertions-760).
+
   - `tests/conformance` (`setjoin-conformance`) — DB-backed parity oracles
     (ARCH-026). `mark_read` pins today's `$seen` behaviour of
     `jmap_email_set_update` behind the `SetSeen` trait; `tests/` runs it per

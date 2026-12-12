@@ -1172,7 +1172,7 @@ async fn execute(
         let status = response.status().as_u16();
         let mut headers = response.headers().clone();
         let bytes = response.into_body().collect().await?.to_bytes();
-        common::problem_bytes::check_if_problem(
+        common::problem_bytes::check_if_problem(status,
             headers.get("content-type").and_then(|v| v.to_str().ok()),
             &bytes,
         );

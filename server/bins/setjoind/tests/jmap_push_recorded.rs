@@ -474,7 +474,7 @@ async fn run_with_mutant(case: &str, mutant: bool) -> Result<(), BoxError> {
             let (mut socket, response) = match tokio_tungstenite::connect_async(request).await {
                 Ok(pair) => pair,
                 Err(tokio_tungstenite::tungstenite::Error::Http(response)) if case.starts_with("auth-") => {
-                    common::problem_bytes::check_if_problem(response.headers().get("content-type").and_then(|v|v.to_str().ok()),response.body().as_deref().unwrap_or_default());
+                    common::problem_bytes::check_if_problem(response.status().as_u16(),response.headers().get("content-type").and_then(|v|v.to_str().ok()),response.body().as_deref().unwrap_or_default());
                     let headers: std::collections::BTreeMap<_,_> = response.headers().iter().filter(|(k,_)| !matches!(k.as_str(),"date"|"content-length"|"x-request-id"|"connection")).map(|(k,v)|(k.as_str().to_owned(),v.to_str().unwrap().to_owned())).collect();
                     return Ok::<Value,BoxError>(json!({"request":{"method":"GET","path":"/jmap/ws"},"response":{"status":response.status().as_u16(),"headers":headers,"body":String::from_utf8(response.body().clone().unwrap_or_default())?},"effects":{},"audit":[],"notify":[]}));
                 }

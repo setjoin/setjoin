@@ -1706,7 +1706,7 @@ wave1_case!(wave2a_email_recovery_receipt_end_to_end, |e| {
         issued_at: claims["issuedAt"].as_str().unwrap(),
         key_id: claims["keyId"].as_str().unwrap(),
     };
-    let canonical = setjoin_http_adapters::jmap::reply::go_compact(
+    let canonical = setjoin_http_adapters::jmap::reply::compact_json(
         &serde_json::to_string(&wire_claims).unwrap(),
     )
     .unwrap();
@@ -1764,7 +1764,7 @@ wave1_case!(wave2a_email_recovery_receipt_end_to_end, |e| {
         issued_at: empty_claims["issuedAt"].as_str().unwrap(),
         key_id: empty_claims["keyId"].as_str().unwrap(),
     };
-    let empty_canonical = setjoin_http_adapters::jmap::reply::go_compact(
+    let empty_canonical = setjoin_http_adapters::jmap::reply::compact_json(
         &serde_json::to_string(&empty_wire_claims).unwrap(),
     )
     .unwrap();
