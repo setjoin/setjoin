@@ -46,7 +46,7 @@ pub struct Config {
     pub bounds: Bounds,
     /// Direct (non-pooled) DSN for LISTEN/NOTIFY wakes; `None` leaves only the tickers.
     pub direct_dsn: Option<String>,
-    /// Accept-loop poll while the feature is OFF (Go: 250 ms).
+    /// Accept-loop polling period while the feature is disabled (250 ms).
     pub accept_poll: Duration,
 }
 
@@ -268,9 +268,9 @@ impl Service {
             self.cfg.local_domain,
             self.cfg.listen_addr()
         ));
-        // Go receives an already-connected notification dispatcher. Establish
-        // our allow-list LISTEN before exposing a peer hello too: otherwise an
-        // immediate revocation can be lost until the 20 s fallback reconcile.
+        // Subscribe to allow-list changes before exposing a peer hello.
+        // A later subscription could miss an immediate revocation until
+        // the next reconciliation 20 seconds later.
         self.subscribe_allowlist(&ctx).await;
         // Accept side: the scope is the dm FLOOR, because the wiring contract
         // is exactly one stream per ordered pair and establishment only proves
@@ -821,21 +821,12 @@ impl Service {
 }
 
 fn room_of(payload: &[u8]) -> Option<String> {
-    use crate::gojson;
-    let members = gojson::object_members(payload).ok()??;
-    let mut room = String::new();
-    for m in members {
-        if gojson::key_matches(&m.key, "roomId") {
-            if let Ok(Some(s)) = gojson::field_string(m.value) {
-                room = s;
-            }
-        }
-    }
-    if room.is_empty() {
-        None
-    } else {
-        Some(room)
-    }
+    let value = setjoin_contracts::json::parse_json::<serde_json::Value>(payload).ok()?;
+    value
+        .get("roomId")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 /// One LISTEN connection per channel, reconnecting until `ctx` ends.

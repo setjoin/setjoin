@@ -1,5 +1,27 @@
 //! CAPE's HTTP adapter. A pipeline deadline includes submission and every poll.
-use serde_json::Value;
+use serde::Deserialize;
+use setjoin_contracts::json::{parse_json, Object};
+
+#[derive(Deserialize)]
+struct Submitted {
+    task_id: i64,
+}
+#[derive(Deserialize)]
+struct Report {
+    task: Object<Task>,
+    info: Option<Object<Info>>,
+}
+#[derive(Deserialize)]
+struct Task {
+    id: Option<i64>,
+    status: String,
+}
+#[derive(Deserialize)]
+struct Info {
+    score: f64,
+    #[serde(default)]
+    signatures: Vec<String>,
+}
 use std::time::Duration;
 
 #[derive(Clone)]
@@ -33,7 +55,7 @@ impl Cape {
     }
     pub async fn health(&self) {
         if let Ok(request) = self.request(reqwest::Method::GET, "/apiv2/tasks/status/health/") {
-            // Like Go, an unhealthy startup does not remove the analyzer.
+            // A startup health check never disables subsequent analysis.
             let _ = request.send().await;
         }
     }
@@ -56,16 +78,17 @@ impl Cape {
             .send()
             .await
             .map_err(|_| ())?;
-        if response.status().as_u16() >= 300 {
+        if !response.status().is_success() {
             return Err(());
         }
-        let body: Value =
-            serde_json::from_slice(&response.bytes().await.map_err(|_| ())?).map_err(|_| ())?;
-        object(&body)?;
-        let id = field(&body, "task_id")
-            .as_i64()
-            .filter(|id| *id != 0)
-            .ok_or(())?;
+        let result = response.bytes().await.map_err(|_| ())?;
+        let id = parse_json::<Object<Submitted>>(&result)
+            .map_err(|_| ())?
+            .0
+            .task_id;
+        if id == 0 {
+            return Err(());
+        }
         let mut interval = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(3),
             Duration::from_secs(3),
@@ -80,41 +103,25 @@ impl Cape {
                 .map_err(|_| ())?;
             // #325: reject non-2xx HTTP responses on task view instead of
             // letting a valid JSON error body masquerade as a clean verdict.
-            if response.status().as_u16() >= 300 {
+            if !response.status().is_success() {
                 return Err(());
             }
-            let body: Value =
-                serde_json::from_slice(&response.bytes().await.map_err(|_| ())?).map_err(|_| ())?;
-            object(&body)?;
-            let task = field(&body, "task");
-            let info = field(&body, "info");
-            object(task)?;
-            object(info)?;
-            let status = string(field(task, "status"))?;
-            let id = field(task, "id");
-            if !id.is_null() && id.as_i64().is_none() {
+            let result = response.bytes().await.map_err(|_| ())?;
+            let report = parse_json::<Object<Report>>(&result).map_err(|_| ())?.0;
+            if report.task.0.id.is_some_and(|value| value != id) {
                 return Err(());
             }
-            let score = field(info, "score");
-            let score = if score.is_null() {
-                0.0
-            } else {
-                score.as_f64().ok_or(())?
-            };
-            let signatures = field(info, "signatures");
-            let mut family = "";
-            if !signatures.is_null() {
-                for value in signatures.as_array().ok_or(())? {
-                    family = string(value)?;
-                }
-            }
-            match status {
+            match report.task.0.status.as_str() {
                 "reported" | "completed" => {
+                    let Info {
+                        score,
+                        mut signatures,
+                    } = report.info.ok_or(())?.0;
                     return Ok(if score <= 3.0 {
                         None
                     } else {
-                        Some((score >= 7.0, family.to_owned()))
-                    })
+                        Some((score >= 7.0, signatures.pop().unwrap_or_default()))
+                    });
                 }
                 "failed_analysis" | "failed_processing" | "failed_reporting" => return Err(()),
                 _ => {}
@@ -122,33 +129,6 @@ impl Cape {
         }
     }
 }
-fn field<'a>(value: &'a Value, name: &str) -> &'a Value {
-    value
-        .get(name)
-        .or_else(|| {
-            value
-                .as_object()?
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                .map(|(_, v)| v)
-        })
-        .unwrap_or(&Value::Null)
-}
-fn object(value: &Value) -> Result<(), ()> {
-    if value.is_null() || value.is_object() {
-        Ok(())
-    } else {
-        Err(())
-    }
-}
-fn string(value: &Value) -> Result<&str, ()> {
-    if value.is_null() {
-        Ok("")
-    } else {
-        value.as_str().ok_or(())
-    }
-}
-
 pub(crate) fn risky(data: &[u8]) -> bool {
     const TYPES: &[&str] = &[
         "application/pdf",
@@ -170,19 +150,20 @@ pub(crate) fn risky(data: &[u8]) -> bool {
         "application/x-ole-storage",
         "application/x-java-archive",
     ];
-    let lower = setjoin_mime::go_lossy(data).to_lowercase();
-    let mut rest = lower.as_str();
-    while let Some((_, tail)) = rest.split_once("content-type:") {
-        let value = tail.trim_start_matches([' ', '\t']);
-        let end = value.find(['\r', '\n', ';']).unwrap_or(value.len());
-        if TYPES.iter().any(|t| value[..end].trim().starts_with(t)) {
-            return true;
-        }
-        rest = if end < value.len() {
-            &value[end + 1..]
-        } else {
-            ""
+    // MIME media types are ASCII. Keep opaque payload bytes out of text decoding.
+    let marker = b"content-type:";
+    data.split(|&b| b == b'\n' || b == b'\r').any(|line| {
+        let Some(pos) = line
+            .windows(marker.len())
+            .position(|v| v.eq_ignore_ascii_case(marker))
+        else {
+            return false;
         };
-    }
-    false
+        let value = line[pos + marker.len()..].trim_ascii_start();
+        TYPES.iter().any(|kind| {
+            value
+                .get(..kind.len())
+                .is_some_and(|v| v.eq_ignore_ascii_case(kind.as_bytes()))
+        })
+    })
 }

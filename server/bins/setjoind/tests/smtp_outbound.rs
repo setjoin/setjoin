@@ -20,6 +20,7 @@ fn outbound_worker_requires_database_before_ready() {
             .arg("--subsystems=workers")
             .arg0("gofree-smtp4-gateway-guard")
             .env_clear()
+            .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|path| ("LLVM_PROFILE_FILE", path)))
             .env("GATEWAY_LISTEN", "127.0.0.1:0")
             .env("RUST_WORKERS_ON", "outbound-mail")
             .stdout(Stdio::null())
@@ -56,17 +57,25 @@ fn outbound_worker_requires_database_before_ready() {
 
 use crate::outbound_oracle;
 #[tokio::test]
-async fn stored_raw_blobs_match_frozen_go_through_native_s3() {
+async fn stored_raw_blobs_use_native_s3_and_relay_opaque_bytes() {
     outbound_oracle::replay(
-        include_str!("../../../crates/protocols/smtp/oracle/outbound-go.json"),
+        include_str!("../../../crates/protocols/smtp/oracle/outbound-requests.json"),
         "all-delivered-repeat",
     )
     .await;
-    for corpus in [
-        include_str!("../../../crates/protocols/smtp/oracle/outbound-blobs-go.json"),
-        include_str!("../../../crates/protocols/smtp/oracle/outbound-blobs-valid-go.json"),
+    for (count, corpus) in [
+        (
+            2,
+            include_str!("../../../crates/protocols/smtp/oracle/outbound-blobs-requests.json"),
+        ),
+        (
+            1,
+            include_str!(
+                "../../../crates/protocols/smtp/oracle/outbound-blobs-valid-requests.json"
+            ),
+        ),
     ] {
-        let cases: serde_json::Value = serde_json::from_str(corpus).unwrap();
+        let cases = outbound_oracle::cases(corpus, count);
         let factory = |address| -> std::sync::Arc<dyn setjoin_smtp::outbound::RawSource> {
             std::sync::Arc::new(setjoin_worker_adapters::smtp_outbound::BlobSource(
                 setjoin_worker_adapters::recovery_worker::S3Store::new(
@@ -79,10 +88,10 @@ async fn stored_raw_blobs_match_frozen_go_through_native_s3() {
                 .with_region("us-east-1".into()),
             ))
         };
-        for case in cases.as_array().unwrap() {
+        for case in cases {
             outbound_oracle::replay_with(
                 corpus,
-                case["case"]["name"].as_str().unwrap(),
+                case["name"].as_str().unwrap(),
                 Some(&factory),
                 &|worker, _| worker,
             )
@@ -107,11 +116,12 @@ async fn all_transport_security_features_start_the_real_worker_on_its_worker_cre
         .batch_execute(&std::fs::read_to_string(root.join("seed.sql")).unwrap())
         .await
         .unwrap();
-    let cases: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(root.join("outbound-go.json")).unwrap())
-            .unwrap();
+    let cases: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("outbound-requests.json")).unwrap(),
+    )
+    .unwrap();
     owner
-        .batch_execute(cases[0]["case"]["sql"].as_str().unwrap())
+        .batch_execute(cases[0]["sql"].as_str().unwrap())
         .await
         .unwrap();
     owner
@@ -119,10 +129,10 @@ async fn all_transport_security_features_start_the_real_worker_on_its_worker_cre
         .await
         .unwrap();
     let backlog: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../crates/protocols/smtp/oracle/outbound-backlog-go.json"
+        "../../../crates/protocols/smtp/oracle/outbound-backlog-requests.json"
     ))
     .unwrap();
-    let sql = backlog[0]["case"]["sql"].as_str().unwrap();
+    let sql = backlog[0]["sql"].as_str().unwrap();
     let future = sql.rfind("INSERT INTO outbound_queue(id,message_id,from_addr,rcpt_addrs,raw_ref,status,next_attempt_at)").unwrap();
     owner.batch_execute(&sql[future..]).await.unwrap();
     let names = vec![
@@ -142,6 +152,7 @@ async fn all_transport_security_features_start_the_real_worker_on_its_worker_cre
         owner.execute("INSERT INTO feature_toggles(key,enabled) VALUES($1,true) ON CONFLICT(key) DO UPDATE SET enabled=true",&[name]).await.unwrap();
     }
     let request_role = format!("gofree_boot_smtp_request_{}", std::process::id());
+    eprintln!("owned temporary request role {request_role}");
     let mut role_created = false;
     let result = std::panic::AssertUnwindSafe(async {
         // Boot must lock/upgrade global secrets. Grant that narrow authority
@@ -167,6 +178,7 @@ async fn all_transport_security_features_start_the_real_worker_on_its_worker_cre
             Command::new(env!("CARGO_BIN_EXE_setjoind")).arg("--subsystems=workers")
                 .arg0("gofree-smtp4-gateway-worker")
                 .env_clear()
+                .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|path| ("LLVM_PROFILE_FILE",path)))
                 .env("GATEWAY_LISTEN", addr.to_string())
                 .env("RUST_WORKERS_ON", "outbound-mail")
                 .env("DB_DSN", &request_dsn)
@@ -228,12 +240,7 @@ async fn all_transport_security_features_start_the_real_worker_on_its_worker_cre
         }
         let mut stderr = String::new();
         std::io::Read::read_to_string(process.0.stderr.as_mut().unwrap(), &mut stderr).unwrap();
-        let warning = &backlog[0]["backlog_warnings"][0];
-        assert!(
-            stderr.contains(warning["msg"].as_str().unwrap())
-                && stderr.contains(&format!("depth={}", warning["depth"])),
-            "missing recorded backlog warning: {stderr}"
-        );
+        assert!(stderr.contains("outbound queue backlog depth=1001"),"missing backlog warning");
     })
     .catch_unwind()
     .await;
@@ -258,8 +265,8 @@ async fn all_transport_security_features_start_the_real_worker_on_its_worker_cre
     }
 }
 
-async fn preparation(corpus: &str) {
-    let cases: serde_json::Value = serde_json::from_str(corpus).unwrap();
+async fn preparation(corpus: &str, count: usize) {
+    let cases = outbound_oracle::cases(corpus, count);
     let factory = |address| -> std::sync::Arc<dyn setjoin_smtp::outbound::RawSource> {
         std::sync::Arc::new(setjoin_worker_adapters::smtp_outbound::BlobSource(
             setjoin_worker_adapters::recovery_worker::S3Store::new(
@@ -272,10 +279,10 @@ async fn preparation(corpus: &str) {
             .with_region("us-east-1".into()),
         ))
     };
-    for case in cases.as_array().unwrap() {
+    for case in cases {
         outbound_oracle::replay_with(
             corpus,
-            case["case"]["name"].as_str().unwrap(),
+            case["name"].as_str().unwrap(),
             Some(&factory),
             &|worker, case| {
                 worker.with_forward_transform(std::sync::Arc::new(
@@ -297,16 +304,20 @@ async fn preparation(corpus: &str) {
 }
 
 #[tokio::test]
-async fn forwarded_raw_preparation_matches_frozen_go_before_dkim() {
-    preparation(include_str!(
-        "../../../crates/protocols/smtp/oracle/outbound-preparation-go.json"
-    ))
+async fn forwarded_links_are_unwrapped_before_signing() {
+    preparation(
+        include_str!("../../../crates/protocols/smtp/oracle/outbound-preparation-requests.json"),
+        16,
+    )
     .await
 }
 #[tokio::test]
-async fn forwarded_byte_and_unknown_context_edges_match_go() {
-    preparation(include_str!(
-        "../../../crates/protocols/smtp/oracle/outbound-preparation-edge-go.json"
-    ))
+async fn forwarded_binary_and_unknown_mime_contexts_preserve_bytes() {
+    preparation(
+        include_str!(
+            "../../../crates/protocols/smtp/oracle/outbound-preparation-edge-requests.json"
+        ),
+        6,
+    )
     .await
 }

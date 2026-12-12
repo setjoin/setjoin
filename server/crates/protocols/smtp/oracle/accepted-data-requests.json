@@ -1,0 +1,180 @@
+[
+  {
+    "name": "data-long-line-with-recipient",
+    "steps": [
+      {
+        "send": ""
+      },
+      {
+        "send": "EHLO peer.test\r\n"
+      },
+      {
+        "send": "MAIL FROM:<sender@remote.test>\r\n"
+      },
+      {
+        "send": "RCPT TO:<alice@smtp1.test>\r\n"
+      },
+      {
+        "send": "DATA\r\n"
+      },
+      {
+        "send": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n.\r\n"
+      },
+      {
+        "send": "MAIL FROM:<sender@remote.test>\r\n"
+      },
+      {
+        "send": "RSET\r\n"
+      },
+      {
+        "send": "MAIL FROM:<sender@remote.test>\r\n"
+      },
+      {
+        "send": "QUIT\r\n"
+      },
+      {
+        "send": ""
+      }
+    ]
+  },
+  {
+    "name": "bare-lf-terminator-with-recipient",
+    "steps": [
+      {
+        "send": ""
+      },
+      {
+        "send": "EHLO peer.test\r\n"
+      },
+      {
+        "send": "MAIL FROM:<sender@remote.test>\r\n"
+      },
+      {
+        "send": "RCPT TO:<alice@smtp1.test>\r\n"
+      },
+      {
+        "send": "DATA\r\n"
+      },
+      {
+        "send": "Subject: smuggle\r\n\r\nbody\n.\nQUIT\r\n"
+      },
+      {
+        "send": ""
+      }
+    ]
+  },
+  {
+    "name": "data-half-close-with-recipient",
+    "steps": [
+      {
+        "send": ""
+      },
+      {
+        "send": "EHLO peer.test\r\n"
+      },
+      {
+        "send": "MAIL FROM:<sender@remote.test>\r\n"
+      },
+      {
+        "send": "RCPT TO:<alice@smtp1.test>\r\n"
+      },
+      {
+        "send": "DATA\r\n"
+      },
+      {
+        "send": "Subject: truncated\r\n\r\nbody",
+        "half_close": true
+      },
+      {
+        "send": ""
+      }
+    ]
+  },
+  {
+    "name": "bare-lf-empty-body-is-not-a-terminator-with-recipient",
+    "steps": [
+      {
+        "send": ""
+      },
+      {
+        "send": "EHLO peer.test\r\n"
+      },
+      {
+        "send": "MAIL FROM:<sender@remote.test>\r\n"
+      },
+      {
+        "send": "RCPT TO:<alice@smtp1.test>\r\n"
+      },
+      {
+        "send": "DATA\r\n"
+      },
+      {
+        "send": "Subject: odd\n\n.\nQUIT\r\n",
+        "half_close": true
+      },
+      {
+        "send": ""
+      }
+    ]
+  },
+  {
+    "name": "spilled-truncation-with-recipient",
+    "steps": [
+      {
+        "send": ""
+      },
+      {
+        "send": "EHLO remote.test\r\n"
+      },
+      {
+        "send": "MAIL FROM:<sender@remote.test>\r\n"
+      },
+      {
+        "send": "RCPT TO:<alice@smtp1.test>\r\n"
+      },
+      {
+        "send": "DATA\r\n"
+      },
+      {
+        "repeat": "x",
+        "count": 1048576,
+        "timeout_ms": 30000,
+        "send": "",
+        "half_close": true
+      },
+      {
+        "send": ""
+      }
+    ]
+  },
+  {
+    "name": "maximum-plus-one-with-recipient",
+    "steps": [
+      {
+        "send": ""
+      },
+      {
+        "send": "EHLO remote.test\r\n"
+      },
+      {
+        "send": "MAIL FROM:<sender@remote.test>\r\n"
+      },
+      {
+        "send": "RCPT TO:<alice@smtp1.test>\r\n"
+      },
+      {
+        "send": "DATA\r\n"
+      },
+      {
+        "repeat": "x",
+        "count": 157286401,
+        "timeout_ms": 30000,
+        "send": "",
+        "half_close": true
+      },
+      {
+        "send": ""
+      }
+    ]
+  }
+]

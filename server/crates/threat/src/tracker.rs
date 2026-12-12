@@ -25,7 +25,7 @@ impl Drop for UserSlot {
 }
 
 impl ConnTracker {
-    /// Saturating clamp into i32, as Go does: a huge value must not wrap negative.
+    /// Clamp to i32 so large values never wrap negative.
     pub fn set_max(&self, n: i64) {
         self.max
             .store(n.clamp(-1, i32::MAX as i64) as i32, Ordering::SeqCst);

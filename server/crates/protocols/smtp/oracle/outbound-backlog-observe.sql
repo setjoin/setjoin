@@ -1,5 +1,5 @@
 SELECT json_build_object(
- 'queue', COALESCE((SELECT json_agg(x ORDER BY id) FROM (SELECT id,status,attempt_count,last_error,delivered_at IS NOT NULL AS delivered,
+ 'queue', COALESCE((SELECT json_agg(x ORDER BY id) FROM (SELECT id,status,rcpt_addrs,attempt_count,last_error,delivered_at IS NOT NULL AS delivered,
  CASE WHEN status IN ('deferred','bounced') THEN round(extract(epoch FROM next_attempt_at-now())/60)::int ELSE NULL END AS backoff_minutes
  FROM outbound_queue WHERE message_id LIKE '%smtp3.test%' AND id<9360000) x),'[]'::json),
  'future_pending',(SELECT count(*) FROM outbound_queue WHERE id BETWEEN 9360001 AND 9361000 AND status='pending' AND attempt_count=0 AND next_attempt_at>now()),

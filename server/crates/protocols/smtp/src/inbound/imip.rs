@@ -34,19 +34,17 @@ pub(crate) async fn process(
     msg: &[u8],
     transport: Transport<'_>,
 ) {
-    if crate::mutants::on("inbound-no-imip") {
-        return;
-    }
     let original = msg;
-    let msg = setjoin_mime::go_lossy(msg);
-    let lower = msg.to_lowercase();
-    if !lower.contains("text/calendar") || !lower.contains("method=") {
+    let contains = |value: &[u8]| {
+        msg.windows(value.len())
+            .any(|part| part.eq_ignore_ascii_case(value))
+    };
+    if !contains(b"text/calendar") || !contains(b"method=") {
         return;
     }
     let mut smime = None;
     let mut verified_bytes: Vec<u8> = Vec::new();
-    if super::smime::is_signed(original) && !crate::mutants::on("inbound-imip-ignore-signed-scope")
-    {
+    if super::smime::is_signed(original) {
         let mut recipient = "";
         for to in transport.recipients {
             let Some((_, domain)) = to.rsplit_once('@') else {
@@ -65,20 +63,7 @@ pub(crate) async fn process(
             }
         }
         let Some((v, content)) = pipeline
-            .smime_checked(
-                pool_db,
-                recipient,
-                transport.from,
-                if crate::mutants::on("inbound-imip-lossy-signed-content") {
-                    msg.as_bytes()
-                } else {
-                    original
-                },
-                false,
-                // #544 (owner-approved security fix 2026-11-05): a revoked or
-                // blocklisted signer is graded untrusted, so iMIP stops.
-                !crate::mutants::on("inbound-imip-ignore-revocation"),
-            )
+            .smime_checked(pool_db, recipient, transport.from, original, false)
             .await
         else {
             return;
@@ -110,7 +95,6 @@ pub(crate) async fn process(
             && !smime
                 .as_ref()
                 .is_some_and(|(v, s)| smime_role(v, s, email, false))
-            && !crate::mutants::on("inbound-imip-ignore-role")
         {
             return;
         }
@@ -180,7 +164,7 @@ pub(crate) async fn process(
         let signed = smime
             .as_ref()
             .filter(|(v, s)| smime_role(v, s, &db_organizer, true));
-        if !dns && signed.is_none() && !crate::mutants::on("inbound-imip-ignore-role") {
+        if !dns && signed.is_none() {
             return;
         }
         let accepts = |domain: &str| dns || signed.is_some_and(|(_, s)| s.covers(domain));
@@ -197,17 +181,8 @@ pub(crate) async fn process(
     }
     let attendees = json!(event.attendees).to_string();
     // #544 (owner-approved security fix 2026-11-05): only an attendee that is the
-    // owner of this delivery's envelope recipient may receive the event. The mutant
-    // restores Go's body-attendee pick by naming the first attendee as the recipient.
-    let recipient = if crate::mutants::on("inbound-imip-body-attendee") {
-        event
-            .attendees
-            .iter()
-            .find_map(|a| a["email"].as_str().filter(|e| !e.is_empty()))
-            .unwrap_or(transport.to)
-    } else {
-        transport.to
-    };
+    // owner of this delivery's envelope recipient may receive the event.
+    let recipient = transport.to;
     let Ok(rows) = crate::worker_query(
         pool_db,
         "SELECT rust_smtp_imip_request_gate($1::jsonb,$2)::text",
@@ -309,60 +284,32 @@ fn extract_calendar_utf8(raw: &[u8]) -> Option<String> {
         .map(|(mt, _)| setjoin_mime::to_lower(&mt))
         .unwrap_or_default();
 
+    let calendar = |headers: &[u8], body: &[u8], ct: &[u8]| {
+        let cte = setjoin_mime::extract_header(headers, "Content-Transfer-Encoding");
+        let decoded = setjoin_mime::decode_transfer_encoding(body, &cte).ok()?;
+        String::from_utf8(setjoin_mime::decode_charset(&decoded, ct))
+            .ok()
+            .filter(|s| !s.contains('\0'))
+    };
     if top_media == b"text/calendar" {
-        let top_cte = setjoin_mime::extract_header(top_headers, "Content-Transfer-Encoding");
-        let decoded = setjoin_mime::decode_transfer_encoding(top_body, &top_cte);
-        let utf8 = setjoin_mime::decode_charset(&decoded, &top_ct);
-        return Some(setjoin_mime::go_lossy(&utf8));
+        return calendar(top_headers, top_body, &top_ct);
     }
     if top_media.starts_with(b"multipart/") {
-        let mut found: Option<String> = None;
-        let _ = setjoin_mime::walk_parts(&top_ct, top_body, &mut |headers, body| {
+        let mut found = None;
+        setjoin_mime::walk_parts(&top_ct, top_body, &mut |headers, body| {
             if found.is_some() {
                 return;
             }
             let part_ct = setjoin_mime::extract_header(headers, "Content-Type");
-            let is_cal = setjoin_mime::parse_media_type(&part_ct)
-                .is_ok_and(|(mt, _)| setjoin_mime::to_lower(&mt) == b"text/calendar");
-            if is_cal {
-                let part_cte = setjoin_mime::extract_header(headers, "Content-Transfer-Encoding");
-                let decoded = setjoin_mime::decode_transfer_encoding(body, &part_cte);
-                let utf8 = setjoin_mime::decode_charset(&decoded, &part_ct);
-                found = Some(setjoin_mime::go_lossy(&utf8));
+            if setjoin_mime::parse_media_type(&part_ct).is_ok_and(|(mt, _)| mt == b"text/calendar")
+            {
+                found = Some(calendar(headers, body, &part_ct));
             }
-        });
-        return found;
+        })
+        .ok()?;
+        return found.flatten();
     }
     None
-}
-
-// Retained for extract_tests covering ASCII-lowercase byte offset safety.
-#[cfg(test)]
-fn extract(scope: &str) -> Option<(&str, usize, usize)> {
-    let lower = scope.to_ascii_lowercase();
-    let idx = lower.find("content-type: text/calendar")?;
-    // MIME syntax before the part is ASCII; retain byte offsets into original.
-    let start = scope[..idx].rfind('\n').map_or(0, |n| n + 1);
-    let Some(boundary) = lower[..idx].find("boundary=") else {
-        let end = scope[idx..].find("\r\n--").map_or(scope.len(), |n| idx + n);
-        return Some((&scope[idx..end], idx, end));
-    };
-    let b = scope[boundary + 9..].trim_matches([' ', '\t', '"', ';']);
-    let b = match b.find([' ', '\t', '\r', '\n', ';']) {
-        Some(n) if n > 0 => &b[..n],
-        _ => b,
-    };
-    let marker = format!("--{b}--");
-    let end = scope[start..]
-        .find(&marker)
-        .map_or(scope.len(), |n| start + n + marker.len());
-    let part = &scope[start..end];
-    let offset = part
-        .find("\r\n\r\n")
-        .map(|n| n + 4)
-        .or_else(|| part.find("\n\n").map(|n| n + 2))
-        .unwrap_or(0);
-    Some((&scope[start + offset..end], start + offset, end))
 }
 
 enum Scope {
@@ -374,9 +321,6 @@ impl Scope {
     fn covers(&self, domain: &str) -> bool {
         if domain.is_empty() {
             return false;
-        }
-        if crate::mutants::on("inbound-imip-ignore-scope") {
-            return true;
         }
         match self {
             Self::None => false,
@@ -431,37 +375,5 @@ async fn scope(pool_db: &WorkerPool, anchor: &[u8]) -> Scope {
         Scope::Unrestricted
     } else {
         Scope::None
-    }
-}
-#[cfg(test)]
-mod extract_tests {
-    use super::extract;
-    #[test]
-    fn shifted_offset_landing_mid_character_does_not_panic() {
-        // Old code: lowercase offset 1 sliced the 3-byte Kelvin sign (and 2-byte U+0130 at 1).
-        for pre in ["\u{212A}", "\u{0130}\u{0130}"] {
-            let msg = format!("{pre}Content-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN");
-            let (body, s, e) = extract(&msg).expect("part");
-            assert_eq!((s, e), (pre.len(), msg.len()));
-            assert!(body.starts_with("Content-Type: text/calendar"));
-        }
-    }
-    #[test]
-    fn unicode_case_folding_chars_do_not_shift_offsets() {
-        for pre in ["\u{212A}", "\u{0130}", "\u{212A}\u{0130}\u{212A}"] {
-            let msg = format!("{pre} boundary=XY\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\n--XY--\r\n");
-            let (body, s, e) = extract(&msg).expect("part");
-            let idx = msg.find("Content-Type: text/calendar").unwrap();
-            let start = msg[..idx].rfind('\n').map_or(0, |n| n + 1);
-            let want_start = start + msg[start..].find("\r\n\r\n").unwrap() + 4;
-            assert_eq!(s, want_start);
-            assert_eq!(e, msg.find("--XY--").unwrap() + 6);
-            assert_eq!(body, &msg[s..e]);
-            let nb =
-                format!("{pre}\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN\r\n--x");
-            let (b, s, e) = extract(&nb).expect("part");
-            assert_eq!((s, b), (nb.find("Content-Type").unwrap(), &nb[s..e]));
-            assert_eq!(e, nb.find("\r\n--x").unwrap());
-        }
     }
 }

@@ -1,6 +1,6 @@
 use std::fmt;
 
-/// Federation failures. The first four mirror Go's sentinel errors.
+/// Federation outcomes and failures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FedError {
     /// feature.federation is OFF (a no-op, not a wire failure).

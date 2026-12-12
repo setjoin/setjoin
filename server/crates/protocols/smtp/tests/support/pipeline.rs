@@ -1,6 +1,6 @@
-//! Independent network peers for the frozen-Go enabled-pipeline recording.
+//! Local protocol peers. Capture complete frames before answering.
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+pub const LINK_CLOCK: i64 = 4_102_444_800 - 30 * 24 * 60 * 60;
 use std::sync::{Arc, Mutex};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -40,7 +40,7 @@ impl Peers {
                     p["link_version"].as_i64().unwrap_or(0).max(1),
                 ),
                 version: p["link_version"].as_i64().unwrap_or(0),
-                clock_unix: recorded_link_clock(case),
+                clock_unix: Some(p["link_clock"].as_i64().unwrap_or(LINK_CLOCK)),
             });
         }
         if let Some(reply) = p["clam_reply"].as_str().filter(|s| !s.is_empty()) {
@@ -68,7 +68,7 @@ impl Peers {
                                     let response=if command=="nINSTREAM\n"{
                                         let mut raw=Vec::new();
                                         loop{let Ok(size)=socket.read_u32().await else{return;};if size==0{break;}assert!(size<=4096);let start=raw.len();raw.resize(start+size as usize,0);if socket.read_exact(&mut raw[start..]).await.is_err(){return;}}
-                                        event["length"]=json!(raw.len());event["sha256"]=json!(format!("{:x}",Sha256::digest(&raw)));reply.clone()
+                                        event["length"]=json!(raw.len());event["data"]=json!(raw);reply.clone()
                                     }else{assert_eq!(command,"nPING\n");ping.clone()};
                                     events.lock().unwrap().push(event);
                                     if reply=="eof"&&command=="nINSTREAM\n"{return;}
@@ -122,13 +122,13 @@ impl Peers {
                                             assert_eq!(field.name(),Some("file"));
                                             event["filename"]=json!(field.file_name().unwrap());
                                             let bytes=field.bytes().await.unwrap();
-                                            event["length"]=json!(bytes.len());event["sha256"]=json!(format!("{:x}",Sha256::digest(&bytes)));
+                                            event["length"]=json!(bytes.len());event["data"]=json!(bytes.as_ref());
                                             assert!(multipart.next_field().await.unwrap().is_none());
                                             status=p["cape_submit_status"].as_u64().filter(|n|*n>0).unwrap_or(200) as u16;
-                                            body=json!({"task_id":if p["cape_zero_id"]==true{0}else{42}}).to_string();
+                                            body=p["submit_response"].as_str().map(str::to_owned).unwrap_or_else(||json!({"task_id":if p["cape_zero_id"]==true{0}else{42}}).to_string());
                                         }else if path=="/apiv2/tasks/view/42" {
                                             status=p["cape_view_status"].as_u64().filter(|n|*n>0).unwrap_or(200) as u16;
-                                            body=if p["cape_malformed"]==true {"not-json".into()}else{json!({"task":{"id":42,"status":p["cape_status"].as_str().filter(|s|!s.is_empty()).unwrap_or("reported")},"info":{"score":p["cape_score"].as_f64().unwrap_or(0.0),"signatures":["first",p["cape_family"].as_str().filter(|s|!s.is_empty()).unwrap_or("CAPE.Test")]}}).to_string()};
+                                            body=if let Some(value)=p["view_response"].as_str(){value.to_owned()}else if p["cape_malformed"]==true {"not-json".into()}else{json!({"task":{"id":42,"status":p["cape_status"].as_str().filter(|s|!s.is_empty()).unwrap_or("reported")},"info":{"score":p["cape_score"].as_f64().unwrap_or(0.0),"signatures":["first",p["cape_family"].as_str().filter(|s|!s.is_empty()).unwrap_or("CAPE.Test")]}}).to_string()};
                                         }else{assert_eq!(path,"/apiv2/tasks/status/health/");}
                                         events.lock().unwrap().push(event);
                                         Ok::<_,std::convert::Infallible>(Response::builder().status(status).header("content-type","application/json").body(Full::new(Bytes::from(body))).unwrap())
@@ -157,36 +157,4 @@ impl Peers {
             }
         }
     }
-}
-
-// A warning can put the original Message-ID into the body, so the recorder's
-// normal-header clock observation is absent. The immutable Go raw blob still
-// carries the real minted token: recover only its time, never its signature or
-// expected body. The production rewriter must independently reproduce all bytes.
-fn recorded_link_clock(case: &Value) -> Option<i64> {
-    use base64::Engine as _;
-    if let Some(clock) = case["pipeline"]["link_clock"].as_i64() {
-        return Some(clock);
-    }
-    static TOKEN: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
-        regex::bytes::Regex::new(r"/link-protect\?token=([A-Za-z0-9_\-=]+)\.[A-Za-z0-9_\-=]+")
-            .unwrap()
-    });
-    for packed in case["blobs"].as_object()?.values() {
-        let raw = base64::engine::general_purpose::STANDARD
-            .decode(packed.as_str()?)
-            .ok()?;
-        for token in TOKEN.captures_iter(&raw) {
-            let Ok(payload) = base64::engine::general_purpose::URL_SAFE.decode(&token[1]) else {
-                continue;
-            };
-            let Ok(claims) = serde_json::from_slice::<Value>(&payload) else {
-                continue;
-            };
-            if let Some(expires) = claims["e"].as_i64() {
-                return expires.checked_sub(30 * 24 * 60 * 60);
-            }
-        }
-    }
-    None
 }

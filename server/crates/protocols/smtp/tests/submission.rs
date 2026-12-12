@@ -1,46 +1,14 @@
-//! #501: replays every frozen-Go submission session (AUTH, threat gate, envelope
-//! ownership, reducer failures, per-user limit) over real TCP + STARTTLS.
-use crate::auth_blobs;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+//! Real TCP + STARTTLS submission sessions, policy and transactional effects.
+use crate::{
+    auth_blobs,
+    smtp_peer::{fixture, upgrade, BoxStream, Peer},
+};
+use std::sync::Arc;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::watch,
 };
-
-trait Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
-impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Stream for T {}
-type BoxStream = Box<dyn Stream>;
-
-fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../tests/conformance/directory-sync/ldap-fixture")
-        .join(name)
-}
-async fn upgrade(socket: BoxStream) -> BoxStream {
-    use tokio_rustls::rustls::{
-        pki_types::{pem::PemObject, CertificateDer, ServerName},
-        ClientConfig, RootCertStore,
-    };
-    let ca = CertificateDer::from_pem_slice(&std::fs::read(fixture("ca.pem")).unwrap()).unwrap();
-    let mut roots = RootCertStore::empty();
-    roots.add(ca).unwrap();
-    let cfg = ClientConfig::builder_with_provider(setjoin_tls::client_provider())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Box::new(
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio_rustls::TlsConnector::from(Arc::new(cfg))
-                .connect(ServerName::try_from("localhost").unwrap(), socket),
-        )
-        .await
-        .unwrap()
-        .unwrap(),
-    )
-}
 
 async fn gate(
     db: &setjoin_conformance::harness::Db,
@@ -64,10 +32,10 @@ async fn gate(
     config
         .overrides
         .insert("feature.conditional_access".into(), name == "policy");
-    let app_pool = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+    let app_pool = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).unwrap();
     setjoin_threat::Gate::load(
         app_pool,
-        setjoin_threat::WorkerPools::from_dsn(&db.dsn).unwrap(),
+        setjoin_threat::WorkerPools::from_dsn(db.worker_dsn()).unwrap(),
         config,
         None,
     )
@@ -76,266 +44,21 @@ async fn gate(
 }
 
 fn tx_factory(db: &setjoin_conformance::harness::Db) -> setjoin_authz::principals::TxFactory {
-    let pool = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+    let pool = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).unwrap();
     let worker = setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 4).unwrap();
     let groups = std::sync::Arc::new(setjoin_authz::groups::GroupResolver::new(pool.clone()));
     setjoin_authz::principals::TxFactory::with_admin_pool(pool, worker, groups)
 }
 
-fn diverged(name: &str) -> bool {
-    let records: serde_json::Value =
-        serde_json::from_str(include_str!("../oracle/divergences.json")).unwrap();
-    records
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|r| r["case"] == name && r["go_replay"] == "skipped")
-}
+#[path = "support/submission_contract.rs"]
+mod contract;
 
-async fn replay(corpus: &str) {
-    let _serial = SERIAL.lock().await;
-    let Some(db) = setjoin_conformance::harness::Db::for_case("smtp5-submission") else {
-        return;
-    };
-    let owner = db.connect().await.unwrap();
-    let cases: serde_json::Value = serde_json::from_str(corpus).unwrap();
-    let cleanup = include_str!("../oracle/submission-cleanup.sql");
-    let seed = include_str!("../oracle/submission-seed.sql");
-    for case in cases.as_array().unwrap() {
-        let name = case["name"].as_str().unwrap();
-        if std::env::var("SMTP5_ONLY").is_err() && diverged(name) {
-            continue;
-        }
-        // The rate counters live in per-minute windows: a case that straddles a minute boundary
-        // splits its counts. Start each case early in a wall-clock minute (as the drive oracles do).
-        let second = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            % 60;
-        if second >= 45 {
-            tokio::time::sleep(Duration::from_secs(61 - second)).await;
-        }
-        if std::env::var("SMTP5_ONLY").is_ok_and(|only| only != name) {
-            continue;
-        }
-        owner.batch_execute(cleanup).await.unwrap();
-        owner.batch_execute(seed).await.unwrap();
-        if let Some(sql) = case["setup_sql"].as_str() {
-            owner.batch_execute(sql).await.unwrap();
-        }
-        if let Some(kind) = case["threat"].as_str() {
-            let sql = match kind {
-                "feed" => "INSERT INTO threat_feed_blocks(cidr,source) VALUES('127.0.0.1/32','smtp5')",
-                "ip" => "INSERT INTO ip_rules(cidr,action,description) VALUES('127.0.0.1/32','block','smtp5')",
-                "lockout" => "INSERT INTO auth_lockouts(lockout_key,locked_until) VALUES('user:alice@smtp5.test',now()+interval '800 milliseconds')",
-                "device_country_null" => "INSERT INTO device_registry(user_id,device_hash,user_agent,ip_prefix,country,auth_count) VALUES(9501011,encode(sha256('|127.0.0.0'::bytea),'hex'),'','127.0.0.0',NULL,1)",
-                "rate" => "INSERT INTO rate_limit_counters(key,count,window_start) VALUES('auth:smtp:127.0.0.1',20,now())",
-                "policy" => r#"INSERT INTO conditional_access_policies(id,name,priority,state,scope_type,scope_target,conditions,actions) VALUES(9501900,'smtp5',9501,'on','user','9501011','{}','{"action":"block"}')"#,
-                _ => "SELECT 1",
-            };
-            owner.batch_execute(sql).await.unwrap();
-        }
-        let blobs = Arc::new(auth_blobs::Blobs::default());
-        let mut server = setjoin_smtp::Submission::new(
-            setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap(),
-        )
-        .with_tx_factory(tx_factory(&db));
-        if case["cert"] == true {
-            server = server
-                .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
-                .unwrap();
-        }
-        if let Some(kind) = case["threat"].as_str() {
-            server = server.with_threat_gate(gate(&db, kind).await);
-        }
-        if let Some(max) = case["per_user_max"].as_i64() {
-            server = server.with_per_user_max(max);
-        }
-        if case["capture_blobs"] == true {
-            server = server.with_blob_store(blobs.clone());
-        }
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (stop, rx) = watch::channel(false);
-        let task = tokio::spawn(Arc::new(server).serve(listener, rx));
-        let mut sockets = std::collections::HashMap::<u64, BoxStream>::new();
-        for (index, step) in case["steps"].as_array().unwrap().iter().enumerate() {
-            let conn = step["conn"].as_u64().unwrap_or(0);
-            let mut socket = match sockets.remove(&conn) {
-                Some(s) => s,
-                None => Box::new(TcpStream::connect(addr).await.unwrap()),
-            };
-            socket
-                .write_all(step["send"].as_str().unwrap_or("").as_bytes())
-                .await
-                .unwrap();
-            if let (Some(pattern), Some(count)) = (step["repeat"].as_str(), step["count"].as_u64())
-            {
-                let copies = (65536 / pattern.len()).max(1);
-                let chunk = pattern.repeat(copies);
-                let mut left = count as usize;
-                while left > 0 {
-                    let n = left.min(copies);
-                    socket
-                        .write_all(&chunk.as_bytes()[..n * pattern.len()])
-                        .await
-                        .unwrap();
-                    left -= n;
-                }
-            }
-            socket.flush().await.unwrap();
-            if step["half_close"] == true {
-                socket.shutdown().await.unwrap();
-            }
-            let want = step["reply"].as_str().unwrap_or("").as_bytes();
-            if step["lines"] == 0 {
-                let mut got = Vec::new();
-                tokio::time::timeout(Duration::from_secs(5), socket.read_to_end(&mut got))
-                    .await
-                    .unwrap_or(Ok(0))
-                    .unwrap_or(0);
-                assert_eq!(
-                    String::from_utf8_lossy(&got),
-                    String::from_utf8_lossy(want),
-                    "{name} step {index}"
-                );
-                continue;
-            }
-            let mut got = Vec::new();
-            for _ in 0..step["lines"].as_u64().unwrap() {
-                loop {
-                    let mut byte = [0];
-                    let n = tokio::time::timeout(Duration::from_secs(8), socket.read(&mut byte))
-                        .await
-                        .unwrap_or_else(|_| {
-                            panic!(
-                                "{name} step {index}: read timed out after {} bytes",
-                                got.len()
-                            )
-                        })
-                        .unwrap_or(0);
-                    assert_eq!(n, 1, "{name} step {index}: premature EOF");
-                    got.push(byte[0]);
-                    if byte[0] == b'\n' {
-                        break;
-                    }
-                }
-            }
-            assert_eq!(
-                String::from_utf8_lossy(&got),
-                String::from_utf8_lossy(want),
-                "{name} step {index}"
-            );
-            if step["upgrade"] == true {
-                socket = upgrade(socket).await;
-            }
-            sockets.insert(conn, socket);
-        }
-        drop(sockets);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let got: String = owner
-            .query_one(include_str!("../oracle/submission-observe.sql"), &[])
-            .await
-            .unwrap()
-            .get(0);
-        let got = serde_json::from_str::<serde_json::Value>(&got).unwrap();
-        for (key, want) in case["effects"].as_object().unwrap() {
-            if key == "auth_events" {
-                // V303 (#224) adds 'threat', 'rate_limit', and 'conditional_access' to
-                // auth_event_log_provider_check so submission's existing log_event calls
-                // now persist instead of failing the CHECK constraint as in frozen Go.
-                let rows = got[key].as_array().cloned().unwrap_or_default();
-                let mut v303_rows = 0usize;
-                let filtered: Vec<serde_json::Value> = rows
-                    .into_iter()
-                    .filter(|row| {
-                        let is_v303 = matches!(
-                            row.get("provider").and_then(|v| v.as_str()),
-                            Some("threat" | "rate_limit" | "conditional_access")
-                        );
-                        if is_v303 {
-                            v303_rows += 1;
-                            false
-                        } else {
-                            true
-                        }
-                    })
-                    .collect();
-                if matches!(
-                    name,
-                    "threat-feed"
-                        | "threat-ip"
-                        | "threat-lockout"
-                        | "threat-rate"
-                        | "threat-policy"
-                ) {
-                    assert!(
-                        v303_rows > 0,
-                        "V303 (#224) expected persisted threat/rate_limit/conditional_access auth_event_log row for {name}"
-                    );
-                }
-                // #224 + #393: shared setjoin_authz::basic::verify_with_dummy skips writing a
-                // spurious login_failed/app_password row when falling through to account password.
-                let expected_filtered: Vec<serde_json::Value> = want
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|row| {
-                        !(row.get("event").and_then(|v| v.as_str()) == Some("login_failed")
-                            && row.get("provider").and_then(|v| v.as_str()) == Some("app_password")
-                            && row.get("user_id").is_some_and(|v| v.is_null())
-                            && row.get("ip").is_some_and(|v| v.is_null()))
-                    })
-                    .collect();
-                assert_eq!(
-                    serde_json::Value::Array(filtered),
-                    serde_json::Value::Array(expected_filtered),
-                    "effects.{key} of {name}"
-                );
-            } else if key == "audit" && name == "threat-device_country_null" {
-                // #296 item 5: existing device_registry rows with NULL country are no longer
-                // treated as new devices by rust_threat_device (`v_new := NOT FOUND`).
-                assert_eq!(
-                    got[key],
-                    serde_json::json!([]),
-                    "effects.{key} of {name}: existing device with NULL country must not emit device_new (#296)"
-                );
-            } else {
-                assert_eq!(&got[key], want, "effects.{key} of {name}");
-            }
-        }
-        if let Some(expected) = case.get("blobs") {
-            assert_eq!(
-                serde_json::to_value(&*blobs.0.lock().unwrap()).unwrap(),
-                *expected,
-                "stored raw bytes {name}"
-            );
-        }
-        let _ = stop.send(true);
-        task.await.unwrap().unwrap();
-        if let Some(sql) = case["teardown_sql"].as_str() {
-            owner.batch_execute(sql).await.unwrap();
-        }
-    }
-    owner.batch_execute(cleanup).await.unwrap();
-}
-
-#[tokio::test]
-async fn submission_sessions_match_frozen_go() {
-    replay(include_str!("../oracle/submission-go.json")).await;
-}
-
-/// Security fix (#501, SECFIX3 pattern): AUTH for an unknown, disabled or
-/// hash-less account costs one password hash, like a real failed login. Mutant
-/// `smtp-no-dummy-hash` (feature oracle-mutants) restores frozen Go's early return.
+/// Unknown, disabled and hash-less accounts incur a password hash (#501).
 #[tokio::test]
 async fn unknown_and_disabled_accounts_spend_a_password_hash() {
     let _serial = SERIAL.lock().await;
-    let Some(db) = setjoin_conformance::harness::Db::for_case("smtp5-submission") else {
-        return;
-    };
+    let db = setjoin_conformance::harness::Db::for_case("smtp5-submission")
+        .expect("requires test database");
     let owner = db.connect().await.unwrap();
     owner
         .batch_execute(include_str!("../oracle/submission-cleanup.sql"))
@@ -350,10 +73,12 @@ async fn unknown_and_disabled_accounts_spend_a_password_hash() {
         .await
         .unwrap();
     let server = Arc::new(
-        setjoin_smtp::Submission::new(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap())
-            .with_tx_factory(tx_factory(&db))
-            .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
-            .unwrap(),
+        setjoin_smtp::Submission::new(
+            setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap(),
+        )
+        .with_tx_factory(tx_factory(&db))
+        .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
+        .unwrap(),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -417,9 +142,8 @@ async fn unknown_and_disabled_accounts_spend_a_password_hash() {
 #[tokio::test]
 async fn reauth_releases_previous_conn_tracker_slot() {
     let _serial = SERIAL.lock().await;
-    let Some(db) = setjoin_conformance::harness::Db::for_case("smtp5-reauth-slot") else {
-        return;
-    };
+    let db = setjoin_conformance::harness::Db::for_case("smtp5-reauth-slot")
+        .expect("requires test database");
     let owner = db.connect().await.unwrap();
     owner
         .batch_execute(include_str!("../oracle/submission-cleanup.sql"))
@@ -430,11 +154,13 @@ async fn reauth_releases_previous_conn_tracker_slot() {
         .await
         .unwrap();
     let server = Arc::new(
-        setjoin_smtp::Submission::new(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap())
-            .with_tx_factory(tx_factory(&db))
-            .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
-            .unwrap()
-            .with_per_user_max(1),
+        setjoin_smtp::Submission::new(
+            setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap(),
+        )
+        .with_tx_factory(tx_factory(&db))
+        .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
+        .unwrap()
+        .with_per_user_max(1),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -541,9 +267,8 @@ async fn reauth_releases_previous_conn_tracker_slot() {
 async fn auth_plain_parsing_and_mail_from_reset() {
     use base64::Engine;
     let _serial = SERIAL.lock().await;
-    let Some(db) = setjoin_conformance::harness::Db::for_case("smtp5-auth-plain-reset") else {
-        return;
-    };
+    let db = setjoin_conformance::harness::Db::for_case("smtp5-auth-plain-reset")
+        .expect("requires test database");
     let owner = db.connect().await.unwrap();
     owner
         .batch_execute(include_str!("../oracle/submission-cleanup.sql"))
@@ -554,10 +279,12 @@ async fn auth_plain_parsing_and_mail_from_reset() {
         .await
         .unwrap();
     let server = Arc::new(
-        setjoin_smtp::Submission::new(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap())
-            .with_tx_factory(tx_factory(&db))
-            .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
-            .unwrap(),
+        setjoin_smtp::Submission::new(
+            setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap(),
+        )
+        .with_tx_factory(tx_factory(&db))
+        .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
+        .unwrap(),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -664,9 +391,8 @@ async fn totp_user_refuses_account_password_with_dummy_hash_and_accepts_app_pass
     use sha2::{Digest, Sha256};
 
     let _serial = SERIAL.lock().await;
-    let Some(db) = setjoin_conformance::harness::Db::for_case("smtp5-totp-app-password") else {
-        return;
-    };
+    let db = setjoin_conformance::harness::Db::for_case("smtp5-totp-app-password")
+        .expect("requires test database");
     let owner = db.connect().await.unwrap();
     owner
         .batch_execute(include_str!("../oracle/submission-cleanup.sql"))
@@ -693,10 +419,12 @@ async fn totp_user_refuses_account_password_with_dummy_hash_and_accepts_app_pass
         .await
         .unwrap();
     let server = Arc::new(
-        setjoin_smtp::Submission::new(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap())
-            .with_tx_factory(tx_factory(&db))
-            .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
-            .unwrap(),
+        setjoin_smtp::Submission::new(
+            setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap(),
+        )
+        .with_tx_factory(tx_factory(&db))
+        .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
+        .unwrap(),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -835,9 +563,8 @@ async fn protocol_disabled_denies_submission_and_flags_default_allows() {
     ));
 
     let _serial = SERIAL.lock().await;
-    let Some(db) = setjoin_conformance::harness::Db::for_case("smtp5-protocol-disabled-762") else {
-        return;
-    };
+    let db = setjoin_conformance::harness::Db::for_case("smtp5-protocol-disabled-762")
+        .expect("requires test database");
     let owner = db.connect().await.unwrap();
     owner
         .batch_execute(include_str!("../oracle/submission-cleanup.sql"))
@@ -864,10 +591,12 @@ async fn protocol_disabled_denies_submission_and_flags_default_allows() {
         .unwrap();
 
     let server = Arc::new(
-        setjoin_smtp::Submission::new(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap())
-            .with_tx_factory(tx_factory(&db))
-            .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
-            .unwrap(),
+        setjoin_smtp::Submission::new(
+            setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap(),
+        )
+        .with_tx_factory(tx_factory(&db))
+        .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
+        .unwrap(),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -921,6 +650,176 @@ async fn protocol_disabled_denies_submission_and_flags_default_allows() {
         )
         .await
         .unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/submission-cleanup.sql"))
+        .await
+        .unwrap();
+}
+
+async fn syntax_server() -> (
+    Peer,
+    Arc<setjoin_smtp::Submission>,
+    watch::Sender<bool>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let db =
+        setjoin_conformance::harness::Db::for_case("smtp5-syntax").expect("requires test database");
+    let server = setjoin_smtp::Submission::new(
+        setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap(),
+    )
+    .with_tx_factory(tx_factory(&db))
+    .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = watch::channel(false);
+    let server = Arc::new(server);
+    let task = tokio::spawn(server.clone().serve(listener, rx));
+    (Peer::submission(addr).await, server, stop, task)
+}
+
+#[tokio::test]
+async fn malformed_commands_do_not_enter_an_smtp_transaction() {
+    let (mut peer, _server, stop, task) = syntax_server().await;
+    for invalid in [
+        b"NOOP\n".as_slice(),
+        b"NOOP x\ry\r\n",
+        b"NOOP \xff\r\n",
+        b"NOOP \0\r\n",
+    ] {
+        peer.send(invalid).await;
+        peer.reply(500, "5.5.2 Invalid command line").await;
+        peer.send(b"NOOP\r\n").await;
+        peer.reply(250, "OK").await;
+    }
+    peer.send(b"NOOP").await;
+    peer.shutdown().await;
+    peer.closed().await;
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn malformed_sasl_frames_are_syntax_errors_before_password_verification() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let (mut peer, server, stop, task) = syntax_server().await;
+    // Nonzero pad bits, otherwise a valid PLAIN field tuple.
+    peer.send(b"AUTH PLAIN AHUAcB==\r\n").await;
+    peer.reply(501, "Invalid base64").await;
+    peer.send(b"AUTH PLAIN AHUAcA== extra\r\n").await;
+    peer.reply(501, "Syntax error").await;
+    for data in [
+        b"\0u\0\xff".as_slice(),
+        b"\0\xff\0p",
+        b"\0\0p",
+        b"\0u\0",
+        b"\0u\0p\0",
+    ] {
+        peer.send(format!("AUTH PLAIN {}\r\n", STANDARD.encode(data)).as_bytes())
+            .await;
+        peer.reply(501, "Invalid PLAIN format").await;
+    }
+    peer.send(b"AUTH PLAIN\r\n").await;
+    peer.reply(334, "").await;
+    peer.send(b"*\r\n").await;
+    peer.reply(501, "Invalid base64").await;
+    for invalid in [b"!!\r\n".as_slice(), b"/w==\r\n", b"AA==\r\n", b"\r\n"] {
+        peer.send(b"AUTH LOGIN\r\n").await;
+        peer.reply(334, "VXNlcm5hbWU6").await;
+        peer.send(invalid).await;
+        peer.reply(501, "Invalid LOGIN response").await;
+        peer.send(b"AUTH LOGIN\r\ndQ==\r\n").await;
+        peer.reply(334, "VXNlcm5hbWU6").await;
+        peer.reply(334, "UGFzc3dvcmQ6").await;
+        peer.send(invalid).await;
+        peer.reply(501, "Invalid LOGIN response").await;
+    }
+    assert_eq!(server.dummy_verifications(), 0);
+    peer.send(b"MAIL FROM:<alice@smtp5.test>\r\n").await;
+    peer.reply(530, "Authentication required").await;
+    drop(peer);
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn invalid_message_text_is_refused_and_binary_data_is_kept_exactly() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let _serial = SERIAL.lock().await;
+    let db = setjoin_conformance::harness::Db::for_case("smtp5-byte-fidelity")
+        .expect("requires test database");
+    let owner = db.connect().await.unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/submission-cleanup.sql"))
+        .await
+        .unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/submission-seed.sql"))
+        .await
+        .unwrap();
+    let blobs = Arc::new(auth_blobs::Blobs::default());
+    let server = setjoin_smtp::Submission::new(
+        setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap(),
+    )
+    .with_tx_factory(tx_factory(&db))
+    .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
+    .unwrap()
+    .with_blob_store(blobs.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(Arc::new(server).serve(listener, rx));
+    let mut peer = Peer::submission(addr).await;
+    let login = STANDARD.encode(b"\0alice@smtp5.test\0IMAP1-correct-password!");
+    peer.send(format!("AUTH PLAIN {login}\r\n").as_bytes())
+        .await;
+    peer.reply(235, "Authentication successful").await;
+    async fn begin(peer: &mut Peer) {
+        peer.send(b"MAIL FROM:<alice@smtp5.test>\r\nRCPT TO:<bob@smtp5.test>\r\nDATA\r\n")
+            .await;
+        peer.reply(250, "OK").await;
+        peer.reply(250, "OK").await;
+        peer.reply(354, "Start mail input; end with <CRLF>.<CRLF>")
+            .await;
+    }
+    for field in [
+        b"Subject: hello\xff".as_slice(),
+        b"From: \xff@smtp5.test",
+        b"Message-Id: \0",
+        b"To: a\xff@smtp5.test",
+        b"Subject: =?utf-8?B?/w==?=",
+        b"Subject: =?utf-8?B?YR==?=",
+        b"Subject: =?US-ASCII?Q?=E9?=",
+    ] {
+        begin(&mut peer).await;
+        peer.send(field).await;
+        peer.send(b"\r\n\r\nbody\r\n.\r\n").await;
+        peer.reply(554, "5.6.0 Invalid message headers").await;
+    }
+    assert!(blobs.0.lock().unwrap().is_empty());
+    let raw = b"From: alice@smtp5.test\r\nTo: bob@smtp5.test\r\nMessage-Id: <binary@smtp5.test>\r\nDate: Mon, 02 Jan 2026 10:00:00 +0000\r\nContent-Type: application/octet-stream\r\n\r\n\xff\xfe\0raw\r\n";
+    begin(&mut peer).await;
+    peer.send(raw).await;
+    peer.send(b".\r\n").await;
+    peer.reply(250, "OK").await;
+    peer.send(b"QUIT\r\n").await;
+    peer.reply(221, "Bye").await;
+    peer.closed().await;
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
+    let messages = owner.query("SELECT mailbox_id,message_id,body_text,raw_ref FROM messages WHERE mailbox_id BETWEEN 9501021 AND 9501023 ORDER BY mailbox_id",&[]).await.unwrap();
+    assert_eq!(messages.len(), 2);
+    for (m, id) in messages.iter().zip([9501021, 9501022]) {
+        assert_eq!(m.get::<_, i64>("mailbox_id"), id);
+        assert_eq!(m.get::<_, String>("message_id"), "<binary@smtp5.test>");
+        assert_eq!(m.get::<_, String>("body_text"), "");
+        let key = m.get::<_, String>("raw_ref");
+        assert_eq!(
+            STANDARD.decode(&blobs.0.lock().unwrap()[&key]).unwrap(),
+            raw
+        );
+    }
+    assert_eq!(blobs.0.lock().unwrap().len(), 1);
     owner
         .batch_execute(include_str!("../oracle/submission-cleanup.sql"))
         .await

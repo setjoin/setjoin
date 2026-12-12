@@ -1,6 +1,6 @@
 //! The database seam. Federation tables are FORCE-RLS deny-all to the request
 //! role, so every call here runs on the worker credential (`DB_WORKER_DSN`,
-//! falling back to `DB_DSN` like Go's `workerPool`). Statements are the
+//! with `DB_DSN` as the configured fallback). Statements are the
 //! reducers' own, bound over the unnamed protocol.
 
 use bytes::BytesMut;
@@ -69,14 +69,13 @@ pub fn sqlstate(err: &str) -> Option<&str> {
     rest.strip_suffix(')')
 }
 
-/// Go's `reducererr.IsCode`.
+/// Check the complete reducer SQLSTATE.
 pub fn is_code(err: &str, code: &str) -> bool {
     sqlstate(err) == Some(code)
 }
 
 /// A `jsonb` parameter carrying the caller's bytes verbatim (jsonb binary
-/// format: version byte then the text), exactly what pgx sends for a
-/// `[]byte` argument.
+/// format, version byte then the text).
 #[derive(Debug)]
 pub struct RawJsonb<'a>(pub &'a [u8]);
 

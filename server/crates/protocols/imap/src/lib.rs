@@ -1,9 +1,6 @@
-//! IMAP listener, slice 1 (#343): greeting, STARTTLS/implicit TLS, LOGIN and
-//! AUTHENTICATE PLAIN, SELECT/EXAMINE and the session-level commands of frozen
-//! Go's `internal/imap`. The wire contract is Go's bytes (ARCH-029), so the
-//! line framing and command parsing are a port of Go's lax parser rather than
-//! a strict codec; see DOX.md. Protocols run in the gateway process, never
-//! behind a TCP proxy. Commands owned by #344/#345 answer a distinct NO.
+//! IMAP listener for the in-process server. Session commands (#343),
+//! message operations (#344) and folder changes (#345) share one connection,
+//! scoped principal and selected mailbox.
 mod append;
 mod auth;
 mod conn;
@@ -32,8 +29,7 @@ use tokio_rustls::rustls::ServerConfig;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TlsMode {
-    /// No certificate: no STARTTLS, plaintext authentication allowed (Go
-    /// without `SetTLS`/`SetSTARTTLS`).
+    /// No certificate. Local tests may authenticate without STARTTLS.
     None,
     Starttls,
     Implicit,
@@ -47,7 +43,7 @@ pub struct Server {
     pub(crate) webhooks: WebhookPolicy,
     pub(crate) registry: Option<Arc<ProtocolSessionRegistry>>,
     pub(crate) users: tracker::ConnTracker,
-    /// Go's 60 s verification cache, bounded and per listener (#355-0).
+    /// Bounded 60 s verification cache per listener (#355-0).
     pub(crate) passwords: setjoin_authz::basic::PasswordCache,
     org_enabled: Option<Arc<std::sync::atomic::AtomicBool>>,
     max_connections: usize,
@@ -121,8 +117,7 @@ impl Server {
         Ok(self)
     }
 
-    /// 0 = unlimited. Connections beyond the cap wait to be accepted, as Go's
-    /// `LimitListener` does.
+    /// 0 = unlimited. Connections beyond the cap wait to be accepted.
     pub fn with_max_connections(mut self, max: usize) -> Self {
         self.max_connections = max;
         self
@@ -162,7 +157,7 @@ impl Server {
     }
 
     /// Whether `auth.login` / `auth.login_failed` reach a sink. A deployment must not
-    /// activate a server that drops them (Go's daemon always has its dispatcher).
+    /// activate a server that drops them.
     pub fn webhooks_wired(&self) -> bool {
         matches!(self.webhooks, WebhookPolicy::Wired(_))
     }
@@ -185,7 +180,6 @@ impl Server {
                 _ = stop.changed() => break,
                 accepted = listener.accept() => match accepted {
                     Ok(accepted) => accepted,
-                    // Go logs and keeps accepting.
                     Err(_) => continue,
                 },
             };

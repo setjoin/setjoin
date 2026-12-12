@@ -1,4 +1,4 @@
-//! Frozen textproto sequencing with bounded command and DATA phases.
+//! SMTP command sequencing with bounded command and DATA phases.
 use super::dane;
 use std::{
     sync::Arc,
@@ -95,21 +95,9 @@ pub(super) struct Session {
     peer: Vec<tokio_rustls::rustls::pki_types::CertificateDer<'static>>,
     deadline: tokio::time::Instant,
     data_timeout: Duration,
-    addresses: String,
 }
 impl Session {
     pub fn new(socket: TcpStream, timeouts: Timeouts) -> Self {
-        let addresses = format!(
-            "{}->{}",
-            socket
-                .local_addr()
-                .map(|a| a.to_string())
-                .unwrap_or_default(),
-            socket
-                .peer_addr()
-                .map(|a| a.to_string())
-                .unwrap_or_default()
-        );
         Self {
             io: BufStream::new(Box::new(socket)),
             used: Instant::now(),
@@ -118,21 +106,17 @@ impl Session {
             peer: Vec::new(),
             deadline: tokio::time::Instant::now() + timeouts.command,
             data_timeout: timeouts.data,
-            addresses,
         }
     }
     pub fn rearm(&mut self, timeouts: Timeouts) {
         self.deadline = tokio::time::Instant::now() + timeouts.command;
         self.data_timeout = timeouts.data;
     }
-    fn expired(&self, kind: &str) -> String {
-        format!("{kind} tcp {}: i/o timeout", self.addresses)
-    }
     pub async fn line(&mut self) -> Result<String, String> {
         let mut line = String::new();
         let read = tokio::time::timeout_at(self.deadline, self.io.read_line(&mut line))
             .await
-            .map_err(|_| self.expired("read"))?
+            .map_err(|_| "read timed out".to_owned())?
             .map_err(|e| e.to_string())?;
         if read == 0 {
             return Err("EOF".into());
@@ -146,7 +130,7 @@ impl Session {
             self.io.flush().await
         })
         .await
-        .map_err(|_| self.expired("write"))?
+        .map_err(|_| "write timed out".to_owned())?
         .map_err(|e: std::io::Error| e.to_string())
     }
     pub async fn command(&mut self, line: &str) -> Result<String, String> {
@@ -163,10 +147,18 @@ impl Session {
                 .line()
                 .await
                 .map_err(|e| format!("ehlo response: {e}"))?;
-            if line.to_uppercase().starts_with("250-STARTTLS") {
-                tls = true
+            // A multiline EHLO's final capability follows a space.
+            let (extension, last) = if let Some(capability) = line.strip_prefix("250-") {
+                (capability, false)
+            } else if let Some(capability) = line.strip_prefix("250 ") {
+                (capability, true)
+            } else if line == "250" {
+                return Ok(tls);
+            } else {
+                return Err(format!("ehlo rejected: {line}"));
             };
-            if line.starts_with("250 ") {
+            tls |= extension.trim().eq_ignore_ascii_case("STARTTLS");
+            if last {
                 return Ok(tls);
             }
         }
@@ -184,17 +176,16 @@ impl Session {
         ) else {
             return false;
         };
-        crate::mutants::on("dane-pool-trusts-label")
-            || matches!(
-                trust.verify(
-                    policy,
-                    end_entity,
-                    &self.peer[1..],
-                    &name,
-                    tokio_rustls::rustls::pki_types::UnixTime::now(),
-                ),
-                Ok(true)
-            )
+        matches!(
+            trust.verify(
+                policy,
+                end_entity,
+                &self.peer[1..],
+                &name,
+                tokio_rustls::rustls::pki_types::UnixTime::now(),
+            ),
+            Ok(true)
+        )
     }
     pub async fn upgrade(
         mut self,
@@ -227,7 +218,6 @@ impl Session {
             handshake_timeout,
             tokio::time::Instant::now(),
         );
-        let addresses = self.addresses.clone();
         let outcome = Arc::new(std::sync::Mutex::new(dane::Outcome::default()));
         let config = Arc::new(
             ClientConfig::builder_with_provider(provider)
@@ -270,7 +260,7 @@ impl Session {
             Err(_elapsed) => {
                 let outcome = outcome.lock().unwrap_or_else(|e| e.into_inner());
                 return Err(UpgradeError::Handshake {
-                    failure: format!("tls handshake: read tcp {addresses}: i/o timeout").into(),
+                    failure: "tls handshake: read timed out".to_owned().into(),
                     fallback_eligible: !outcome.cert_seen && !outcome.mismatch,
                 });
             }
@@ -279,7 +269,7 @@ impl Session {
             let outcome = outcome
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.dane = outcome.matched || crate::mutants::on("dane-pool-trusts-label");
+            self.dane = outcome.matched;
             self.peer = outcome.chain.clone();
         }
         self.io = BufStream::new(Box::new(upgraded));
@@ -308,19 +298,18 @@ impl Session {
                 .into());
             }
         }
-        // Go's envelope gate intentionally discards transport errors and exposes the
-        // (possibly empty) response, unlike the greeting and EHLO paths.
+        // Keep transport errors distinct from explicit SMTP refusals.
         let line = self
             .command(&format!("MAIL FROM:<{from}>"))
             .await
-            .unwrap_or_default();
+            .map_err(|e| format!("mail from: {e}"))?;
         if !line.starts_with("250") {
             return Err(refused("mail from rejected", line, self.tls));
         }
         let line = self
             .command(&format!("RCPT TO:<{to}>"))
             .await
-            .unwrap_or_default();
+            .map_err(|e| format!("rcpt to: {e}"))?;
         if !line.starts_with("250") && !line.starts_with("251") {
             return Err(refused("rcpt to rejected", line, self.tls));
         }
@@ -328,20 +317,26 @@ impl Session {
         self.write_command("DATA")
             .await
             .map_err(|e| format!("data: {e}"))?;
-        let line = self.line().await.unwrap_or_default();
+        let line = self
+            .line()
+            .await
+            .map_err(|e| format!("data response: {e}"))?;
         if !line.starts_with("354") {
             return Err(refused("data rejected", line, self.tls));
         }
         let body = crate::mail_auth::outbound_data_frame(raw);
         tokio::time::timeout_at(self.deadline, self.io.write_all(&body))
             .await
-            .map_err(|_| format!("write message body: {}", self.expired("write")))?
+            .map_err(|_| "write message body: write timed out".to_owned())?
             .map_err(|e| format!("write message body: {e}"))?;
         tokio::time::timeout_at(self.deadline, self.io.flush())
             .await
-            .map_err(|_| format!("flush message body: {}", self.expired("write")))?
+            .map_err(|_| "flush message body: write timed out".to_owned())?
             .map_err(|e| format!("flush message body: {e}"))?;
-        let line = self.line().await.unwrap_or_default();
+        let line = self
+            .line()
+            .await
+            .map_err(|e| format!("delivery response: {e}"))?;
         if !line.starts_with("250") {
             return Err(refused("delivery rejected", line, self.tls));
         }

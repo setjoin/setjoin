@@ -15,9 +15,8 @@ const IMAGE: &str = "setjoin-interop-imap:local";
 
 #[tokio::test]
 async fn test_imap_container_message_commands() {
-    let Some(db) = setjoin_conformance::harness::Db::for_case("imap-interop-messages") else {
-        return;
-    };
+    let db = setjoin_conformance::harness::Db::for_case("imap-interop-messages")
+        .expect("disposable PostgreSQL");
     let owner = db.connect().await.unwrap();
     for sql in [
         include_str!("../oracle/messages-cleanup.sql"),
@@ -31,7 +30,7 @@ async fn test_imap_container_message_commands() {
     let port = listener.local_addr().unwrap().port();
     let (stop, rx) = watch::channel(false);
     let task = tokio::spawn(Arc::new(server(&db, "plain")).serve(listener, rx));
-    let name = format!("gofree-imap2-interop-client-{pid}");
+    let name = format!("setjoin-imap2-interop-client-{pid}");
     let image_name = IMAGE.to_string();
     let script = concat!(
         env!("CARGO_MANIFEST_DIR"),

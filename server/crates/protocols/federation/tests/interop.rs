@@ -89,6 +89,20 @@ async fn assert_inbox_gap_free(owner: &Client, peer: &str, expected: i64) {
         .filter_map(|(want, got)| (want != got).then_some(want))
         .collect();
     assert!(gaps.is_empty(), "inbox gaps for {peer}: {gaps:?}");
+    let receipts: Vec<i64> = owner
+        .query(
+            "SELECT peer_seq FROM federation_outbox WHERE peer_domain = $1 AND acked_at IS NOT NULL ORDER BY peer_seq",
+            &[&peer],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(
+        receipts, seqs,
+        "each stanza receives its own acknowledgement"
+    );
 }
 
 async fn enqueue(owner: &Client, peer: &str, from: i64, to: i64) -> i64 {
@@ -154,8 +168,8 @@ async fn scenario(
         ),
     ]));
 
-    let local_service = make_service(local_domain, &db.direct, &db.dsn, resolver.clone());
-    let peer_service = make_service(peer_domain, &db.direct, &db.dsn, resolver);
+    let local_service = make_service(local_domain, &db.direct, db.worker_dsn(), resolver.clone());
+    let peer_service = make_service(peer_domain, &db.direct, db.worker_dsn(), resolver);
 
     let ctx = CancellationToken::new();
     let local_run = tokio::spawn(
@@ -177,9 +191,8 @@ async fn scenario(
         assert_inbox_gap_free(owner, peer_domain, 300).await;
 
         // #418: native typing works across both TLS roles (dialer and acceptor).
-        // The receiving peer's canonical reducer must emit the same ephemeral
-        // notification as the immutable Go HTTP typing recording, without
-        // adding durable messages.
+        // notify_chat_state emits a single chat_ephemeral notification for a
+        // typing event with no message or sequence. Typing is never persisted.
         typing_fixture = Some(
             setjoin_conformance::fixture::account(owner, "chat4-fed-typing")
                 .await
@@ -236,22 +249,11 @@ async fn scenario(
             legacy_notifications.drain(owner).await.unwrap().is_empty(),
             "Wave 2.5 #552: typing must not emit legacy chat:<uid> fanout"
         );
-        let mut actual: Vec<Value> = seen
-            .iter()
-            .map(|v| serde_json::from_str(v).unwrap())
-            .collect();
-        for event in &mut actual {
-            assert_eq!(event["channelId"], channel);
-            event["channelId"] = "<channel>".into();
-        }
-        let recorded: Value = serde_json::from_str(include_str!(
-            "../../../../tests/conformance/chat/goldens/channels-typing-success.json"
-        ))
-        .unwrap();
-        assert_eq!(
-            actual,
-            vec![recorded["observation"]["notify"][0]["payload"].clone()]
-        );
+        assert_eq!(seen.len(), 1);
+        let actual: Value = serde_json::from_str(&seen[0]).unwrap();
+        assert_eq!(actual, serde_json::json!({
+            "event":"typing", "channelId":channel, "messageId":null, "seq":null,
+        }));
         for domain in [local_domain, peer_domain] {
             let inbox_count: i64 = owner
                 .query_one(

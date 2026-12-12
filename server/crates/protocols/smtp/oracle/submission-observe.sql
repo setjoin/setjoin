@@ -2,6 +2,16 @@ SELECT jsonb_build_object(
  'messages',(SELECT coalesce(jsonb_agg(to_jsonb(x)),'[]'::jsonb) FROM (
   SELECT mailbox_id,message_id,subject,from_addr,from_name,to_addrs,cc_addrs,bcc_addrs,in_reply_to,body_text,body_html,size_bytes,raw_ref,has_attachments,is_draft,is_read
   FROM messages WHERE mailbox_id BETWEEN 9501021 AND 9501023 ORDER BY mailbox_id,message_id,id) x),
+ 'published',(SELECT coalesce(jsonb_agg(to_jsonb(x)),'[]'::jsonb) FROM (
+  SELECT m.message_id,w.event_type,split_part(w.event_id,'-',4) AS ordinal,w.source,w.audience,w.state,
+         w.subject_user_id,w.subject_mailbox_id,w.payload
+  FROM webhook_publications w LEFT JOIN messages m
+    ON m.mailbox_id=w.subject_mailbox_id AND w.event_id LIKE 'mail-sent-'||m.id||'-%'
+  WHERE w.subject_user_id BETWEEN 9501011 AND 9501015 OR w.subject_mailbox_id BETWEEN 9501021 AND 9501023
+  ORDER BY w.id) x),
+ 'hot_queue',(SELECT coalesce(jsonb_agg(to_jsonb(x)),'[]'::jsonb) FROM (
+  SELECT message_id,from_addr,rcpt_addrs,raw_ref,status,mailbox_id FROM outbound_queue_hot
+  WHERE mailbox_id BETWEEN 9501021 AND 9501023 OR from_addr LIKE '%@smtp5.test' ORDER BY id) x),
  'queue',(SELECT coalesce(jsonb_agg(to_jsonb(x)),'[]'::jsonb) FROM (
   SELECT message_id,from_addr,rcpt_addrs,raw_ref,status,mailbox_id FROM outbound_queue WHERE from_addr LIKE '%@smtp5.test' ORDER BY id) x),
  'auth_events',(SELECT coalesce(jsonb_agg(to_jsonb(x)),'[]'::jsonb) FROM (

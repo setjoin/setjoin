@@ -1,4 +1,4 @@
-DROP TRIGGER IF EXISTS gofree_smtp3_mutant ON outbound_queue; DROP TRIGGER IF EXISTS gofree_smtp3_mutant ON delivery_attempts; DROP TRIGGER IF EXISTS gofree_smtp3_mutant ON message_trace; DROP FUNCTION IF EXISTS public.gofree_smtp3_mutant();
+DROP TRIGGER IF EXISTS test_smtp_observation ON outbound_queue; DROP TRIGGER IF EXISTS test_smtp_observation ON delivery_attempts; DROP TRIGGER IF EXISTS test_smtp_observation ON message_trace; DROP FUNCTION IF EXISTS public.test_smtp_observation();
 DROP TRIGGER IF EXISTS gofree_smtp3_fault ON outbound_queue; DROP TRIGGER IF EXISTS gofree_smtp3_fault ON delivery_attempts; DROP TRIGGER IF EXISTS gofree_smtp3_fault ON message_trace; DROP FUNCTION IF EXISTS public.gofree_smtp3_fault();
 DELETE FROM system_config WHERE key IN ('outbound_tls_global_mode','outbound_tls_enforce_domains','outbound_tls_skip_domains');
 DELETE FROM delivery_attempts WHERE mailbox_id BETWEEN 9348021 AND 9348023;

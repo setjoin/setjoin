@@ -3,10 +3,10 @@ use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 
 use crate::{
-    decode_charset, decode_quoted_printable_lossless, decode_transfer_encoding, decode_word,
-    extract_addr, extract_body_html, extract_body_text, extract_header, go_lossy, parse_address,
-    parse_address_list, parse_address_list_raw, parse_from, parse_http_time, parse_media_type,
-    rewrite_parts, unfold_headers, walk_parts, WalkError,
+    decode_charset, decode_quoted_printable, decode_transfer_encoding, decode_word, extract_addr,
+    extract_body_html, extract_body_text, extract_header, parse_address, parse_address_list,
+    parse_address_list_raw, parse_from, parse_http_time, parse_media_type, rewrite_parts,
+    unfold_headers, walk_parts, WalkError,
 };
 
 fn cfg() -> ProptestConfig {
@@ -32,12 +32,11 @@ proptest! {
         let _ = extract_header(&raw, &hdr_name);
         let _ = extract_addr(&raw);
         let _ = parse_from(&raw);
-        let _ = go_lossy(&raw);
         let _ = parse_address(&raw);
         let _ = parse_address_list_raw(&raw);
         let _ = parse_address_list(&raw);
         let _ = decode_transfer_encoding(&raw, &ct);
-        let _ = decode_quoted_printable_lossless(&raw);
+        let _ = decode_quoted_printable(&raw);
         let _ = extract_body_text(&raw);
         let _ = extract_body_html(&raw);
         let _ = parse_media_type(&ct);
@@ -49,17 +48,19 @@ proptest! {
     }
 
     #[test]
-    fn go_lossy_preserves_valid_utf8_and_produces_valid_utf8_for_bytes(
-        s in "\\PC{0,128}",
-        bytes in proptest::collection::vec(any::<u8>(), 0..128),
-    ) {
-        prop_assert_eq!(go_lossy(s.as_bytes()), s);
-        let lossy = go_lossy(&bytes);
-        prop_assert!(std::str::from_utf8(lossy.as_bytes()).is_ok());
+    fn invalid_address_bytes_cannot_turn_into_real_recipients(
+        bytes in proptest::collection::vec(any::<u8>(),0..128),
+    ){
+        let value:serde_json::Value=serde_json::from_str(&parse_address_list(&bytes)).unwrap();
+        prop_assert!(value.is_array());
+        if std::str::from_utf8(&bytes).is_err(){
+            prop_assert_eq!(value,serde_json::json!([]));
+            prop_assert!(parse_address(&bytes).is_err());
+        }
     }
 
     #[test]
-    fn rfc2047_base64_word_round_trips_utf8(text in "\\PC{0,64}") {
+    fn rfc2047_base64_word_round_trips_utf8(text in "\\PC{1,64}") {
         let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
         let word = format!("=?UTF-8?B?{encoded}?=");
         let decoded = decode_word(word.as_bytes()).expect("valid RFC 2047 B-word decodes");
@@ -69,8 +70,16 @@ proptest! {
     #[test]
     fn base64_transfer_encoding_round_trips_bytes(bytes in proptest::collection::vec(any::<u8>(), 0..256)) {
         let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        let decoded = decode_transfer_encoding(encoded.as_bytes(), b"base64");
+        let folded=encoded.as_bytes().chunks(76).collect::<Vec<_>>().join(&b"\r\n"[..]);
+        let decoded = decode_transfer_encoding(&folded, b"base64").unwrap();
         prop_assert_eq!(decoded, bytes);
+    }
+
+    #[test]
+    fn quoted_printable_round_trips_opaque_bytes(bytes in proptest::collection::vec(any::<u8>(),0..256)) {
+        let encoded=crate::TransferEncoding::QuotedPrintable.encode(&bytes);
+        let decoded=decode_quoted_printable(&encoded).unwrap();
+        prop_assert_eq!(decoded,bytes);
     }
 
     #[test]

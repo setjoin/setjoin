@@ -1,8 +1,10 @@
 //! The s2s wire: a 4-byte big-endian length prefix followed by a JSON frame
-//! (`{"kind":..,"stanzaId":..,"payload":..}`), 16 MiB at most. Encoding and
-//! decoding follow Go's `encoding/json` so frames are byte-identical.
+//! of up to 16 MiB. The header is a closed object. The content remains
+//! opaque, including the original numeric literals, until its handler runs.
 
-use crate::gojson::{self, JsonError};
+use serde::{Deserialize, Deserializer};
+use serde_json::{value::RawValue, Error as JsonError};
+use setjoin_contracts::json::{json_text, parse_json, Object};
 use std::fmt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -47,11 +49,28 @@ impl From<JsonError> for WireError {
     }
 }
 
+/// Preserve an explicit JSON null as a payload. An omitted field is None.
+fn raw_payload<'de, D: Deserializer<'de>>(decoder: D) -> Result<Option<Vec<u8>>, D::Error> {
+    let raw = <&'de RawValue>::deserialize(decoder)?;
+    Ok(Some(raw.get().as_bytes().to_vec()))
+}
+
+pub(crate) fn push_string(out: &mut Vec<u8>, text: &str) {
+    out.extend_from_slice(
+        serde_json::Value::String(text.to_owned())
+            .to_string()
+            .as_bytes(),
+    );
+}
+
 /// The wire envelope. `payload` is the raw JSON bytes (`None` when absent).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Frame {
     pub kind: String,
+    #[serde(default)]
     pub stanza_id: String,
+    #[serde(default, deserialize_with = "raw_payload")]
     pub payload: Option<Vec<u8>>,
 }
 
@@ -64,51 +83,24 @@ impl Frame {
         }
     }
 
-    /// Go `json.Marshal(Frame)`.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64 + self.payload.as_ref().map_or(0, Vec::len));
         out.extend_from_slice(b"{\"kind\":");
-        gojson::push_string(&mut out, &self.kind);
+        push_string(&mut out, &self.kind);
         if !self.stanza_id.is_empty() {
             out.extend_from_slice(b",\"stanzaId\":");
-            gojson::push_string(&mut out, &self.stanza_id);
+            push_string(&mut out, &self.stanza_id);
         }
         if let Some(p) = self.payload.as_ref().filter(|p| !p.is_empty()) {
             out.extend_from_slice(b",\"payload\":");
-            out.extend_from_slice(&gojson::compact_escape(p));
+            out.extend_from_slice(p);
         }
         out.push(b'}');
         out
     }
 
-    /// Go `json.Unmarshal(body, &Frame{})`.
-    pub fn decode(body: &[u8]) -> Result<Frame, JsonError> {
-        let mut f = Frame::default();
-        let Some(members) = gojson::object_members(body)? else {
-            return Ok(f);
-        };
-        let mut first_err: Option<JsonError> = None;
-        for m in members {
-            if gojson::key_matches(&m.key, "kind") {
-                match gojson::field_string(m.value) {
-                    Ok(Some(s)) => f.kind = s,
-                    Ok(None) => {}
-                    Err(e) => first_err = first_err.or(Some(e)),
-                }
-            } else if gojson::key_matches(&m.key, "stanzaId") {
-                match gojson::field_string(m.value) {
-                    Ok(Some(s)) => f.stanza_id = s,
-                    Ok(None) => {}
-                    Err(e) => first_err = first_err.or(Some(e)),
-                }
-            } else if gojson::key_matches(&m.key, "payload") {
-                f.payload = Some(m.value.to_vec());
-            }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(f),
-        }
+    pub fn decode(body: &[u8]) -> Result<Self, JsonError> {
+        parse_json::<Object<Self>>(body).map(|object| object.0)
     }
 }
 
@@ -116,7 +108,10 @@ impl Frame {
 /// interleaved by a concurrent writer that holds the stream lock).
 pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, f: &Frame) -> Result<(), WireError> {
     if let Some(payload) = f.payload.as_ref().filter(|p| !p.is_empty()) {
-        gojson::validate(payload)?;
+        if payload.len() > MAX_FRAME_LEN {
+            return Err(WireError::TooLong(payload.len()));
+        }
+        json_text(payload)?;
     }
     let body = f.encode();
     if body.len() > MAX_FRAME_LEN {
@@ -143,12 +138,20 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Frame, WireEr
 }
 
 /// The first frame of every stream.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Hello {
     pub from_domain: String,
+    #[serde(default = "version_one")]
     pub ver: i64,
+    #[serde(default)]
     pub caps: Vec<String>,
+    #[serde(default)]
     pub resume_from_seq: i64,
+}
+
+fn version_one() -> i64 {
+    1
 }
 
 impl Hello {
@@ -161,7 +164,7 @@ impl Hello {
     }
     pub fn encode(&self) -> Vec<u8> {
         let mut o = b"{\"fromDomain\":".to_vec();
-        gojson::push_string(&mut o, &self.from_domain);
+        push_string(&mut o, &self.from_domain);
         o.extend_from_slice(format!(",\"ver\":{}", self.ver).as_bytes());
         if !self.caps.is_empty() {
             o.extend_from_slice(b",\"caps\":[");
@@ -169,7 +172,7 @@ impl Hello {
                 if i > 0 {
                     o.push(b',');
                 }
-                gojson::push_string(&mut o, c);
+                push_string(&mut o, c);
             }
             o.push(b']');
         }
@@ -179,99 +182,35 @@ impl Hello {
     pub fn frame(&self) -> Frame {
         Frame::new(KIND_HELLO, "", Some(self.encode()))
     }
-    /// Go `json.Unmarshal(payload, &Hello{})`; a missing payload is Go's
-    /// "unexpected end of JSON input".
-    pub fn decode(payload: Option<&[u8]>) -> Result<Hello, JsonError> {
-        let Some(p) = payload else {
-            return Err(JsonError("unexpected end of JSON input".into()));
-        };
-        let mut h = Hello::default();
-        let Some(members) = gojson::object_members(p)? else {
-            return Ok(h);
-        };
-        let mut first_err: Option<JsonError> = None;
-        for m in members {
-            let r: Result<(), JsonError> = (|| {
-                if gojson::key_matches(&m.key, "fromDomain") {
-                    if let Some(s) = gojson::field_string(m.value)? {
-                        h.from_domain = s;
-                    }
-                } else if gojson::key_matches(&m.key, "ver") {
-                    if let Some(v) = gojson::field_i64(m.value)? {
-                        h.ver = v;
-                    }
-                } else if gojson::key_matches(&m.key, "caps") {
-                    h.caps = gojson::field_string_array(m.value)?.unwrap_or_default();
-                } else if gojson::key_matches(&m.key, "resumeFromSeq") {
-                    if let Some(v) = gojson::field_i64(m.value)? {
-                        h.resume_from_seq = v;
-                    }
-                }
-                Ok(())
-            })();
-            if let Err(e) = r {
-                first_err = first_err.or(Some(e));
-            }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(h),
-        }
+    pub fn decode(payload: Option<&[u8]>) -> Result<Self, JsonError> {
+        parse_json::<Object<Self>>(payload.unwrap_or_default()).map(|object| object.0)
     }
 }
 
 /// The `msg` payload: the per-peer sequence number plus opaque content.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MsgEnvelope {
     pub peer_seq: i64,
     pub content_type: String,
+    #[serde(default, deserialize_with = "raw_payload")]
     pub payload: Option<Vec<u8>>,
 }
 
 impl MsgEnvelope {
     pub fn encode(&self) -> Vec<u8> {
         let mut o = format!("{{\"peerSeq\":{},\"contentType\":", self.peer_seq).into_bytes();
-        gojson::push_string(&mut o, &self.content_type);
+        push_string(&mut o, &self.content_type);
         o.extend_from_slice(b",\"payload\":");
         match self.payload.as_ref().filter(|p| !p.is_empty()) {
-            Some(p) => o.extend_from_slice(&gojson::compact_escape(p)),
+            Some(p) => o.extend_from_slice(p),
             None => o.extend_from_slice(b"null"),
         }
         o.push(b'}');
         o
     }
-    pub fn decode(payload: Option<&[u8]>) -> Result<MsgEnvelope, JsonError> {
-        let Some(p) = payload else {
-            return Err(JsonError("unexpected end of JSON input".into()));
-        };
-        let mut e = MsgEnvelope::default();
-        let Some(members) = gojson::object_members(p)? else {
-            return Ok(e);
-        };
-        let mut first_err: Option<JsonError> = None;
-        for m in members {
-            let r: Result<(), JsonError> = (|| {
-                if gojson::key_matches(&m.key, "peerSeq") {
-                    if let Some(v) = gojson::field_i64(m.value)? {
-                        e.peer_seq = v;
-                    }
-                } else if gojson::key_matches(&m.key, "contentType") {
-                    if let Some(s) = gojson::field_string(m.value)? {
-                        e.content_type = s;
-                    }
-                } else if gojson::key_matches(&m.key, "payload") {
-                    e.payload = Some(m.value.to_vec());
-                }
-                Ok(())
-            })();
-            if let Err(er) = r {
-                first_err = first_err.or(Some(er));
-            }
-        }
-        match first_err {
-            Some(er) => Err(er),
-            None => Ok(e),
-        }
+    pub fn decode(payload: Option<&[u8]>) -> Result<Self, JsonError> {
+        parse_json::<Object<Self>>(payload.unwrap_or_default()).map(|object| object.0)
     }
 }
 
@@ -281,32 +220,21 @@ pub fn encode_seq(peer_seq: i64) -> Vec<u8> {
 }
 
 pub fn decode_seq(payload: Option<&[u8]>) -> Result<i64, JsonError> {
-    let Some(p) = payload else {
-        return Err(JsonError("unexpected end of JSON input".into()));
-    };
-    let mut seq = 0;
-    let mut first_err: Option<JsonError> = None;
-    if let Some(members) = gojson::object_members(p)? {
-        for m in members {
-            if gojson::key_matches(&m.key, "peerSeq") {
-                match gojson::field_i64(m.value) {
-                    Ok(Some(v)) => seq = v,
-                    Ok(None) => {}
-                    Err(e) => first_err = first_err.or(Some(e)),
-                }
-            }
-        }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Sequence {
+        peer_seq: i64,
     }
-    match first_err {
-        Some(e) => Err(e),
-        None => Ok(seq),
-    }
+
+    Ok(parse_json::<Object<Sequence>>(payload.unwrap_or_default())?
+        .0
+        .peer_seq)
 }
 
 /// The content-free stand-in stored for payloads that must never be kept.
 pub fn encode_redacted(content_type: &str, bytes: usize) -> Vec<u8> {
     let mut o = b"{\"redacted\":true,\"contentType\":".to_vec();
-    gojson::push_string(&mut o, content_type);
+    push_string(&mut o, content_type);
     o.extend_from_slice(format!(",\"bytes\":{bytes}}}").as_bytes());
     o
 }
@@ -317,8 +245,7 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_raw_payload_is_rejected_before_writing() {
-        // Go WriteFrame's json.Marshal rejects malformed RawMessage before
-        // touching the transport. Observe only the public writer and bytes.
+        // No prefix may be committed before the payload has been validated.
         let mut bytes = Vec::new();
         let result = write_frame(
             &mut bytes,
@@ -329,12 +256,37 @@ mod tests {
         assert!(bytes.is_empty());
     }
 
+    #[tokio::test]
+    async fn oversized_payload_is_refused_before_json_processing_or_io() {
+        let mut bytes = Vec::new();
+        let result = write_frame(
+            &mut bytes,
+            &Frame::new(KIND_MSG, "large", Some(vec![b'x'; MAX_FRAME_LEN + 1])),
+        )
+        .await;
+        assert!(matches!(result, Err(WireError::TooLong(_))));
+        assert!(bytes.is_empty());
+        let mut header = &((MAX_FRAME_LEN + 1) as u32).to_be_bytes()[..];
+        assert!(matches!(
+            read_frame(&mut header).await,
+            Err(WireError::TooLong(_))
+        ));
+    }
+
     #[test]
-    fn frames_encode_like_go() {
+    fn json_controls_are_escaped_but_line_separators_stay_utf8() {
+        let frame = Frame::new(KIND_ACK, "a<b>&\"\\\n\u{1}\u{2028}\u{2029}é", None);
+        let body = String::from_utf8(frame.encode()).unwrap();
+        assert!(body.contains("a<b>&\\\"\\\\\\n\\u0001\u{2028}\u{2029}é"));
+        assert_eq!(Frame::decode(body.as_bytes()).unwrap(), frame);
+    }
+
+    #[test]
+    fn frames_emit_utf8_json_without_html_escapes() {
         let f = Frame::new(KIND_ACK, "s<1>", Some(encode_seq(3)));
         assert_eq!(
             String::from_utf8(f.encode()).unwrap(),
-            r#"{"kind":"ack","stanzaId":"s\u003c1\u003e","payload":{"peerSeq":3}}"#
+            r#"{"kind":"ack","stanzaId":"s<1>","payload":{"peerSeq":3}}"#
         );
         assert_eq!(
             String::from_utf8(Hello::new("a.test").frame().encode()).unwrap(),
@@ -343,22 +295,80 @@ mod tests {
     }
 
     #[test]
-    fn frame_decode_matches_go_leniency() {
-        let f = Frame::decode(br#"{"KIND":"msg","stanzaId":null,"payload": {"a": 1},"extra":1}"#)
-            .unwrap();
+    fn frames_require_exact_unambiguous_object_members() {
+        let f = Frame::decode(br#"{"kind":"msg","payload": {"a": 1}}"#).unwrap();
         assert_eq!(f.kind, "msg");
         assert_eq!(f.payload.as_deref(), Some(&b"{\"a\": 1}"[..]));
-        assert_eq!(Frame::decode(b"null").unwrap(), Frame::default());
-        assert!(Frame::decode(b"[1]").is_err());
-        assert!(Frame::decode(br#"{"kind":1}"#).is_err());
+        for invalid in [
+            r#"{"KIND":"msg"}"#,
+            r#"{"Kind":"hello"}"#,
+            r#"{"kind":"msg","stanzaId":null}"#,
+            r#"{"kind":"msg","extra":true}"#,
+            r#"{"kind":"msg","kind":"ack"}"#,
+            r#"{"kind":"msg","payload":{"id":1,"\u0069d":2}}"#,
+            r#"{"kind":"msg","payload":"\ud800"}"#,
+            r#"{"kind":"msg","stanzaId":"\uDC00"}"#,
+            r#"{"kind":1}"#,
+            r#"{"kind":"msg"} {}"#,
+            r#"["msg"]"#,
+            "null",
+            "{}",
+            "[]",
+        ] {
+            assert!(Frame::decode(invalid.as_bytes()).is_err(), "{invalid}");
+        }
+        assert!(Frame::decode(b"{\"kind\":\"m\xe2\x82x\"}").is_err());
+        assert!(Frame::decode(b"{\"kind\":\"msg\",\"payload\":\"\xff\"}").is_err());
+    }
+
+    #[test]
+    fn only_named_handshake_and_sequence_fields_are_accepted() {
+        for p in [
+            r#"{"FromDomain":"alpha.test","ver":1}"#,
+            r#"{"fromDomain":"alpha.test","ver":1,"VER":2}"#,
+            r#"{"fromDomain":"alpha.test","caps":[null]}"#,
+            r#"{"fromDomain":"alpha.test","ver":null}"#,
+            r#"["alpha.test",1]"#,
+            "null",
+        ] {
+            assert!(Hello::decode(Some(p.as_bytes())).is_err(), "{p}");
+        }
+        for p in [
+            r#"{"peerSeq":0,"peerSeq":1}"#,
+            r#"{"PeerSeq":1}"#,
+            r#"{"peerSeq":null}"#,
+            r#"{"peerSeq":1.5}"#,
+            "{}",
+            "null",
+            "[1]",
+        ] {
+            assert!(decode_seq(Some(p.as_bytes())).is_err(), "{p}");
+        }
+        assert_eq!(decode_seq(Some(br#"{"peerSeq":0}"#)).unwrap(), 0);
     }
 
     #[test]
     fn missing_or_null_payloads() {
         assert!(Hello::decode(None).is_err());
-        assert_eq!(Hello::decode(Some(b"null")).unwrap(), Hello::default());
-        let e = MsgEnvelope::decode(Some(br#"{"peerSeq":2,"payload":null}"#)).unwrap();
+        assert!(Hello::decode(Some(b"null")).is_err());
+        let e = MsgEnvelope::decode(Some(br#"{"peerSeq":2,"contentType":"x","payload":null}"#))
+            .unwrap();
         assert_eq!(e.payload.as_deref(), Some(&b"null"[..]));
         assert!(MsgEnvelope::decode(Some(br#"{"peerSeq":1.5}"#)).is_err());
+    }
+
+    #[test]
+    fn opaque_payload_keeps_number_precision_and_valid_unicode() {
+        let payload = br#"{ "a" : "x y<" , "b" : [1, 2] }"#;
+        let encoded = Frame::new(KIND_MSG, "", Some(payload.to_vec())).encode();
+        assert_eq!(
+            encoded,
+            br#"{"kind":"msg","payload":{ "a" : "x y<" , "b" : [1, 2] }}"#
+        );
+        let bytes =
+            r#"{"kind":"msg","payload":{"n":123456789012345678901234567890,"html":"😀<b>&"}}"#
+                .as_bytes();
+        let frame = Frame::decode(bytes).unwrap();
+        assert_eq!(frame.encode(), bytes);
     }
 }

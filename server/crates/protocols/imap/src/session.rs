@@ -99,8 +99,7 @@ pub(crate) async fn handle(server: Arc<Server>, socket: tokio::net::TcpStream) {
     session.run().await;
 }
 
-/// Go's `strings.Trim(s, "\"")` / `splitIMAPArgs` operate on the joined,
-/// whitespace-normalised argument string.
+/// Split arguments without collapsing spaces inside a quoted password.
 pub(crate) fn split_args(args: &str) -> Vec<&str> {
     let b = args.as_bytes();
     let (mut out, mut i) = (Vec::new(), 0);
@@ -142,21 +141,19 @@ pub(crate) fn canonical_mailbox(name: &str) -> String {
 /// repeated internal whitespace in `raw_args` (e.g. quoted LOGIN passwords
 /// containing consecutive spaces, #224).
 pub(crate) fn split_command_line(line: &str) -> Option<(&str, &str, &str)> {
-    let rest = line.trim_start();
-    let tag_end = rest.find(char::is_whitespace)?;
-    let tag = &rest[..tag_end];
-    let after_tag = rest[tag_end..].trim_start();
-    if after_tag.is_empty() {
-        return None;
-    }
-    match after_tag.find(char::is_whitespace) {
-        Some(cmd_end) => {
-            let cmd = &after_tag[..cmd_end];
-            let args = after_tag[cmd_end..].trim_start();
-            Some((tag, cmd, args))
-        }
-        None => Some((tag, after_tag, "")),
-    }
+    let (tag, rest) = line.split_once(' ')?;
+    let rest = rest.trim_start_matches(' ');
+    let (cmd, args) = rest.split_once(' ').unwrap_or((rest, ""));
+    (!cmd.is_empty()).then_some((tag, cmd, args.trim_start_matches(' ')))
+}
+
+/// RFC 9051 tag = 1*<any ASTRING-CHAR except "+">. Invalid tags cannot
+/// safely be echoed as the first token in a tagged completion.
+fn valid_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !b"(){%*\"\\+".contains(&b))
 }
 
 struct QResyncSelectSnapshot {
@@ -306,7 +303,7 @@ impl Session {
     /// Continuation line of AUTHENTICATE (`readLineLimited`). Returns `Err(LineError::TooLong)`
     /// or `Err(LineError::Closed)` so the caller can reject oversized lines and close the
     /// connection rather than parsing trailing bytes as new commands (#224).
-    pub(crate) async fn continuation(&mut self) -> Result<String, LineError> {
+    pub(crate) async fn continuation(&mut self) -> Result<Vec<u8>, LineError> {
         if !self.flush().await {
             return Err(LineError::Closed);
         }
@@ -316,7 +313,7 @@ impl Session {
             line = timeout(READ_TIMEOUT, self.conn.read_line()) => line,
         };
         match line {
-            Ok(Ok(line)) => Ok(String::from_utf8_lossy(&line).trim().to_string()),
+            Ok(Ok(line)) => Ok(line),
             Ok(Err(e)) => Err(e),
             Err(_) => Err(LineError::Closed),
         }
@@ -332,9 +329,26 @@ impl Session {
             let Some(raw) = self.next_line().await else {
                 return;
             };
-            let line = String::from_utf8_lossy(&raw);
-            let line = line.trim();
+            let Some(line) = std::str::from_utf8(&raw)
+                .ok()
+                .and_then(|line| line.strip_suffix("\r\n"))
+            else {
+                self.reply("*", "BAD Invalid command");
+                if !self.flush().await {
+                    return;
+                }
+                continue;
+            };
+            let line = line.trim_matches(' ');
             if line.is_empty() {
+                continue;
+            }
+            if line.contains(['\0', '\r']) || !valid_tag(line.split(' ').next().unwrap_or_default())
+            {
+                self.reply("*", "BAD Invalid command");
+                if !self.flush().await {
+                    return;
+                }
                 continue;
             }
             let Some((tag, raw_cmd, args)) = split_command_line(line) else {
@@ -345,7 +359,7 @@ impl Session {
                 }
                 continue;
             };
-            let cmd = raw_cmd.to_uppercase();
+            let cmd = raw_cmd.to_ascii_uppercase();
             let mut quit = false;
             match cmd.as_str() {
                 "CAPABILITY" => {
@@ -930,15 +944,9 @@ impl Session {
         highest_modseq: i64,
     ) {
         self.reply("*", "FLAGS (\\Answered \\Flagged \\Draft \\Deleted \\Seen)");
-        // Go emits a trailing space here (reply(fmt, "")).
-        self.out
-            .extend_from_slice(format!("* {total} EXISTS \r\n").as_bytes());
-        self.out.extend_from_slice(
-            format!("* OK [UIDVALIDITY {uid_validity}] UIDs valid \r\n").as_bytes(),
-        );
-        self.out.extend_from_slice(
-            format!("* OK [UIDNEXT {next_uid}] Predicted next UID \r\n").as_bytes(),
-        );
+        self.reply("*", &format!("{total} EXISTS"));
+        self.reply("*", &format!("OK [UIDVALIDITY {uid_validity}] UIDs valid"));
+        self.reply("*", &format!("OK [UIDNEXT {next_uid}] Predicted next UID"));
         self.reply(
             "*",
             "OK [PERMANENTFLAGS (\\Answered \\Flagged \\Draft \\Deleted \\Seen)] Flags permitted",
@@ -970,7 +978,7 @@ impl Session {
 }
 
 fn fallback_uid_validity() -> i64 {
-    // Non-security jitter, as in Go: microsecond clock plus 0..1e6.
+    // Non-security jitter on the microsecond clock.
     let micros = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_micros() as i64)
@@ -1073,15 +1081,22 @@ fn find_select_params(args: &str) -> Option<usize> {
 }
 
 pub(crate) fn parse_select_args(args: &str) -> Result<SelectRequest, &'static str> {
+    fn folder_name(arg: &str) -> String {
+        canonical_mailbox(
+            arg.strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(arg),
+        )
+    }
     let Some(param_start) = find_select_params(args) else {
         return Ok(SelectRequest {
-            folder: canonical_mailbox(args.trim_matches('"')),
+            folder: folder_name(args),
             condstore: false,
             qresync: None,
         });
     };
     let folder_raw = args[..param_start].trim();
-    let folder = canonical_mailbox(folder_raw.trim_matches('"'));
+    let folder = folder_name(folder_raw);
     let trimmed = args.trim_end();
     let inner = trimmed[param_start + 1..trimmed.len() - 1].trim();
     let mut condstore = false;
@@ -1200,7 +1215,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn split_args_matches_go_splitimapargs() {
+    fn split_args_retains_quoted_arguments() {
         assert_eq!(split_args("user pass"), vec!["user", "pass"]);
         assert_eq!(
             split_args("\"a@b\" \"my secret password\""),

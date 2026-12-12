@@ -144,8 +144,7 @@ async fn production_cache_reloads_authoritatively_and_revokes_live_delivery() {
             )
             .await
             .unwrap();
-        // Go's config observer updates the cache but does not wake federation:
-        // live eviction converges on its existing 20-second reconcile ticker.
+        // The observer updates the cache. Live eviction converges on its existing 20-second reconcile ticker.
         assert!(
             tokio::time::timeout(Duration::from_millis(250), peer.read_frame())
                 .await
@@ -182,7 +181,7 @@ async fn production_cache_reloads_authoritatively_and_revokes_live_delivery() {
 }
 
 #[tokio::test]
-async fn invalid_leaf_material_leaves_only_federation_inert_like_go() {
+async fn invalid_leaf_material_leaves_only_federation_inert() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     assert!(Runtime::prepare(
         Some(listener),
@@ -199,7 +198,7 @@ async fn invalid_leaf_material_leaves_only_federation_inert_like_go() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn losing_only_notify_connection_preserves_the_last_go_feature_snapshot() {
+async fn losing_only_notify_connection_preserves_the_last_feature_snapshot() {
     use setjoin_federation::{
         service::TypingChannel,
         stream::{dial, PeerEndpoint},
@@ -306,8 +305,8 @@ async fn losing_only_notify_connection_preserves_the_last_go_feature_snapshot() 
         .unwrap();
         cut.cancel();
         tokio::time::sleep(Duration::from_millis(300)).await;
-        // Go's pgnotify.Listener refreshes only after reconnect; losing the
-        // direct connection does not invalidate a still-usable DB snapshot.
+        // The direct connection will retry. The last valid feature snapshot
+        // must remain in force until the subscriber reads a replacement.
         service
             .send_typing(
                 &ctx,
@@ -324,11 +323,14 @@ async fn losing_only_notify_connection_preserves_the_last_go_feature_snapshot() 
             .await
             .unwrap()
             .unwrap();
-        let expected: serde_json::Value =
-            serde_json::from_str(include_str!("../oracle/typing-go.json")).unwrap();
+        assert_eq!(frame.kind, "ephemeral");
+        assert_eq!(frame.stanza_id, "");
+        let payload: serde_json::Value = serde_json::from_slice(&frame.payload.unwrap()).unwrap();
         assert_eq!(
-            String::from_utf8(frame.encode()).unwrap(),
-            expected["frames"]["dm"].as_str().unwrap()
+            payload,
+            serde_json::json!({
+                "op":"typing", "fromAddr":"alice@zulu.test", "toAddr":"bob@alpha.test",
+            })
         );
     })
     .catch_unwind()

@@ -1,4 +1,4 @@
-//! Frozen clamd framing, serialized connection reuse and fail-closed scan errors.
+//! clamd framing, serialized connection reuse and fail-closed scan errors.
 use crate::BoxStream;
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -84,7 +84,7 @@ impl ClamAv {
             Err(()) => return Err(()),
         };
         // A cancellation/error drops the taken connection; only an entire valid
-        // exchange can put it back. Go invalidates after protocol errors too.
+        // exchange can put it back.
         let valid = if data.is_none() {
             reply.windows(4).any(|w| w == b"PONG")
         } else {

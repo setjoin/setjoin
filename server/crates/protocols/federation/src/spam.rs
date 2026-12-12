@@ -3,7 +3,6 @@
 //! payload pre-checks that keep an undeliverable payload from aborting the
 //! applier's transaction.
 
-use crate::gojson;
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -167,17 +166,10 @@ pub fn decode_room_op(payload: Option<&[u8]>) -> String {
 }
 
 fn string_member(payload: Option<&[u8]>, name: &str) -> String {
-    let mut out = String::new();
-    if let Some(Ok(Some(members))) = payload.map(gojson::object_members) {
-        for m in members {
-            if gojson::key_matches(&m.key, name) {
-                if let Ok(Some(s)) = gojson::field_string(m.value) {
-                    out = s;
-                }
-            }
-        }
-    }
-    out
+    payload
+        .and_then(|p| setjoin_contracts::json::parse_json::<serde_json::Value>(p).ok())
+        .and_then(|value| value.get(name)?.as_str().map(str::to_owned))
+        .unwrap_or_default()
 }
 
 fn parse_hex4(bytes: &[u8]) -> Option<u16> {

@@ -2,6 +2,8 @@ BEGIN;
 SET LOCAL session_replication_role='replica';
 DELETE FROM mailbox_audit_log WHERE mailbox_id BETWEEN 9348021 AND 9348023;
 COMMIT;
+DELETE FROM webhook_publications WHERE subject_user_id BETWEEN 9348011 AND 9348013 OR subject_mailbox_id BETWEEN 9348021 AND 9348023;
+DELETE FROM notify_intents WHERE channel IN ('tag:9348021','tag:9348022','tag:9348023','calendar:9348021','calendar:9348022','calendar:9348023');
 DELETE FROM aliases WHERE mailbox_id BETWEEN 9348021 AND 9348023;
 UPDATE domains SET catch_all_mailbox_id=NULL WHERE id BETWEEN 9348001 AND 9348003;
 DELETE FROM messages WHERE mailbox_id BETWEEN 9348021 AND 9348023;

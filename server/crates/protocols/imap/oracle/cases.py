@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Author IMAP session stimuli. Never writes Go responses: the Go recorder
-(mailserver/internal/imap/listener_oracle_record_test.go) fills `response`.
+"""Author IMAP listener requests. The Rust client checks replies and effects.
 
 A step is one client write followed by a read bounded by `until`:
   "<tag>"  read lines up to and including the line that starts with "<tag> "
@@ -78,13 +77,13 @@ def build():
         cmd("a1", f'LOGIN """alice@imap1.test""" "{PW}"'),
         cmd("a2", "SELECT Inbox"),
     ]))
-    s.append(session("login-argument-quirks", [
+    s.append(session("login-argument-validation", [
         cmd("a1", "LOGIN {11+} abcdefghijk"),
         cmd("a2", f'LOGIN "jack@imap1.test" "{SPACED}"'),
         *auth_plain("a3", "jack@imap1.test", SPACED),
         cmd("a4", "SELECT Inbox"),
     ]))
-    s.append(session("tag-and-separator-quirks", [
+    s.append(session("tag-and-separator-validation", [
         step("", "*"), step("* NOOP\r\n", "*"), step("+ NOOP\r\n", "+"),
         step("u1\u00a0NOOP\r\n", "u1"), step("u2\u0085NOOP\r\n", "u2"),
         step("u3 NOOP\r", "none"), step("\nu4 NOOP\r\n", "u4"),

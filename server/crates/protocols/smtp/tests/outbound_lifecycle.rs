@@ -39,14 +39,14 @@ async fn worker_waits_for_its_first_tick_and_cancellation_closes_a_silent_mx() {
         .await
         .unwrap();
     let corpus: serde_json::Value =
-        serde_json::from_str(include_str!("../oracle/outbound-go.json")).unwrap();
+        serde_json::from_str(include_str!("../oracle/outbound-requests.json")).unwrap();
     owner
-        .batch_execute(corpus[0]["case"]["sql"].as_str().unwrap())
+        .batch_execute(corpus[0]["sql"].as_str().unwrap())
         .await
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let worker = OutboundWorker::new(
-        WorkerPool::from_dsn(&db.dsn, 8).unwrap(),
+        WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap(),
         Arc::new(InlineOnly),
         Arc::new(Peer(listener.local_addr().unwrap())),
         "fixture.local".into(),
@@ -59,7 +59,7 @@ async fn worker_waits_for_its_first_tick_and_cancellation_closes_a_silent_mx() {
         tokio::time::timeout(Duration::from_millis(300), listener.accept())
             .await
             .is_err(),
-        "Go has no eager first tick"
+        "worker must wait for the first scheduled tick"
     );
     let (mut socket, _) = tokio::time::timeout(Duration::from_secs(12), listener.accept())
         .await

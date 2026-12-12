@@ -88,8 +88,8 @@ impl TransportSecurity {
             }
             Err(error) => {
                 eprintln!("SMTP transport feature reload: {error}");
-                // Frozen toggle.Reload's conservative failure map: positive
-                // DNSSEC/DANE stay on; MTA-STS/report product gates go off.
+                // On reload failure keep DNSSEC and DANE on and disable
+                // the MTA-STS and reporting product gates.
                 *self
                     .features
                     .write()
@@ -214,7 +214,7 @@ fn unavailable(host: &str) -> String {
     format!("DANE: server {host} unreachable — TLSA lookup failed per RFC 7672 §2.1")
 }
 
-/// Frozen Go sends one UDP query to the first configured resolver, with DO/RD.
+/// Send one UDP query to the first configured resolver, with DO/RD.
 /// Hickory owns query IDs, source-port selection and response matching.
 pub struct SystemTlsa {
     nameserver: std::net::SocketAddr,

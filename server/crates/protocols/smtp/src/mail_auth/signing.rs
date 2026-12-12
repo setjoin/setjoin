@@ -1,14 +1,8 @@
 //! Outbound DKIM signing and inbound ARC sealing through `mail-auth`.
 //!
-//! Owner-approved security fix 2026-11-05 (#492, #493). Frozen Go's signing
-//! queried columns the active schema lacks (so it never signed), emitted a bare
-//! header value without the `DKIM-Signature:` field name, sealed ARC without
-//! authenticating the incoming chain (any prior seal gave `cv=pass`), scanned
-//! message bodies for ARC instances and let the counter wrap. Here keys come from
-//! the active `domain_signing_keys` columns, the header is a complete standard
-//! field, the incoming chain is verified (`cv=pass` only on a verified chain,
-//! `cv=fail` otherwise, no seal on a chain that already failed) and instances
-//! come from the parsed chain.
+//! Sign only with the active domain's keys. ARC verifies the incoming chain,
+//! derives the instance from parsed sets and seals with the receiving domain.
+//! A failed or malformed chain cannot be extended (#492, #493).
 use super::{
     bridge::{authenticator, TxtCache},
     Dns,
@@ -130,16 +124,6 @@ pub async fn load_signer(db: &WorkerPool, domain: &str) -> Option<Loaded> {
     if domain.is_empty() {
         return None;
     }
-    if crate::mutants::on("dkim-sign-legacy-columns") {
-        // Frozen Go queried columns the active schema lacks, so it never signed.
-        crate::worker_query(
-            db,
-            "SELECT private_key FROM domain_signing_keys WHERE domain=$1 AND enabled=TRUE LIMIT 1",
-            &[(&domain, Type::TEXT)],
-        )
-        .await
-        .ok()?;
-    }
     let rows = crate::worker_query(
         db,
         "SELECT k.selector,k.algorithm,k.private_key_pem FROM domain_signing_keys k \
@@ -202,15 +186,7 @@ pub(crate) async fn seal_inbound(
 ) -> Option<Vec<u8>> {
     let signer = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        load_signer(
-            db,
-            if crate::mutants::on("arc-seal-with-from-domain") {
-                // Frozen Go sealed with the attacker-controlled From-header domain.
-                inputs.from_domain
-            } else {
-                inputs.seal_domain
-            },
-        ),
+        load_signer(db, inputs.seal_domain),
     )
     .await
     .ok()??;
@@ -233,7 +209,7 @@ pub(crate) async fn seal_inbound(
     let dkim = auth
         .verify_dkim(Parameters::new(&message).with_txt_cache(&cache))
         .await;
-    let mut arc = auth
+    let arc = auth
         .verify_arc(Parameters::new(&message).with_txt_cache(&cache))
         .await;
     let has_chain = !message.ams_headers.is_empty()
@@ -242,10 +218,6 @@ pub(crate) async fn seal_inbound(
     if has_chain && arc.sets().is_empty() {
         // Counted-but-unparsable or oversized chain: there is nothing to extend.
         return None;
-    }
-    if crate::mutants::on("arc-trust-presence") && has_chain {
-        // Frozen Go: any prior seal yields cv=pass without authenticating it.
-        arc = arc.with_result(mail_auth::DkimResult::Pass);
     }
     let ip: std::net::IpAddr = inputs.ip.parse().ok()?;
     let spf = SpfOutput::new(inputs.from_domain.to_owned()).with_result(spf_result(inputs.spf));
@@ -290,13 +262,15 @@ pub async fn sign_outbound(
     forwarded: bool,
 ) -> Vec<u8> {
     let domain = envelope.rsplit_once('@').map_or("", |(_, d)| d);
-    if forwarded && !crate::mutants::on("dkim-sign-forwards") {
+    if forwarded {
         return raw.to_vec();
     }
     let (_, from) = setjoin_mime::parse_from(&setjoin_mime::extract_header(raw, "From"));
-    let from = setjoin_mime::go_lossy(&from);
+    let Ok(from) = std::str::from_utf8(&from) else {
+        return raw.to_vec();
+    };
     let from_domain = from.rsplit_once('@').map_or("", |(_, d)| d);
-    if !from_domain.eq_ignore_ascii_case(domain) && !crate::mutants::on("dkim-sign-foreign-from") {
+    if !from_domain.eq_ignore_ascii_case(domain) {
         return raw.to_vec();
     }
     let Some(signer) = load_signer(db, domain).await else {
@@ -305,21 +279,12 @@ pub async fn sign_outbound(
     let Ok(header) = signer.dkim_header(raw) else {
         return raw.to_vec();
     };
-    // Frozen Go prepended SignDKIM's bare value without the field name.
-    let header = if crate::mutants::on("dkim-sign-bare-header") {
-        header
-            .strip_prefix("DKIM-Signature: ")
-            .unwrap_or(&header)
-            .to_owned()
-    } else {
-        header
-    };
     let mut message = header.into_bytes();
     message.extend_from_slice(raw);
     message
 }
-/// Go's sendData body frame (dot stuffing and the extra final CRLF), kept for
-/// the wire-compatible remote DATA exchange of #350.
+/// SMTP DATA transparency (RFC 5321 §4.5.2). Keep existing line boundaries,
+/// complete an unterminated final line, then emit the separate dot line.
 pub fn outbound_data_frame(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len() + raw.len() / 50 + 5);
     let mut i = 0;
@@ -341,6 +306,9 @@ pub fn outbound_data_frame(raw: &[u8]) -> Vec<u8> {
         }
         i += 1
     }
-    out.extend_from_slice(b"\r\n.\r\n");
+    if !out.is_empty() && !out.ends_with(b"\r\n") {
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b".\r\n");
     out
 }

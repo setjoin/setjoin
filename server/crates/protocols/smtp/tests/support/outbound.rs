@@ -1,4 +1,29 @@
-//! Frozen-Go seed + one tick, including actual remote SMTP wire receipts.
+//! Shared queue, object store and receiving MTA fixtures for the host and worker.
+#[path = "outbound/contract.rs"]
+mod contract;
+#[path = "outbound/policy.rs"]
+mod policy;
+#[path = "outbound/wire.rs"]
+mod wire;
+
+pub fn fetch_count(name: &str) -> usize {
+    policy::fetch(name).expect("unknown fetch contract").0
+}
+
+pub fn cases(corpus: &str, count: usize) -> Vec<Value> {
+    let cases: Vec<Value> = serde_json::from_str(corpus).unwrap();
+    let mut names = std::collections::HashSet::new();
+    assert_eq!(cases.len(), count, "missing protocol inputs");
+    for case in &cases {
+        let name = case["name"].as_str().unwrap();
+        assert!(
+            !name.is_empty() && names.insert(name),
+            "missing or duplicate input {name}"
+        );
+    }
+    cases
+}
+
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
@@ -100,9 +125,9 @@ pub async fn replay_with(
 ) {
     replay_fixture(corpus, name, source, configure, "").await
 }
-/// Database-boundary faults qualify the observer; no product mutant switches.
+/// Inject an isolated database fault at the fixture boundary.
 #[allow(dead_code)] // Also compiled by the gateway's independent native-store replay.
-pub async fn replay_mutant(corpus: &str, name: &str, install: &str) {
+pub async fn replay_with_db_fault(corpus: &str, name: &str, install: &str) {
     replay_fixture(corpus, name, None, &|worker, _| worker, install).await
 }
 async fn replay_fixture(
@@ -118,13 +143,12 @@ async fn replay_fixture(
     };
     let owner = db.connect().await.unwrap();
     let corpus: Value = serde_json::from_str(corpus).unwrap();
-    let recorded = corpus
+    let case = corpus
         .as_array()
         .unwrap()
         .iter()
-        .find(|v| v["case"]["name"] == name)
-        .expect("recorded case");
-    let case = &recorded["case"];
+        .find(|row| row["name"] == name)
+        .expect("required SMTP input");
     owner
         .batch_execute(include_str!("../../oracle/outbound-cleanup.sql"))
         .await
@@ -133,7 +157,7 @@ async fn replay_fixture(
         .batch_execute(
             "DROP TRIGGER IF EXISTS gofree_smtp4_report_failure ON tls_rpt_sessions; \
              DROP FUNCTION IF EXISTS public.gofree_smtp4_report_failure() CASCADE; \
-             DELETE FROM tls_rpt_sessions;",
+             DELETE FROM tls_rpt_sessions WHERE policy_domain='dest.test';",
         )
         .await
         .unwrap();
@@ -146,6 +170,13 @@ async fn replay_fixture(
         .await
         .unwrap();
     owner.batch_execute(install).await.unwrap();
+    if name == "report-storage-unavailable" {
+        // The current schema permanently owns tls_rpt_sessions. A scoped
+        // trigger raises the missing-relation SQLSTATE for this writer only.
+        owner.batch_execute("CREATE FUNCTION public.test_report_unavailable() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION USING ERRCODE='42P01', MESSAGE='unavailable test relation'; END$$;
+            CREATE TRIGGER test_report_unavailable BEFORE INSERT ON tls_rpt_sessions FOR EACH ROW WHEN (NEW.policy_domain='dest.test') EXECUTE FUNCTION public.test_report_unavailable()").await.unwrap();
+    }
+    let expected = contract::Plan::before(&owner, case).await;
     let mut admin = if case["backlog"] == true {
         Some(
             setjoin_pg::workers::DirectListener::connect(
@@ -158,7 +189,7 @@ async fn replay_fixture(
     } else {
         None
     };
-    let receipts = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let receipts = Arc::new(Mutex::new(Vec::<wire::Session>::new()));
     let (stop, rx) = watch::channel(false);
     let mut tasks = JoinSet::new();
     let s3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -229,7 +260,7 @@ async fn replay_fixture(
         }
     }
     let worker = OutboundWorker::new(
-        WorkerPool::from_dsn(&db.dsn, 8).unwrap(),
+        WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap(),
         source
             .map(|factory| factory(s3_addr))
             .unwrap_or_else(|| Arc::new(NoBlobs)),
@@ -294,41 +325,13 @@ async fn replay_fixture(
         }
         listener.close().await.unwrap();
     }
-    let observe = if case["observe_file"] == "transport-report-observe.sql" {
-        include_str!("../../oracle/transport-report-observe.sql")
-    } else if case["observe_file"] == "transport-observe.sql" {
-        include_str!("../../oracle/transport-observe.sql")
-    } else if case["observe_file"] == "outbound-backlog-observe.sql" {
-        include_str!("../../oracle/outbound-backlog-observe.sql")
-    } else {
-        include_str!("../../oracle/outbound-observe.sql")
-    };
-    let observation_sql = format!("SELECT ({})::text", observe.trim().trim_end_matches(';'));
-    let observed: Value = serde_json::from_str(
-        &owner
-            .query_one(&observation_sql, &[])
-            .await
-            .unwrap()
-            .get::<_, String>(0),
-    )
-    .unwrap();
-    let mut actual = receipts.lock().await.clone();
-    actual.sort_by_key(Value::to_string);
-    let mut expected = recorded["receipts"].as_array().unwrap().clone();
-    expected.sort_by_key(Value::to_string);
+    let observed = contract::observe(&owner, case).await;
+    let sessions = std::mem::take(&mut *receipts.lock().await);
+    if name == "report-storage-unavailable" {
+        owner.batch_execute("DROP TRIGGER test_report_unavailable ON tls_rpt_sessions; DROP FUNCTION public.test_report_unavailable();").await.unwrap();
+    }
     if let Some(sql) = case["teardown_sql"].as_str().filter(|s| !s.is_empty()) {
-        // V306 (#244) made `tls_rpt_sessions` a permanent schema table; preserve it on shared
-        // test databases without modifying immutable frozen-Go oracle JSON files.
-        let sanitized = sql
-            .replace(
-                "DROP TABLE IF EXISTS tls_rpt_sessions",
-                "DROP TRIGGER IF EXISTS gofree_smtp4_report_failure ON tls_rpt_sessions; DELETE FROM tls_rpt_sessions",
-            )
-            .replace(
-                "DROP FUNCTION IF EXISTS public.gofree_smtp4_report_failure()",
-                "DROP FUNCTION IF EXISTS public.gofree_smtp4_report_failure() CASCADE",
-            );
-        owner.batch_execute(&sanitized).await.unwrap();
+        owner.batch_execute(sql).await.unwrap();
     }
     owner
         .batch_execute(include_str!("../../oracle/outbound-cleanup.sql"))
@@ -338,239 +341,20 @@ async fn replay_fixture(
         .batch_execute(
             "DROP TRIGGER IF EXISTS gofree_smtp4_report_failure ON tls_rpt_sessions; \
              DROP FUNCTION IF EXISTS public.gofree_smtp4_report_failure() CASCADE; \
-             DELETE FROM tls_rpt_sessions;",
+             DELETE FROM tls_rpt_sessions WHERE policy_domain='dest.test';",
         )
         .await
         .unwrap();
-    fn normalize(value: &mut Value) {
-        match value {
-            Value::String(s) => {
-                if let (Some(start), Some(end)) = (s.find(" tcp "), s.find(": i/o timeout")) {
-                    if start < end {
-                        s.replace_range(start + 1..end, "tcp <local>-><peer>");
-                    }
-                }
-            }
-            Value::Array(v) => {
-                for x in v {
-                    normalize(x)
-                }
-            }
-            Value::Object(v) => {
-                for x in v.values_mut() {
-                    normalize(x)
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut observed = observed;
-    normalize(&mut observed);
-    let mut expected_effects = recorded["effects"].clone();
-    for value in [&mut observed, &mut expected_effects] {
-        value["traces"]
-            .as_array_mut()
-            .unwrap()
-            .sort_by_key(Value::to_string)
-    }
-    if install.is_empty() {
-        assert_and_normalize_fixed_case(
-            name,
-            &mut alerts,
-            &mut actual,
-            &mut observed,
-            &expected_effects,
-            &expected,
-        );
-    }
-    if case["backlog"] == true {
-        let expected_alerts = recorded["admin_alerts"]
-            .as_array()
-            .map(|rows| {
-                rows.iter()
-                    .map(|x| x.as_str().unwrap().to_owned())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        assert_eq!(alerts, expected_alerts, "{name}: admin backlog alerts");
-    }
-    assert_eq!(actual, expected, "{name}: remote SMTP wire");
-    assert_eq!(
-        *blob_requests.lock().await,
-        recorded["blob_requests"]
-            .as_array()
-            .map(|v| v
-                .iter()
-                .map(|x| x.as_str().unwrap().to_owned())
-                .collect::<Vec<_>>())
-            .unwrap_or_default(),
-        "{name}: object-store I/O"
+    expected.check(
+        name,
+        observed,
+        sessions,
+        &blob_requests.lock().await,
+        &alerts,
     );
-    assert_eq!(observed, expected_effects, "{name}: committed effects");
 }
 
-/// Assert fixed behavior for `#278` and `#282` before normalizing changed fields
-/// back to the immutable frozen-Go recordings (`ARCH-031`).
-fn assert_and_normalize_fixed_case(
-    name: &str,
-    alerts: &mut Vec<String>,
-    actual: &mut Vec<Value>,
-    observed: &mut Value,
-    expected_effects: &Value,
-    expected_receipts: &[Value],
-) {
-    match name {
-        "future-backlog-alert" => {
-            assert_eq!(
-                alerts.len(),
-                1,
-                "{name}: backlog pg_notify must succeed (#278)"
-            );
-            let payload: Value = serde_json::from_str(&alerts[0]).unwrap();
-            assert_eq!(payload, json!({"type": "queue_backlog", "depth": 1001}));
-            alerts.clear();
-        }
-        "rcpt-251-is-accepted" => {
-            assert_eq!(
-                actual[0]["commands"],
-                json!([
-                    "EHLO <hostname>",
-                    "MAIL FROM:<sender@smtp3.test>",
-                    "RCPT TO:<one@dest.test>",
-                    "DATA"
-                ]),
-                "{name}: RCPT 251 must continue to DATA (#278)"
-            );
-            assert_eq!(actual[0]["data"].as_array().unwrap().len(), 1);
-            assert_eq!(observed["attempts"][0]["smtp_code"], json!(250));
-            assert_eq!(observed["attempts"][0]["smtp_text"], json!("250 queued"));
-            assert_eq!(observed["attempts"][0]["outcome"], json!("accepted"));
-            *actual = expected_receipts.to_vec();
-            observed["attempts"][0]["smtp_code"] = json!(251);
-            observed["attempts"][0]["smtp_text"] = json!("251 user not local");
-        }
-        "partial-first-rejected"
-        | "pooled-failure-retries-fresh"
-        | "pool-plaintext-cannot-serve-new-dane"
-        | "pool-session-without-a-matching-record-is-not-reused" => {
-            let row = &observed["queue"][0];
-            assert_eq!(
-                row["status"],
-                json!("deferred"),
-                "{name}: partial acceptance must not mark queue delivered (#278)"
-            );
-            assert_eq!(row["delivered"], json!(false));
-            assert_eq!(row["backoff_minutes"], json!(1));
-            assert!(
-                row["last_error"]
-                    .as_str()
-                    .unwrap_or("")
-                    .starts_with("partial delivery (1/2 failed): "),
-                "{name}: unexpected last_error: {}",
-                row["last_error"]
-            );
-            observed["queue"][0] = expected_effects["queue"][0].clone();
-        }
-        "delivered-update-connection-lost" | "trace-connection-lost" => {
-            assert_eq!(
-                observed["traces"],
-                json!([]),
-                "{name}: delivered update and trace must commit atomically (#278)"
-            );
-            let row = &observed["queue"][0];
-            assert_eq!(row["status"], json!("deferred"));
-            assert_eq!(row["delivered"], json!(false));
-            assert_eq!(row["attempt_count"], json!(1));
-            assert_eq!(row["backoff_minutes"], json!(1));
-            assert!(
-                row["last_error"]
-                    .as_str()
-                    .unwrap_or("")
-                    .starts_with("failed to mark delivered: "),
-                "{name}: unexpected last_error: {}",
-                row["last_error"]
-            );
-            observed["queue"][0] = expected_effects["queue"][0].clone();
-            observed["traces"] = expected_effects["traces"].clone();
-        }
-        "cached-invalid-version-is-not-revalidated" | "cached-null-slice-clears-earlier-value" => {
-            assert_eq!(
-                observed["queue"][0]["status"],
-                json!("delivered"),
-                "{name}: malformed cached MTA-STS policy must be ignored (#282)"
-            );
-            assert!(observed["attempts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|a| a["outcome"] == json!("accepted")));
-            *actual = expected_receipts.to_vec();
-            observed["queue"] = expected_effects["queue"].clone();
-            observed["attempts"] = expected_effects["attempts"].clone();
-            observed["traces"] = expected_effects["traces"].clone();
-        }
-        "id-without-version-fetches" | "unknown-mode-is-cached" => {
-            assert_eq!(
-                observed["policies"],
-                json!([]),
-                "{name}: invalid MTA-STS TXT/mode must not be cached (#282)"
-            );
-            observed["policies"] = expected_effects["policies"].clone();
-        }
-        "empty-mx-is-still-a-field" => {
-            assert_eq!(
-                observed["policies"],
-                json!([]),
-                "{name}: empty mx entry must be rejected (#282)"
-            );
-            assert_eq!(observed["queue"][0]["status"], json!("delivered"));
-            *actual = expected_receipts.to_vec();
-            observed["queue"] = expected_effects["queue"].clone();
-            observed["attempts"] = expected_effects["attempts"].clone();
-            observed["traces"] = expected_effects["traces"].clone();
-            observed["policies"] = expected_effects["policies"].clone();
-        }
-        "tls-rpt-dane-failure-aggregates" => {
-            assert_eq!(
-                observed["tls_sessions"][0]["result"],
-                json!("dane-required"),
-                "{name}: DANE lookup failure must classify as dane-required (#282)"
-            );
-            observed["tls_sessions"][0]["result"] =
-                expected_effects["tls_sessions"][0]["result"].clone();
-        }
-        "report-required-tls-absence" => {
-            assert_eq!(
-                observed["tls_sessions"][0]["result"],
-                json!("starttls-not-supported"),
-                "{name}: missing STARTTLS must classify as starttls-not-supported (#282)"
-            );
-            observed["tls_sessions"][0]["result"] =
-                expected_effects["tls_sessions"][0]["result"].clone();
-        }
-        "report-dane-mismatch-classified-certificate-expired" => {
-            assert_eq!(
-                observed["tls_sessions"][0]["result"],
-                json!("tlsa-invalid"),
-                "{name}: DANE cert mismatch must classify as tlsa-invalid (#282)"
-            );
-            observed["tls_sessions"][0]["result"] =
-                expected_effects["tls_sessions"][0]["result"].clone();
-        }
-        "report-version-prefix-and-trim" => {
-            assert_eq!(
-                observed["tls_sessions"][0]["uri"],
-                json!(""),
-                "{name}: malformed v=TLSRPTv1junk TXT must be rejected (#282)"
-            );
-            observed["tls_sessions"][0]["uri"] = expected_effects["tls_sessions"][0]["uri"].clone();
-        }
-        _ => {}
-    }
-}
-
-// Go's httptest handler records URL.Path, after percent decoding, rather than
-// RequestURI. Keep that same object-key observation boundary in the Rust peer.
+// The object key is the decoded path component (the query is unrelated).
 fn decoded_path(path: &str) -> String {
     let bytes = path.as_bytes();
     let mut output = Vec::new();
@@ -624,7 +408,7 @@ async fn serve_mta(
     socket: TcpStream,
     host: String,
     case: Value,
-    receipts: Arc<Mutex<Vec<Value>>>,
+    receipts: Arc<Mutex<Vec<wire::Session>>>,
     accepted: Arc<std::sync::atomic::AtomicUsize>,
     gate: Arc<tokio::sync::Notify>,
 ) {
@@ -648,16 +432,12 @@ async fn serve_mta(
         if !matches!(io.read_line(&mut line).await, Ok(n) if n > 0) {
             break;
         }
-        let line = line.trim_end_matches(['\r', '\n']);
-        commands.push(
-            if line.starts_with("EHLO ") {
-                "EHLO <hostname>"
-            } else {
-                line
-            }
-            .to_owned(),
-        );
+        let line = line.strip_suffix("\r\n").expect("SMTP command terminator");
+        assert!(!line.contains(['\r', '\n']));
+        commands.push(line.to_owned());
         if (line.starts_with("EHLO ") && case["hang_at"] == "ehlo")
+            || (line.starts_with("MAIL FROM:") && case["hang_at"] == "mail")
+            || (line.starts_with("RCPT TO:") && case["hang_at"] == "rcpt")
             || (line == "DATA" && case["hang_at"] == "data")
         {
             continue;
@@ -721,7 +501,7 @@ async fn serve_mta(
                     break;
                 }
             }
-            data.push(STANDARD.encode(body));
+            data.push(body);
             if case["hang_at"] == "final" {
                 continue;
             }
@@ -737,10 +517,11 @@ async fn serve_mta(
             break;
         }
     }
-    receipts
-        .lock()
-        .await
-        .push(json!({"host":host,"commands":commands,"data":data}));
+    receipts.lock().await.push(wire::Session {
+        host,
+        commands,
+        data,
+    });
 }
 
 /// The cases share one database and fixed fixtures: libtest's threads must take turns.

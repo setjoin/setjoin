@@ -1,4 +1,80 @@
-//! Immutable frozen-Go transcripts replayed at the listener's TCP boundary.
+//! Exercise the public LDAP listener over TCP and verified TLS.
+#[path = "client.rs"]
+mod client;
+#[path = "directory_contract.rs"]
+mod directory_contract;
+use ldap3_proto::proto::{LdapOp, LdapResultCode};
+use serde_json::Value;
+const BASE: &str = include_str!("../oracle/requests.json");
+const EXTENDED: &str = include_str!("../oracle/extended-requests.json");
+const EDGES: &str = include_str!("../oracle/edges-requests.json");
+const CANCEL: &str = include_str!("../oracle/cancel-requests.json");
+const THREAT: &str = include_str!("../oracle/threat-policy-requests.json");
+fn session(raw: &str, name: &str) -> Value {
+    let mut matching = serde_json::from_str::<Vec<Value>>(raw)
+        .unwrap()
+        .into_iter()
+        .filter(|c| c["name"] == name);
+    let found = matching
+        .next()
+        .unwrap_or_else(|| panic!("missing LDAP request {name}"));
+    assert!(matching.next().is_none(), "duplicate LDAP request {name}");
+    found
+}
+
+async fn plaintext(server: Server, raw: &str, names: &[&str]) {
+    use LdapResultCode::*;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(Arc::new(server.with_threat_gate(Arc::new(FixtureGate))).serve(l, rx));
+    for name in names {
+        let c = session(raw, name);
+        let steps = c["steps"].as_array().unwrap();
+        let starttls = *name == "configured-starttls";
+        assert_eq!(c["transport"], if starttls { "starttls" } else { "plain" });
+        assert_eq!(steps.len(), if starttls { 2 } else { 1 });
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+        for (i, step) in steps.iter().enumerate() {
+            let reply = match (*name, i) {
+                ("plaintext-bind" | "anonymous-bind", 0) | ("configured-starttls", 1) => {
+                    client::bind(InappropriateAuthentication)
+                }
+                ("unbound-search", 0) => {
+                    LdapOp::SearchResultDone(client::result(InsufficentAccessRights, ""))
+                }
+                ("unbound-compare", 0) => {
+                    LdapOp::CompareResult(client::result(InsufficentAccessRights, ""))
+                }
+                ("unsupported-extension" | "starttls-unconfigured" | "configured-starttls", 0) => {
+                    client::extended(UnwillingToPerform, "Operation not implemented by server")
+                }
+                ("cancel-missing", 0) => {
+                    client::extended(ProtocolError, "cancel request: missing requestValue")
+                }
+                ("cancel-empty", 0) => {
+                    client::extended(ProtocolError, "cancel request: malformed requestValue")
+                }
+                ("cancel-zero", 0) => {
+                    client::extended(ProtocolError, "cancel request: invalid cancelID 0")
+                }
+                ("cancel-negative", 0) => {
+                    client::extended(ProtocolError, "cancel request: invalid cancelID -1")
+                }
+                ("cancel-absent", 0) => client::extended(NoSuchOperation, ""),
+                ("cancel-trailing", 0) => client::extended(
+                    ProtocolError,
+                    "cancel request: trailing data after requestValue",
+                ),
+                _ => panic!("unhandled LDAP request {name} {i}"),
+            };
+            client::exchange(&mut socket, name, step, vec![reply]).await;
+        }
+        client::verify_ready(&mut socket).await;
+    }
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
+}
 use setjoin_ldap::Server;
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -16,70 +92,28 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 #[tokio::test]
-async fn recorded_unbound_sessions() {
-    let corpus: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/oracle/go-sessions.json"
-        ))
-        .unwrap(),
+async fn unbound_search_compare_and_extensions_return_protocol_errors() {
+    plaintext(
+        Server::default(),
+        BASE,
+        &[
+            "unbound-search",
+            "unbound-compare",
+            "unsupported-extension",
+            "starttls-unconfigured",
+        ],
     )
-    .unwrap();
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = l.local_addr().unwrap();
-    let (stop, rx) = watch::channel(false);
-    let task = tokio::spawn(
-        Arc::new(Server::default().with_threat_gate(Arc::new(FixtureGate))).serve(l, rx),
-    );
-    for session in corpus
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|c| c["transport"] == "plain")
-    {
-        let mut socket = TcpStream::connect(addr).await.unwrap();
-        for step in session["steps"].as_array().unwrap() {
-            socket
-                .write_all(&unhex(step["request"].as_str().unwrap()))
-                .await
-                .unwrap();
-            for response in step["responses"].as_array().unwrap() {
-                let expected = unhex(response.as_str().unwrap());
-                let mut actual = vec![0; expected.len()];
-                tokio::time::timeout(Duration::from_secs(3), socket.read_exact(&mut actual))
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(actual, expected, "{}", session["name"]);
-            }
-        }
-    }
-    stop.send(true).unwrap();
-    task.await.unwrap().unwrap();
+    .await;
 }
 
 #[tokio::test]
 async fn plaintext_bind_is_rejected() {
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = l.local_addr().unwrap();
-    let (stop, rx) = watch::channel(false);
-    let task = tokio::spawn(
-        Arc::new(Server::default().with_threat_gate(Arc::new(FixtureGate))).serve(l, rx),
-    );
-    let mut socket = TcpStream::connect(addr).await.unwrap();
-    // Frozen-Go anonymous bind rejection (LDAP inappropriateAuthentication).
-    socket
-        .write_all(&unhex("300c020101600702010304008000"))
-        .await
-        .unwrap();
-    let mut actual = [0; 14];
-    tokio::time::timeout(Duration::from_secs(3), socket.read_exact(&mut actual))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(actual.as_slice(), unhex("300c02010161070a013004000400"));
-    stop.send(true).unwrap();
-    task.await.unwrap().unwrap();
+    plaintext(
+        Server::default(),
+        BASE,
+        &["anonymous-bind", "plaintext-bind"],
+    )
+    .await;
 }
 
 fn tls_server() -> Arc<tokio_rustls::rustls::ServerConfig> {
@@ -130,9 +164,7 @@ async fn tls_client(addr: std::net::SocketAddr) -> tokio_rustls::client::TlsStre
         .unwrap()
 }
 #[tokio::test]
-async fn recorded_tls_auth_failures() {
-    let corpus: serde_json::Value =
-        serde_json::from_str(include_str!("../oracle/go-sessions.json")).unwrap();
+async fn tls_auth_requires_the_directory() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
@@ -144,100 +176,37 @@ async fn recorded_tls_auth_failures() {
         )
         .serve(l, rx),
     );
-    for session in corpus
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|c| matches!(c["name"].as_str(), Some("bad-password" | "unknown-user")))
-    {
+    for name in ["bad-password", "unknown-user"] {
+        let c = session(BASE, name);
         let mut socket = tls_client(addr).await;
-        for step in session["steps"].as_array().unwrap() {
-            socket
-                .write_all(&unhex(step["request"].as_str().unwrap()))
-                .await
-                .unwrap();
-            for response in step["responses"].as_array().unwrap() {
-                let expected = unhex(response.as_str().unwrap());
-                let mut actual = vec![0; expected.len()];
-                tokio::time::timeout(Duration::from_secs(3), socket.read_exact(&mut actual))
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(actual, expected, "{}", session["name"]);
-            }
-        }
+        client::exchange(
+            &mut socket,
+            name,
+            &c["steps"][0],
+            vec![client::bind(LdapResultCode::InvalidCredentials)],
+        )
+        .await;
+        client::verify_ready(&mut socket).await;
     }
     stop.send(true).unwrap();
     task.await.unwrap().unwrap();
 }
 
-#[tokio::test]
-async fn recorded_successful_bind() {
-    use setjoin_conformance::harness::Db;
-    let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("ldap-listener-bind") else {
-        return;
-    };
-    let owner = db.connect().await.unwrap();
-    owner
-        .batch_execute(include_str!("../oracle/cleanup.sql"))
-        .await
-        .unwrap();
-    owner
-        .batch_execute(include_str!("../oracle/seed.sql"))
-        .await
-        .unwrap();
-    owner
-        .execute(
-            "UPDATE users SET password_hash=$1 WHERE email LIKE '%@ldap1.test'",
-            &[&include_str!("../oracle/password-hash.txt")],
-        )
-        .await
-        .unwrap();
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = l.local_addr().unwrap();
-    let (stop, rx) = watch::channel(false);
-    let server = fixture_server_for_db(&db, "ldap1.test").with_tls(tls_server());
-    let task = tokio::spawn(Arc::new(server).serve(l, rx));
-    let corpus: serde_json::Value =
-        serde_json::from_str(include_str!("../oracle/go-sessions.json")).unwrap();
-    let step = &corpus
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["name"] == "people")
-        .unwrap()["steps"][0];
-    let mut socket = tls_client(addr).await;
-    socket
-        .write_all(&unhex(step["request"].as_str().unwrap()))
-        .await
-        .unwrap();
-    let mut actual = [0; 14];
-    socket.read_exact(&mut actual).await.unwrap();
-    stop.send(true).unwrap();
-    task.await.unwrap().unwrap();
-    owner
-        .batch_execute(include_str!("../oracle/cleanup.sql"))
-        .await
-        .unwrap();
-    assert_eq!(
-        actual.as_slice(),
-        unhex(step["responses"][0].as_str().unwrap())
-    );
-}
-
-async fn replay_cases(names: &[&str]) {
-    replay_cases_with_gal_worker(names, true).await
-}
-
-async fn replay_cases_with_gal_worker(names: &[&str], gal_worker: bool) {
+async fn directory_case(name: &str, raw: &str, steps: usize, gal_worker: bool) {
     use futures_util::FutureExt;
     use setjoin_conformance::harness::Db;
     let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("ldap-directory") else {
-        return;
-    };
+    let db =
+        Db::for_case("ldap-directory").expect("LDAP directory tests require disposable PostgreSQL");
     let owner = db.connect().await.unwrap();
+    let c = session(raw, name);
+    assert_eq!(c["transport"], "tls");
+    let requests = c["steps"].as_array().unwrap();
+    assert_eq!(requests.len(), steps);
+    let extra = raw != BASE || !gal_worker;
+    let hash = c["password_hash"]
+        .as_str()
+        .unwrap_or(include_str!("../oracle/password-hash.txt"));
     owner
         .batch_execute(include_str!("../oracle/cleanup.sql"))
         .await
@@ -246,21 +215,14 @@ async fn replay_cases_with_gal_worker(names: &[&str], gal_worker: bool) {
         .batch_execute(include_str!("../oracle/seed.sql"))
         .await
         .unwrap();
-    let initial: serde_json::Value =
-        serde_json::from_str(include_str!("../oracle/go-sessions.json")).unwrap();
-    let extra = !initial
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|c| c["name"] == names[0]);
-    if extra || !gal_worker {
+    if extra {
         owner
             .batch_execute(include_str!("../oracle/seed-extra.sql"))
             .await
             .unwrap();
     }
-    if names.contains(&"contacts-search") {
-        // Alice and Bob each own a shared address book. Only Alice's contact belongs in the response.
+    if name == "contacts-search" {
+        // Both mailboxes have shared books. Only Alice's is in scope.
         owner.batch_execute(
             "WITH book AS (
                 INSERT INTO addressbooks(mailbox_id, name, is_shared) VALUES (9342022, 'Shared', true)
@@ -273,7 +235,7 @@ async fn replay_cases_with_gal_worker(names: &[&str], gal_worker: bool) {
     owner
         .execute(
             "UPDATE users SET password_hash=$1 WHERE email LIKE '%@ldap1.test'",
-            &[&include_str!("../oracle/password-hash.txt")],
+            &[&hash],
         )
         .await
         .unwrap();
@@ -284,78 +246,109 @@ async fn replay_cases_with_gal_worker(names: &[&str], gal_worker: bool) {
         .with_tls(tls_server());
     let task = tokio::spawn(Arc::new(server).serve(l, rx));
     let outcome = std::panic::AssertUnwindSafe(async {
-        let corpus:serde_json::Value=serde_json::from_str(if extra {
-            let extended=include_str!("../oracle/extended-go-sessions.json");
-            if serde_json::from_str::<serde_json::Value>(extended).unwrap().as_array().unwrap().iter().any(|c|c["name"]==names[0]){extended}else{include_str!("../oracle/edges-go-sessions.json")}
-        }else{include_str!("../oracle/go-sessions.json")}).unwrap();
-        for name in names {
-            let session = corpus
-                .as_array()
+        let mut socket = tls_client(addr).await;
+        for (i, step) in requests.iter().enumerate() {
+            let msg = client::decode(step);
+            assert_eq!(
+                matches!(msg.op, LdapOp::BindRequest(_)),
+                i == 0
+                    || i == 1 && matches!(name, "rehash-bcrypt" | "rehash-sm3" | "failed-rebind"),
+                "{name} step {i}"
+            );
+            let replies = directory_contract::replies(name, i, msg, extra);
+            client::exchange(&mut socket, name, step, replies).await;
+        }
+        if matches!(name, "compare-true" | "groups-compare") {
+            let mut bad = client::decode(&requests[1]);
+            bad.msgid = 527;
+            let LdapOp::CompareRequest(compare) = &mut bad.op else {
+                panic!("expected Compare")
+            };
+            compare.val = vec![0xff];
+            client::send(&mut socket, bad).await;
+            let failure = client::result(LdapResultCode::InvalidAttributeSyntax, "");
+            assert_eq!(
+                client::receive(&mut socket).await,
+                client::message(527, LdapOp::CompareResult(failure))
+            );
+        }
+        if matches!(name, "paged-offset" | "filter-unknown") {
+            let mut next = client::decode(&requests[1]);
+            next.msgid = 528;
+            let LdapOp::SearchRequest(search) = &mut next.op else {
+                panic!("expected search")
+            };
+            if name == "paged-offset" {
+                // A larger page may not overrule the caller's size limit.
+                search.sizelimit = 1;
+                next.ctrl = vec![ldap3_proto::control::LdapControl::SimplePagedResults {
+                    size: 50,
+                    cookie: vec![],
+                }];
+            } else {
+                // An unknown attribute remains Undefined under NOT.
+                search.filter =
+                    ldap3_proto::proto::LdapFilter::Not(Box::new(search.filter.clone()));
+            }
+            let replies = directory_contract::replies(name, 1, next.clone(), extra);
+            client::send(&mut socket, next).await;
+            for reply in replies {
+                assert_eq!(
+                    client::receive(&mut socket).await,
+                    client::message(528, reply)
+                );
+            }
+        }
+        client::verify_ready(&mut socket).await;
+        let after: String = owner
+            .query_one("SELECT password_hash FROM users WHERE id=9342011", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let upgraded = matches!(name, "rehash-bcrypt" | "rehash-sm3");
+        assert_eq!(after != hash, upgraded, "{name} password upgrade");
+        if upgraded {
+            assert!(after.starts_with("$2a$10$"), "standard-profile upgrade");
+        }
+        let events = owner
+            .query(
+                "SELECT event, provider, user_id, host(ip_address) FROM auth_event_log
+            WHERE user_id BETWEEN 9342011 AND 9342014 OR email LIKE '%@ldap1.test' ORDER BY id",
+                &[],
+            )
+            .await
+            .unwrap();
+        let logins: &[bool] = match name {
+            "bad-password" | "unknown-user" => &[false],
+            "failed-rebind" => &[true, false],
+            "rehash-bcrypt" | "rehash-sm3" => &[true, true],
+            _ => &[true],
+        };
+        assert_eq!(events.len(), logins.len(), "{name} bind events");
+        for (row, &success) in events.iter().zip(logins) {
+            assert_eq!(
+                row.get::<_, String>(0),
+                if success { "login" } else { "login_failed" }
+            );
+            assert_eq!(row.get::<_, String>(1), "ldap");
+            assert_eq!(row.get::<_, Option<i64>>(2), success.then_some(9342011));
+            assert_eq!(
+                row.get::<_, Option<String>>(3).as_deref(),
+                Some("127.0.0.1")
+            );
+        }
+        if matches!(name, "add" | "delete" | "modify" | "modifydn") {
+            let names: Vec<String> = owner
+                .query(
+                    "SELECT display_name FROM users WHERE domain_id=9342001 ORDER BY id",
+                    &[],
+                )
+                .await
                 .unwrap()
                 .iter()
-                .find(|c| c["name"] == *name)
-                .expect("recorded case");
-            let before_hash=session["password_hash"].as_str().unwrap_or(include_str!("../oracle/password-hash.txt"));
-            if session.get("effects").is_some(){
-                owner.execute("UPDATE users SET password_hash=$1 WHERE id=9342011",&[&before_hash]).await.unwrap();
-                owner.execute("DELETE FROM auth_event_log WHERE user_id BETWEEN 9342011 AND 9342014 OR email LIKE '%@ldap1.test'",&[]).await.unwrap();
-            }
-            let mut socket = tls_client(addr).await;
-            let divergences:serde_json::Value=serde_json::from_str(include_str!("../oracle/divergences.json")).unwrap();
-            for (step_index,step) in session["steps"].as_array().unwrap().iter().enumerate() {
-                socket
-                    .write_all(&unhex(step["request"].as_str().unwrap()))
-                    .await
-                    .unwrap();
-                let divergence=&divergences[name];
-                let responses=if divergence["step"].as_u64()==Some(step_index as u64){&divergence["responses"]}else{&step["responses"]};
-                for response in responses.as_array().unwrap() {
-                    let expected = unhex(response.as_str().unwrap());
-                    let mut actual = vec![0; expected.len()];
-                    tokio::time::timeout(Duration::from_secs(3), socket.read_exact(&mut actual))
-                        .await
-                        .expect(name)
-                        .unwrap();
-                    assert_eq!(actual, expected, "{name}");
-                }
-            }
-            if let Some(effects)=session.get("effects") {
-                let after:String=owner.query_one("SELECT password_hash FROM users WHERE id=9342011",&[]).await.unwrap().get(0);
-                assert_eq!(after!=before_hash,effects["password_rehashed"].as_bool().unwrap(),"{name} password effects");
-                // #296 (reviewed divergence ldap-bind-auth-event-log): Rust passes bare canonical
-                // peer IP (no port) to `setjoin_authz::basic::record_event`, so LDAP Bind success
-                // persists a `provider = 'ldap', event = 'login'` row with a valid INET address
-                // (frozen Go passed host:port and silently dropped every LDAP auth event).
-                let rows = owner
-                    .query(
-                        "SELECT event, provider, user_id, host(ip_address) FROM auth_event_log \
-                         WHERE (user_id BETWEEN 9342011 AND 9342014 OR email LIKE '%@ldap1.test') \
-                         ORDER BY id",
-                        &[],
-                    )
-                    .await
-                    .unwrap();
-                let expected_events = if matches!(*name, "rehash-bcrypt" | "rehash-sm3") {
-                    2
-                } else {
-                    1
-                };
-                assert_eq!(
-                    rows.len(),
-                    expected_events,
-                    "{name} expected {expected_events} ldap login auth_event_log row(s)"
-                );
-                for row in &rows {
-                    assert_eq!(row.get::<_, String>(0), "login", "{name} event");
-                    assert_eq!(row.get::<_, String>(1), "ldap", "{name} provider");
-                    assert_eq!(row.get::<_, Option<i64>>(2), Some(9342011), "{name} user_id");
-                    assert_eq!(
-                        row.get::<_, Option<String>>(3).as_deref(),
-                        Some("127.0.0.1"),
-                        "{name} ip"
-                    );
-                }
-            }
+                .map(|r| r.get(0))
+                .collect();
+            assert_eq!(names, ["Alice", "Bob", "Hidden"]);
         }
     })
     .catch_unwind()
@@ -367,49 +360,102 @@ async fn replay_cases_with_gal_worker(names: &[&str], gal_worker: bool) {
         .await
         .unwrap();
     if let Err(panic) = outcome {
-        std::panic::resume_unwind(panic)
+        std::panic::resume_unwind(panic);
     }
 }
-#[tokio::test]
-async fn recorded_people_search() {
-    replay_cases(&["people"]).await
+
+macro_rules! directory_tests {
+    ($($name:ident => $raw:ident, $count:literal;)+) => {
+        $(
+            #[tokio::test]
+            async fn $name() {
+                directory_case(&stringify!($name).replace('_',"-"),$raw,$count,true).await;
+            }
+        )+
+        #[test]
+        fn every_request_has_exactly_one_client_scenario() {
+            let mut tests=vec![$(stringify!($name).replace('_',"-"),)+];
+            tests.extend([
+                "anonymous-bind","plaintext-bind","unbound-search","unbound-compare","unsupported-extension",
+                "starttls-unconfigured","configured-starttls","cancel-missing","cancel-empty","cancel-zero",
+                "cancel-negative","cancel-absent","cancel-trailing",
+            ].map(str::to_owned));
+            tests.extend(THREAT_NAMES.map(str::to_owned));
+            tests.sort();
+            let mut requests=vec![];
+            for raw in [BASE,EXTENDED,EDGES,CANCEL,THREAT] {
+                for case in serde_json::from_str::<Vec<Value>>(raw).unwrap() {
+                    requests.push(case["name"].as_str().unwrap().to_owned());
+                }
+            }
+            requests.sort();
+            assert!(requests.windows(2).all(|pair|pair[0]!=pair[1]));
+            assert_eq!(requests,tests);
+        }
+    };
 }
-#[tokio::test]
-async fn recorded_people_address_visibility() {
-    replay_cases(&["hidden-denial", "alias", "upn"]).await
-}
-#[tokio::test]
-async fn recorded_people_base_search() {
-    replay_cases(&["base-person"]).await
-}
-#[tokio::test]
-async fn recorded_root_and_unknown_base() {
-    replay_cases(&[
-        "root-empty",
-        "root-children",
-        "unknown-base",
-        "base-domain-bug",
-    ])
-    .await
-}
-#[tokio::test]
-async fn recorded_people_limits_types_and_rebind() {
-    replay_cases(&[
-        "types-only",
-        "size-limit",
-        "failed-rebind-retains-principal",
-    ])
-    .await
-}
-#[tokio::test]
-async fn recorded_people_compare() {
-    replay_cases(&[
-        "compare-true",
-        "compare-false",
-        "compare-missing",
-        "compare-no-cn",
-    ])
-    .await
+
+directory_tests! {
+    bad_password => BASE, 1;
+    unknown_user => BASE, 1;
+    people => BASE, 2;
+    hidden_denial => BASE, 2;
+    alias => BASE, 2;
+    upn => BASE, 2;
+    base_person => BASE, 2;
+    types_only => BASE, 2;
+    size_limit => BASE, 2;
+    unknown_base => BASE, 2;
+    root_empty => BASE, 2;
+    root_children => BASE, 2;
+    base_domain => BASE, 2;
+    compare_true => BASE, 2;
+    compare_false => BASE, 2;
+    compare_missing => BASE, 2;
+    compare_no_cn => BASE, 2;
+    groups_empty => BASE, 2;
+    resources_empty => BASE, 2;
+    contacts_empty => BASE, 2;
+    failed_rebind => BASE, 3;
+    groups_missing_filter => EDGES, 2;
+    resources_missing_filter => EDGES, 2;
+    contacts_missing_filter => EDGES, 2;
+    filter_not => EDGES, 2;
+    filter_substring => EDGES, 2;
+    filter_approx => EDGES, 2;
+    filter_unknown => EDGES, 2;
+    filter_greater_unsupported => EDGES, 2;
+    filter_presence => EDGES, 2;
+    add => EDGES, 2;
+    delete => EDGES, 2;
+    modify => EDGES, 2;
+    modifydn => EDGES, 2;
+    empty_extension => EDGES, 2;
+    rehash_bcrypt => EDGES, 2;
+    rehash_sm3 => EDGES, 2;
+    sm3_bind => EDGES, 1;
+    groups_search => EXTENDED, 2;
+    groups_base => EXTENDED, 2;
+    groups_filter => EXTENDED, 2;
+    groups_compare => EXTENDED, 2;
+    resources_search => EXTENDED, 2;
+    resources_base => EXTENDED, 2;
+    resources_filter => EXTENDED, 2;
+    resources_compare => EXTENDED, 2;
+    contacts_search => EXTENDED, 2;
+    contacts_base => EXTENDED, 2;
+    contacts_filter => EXTENDED, 2;
+    contacts_compare => EXTENDED, 2;
+    contact_private_denial => EXTENDED, 2;
+    people_all_attrs => EXTENDED, 2;
+    people_cn_filter => EXTENDED, 2;
+    people_boolean_filter => EXTENDED, 2;
+    people_department_subtree => EXTENDED, 2;
+    people_department_miss => EXTENDED, 2;
+    people_star_attrs => EXTENDED, 2;
+    bind_dn => EXTENDED, 1;
+    bind_mixed_cn => EXTENDED, 1;
+    paged_offset => EXTENDED, 2;
 }
 #[tokio::test]
 async fn oversized_declared_frame_is_closed_without_waiting_for_payload() {
@@ -435,120 +481,82 @@ async fn oversized_declared_frame_is_closed_without_waiting_for_payload() {
 }
 
 #[tokio::test]
-async fn recorded_groups_search() {
-    replay_cases(&["groups-search"]).await
+async fn refusing_starttls_keeps_plaintext_bind_disabled() {
+    plaintext(
+        Server::default().with_starttls(tls_server()),
+        EXTENDED,
+        &["configured-starttls"],
+    )
+    .await;
 }
+
 #[tokio::test]
-async fn recorded_groups_base() {
-    replay_cases(&["groups-base"]).await
-}
-#[tokio::test]
-async fn recorded_resources_search() {
-    replay_cases(&["resources-search", "resources-base", "resources-filter"]).await
-}
-#[tokio::test]
-async fn recorded_contacts_search() {
-    replay_cases(&["contacts-search", "contacts-base", "contact-private-denial"]).await
-}
-#[tokio::test]
-async fn recorded_other_ou_compare() {
-    replay_cases(&["groups-compare", "resources-compare", "contacts-compare"]).await
-}
-#[tokio::test]
-async fn recorded_people_filter_tree() {
-    replay_cases(&["people-cn-filter", "people-boolean-filter"]).await
-}
-#[tokio::test]
-async fn recorded_department_subtrees() {
-    replay_cases(&["people-department-subtree", "people-department-miss"]).await
-}
-#[tokio::test]
-async fn recorded_paging_offset() {
-    replay_cases(&["paged-offset"]).await
-}
-#[tokio::test]
-async fn recorded_bind_dn() {
-    replay_cases(&["bind-dn", "bind-mixed-cn-bug"]).await
-}
-#[tokio::test]
-async fn recorded_configured_starttls() {
-    let corpus: serde_json::Value =
-        serde_json::from_str(include_str!("../oracle/extended-go-sessions.json")).unwrap();
-    let session = corpus
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["name"] == "configured-starttls")
-        .unwrap();
+async fn read_only_operations_refuse_each_write_with_its_own_result_tag() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let task = tokio::spawn(
-        Arc::new(
-            Server::default()
-                .with_threat_gate(Arc::new(FixtureGate))
-                .with_starttls(tls_server()),
-        )
-        .serve(l, rx),
+        Arc::new(Server::default().with_threat_gate(Arc::new(FixtureGate))).serve(l, rx),
     );
     let mut socket = TcpStream::connect(addr).await.unwrap();
-    let result = async {
-        for step in session["steps"].as_array().unwrap() {
-            socket
-                .write_all(&unhex(step["request"].as_str().unwrap()))
-                .await?;
-            for response in step["responses"].as_array().unwrap() {
-                let expected = unhex(response.as_str().unwrap());
-                let mut actual = vec![0; expected.len()];
-                tokio::time::timeout(Duration::from_secs(3), socket.read_exact(&mut actual))
-                    .await??;
-                assert_eq!(actual, expected);
-            }
-        }
-        Ok::<_, Box<dyn std::error::Error>>(())
+    for name in ["add", "delete", "modify", "modifydn", "empty-extension"] {
+        let c = session(EDGES, name);
+        let err = client::result(
+            LdapResultCode::UnwillingToPerform,
+            "LDAP GAL is read-only; use admin console or JMAP for provisioning",
+        );
+        let op = match name {
+            "add" => LdapOp::AddResponse(err),
+            "delete" => LdapOp::DelResponse(err),
+            "modify" => LdapOp::ModifyResponse(err),
+            "modifydn" => LdapOp::ModifyDNResponse(err),
+            "empty-extension" => client::extended(LdapResultCode::UnwillingToPerform, ""),
+            _ => unreachable!(),
+        };
+        client::exchange(&mut socket, name, &c["steps"][1], vec![op]).await;
     }
-    .await;
+    client::verify_ready(&mut socket).await;
     stop.send(true).unwrap();
     task.await.unwrap().unwrap();
-    result.unwrap();
-}
-#[tokio::test]
-async fn recorded_attribute_selection() {
-    replay_cases(&["people-all-attrs", "people-star-attrs"]).await
 }
 
 #[tokio::test]
-async fn recorded_other_ou_filter_denials() {
-    replay_cases(&[
-        "groups-missing-filter",
-        "resources-missing-filter",
-        "contacts-missing-filter",
-    ])
-    .await
-}
-#[tokio::test]
-async fn recorded_read_only_operations() {
-    replay_cases(&["add", "delete", "modify", "modifydn", "empty-extension"]).await
-}
-#[tokio::test]
-async fn recorded_filter_compatibility() {
-    replay_cases(&[
-        "filter-not",
-        "filter-substring",
-        "filter-approx",
-        "filter-unknown",
-        "filter-greater-ignored",
-        "filter-presence-ignored",
-    ])
-    .await
-}
-#[tokio::test]
-async fn recorded_sm3_password() {
-    replay_cases(&["sm3-bind"]).await
-}
-#[tokio::test]
-async fn recorded_password_upgrade() {
-    replay_cases(&["rehash-bcrypt", "rehash-sm3"]).await
+async fn cancel_requires_a_single_minimal_message_id() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(
+        Arc::new(Server::default().with_threat_gate(Arc::new(FixtureGate))).serve(l, rx),
+    );
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+    for (id, value) in [
+        (1, vec![0x30, 6, 2, 1, 1, 2, 1, 2]),
+        (2, vec![0x30, 4, 2, 2, 0, 1]),
+    ] {
+        client::send(
+            &mut socket,
+            client::message(
+                id,
+                LdapOp::ExtendedRequest(ldap3_proto::proto::LdapExtendedRequest {
+                    name: "1.3.6.1.1.8".into(),
+                    value: Some(value),
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(
+            client::receive(&mut socket).await,
+            client::message(
+                id,
+                client::extended(
+                    LdapResultCode::ProtocolError,
+                    "cancel request: malformed requestValue"
+                )
+            )
+        );
+    }
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
 }
 #[tokio::test]
 async fn connection_limit_backpressures_until_a_slot_is_released() {
@@ -593,9 +601,8 @@ async fn connection_limit_backpressures_until_a_slot_is_released() {
 async fn disconnect_cancels_a_blocked_directory_query() {
     use setjoin_conformance::harness::Db;
     let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("ldap-disconnect-cancel") else {
-        return;
-    };
+    let db =
+        Db::for_case("ldap-disconnect-cancel").expect("LDAP tests require disposable PostgreSQL");
     let owner = db.connect().await.unwrap();
     owner
         .batch_execute(include_str!("../oracle/cleanup.sql"))
@@ -614,26 +621,15 @@ async fn disconnect_cancels_a_blocked_directory_query() {
         .unwrap();
     let dsn = format!(
         "{}{}application_name=gofree-ldap1-cancel",
-        db.app.as_deref().unwrap_or(&db.dsn),
-        if db.app.as_deref().unwrap_or(&db.dsn).contains('?') {
-            "&"
-        } else {
-            "?"
-        }
+        db.app_dsn(),
+        if db.app_dsn().contains('?') { "&" } else { "?" }
     );
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = l.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = fixture_server(&dsn, db.worker_dsn(), "ldap1.test", true).with_tls(tls_server());
     let task = tokio::spawn(Arc::new(server).serve(l, rx));
-    let corpus: serde_json::Value =
-        serde_json::from_str(include_str!("../oracle/go-sessions.json")).unwrap();
-    let session = corpus
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["name"] == "people")
-        .unwrap();
+    let session = session(BASE, "people");
     let mut socket = tls_client(address).await;
     socket
         .write_all(&unhex(session["steps"][0]["request"].as_str().unwrap()))
@@ -682,9 +678,7 @@ async fn disconnect_cancels_a_blocked_directory_query() {
     );
 }
 #[tokio::test]
-async fn recorded_abandon_admission_remains_responsive() {
-    let observation: serde_json::Value =
-        serde_json::from_str(include_str!("../oracle/go-abandon-admission.json")).unwrap();
+async fn sixteen_abandons_release_admission_for_the_next_bind() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
@@ -692,40 +686,31 @@ async fn recorded_abandon_admission_remains_responsive() {
         Arc::new(Server::default().with_threat_gate(Arc::new(FixtureGate))).serve(l, rx),
     );
     let mut socket = TcpStream::connect(addr).await.unwrap();
-    for request in observation["requests"].as_array().unwrap() {
-        socket
-            .write_all(&unhex(request.as_str().unwrap()))
-            .await
-            .unwrap();
+    for id in 2..=17 {
+        client::send(&mut socket, client::message(id, LdapOp::AbandonRequest(1))).await;
     }
-    socket
-        .write_all(&unhex(observation["final_request"].as_str().unwrap()))
-        .await
-        .unwrap();
-    let divergences: serde_json::Value =
-        serde_json::from_str(include_str!("../oracle/divergences.json")).unwrap();
-    let expected = unhex(
-        divergences["abandon-admission"]["responses"][0]
-            .as_str()
-            .unwrap(),
-    );
-    let mut actual = vec![0; expected.len()];
-    let result = tokio::time::timeout(Duration::from_secs(2), socket.read_exact(&mut actual)).await;
+    let c = session(BASE, "anonymous-bind");
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        client::exchange(
+            &mut socket,
+            "anonymous-bind",
+            &c["steps"][0],
+            vec![client::bind(LdapResultCode::InappropriateAuthentication)],
+        ),
+    )
+    .await
+    .expect("all admission permits exhausted");
+    client::verify_ready(&mut socket).await;
     stop.send(true).unwrap();
     task.await.unwrap().unwrap();
-    assert!(
-        result.is_ok_and(|r| r.is_ok()),
-        "Abandon exhausted connection admission (restored Go bug)"
-    );
-    assert_eq!(actual, expected);
 }
 #[tokio::test]
 async fn global_operation_budget_sheds_before_authentication() {
     use setjoin_conformance::harness::Db;
     let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("ldap-operation-budget") else {
-        return;
-    };
+    let db =
+        Db::for_case("ldap-operation-budget").expect("LDAP tests require disposable PostgreSQL");
     let owner = db.connect().await.unwrap();
     owner
         .batch_execute(include_str!("../oracle/cleanup.sql"))
@@ -744,12 +729,8 @@ async fn global_operation_budget_sheds_before_authentication() {
         .unwrap();
     let dsn = format!(
         "{}{}application_name=gofree-ldap1-budget",
-        db.app.as_deref().unwrap_or(&db.dsn),
-        if db.app.as_deref().unwrap_or(&db.dsn).contains('?') {
-            "&"
-        } else {
-            "?"
-        }
+        db.app_dsn(),
+        if db.app_dsn().contains('?') { "&" } else { "?" }
     );
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = l.local_addr().unwrap();
@@ -758,14 +739,7 @@ async fn global_operation_budget_sheds_before_authentication() {
         .with_tls(tls_server())
         .with_max_inflight(1);
     let task = tokio::spawn(Arc::new(server).serve(l, rx));
-    let corpus: serde_json::Value =
-        serde_json::from_str(include_str!("../oracle/go-sessions.json")).unwrap();
-    let session = corpus
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["name"] == "people")
-        .unwrap();
+    let session = session(BASE, "people");
     let mut first = tls_client(address).await;
     first
         .write_all(&unhex(session["steps"][0]["request"].as_str().unwrap()))
@@ -810,44 +784,27 @@ async fn global_operation_budget_sheds_before_authentication() {
     );
 }
 #[tokio::test]
-async fn recorded_cancel_fallback() {
-    let corpus: serde_json::Value =
-        serde_json::from_str(include_str!("../oracle/cancel-go-sessions.json")).unwrap();
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = l.local_addr().unwrap();
-    let (stop, rx) = watch::channel(false);
-    let task = tokio::spawn(
-        Arc::new(Server::default().with_threat_gate(Arc::new(FixtureGate))).serve(l, rx),
-    );
-    for session in corpus.as_array().unwrap() {
-        let mut socket = TcpStream::connect(address).await.unwrap();
-        for step in session["steps"].as_array().unwrap() {
-            socket
-                .write_all(&unhex(step["request"].as_str().unwrap()))
-                .await
-                .unwrap();
-            for response in step["responses"].as_array().unwrap() {
-                let expected = unhex(response.as_str().unwrap());
-                let mut actual = vec![0; expected.len()];
-                tokio::time::timeout(Duration::from_secs(3), socket.read_exact(&mut actual))
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(actual, expected, "{}", session["name"]);
-            }
-        }
-    }
-    stop.send(true).unwrap();
-    task.await.unwrap().unwrap();
+async fn cancel_rejects_invalid_requests_and_reports_missing_targets() {
+    plaintext(
+        Server::default(),
+        CANCEL,
+        &[
+            "cancel-missing",
+            "cancel-empty",
+            "cancel-zero",
+            "cancel-negative",
+            "cancel-absent",
+            "cancel-trailing",
+        ],
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn cancel_stops_an_active_directory_query() {
     use setjoin_conformance::harness::Db;
     let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("ldap-active-cancel") else {
-        return;
-    };
+    let db = Db::for_case("ldap-active-cancel").expect("LDAP tests require disposable PostgreSQL");
     let owner = db.connect().await.unwrap();
     owner
         .batch_execute(include_str!("../oracle/cleanup.sql"))
@@ -866,26 +823,15 @@ async fn cancel_stops_an_active_directory_query() {
         .unwrap();
     let dsn = format!(
         "{}{}application_name=gofree-ldap1-active-cancel",
-        db.app.as_deref().unwrap_or(&db.dsn),
-        if db.app.as_deref().unwrap_or(&db.dsn).contains('?') {
-            "&"
-        } else {
-            "?"
-        }
+        db.app_dsn(),
+        if db.app_dsn().contains('?') { "&" } else { "?" }
     );
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = l.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = fixture_server(&dsn, db.worker_dsn(), "ldap1.test", true).with_tls(tls_server());
     let task = tokio::spawn(Arc::new(server).serve(l, rx));
-    let corpus: serde_json::Value =
-        serde_json::from_str(include_str!("../oracle/go-sessions.json")).unwrap();
-    let session = corpus
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["name"] == "people")
-        .unwrap();
+    let session = session(BASE, "people");
     let mut socket = tls_client(address).await;
     socket
         .write_all(&unhex(session["steps"][0]["request"].as_str().unwrap()))
@@ -961,30 +907,19 @@ async fn cancel_stops_an_active_directory_query() {
     );
 }
 #[tokio::test]
-async fn recorded_empty_directory_ous() {
-    replay_cases(&["groups-empty", "resources-empty", "contacts-empty"]).await
-}
-#[tokio::test]
 async fn app_scoped_directory_reads_without_a_gal_worker() {
     // The extra fixture includes Team and Room. Their mailboxes do not belong to Alice.
-    replay_cases_with_gal_worker(&["groups-empty", "resources-empty"], false).await;
-    replay_cases_with_gal_worker(
-        &["contacts-search", "contacts-base", "contacts-compare"],
-        false,
-    )
-    .await;
-}
-#[tokio::test]
-async fn recorded_other_ou_matching_filters() {
-    replay_cases(&["groups-filter", "contacts-filter"]).await
-}
-#[tokio::test]
-async fn recorded_failed_authentication_with_database() {
-    replay_cases(&["bad-password", "unknown-user"]).await
+    for name in ["groups-empty", "resources-empty"] {
+        directory_case(name, BASE, 2, false).await;
+    }
+    for name in ["contacts-search", "contacts-base", "contacts-compare"] {
+        directory_case(name, EXTENDED, 2, false).await;
+    }
 }
 
+const THREAT_NAMES: [&str; 5] = ["allow", "feed", "ip", "lockout", "policy"];
 #[tokio::test]
-async fn recorded_shared_threat_policy_at_ldap_bind_socket() {
+async fn bind_applies_shared_admission_and_user_policy() {
     use setjoin_conformance::harness::Db;
     use setjoin_threat::{Config, Gate};
     let _serial = SERIAL.lock().await;
@@ -1005,17 +940,24 @@ async fn recorded_shared_threat_policy_at_ldap_bind_socket() {
         )
         .await
         .unwrap();
-    let corpus: serde_json::Value =
-        serde_json::from_str(include_str!("../oracle/threat-policy-go-sessions.json")).unwrap();
-    for case in corpus.as_array().unwrap() {
+    for name in THREAT_NAMES {
+        let case = session(THREAT, name);
+        assert_eq!(case["transport"], "tls");
+        assert_eq!(case["steps"].as_array().unwrap().len(), 1);
+        owner
+            .execute(
+                "DELETE FROM auth_event_log WHERE email='alice@ldap1.test'",
+                &[],
+            )
+            .await
+            .unwrap();
         owner
             .batch_execute(include_str!("../oracle/threat/reset.sql"))
             .await
             .unwrap();
-        let sql=match case["name"].as_str().unwrap(){"feed"=>"INSERT INTO threat_feed_blocks(cidr,source) VALUES('127.0.0.1/32','authrt-ldap')","ip"=>"INSERT INTO ip_rules(cidr,action,description) VALUES('127.0.0.1/32','block','authrt-ldap')","lockout"=>"INSERT INTO auth_lockouts(lockout_key,locked_until) VALUES('user:alice@ldap1.test',now()+interval '800 milliseconds')","policy"=>r#"INSERT INTO conditional_access_policies(id,name,priority,state,scope_type,scope_target,conditions,actions) VALUES(9420422,'authrt-ldap',9422,'on','user','9342011','{}','{"action":"block"}')"#,_=>"SELECT 1"};
+        let sql=match name {"feed"=>"INSERT INTO threat_feed_blocks(cidr,source) VALUES('127.0.0.1/32','authrt-ldap')","ip"=>"INSERT INTO ip_rules(cidr,action,description) VALUES('127.0.0.1/32','block','authrt-ldap')","lockout"=>"INSERT INTO auth_lockouts(lockout_key,locked_until) VALUES('user:alice@ldap1.test',now()+interval '5 seconds')","policy"=>r#"INSERT INTO conditional_access_policies(id,name,priority,state,scope_type,scope_target,conditions,actions) VALUES(9420422,'authrt-ldap',9422,'on','user','9342011','{}','{"action":"block"}')"#,_=>"SELECT 1"};
         owner.batch_execute(sql).await.unwrap();
-        let app_pool =
-            setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+        let app_pool = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).unwrap();
         let mut config = Config::default();
         for key in [
             "geo_block",
@@ -1034,7 +976,7 @@ async fn recorded_shared_threat_policy_at_ldap_bind_socket() {
         );
         let gate = Gate::load(
             app_pool,
-            setjoin_threat::WorkerPools::from_dsn(&db.dsn).unwrap(),
+            setjoin_threat::WorkerPools::from_dsn(db.worker_dsn()).unwrap(),
             config,
             None,
         )
@@ -1048,29 +990,49 @@ async fn recorded_shared_threat_policy_at_ldap_bind_socket() {
             .with_threat_gate(gate);
         let task = tokio::spawn(Arc::new(server).serve(listener, rx));
         let mut socket = tls_client(addr).await;
-        let step = &case["steps"][0];
-        socket
-            .write_all(&unhex(step["request"].as_str().unwrap()))
-            .await
-            .unwrap();
-        let divergence: serde_json::Value =
-            serde_json::from_str(include_str!("../oracle/divergences.json")).unwrap();
-        let expected = unhex(if case["name"] == "policy" {
-            divergence["ldap-user-policy"]["responses"][0]
-                .as_str()
-                .unwrap()
+        let allowed = name == "allow";
+        let code = if allowed {
+            LdapResultCode::Success
         } else {
-            step["responses"][0].as_str().unwrap()
-        });
-        let mut actual = vec![0; expected.len()];
-        tokio::time::timeout(Duration::from_secs(3), socket.read_exact(&mut actual))
-            .await
-            .unwrap()
-            .unwrap();
+            LdapResultCode::InvalidCredentials
+        };
+        client::exchange(
+            &mut socket,
+            name,
+            &case["steps"][0],
+            vec![client::bind(code)],
+        )
+        .await;
+        if !allowed {
+            let search = session(BASE, "people");
+            let denied = client::result(LdapResultCode::InsufficentAccessRights, "");
+            client::exchange(
+                &mut socket,
+                name,
+                &search["steps"][1],
+                vec![LdapOp::SearchResultDone(denied)],
+            )
+            .await;
+        }
+        client::verify_ready(&mut socket).await;
+        let event=owner.query_one(
+            "SELECT event, user_id, host(ip_address) FROM auth_event_log WHERE provider='ldap' AND email='alice@ldap1.test'",
+            &[],
+        ).await.unwrap();
+        assert_eq!(
+            event.get::<_, String>(0),
+            if allowed { "login" } else { "login_failed" },
+            "{name}"
+        );
+        assert_eq!(
+            event.get::<_, Option<i64>>(1),
+            (allowed || name == "policy").then_some(9342011),
+            "{name}"
+        );
+        assert_eq!(event.get::<_, String>(2), "127.0.0.1");
         drop(socket);
         stop.send(true).unwrap();
         task.await.unwrap().unwrap();
-        assert_eq!(actual, expected, "{}", case["name"]);
     }
     owner
         .batch_execute(include_str!("../oracle/threat/reset.sql"))
@@ -1157,24 +1119,8 @@ async fn interleaved_valid_then_failed_binds_leave_connection_anonymous() {
     let outcome = std::panic::AssertUnwindSafe(async {
         let mut socket =
             tokio_util::codec::Framed::new(tls_client(addr).await, LdapCodec::default());
-        let corpus: serde_json::Value =
-            serde_json::from_str(include_str!("../oracle/go-sessions.json")).unwrap();
-        let people = corpus
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|s| s["name"] == "people")
-            .unwrap();
-        let mut decoder = LdapCodec::default();
-        use tokio_util::codec::Decoder;
-        let bind = decoder
-            .decode(
-                &mut unhex(people["steps"][0]["request"].as_str().unwrap())
-                    .as_slice()
-                    .into(),
-            )
-            .unwrap()
-            .unwrap();
+        let people = session(BASE, "people");
+        let bind = client::decode(&people["steps"][0]);
         socket.send(bind).await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), gate.entered.notified())
             .await
@@ -1215,14 +1161,7 @@ async fn interleaved_valid_then_failed_binds_leave_connection_anonymous() {
                 (2, LdapResultCode::InvalidCredentials)
             ]
         );
-        let search = decoder
-            .decode(
-                &mut unhex(people["steps"][1]["request"].as_str().unwrap())
-                    .as_slice()
-                    .into(),
-            )
-            .unwrap()
-            .unwrap();
+        let search = client::decode(&people["steps"][1]);
         socket.send(search).await.unwrap();
         let reply = tokio::time::timeout(Duration::from_secs(3), socket.next())
             .await
@@ -1274,7 +1213,7 @@ async fn listener_refuses_missing_threat_policy() {
     }
 }
 
-// Only the legacy protocol oracle uses an allow-all policy. Production serve
+// Only the isolated listener fixture uses an allow-all policy. Production serve
 // still requires explicit Enforced wiring, including for anonymous operations.
 struct FixtureGate;
 impl setjoin_threat::ThreatGate for FixtureGate {
@@ -1377,9 +1316,8 @@ async fn totp_user_refuses_account_password_with_dummy_hash_and_accepts_app_pass
     use ldap3_proto::{proto::*, LdapCodec};
 
     let _serial = SERIAL.lock().await;
-    let Some(db) = setjoin_conformance::harness::Db::for_case("ldap-totp-app-password") else {
-        return;
-    };
+    let db = setjoin_conformance::harness::Db::for_case("ldap-totp-app-password")
+        .expect("LDAP tests require disposable PostgreSQL");
     let owner = db.connect().await.unwrap();
     owner
         .batch_execute(include_str!("../oracle/cleanup.sql"))
@@ -1555,9 +1493,8 @@ async fn ldap_bind_records_login_and_login_failed_auth_events_with_peer_ip() {
     use tokio_util::codec::Framed;
 
     let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("ldap-bind-auth-events") else {
-        return;
-    };
+    let db =
+        Db::for_case("ldap-bind-auth-events").expect("LDAP tests require disposable PostgreSQL");
     let owner = db.connect().await.unwrap();
     owner
         .batch_execute(include_str!("../oracle/cleanup.sql"))
@@ -1633,7 +1570,8 @@ async fn ldap_bind_records_login_and_login_failed_auth_events_with_peer_ip() {
             })
         ));
 
-        let rows: Vec<(String, String, Option<i64>, Option<String>, Option<String>)> = owner
+        type AuthEvent = (String, String, Option<i64>, Option<String>, Option<String>);
+        let rows: Vec<AuthEvent> = owner
             .query(
                 "SELECT event, provider, user_id, email, host(ip_address) \
                  FROM auth_event_log \
@@ -1689,9 +1627,8 @@ async fn bind_fails_unavailable_when_ldap_gal_disabled_and_evicts_sessions() {
     use tokio_util::codec::Framed;
 
     let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("ldap-gal-disabled-762") else {
-        return;
-    };
+    let db =
+        Db::for_case("ldap-gal-disabled-762").expect("LDAP tests require disposable PostgreSQL");
     let owner = db.connect().await.unwrap();
     owner
         .batch_execute(include_str!("../oracle/cleanup.sql"))
