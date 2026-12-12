@@ -85,18 +85,21 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql STABLE;
 
--- Apply a single action to a message.
-CREATE OR REPLACE FUNCTION apply_action(
+-- TRUE means the action was admitted, including an idempotent repeat.
+-- Suppression is decided here, beside each action, for every caller.
+CREATE OR REPLACE FUNCTION public.rule_apply_action(
   p_message_id  BIGINT,
   p_received_at TIMESTAMPTZ,
   p_mailbox_id  BIGINT,
-  v_action      JSONB,
+  p_action      JSONB,
   p_rule_id     BIGINT,
-  p_organize_only BOOLEAN DEFAULT FALSE
-) RETURNS VOID AS $$
+  p_organize_only BOOLEAN
+) RETURNS BOOLEAN LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
 DECLARE
-  v_type      TEXT := v_action->>'type';
-  v_params    JSONB := v_action->'params';
+  v_type      TEXT := p_action->>'type';
+  v_params    JSONB := p_action->'params';
   v_folder_id      BIGINT;
   v_forward_to     TEXT;
   v_was_primary    BOOLEAN;
@@ -113,7 +116,7 @@ BEGIN
   -- the local mailbox and still run. Single root-cause guard in the shared reducer
   -- (all callers route through here), not a fork.
   IF p_organize_only AND v_type IN ('forward_to','redirect','bcc','append_footer','add_header') THEN
-    RETURN;
+    RETURN FALSE;
   END IF;
 
   PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR KEY SHARE;
@@ -125,13 +128,13 @@ BEGIN
       WHERE mailbox_id = p_mailbox_id
         AND (name = v_params->>'folder' OR name = v_params->>'role')
       LIMIT 1;
-      IF v_folder_id IS NOT NULL THEN
-        -- Move + notify consolidated into the single location seam (it does the
-        -- atomic swap AND the one notify_state_change with the new tag id —
-        -- equivalent to the prior set_message_location + notify pair).
-        PERFORM transition_message_location(
-          p_message_id, p_received_at, (SELECT name FROM tags WHERE id = v_folder_id), p_mailbox_id, 'rule');
+      IF v_folder_id IS NULL THEN
+        RETURN FALSE;
       END IF;
+      PERFORM transition_message_location(
+        p_message_id, p_received_at,
+        (SELECT name FROM tags WHERE id = v_folder_id AND mailbox_id = p_mailbox_id),
+        p_mailbox_id, 'rule');
 
     WHEN 'archive', 'mute_thread' THEN
       -- Check target tag existence before locking/removing the location tag so a
@@ -140,7 +143,7 @@ BEGIN
         SELECT id INTO v_muted_tag_id FROM tags
         WHERE mailbox_id = p_mailbox_id AND name = 'Muted';
         IF v_muted_tag_id IS NULL THEN
-          RETURN;
+          RETURN FALSE;
         END IF;
       END IF;
 
@@ -151,7 +154,7 @@ BEGIN
        WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id
        FOR NO KEY UPDATE;
       IF NOT FOUND THEN
-        RETURN;
+        RETURN FALSE;
       END IF;
 
       WITH removed AS (
@@ -185,10 +188,10 @@ BEGIN
           v_muted_added := FOUND;
         END IF;
         IF v_location_count = 0 AND NOT v_muted_added THEN
-          RETURN;
+          RETURN TRUE;
         END IF;
       ELSIF v_location_count = 0 THEN
-        RETURN;
+        RETURN TRUE;
       END IF;
 
       -- Match Email/set's choice among surviving labels without reallocating
@@ -225,7 +228,7 @@ BEGIN
         v_already_read BOOL;
       BEGIN
         SELECT is_read INTO v_already_read FROM messages
-        WHERE id = p_message_id AND received_at = p_received_at;
+        WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id;
         UPDATE messages SET is_read = TRUE
         WHERE id = p_message_id AND received_at = p_received_at
           AND mailbox_id = p_mailbox_id;
@@ -236,7 +239,7 @@ BEGIN
           UPDATE tags SET
             unread_count = GREATEST(0, unread_count - 1),
             jmap_state = jmap_state + 1
-          WHERE id IN (
+          WHERE mailbox_id = p_mailbox_id AND id IN (
             SELECT tag_id FROM message_tags
             WHERE message_id = p_message_id AND received_at = p_received_at
           );
@@ -266,6 +269,8 @@ BEGIN
         -- Single owning reducer: remove location tags (mailbox-scoped, R3) +
         -- delete the message + push the mailbox-wide state change exactly once.
         PERFORM delete_draft_message(p_message_id, p_received_at, p_mailbox_id);
+      ELSE
+        RETURN FALSE;
       END IF;
 
     WHEN 'forward_to' THEN
@@ -354,6 +359,7 @@ BEGIN
       WHERE id = p_message_id AND received_at = p_received_at
         AND mailbox_id = p_mailbox_id
         AND crypto_type IS DISTINCT FROM 'smime-encrypted';
+      RETURN FOUND;
 
     WHEN 'redirect' THEN
       -- Exchange-parity semantics: REDIRECT REPLACES the recipient set (to/cc/
@@ -376,7 +382,28 @@ BEGIN
         AND mailbox_id = p_mailbox_id;
 
     ELSE
-      RAISE WARNING 'rule_engine: unknown action type % for rule_id=%', v_action, p_rule_id;
+      RAISE WARNING 'rule_engine: unknown action type % for rule_id=%', p_action, p_rule_id;
+      RETURN FALSE;
   END CASE;
+  RETURN TRUE;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.rule_apply_action(bigint,timestamptz,bigint,jsonb,bigint,boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.rule_apply_action(bigint,timestamptz,bigint,jsonb,bigint,boolean)
+  TO setjoin_app, setjoin_worker;
+
+-- Preserve the void signature, argument names and default used by Quick Steps
+-- and standalone callers. Only the evaluator consumes the action outcome.
+CREATE OR REPLACE FUNCTION apply_action(
+  p_message_id  BIGINT,
+  p_received_at TIMESTAMPTZ,
+  p_mailbox_id  BIGINT,
+  v_action      JSONB,
+  p_rule_id     BIGINT,
+  p_organize_only BOOLEAN DEFAULT FALSE
+) RETURNS VOID AS $$
+BEGIN
+  PERFORM public.rule_apply_action(p_message_id, p_received_at, p_mailbox_id,
+                                   v_action, p_rule_id, p_organize_only);
 END;
 $$ LANGUAGE plpgsql;

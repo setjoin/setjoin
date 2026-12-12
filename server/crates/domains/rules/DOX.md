@@ -56,7 +56,8 @@ the persisted personal and transport scope shape and repairs the built-in progra
 
 For protected replay, call `public.rule_was_rescued(mailbox_id, message_id, received_at, from_addr)`
 inside the authenticated mailbox transaction. It matches the exact local message
-or a normalized sender for 168 hours from each application. Each match and
+or a normalized sender for 168 hours from each application. A program with
+only suppressed actions leaves no attribution. Each match and
 rescue advances Rule state, sync intent and mailbox audit with its own data.
 The [SQL contract](../../../../sql/DOX.md#rule-attribution-and-rescue) describes
 retention after deletion, retries and cleanup. The legacy rule oracle also

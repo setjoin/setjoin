@@ -65,7 +65,8 @@ def assert_source_parity():
         migration = MIGRATIONS[version].read_bytes()
         blocks = list(marker.finditer(migration))
         if version in (321, 322):
-            require(len(blocks) == {321: 16, 322: 14}[version], version)
+            require(len(blocks) == {321: 16, 322: 20}[version], version)
+            require(len({m.groups() for m in blocks}) == len(blocks), version)
         for match in blocks:
             latest[match.groups()] = (migration, match.end())
 
@@ -321,6 +322,37 @@ class Rehearsal:
             f"FROM public.rules WHERE mailbox_id={mailbox} AND id={rule}", role=APP
         ) == "1|t")
 
+    def verify_rule_action_outcomes(self):
+        mailbox, actor = self.account("v322-actions")
+        scope = f"SET app.current_user_id='{actor}'; SET app.current_mailbox_id='{mailbox}';"
+        for priority, (name, action) in enumerate((
+            ("missing", {"type": "move_to", "params": {"folder": "Missing"}}),
+            ("archive", {"type": "archive"}),
+        )):
+            self.sql(
+                f"{scope} SELECT public.rule_personal_create({mailbox},{actor},'{name}',"
+                f"true,{priority},'server','[]','{json.dumps([action])}',false)", role=APP
+            )
+        message = int(self.sql(
+            "SELECT public.deliver('raw-v322','<v322@sender.test>','sender@sender.test','Sender',"
+            f"(SELECT email FROM public.mailboxes WHERE id={mailbox} AND user_id={actor}),"
+            "'[]','[]','[]','V322',NULL,NULL,'body',NULL,100,false,now(),'pass','pass','pass',0.0,NULL)",
+            role=WORKER,
+        ))
+        step = int(self.sql(
+            f"{scope} SELECT public.quick_step_set({mailbox},NULL,'Return','Zap',"
+            """'[{"type":"move_to","params":{"folder":"Inbox"}}]')""", role=APP
+        ))
+        for _ in range(2):
+            self.sql(
+                f"{scope} SELECT public.quick_step_apply({mailbox},{step},id,received_at) "
+                f"FROM public.messages WHERE mailbox_id={mailbox} AND id={message}", role=APP
+            )
+        require(self.sql(
+            f"{scope} SELECT name,match_count,rescue_count FROM public.rules "
+            f"WHERE mailbox_id={mailbox} ORDER BY priority", role=APP
+        ) == "missing|0|0\narchive|1|1")
+
     def run(self):
         ledger = self.ledger()
         require(len(ledger) == 1 and ledger[0].startswith("318|"), ledger)
@@ -360,6 +392,7 @@ class Rehearsal:
         )
         require(self.sql("SELECT has_schema_privilege('setjoin_worker','public','CREATE')") == "f")
         self.execute_first_chunk(mailbox, actor)
+        self.verify_rule_action_outcomes()
         self.v319_tampered_replay()
         self.v320_tampered_replay()
         for version in sorted(MIGRATIONS):

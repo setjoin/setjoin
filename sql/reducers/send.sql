@@ -159,6 +159,39 @@ BEGIN
       USING ERRCODE = 'BZ004', HINT = jsonb_build_object('type', 'sending_quota_exceeded', 'mailbox_id', p_mailbox_id)::TEXT;
   END IF;
 
+  -- Resolve once, before an approval can park this submission. During replay
+  -- only an exact live parent of the locked, approved request is eligible.
+  -- Missing and explicitly unresolved snapshots never fall back to a fresh
+  -- Message-ID lookup, even if that header is now unique.
+  IF v_is_owner AND NULLIF(p_in_reply_to, '') IS NOT NULL
+     AND NULLIF(current_setting('app.current_agent_grant_id', true), '') IS NULL THEN
+    IF p_skip_approval THEN
+      SELECT m.id, m.received_at, m.thread_id INTO v_parent_id, v_parent_at, v_parent_thread
+        FROM public.approval_requests a
+        CROSS JOIN LATERAL public.verified_reply_parent(p_mailbox_id,
+          (a.payload #>> '{reply_parent,id}')::bigint,
+          (a.payload #>> '{reply_parent,received_at}')::timestamptz, p_in_reply_to) m
+       WHERE a.id = NULLIF(current_setting('app.mail_approval_request_id', true), '')::bigint
+         AND public.rls_caller_is_privileged()
+         AND a.consumer_type = 'mail.external_send' AND a.status = 'approved'
+         AND a.requester_user_id = p_user_id AND a.payload->>'p_mailbox_id' = p_mailbox_id::text
+         AND a.payload->>'p_message_id' = p_message_id AND a.payload->>'p_in_reply_to' = p_in_reply_to
+         AND a.payload->>'p_webhook_origin' IN ('jmap_submission','smtp_submission');
+    ELSIF p_source_message_id IS NOT NULL AND current_setting('app.webhook_origin', true) = 'jmap_submission' THEN
+      SELECT m.id, m.received_at, m.thread_id
+        INTO v_parent_id, v_parent_at, v_parent_thread
+        FROM public.messages d
+        CROSS JOIN LATERAL public.verified_reply_parent(p_mailbox_id,
+          d.reply_parent_id, d.reply_parent_received_at, p_in_reply_to) m
+       WHERE d.mailbox_id = p_mailbox_id AND d.id = p_source_message_id
+         AND d.received_at = p_source_received_at AND d.in_reply_to = p_in_reply_to
+         AND d.reply_parent_id IS NOT NULL AND NOT d.is_deleted;
+    ELSIF p_source_message_id IS NULL AND current_setting('app.webhook_origin', true) = 'smtp_submission' THEN
+      SELECT id, received_at, thread_id INTO v_parent_id, v_parent_at, v_parent_thread
+        FROM public.resolve_reply_parent(p_mailbox_id, jsonb_build_array(p_in_reply_to));
+    END IF;
+  END IF;
+
   -- 2.6 Outbound external-send approval hold (T7). When approval.mail_external is on
   -- and a real user is sending to an external recipient, a matching policy can park the
   -- whole submission as an approval_request and RETURN NULL — BEFORE the Sent copy,
@@ -239,6 +272,9 @@ BEGIN
                 'p_is_encrypted',    p_is_encrypted,
                 'p_source_message_id',  p_source_message_id,
                 'p_source_received_at', p_source_received_at,
+                -- Private replay metadata, never a send() argument.
+                'reply_parent', CASE WHEN v_parent_id IS NOT NULL THEN
+                  jsonb_build_object('id', v_parent_id, 'received_at', v_parent_at) END,
                 -- Protocol wrappers set these transaction-local values before
                 -- calling send(). They are replay context only; send() itself
                 -- never publishes, and generic/system callers leave them NULL.
@@ -297,22 +333,6 @@ BEGIN
 
   -- 3. Get Sent tag
   v_sent_folder := get_tag_id('Sent', p_mailbox_id);
-
-  -- The draft reference comes from the submitted row or the saved approval
-  -- payload. Never re-resolve a JMAP parent by its ambiguous wire Message-ID.
-  IF v_is_owner AND p_source_message_id IS NOT NULL AND p_in_reply_to IS NOT NULL
-     AND current_setting('app.webhook_origin', true) = 'jmap_submission' THEN
-    SELECT d.reply_parent_id, d.reply_parent_received_at, d.thread_id
-      INTO v_parent_id, v_parent_at, v_parent_thread
-      FROM public.messages d
-     WHERE d.mailbox_id = p_mailbox_id AND d.id = p_source_message_id
-       AND d.received_at = p_source_received_at AND d.in_reply_to = p_in_reply_to
-       AND d.reply_parent_id IS NOT NULL AND NOT d.is_deleted;
-  ELSIF v_is_owner AND p_source_message_id IS NULL AND NULLIF(p_in_reply_to, '') IS NOT NULL
-        AND current_setting('app.webhook_origin', true) = 'smtp_submission' THEN
-    SELECT id, received_at, thread_id INTO v_parent_id, v_parent_at, v_parent_thread
-      FROM public.resolve_reply_parent(p_mailbox_id, jsonb_build_array(p_in_reply_to));
-  END IF;
 
   -- 4. Save copy to Sent tag
   INSERT INTO messages (

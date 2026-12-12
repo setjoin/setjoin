@@ -1149,7 +1149,9 @@ and WebSocket under `urn:setjoin:params:jmap:mail` with `Gate::Personal` and no 
 `email_template_*`), preserving JSONB inner key order and Go HTML escaping (`raw_map`).
 `QuickStep/get` calls `quick_step_list`; `QuickStep/set` dispatches `quick_step_delete`
 (`destroy: true`) or `quick_step_set`; `QuickStep/apply` runs `ScopedQuery::QuickStepApply`
-and maps a missing/foreign message (`null`) to `notFound` (`message not found`). Oracle
+and maps a missing/foreign message (`null`) to `notFound` (`message not found`).
+Only an owner macro that starts outside Inbox and finishes inside it records
+a [rule rescue](../../../sql/DOX.md#rule-attribution-and-rescue). Oracle
 cases and mutants live in `tests/jmap_family_376.rs` and fragment
 `tests/conformance/route-catalog.d/jmap-376.json` (`no-tenant-filter` on `quick_step_list`).
 

@@ -696,8 +696,13 @@ pub async fn mail_upsert_draft(
     if let Some(body_text) = &req.body_text {
         draft_obj.insert("bodyText".into(), Value::String(body_text.clone()));
     }
-    if let Some(in_reply_to) = non_empty_opt(req.in_reply_to.as_deref()) {
-        draft_obj.insert("inReplyTo".into(), Value::String(in_reply_to));
+    // Draft patches distinguish omission (keep the reply) from an explicit
+    // empty string (detach it). Both REST and MCP use this adapter.
+    if let Some(in_reply_to) = req.in_reply_to.as_deref() {
+        draft_obj.insert(
+            "inReplyTo".into(),
+            Value::String(in_reply_to.trim().to_owned()),
+        );
     }
     if let Some(references) = non_empty_opt(req.references.as_deref()) {
         draft_obj.insert("references".into(), Value::String(references));

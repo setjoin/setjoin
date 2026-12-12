@@ -1,6 +1,6 @@
 -- #767. Use actual delivery and the leased, cursor-based sweep entry points.
 BEGIN;
-SELECT plan(41);
+SELECT plan(47);
 SELECT mk_account('rule-owner') AS mb, mk_account('rule-neighbor') AS other_mb \gset
 SELECT user_id AS actor, email AS addr FROM mailboxes WHERE id = :mb \gset
 
@@ -147,6 +147,39 @@ SELECT is(rule_was_rescued(:mb,:last_live,now(),NULL),true,
 RESET ROLE;
 SELECT is((SELECT rescued_at IS NULL FROM rule_applications WHERE mailbox_id=:mb AND message_id=:expired),
     true,'an Inbox move at exactly 168 hours cannot record a rescue');
+
+SELECT pg_temp.receive(:'addr','quick@shop.test','order') AS quick \gset
+SET LOCAL ROLE setjoin_app;
+SELECT quick_step_set(:mb,NULL,'Bring back','Zap',
+    '[{"type":"move_to","params":{"folder":"Inbox"}},{"type":"mark_read"}]') AS bring_back \gset
+SELECT quick_step_set(:mb,NULL,'Failed forward','Zap',
+    '[{"type":"move_to","params":{"folder":"Inbox"}},{"type":"forward_to","params":{"address":"invalid"}}]') AS failed_step \gset
+SELECT throws_ok(format('SELECT quick_step_apply(%s,%s,%s,now())',:mb,:failed_step,:quick),
+    '22023',NULL,'a later action can abort the entire QuickStep');
+SELECT ok(NOT rule_message_in_inbox(:mb,:quick,now()) AND NOT rule_was_rescued(:mb,:quick,now(),NULL),
+    'failed QuickSteps roll back both the earlier Inbox move and its rescue');
+SELECT quick_step_set(:mb,NULL,'Pass through','Zap',
+    '[{"type":"move_to","params":{"role":"Inbox"}},{"type":"move_to","params":{"role":"Trash"}}]') AS pass_through \gset
+SELECT quick_step_apply(:mb,:pass_through,:quick,now());
+SELECT ok(NOT rule_message_in_inbox(:mb,:quick,now()) AND NOT rule_was_rescued(:mb,:quick,now(),NULL),
+    'an intermediate return to Inbox does not count if the macro finishes elsewhere');
+SET LOCAL app.current_agent_grant_id = '303';
+SELECT quick_step_apply(:mb,:bring_back,:quick,now());
+SET LOCAL app.current_agent_grant_id = '';
+SELECT ok(rule_message_in_inbox(:mb,:quick,now()) AND NOT rule_was_rescued(:mb,:quick,now(),NULL),
+    'a QuickStep under an agent grant cannot rescue a message');
+SELECT quick_step_apply(:mb,:bring_back,:quick,now());
+SELECT is(rule_was_rescued(:mb,:quick,now(),NULL),false,
+    'acting on an existing Inbox membership is not a return');
+SELECT quick_step_apply(:mb,:pass_through,:quick,now());
+SELECT quick_step_apply(:mb,:bring_back,:quick,now());
+SELECT quick_step_apply(:mb,:bring_back,:quick,now());
+SELECT ok(rule_was_rescued(:mb,:quick,now(),NULL)
+    AND (SELECT count(*)=1 FROM rule_applications
+         WHERE mailbox_id=:mb AND message_id=:quick AND rescue_kind='inbox'),
+    'an owner QuickStep returning an archived message to Inbox rescues it exactly once');
+RESET ROLE;
+
 DELETE FROM messages WHERE mailbox_id=:mb AND id=:last_live;
 DELETE FROM rules WHERE mailbox_id=:mb AND id=:rule_id;
 SET LOCAL ROLE setjoin_app;

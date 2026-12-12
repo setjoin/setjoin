@@ -293,7 +293,9 @@ The rehearsal verifies the V319 shadow and dependency rollbacks, V320 ownership
 rollbacks, and both replay consistency checks. It applies the embedded
 migrations and creates a personal rule, enqueues a sweep and executes its first
 chunk before replaying the migrations. It checks V322 match counters, a real
-app-role Inbox return and sender replay. The final ledger must reach the highest
+app-role Inbox return and sender replay. A second mailbox receives a message
+whose missing move target must earn no match. The archive rule earns one
+match and one rescue across two app-role Quick Step calls. The final ledger must reach the highest
 contiguous migration and remain unchanged on replay. V321 history is pinned
 by digest. Each current reducer is compared byte-for-byte with its latest
 `-- Source:` block in the forward migrations.

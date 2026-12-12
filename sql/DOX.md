@@ -837,19 +837,42 @@ delivery and on each historical sweep. The unique identity combines mailbox,
 message id and received timestamp, rule id, and sweep UUID (NULL for delivery).
 The legacy scheduler supplies its action UUID. A retry cannot apply the same
 identity twice inside the retained window. A WorkQueue chunk checks its lease
-before work and again at completion. Failed actions roll back the claim,
+before work and again at completion. The evaluator reserves an application
+before any action runs, including before forwarding. `rule_apply_action`
+reports whether each action was admitted, including idempotent repeats.
+Missing targets, missing Muted, a discard under litigation hold and
+suppressed send-time actions earn no credit. A fully suppressed rule drops
+its reservation and still honors `stop_processing`. An admitted companion
+earns one match for the program. Failed actions roll back the claim,
 `match_count`, `last_matched_at`, Rule state, mailbox audit and sync intent
 together. Counters persist for the lifetime of the rule. Audits record the rule
 and actor without a message reference.
 
-An owner return through Email/set, Email/recover or IMAP MOVE must actually
-change persisted Inbox membership from absent to present. Agent actions,
+An owner return through Email/set, Email/recover, QuickStep/apply or IMAP MOVE
+must change persisted Inbox membership from absent to present. Quick Steps
+compare the endpoints of the complete macro under the mailbox lock. Agent actions,
 snooze wakeups, relabeling and self-MOVE do not qualify. A reply counts on
 successful user submission. Webmail supplies a local parent id. A single
 In-Reply-To header must resolve unambiguously within the mailbox. The draft
-and Sent copy carry the local parent id and received timestamp. Approval,
-scheduled send and undoable submission defer the event until release. Drafts,
-imported flags, cancellation and failed sends leave no rescue.
+and Sent copy carry the local parent id and received timestamp. Agent edits
+preserve this pair unless the caller supplies a new reference. Editing the
+reference updates the pair, wire header and thread together. Clearing it or
+supplying an unresolved reference drops the old association. The pending
+agent send digest binds the header, References and exact key. Pre-V322
+plain drafts retain their digest. Older staged replies require restaging.
+
+Approval, scheduled send and undoable submission defer the event until
+release. A hold stores the resolved pair or explicit null in the private
+mail approval payload. The decision wrapper passes only the approved request
+id through transaction-local `app.mail_approval_request_id` and restores the
+previous value after the call. After locking the mailbox, `send` checks the
+privileged caller, approved request, requester, mailbox and submission before
+using the stored key. An absent snapshot (including a pre-V322 hold) remains
+unresolved. `verified_reply_parent` checks the live parent by mailbox, id,
+timestamp and wire reference at handoff. A matching Message-ID on another
+message cannot replace it. Drafts, imported flags, cancellation, rejection
+and failed sends leave no rescue.
+
 `rule_rescue` marks only live, unrescued applications for the exact local
 parent and advances each surviving rule's `rescue_count`, state, audit and
 sync intent atomically. A racing retry rechecks the same row lock.
@@ -870,7 +893,9 @@ reads. Each worker host schedules `prune-rule-applications` every minute.
 The worker deletes at most 5,000 expired rows per pass in indexed
 `(applied_at, id)` order with `SKIP LOCKED`, including idle mailboxes.
 The logical cutoff applies during backlogs. See [application tests](tests/rule_applications.pg),
-[reply tests](tests/rule_replies.pg) and [sweep tests](tests/rule_sweep_attribution.pg).
+[skipped actions](tests/rule_skipped_actions.pg), [reply tests](tests/rule_replies.pg),
+[agent confirmations](tests/agent_reply_confirmation.pg) and
+[sweep tests](tests/rule_sweep_attribution.pg).
 
 ### Auth policy
 
@@ -1724,7 +1749,7 @@ grep -rn 'CREATE OR REPLACE FUNCTION' sql/reducers/ --include='*.sql' | wc -l
 
 ## Child DOX Index
 
-- [Reducer contracts](reducers/README.md#rule-engine) include delivery, sweep attribution, reply resolution, rescue and expiry.
+- [Reducer contracts](reducers/README.md#rule-engine) include action outcomes, sweep attribution, Quick Steps, reply resolution, rescue and expiry.
 - [Authentication reducers](auth/AGENTS.md) own authentication-specific SQL.
 
 ## Rust operation receipts (V276)

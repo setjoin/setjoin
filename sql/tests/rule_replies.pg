@@ -1,6 +1,6 @@
 -- #767. Exact reply identity across creation, submission and deferred handoff.
 BEGIN;
-SELECT plan(27);
+SELECT plan(49);
 SELECT mk_account('reply-owner') AS mb, mk_account('reply-other') AS other_mb \gset
 SELECT user_id AS actor, email AS addr FROM mailboxes WHERE id=:mb \gset
 
@@ -101,10 +101,94 @@ SET LOCAL ROLE setjoin_worker;
 SELECT is((pg_temp.submit(:mb, :actor, :held_draft)->'created'->'sub'->>'heldForApproval')::bool,
     true, 'approval policy holds this reply');
 SELECT is(rule_was_rescued(:mb, :held_parent, now(), NULL), false, 'a hold is not a rescue');
+SET LOCAL app.mail_approval_request_id = '0';
 SELECT is(mail_external_approval_decide(
     (SELECT id FROM approval_requests WHERE requester_user_id=:actor AND status='pending'),
     :approver,'approve','ok'), 'applied', 'approval releases the held reply');
 SELECT is(rule_was_rescued(:mb, :held_parent, now(), NULL), true, 'release rescues the exact draft parent');
+SELECT is(current_setting('app.mail_approval_request_id',true),'0',
+    'approval scopes its own request to one replay and restores the previous context');
+SET LOCAL app.mail_approval_request_id = '';
+SELECT pg_temp.receive(:mb,'<replaced@shop.test>') AS gone \gset
+SELECT * FROM smtp_submission_send(:actor,:mb,'raw-replace','<held-reply@shop.test>',:'addr',
+    '[{"email":"customer@shop.test"}]','[]','[]','Re: order','<replaced@shop.test>',NULL,
+    'Reply',NULL,100,false,NULL,'["customer@shop.test"]');
+DELETE FROM messages WHERE mailbox_id=:mb AND id=:gone;
+SELECT pg_temp.receive(:mb,'<replaced@shop.test>') AS replacement \gset
+SELECT mail_external_approval_decide(
+    (SELECT id FROM approval_requests WHERE requester_user_id=:actor AND status='pending'),
+    :approver,'approve','ok') AS released \gset
+SELECT ok(:'released'='applied' AND NOT rule_was_rescued(:mb,:replacement,now(),NULL)
+    AND (SELECT reply_parent_id IS NULL AND reply_parent_received_at IS NULL FROM messages
+         WHERE mailbox_id=:mb AND message_id='<held-reply@shop.test>'),
+    'approval cannot rebind a held SMTP reply to a later copy of the same wire Message-ID');
+
+-- A draft can disappear while the request is pending. A duplicate header
+-- remains safe when the original submission identified the exact local id.
+SELECT pg_temp.receive(:mb,'<held-duplicate@shop.test>') AS chosen \gset
+SELECT pg_temp.receive(:mb,'<held-duplicate@shop.test>') AS unchosen \gset
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.draft(:mb,:'addr',to_jsonb(:'chosen'::text)) AS gone_draft \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT pg_temp.submit(:mb,:actor,:gone_draft);
+SELECT id AS request FROM approval_requests WHERE requester_user_id=:actor AND status='pending' \gset
+SELECT delete_draft_message(:gone_draft,now(),:mb);
+SELECT mail_external_approval_decide(:request,:approver,'approve','ok');
+SELECT ok(rule_was_rescued(:mb,:chosen,now(),NULL) AND NOT rule_was_rescued(:mb,:unchosen,now(),NULL)
+    AND NOT EXISTS (SELECT 1 FROM messages WHERE mailbox_id=:mb AND id=:gone_draft),
+    'the approved JMAP reply retains its exact parent after removal of the source draft');
+SELECT throws_ok(format('SELECT mail_external_approval_decide(%s,%s,''approve'',''again'')',:request,:approver),
+    'BZ108',NULL,'an applied reply cannot be approved twice');
+
+CREATE FUNCTION pg_temp.hold_smtp(p_mb bigint,p_actor bigint,p_header text)
+RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE
+    v_id bigint;
+BEGIN
+    PERFORM smtp_submission_send(p_actor,p_mb,'raw-held','<reply-'||p_header||'>',
+        (SELECT email FROM mailboxes WHERE id=p_mb),
+        '[{"email":"customer@shop.test"}]','[]','[]','Re: order',p_header,NULL,
+        'Reply',NULL,100,false,NULL,'["customer@shop.test"]');
+    SELECT id INTO STRICT v_id FROM approval_requests WHERE requester_user_id=p_actor
+        AND consumer_type='mail.external_send' AND status='pending';
+    RETURN v_id;
+END;
+$$;
+
+SELECT pg_temp.receive(:mb,'<held-first@shop.test>') AS first_copy \gset
+SELECT pg_temp.hold_smtp(:mb,:actor,'held-first@shop.test') AS request \gset
+SELECT pg_temp.receive(:mb,'<held-first@shop.test>') AS second_copy \gset
+SELECT mail_external_approval_decide(:request,:approver,'approve','ok');
+SELECT ok(rule_was_rescued(:mb,:first_copy,now(),NULL) AND NOT rule_was_rescued(:mb,:second_copy,now(),NULL),
+    'a new duplicate does not displace the sole parent present at SMTP submission');
+
+SELECT pg_temp.hold_smtp(:mb,:actor,'held-first@shop.test') AS request \gset
+DELETE FROM messages WHERE mailbox_id=:mb AND id=:first_copy;
+SELECT mail_external_approval_decide(:request,:approver,'approve','ok');
+SELECT is(rule_was_rescued(:mb,:second_copy,now(),NULL),false,
+    'approval does not resolve a formerly ambiguous SMTP header after one duplicate disappears');
+SELECT pg_temp.hold_smtp(:mb,:actor,'late@shop.test') AS request \gset
+SELECT pg_temp.receive(:mb,'<late@shop.test>') AS late \gset
+SELECT mail_external_approval_decide(:request,:approver,'approve','ok');
+SELECT is(rule_was_rescued(:mb,:late,now(),NULL),false,
+    'an initially missing SMTP parent remains unresolved at approval');
+SELECT pg_temp.hold_smtp(:mb,:actor,'late@shop.test') AS legacy \gset
+UPDATE approval_requests SET payload=payload-'reply_parent'
+ WHERE id=:legacy AND requester_user_id=:actor AND consumer_type='mail.external_send';
+SELECT mail_external_approval_decide(:legacy,:approver,'approve','ok') AS legacy_result \gset
+SELECT ok(:'legacy_result'='applied' AND NOT rule_was_rescued(:mb,:late,now(),NULL),
+    'approval of a pre-upgrade hold without a snapshot sends without resolving a new parent');
+SELECT pg_temp.hold_smtp(:mb,:actor,'late@shop.test') AS request \gset
+SELECT is(mail_external_approval_decide(:request,:approver,'deny','declined'),'denied',
+    'the approver may reject a pending SMTP reply');
+SELECT is(rule_was_rescued(:mb,:late,now(),NULL),false,'a denied reply cannot rescue a message');
+SELECT pg_temp.hold_smtp(:mb,:actor,'late@shop.test') AS request \gset
+SET LOCAL ROLE setjoin_app;
+SELECT is(approval_request_cancel(:request,:actor),'cancelled','the owner can withdraw the approval request');
+SET LOCAL ROLE setjoin_worker;
+SELECT ok(NOT rule_was_rescued(:mb,:late,now(),NULL)
+    AND NULLIF(current_setting('app.mail_approval_request_id',true),'') IS NULL,
+    'cancellation leaves no rescue or replay context');
 RESET ROLE;
 UPDATE feature_toggles SET enabled=false WHERE key='approval.mail_external';
 
@@ -175,6 +259,100 @@ SET LOCAL ROLE setjoin_app;
 SELECT pg_temp.draft(:mb, :'addr','["<<angle@shop.test>>"]') AS bad_header \gset
 SELECT is((SELECT reply_parent_id FROM messages WHERE id=:bad_header AND mailbox_id=:mb),
     NULL::bigint,'malformed nested angle brackets cannot become a valid local parent');
+RESET ROLE;
+
+SELECT pg_temp.receive(:mb,'<old@shop.test>') AS old_parent \gset
+SELECT pg_temp.receive(:mb,'<new@shop.test>') AS new_parent \gset
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.draft(:mb,:'addr',to_jsonb(:'old_parent'::text)) AS edited \gset
+SET LOCAL app.current_agent_grant_id = '303';
+SELECT agent_mail_upsert_draft(:mb,:actor,:edited,
+    jsonb_build_object('inReplyTo',:'new_parent','reply_parent_id',:old_parent)) AS edit \gset
+SET LOCAL app.current_agent_grant_id = '';
+SET LOCAL ROLE setjoin_worker;
+SELECT (pg_temp.submit(:mb,:actor,:edited)#>>'{created,sub,id}')::bigint AS edited_sent \gset
+SELECT ok(:'edit'::jsonb->>'threadId'='new@shop.test'
+    AND (SELECT in_reply_to='<new@shop.test>' AND thread_id='new@shop.test'
+                AND reply_parent_id=:new_parent AND reply_parent_received_at=now()
+                AND position(E'\r\nIn-Reply-To: <new@shop.test>\r\n' IN raw_ref)>0
+         FROM messages WHERE mailbox_id=:mb AND id=:edited_sent)
+    AND rule_was_rescued(:mb,:new_parent,now(),NULL) AND NOT rule_was_rescued(:mb,:old_parent,now(),NULL),
+    'an owner sending an agent-retargeted draft replies only to the new wire and local parent');
+RESET ROLE;
+
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.draft(:mb,:'addr',to_jsonb(:'duplicate'::text)) AS kept \gset
+SELECT pg_temp.draft(:mb,:'addr',to_jsonb(:'old_parent'::text)) AS cleared \gset
+SELECT pg_temp.draft(:mb,:'addr',to_jsonb(:'old_parent'::text)) AS invalid_edit \gset
+SET LOCAL app.current_agent_grant_id = '303';
+SELECT agent_mail_upsert_draft(:mb,:actor,:kept,'{"bodyText":"Updated"}');
+SELECT ok((SELECT in_reply_to='<ambiguous@shop.test>' AND reply_parent_id=:duplicate
+               AND reply_parent_received_at=now() AND thread_id='ambiguous@shop.test'
+               AND position(E'\r\nIn-Reply-To: <ambiguous@shop.test>\r\n' IN raw_ref)>0
+          FROM messages WHERE mailbox_id=:mb AND id=:kept),
+    'a body edit keeps the exact id and timestamp even when the wire Message-ID is ambiguous');
+SELECT agent_mail_upsert_draft(:mb,:actor,:cleared,'{"inReplyTo":""}');
+SELECT agent_mail_upsert_draft(:mb,:actor,:invalid_edit,'{"inReplyTo":"<ambiguous@shop.test>"}');
+SELECT ok((SELECT count(*)=2 FROM messages WHERE mailbox_id=:mb AND id IN (:cleared,:invalid_edit)
+           AND reply_parent_id IS NULL AND reply_parent_received_at IS NULL AND in_reply_to IS NULL
+           AND thread_id=trim(both '<>' FROM message_id) AND position('In-Reply-To:' IN raw_ref)=0),
+    'cleared and ambiguous references remove stale parent metadata, thread and wire header');
+SELECT agent_mail_upsert_draft(:mb,:actor,:invalid_edit,jsonb_build_object('inReplyTo',:'old_parent'));
+SELECT agent_mail_upsert_draft(:mb,:actor,:invalid_edit,jsonb_build_object('inReplyTo',:'foreign_parent'));
+SELECT ok((SELECT reply_parent_id IS NULL AND reply_parent_received_at IS NULL AND in_reply_to IS NULL
+                AND position('In-Reply-To:' IN raw_ref)=0 FROM messages WHERE mailbox_id=:mb AND id=:invalid_edit),
+    'a local id from a different mailbox cannot select a parent or keep the preceding one');
+SET LOCAL app.current_agent_grant_id = '';
+SET LOCAL ROLE setjoin_worker;
+SELECT pg_temp.submit(:mb,:actor,:cleared) AS detached \gset
+SELECT ok(:'detached'::jsonb->'created' ? 'sub'
+    AND NOT rule_was_rescued(:mb,:old_parent,now(),NULL),
+    'owner submission of a detached draft cannot rescue its previous parent');
+SELECT pg_temp.submit(:mb,:actor,:kept,jsonb_build_object('sendAt',now()+interval '1 hour'));
+SELECT pg_temp.submit(:mb,:actor,:invalid_edit,jsonb_build_object('sendAt',now()+interval '1 hour'));
+SELECT ok(NOT rule_was_rescued(:mb,:duplicate,now(),NULL) AND NOT rule_was_rescued(:mb,:old_parent,now(),NULL),
+    'scheduling edited drafts is not a rescue');
+UPDATE scheduled_actions SET fire_at=now() WHERE mailbox_id=:mb AND action_kind='send'
+    AND payload->>'message_id' IN (:'kept',:'invalid_edit');
+SELECT scheduled_action_send(a) FROM scheduled_actions a WHERE mailbox_id=:mb AND action_kind='send'
+    AND payload->>'message_id' IN (:'kept',:'invalid_edit');
+SELECT ok(rule_was_rescued(:mb,:duplicate,now(),NULL) AND NOT rule_was_rescued(:mb,:old_parent,now(),NULL)
+    AND (SELECT count(*)=2 FROM outbound_queue_hot WHERE mailbox_id=:mb AND message_id IN
+         (SELECT message_id FROM messages WHERE mailbox_id=:mb AND id IN (:kept,:invalid_edit))),
+    'scheduled release counts only the preserved exact parent even though both drafts were sent');
+
+-- Inconsistent stored metadata must not turn the draft's own header into
+-- proof that the referenced parent has that header.
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.draft(:mb,:'addr',to_jsonb(:'old_parent'::text)) AS stale_draft \gset
+SET LOCAL ROLE setjoin_worker;
+UPDATE messages SET reply_parent_id=:old_parent, in_reply_to='<new@shop.test>'
+ WHERE mailbox_id=:mb AND id=:stale_draft;
+SELECT pg_temp.submit(:mb,:actor,:stale_draft) AS stale_submission \gset
+SELECT ok(:'stale_submission'::jsonb->'created' ? 'sub' AND NOT rule_was_rescued(:mb,:old_parent,now(),NULL),
+    'a draft header that differs from the exact local parent still sends without a false rescue');
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.draft(:mb,:'addr',to_jsonb(:'old_parent'::text)) AS stale_scheduled \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT pg_temp.submit(:mb,:actor,:stale_scheduled,jsonb_build_object('sendAt',now()+interval '1 hour'));
+UPDATE messages SET in_reply_to=NULL WHERE mailbox_id=:mb AND id=:stale_scheduled;
+UPDATE scheduled_actions SET fire_at=now() WHERE mailbox_id=:mb AND action_kind='send'
+    AND payload->>'message_id'=:'stale_scheduled';
+SELECT scheduled_action_send(a) AS handoff FROM scheduled_actions a WHERE mailbox_id=:mb AND action_kind='send'
+    AND payload->>'message_id'=:'stale_scheduled' \gset
+SELECT ok(:'handoff'::jsonb->>'status'='ok' AND NOT rule_was_rescued(:mb,:old_parent,now(),NULL),
+    'scheduled handoff ignores stale local metadata after the wire reference is cleared');
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.draft(:mb,:'addr',to_jsonb(:'old_parent'::text)) AS stale_undo \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT (pg_temp.submit(:mb,:actor,:stale_undo,'{"onSendUndoWindowSeconds":60}')#>>'{created,sub,id}')::bigint
+    AS stale_sent \gset
+UPDATE messages SET in_reply_to=NULL WHERE mailbox_id=:mb AND id=:stale_sent;
+UPDATE outbound_queue SET next_attempt_at=now() WHERE mailbox_id=:mb AND message_pk=:stale_sent;
+SELECT drain_outbound_queue(true);
+SELECT ok(EXISTS (SELECT 1 FROM outbound_queue WHERE mailbox_id=:mb AND message_pk=:stale_sent AND status='pending')
+    AND NOT rule_was_rescued(:mb,:old_parent,now(),NULL),
+    'undo-window release also verifies the parent against the submitted reference');
 RESET ROLE;
 
 SELECT * FROM finish();

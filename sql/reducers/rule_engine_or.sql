@@ -93,7 +93,7 @@ END;
 $$ LANGUAGE plpgsql STABLE;
 
 -- Historical sweeps skip the whole forwarding rule, including companion actions
--- and stop_processing. apply_action suppresses other send-time actions during sweeps.
+-- and stop_processing. rule_apply_action suppresses other send-time actions during sweeps.
 -- p_rule_id (single-rule apply): when non-NULL, only that one rule is evaluated;
 --   NULL (default) = all enabled rules, the original behaviour.
 CREATE OR REPLACE FUNCTION apply_rules(
@@ -132,6 +132,8 @@ DECLARE
   v_discarded  BOOL := FALSE;
   v_rule       RECORD;
   v_action     JSONB;
+  v_claim_id   BIGINT;
+  v_acted      BOOLEAN;
 BEGIN
   -- Bound delivery-path latency here. Retro sweeps use their worker
   -- transaction's timeout for the entire chunk or legacy scheduled action.
@@ -183,30 +185,20 @@ BEGIN
         CONTINUE;
       END IF;
 
-      -- Claim the exact application in the action subtransaction. A failed
-      -- action rolls back this claim, the counter and all companion actions.
+      -- Reserve before the first action so even a racing retry cannot forward
+      -- twice. Only a program with an admitted action keeps the reservation.
+      v_claim_id := NULL;
+      v_acted := FALSE;
       IF p_side = 'server' AND NOT v_rule.is_transport_rule AND public.rls_caller_is_privileged()
          AND jsonb_array_length(v_rule.actions) > 0
-         -- Keep the same send-time exclusions as apply_action. A skipped
-         -- action can still participate in the rule's stop_processing logic.
-         AND (NOT p_organize_only OR (p_sweep_id IS NOT NULL AND EXISTS (
-           SELECT 1 FROM jsonb_array_elements(v_rule.actions) action
-           WHERE action->>'type' NOT IN ('forward_to','redirect','bcc','append_footer','add_header')
-         ))) THEN
+         AND (NOT p_organize_only OR p_sweep_id IS NOT NULL) THEN
         INSERT INTO public.rule_applications (mailbox_id, message_id, received_at, rule_id, sweep_id)
         VALUES (p_mailbox_id, p_message_id, p_received_at, v_rule.id, p_sweep_id)
-        ON CONFLICT DO NOTHING;
+        ON CONFLICT DO NOTHING RETURNING id INTO v_claim_id;
         IF NOT FOUND THEN
           EXIT WHEN v_rule.stop_processing;
           CONTINUE;
         END IF;
-        UPDATE public.rules SET match_count = match_count + 1,
-                                last_matched_at = greatest(last_matched_at, now())
-         WHERE mailbox_id = p_mailbox_id AND id = v_rule.id AND NOT is_transport_rule;
-        IF NOT FOUND THEN
-          RAISE no_data_found USING MESSAGE = 'acting rule no longer belongs to this mailbox';
-        END IF;
-        PERFORM public.rule_personal_changed(p_mailbox_id, NULL, 'rule.match', v_rule.id);
       END IF;
 
       -- Forward each copy before a local action can remove its source. Preserve
@@ -216,7 +208,10 @@ BEGIN
         SELECT action FROM jsonb_array_elements(v_rule.actions) WITH ORDINALITY AS a(action, position)
         ORDER BY (action->>'type' IS DISTINCT FROM 'forward_to'), position
       LOOP
-        PERFORM apply_action(p_message_id, p_received_at, p_mailbox_id, v_action, v_rule.id, p_organize_only);
+        IF public.rule_apply_action(p_message_id, p_received_at, p_mailbox_id,
+                                    v_action, v_rule.id, p_organize_only) THEN
+          v_acted := TRUE;
+        END IF;
         SELECT * INTO v_msg FROM messages
         WHERE id = p_message_id AND received_at = p_received_at
           AND mailbox_id = p_mailbox_id;
@@ -225,6 +220,20 @@ BEGIN
           EXIT;
         END IF;
       END LOOP;
+
+      IF v_claim_id IS NOT NULL THEN
+        IF v_acted THEN
+          UPDATE public.rules SET match_count = match_count + 1,
+                                  last_matched_at = greatest(last_matched_at, now())
+           WHERE mailbox_id = p_mailbox_id AND id = v_rule.id AND NOT is_transport_rule;
+          IF NOT FOUND THEN
+            RAISE no_data_found USING MESSAGE = 'acting rule no longer belongs to this mailbox';
+          END IF;
+          PERFORM public.rule_personal_changed(p_mailbox_id, NULL, 'rule.match', v_rule.id);
+        ELSE
+          DELETE FROM public.rule_applications WHERE id = v_claim_id AND mailbox_id = p_mailbox_id;
+        END IF;
+      END IF;
 
       PERFORM trace(COALESCE(v_msg.message_id, v_orig_msgid), 'rule_applied', COALESCE(v_msg.from_addr, v_orig_from), '',
         NULL, jsonb_build_object('rule_id', v_rule.id, 'rule_name', v_rule.name));

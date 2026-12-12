@@ -74,6 +74,9 @@ BEGIN
    WHERE ma.message_id = v_msg.id
      AND ma.received_at = v_msg.received_at;
 
+  -- Preserve the digest of a plain pre-V322 draft. Bind replies to the wire
+  -- reference and the exact local key without returning that key to the agent.
+  -- Epoch seconds retain microseconds independently of the session timezone.
   v_snap := encode(sha256(convert_to(
     public.audit_canon(jsonb_build_object(
       'fromAddr', COALESCE(v_msg.from_addr, ''),
@@ -83,7 +86,12 @@ BEGIN
       'subject', COALESCE(v_msg.subject, ''),
       'bodyText', COALESCE(v_msg.body_text, ''),
       'attachments', v_attachments
-    )),
+    ) || jsonb_strip_nulls(jsonb_build_object(
+      'inReplyTo', v_msg.in_reply_to,
+      'references', v_msg.references_hdr,
+      'replyParentId', v_msg.reply_parent_id,
+      'replyParentEpoch', extract(epoch FROM v_msg.reply_parent_received_at)
+    ))),
     'UTF8'
   )), 'hex');
 
