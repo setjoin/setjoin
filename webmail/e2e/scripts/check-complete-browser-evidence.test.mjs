@@ -201,6 +201,15 @@ test('browser-complete retains all six fresh reports and a failure from any phas
   const record = [
     'name=$(basename "$PLAYWRIGHT_JSON_OUTPUT_FILE" .json)',
     'echo "$name" >> "$LOG"',
+    // Model how Playwright replaces the contents of its output directory.
+    'if [[ "$name" != csp && "$name" != onboarding ]]; then',
+    '  results=$(dirname "$PLAYWRIGHT_JSON_OUTPUT_FILE")',
+    '  dir="$results/default"',
+    '  for arg in "$@"; do case "$arg" in --output=*) dir="${arg#--output=}" ;; esac; done',
+    '  [[ "$dir" == "$results/"* ]] || exit 11',
+    '  mkdir -p "$dir"',
+    '  echo "$name:$FAIL" > "$dir/trace.zip"',
+    'fi',
     'if [[ "$name" != "$OMIT" ]]; then echo "{}" > "$PLAYWRIGHT_JSON_OUTPUT_FILE"; fi',
     'if [[ "$name" == "$FAIL" ]]; then exit 7; fi',
     'test "$E2E_DB_DSN" = "user=mail host=127.0.0.1 port=15473 dbname=matrix_e2e sslmode=disable" || exit 9',
@@ -231,11 +240,18 @@ test('browser-complete retains all six fresh reports and a failure from any phas
     assert.deepEqual(events.filter(line => !line.startsWith('stack ')),
       ['main', 'user-parallel', 'ca', 'csp', 'onboarding', 'meet', 'verify']);
     assert.deepEqual(events.filter(line => line.startsWith('stack ')), ['stack 1 0', 'stack 0 1']);
+    for (const phase of ['main', 'user-parallel', 'ca', 'meet']) {
+      const artifact = path.join(root, 'webmail/test-results/browser-complete/artifacts', phase, 'trace.zip');
+      assert.equal(fs.readFileSync(artifact, 'utf8').trim(), phase + ':' + fail);
+    }
     assert.equal(result.status === 0, !fail && !omit);
     assert.equal(result.stdout.includes('browser-complete] PASS'), !fail && !omit);
   };
   run();
   run('main');
+  run('user-parallel');
+  run('ca');
+  run('meet');
   run('csp');
   run('onboarding');
   run('', 'ca'); // the previous report must not count as fresh evidence

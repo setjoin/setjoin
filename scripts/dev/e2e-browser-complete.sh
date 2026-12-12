@@ -116,17 +116,19 @@ run_pw() {
 
 echo "==> [browser-complete] ordinary stack + default matrix"
 start_stack ordinary
+# Playwright clears its output directory at startup. Isolate phases so a later
+# run cannot discard an earlier failure trace, screenshot or video.
 E2E_SERVER="$BASE" E2E_CSP_REQUIRE_GATEWAY_HEADER=1 PLAYWRIGHT_JSON_OUTPUT_FILE="$RESULTS/main.json" \
-  run_pw npx playwright test --workers=1 --project=chromium --project=admin-chromium || record_failure main
+  run_pw npx playwright test --output="$RESULTS/artifacts/main" --workers=1 --project=chromium --project=admin-chromium || record_failure main
 
 echo "==> [browser-complete] worker-isolated parallel user matrix"
 E2E_SERVER="$BASE" E2E_CSP_REQUIRE_GATEWAY_HEADER=1 PLAYWRIGHT_JSON_OUTPUT_FILE="$RESULTS/user-parallel.json" \
-  run_pw npx playwright test --workers="${E2E_PARALLEL_WORKERS:-3}" --project=user-parallel || record_failure user-parallel
+  run_pw npx playwright test --output="$RESULTS/artifacts/user-parallel" --workers="${E2E_PARALLEL_WORKERS:-3}" --project=user-parallel || record_failure user-parallel
 
 echo "==> [browser-complete] conditional-access/device live matrix"
 E2E_SERVER="$BASE" E2E_CA_LIVE=1 MAILCTL_BIN="$MAILCTL_BIN" \
 PLAYWRIGHT_JSON_OUTPUT_FILE="$RESULTS/ca.json" \
-  run_pw npx playwright test \
+  run_pw npx playwright test --output="$RESULTS/artifacts/ca" \
     e2e/cert-status.spec.ts \
     e2e/conditional-access-quickstart.spec.ts \
     e2e/device-lockdown.spec.ts \
@@ -152,7 +154,7 @@ start_stack meet
 MEET_LIVE_UI=1 MEET_LIVE_UI_BASE="$BASE" \
 MEET_LIVE_UI_DSN="$E2E_DB_DSN" \
 PLAYWRIGHT_JSON_OUTPUT_FILE="$RESULTS/meet.json" \
-  run_pw npx playwright test e2e/meet-live-ui.spec.ts --project=chromium || record_failure meet
+  run_pw npx playwright test --output="$RESULTS/artifacts/meet" e2e/meet-live-ui.spec.ts --project=chromium || record_failure meet
 stop_stack
 
 verify_reports || record_failure evidence
