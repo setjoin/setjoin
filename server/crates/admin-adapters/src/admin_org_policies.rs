@@ -1,8 +1,6 @@
-//! F01 slice `org-policies` HTTP adapter: departments, email-address policies and the
-//! distribution-group picker. Gates are Go's per-route middleware: `requireMailPerm`
-//! (reads), `requireUsersCreate` (department writes), `requireIdentityWrite` (policy
-//! writes) and `requireScopeSetsManage` (picker). Go audits none of the writes and
-//! applies no required-reason policy here. See the crate DOX for the contract.
+//! Departments, email address policies and distribution group lookup.
+//! Every request uses the current permission and scope for its operation.
+//! This surface audits denied permissions and has no required-reason policy.
 use crate::problems::{conflict, problem};
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
@@ -109,7 +107,7 @@ fn action(method: &Method, path: &str) -> Option<Action> {
         .map(|(_, _, action)| *action)
 }
 
-/// The permissions of Go's per-route middleware (any-of).
+/// Required route permissions (any of the listed grants).
 fn required(what: Action) -> &'static [&'static str] {
     match what {
         Action::DeptList
@@ -130,7 +128,7 @@ fn required(what: Action) -> &'static [&'static str] {
     }
 }
 
-/// Go's `r.PathValue`: the percent-decoded segment at `index` of the full path.
+/// Percent-decoded segment at `index` of the full path.
 fn segment(path: &str, index: usize) -> String {
     setjoin_http_wire::query::path_text(path.split('/').nth(index).unwrap_or(""))
 }
@@ -166,7 +164,6 @@ struct Assign {
     department_id: Option<i64>,
 }
 
-// Go decodes a JSON null array element as the zero value.
 #[derive(Default, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Policy {
@@ -176,17 +173,17 @@ struct Policy {
     #[serde(rename = "overwriteDirectoryAddress")]
     overwrite: Option<bool>,
     #[serde(rename = "condDepartment")]
-    departments: Vec<Option<String>>,
+    departments: Vec<String>,
     #[serde(rename = "condDomainIds")]
-    domains: Vec<Option<i64>>,
+    domains: Vec<i64>,
     #[serde(rename = "condMailboxType")]
-    mailbox_types: Vec<Option<String>>,
+    mailbox_types: Vec<String>,
     #[serde(rename = "condAdOu")]
-    ad_ous: Vec<Option<String>>,
+    ad_ous: Vec<String>,
     #[serde(rename = "primaryTemplate")]
     primary: String,
     #[serde(rename = "additionalTemplates")]
-    additional: Vec<Option<String>>,
+    additional: Vec<String>,
     #[serde(rename = "duplicateResolution")]
     duplicate: Option<String>,
 }
@@ -194,7 +191,7 @@ struct Policy {
 #[derive(Default, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Reorder {
-    order: Vec<Option<i64>>,
+    order: Vec<i64>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -212,13 +209,13 @@ struct Preview {
 #[serde(default, deny_unknown_fields)]
 struct Conditions {
     #[serde(rename = "condDepartment")]
-    departments: Vec<Option<String>>,
+    departments: Vec<String>,
     #[serde(rename = "condDomainIds")]
-    domains: Vec<Option<i64>>,
+    domains: Vec<i64>,
     #[serde(rename = "condMailboxType")]
-    mailbox_types: Vec<Option<String>>,
+    mailbox_types: Vec<String>,
     #[serde(rename = "condAdOu")]
-    ad_ous: Vec<Option<String>>,
+    ad_ous: Vec<String>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -228,20 +225,11 @@ struct Apply {
     policy: Option<i64>,
 }
 
-/// Go's `nullableStrings`: an empty slice is SQL NULL.
-fn texts(values: &[Option<String>]) -> Option<Vec<String>> {
-    (!values.is_empty()).then(|| {
-        values
-            .iter()
-            .map(|v| v.clone().unwrap_or_default())
-            .collect()
-    })
+/// Empty policy filters are SQL NULL. Elements have already been type-checked.
+fn filter_values<T: Clone>(values: &[T]) -> Option<Vec<T>> {
+    (!values.is_empty()).then(|| values.to_vec())
 }
-/// Go's `nullableInt64s`.
-fn numbers(values: &[Option<i64>]) -> Option<Vec<i64>> {
-    (!values.is_empty()).then(|| values.iter().map(|v| v.unwrap_or_default()).collect())
-}
-/// Go's `nilIfEmpty`.
+
 fn present(text: &str) -> Option<&str> {
     (!text.is_empty()).then_some(text)
 }
@@ -346,7 +334,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                 .await;
                 return c.problem(403, "Forbidden", &id);
             }
-            // Go's `DomainScopeFromContext`: the actor's own domain scope, nil when global.
+            // Global actors have no domain restriction.
             let grant_domain = admin_principal.enforced_domain_scope().filter(|d| *d > 0);
             let actor_id = actor.user_id();
             let head = r.method() == Method::HEAD;
@@ -560,12 +548,12 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                         name: Some(&body.name),
                         enabled: body.enabled,
                         overwrite: body.overwrite,
-                        departments: texts(&body.departments),
-                        domains: numbers(&body.domains),
-                        mailbox_types: texts(&body.mailbox_types),
-                        ad_ous: texts(&body.ad_ous),
+                        departments: filter_values(&body.departments),
+                        domains: filter_values(&body.domains),
+                        mailbox_types: filter_values(&body.mailbox_types),
+                        ad_ous: filter_values(&body.ad_ous),
                         primary: Some(&body.primary),
-                        additional: texts(&body.additional),
+                        additional: filter_values(&body.additional),
                         duplicate: body.duplicate.as_deref(),
                     };
                     match db::policy_create(
@@ -608,12 +596,12 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                         name: present(&body.name),
                         enabled: body.enabled,
                         overwrite: body.overwrite,
-                        departments: texts(&body.departments),
-                        domains: numbers(&body.domains),
-                        mailbox_types: texts(&body.mailbox_types),
-                        ad_ous: texts(&body.ad_ous),
+                        departments: filter_values(&body.departments),
+                        domains: filter_values(&body.domains),
+                        mailbox_types: filter_values(&body.mailbox_types),
+                        ad_ous: filter_values(&body.ad_ous),
                         primary: present(&body.primary),
-                        additional: texts(&body.additional),
+                        additional: filter_values(&body.additional),
                         duplicate: body.duplicate.as_deref(),
                     };
                     match db::policy_update(
@@ -661,8 +649,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     if body.order.is_empty() {
                         return plain(400, "at least one policy ID required");
                     }
-                    let order: Vec<i64> =
-                        body.order.iter().map(|v| v.unwrap_or_default()).collect();
+                    let order = body.order;
                     match db::policy_reorder(
                         &factory,
                         &user_principal,
@@ -709,14 +696,14 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     let Ok(body) = json_body::<Conditions>(&mut r, 1 << 20).await else {
                         return plain(400, "invalid JSON");
                     };
-                    let domains = numbers(&body.domains);
+                    let domains = filter_values(&body.domains);
                     if domains
                         .as_ref()
                         .is_some_and(|ids| ids.iter().any(|id| *id <= 0))
                     {
                         return plain(400, "condDomainIds must contain positive domain IDs");
                     }
-                    let mailbox_types = texts(&body.mailbox_types);
+                    let mailbox_types = filter_values(&body.mailbox_types);
                     if mailbox_types.as_ref().is_some_and(|types| {
                         types.iter().any(|t| {
                             !matches!(
@@ -730,10 +717,10 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     match db::match_count(
                         &factory,
                         &admin_proof,
-                        &texts(&body.departments),
+                        &filter_values(&body.departments),
                         &domains,
                         &mailbox_types,
-                        &texts(&body.ad_ous),
+                        &filter_values(&body.ad_ous),
                     )
                     .await
                     {
@@ -780,7 +767,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
     }
 }
 
-/// Go sees the `/api`-stripped request path, decoded.
+/// Decode the request path after stripping `/api`.
 fn segment_path(path: &str) -> String {
     setjoin_http_wire::query::path_text(path.strip_prefix("/api").unwrap_or(path))
 }

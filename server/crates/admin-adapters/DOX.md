@@ -11,7 +11,9 @@ Run `suite_admin`, `suite_serial_platform` and the `setjoind` Agent Access and p
 Use the [shared HTTP readers](../http-wire/DOX.md#input) and declare the
 accepted names of a closed mutation. Reject malformed text, unknown names,
 duplicates and trailing values before database work. A positional array
-cannot stand in for a named object. `src/problems.rs` adapts resource and
+cannot stand in for a named object. Email address policy conditions, additional
+templates and reorder lists require typed elements. Empty condition arrays
+clear filters. A null element rejects the entire request before mutation. `src/problems.rs` adapts resource and
 reducer errors to the shared HTTP responses without database diagnostics.
 [SSO group mappings](../domains/admin-identity/DOX.md#group-mapping-replacement-760)
 and [DLP rules](../domains/mail-security/slices/dlp.md) require explicit lists.
