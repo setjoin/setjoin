@@ -19,8 +19,8 @@ for path, family in FAMILIES.items():
             continue
         name = document['case']
         kind = ('cross-tenant' if 'foreign' in name else 'success' if name in SUCCESS else 'invalid-input' if name in INVALID else 'edge-case')
-        cases.append({'kind': kind, 'golden': str(golden.relative_to(ROOT)), 'replay': {'package': 'setjoin-gateway', 'target': 'catchall_recorded', 'test': name}})
+        cases.append({'kind': kind, 'golden': str(golden.relative_to(ROOT)), 'replay': {'package': 'setjoind', 'target': 'suite_static_misc', 'test': f'catchall_recorded::{name}'}})
     catalog['routes'].append({'listener': 'gateway', 'method': '*', 'path': path, 'family': family,
-        'handler_sources': ['server/bins/gateway/src/catchall.rs', 'server/bins/gateway/src/inventory.rs', 'server/bins/gateway/src/catchall/static_file.rs', 'server/crates/domains/static/src/website.rs'],
-        'cases': cases, 'mutant': {'name': 'changed-status', 'package': 'setjoin-gateway', 'target': 'catchall_recorded', 'test': PREFIX[path] + '_status_mutant'}})
+        'handler_sources': ['server/crates/http-adapters/src/catchall.rs', 'server/crates/edge-contract/src/routes.rs', 'server/crates/http-adapters/src/catchall/static_file.rs', 'server/crates/domains/static/src/website.rs'],
+        'cases': cases, 'mutant': {'name': 'changed-status', 'package': 'setjoind', 'target': 'suite_static_misc', 'test': f'catchall_recorded::{PREFIX[path]}_status_mutant'}})
 CATALOG.write_text(json.dumps(catalog, indent=2) + '\n')

@@ -2,7 +2,7 @@
 
 Recorder rules (skipped cases, presets, client IP): `server/DOX.md#frozen-go-recording-workflow`.
 
-`setjoin-auth --test mfa_oracle` records the actual front door against covered
+`cargo test -p setjoin-auth --test suite_auth_catalog mfa_oracle::` records the actual front door against covered
 frozen Go, then replays with both Go upstreams unset and zero Go-hop counters.
 Use the assigned disposable DB, REQUIRE_DB=1 and `--test-threads=1`. Hold the
 shared identity fixture advisory lock for the full lifetime; cleanup removes

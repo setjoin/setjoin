@@ -1,7 +1,7 @@
 # Directory sync (F02, #283)
 
 `setjoin-directory-sync` depends only on foundation crates. The gateway adapter
-`bins/gateway/src/directory_sync.rs` translates HTTP; decoding follows Go's
+`crates/admin-adapters/src/directory_sync.rs` translates HTTP; decoding follows Go's
 `json.NewDecoder(...).Decode` (`directory_sync_input.rs`: first value only,
 case-folded keys, `null` keeps zero values, unknown keys ignored).
 
@@ -71,7 +71,7 @@ Cases and mutants: [CASES.md](../../../tests/conformance/directory-sync/CASES.md
 
 ## SCIM (#375)
 
-Adapter `bins/gateway/src/scim.rs`, logic in `src/scim/` (`wire` JSON in Go's field
+Adapter `crates/admin-adapters/src/scim.rs`, logic in `src/scim/` (`wire` JSON in Go's field
 order/`omitempty`/HTML escaping and Go decode rules, `filter`, `patch`, `status` the
 BZ-to-HTTP table from `reducererr`, `mod` statements). The gateway edge runs Go's order
 first: per-IP `SCIM_RATE_LIMIT`, CSRF, guest belt (`admits_member` admits only a bearer
@@ -149,7 +149,7 @@ Go's config-change hook also launched an extra coalesced `SyncNow`; Rust relies 
 coalesced `Notify` wakeup (#179). Post-parity fixes (#179) are SHA-256-pinned in
 `tests/conformance/directory-sync/divergences.json`.
 
-Oracle: `cargo test -p setjoin-gateway --test ldap_runtime -- --test-threads=1`
+Oracle: `cargo test -p setjoind --test ldap_runtime -- --test-threads=1`
 (cases `tests/ldap_oracle/scenarios.rs`; goldens `goldens/ldap-<route>-<case>.json`,
 recorded against the in-process fake directory `tests/conformance/src/ldap_fake.rs`, whose
 test CA is `tests/conformance/directory-sync/ldap-fixture/ca.pem`, throwaway test key only).
@@ -216,7 +216,7 @@ shuffles within a priority); discovery is retried on every request and tick (Go 
 once per reload); Go's startup failure of discovery leaves no worker until the next config
 write, Rust retries.
 
-Oracle: `cargo test -p setjoin-gateway --test ad_runtime -- --test-threads=1` as root (the
+Oracle: `cargo test -p setjoind --test suite_serial_platform -- ad_runtime:: --test-threads=1` as root (the
 fake directory binds `127.0.0.1:636`, the fake DNS `127.0.0.77:53`; Go gets a mounted
 `resolv.conf` through `GOFREE_ORACLE_RESOLV_CONF`). Cases `tests/ad_oracle/scenarios.rs`,
 goldens `goldens/ad-<route>-<case>.json`, fakes `tests/conformance/src/{ldap_fake,dns_fake}.rs`.
@@ -236,7 +236,7 @@ Owner-approved security fix 2026-11-05 (divergence record:
 `tests/conformance/directory-sync/divergences.json`). `GET /admin/ad/field-policy` answers
 403 `target user not within your administrative scope` unless `admin_can_reach(actor,
 user)`; the SELECT repeats the predicate. The AD conflict list, resolve-one and resolve-all use the permission-aware reach (`admin_can_reach_perm` over
-`identity.write`/Auth-console permissions) instead of the domain of the MIN grant. `SetFieldPolicy` already repeated it in its statement; `#157` subsequently fixed its silent 204 on write error and added `set_by`/`resolved_by` and core audit rows. Test: `bins/gateway/tests/secfix4.rs`; mutant
+`identity.write`/Auth-console permissions) instead of the domain of the MIN grant. `SetFieldPolicy` already repeated it in its statement; `#157` subsequently fixed its silent 204 on write error and added `set_by`/`resolved_by` and core audit rows. Test: `bins/setjoind/tests/secfix4.rs`; mutant
 `fieldpolicy-get-foreign`.
 
 Security (#390, owner-approved 2026-11-05): SCIM group member writes (`scim_apply_group_members`, `scim_remove_group_members`) run on the worker credential (`ScimRoute::member_pool`); on the request pool they failed under the RLS-bound role. Goldens `groups-*-rls-members` re-baselined; mutant `scim-members-request-pool`.

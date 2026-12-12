@@ -198,7 +198,7 @@
     {
       "table": "mail_recovery_upload_chunks",
       "column": "object_key",
-      "reason": "Recovery staging chunk key under recovery-quarantine/... prefix; governed by recovery_worker.rs."
+      "reason": "Recovery staging chunk key under recovery-quarantine/... prefix; governed by setjoin_blobs::store and the recovery_worker.rs adapter."
     },
     {
       "table": "meeting_presentations",
@@ -208,7 +208,7 @@
     {
       "table": "meeting_recordings",
       "column": "staging_key",
-      "reason": "Meet LiveKit Egress recording staging key; governed by meet_worker.rs."
+      "reason": "Meet LiveKit Egress recording staging key; governed by setjoin_meet::worker and the meet_worker.rs adapter."
     }
   ],
   "non_blob_digest": [

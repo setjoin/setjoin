@@ -22,7 +22,7 @@ Some invalid inputs deliberately return success because frozen Go ignores them.
 
 Native replay (no Go binary/upstream):
 ```
-REQUIRE_DB=1 cargo test --locked -p setjoin-gateway --test compliance_recorded -- --test-threads=1 --nocapture
+REQUIRE_DB=1 cargo test --locked -p setjoind --test suite_chat -- compliance_recorded:: --test-threads=1 --nocapture
 ```
 Use the assigned disposable schema and owner/app/direct DSNs. `REQUIRE_DB=1`
 makes missing DB fatal. SQL seam: `pg_prove ... sql/tests/rust_compliance.pg`.

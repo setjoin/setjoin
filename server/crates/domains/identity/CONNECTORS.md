@@ -72,7 +72,7 @@ run DB targets serially (`REQUIRE_DB=1`, `--test-threads=1`).
 
 ```sh
 cd server
-cargo test --locked -p setjoin-auth --test oracle --test session_faults --test http_recorded --test csrf --test handoff -- --test-threads=1
+cargo test --locked -p setjoin-auth --test suite_auth_catalog --test suite_serial_auth_2 --test suite_misc -- oracle:: session_faults:: http_recorded:: csrf:: handoff:: --test-threads=1
 cargo test --locked -p setjoin-authz --test signing_keys --test legacy_jwt -- --test-threads=1
 ```
 

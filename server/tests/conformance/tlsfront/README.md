@@ -9,7 +9,7 @@ In Release N+1 (`#560`), `setjoin-acme`, Go TLS session-ticket wire interchange 
 `setjoin-tls` now uses standard semver `rustls = "0.23"`, rustls's built-in ring `Ticketer`, and
 pure-`rustls` `ReloadingPem` for all TLS listeners.
 
-## `setjoin-gateway --test tls_recorded`
+## `cargo test -p setjoind --test suite_serial_tls tls_recorded::`
 
 Replays the 4 static-PEM / h2c Go HTTP/TLS cases (`tls13-h2`, `tls13-http11`, `tls12-http11`,
 `h2c-prior-knowledge`) with AES-GCM hardware enabled and disabled (8 observations) using an

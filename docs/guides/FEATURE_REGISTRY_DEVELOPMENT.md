@@ -67,7 +67,7 @@ not resurrected by rollback.
 
 ### Add a route
 
-Register it through `server/bins/gateway` route inventory (`server/bins/gateway/route-inventory.json`), and for contractable edge HTTP routes update `contracts/edge/` TypeSpec sources (`npm run build` in `contracts/edge/`) so `contracts/edge/openapi/edge.v1.yaml` and generated TS/Rust DTOs stay aligned:
+Register the operation in `server/crates/edge-contract/src/route_catalog.rs` and bind its adapter in `server/bins/setjoind/src/runtime/routes.rs`. For contractable HTTP routes, update the TypeSpec sources and run `npm run build` in `contracts/edge/`. Keep the OpenAPI document, Rust types and TypeScript client aligned.
 
 ```bash
 bash scripts/ci/verify-architecture-r2.sh route

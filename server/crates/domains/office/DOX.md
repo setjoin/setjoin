@@ -3,7 +3,13 @@
 The domain crate depends only on foundation crates. WOPI uses the SHA-256 of
 an opaque launch token, not a browser JWT. `office_wopi_file_query` resolves
 actor, file and live authority together; URL IDs never supply ownership.
-The HTTP edge is `bins/gateway/src/office.rs`. Office is mounted at `/api`.
+The HTTP edge is `crates/http-adapters/src/office.rs`. Office is mounted at `/api`.
+The gateway and curated apps use the same
+[Office response projection](../platform/DOX.md) in
+`setjoin_platform::http::office_response`. It preserves Office SQLSTATE
+slugs and plain JSON escaping. Unconfirmed commits return a 503 Problem
+with `commit outcome unknown` and the original `x-operation-id`. Replay
+`office_admin::` and `office_recorded::` in `--test suite_drive`.
 
 All nine F15 registrations are qualified and ON by default. The catalog and
 [case ledger](../../../tests/conformance/office/CASES.md) identify the oracle.
@@ -44,7 +50,7 @@ are validated before normalization; provider notifications are parsed as JSON
 and qualification UUIDs are normalized on both old and new observations.
 Earlier response-only goldens remain immutable as historical tracer bullets.
 
-`bins/gateway/src/f15.rs` supplies one complete registration to the executable
+`crates/http-adapters/src/f15.rs` supplies one complete registration to the executable
 and `f15_dispatch` HTTP tests. Bundled inventory controls native admission;
 global kill and per-family OFF overrides return untouched requests to Go.
 Native dispatch has no Go upstream and leaves the proxy counter at zero.

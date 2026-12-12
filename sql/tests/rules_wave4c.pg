@@ -3,7 +3,7 @@
 --   2. rule_dry_run read-only condition evaluation (matching, non-matching, transport, missing)
 --   3. rule_config_update & rule_config_delete on NULL-mailbox transport rules (org-wide admin vs domain-scoped vs non-admin)
 BEGIN;
-SELECT plan(28);
+SELECT plan(33);
 
 SELECT mk_account('rules267-admin') AS mb_admin \gset
 SELECT mk_account('rules267-scoped') AS mb_scoped \gset
@@ -60,6 +60,29 @@ SELECT is(rule_config_update(:u_scoped, :tr_id, NULL, 'Scoped hijack', true, 2, 
 SELECT is(rule_config_update(:u_admin, :tr_id, NULL, 'Transport 267 Updated', true, 5, 'server', true, NULL, NULL, false),
   true, 'org-wide mail.pipeline admin can update NULL-mailbox transport rule');
 SELECT is((SELECT name FROM rules WHERE id = :tr_id), 'Transport 267 Updated', 'transport rule name updated');
+
+-- #766: a scope-only PATCH may reuse the locked program, but it cannot
+-- promote a personal protected-mail condition into a transport rule.
+SELECT '[{"operator":"NOT","conditions":[{"field":"protected","op":"is_true"}]}]'::jsonb AS local_filter,
+       '[{"field":"subject","op":"contains","value":"orders"}]'::jsonb AS global_filter \gset
+SELECT public.rule_personal_create(:mb_admin, :u_admin, 'Local exclusion', true, 4,
+    'server', :'local_filter', '[{"type":"archive"}]', false) AS local_id \gset
+SELECT throws_ok(format(
+    $$SELECT public.rule_config_update(%s,%s,0,NULL,NULL,NULL,NULL,true,NULL,NULL,NULL)$$,
+    :u_admin, :local_id), '22P02', 'invalid rule condition shape, depth or entry count',
+    'a personal exclusion cannot be retained by converting to transport');
+SELECT ok((SELECT mailbox_id=:mb_admin AND NOT is_transport_rule AND conditions=:'local_filter'::jsonb
+           FROM public.rules WHERE id=:local_id)
+    AND NOT EXISTS (SELECT FROM public.admin_audit_log WHERE user_id=:u_admin
+        AND target_id=:local_id AND action='rule_config_update'),
+    'rejected conversion changes neither stored scope, program nor admin audit');
+SELECT is(public.rule_config_update(:u_admin, :local_id, 0, NULL, NULL, NULL, NULL, true,
+    :'global_filter', NULL, NULL), true, 'conversion may replace the exclusion with a transport program');
+SELECT ok((SELECT mailbox_id IS NULL AND is_transport_rule AND conditions=:'global_filter'::jsonb
+    FROM public.rules WHERE id=:local_id), 'conversion stores the valid replacement program');
+SELECT is((SELECT count(*) FROM public.admin_audit_log WHERE user_id=:u_admin AND target_id=:local_id
+    AND action='rule_config_update' AND NOT (before_state ? 'conditions' OR after_state ? 'conditions')),
+    1::bigint, 'successful conversion audits only metadata once');
 
 -- #833: A domain-null assignment can still be limited to an OU or scope set.
 SELECT mk_account('rules-ou-admin') AS ou_mb, mk_account('rules-set-admin') AS set_mb \gset

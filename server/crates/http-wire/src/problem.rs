@@ -165,19 +165,29 @@ impl<'a> Problem<'a> {
     }
     /// The response body: Go's key order, HTML escapes, trailing newline.
     pub fn body(&self) -> String {
+        self.encode(go_string)
+    }
+
+    /// Preserve the Office protocol's plain JSON string escaping, including
+    /// literal ampersands in the decoded Problem instance.
+    pub fn json_body(&self) -> String {
+        self.encode(|value| serde_json::Value::from(value).to_string())
+    }
+
+    fn encode(&self, encode: fn(&str) -> String) -> String {
         let mut out = format!(
             "{{\"type\":{},\"title\":{},\"status\":{},\"detail\":{},\"instance\":{}",
-            go_string(self.kind),
-            go_string(self.title.unwrap_or_else(|| title(self.status))),
+            encode(self.kind),
+            encode(self.title.unwrap_or_else(|| title(self.status))),
             self.status,
-            go_string(self.detail),
-            go_string(self.instance),
+            encode(self.detail),
+            encode(self.instance),
         );
         if let Some(text) = self.remediation {
-            out += &format!(",\"remediation\":{}", go_string(text));
+            out += &format!(",\"remediation\":{}", encode(text));
         }
         if let Some(code) = self.code {
-            out += &format!(",\"code\":{}", go_string(code));
+            out += &format!(",\"code\":{}", encode(code));
         }
         if let Some(retryable) = self.retryable {
             out += &format!(",\"retryable\":{retryable}");

@@ -1,5 +1,8 @@
-//! Frozen shared/ssrf literal-IP policy. DNS/dial enforcement belongs to the sender.
+//! Shared literal-IP policy and public-address DNS resolver for outbound requests.
+//! Callers also check literal IP hosts, which never reach a DNS resolver.
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 pub fn blocked(ip: IpAddr) -> bool {
     match ip {
@@ -74,4 +77,86 @@ pub fn valid_public_http(raw: &str) -> bool {
         return false;
     };
     host.parse::<IpAddr>().map_or(true, |ip| !blocked(ip))
+}
+
+fn valid_escapes(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.iter().enumerate().all(|(at, value)| {
+        *value != b'%'
+            || bytes
+                .get(at + 1..at + 3)
+                .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
+    })
+}
+
+/// `true` when Go's `ValidateURL` accepts `raw`.
+pub fn valid_url(raw: &str) -> bool {
+    let (resource, fragment) = raw
+        .split_once('#')
+        .map_or((raw, None), |(head, tail)| (head, Some(tail)));
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || !valid_escapes(resource.split('?').next().unwrap_or(resource))
+        || fragment.is_some_and(|value| !valid_escapes(value))
+    {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return false;
+    }
+    match url.host() {
+        None => false,
+        Some(url::Host::Domain(domain)) => !domain.is_empty(),
+        Some(url::Host::Ipv4(ip)) => !blocked(IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => !blocked(IpAddr::V6(ip)),
+    }
+}
+
+/// Go's `ssrf.safeControl` as a resolver: only public addresses survive.
+struct PublicOnly;
+impl Resolve for PublicOnly {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let found: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .filter(|a| !blocked(a.ip()))
+                .collect();
+            if found.is_empty() {
+                return Err("URL is not allowed (must be http/https to a public host)".into());
+            }
+            Ok(Box::new(found.into_iter()) as Addrs)
+        })
+    }
+}
+
+/// Go's `ssrf.SafeHTTPClient(timeout)`: public addresses only, no proxy, redirects not followed.
+pub fn safe_http_client(timeout: Duration) -> reqwest::Client {
+    setjoin_tls::install_default_provider();
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .dns_resolver(Arc::new(PublicOnly))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(timeout)
+        .build()
+        .expect("ssrf client")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_url;
+
+    #[test]
+    fn valid_url_rejects_malformed_path_and_fragment_escapes_295() {
+        assert!(valid_url("https://example.com/a%20b/c%2Fd?q=%zz#frag%20ok"));
+        assert!(!valid_url("https://example.com/bad%zz"));
+        assert!(!valid_url("https://example.com/bad%2"));
+        assert!(!valid_url("https://example.com/bad%"));
+        assert!(!valid_url("https://example.com/ok#bad%zz"));
+        assert!(!valid_url("https://example.com/ctrl\x01path"));
+        assert!(!valid_url("http://127.0.0.1/ok"));
+        assert!(!valid_url("ftp://example.com/ok"));
+    }
 }

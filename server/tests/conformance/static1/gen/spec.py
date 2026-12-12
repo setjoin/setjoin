@@ -1,5 +1,5 @@
 """Single source for the F20/F22 + translate case table (#271). `python3 emit_rust.py`
-writes bins/gateway/tests/static_oracle/cases.rs; `python3 emit_catalog.py` rewrites the
+writes bins/setjoind/tests/static_oracle/cases.rs; `python3 emit_catalog.py` rewrites the
 F20/F22/translate suites of route-catalog.json and flips their inventory entries ON."""
 import json,sys
 CASES=[]

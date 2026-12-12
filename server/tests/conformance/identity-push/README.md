@@ -2,7 +2,7 @@
 
 Recorder rules (skipped cases, presets, client IP): `server/DOX.md#frozen-go-recording-workflow`.
 
-`setjoin-auth --test push_oracle` records the actual front door against covered
+`cargo test -p setjoin-auth --test suite_auth_catalog push_oracle::` records the actual front door against covered
 frozen Go at `GOFREE_RECORD_UPSTREAM`, then replays with both Go upstreams unset
 and verifies zero Go proxy hops. Use the assigned disposable database,
 REQUIRE_DB=1 and one test thread. Recording refuses to overwrite captures.

@@ -2,7 +2,7 @@
 
 Recorder rules (skipped cases, presets, client IP): `server/DOX.md#frozen-go-recording-workflow`.
 
-`setjoin-auth --test webauthn_oracle` exercises the real front door and auth HTTP
+`cargo test -p setjoin-auth --test suite_auth_catalog webauthn_oracle::` exercises the real front door and auth HTTP
 adapter. Use the assigned disposable owner/app/direct DSNs, `REQUIRE_DB=1`, and
 `--test-threads=1`. The fixture shares identity-login's advisory lock. Recording
 sets `GOFREE_RECORD_UPSTREAM=http://127.0.0.1:47335` to the private covered frozen

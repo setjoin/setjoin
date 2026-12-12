@@ -401,6 +401,12 @@ with private fields, sealed marker traits, `#[must_use]`, and zero
   `record_audit(&AuditEvent)` runs `audit_write(..., 'core')` in the same tx.
 - `WorkerTx`: constructible only from `WorkerPool` (`worker-pool` feature).
 
+`MailboxTx<ReadOnly>` and `AdminSensitiveRead` expose
+`cap_statement_timeout(Duration)`. This executor-owned operation can only
+shorten the current transaction's statement timeout, with a one-millisecond
+minimum. It preserves any stricter limit and does not change the pooled session.
+Policy replay pairs it with the gateway wall-clock deadline.
+
 ### Typed `SqlContract` execution helpers (#541)
 
 All capability transaction handles (`MailboxTx`, `UserTx`, `AdminReadTx`,
@@ -520,6 +526,9 @@ detect a reconnect even when they missed the intervening offline state.
   and `lock_timeout` bounds alongside `statement_timeout`. Receipt pruning uses
   `begin_read_committed_write_bounded` so the ownership check sees claims committed
   before the batch acquired its advisory lock, including on pools with a different default isolation.
+  `begin_read_committed_write_bounded_with` combines fresh snapshots with the
+  idle and lock limits. Blob cleanup uses it to recheck live roots after the
+  advisory and row locks and to bound any S3 call inside that transaction.
 - **Wave 1.8 Phase `546d` dual-pool `AuthDb` (`auth_db.rs`):** contract-gated facade for
   `setjoin-identity` routing `SqlScope::UserScoped` statements onto `AppPool` (`setjoin_app`,
   `NOBYPASSRLS`) with `SET LOCAL app.current_user_id`, `SqlScope::AuthPreScope` reads inside
@@ -528,7 +537,7 @@ detect a reconnect even when they missed the intervening offline state.
   The explicit `app_only` adapter uses the request credential for every contract, subject to its
   grants and RLS. Both constructors require `mint | worker-pool`.
 - **Deepening A1.4 (`#677`):** `setjoin-pg/mint` is restricted strictly to `setjoin-authz` (plus
-  `setjoin-pg` `[dev-dependencies]`); binaries (`bins/gateway`, `bins/auth`, `bins/setjoind`)
+  `setjoin-pg` `[dev-dependencies]`); binaries (`bins/setjoind`, `bins/auth`, `bins/setjoind`)
   enable only `worker-pool`. Deleted `ScopedExecutor`, `ScopedTx`, `ScopedReadTx`, legacy
   `command.rs` helpers (`run_command`, `run_locked_tx`, `run_receipted_command*`,
   `run_receipted_effect`, `lookup_command`, `lookup_operation`), `WorkerDatabase`,
@@ -543,7 +552,7 @@ detect a reconnect even when they missed the intervening offline state.
     `session_revocations` and enforces strict `app.current_user_id` `TO setjoin_app` scoping.
   - `crates/pg/tests/rls_full_matrix.rs` reads `config/table-ownership-manifest.json`, asserts
     `0` pending RLS tables, `0` legacy cross-domain writes, and `open_pols.is_empty()` across all
-    187 scoped tables (66 `mailbox_scoped` + 121 `user_scoped`) with exact 1:1 coverage, refuses
+    196 scoped tables (68 `mailbox_scoped` + 128 `user_scoped`, including SELECT-only `rule_applications` for the app) with exact 1:1 coverage, refuses
     non-test databases unless explicitly opted in, serializes concurrent runs via
     `pg_advisory_lock`, and proves under live `setjoin_app` (`NOSUPERUSER NOBYPASSRLS`) with
     strictly divergent tenant IDs (`user_id != mailbox_id`): cross-tenant

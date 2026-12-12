@@ -1,12 +1,24 @@
 # Platform (F08, #299)
 
-`setjoin-platform` depends only on foundation crates (`http-wire`, `authz`, `contracts`, `db`, `pg`,
-`schema`) and no other family crate. The gateway adapter `bins/gateway/src/platform.rs`
-translates HTTP; business authority stays in reducers. The actor and mailbox come from the
-sealed auth context; path ids and bodies name targets and never grant authority. Later
-Platform slices (webhooks #302, config/reload #414, TLS #413 and the rest) add modules here
-and arms to the adapter's action table; they reuse `authority`, `console_denied`, `scope`,
-`envelope`, `command` and the Go-JSON helpers in `lib.rs`.
+`setjoin-platform` depends on foundation crates. `src/http` owns method
+and path matching, permission tables, typed input and responses. The
+gateway authenticates the caller and supplies `TxFactory`, the verified
+principal, startup settings and narrow stores. Path IDs and bodies name
+targets and never grant authority. Business authority stays in reducers.
+Each configuration key keeps its own receipted transaction. An unknown
+commit returns the operation ID for lookup. Reads redact stored secrets.
+
+`src/http/office_response.rs` projects reducer errors for curated apps and
+the gateway's [Office routes](../office/DOX.md). The callers keep their
+own permissions and success payloads. `--test office_responses` checks the
+shared SQLSTATE mapping, JSON bytes and 503 receipt header.
+
+`src/discovery.rs`, `src/acme.rs`, `src/secevents.rs`, `src/health_alerts.rs`
+and `src/telemetry.rs` hold discovery, retired ACME preflight and event
+processing. The gateway manages connections and supervised task lifetimes.
+`cargo test -p setjoin-platform --test domain_seams` checks the public
+interfaces. `suite_serial_platform` and `suite_serial_drain` in
+`setjoind` replay the recorded HTTP and worker effects.
 
 ## Slice map (all 121 F08 inventory entries, exactly one slice each)
 
@@ -18,8 +30,8 @@ Guard: `inventory_guard::platform_slice_ownership_is_exhaustive_and_disjoint`.
 | `updates-deploy` (#300; security fixes: [updates-security.DOX.md](updates-security.DOX.md)) | 35: `/admin/system/upgrade*`, `/admin/system/upgrades*`, `/admin/system/recovery/*`, auto-update, maintenance window, `/admin/updates/*`, `/updates/*`, `/admin/deploy/*` | ON: all 35 registrations (#300, #455) |
 | `jobs-storage` (#301) | 14: `/admin/jobs/*`, `/admin/storage/*` | 14 ON; storage execution (#459) is documented in [storage.DOX.md](storage.DOX.md) |
 | `webhooks` (#302) | 6: `/admin/webhooks*` | ON (`src/webhooks.rs`, `webhook_secret.rs`) |
-| `terms-remaining` (#303, `bins/gateway/src/platform_terms.rs`) | 29: terms, domains, branding, federation peers, DNS, alerts, apps, monitor, reports, `/setup/status`, `/terms/*` | 29 ON (27 platform + 2 `rust-auth` #363) |
-| `configuration` (#414, `bins/gateway/src/platform.rs`) | 1: `POST /admin/reload` | ON; [gateway configuration contract](../../../bins/gateway/DOX.md#gateway-configuration-414) |
+| `terms-remaining` (#303, `src/http/terms/mod.rs`) | 29: terms, domains, branding, federation peers, DNS, alerts, apps, monitor, reports, `/setup/status`, `/terms/*` | 29 ON (27 platform + 2 `rust-auth` #363) |
+| `configuration` (#414, `src/http/mod.rs`) | 1: `POST /admin/reload` | ON; [gateway configuration contract](../../../bins/setjoind/DOX.md#gateway-configuration-414) |
 | `secevents` (#304) | none: worker-only slice | n/a |
 | `acme-control` (#305) | 9: the ACME :80 listener and the unix setup control socket (3 ON, see below); the 6 federation test-harness routes stay OFF | 3 ON |
 
@@ -60,9 +72,11 @@ stay at the root); `inventory.rs` mounts family 8's `/admin/` entries accordingl
   numbers with Go's exponent thresholds, sorted object keys); export writes the value
   verbatim, compacted.
 - Put is Go's whole transaction (one `INSERT .. ON CONFLICT`; the table trigger raises
-  `config_changed`): one receipted statement. Only the 18 writable keys are accepted;
-  `apps_caps_strict` additionally needs a boolean-like value. A missing `value` binds NULL and
-  is Go's 500.
+  `config_changed`): one receipted statement. The allowlist in `src/config.rs`
+  has 17 keys. `worm_legal_hold_enabled` accepts a JSON boolean or the
+  strings `1`, `0`, `true` and `false` without regard to case. Omitting
+  `value` for this key returns 400 before any write. For the other 16
+  writable keys, a missing `value` binds NULL and returns 500.
 - Import streams like Go's `json.Decoder` over a 4 MiB `MaxBytesReader` and applies items one
   transaction each, so earlier items persist when a later one fails. A disallowed key is a 403
   with Go's `%q` quoting; skipped items (redacted placeholder, non-string value/description, or
@@ -83,10 +97,10 @@ stay at the root); `inventory.rs` mounts family 8's `/admin/` entries accordingl
 | `federation` (`src/federation.rs`) | `/admin/federation/peers` list, upsert, delete (3) | ON |
 | `dns` (`src/dns.rs`) | `/admin/dns/records`, `/admin/dns/verify` (2) | ON |
 | `branding` (`src/branding.rs`) | `/admin/branding` get, post (2) | ON |
-| `setup` (#364, `platform_terms.rs`) | `GET /setup/status` (1) | ON |
+| `setup` (#364, `src/http/terms/mod.rs`) | `GET /setup/status` (1) | ON |
 | `terms` aliases (#363, `bins/auth/src/issuance.rs`) | `GET /terms/pending`, `POST /terms/accept` (2) | ON (`rust-auth`) |
 
-Gateway `/terms/*` aliases (#363): `GET /terms/pending` and `POST /terms/accept` are ON via `rust-auth` (`setjoin-auth` owns the handlers; gateway `inventory.rs` `PINNED_AND_MOUNTED` mounts both root and `/api/terms/*` and strips `/api` before forwarding). Note `IDENTITY_WRITE` is also exported in `setjoin_platform` for `#365` (`bins/gateway/src/auth_admin.rs`).
+Gateway `/terms/*` aliases (#363): `GET /terms/pending` and `POST /terms/accept` are ON via `rust-auth` (`setjoin-auth` owns the handlers; gateway `inventory.rs` `PINNED_AND_MOUNTED` mounts both root and `/api/terms/*` and strips `/api` before forwarding). Note `IDENTITY_WRITE` is also exported in `setjoin_platform` for `#365` (`crates/admin-adapters/src/auth_admin.rs`).
 
 `GET /setup/status` (#364) is public (no session, no gate) under Go's `setupLimit` (60 per
 minute per IP, the front-door bucket). It counts `users` on the worker credential
@@ -94,8 +108,8 @@ minute per IP, the front-door bucket). It counts `users` on the worker credentia
 `{"initialized":false}` only for an empty table, the mux's bare 404 for any user or a failed
 count. Go pins `/setup` at the root and also serves it through the literal `/api` mount, so
 `inventory.rs` (`PINNED_AND_MOUNTED`) claims both spellings for the native row.
-All groups live behind one intercept, `bins/gateway/src/platform_terms.rs`, whose action table
-adds a row per route and whose group handlers sit in `platform_terms/<group>.rs`.
+The gateway installs one intercept in `crates/admin-adapters/src/platform_terms.rs`.
+`src/http/terms/mod.rs` maps routes to handlers in `src/http/terms/<group>.rs`.
 
 ### Group `terms`
 
@@ -125,7 +139,7 @@ adds a row per route and whose group handlers sit in `platform_terms/<group>.rs`
   shared across `/health` and `/admin/health` via one `setjoin_static::health::HealthGate`
   (#295). The ok-to-error `system.health_alert` goes through the optional `health::Alerts`
   observer that the gateway wires to the shared dispatcher (#457; one transition tracker shared
-  with the public `/health`, `bins/gateway/tests/health_alerts_recorded.rs`). Probes (`sfu`,
+  with the public `/health`, `bins/setjoind/tests/health_alerts_recorded.rs`). Probes (`sfu`,
   `egress`, `asr`) run when the LiveKit environment configures them; their error text is Rust's
   own. A `health_history` row with NULL `details` renders `""` instead of failing with 500
   (#236).
@@ -159,8 +173,11 @@ private, metadata, or `localhost` targets, #240).
   the three cells read; a concurrent rotation matches nothing and the loop re-reads (5 tries,
   then 500), so rotations still serialize. A reducer cannot do this (the master key never
   enters SQL), so no new reducer and no bypass follow-up.
-- Delivery (dispatcher, executor, `webhook-publications`, `webhook-retry`) lives in the
-  gateway: `bins/gateway/DOX.md` "Webhook delivery".
+- `src/webhook.rs` owns dispatch, execution and both workers. Durable claims
+  must fit the executor's available slots and commit successfully before
+  secret lookup or delivery. Malformed batches roll back. If confirmation
+  fails, a committed lease follows normal retry and expiry rules. The
+  gateway supplies SQL, sealed-secret decoding and the outbound HTTP client.
 - Oracle: `tests/platform_webhooks.rs` (`platform_webhooks_oracle/`), goldens
   `webhooks-<action>-<case>.json`; every stored envelope is opened and classified
   (`<returned>`, `<seed:old>`, ...) so Go-sealed rows are opened by Rust.
@@ -181,8 +198,8 @@ listed arrays and retains the raw Go response.
 
 ## Slice `updates-deploy` (#300)
 
-Own adapter `bins/gateway/src/platform_updates.rs` (a separate intercept, so this slice and
-`system-features` own disjoint arms), `platform_upgrades.rs` for the upgrade console, and
+`src/http/updates.rs` handles a separate intercept with disjoint actions
+from `system-features`. `src/http/upgrades.rs` owns the upgrade console. Run
 oracle cases through `tests/platform_oracle/updates.rs` (a table of requests, personas, seeds
 and the effect table; `{{timeline}}` and `{{now+Nh}}` body tokens; run-time timestamps,
 installation ids and preview digests are scrubbed). Gates: `requireSystemPerm`,
@@ -225,8 +242,9 @@ org-wide-only, so a domain-scoped admin passes the gate and the reducers refuse 
 
 ## Slice `jobs-storage` (#301)
 
-Gateway adapter `bins/gateway/src/platform_jobs.rs`; crate modules `jobs.rs` and
-`storage.rs`. Gates mirror Go: `requireMailPerm` (`MAIL_CONSOLE`, any of five) for the
+`src/http/jobs.rs` owns the handlers. `src/jobs.rs` and `src/storage.rs`
+supply the database operations. `src/storage_runtime.rs` drives on-demand
+work through the gateway's storage and worker adapters. Gates mirror Go: `requireMailPerm` (`MAIL_CONSOLE`, any of five) for the
 queue reads and the storage reads, `requireQueueWrite` for the journal retry,
 `requireRolesManage` for bulk-role detail and retry. A refusal writes Go's
 `console.denied` row and answers the bare 403; handler errors are Go's `WriteProblem`
@@ -252,10 +270,10 @@ Auxiliary listener the gateway never mounts publicly (`listener` `control` in th
 `local-rust`; its oracle is the Go-recorded goldens named in each entry's `oracle_goldens`, checked
 by `scripts/guards/check-gofree-oracle-adequacy.py` like the captions bot). Built-in ACME :80,
 `setjoin-acme.socket`, `crates/acme`, and the `acme-renewal` worker were retired in Release N+1
-(`#560`; `bins/gateway/src/acme.rs` now enforces a fail-closed startup error directing operators to
+(`#560`; `src/acme.rs` now enforces a fail-closed startup error directing operators to
 `docs/guides/EDGE_TLS_ACME_MIGRATION.md`).
 
-- **Setup control socket** (`bins/gateway/src/setup_control.rs`, restore engine in
+- **Setup control socket** (`src/setup_control.rs`, socket in `crates/http-adapters/src/setup_control.rs`, restore engine in
   `setjoin-backup::restore`): `RUST_WORKERS_ON=setup-control`. Socket 0600 (born 0700), directory
   0750, refuses a relative path, a non-socket path and an active socket; `X-Setup-Token` compared
   constant-time, empty token answers 503; preflight/restore refuse once any user exists.
@@ -314,7 +332,9 @@ for DNS, fake S3 capture for branding). Pinned routes (`scripts/api-pinned-prefi
 
 ## Recovery administration (#455)
 
-`bins/gateway/src/platform_recovery_admin.rs` extends the existing updates-deploy adapter.
+`src/http/recovery_admin.rs` extends the updates-deploy intercept.
+`crates/admin-adapters/src/platform_recovery_admin.rs` provides the worker store
+and local feature cache.
 The worker credential executes the existing recovery reducers; the verified token supplies
 its actor. Storage/continuity readiness comes from the same F16 startup configuration;
 `feature.client_recovery_ingest` also gates the handler. Permission middleware runs first.
@@ -355,7 +375,10 @@ Snapshots cover quarantine, ledger, messages, tags, tag membership, attachments,
 blobs, mailbox state and JMAP journal, plus audit and both notification channels. The
 harness verifies newly generated message/audit references before normalizing them;
 preexisting fixture identities derive from BEFORE rows, and tied membership rows sort
-canonically. Frozen recordings remain immutable. Quota baseline is the fixture's two
+canonically. For each observed message before and after acceptance,
+`reply_parent_id`, `reply_parent_received_at` and `submission_handed_off`
+must be present and NULL. The harness checks them before comparing all
+legacy fields with the immutable recordings. Quota baseline is the fixture's two
 accounted ten-byte messages, matching Go's startup refresh.
 
 Recovery readiness now includes a process-local feature snapshot. Startup subscribes on

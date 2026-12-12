@@ -238,7 +238,7 @@ run_lane_self_test() {
     quick|ledger) (cd "$WEBMAIL" && npm run test:performance) ;;
     fonts) run_vitest src/lib/theme/font-shards.test.ts src/lib/theme/tokens.test.ts ;;
     locale) run_vitest src/lib/i18n/index.test.ts src/lib/i18n/push-dictionary.test.ts ;;
-    responder) (cd "$ROOT/server" && cargo test --locked -p setjoin-gateway --test suite_static_misc -- static_recorded) ;;
+    responder) (cd "$ROOT/server" && cargo test --locked -p setjoind --test suite_static_misc -- static_recorded) ;;
     worker) run_vitest src/lib/native/sw-strategy.test.ts src/lib/native/sw-generation.test.ts src/lib/native/sw-coordinator.test.ts ;;
     diagnostic|ci|release) echo "E_WEBMAIL_PERF_POLICY_VIOLATION problem=browser_self_test_not_static cause=use_the_worker_or_ledger_planted_failure value=$MODE artifact=verification fix='run a focused deterministic self-test' rerun='bash scripts/ci/verify-webmail-performance.sh worker --self-test'" >&2; exit 2 ;;
     *) echo "verify-webmail-performance: --self-test is not valid for $MODE" >&2; exit 2 ;;
@@ -279,7 +279,7 @@ quick() {
     src/lib/native/sw-strategy.test.ts \
     src/lib/native/sw-generation.test.ts \
     src/lib/native/sw-coordinator.test.ts
-  (cd "$ROOT/server" && cargo test --locked -p setjoin-gateway --test suite_static_misc -- catchall_recorded)
+  (cd "$ROOT/server" && cargo test --locked -p setjoind --test suite_static_misc -- catchall_recorded)
 }
 
 browser_lane() {

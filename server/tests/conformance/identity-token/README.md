@@ -2,7 +2,7 @@
 
 Recorder rules (skipped cases, presets, client IP): `server/DOX.md#frozen-go-recording-workflow`.
 
-`setjoin-auth --test token_oracle` records frozen Go through an actual front
+`cargo test -p setjoin-auth --test suite_serial_auth_1 token_oracle::` records frozen Go through an actual front
 door, then replays with both Go upstreams unset. Use REQUIRE_DB=1, assigned
 TEST_DB_DSN/DB_DSN/DB_DIRECT_DSN/DB_APP_DSN and `--test-threads=1`. The full
 fixture holds #331's `gofree-idlogin1-oracle` advisory lock.
@@ -80,7 +80,7 @@ saves/disables/restores only feature.rate_limit while recording native shapes.
 `db_scope::auth_crypto_context_is_local_on_commit_and_rollback` proves crypto-key
 context exists only inside a configured auth transaction.
 
-`setjoin-gateway --test drive_native_token` records against the covered frozen Go
+`cargo test -p setjoind --test suite_drive -- drive_native_token::` records against the covered frozen Go
 mail binary selected by `GOFREE_RECORD_GO_BINARY`. Native replay has no Go base
 and checks zero proxy counters. The interchange case first mints through Rust,
 then uses that credential against actual Go during recording. The usage case

@@ -87,6 +87,45 @@ model RuleAction {
   params?: Record<string>;
 }
 
+@doc("Only the proposed personal program is required. The primary mailbox comes from the authenticated user.")
+@extension("x-setjoin-strict", true)
+@extension("additionalProperties", false)
+model RuleReplayInput {
+  conditions: RuleConditionProgram;
+  actions: RuleAction[];
+}
+
+model RuleReplayMatch {
+  messageId: int64;
+  receivedAt: string;
+  fromAddr: string;
+  subject: string;
+}
+
+union RuleProtectionReason {
+  replied: "replied",
+  marked: "marked",
+  trusted: "trusted",
+  rescued: "rescued",
+}
+
+model ProtectedRuleMatch {
+  ...RuleReplayMatch;
+  @minItems(1) @maxItems(4) reasons: RuleProtectionReason[];
+}
+
+@extension("x-setjoin-strict", true)
+@extension("additionalProperties", false)
+model RuleReplayResult {
+  @minValue(0) @maxValue(1000) totalScanned: int32;
+  @minValue(0) @maxValue(1000) matchCount: int32;
+  @maxItems(25) sampleMatches: RuleReplayMatch[];
+  @minValue(0) @maxValue(1000) hurtCount: int32;
+  @maxItems(25) hurtMatches: ProtectedRuleMatch[];
+  @doc("Append this NOT group to the top-level conjunction to exclude currently protected mail. Null when no collision was found.")
+  suggestedException: RuleConditionGroup | null;
+}
+
 @doc("A user-owned personal mail rule.")
 model UserRule {
   id: int64;
@@ -185,6 +224,12 @@ interface RulesOperations {
     | TooManyRequestsProblem
     | InternalServerProblem
     | ServiceUnavailableProblem;
+
+  @post
+  @route("/api/settings/rules/replay")
+  @summary("Preview a personal rule without changing mail or saving the program")
+  @doc("Up to 1,000 newest messages in 90 days, two-second deadline, 64 KiB body. Personal program limits apply.")
+  replayRule(@body body: RuleReplayInput): RulesJson<RuleReplayResult> | RulesWriteErrors;
 
   @post
   @route("/api/settings/rules")
@@ -321,19 +366,78 @@ union AdminRuleCreateResult {
   CreateRuleResponse,
 }
 
+@doc("Unsaved org-wide transport rule, evaluated without executing any actions.")
+@extension("x-setjoin-strict", true)
+@extension("additionalProperties", false)
+model AdminTransportReplayInput {
+  conditions: RuleConditionProgram;
+  actions: RuleAction[];
+}
+
+model PolicyHurtBreakdown {
+  replied: int32;
+  marked: int32;
+  trusted: int32;
+  rescued: int32;
+}
+
+model PolicyReplayCounts {
+  @maxValue(1000) totalScanned: int32;
+  matchCount: int32;
+  hurtCount: int32;
+  hurtBreakdown: PolicyHurtBreakdown;
+}
+
 model AdminRuleMatch {
   messageId: int64;
   receivedAt: string;
   fromAddr: string;
   subject: string;
-  wouldMatch: boolean;
 }
 
-model AdminRuleTestResult {
-  ruleId: int64;
-  conditions: RuleConditionProgram | null;
-  actions: RuleAction[] | null;
-  matches: AdminRuleMatch[];
+model AdminTransportReplayResult {
+  ...PolicyReplayCounts;
+  @maxItems(25) sampleMatches: AdminRuleMatch[];
+  @maxItems(25) hurtMatches: AdminRuleMatch[];
+}
+
+union DlpReplayAction {
+  block: "block",
+  quarantine: "quarantine",
+  warn: "warn",
+  notifyAdmin: "notify_admin",
+}
+
+@extension("x-setjoin-strict", true)
+@extension("additionalProperties", false)
+model AdminDlpReplayInput {
+  @maxItems(20) regexPatterns: string[];
+  @maxItems(100) keywords: string[];
+  @minValue(0) @maxValue(1) minConfidence: float64;
+  @maxItems(100) blockedFileTypes: string[];
+  @minValue(0) maxAttachmentSize: int64;
+  action: DlpReplayAction;
+}
+
+union DlpReasonKind {
+  regex: "regex",
+  keywords: "keywords",
+  attachmentType: "attachment_type",
+  attachmentSize: "attachment_size",
+}
+
+model DlpReplayReason {
+  reasonKind: DlpReasonKind;
+  matchCount: int32;
+  hurtCount: int32;
+}
+
+@doc("Counts grouped by first matching reason. No samples, text or filenames.")
+@extension("x-setjoin-strict", true)
+@extension("additionalProperties", false)
+model AdminDlpReplayResult {
+  ...PolicyReplayCounts;
+  @maxItems(4) reasons: DlpReplayReason[];
 }
 
 model RuleTemplateParameter {
@@ -478,8 +582,15 @@ interface AdminRulesOperations {
   deleteAdminRule(@path id: int64): RuleNoContentResponse | RulesWriteErrors | NotFoundProblem;
 
   @post
-  @route("/api/admin/rules/{id}/test")
-  testAdminRule(@path id: int64): RulesJson<AdminRuleTestResult> | RulesErrors | BadRequestProblem | NotFoundProblem;
+  @route("/api/admin/rules/replay")
+  @doc("Global mail.pipeline only. Audit before reading the 1,000 most recent messages in 90 days under a two-second deadline. Maximum request size is 64 KiB.")
+  replayAdminTransportRule(@body body: AdminTransportReplayInput):
+    RulesJson<AdminTransportReplayResult> | RulesWriteErrors;
+
+  @post
+  @route("/api/admin/dlp/replay")
+  @doc("Global mail.security only. Audit before reading the same bounded 90-day sample. Maximum request size is 64 KiB. Patterns and terms are limited to 1,000 characters each.")
+  replayAdminDlpPolicy(@body body: AdminDlpReplayInput): RulesJson<AdminDlpReplayResult> | RulesWriteErrors;
 }
 
 @tag("Rules")

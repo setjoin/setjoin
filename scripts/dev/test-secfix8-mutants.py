@@ -24,8 +24,8 @@ if os.environ.get("REQUIRE_DB") != "1":
     sys.exit("REQUIRE_DB=1 and the assigned disposable DSNs are required")
 
 RP = ("setjoin-auth", "setjoin_auth", "SETJOIN_SECFIX8_MUTANT", "suite_serial_auth_3", "rp_secfix8")
-GW = ("setjoin-gateway", "setjoin_gateway", "SETJOIN_SECFIX3_MUTANT", "suite_misc", "secfix8")
-CAREM = ("setjoin-gateway", "setjoin_gateway", "SETJOIN_SECFIX3_MUTANT", "suite_admin", "ca_remaining")
+GW = ("setjoind", "setjoind", "SETJOIN_SECFIX3_MUTANT", "suite_misc", "secfix8")
+CAREM = ("setjoind", "setjoind", "SETJOIN_SECFIX3_MUTANT", "suite_admin", "ca_remaining")
 # mutant id -> (package, _, env var, test target, test name)
 MUTANTS = {
     "rp-http-endpoints": (RP, "discovered_token_and_jwks_endpoints_must_be_https"),

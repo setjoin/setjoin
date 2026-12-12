@@ -55,3 +55,20 @@ async fn replacing_a_problem_body_preserves_status_headers_and_go_bytes() {
         }
     }
 }
+
+#[tokio::test]
+async fn unknown_commit_reports_the_lookup_id_without_claiming_success() {
+    let id = "be46e66346e04516a0347a24782089f1";
+    let response = setjoin_http_wire::response::unknown_outcome::<Infallible>(id, "https", "req");
+    assert_eq!(response.status(), 503);
+    assert_eq!(response.headers()["x-operation-id"], id);
+    assert_eq!(response.headers()["x-request-id"], "req");
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/problem+json"
+    );
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["status"], 503);
+    assert_eq!(value["detail"], "operation outcome unknown");
+}

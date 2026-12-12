@@ -9,7 +9,7 @@ field while signing. Every object key has its own authenticated sidecar.
 
 ## Server worker
 
-`worker::Engine` runs in setjoin-gateway when BACKUP_PROVIDER/BACKUP_BUCKET are
+`worker::Engine` runs under setjoind when BACKUP_PROVIDER/BACKUP_BUCKET are
 configured and the private hex Ed25519 seed is valid. Startup requires
 `GO_WORKERS_OFF` to contain `backup-engine`, `DB_DIRECT_DSN` for backup_run LISTEN,
 and DB_DSN (DB_WORKER_DSN takes precedence for global inventory/bookkeeping).

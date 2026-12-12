@@ -239,7 +239,7 @@ The root/systemd rehearsal `python3 scripts/deploy/test-tls-front-systemd.py <ga
 actual hardened HTTPS unit, proves empty capabilities and queued TLS restart, and occupies
 the optional federation port to prove its bind failure leaves HTTPS serving. All resources
 use `gofree-tlsfront-*` names and are removed on exit; no database is used.
-Transport/session/renewal details: [gateway contract](../server/bins/gateway/DOX.md#https-runtime-413).
+Transport/session/renewal details: [setjoind contract](../server/bins/setjoind/DOX.md#https-runtime-413).
 
 
 ## Native updater/recovery installation (#359)

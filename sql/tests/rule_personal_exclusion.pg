@@ -1,0 +1,77 @@
+-- Use a real return to Inbox, then persist the suggested exception and exercise
+-- both delivery and a leased historical sweep. The exception is not a sender snapshot.
+BEGIN;
+SELECT plan(7);
+SELECT mk_account('exclude-owner') AS mb, mk_account('exclude-other') AS other_mb \gset
+SELECT user_id AS actor, email AS addr, get_tag_id('Inbox', :mb) AS inbox
+  FROM public.mailboxes WHERE id=:mb \gset
+
+CREATE FUNCTION pg_temp.receive(p_recipient text, p_sender text, p_subject text, p_parent text DEFAULT NULL)
+RETURNS bigint LANGUAGE sql AS $$
+    SELECT public.deliver('raw-exclude', '<' || p_subject || '@sender.test>', p_sender, 'Sender', p_recipient,
+        '[]', '[]', '[]', p_subject, p_parent, NULL, 'text', NULL, 100, FALSE, now(),
+        'pass', 'pass', 'pass', 0.0, NULL)
+$$;
+SELECT pg_temp.receive(:'addr','past@example.test','old') AS old_id \gset
+SELECT pg_temp.receive(:'addr','historic@example.test','own') AS signaled \gset
+SELECT pg_temp.receive(:'addr','partner@example.test','parent') AS parent \gset
+UPDATE public.messages SET pinned_at=now() WHERE mailbox_id=:mb AND id=:signaled;
+UPDATE public.messages SET is_answered=true WHERE mailbox_id=:mb AND id=:parent;
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_mailbox_id = :'mb';
+SET LOCAL app.current_user_id = :'actor';
+SELECT public.rule_personal_create(:mb, :actor, 'Flag first', true, 1, 'server',
+    '{"field":"subject","op":"equals","value":"flagged"}','[{"type":"flag"}]',false) AS flag_id \gset
+SELECT public.rule_personal_create(:mb, :actor, 'File invoices', true, 2, 'server',
+    '[{"field":"subject","op":"equals","value":"rescue"}]','[{"type":"archive"}]',false) AS rule_id \gset
+RESET ROLE;
+SELECT pg_temp.receive(:'addr','Buyer@example.test','rescue') AS rescued \gset
+SET LOCAL ROLE setjoin_app;
+SELECT public.jmap_email_set_update(:mb, jsonb_build_object(:'rescued',
+    jsonb_build_object('mailboxIds/' || :inbox, true)));
+SELECT public.rule_personal_replay(:mb, '[]', '[{"type":"archive"}]') AS replay \gset
+SELECT is(:'replay'::jsonb->>'hurtCount','3','preview finds the actual return, pin and reply');
+SELECT is(public.rule_personal_update(:mb,:actor,:rule_id,NULL,NULL,NULL,NULL,
+    jsonb_build_array(:'replay'::jsonb->'suggestedException'),NULL,NULL), true,
+    'the exception can be saved with the existing actions and other settings unchanged');
+RESET ROLE;
+
+-- New protection comes into effect without another preview or a rule change.
+INSERT INTO public.addressbooks(mailbox_id,name) VALUES (:mb,'Private') RETURNING id AS book \gset
+INSERT INTO public.contacts(addressbook_id,vcard_uid,display_name,emails)
+VALUES (:book,'friend','Friend','[{"address":"Friend@example.test"}]');
+INSERT INTO public.user_sender_list(user_id,sender,list_type)
+VALUES (:actor,'safe@example.test','safe');
+SELECT pg_temp.receive(:'addr','buyer@example.test','later');
+SELECT pg_temp.receive(:'addr','friend@example.test','contact');
+SELECT pg_temp.receive(:'addr','SAFE@example.test','trusted');
+SELECT pg_temp.receive(:'addr','writer@example.test','reply','<parent@sender.test>');
+SELECT pg_temp.receive(:'addr','urgent@example.test','flagged');
+SELECT pg_temp.receive(:'addr','ordinary@example.test','ordinary');
+
+SELECT results_eq(format($$
+    SELECT m.subject FROM public.messages m
+      JOIN public.message_tags mt ON mt.message_id=m.id AND mt.received_at=m.received_at AND mt.tag_id=%s
+     WHERE m.mailbox_id=%s ORDER BY m.subject$$,:inbox,:mb),
+    $$VALUES ('contact'::text),('flagged'),('later'),('old'),('own'),('parent'),('reply'),('rescue'),('trusted')$$,
+    'delivery checks live sender, reply and earlier rule flags and archives only ordinary mail');
+SELECT is((SELECT match_count FROM public.rules WHERE mailbox_id=:mb AND id=:rule_id),2::bigint,
+    'the protected deliveries have no attribution');
+
+SET LOCAL ROLE setjoin_app;
+SELECT public.rules_apply_retroactive(:mb,:rule_id,'90d') AS sweep \gset
+SELECT throws_ok(format($$SELECT public.apply_rules(%s,now(),%s,'server',true,%s,%L,false)$$,
+    :rescued,:mb,:rule_id,:'sweep'),'42501','worker required for rule sweep membership',
+    'an application caller cannot supply worker-only trusted sender membership');
+SET LOCAL ROLE setjoin_worker;
+SELECT is((SELECT public.rules_retro_execute_chunk(id,claim_generation,'personal-replay',200)->>'status'
+    FROM public.work_queue_claim('personal-replay',ARRAY['rules.retro_chunk'],1,60,NULL)),
+    'done','the persisted exclusion executes in a leased WorkQueue sweep');
+SELECT results_eq(format($$
+    SELECT m.subject FROM public.messages m JOIN public.rule_applications a
+        ON a.mailbox_id=m.mailbox_id AND a.message_id=m.id AND a.received_at=m.received_at
+     WHERE m.mailbox_id=%s AND a.rule_id=%s AND a.sweep_id=%L ORDER BY m.subject$$,:mb,:rule_id,:'sweep'),
+    $$VALUES ('old'::text),('ordinary')$$,
+    'the sweep excludes all live protections and applies to both older Inbox and already archived ordinary mail');
+SELECT * FROM finish();
+ROLLBACK;

@@ -14,8 +14,8 @@ No accepted divergences.
 Use only a disposable schema and owner/app/direct DSNs, with `REQUIRE_DB=1`:
 
 ```sh
-cargo test --manifest-path server/Cargo.toml --locked -p setjoin-gateway \
-  --test offline -- --test-threads=1
+cargo test --manifest-path server/Cargo.toml --locked -p setjoind \
+  --test suite_calendar_mail -- offline:: --test-threads=1
 ```
 
 Serial execution is required; fixtures temporarily replace global offline
@@ -33,7 +33,7 @@ and the authenticated user across all owned mailboxes. Request-owned identity
 fields never determine the actor or widen the size/ack predicates.
 
 MDM worker: `cargo test --manifest-path server/Cargo.toml --locked
--p setjoin-gateway --test mdm_notify_recorded -- --test-threads=1`.
+-p setjoind --test suite_misc -- mdm_notify_recorded:: --test-threads=1`.
 The same recorder variables capture Go's real process with named worker ON/OFF.
 The worker is dormant in Go: the dispatcher rejects `device_policy` at startup.
 The golden retains this failure, absence of consumption and zero shared effects.

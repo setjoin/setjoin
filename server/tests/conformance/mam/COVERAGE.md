@@ -3,8 +3,8 @@
 173 ordinary HTTP cases are recorded from frozen Go source
 `1d9d2b58caa0c73bac2eba9331414c8bf411b1e8`. Rust runs those observations,
 ten route status mutants, four actual database mutants and four COMMIT-loss
-checks: 191 tests. Cases and executable selectors live in `bins/gateway/tests/mam.rs` and the
-route catalog; requests and fixtures live in `bins/gateway/tests/mam_oracle/plan.rs`.
+checks: 191 tests. Cases and executable selectors live in `bins/setjoind/tests/mam.rs` and the
+route catalog; requests and fixtures live in `bins/setjoind/tests/mam_oracle/plan.rs`.
 
 This is a branch-to-case map, not a Go line-coverage percentage. The reused
 binary's profiles contain `cmd/mailserverd` and `internal/chat`; they do not

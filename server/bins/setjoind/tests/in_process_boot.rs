@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use setjoin_boot::Subsystems;
 use setjoin_conformance::harness::Db;
-use setjoin_gateway::activation::{capture_from_env, SdNotify};
-use setjoin_gateway::configuration::{Runtime as ConfigRuntime, Settings};
+use setjoind::activation::{capture_from_env, SdNotify};
+use setjoin_http_adapters::configuration::{Runtime as ConfigRuntime, Settings};
 use tokio::net::UnixDatagram;
 use tokio_util::sync::CancellationToken;
 
@@ -16,8 +16,6 @@ async fn cancel_on_sd_ready(sock: UnixDatagram, stop: CancellationToken, label: 
             let n = sock.recv(&mut buf).await.expect("recv sd_notify");
             let msg = String::from_utf8_lossy(&buf[..n]);
             if msg.split('\n').any(|line| line == "READY=1") {
-                // Allow concurrently spawned tasks (e.g. session-worker) to finish hub.subscribe().
-                tokio::time::sleep(Duration::from_millis(500)).await;
                 return;
             }
         }
@@ -27,13 +25,12 @@ async fn cancel_on_sd_ready(sock: UnixDatagram, stop: CancellationToken, label: 
     ready.unwrap_or_else(|_| panic!("{label}: timed out waiting for SdNotify READY=1"));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn setjoind_run_subsystems_boots_and_shuts_down_in_process() {
-    if std::env::var_os("SETJOIN_IN_PROCESS_BOOT_CHILD").is_none() {
+async fn run_in_child(case: &'static str) -> bool {
+    if std::env::var("SETJOIN_IN_PROCESS_BOOT_CHILD").as_deref() != Ok(case) {
         let db = Db::for_case("setjoind_in_process_boot")
             .expect("database fixture required (set TEST_DB_DSN or DB_DSN)");
         let tmp = tempfile::tempdir().expect("tempdir");
-        let cfg_path = crate::common::temp_config_file(tmp.path());
+        let cfg_path = crate::host_fixture::temp_config_file(tmp.path());
         let exe = std::env::current_exe().expect("current_exe");
         let app_dsn = db.app_dsn().to_owned();
         let worker_dsn = db.worker_dsn().to_owned();
@@ -43,13 +40,8 @@ async fn setjoind_run_subsystems_boots_and_shuts_down_in_process() {
         let output = tokio::task::spawn_blocking(move || {
             let _keep_tmp = &tmp;
             std::process::Command::new(exe)
-                .args([
-                    "--exact",
-                    "in_process_boot::setjoind_run_subsystems_boots_and_shuts_down_in_process",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env("SETJOIN_IN_PROCESS_BOOT_CHILD", "1")
+                .args(["--exact", case, "--nocapture", "--test-threads=1"])
+                .env("SETJOIN_IN_PROCESS_BOOT_CHILD", case)
                 .env("DB_DSN", app_dsn)
                 .env("DB_WORKER_DSN", worker_dsn)
                 .env("DB_DIRECT_DSN", direct_dsn)
@@ -58,12 +50,12 @@ async fn setjoind_run_subsystems_boots_and_shuts_down_in_process() {
                 .env("CONFIG_PATH", &cfg_path)
                 .env("LISTEN_ADDR", "127.0.0.1:0")
                 .env("GATEWAY_LISTEN", "127.0.0.1:0")
-                .env("JWT_SECRET", crate::common::TEST_JWT_SECRET)
+                .env("JWT_SECRET", crate::host_fixture::TEST_JWT_SECRET)
                 .env("JWT_SIGNING_ALG", "ES256")
                 .env("CRYPTO_ALGORITHM_PROFILE", "standard")
-                .env("DB_ENCRYPTION_KEY", crate::common::TEST_DB_ENC_KEY)
+                .env("DB_ENCRYPTION_KEY", crate::host_fixture::TEST_DB_ENC_KEY)
                 .env("AUDIT_HMAC_KEY", "setjoind-inproc-hmac-key-32-bytes!!")
-                .env("INTERNAL_API_KEY", crate::common::TEST_INTERNAL_KEY)
+                .env("INTERNAL_API_KEY", crate::host_fixture::TEST_INTERNAL_KEY)
                 .env("RUST_WORKERS_ON", "")
                 .env("GO_WORKERS_OFF", "")
                 .env_remove("NOTIFY_SOCKET")
@@ -74,15 +66,24 @@ async fn setjoind_run_subsystems_boots_and_shuts_down_in_process() {
         .expect("spawn_blocking join");
 
         assert!(
-            output.status.success(),
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "in_process_boot child failed (status={:?}):\nstdout:\n{}\nstderr:\n{}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        return true;
+    }
+    false
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setjoind_run_subsystems_boots_and_shuts_down_in_process() {
+    if run_in_child("in_process_boot::setjoind_run_subsystems_boots_and_shuts_down_in_process")
+        .await
+    {
         return;
     }
-
     let sock_dir = tempfile::tempdir().expect("notify tempdir");
 
     // Child branch: environment variables were set cleanly before process start.
@@ -133,4 +134,329 @@ async fn setjoind_run_subsystems_boots_and_shuts_down_in_process() {
     let res2 = setjoind::run_subsystems(sub_auth, cfg2, activated2, notify2, stop2, posture).await;
     ready2_task.await.expect("ready2 watcher");
     assert!(res2.is_ok(), "run_subsystems(auth-only) failed: {res2:?}");
+}
+
+#[tokio::test]
+async fn cancelled_startup_closes_activated_ports_without_starting_peers_or_notifying() {
+    use setjoind::activation::Activated;
+    use setjoind::runtime::{run_with_options, RuntimeOptions};
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+    use tokio::net::TcpListener;
+
+    if run_in_child(
+        "in_process_boot::cancelled_startup_closes_activated_ports_without_starting_peers_or_notifying",
+    )
+    .await
+    {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (path, socket) = crate::host_fixture::bind_notify_socket(tmp.path());
+    let notify = SdNotify::from_socket(Some(path.to_string_lossy().into_owned()));
+    let env = std::env::vars().collect::<Vec<_>>();
+    let settings = Settings::load_ordered(&env).unwrap();
+    let cfg = Arc::new(ConfigRuntime::new_ordered(env, settings).unwrap());
+    let mut unwanted = Vec::new();
+    for selected in ["auth", "auth,http", "http,workers"] {
+        let subsystems = Subsystems::parse(selected).unwrap();
+        let posture = Arc::new(
+            setjoin_boot::run_for_subsystems(subsystems, true)
+                .await
+                .unwrap(),
+        );
+        for during_preflight in [false, true] {
+            let stop = CancellationToken::new();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut activated = Activated::default();
+            let (ran, mut started) = tokio::sync::oneshot::channel();
+            let mut host = Box::pin(async {
+                if subsystems.auth {
+                    activated.auth = Some(listener);
+                    setjoind::run_subsystems(
+                        subsystems,
+                        cfg.clone(),
+                        activated,
+                        notify.clone(),
+                        stop.clone(),
+                        posture.clone(),
+                    )
+                    .await
+                } else {
+                    activated.http = Some(listener);
+                    let mut options = RuntimeOptions::new(
+                        subsystems,
+                        activated,
+                        notify.clone(),
+                        stop.clone(),
+                        posture.clone(),
+                    );
+                    options.extra_tasks.push(Box::pin(async move {
+                        let _ = ran.send(());
+                    }));
+                    run_with_options(cfg.clone(), options).await
+                }
+            });
+            if during_preflight {
+                // Yield exactly once at the first asynchronous startup step.
+                let first = poll_fn(|cx| Poll::Ready(host.as_mut().poll(cx))).await;
+                assert!(first.is_pending());
+            }
+            stop.cancel();
+            tokio::time::timeout(Duration::from_secs(20), host)
+                .await
+                .expect("cancelled boot")
+                .unwrap();
+            TcpListener::bind(addr).await.expect("listener released");
+            let events = crate::host_fixture::drain_notify(&socket);
+            // Closed proves the deferred peer was dropped. Empty could mean
+            // the host detached a task that simply has not been polled yet.
+            let deferred = started.try_recv();
+            if !events.is_empty()
+                || deferred != Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            {
+                unwanted.push((selected, during_preflight, events, deferred));
+            }
+        }
+    }
+    assert!(unwanted.is_empty(), "cancelled host started: {unwanted:?}");
+}
+
+// READY is a synchronization boundary. On a single-threaded runtime, send
+// the signal before a newly spawned task gets another turn to register it.
+#[tokio::test]
+async fn auth_accepts_sigint_as_soon_as_readiness_is_announced() {
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+
+    if run_in_child("in_process_boot::auth_accepts_sigint_as_soon_as_readiness_is_announced").await
+    {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (path, socket) = crate::host_fixture::bind_notify_socket(tmp.path());
+    let notify = SdNotify::from_socket(Some(path.to_string_lossy().into_owned()));
+    let subsystems = Subsystems::parse("auth").unwrap();
+    let env = std::env::vars().collect::<Vec<_>>();
+    let settings = Settings::load_ordered(&env).unwrap();
+    let cfg = Arc::new(ConfigRuntime::new_ordered(env, settings).unwrap());
+    let posture = Arc::new(
+        setjoin_boot::run_for_subsystems(subsystems, true)
+            .await
+            .unwrap(),
+    );
+    let mut host = Box::pin(setjoind::run_subsystems(
+        subsystems,
+        cfg,
+        Default::default(),
+        notify,
+        CancellationToken::new(),
+        posture,
+    ));
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        poll_fn(|cx| {
+            if let Poll::Ready(result) = host.as_mut().poll(cx) {
+                panic!("host stopped before readiness: {result:?}");
+            }
+            let mut msg = [0; 64];
+            match socket.recv(&mut msg) {
+                Ok(n) => {
+                    assert_eq!(&msg[..n], b"READY=1");
+                    Poll::Ready(())
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Poll::Pending,
+                Err(err) => panic!("readiness socket: {err}"),
+            }
+        }),
+    )
+    .await
+    .expect("auth readiness");
+    // SAFETY: this isolated test process signals only its own thread.
+    assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+    tokio::time::timeout(Duration::from_secs(30), host)
+        .await
+        .expect("auth drain")
+        .unwrap();
+    assert_eq!(crate::host_fixture::drain_notify(&socket), ["STOPPING=1"]);
+}
+
+// A TLS preflight failure after accepting ownership of activated sockets
+// must close all local copies and cancel the shared host without READY.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_tls_failure_cancels_the_host_and_closes_every_activated_listener() {
+    use setjoind::activation::Activated;
+    use tokio::net::TcpListener;
+
+    if run_in_child(
+        "in_process_boot::auth_tls_failure_cancels_the_host_and_closes_every_activated_listener",
+    )
+    .await
+    {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let mut env = std::env::vars().collect::<Vec<_>>();
+    for (key, file) in [
+        ("TLS_CERT", "absent-cert.pem"),
+        ("TLS_KEY", "absent-key.pem"),
+    ] {
+        env.push((
+            key.into(),
+            tmp.path().join(file).to_string_lossy().into_owned(),
+        ));
+    }
+    let settings = Settings::load_ordered(&env).unwrap();
+    let cfg = Arc::new(ConfigRuntime::new_ordered(env, settings).unwrap());
+    for selected in ["auth", "auth,http"] {
+        let subsystems = Subsystems::parse(selected).unwrap();
+        let posture = Arc::new(
+            setjoin_boot::run_for_subsystems(subsystems, true)
+                .await
+                .unwrap(),
+        );
+        let path = tmp.path().join(format!("{selected}.sock"));
+        let socket = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let notify = SdNotify::from_socket(Some(path.to_string_lossy().into_owned()));
+        let stop = CancellationToken::new();
+        let auth = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut addrs = vec![auth.local_addr().unwrap()];
+        let mut activated = Activated {
+            auth: Some(auth),
+            ..Activated::default()
+        };
+        if subsystems.http {
+            let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addrs.push(http.local_addr().unwrap());
+            activated.http = Some(http);
+        }
+        let err = setjoind::run_subsystems(
+            subsystems,
+            cfg.clone(),
+            activated,
+            notify,
+            stop.clone(),
+            posture,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("absent-cert.pem"), "{err}");
+        for addr in addrs {
+            TcpListener::bind(addr)
+                .await
+                .expect("activated descriptor closed");
+        }
+        assert!(crate::host_fixture::drain_notify(&socket).is_empty());
+        assert!(
+            stop.is_cancelled(),
+            "{selected}: host still running after failed startup"
+        );
+    }
+}
+
+// ARCH-037 gives all subsystems one drain budget. Keep this runtime alive
+// past shutdown so process exit cannot mask a detached listener.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workers_and_listeners_drain_together_and_release_a_stalled_listener() {
+    use setjoind::activation::Activated;
+    use setjoind::runtime::{run_with_options, spawn_listen_hub, RuntimeOptions};
+    use tokio::net::TcpListener;
+    use tokio::sync::{oneshot, Barrier};
+    use tokio::time::timeout;
+
+    if run_in_child(
+        "in_process_boot::workers_and_listeners_drain_together_and_release_a_stalled_listener",
+    )
+    .await
+    {
+        return;
+    }
+    let subsystems = Subsystems::parse("http,workers").unwrap();
+    let env = std::env::vars().collect::<Vec<_>>();
+    let settings = Settings::load_ordered(&env).unwrap();
+    let cfg = Arc::new(ConfigRuntime::new_ordered(env, settings).unwrap());
+    let posture = Arc::new(
+        setjoin_boot::run_for_subsystems(subsystems, true)
+            .await
+            .unwrap(),
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("drain.sock");
+    let socket = UnixDatagram::bind(&path).unwrap();
+    let notify = SdNotify::from_socket(Some(path.to_string_lossy().into_owned()));
+    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http.local_addr().unwrap();
+    let activated = Activated {
+        http: Some(http),
+        ..Activated::default()
+    };
+    let stop = CancellationToken::new();
+    let mut options = RuntimeOptions::new(subsystems, activated, notify, stop.clone(), posture);
+    let budget = Duration::from_secs(3);
+    options.drain_timeout = budget;
+    let (hub, _guard) = spawn_listen_hub(std::env::var("DB_DIRECT_DSN").unwrap()).unwrap();
+    timeout(Duration::from_secs(5), hub.wait_connected())
+        .await
+        .expect("LISTEN connection")
+        .unwrap();
+    options.listen_hub = Some(hub.clone());
+
+    let blocked = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blocked_addr = blocked.local_addr().unwrap();
+    let cooperative = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cooperative_addr = cooperative.local_addr().unwrap();
+    let rendezvous = Arc::new(Barrier::new(2));
+    let (drained, mut settled) = oneshot::channel();
+    let peer = rendezvous.clone();
+    let cancel = stop.clone();
+    let settling_hub = hub.clone();
+    options.extra_tasks.push(Box::pin(async move {
+        cancel.cancelled().await;
+        peer.wait().await;
+        // A worker still starting when shutdown arrives must be able to
+        // finish its initial subscription before LISTEN is torn down.
+        let subscribed = settling_hub.subscribe("session_revoke").await;
+        drop(cooperative);
+        drained.send(subscribed.map(drop)).unwrap();
+    }));
+    let cancel = stop.clone();
+    options.extra_tasks.push(Box::pin(async move {
+        cancel.cancelled().await;
+        rendezvous.wait().await;
+        let _listener = blocked;
+        std::future::pending::<()>().await;
+    }));
+    let mut host = Box::pin(run_with_options(cfg, options));
+    let mut message = [0; 128];
+    tokio::select! {
+        result = &mut host => panic!("host exited before readiness: {result:?}"),
+        ready = timeout(Duration::from_secs(20), socket.recv(&mut message)) => {
+            assert_eq!(&message[..ready.unwrap().unwrap()], b"READY=1");
+        }
+    }
+    stop.cancel();
+    let result = timeout(budget, host).await.expect("one shared deadline");
+    let n = timeout(Duration::from_secs(1), socket.recv(&mut message))
+        .await
+        .expect("STOPPING notification")
+        .unwrap();
+    assert_eq!(&message[..n], b"STOPPING=1");
+    settled
+        .try_recv()
+        .expect("the cooperative peer finished")
+        .expect("LISTEN stays up until the workers finish");
+    result.expect("worker settlement");
+    assert!(matches!(
+        timeout(Duration::from_secs(1), hub.subscribe("session_revoke"))
+            .await
+            .expect("LISTEN actor stopped"),
+        Err(setjoin_pg::ListenHubError::Closed)
+    ));
+    for addr in [http_addr, cooperative_addr, blocked_addr] {
+        TcpListener::bind(addr)
+            .await
+            .unwrap_or_else(|e| panic!("listener {addr} leaked: {e}"));
+    }
 }

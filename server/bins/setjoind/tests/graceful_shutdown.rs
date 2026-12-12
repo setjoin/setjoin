@@ -5,7 +5,7 @@
 //! - Listener stops accepting new connections immediately.
 //! - Active subsystems drain concurrently and exit 0 well inside the 30s budget.
 
-use crate::common;
+use crate::host_fixture as common;
 
 use std::net::TcpStream;
 use std::process::Command;

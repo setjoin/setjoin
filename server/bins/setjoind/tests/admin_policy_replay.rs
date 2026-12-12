@@ -1,0 +1,317 @@
+//! Unsaved policy replay through a real HTTP session and disposable PostgreSQL.
+use crate::host_fixture as common;
+use serde_json::{json, Value};
+use std::{
+    process::Command,
+    time::{Duration, Instant},
+};
+
+const TRANSPORT: &str = "/api/admin/rules/replay";
+const DLP: &str = "/api/admin/dlp/replay";
+
+struct Session {
+    http: reqwest::Client,
+    base: String,
+    jwt: String,
+}
+
+impl Session {
+    async fn post(&self, path: &str, body: &Value, expected: u16) -> Value {
+        let reply = self
+            .http
+            .post(format!("{}{path}", self.base))
+            .bearer_auth(&self.jwt)
+            .header("content-type", "application/json")
+            .header("sec-fetch-site", "same-origin")
+            .body(body.to_string())
+            .send()
+            .await
+            .expect("replay");
+        let status = reply.status().as_u16();
+        let content_type = reply
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let text = reply.text().await.unwrap();
+        assert_eq!(status, expected, "{path}: {text}");
+        if status >= 400 {
+            assert!(
+                content_type.starts_with("application/problem+json"),
+                "{path}: {text}"
+            );
+        }
+        assert!(
+            !text.contains("private-"),
+            "sensitive input in replay response"
+        );
+        serde_json::from_str(&text).unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_policy_replay_is_audited_scoped_and_read_only() {
+    let _guard = common::AGENT_E2E_LOCK.lock().await;
+    let dsn = common::test_db_dsn();
+    let (db, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move { connection.await.unwrap() });
+    let email = "replay769@org769.test";
+    let password = "PolicyReplay769!";
+    let actor = common::seed_test_user(&dsn, email, password).await;
+    db.execute("UPDATE users SET is_admin=TRUE WHERE id=$1", &[&actor])
+        .await
+        .unwrap();
+    let role: i64 = db
+        .query_one(
+            "INSERT INTO admin_role_groups (name,description,permissions)
+         VALUES ('Replay 769','test',ARRAY['mail.pipeline'])
+         ON CONFLICT (name) DO UPDATE SET permissions=excluded.permissions RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    db.execute(
+        "INSERT INTO admin_role_assignments (user_id, role_group_id, granted_by)
+         VALUES ($1,$2,$1) ON CONFLICT (user_id, role_group_id) DO UPDATE
+            SET expires_at=NULL,domain_override=NULL,scope_type=NULL,scope_id=NULL",
+        &[&actor, &role],
+    )
+    .await
+    .unwrap();
+    let mb: i64 = db
+        .query_one("SELECT public.mk_account('replay-recipient')", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let subject = format!("replay-{mb}");
+    db.execute(
+        "INSERT INTO public.messages(mailbox_id,folder_id,message_id,subject,from_addr,thread_id,
+            raw_ref,body_text,is_flagged,received_at)
+         VALUES ($1,get_tag_id('Inbox',$1),$2,$2,'sender@org769.test','reply','raw','private-body',true,now())",
+        &[&mb,&subject],
+    ).await.unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (notify_path, notify) = common::bind_notify_socket(tmp.path());
+    let addr = common::free_addr();
+    let mut cmd = Command::new(common::setjoind_bin());
+    cmd.env_clear()
+        .arg("--subsystems=all")
+        .env("SETJOIN_PG_DEADLINE_MS", "5000")
+        .env("DB_DSN", common::app_db_dsn())
+        .env("DB_WORKER_DSN", common::worker_db_dsn())
+        .env("DB_DIRECT_DSN", common::worker_db_dsn())
+        .env("CONFIG_PATH", common::temp_config_file(tmp.path()))
+        .env("NOTIFY_SOCKET", notify_path)
+        .env("GATEWAY_LISTEN", addr.to_string())
+        .env("JWT_SECRET", common::TEST_JWT_SECRET)
+        .env("JWT_SIGNING_ALG", "ES256")
+        .env("DB_ENCRYPTION_KEY", common::TEST_DB_ENC_KEY)
+        .env("INTERNAL_API_KEY", common::TEST_INTERNAL_KEY);
+    let mut proc = common::OwnedChild::spawn(&mut cmd);
+    common::wait_notify(&notify, &mut proc, "READY=1", Duration::from_secs(20));
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .unwrap();
+    let base = format!("http://{addr}");
+    let login: Value = http
+        .post(format!("{base}/auth/login"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({"email":email,"password":password}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session = Session {
+        http,
+        base,
+        jwt: login["access_token"].as_str().unwrap().to_owned(),
+    };
+
+    let draft = json!({
+        "conditions":{"operator":"AND","conditions":[
+            {"field":"subject","op":"equals","value":subject},
+            {"field":"body","op":"contains","value":"private-body"}
+        ]},
+        "actions":[{"type":"discard"}]
+    });
+    let response = session.post(TRANSPORT, &draft, 200).await;
+    assert_eq!(response["matchCount"], 1);
+    assert_eq!(response["hurtCount"], 1);
+    assert_eq!(response["hurtBreakdown"]["marked"], 1);
+    assert_eq!(response["sampleMatches"][0]["subject"], subject);
+    assert_eq!(response["hurtMatches"][0]["fromAddr"], "sender@org769.test");
+    let audit: String = db
+        .query_one(
+            "SELECT to_jsonb(a)::text FROM public.admin_audit_log a
+          WHERE user_id=$1 AND action='rules.admin_replay' ORDER BY id DESC LIMIT 1",
+            &[&actor],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(!audit.contains("private-") && !audit.contains(&subject));
+    let dlp = json!({
+        "regexPatterns":[format!("{subject} private-body")], "keywords":[], "minConfidence":0.7,
+        "blockedFileTypes":[], "maxAttachmentSize":0,"action":"block"
+    });
+    session.post(DLP, &dlp, 403).await;
+    db.execute(
+        "UPDATE admin_role_groups SET permissions=ARRAY['mail.security'] WHERE id=$1",
+        &[&role],
+    )
+    .await
+    .unwrap();
+    session.post(TRANSPORT, &draft, 403).await;
+    let counts = session.post(DLP, &dlp, 200).await;
+    assert_eq!(counts["matchCount"], 1);
+    assert_eq!(counts["hurtCount"], 1);
+    assert_eq!(
+        counts["reasons"],
+        json!([{"reasonKind":"regex","matchCount":1,"hurtCount":1}])
+    );
+    assert!(!counts.to_string().contains(&subject));
+    assert!(!counts.to_string().contains("sender@org769.test"));
+    let audit: String = db
+        .query_one(
+            "SELECT to_jsonb(a)::text FROM public.admin_audit_log a
+          WHERE user_id=$1 AND action='dlp.admin_replay' ORDER BY id DESC LIMIT 1",
+            &[&actor],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(!audit.contains("private-") && !audit.contains(&subject));
+    db.execute(
+        "UPDATE admin_role_groups SET permissions=ARRAY['domains.read'] WHERE id=$1",
+        &[&role],
+    )
+    .await
+    .unwrap();
+    session.post(TRANSPORT, &draft, 403).await;
+    session.post(DLP, &dlp, 403).await;
+    db.execute("UPDATE admin_role_groups SET permissions=ARRAY['mail.pipeline','mail.security'] WHERE id=$1",&[&role])
+        .await.unwrap();
+    db.execute(
+        "UPDATE admin_role_assignments SET domain_override=(SELECT domain_id FROM mailboxes WHERE id=$3)
+            WHERE user_id=$1 AND role_group_id=$2", &[&actor,&role,&mb]
+    ).await.unwrap();
+    session.post(TRANSPORT, &draft, 403).await;
+    session.post(DLP, &dlp, 403).await;
+    db.execute(
+        "UPDATE admin_role_assignments SET domain_override=NULL WHERE user_id=$1 AND role_group_id=$2",
+        &[&actor,&role]
+    ).await.unwrap();
+    for path in [TRANSPORT, DLP] {
+        session.post(path, &json!({}), 400).await;
+        session
+            .post(path, &json!({"private-secret":"x".repeat(65536)}), 413)
+            .await;
+    }
+    let mut malformed = draft.clone();
+    malformed["conditions"] =
+        json!([{"field":"body","op":"matches_regex","value":"[private-expression"}]);
+    session.post(TRANSPORT, &malformed, 400).await;
+    let mut malformed = dlp.clone();
+    malformed["regexPatterns"] = json!([".*", "[private-expression"]);
+    session.post(DLP, &malformed, 400).await;
+    for (key, invalid) in [
+        ("minConfidence", json!(1.1)),
+        ("minConfidence", json!("private-confidence")),
+        ("action", json!("private-action")),
+        ("mailboxId", json!(mb)),
+        ("maxAttachmentSize", json!(-1)),
+        ("regexPatterns", json!(vec!["private-pattern"; 21])),
+    ] {
+        let mut bad = dlp.clone();
+        bad[key] = invalid;
+        session.post(DLP, &bad, 400).await;
+    }
+    let retired = session
+        .http
+        .post(format!("{}/api/admin/rules/1/test", session.base))
+        .bearer_auth(&session.jwt)
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retired.status().as_u16(), 404);
+    // The isolated fixture blocks protection reads. A failed audit must stop
+    // before the blocked query, whereas a committed audit must survive timeout.
+    db.batch_execute(&format!(
+        "BEGIN;
+         CREATE FUNCTION replay_769_fail_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'private-audit'; END; $$;
+         CREATE TRIGGER replay_769_audit BEFORE INSERT ON public.admin_audit_log
+            FOR EACH ROW WHEN (NEW.user_id = {actor} AND NEW.action IN ('rules.admin_replay','dlp.admin_replay'))
+            EXECUTE FUNCTION replay_769_fail_audit(); COMMIT;
+         BEGIN; LOCK TABLE public.rule_applications IN ACCESS EXCLUSIVE MODE;"
+    )).await.unwrap();
+    session.post(TRANSPORT, &draft, 500).await;
+    session.post(DLP, &dlp, 500).await;
+    db.batch_execute(
+        "ROLLBACK;
+         BEGIN;
+         DROP TRIGGER replay_769_audit ON public.admin_audit_log;
+         DROP FUNCTION replay_769_fail_audit(); COMMIT;
+         BEGIN; LOCK TABLE public.rule_applications IN ACCESS EXCLUSIVE MODE;",
+    )
+    .await
+    .unwrap();
+    let audit_count = "SELECT count(*) FROM public.admin_audit_log WHERE user_id=$1
+        AND action IN ('rules.admin_replay','dlp.admin_replay')";
+    let before: i64 = db.query_one(audit_count, &[&actor]).await.unwrap().get(0);
+    for (path, body) in [(TRANSPORT, &draft), (DLP, &dlp)] {
+        let started = Instant::now();
+        let problem = session.post(path, body, 503).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(3500),
+            "5s pool timeout must be clamped"
+        );
+        assert!(problem.get("matchCount").is_none());
+    }
+    let after: i64 = db.query_one(audit_count, &[&actor]).await.unwrap().get(0);
+    assert_eq!(after, before + 2);
+    db.batch_execute("ROLLBACK").await.unwrap();
+    session.post(TRANSPORT, &draft, 200).await;
+    session.post(DLP, &dlp, 200).await;
+    db.execute(
+        "DELETE FROM admin_role_assignments WHERE user_id=$1 AND role_group_id=$2",
+        &[&actor, &role],
+    )
+    .await
+    .unwrap();
+    session.post(TRANSPORT, &draft, 403).await;
+    session.post(DLP, &dlp, 403).await;
+    let raw: bool = db
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM public.admin_audit_log a WHERE user_id=$1 AND
+          (to_jsonb(a)::text LIKE '%private-%' OR strpos(to_jsonb(a)::text, $2)>0))",
+            &[&actor, &subject],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(
+        !raw,
+        "no policy, filename, error detail or message text in audits"
+    );
+    db.execute(
+        "DELETE FROM messages WHERE mailbox_id=$1 AND message_id=$2",
+        &[&mb, &subject],
+    )
+    .await
+    .map(|n| assert_eq!(n, 1, "replay must not discard"))
+    .unwrap();
+}

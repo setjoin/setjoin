@@ -1,11 +1,15 @@
 ## Slice `dlp`
 
-- HTTP side: `bins/gateway/src/mail_security_dlp.rs` (five admin routes through the shared adapter) and
-  `bins/gateway/src/link_protect.rs` (+ `link_protect_pages.rs`, Go's two interstitials verbatim) for the
-  unauthenticated `GET /link-protect`, its own `Intercept` mounted at the root. Gates: patterns GET and
-  anti-phish GET `requireMailPerm`, patterns PUT `mail.security`, anti-phish PUT `security.write`, audit list
-  `audit.read` (org-wide only: a domain-scoped admin gets the audited 403). `dlp_policies`, `system_config`
-  and `link_protect_audit` carry no tenant column.
+- `src/http/dlp.rs` handles five admin routes. The root `GET /link-protect`
+  interceptor in `crates/http-adapters/src/link_protect.rs` supplies the worker
+  store to `src/http/link_protect.rs`. Its two interstitials live in
+  `src/http/link_protect_pages.rs`. Pattern and anti-phish reads require
+  `requireMailPerm`. Pattern writes need `mail.security`, anti-phish writes
+  need `security.write` and audit reads require org-wide `audit.read`.
+  A domain-scoped audit request receives an audited 403.
+- Family 9 owns [unsaved DLP preview](../../rules/DOX.md#admin-policy-replay) at
+  `POST /api/admin/dlp/replay`. Only a global `mail.security` grant can read its
+  aggregate counts. This operation leaves the pattern list and violations unchanged.
 - Patterns: GET lists `is_pattern` rows by `priority,id` (a scoped admin sees global rows and its domain's;
   severity maps `block/quarantine/notify_admin/warn` to `critical/high/medium/low`). PUT refuses a scoped admin
   (403) before decoding, decodes `[]{id,name,regex,severity,enabled}` with Go's folding and null rules (1 MiB),

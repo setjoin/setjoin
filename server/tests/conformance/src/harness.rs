@@ -473,7 +473,7 @@ impl Listener {
     /// spawning a background drainer or adding any production test GUC.
     ///
     /// Wait on `FOR UPDATE` (without `SKIP LOCKED`) when a live background
-    /// `NotifyIntentDrain` (e.g. inside spawned `setjoin-gateway` executables)
+    /// `NotifyIntentDrain` (e.g. inside spawned `setjoind` executables)
     /// already holds row locks on `notify_intents`, so `SENTINEL` cannot overtake
     /// an uncommitted drain batch and miss notifications (the worker skips intent rows locked by
     /// this listener, so no deadlock cycle can form).
@@ -556,6 +556,13 @@ async fn open(dsn: &str) -> Result<Client, BoxError> {
 
 fn quote_ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+/// Fixture-only request transactions for domain tests. Keep credential
+/// construction here so domain tests exercise the same capability interface.
+pub fn request_tx(dsn: &str, size: usize) -> Result<setjoin_authz::principals::TxFactory, String> {
+    let request = setjoin_pg::AppPool::from_dsn(dsn, size).map_err(|e| e.0)?;
+    Ok(setjoin_authz::principals::TxFactory::new(request))
 }
 
 #[cfg(test)]

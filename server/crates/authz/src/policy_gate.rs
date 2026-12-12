@@ -1,7 +1,7 @@
 //! Unified 12-surface `PolicyGate` admission seam (#542).
 //!
 //! Enforces fixed zero-DB-first gate ordering across every user-facing
-//! protocol surface in `bins/gateway` and protocol listeners:
+//! protocol surface in `bins/setjoind` and protocol listeners:
 //!
 //! 0. **Zero-DB cheap rejection:** TLS/STARTTLS & protocol syntax/framing,
 //!    atomic `Chain::basic_allowed()` / `Chain::kerberos_allowed()`, CSRF/Origin

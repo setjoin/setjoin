@@ -10,6 +10,9 @@ import { problemDetail } from '$lib/errors';
 export type RuleCondition = components['schemas']['Rules.RuleConditionLeaf'];
 export type RuleConditionNode = components['schemas']['Rules.RuleConditionNode'];
 export type RuleConditionProgram = components['schemas']['Rules.RuleConditionProgram'];
+export type RuleReplayInput = components['schemas']['Rules.RuleReplayInput'];
+export type RuleReplayResult = components['schemas']['Rules.RuleReplayResult'];
+export type RuleConditionGroup = components['schemas']['Rules.RuleConditionGroup'];
 export type RuleAction = components['schemas']['Rules.RuleAction'];
 export type RunOn = components['schemas']['Rules.RunOn'];
 export type UserRule = components['schemas']['Rules.UserRule'];
@@ -32,10 +35,33 @@ function ruleFailure(error: unknown, response: Response): Error {
 	return toEdgeProblemError(error, response, `Rule request failed (${response.status})`);
 }
 
+function isStoredRule(rule: UserRule): boolean {
+	return !!rule && Number.isSafeInteger(rule.id) && rule.id > 0
+		&& typeof rule.name === 'string' && typeof rule.enabled === 'boolean'
+		&& Number.isInteger(rule.priority) && ['server', 'client', 'both'].includes(rule.runOn)
+		&& typeof rule.stopProcessing === 'boolean'
+		&& (rule.conditions === null || typeof rule.conditions === 'object')
+		&& (rule.actions === null || Array.isArray(rule.actions));
+}
+
 export async function listRules(signal?: AbortSignal): Promise<UserRule[]> {
 	// -list suffix: the SPA page is at /settings/rules, so the GET list API must use a
 	// disjoint path or it shadows the SPA on deep-link/refresh.
 	const { data, error, response } = await rulesEdgeClient.GET('/api/settings/rules-list', {
+		signal
+	});
+	if (!response.ok || error !== undefined || data === undefined) {
+		throw ruleFailure(error, response);
+	}
+	if (!Array.isArray(data) || !data.every(isStoredRule) || new Set(data.map(rule => rule.id)).size !== data.length) {
+		throw new Error('Invalid rules list');
+	}
+	return data;
+}
+
+export async function replayRule(input: RuleReplayInput, signal: AbortSignal): Promise<RuleReplayResult> {
+	const { data, error, response } = await rulesEdgeClient.POST('/api/settings/rules/replay', {
+		body: input,
 		signal
 	});
 	if (!response.ok || error !== undefined || data === undefined) {

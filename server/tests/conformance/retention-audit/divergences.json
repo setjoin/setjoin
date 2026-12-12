@@ -8,7 +8,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/retention_audit_recorded.rs::audit_set_audit_failure",
+    "secure_test": "bins/setjoind/tests/retention_audit_recorded.rs::audit_set_audit_failure",
     "mutant": "sql:audit-policy-swallows-failure"
   }
 ]

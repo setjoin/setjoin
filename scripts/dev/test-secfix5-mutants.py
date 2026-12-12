@@ -26,7 +26,7 @@ reducers = repo / "sql/reducers"
 if os.environ.get("REQUIRE_DB") != "1":
     sys.exit("REQUIRE_DB=1 and the assigned disposable DSNs are required")
 
-GW, AZ = "setjoin-gateway", "setjoin-authz"
+GW, AZ = "setjoind", "setjoin-authz"
 # (package, test target, test filter) triples; every one must fail under the mutant.
 EXCHANGE = [(GW, "suite_misc", "secfix5::exchange_group_domain_scope_confines_a_scoped_admin"), (GW, "suite_serial_mailsec_jmap", "exchange::create_project_group_scope")]
 LOCKDOWN = [

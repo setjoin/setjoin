@@ -88,6 +88,7 @@ The parent `server/AGENTS.md` (when it exists) owns the Go gateway packages. The
 
 ### Schema conventions
 
+- V325 keeps existing domain names valid and accepts ASCII-encoded international top-level labels such as `xn--p1ai`. The new form allows 63 bytes per label and 253 bytes overall. Callers supply ASCII labels. The database checks syntax only.
 - The whole schema lives in **`dbschema/V001__baseline.sql`** (one curated `pg_dump`, ARCH-007). New tables/columns are **forward migrations** (`V002+`), never edits to the baseline.
 - **等保三级 SoD (三权分立)** — opt-in `feature_toggles` row `dengbao.sod_mode` (default OFF). `V019__dengbao_sod.sql` adds the `admin_role_groups.sod_class` column (system/security/audit/NULL), seeds the 5 split perm rows + the 3 built-in 等保 presets (系统/安全/审计 管理员, each self-validating against its `PermClasses` allow-list), and installs **`trg_sod_exclusion`** (`sod_exclusion_guard()`) on `admin_role_assignments` — the authoritative hard gate: BEFORE INSERT/UPDATE, no-op while OFF (`COALESCE(enabled,false)`), and under ON RAISES `BZ001` if a principal's unexpired assignments would span ≥2 classes. `V020__perm_split_backfill.sql` idempotently backfills the split keys onto umbrella holders (Super Admin → 27 perms; `audit.export` not backfilled). Reducer **`admin_sod_precheck()`** (`STABLE`, read-only) is the OFF→ON enablement gate: it scans `admin_role_assignments` (the single authority axis), returning one mutually-exclusive violation row per subject (`cross_class`/`unclassified_role`/`super_admin_role` [generic, not id=1]/`unclassifiable_perm`). **The `legacy_admin_role` axis was RETIRED by the RBAC cut-over (`V023__drop_admin_role.sql` dropped `users.admin_role`):** there is no enum to be "legacy" against, so the precheck no longer scans `users.admin_role` and never emits a `legacy_admin_role` row. After the full cut-over (V022 dropped `users.write`/`mail.write` umbrella perms; V023 dropped `users.admin_role`) the catalog is **26 perms / 11 builtins**; Super Admin holds 25 perms (AllPermissions minus `users.impersonate`).
 - Tables use `BIGSERIAL PRIMARY KEY`; partitioned tables (messages, message_tags, message_trace, mailbox_audit_log) partition by `received_at RANGE`.
@@ -445,7 +446,7 @@ pg_prove -d mailserver_test sql/tests/*.pg
 
 - **`message_schedule()`** (`reducers/message_lifecycle.sql`) — schedules a message for future delivery or an undo-send window. **Two facts (§6)**: moves the draft to the Scheduled tag AND enqueues a `send` `scheduled_action` (`payload={message_id,received_at,undo}`, `dedup_key` defaulted to the action id) via `enqueue_scheduled_action`. No `tags.timer_type`.
 - **`message_cancel()`** (`reducers/message_lifecycle.sql`) — cancels the pending `send` action (`cancel_scheduled_action`), removes the Scheduled tag, restores Drafts.
-- **`undo_send()`** (`reducers/message_lifecycle.sql`) — retracts a sent message within the undo window: cancels any pending `send` action, removes Sent tag, restores Drafts, deletes from `outbound_queue` (deferred) and `outbound_queue_hot` (pending).
+- **`undo_send()`** (`reducers/message_lifecycle.sql`) — retracts a single owner-scoped copy during its initial undo window. It claims the unexpired queue row or scheduled action before changing the message, removes Sent, restores Drafts and records the unsent [submission outcome](#policy-replay-and-protection). A worker release closes the window permanently. Legacy queue rows without a local key require an unambiguous wire id in that mailbox.
 - **`jmap_email_submission_set()`** (`reducers/jmap_email_submission.sql`) — JMAP EmailSubmission/set entry point; dispatches to `send()` (immediate) or `message_schedule()` (scheduled via `sendAt`, which enqueues a `send` action). Supports `onSuccessUpdateEmail` (B3 tag-on-send). **Phase D signing seam (additive):** the 4th param `p_signed_raw_ref JSONB DEFAULT NULL` is a `creationId → signed-blob-ref` map; per submission, if a signed ref is supplied (and differs from the draft's current `raw_ref`), the reducer locks the draft `FOR UPDATE`, orphans the old unsigned blob into `orphaned_message_blobs` if no other message references it (raw_ref is NOT ref-counted; dedup keys on both `id` and `received_at` since `messages` is partitioned by `received_at`), then swaps `messages.raw_ref` + the `v_msg` snapshot — so BOTH the immediate `send()` (snapshot) and the scheduled path (`message_schedule()` re-reads the row) carry the signed wire artifact. Body columns (`body_text`/`body_html`/`body_tsv`) stay the cleartext display/search cache. NULL/omitted = byte-for-byte unchanged. The Phase-C worker-sign plumbing (`signSMIME`/BZ075 synchronous guard/`p_sign_smime`) was REMOVED in Phase D3 (V016): the reducer no longer parses `signSMIME` — the Go handler signs at submission, swaps `raw_ref` via this seam, and surfaces a missing/unusable cert as a per-creation `notCreated` (`smime_no_cert`) before the reducer runs.
 - **`jmap_email_submission_get()` / `_query()`** — the Scheduled view reads pending `send` `scheduled_actions` (`sendAt`=`fire_at`; `undoSendBefore`=`fire_at` when `payload->>'undo'='true'`), NOT `tags.timer_type`.
 
@@ -806,12 +807,96 @@ Mailbox forwarding runs on new arrivals. A single-rule or all-rule historical sw
 - **Rule configuration (#833).** The SECURITY INVOKER personal CRUD reducers bind the authenticated primary mailbox, enforce the 100-rule cap under its row lock and validate the effective program under lock on program edits or when the resulting rule is enabled for server execution. Each mutation writes mailbox audit, advances the Rule entity token and enqueues a sync bell in the same transaction. The gateway delivers these bells to the owner. Retroactive sweep enqueue keeps its own reducer. Transport writes, admin template and visibility writes require a live pipeline assignment without domain, OU or scope-set restrictions and write a core admin audit row atomically. PUT merges supplied values, and system template updates only change availability and ordering. PostgreSQL validates condition operands using the delivery evaluator. The pgTAP proof is `tests/rule_personal_and_template_crud.pg`.
 - **Rule scope (V320, #832).** `dbschema/V320__repair_rule_templates_drop_rules_user_id.sql` locks `mailboxes` before `rules` and validates scope and legacy ownership with table constraints across all rows under FORCE RLS. It drops the legacy user column and its dependent index and foreign key. `rules_scope_shape_chk` requires a mailbox for personal rules and NULL for transport rules. Replay verifies the column retirement and the validated constraint definition. `tests/V320__rule_templates_and_rules_user_id.pg` exercises the schema, app isolation, and all ten built-in programs.
 
+### Policy replay and protection
+
+V324 installs `rule_personal_replay` as a stable invoker query. Bind only the
+authenticated primary mailbox, proposed conditions and actions. The reducer
+checks both actor and mailbox settings against the primary owner and uses
+the same validators and matcher as delivery. The app role runs it inside
+`MailboxTx<ReadOnly>` under a two-second ceiling. Bound the newest sample to
+1,000 messages over 90 days before evaluating conditions. Project body text
+only when a body condition exists. Return at most 25 headers for matches and
+25 for collisions, with each affected message counted once. The query writes
+no mail, rules, audit, trace, notifications or state.
+
+A collision returns a NOT group with the personal-only `protected is_true`
+predicate. It accepts no value. Use the current message, thread, sender and
+rescue signals when evaluating the predicate at delivery and in sweeps. A
+flag set by an earlier rule already applies to subsequent rules. The worker
+batches trusted-address lookup once per chunk of protected conditions.
+`apply_rules` rejects a provided membership bit from the application role.
+See [preview](tests/rule_personal_replay.pg) and
+[delivery and sweep](tests/rule_personal_exclusion.pg) for the app RLS,
+exception, clipping and persistence tests.
+
+On a personal-to-transport conversion, `rule_config_update` checks global
+pipeline authority and validates the effective conditions from the locked
+row. A partial update must replace any personal-only predicate with a valid
+transport program. A rejected conversion changes neither the rule nor its
+audit history. [Scope tests](tests/rules_wave4c.pg) cover both outcomes.
+
+V323 installs `admin_transport_replay` and `admin_dlp_replay` for
+`setjoin_worker` only. The caller verifies global authority, commits a
+content-free audit and runs a single statement in a separate read-only
+transaction with a two-second local ceiling. Both reducers materialize at
+most 1,000 eligible messages in descending `(received_at,id)` order over 90 days.
+Transport calls the existing validators and condition evaluator. DLP uses
+`dlp_candidate_reason` for the first applicable reason with the same POSIX
+regex, LIKE, keyword threshold and file limits as enforcement. It returns
+only aggregated counts. Neither reducer mutates rules, messages or violations.
+
+Before ordering and limiting a sample, apply `NOT m.is_deleted` and
+`rule_replay_eligible(m.mailbox_id, m.id, m.received_at, m.is_draft, m.scheduled_at, m.submission_handed_off)`.
+Personal replay also filters by the authenticated mailbox. The same predicate
+checks thread evidence without restricting replies to the sample dates.
+A header without a local parent needs independent outbound evidence.
+No rule application or rescue is required.
+
+`messages.submission_handed_off` is private server metadata. JMAP draft
+creation, scheduling, cancellation and undo record false. The normal sender
+records true after immediate handoff or local-only delivery. Mixed and
+external deferred sends wait for the first worker release, including an
+early ForceRetry. A scheduled worker locks the current action and records
+true on the exact copy when queueing succeeds. The queue transition and
+outcome commit together. Relabeling, `$draft` changes, queue cleanup and
+delivery retries cannot change this result. The field is absent from JMAP.
+
+Scheduling, cancellation and EmailSubmission require an unambiguous local
+message id. Only the worker supplies actor and envelope metadata. A stale
+timestamp cannot authorize cancellation. Removing a redundant action after
+a handoff preserves Sent, the outcome and mailbox state. A retained source
+draft remains unsent when `onSuccessUpdateEmail` clears its draft keyword.
+
+On first application V323 uses transaction-local worker visibility on the
+dedicated owner connection. It sets false only on the exact mailbox, id and
+timestamp of unresolved pending, enqueued or processing send actions. This
+covers old in-place schedules even when the owner already cleared `$draft`.
+Ordinary mail retains NULL and replay avoids per-message action scans.
+
+For older drafts or scheduled copies, accept an exact mailbox, id and
+timestamp with a completed send action and its worker's `sent` outcome, or
+an unambiguous released queue record. The lookup indexes lead with mailbox
+id. Unresolved historical drafts and scheduled copies, including those whose
+release evidence has expired, remain outside replay. The fallback never
+grants a retroactive rescue.
+
+`rule_hides_message` classifies actions. The seven-argument `rule_protection`
+reports independent reply, marked, trusted and rescued signals for one message.
+For batches, call `rule_trusted_senders` once per mailbox on its bounded
+candidate addresses, then pass the match as argument eight. Derive this flag
+only from the server-side lookup. The indexed contact key is bounded and
+rechecked in full. Every query binds mailbox ownership, maps user-owned safe
+lists through `account_scope`, and runs as the caller under existing RLS.
+See [the reducer inventory](reducers/README.md#rule-engine),
+[`admin_policy_replay.pg`](tests/admin_policy_replay.pg),
+[`rule_replay_handoff.pg`](tests/rule_replay_handoff.pg) and the two-second
+[`rule_replay_load.pg`](tests/rule_replay_load.pg) mailbox test.
+
 ### Retroactive rule sweeps
 
 V321 adds `rules_retro_sweeps` with forced mailbox RLS and SELECT-only app access.
 The migration embeds the affected rules and WorkQueue reducer definitions and ACLs
-for `mailctl schema apply`. Keep the source blocks byte-aligned with their files
-in `sql/reducers/`. The worker-owned enqueue reducer binds the actor and mailbox GUCs to the mailbox
+for `mailctl schema apply`. Keep the latest delivery of each source block byte-aligned with its file in `sql/reducers/`. V322 supersedes the evaluator and both sweep handlers. V324 replaces the evaluator and queued worker for protected conditions. The worker-owned enqueue reducer binds the actor and mailbox GUCs to the mailbox
 owner. It locks the mailbox, returns any active duplicate, checks the three-sweep
 limit across both stores and records the sweep, mailbox audit, Rule state and first
 work item together. Legacy `rules_retro` scheduled actions remain readable by
@@ -819,8 +904,13 @@ the app and writable by their worker dispatcher.
 
 `rules_retro_execute_chunk` locks the work item, then the mailbox and sweep, before
 evaluating messages. The cursor orders by descending `(received_at, id)` inside
-the frozen time window. A further candidate after 5,000 processed messages marks
-the sweep truncated. The message effects, cursor, progress, successor and fenced
+the frozen time window. Both queued and legacy sweeps check current
+[submission eligibility](#policy-replay-and-protection) before any action.
+Drafts, pending or undone submissions, tombstones and future messages have
+no effects. A confirmed handoff is eligible even if a draft flag remains.
+[Progress](tests/rule_sweep_eligibility.pg) counts rows inspected, so a
+chunk containing only skipped messages advances without claiming matches.
+A further candidate after 5,000 processed messages marks the sweep truncated. The message effects, cursor, progress, successor and fenced
 completion commit together. A deleted target fails the matching sweep with
 `rule_deleted`. The message estimate reflects enqueue time and can differ from
 the final processed count as messages arrive or are deleted.
@@ -830,6 +920,73 @@ Replay checks the failed sequence for chunks. Both chunk and legacy replay
 check deduplication and capacity across both stores under the mailbox lock
 before reopening the sweep. The [pgTAP suite](tests/rules_retro_workqueue.pg)
 proves progress, recovery, authorization and legacy compatibility.
+
+### Rule attribution and rescue
+
+V322 records a successful personal rule match in `rule_applications` on inbound
+delivery and on each historical sweep. The unique identity combines mailbox,
+message id and received timestamp, rule id, and sweep UUID (NULL for delivery).
+The legacy scheduler supplies its action UUID. A retry cannot apply the same
+identity twice inside the retained window. A WorkQueue chunk checks its lease
+before work and again at completion. The evaluator reserves an application
+before any action runs, including before forwarding. `rule_apply_action`
+reports whether each action was admitted, including idempotent repeats.
+Missing targets, missing Muted, a discard under litigation hold and
+suppressed send-time actions earn no credit. A fully suppressed rule drops
+its reservation and still honors `stop_processing`. An admitted companion
+earns one match for the program. Failed actions roll back the claim,
+`match_count`, `last_matched_at`, Rule state, mailbox audit and sync intent
+together. Counters persist for the lifetime of the rule. Audits record the rule
+and actor without a message reference.
+
+An owner return through Email/set, Email/recover, QuickStep/apply or IMAP MOVE
+must change persisted Inbox membership from absent to present. Quick Steps
+compare the endpoints of the complete macro under the mailbox lock. Agent actions,
+snooze wakeups, relabeling and self-MOVE do not qualify. A reply counts on
+successful user submission. Webmail supplies a local parent id. A single
+In-Reply-To header must resolve unambiguously within the mailbox. The draft
+and Sent copy carry the local parent id and received timestamp. Agent edits
+preserve this pair unless the caller supplies a new reference. Editing the
+reference updates the pair, wire header and thread together. Clearing it or
+supplying an unresolved reference drops the old association. The pending
+agent send digest binds the header, References and exact key. Pre-V322
+plain drafts retain their digest. Older staged replies require restaging.
+
+Approval, scheduled send and undoable submission defer the event until
+release. A hold stores the resolved pair or explicit null in the private
+mail approval payload. The decision wrapper passes only the approved request
+id through transaction-local `app.mail_approval_request_id` and restores the
+previous value after the call. After locking the mailbox, `send` checks the
+privileged caller, approved request, requester, mailbox and submission before
+using the stored key. An absent snapshot (including a pre-V322 hold) remains
+unresolved. `verified_reply_parent` checks the live parent by mailbox, id,
+timestamp and wire reference at handoff. A matching Message-ID on another
+message cannot replace it. Drafts, imported flags, cancellation, rejection
+and failed sends leave no rescue.
+
+`rule_rescue` marks only live, unrescued applications for the exact local
+parent and advances each surviving rule's `rescue_count`, state, audit and
+sync intent atomically. A racing retry rechecks the same row lock.
+
+For replay call `public.rule_was_rescued(mailbox_id, message_id, received_at, from_addr)`
+inside the authenticated mailbox transaction. The stable invoker checks the
+exact local message **or** the sender. Pass NULL for the address to check only
+the message, or NULL for both message fields to check only the sender.
+`rule_sender_hash` trims ASCII whitespace, lowercases and hashes the mailbox
+id and nonempty address with SHA-256. Evidence contains no body or raw
+sender. Deleting the message or rule preserves sender protection until
+expiry. Deleting the mailbox cascades to its evidence.
+
+The window is `[applied_at, applied_at + 168 hours)`, including for old mail.
+A rescue never restarts it. FORCE RLS restricts the app to SELECT of live
+evidence in the current mailbox. The predicate also checks time on worker
+reads. Each worker host schedules `prune-rule-applications` every minute.
+The worker deletes at most 5,000 expired rows per pass in indexed
+`(applied_at, id)` order with `SKIP LOCKED`, including idle mailboxes.
+The logical cutoff applies during backlogs. See [application tests](tests/rule_applications.pg),
+[skipped actions](tests/rule_skipped_actions.pg), [reply tests](tests/rule_replies.pg),
+[agent confirmations](tests/agent_reply_confirmation.pg) and
+[sweep tests](tests/rule_sweep_attribution.pg).
 
 ### Auth policy
 
@@ -1669,8 +1826,8 @@ a clean slate, and re-invite as reuse of the original guest user id.
 bash scripts/load-test-schema.sh
 pg_prove -d mailserver_test sql/tests/*.pg
 
-# Run Go unit tests for the gateway (which exercises reducers via integration tests):
-cd mailserver && go test ./...
+# Check domain syntax and multilingual search, including the partitioned GIN indexes.
+pg_prove -d mailserver_test sql/tests/054_check_constraints.pg sql/tests/fulltext_search.pg
 
 # Audit: DELETEs without ownership check (expected: no output)
 grep -rn 'DELETE FROM' sql/reducers/ | grep -v 'user_id\|mailbox_id\|account_id\|p_account'
@@ -1683,7 +1840,8 @@ grep -rn 'CREATE OR REPLACE FUNCTION' sql/reducers/ --include='*.sql' | wc -l
 
 ## Child DOX Index
 
-None. This is a leaf node in the DOX tree.
+- [Reducer contracts](reducers/README.md#rule-engine) include action outcomes, sweep attribution, Quick Steps, reply resolution, rescue and expiry.
+- [Authentication reducers](auth/AGENTS.md) own authentication-specific SQL.
 
 ## Rust operation receipts (V276)
 
@@ -1724,7 +1882,7 @@ no existing reducer is bypassed by the new policy commands.
 It binds `p_user_id`, filters through Drive access helpers, and retains the
 existing personal-space reducer's audit/state/notify. Public result, repeat
 and constrained-app isolation checks: `tests/drive_rust_list_spaces.pg`;
-HTTP/effect oracle: `server/bins/gateway/tests/drive_core_recorded.rs`.
+HTTP/effect oracle: `server/bins/setjoind/tests/drive_core_recorded.rs`.
 `drive_rust_node_patch` composes rename then move without splitting their
 transaction; `tests/drive_rust_node_patch.pg` checks combined success,
 move-failure rollback and foreign denial under the constrained app role.
@@ -1995,7 +2153,7 @@ left scope. Evidence insertion and notification follow in separate transactions.
 one transaction: audit failures roll back the close and return 500 (#218).
 Organization-wide permission admission happens at the gateway; the actor comes
 only from verified auth. Public HTTP/effect oracle:
-`server/bins/gateway/tests/compliance_recorded.rs`; SQL checks: `tests/rust_compliance.pg`.
+`server/bins/setjoind/tests/compliance_recorded.rs`; SQL checks: `tests/rust_compliance.pg`.
 
 `rust_compliance_message_hold` combines the held-flag UPDATE and mandatory
 hold/release audit on the explicit worker credential; UPDATE or audit failures
@@ -2057,7 +2215,7 @@ its mutation, and commits returning-row audit images atomically. Updates also lo
 the scoped pre-image. Global policies are visible but immutable to domain admins;
 global grants may target a request-selected domain, as Go allows. Bodies are
 canonical in `reducers/rust_compliance_retention_*.sql`; HTTP/effect qualification
-is `server/bins/gateway/tests/retention_audit_recorded.rs`.
+is `server/bins/setjoind/tests/retention_audit_recorded.rs`.
 
 `rust_compliance_log_retention_set` (#290) preserves Go's four ordered config
 upserts atomically; existing system_config triggers own their config_changed
@@ -2574,7 +2732,7 @@ write-capture trigger `search_index_outbox_trg_fn()` attached to `messages`
 `search_index_watermarks` is seeded under `SETJOIN_SEARCH_TIER2_ENABLED=true`).
 Zero `blobs` columns and zero `feature_toggles` rows are added. Proof:
 `tests/V298__search_extraction.pg`, `crates/search/tests/extraction_indexing_db.rs`,
-and `bins/gateway/tests/search_worker_db.rs`.
+and `bins/setjoind/tests/search_worker_db.rs`.
 
 ## eDiscovery provenance, lawful purge eviction & HA search leader (`V299__search_ediscovery_purge_and_ha_leader.sql`, #558)
 
@@ -2600,7 +2758,7 @@ for clean re-index), `chat_messages` (incl. revisions), `drive_nodes`,
 `search_index_watermarks` is empty). Zero `blobs` columns and zero
 `feature_toggles` rows are added. Proof: `tests/V299__search_ediscovery_purge_ha.pg`,
 `crates/search/tests/reauth_ediscovery_ha_db.rs`,
-`bins/mailctl/tests/search_cli_db.rs`, and `bins/gateway/tests/search_worker_db.rs`.
+`bins/mailctl/tests/search_cli_db.rs`, and `bins/setjoind/tests/search_worker_db.rs`.
 
 ## Audit hash UTF-8 encoding (`V300__audit_row_hash_utf8.sql`, #181)
 
@@ -2625,7 +2783,7 @@ audit rows persist instead of failing check-constraint validation. Proof:
 
 ## TLS-RPT session aggregation (`V306__tls_rpt_sessions.sql`, #244)
 
-`V306__tls_rpt_sessions.sql` promotes `public.tls_rpt_sessions` (and its three indexes `tls_rpt_sessions_date_idx`, `tls_rpt_sessions_domain_idx`, `tls_rpt_sessions_uniq_idx`) from archived `035_tls_rpt.sql` into the active schema with worker-only `system_only` `ENABLE` + `FORCE ROW LEVEL SECURITY` (zero policies, `OWNER TO setjoin_owner`, `REVOKE ALL FROM PUBLIC, setjoin_app`, `SELECT/INSERT/UPDATE/DELETE` + sequence `USAGE/SELECT` granted to `setjoin_worker`, restated in `scripts/provision-roles.sql`). Proof: `tests/V306__tls_rpt_sessions.pg`, `setjoin-gateway::tls_rpt_recorded`, and `setjoin-smtp::transport`.
+`V306__tls_rpt_sessions.sql` promotes `public.tls_rpt_sessions` (and its three indexes `tls_rpt_sessions_date_idx`, `tls_rpt_sessions_domain_idx`, `tls_rpt_sessions_uniq_idx`) from archived `035_tls_rpt.sql` into the active schema with worker-only `system_only` `ENABLE` + `FORCE ROW LEVEL SECURITY` (zero policies, `OWNER TO setjoin_owner`, `REVOKE ALL FROM PUBLIC, setjoin_app`, `SELECT/INSERT/UPDATE/DELETE` + sequence `USAGE/SELECT` granted to `setjoin_worker`, restated in `scripts/provision-roles.sql`). Proof: `tests/V306__tls_rpt_sessions.pg`, `setjoind::tls_rpt_recorded`, and `setjoin-smtp::transport`.
 
 ## Agent Access Door foundation (`V307`, #719)
 

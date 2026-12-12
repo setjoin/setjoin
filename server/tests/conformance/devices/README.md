@@ -3,7 +3,7 @@
 Recorder rules (skipped cases, presets, client IP): `server/DOX.md#frozen-go-recording-workflow`.
 
 Eleven routes (`mdm` inventory slice) run through the HTTP front door. The case
-table is `bins/gateway/tests/devices.rs`; `devices_oracle/plan.rs` defines requests
+table is `bins/setjoind/tests/devices.rs`; `devices_oracle/plan.rs` defines requests
 and fixtures. Two identities have distinct user/mailbox IDs and domains. Every
 recording includes wire status/headers/body, before/after device and policy rows,
 audit and `device_policy`/`conditional_access` notifications. The companion
@@ -16,8 +16,8 @@ Normal replay requires the disposable schema and owner/app DSNs:
 
 ```sh
 cd server
-REQUIRE_DB=1 cargo test --locked -p setjoin-gateway --test devices -- --test-threads=1
-REQUIRE_DB=1 cargo test --locked -p setjoin-gateway --test devices_startup -- --test-threads=1
+REQUIRE_DB=1 cargo test --locked -p setjoind --test suite_admin -- devices:: --test-threads=1
+REQUIRE_DB=1 cargo test --locked -p setjoind --test suite_misc -- devices_startup:: --test-threads=1
 ```
 
 Replay sets no Go upstream and asserts the F07 proxy counter stays zero. Eleven

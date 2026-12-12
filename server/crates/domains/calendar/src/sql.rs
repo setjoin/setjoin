@@ -807,6 +807,56 @@ pub const CARDDAV_PRIMARY_MAILBOX: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const DAV_EVENT_ATTENDEES: SqlContract = SqlContract {
+    id: "calendar.dav.event_attendees",
+    domain: "calendar",
+    sql: "SELECT ea.email, COALESCE(ea.name, ''), ea.role, ea.status, ea.rsvp FROM event_attendees ea JOIN calendar_events ce ON ce.id = ea.event_id JOIN calendars c ON c.id = ce.calendar_id JOIN mailboxes mb ON mb.id = c.mailbox_id WHERE ea.event_id = $1 AND mb.user_id = $2 ORDER BY ea.id",
+    params: &[Type::INT8, Type::INT8],
+    columns: &[
+        ColumnSpec::named("email", Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::named("role", Type::TEXT),
+        ColumnSpec::named("status", Type::TEXT),
+        ColumnSpec::named("rsvp", Type::BOOL),
+    ],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const DAV_OWNER_EMAIL: SqlContract = SqlContract {
+    id: "calendar.dav.owner_email",
+    domain: "calendar",
+    sql: "SELECT u.email FROM users u JOIN mailboxes m ON m.user_id = u.id WHERE m.id = $1 AND m.user_id = $2",
+    params: &[Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::named("email", Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const DAV_PRIMARY_MAILBOX: SqlContract = SqlContract {
+    id: "calendar.dav.primary_mailbox",
+    domain: "calendar",
+    sql: "SELECT id FROM mailboxes WHERE user_id = $1 ORDER BY is_primary DESC, id ASC LIMIT 1",
+    params: &[Type::INT8],
+    columns: &[ColumnSpec::named("id", Type::INT8)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const CALDAV_CREATE_CALENDAR: SqlContract = SqlContract {
+    id: "calendar.dav.create_calendar",
+    domain: "calendar",
+    sql: "SELECT caldav_create_calendar($1, $2, $3, $4, $5)",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::INT8)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const SQL_CONTRACTS: &[SqlContract] = &[
     FLAG,
     ENTITLED_APP,
@@ -865,4 +915,8 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     CARDDAV_GAL_RECORD,
     CARDDAV_GAL_SYNC,
     CARDDAV_PRIMARY_MAILBOX,
+    DAV_EVENT_ATTENDEES,
+    DAV_OWNER_EMAIL,
+    DAV_PRIMARY_MAILBOX,
+    CALDAV_CREATE_CALENDAR,
 ];

@@ -5,7 +5,7 @@ import unittest
 
 class SliceMap(unittest.TestCase):
     def test_every_f04_route_has_exactly_one_owner(self):
-        inventory = Path(__file__).resolve().parents[3] / 'bins/gateway/route-inventory.json'
+        inventory = Path(__file__).resolve().parents[3] / 'bins/setjoind/route-inventory.json'
         routes = [r for r in json.loads(inventory.read_text())['routes'] if r['family'] == 'F04']
         counts = {'ediscovery': 0, 'retention-audit': 0, 'chat-compliance': 0}
         keys = set()

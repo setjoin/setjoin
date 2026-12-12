@@ -4,7 +4,7 @@ import json,re
 from pathlib import Path
 root=Path(__file__).resolve().parents[4]
 corpus=Path(__file__).resolve().parent
-inventory=root/'server/bins/gateway/route-inventory.json'
+inventory=root/'server/bins/setjoind/route-inventory.json'
 catalog=root/'server/tests/conformance/route-catalog.json'
 inv=json.loads(inventory.read_text());cat=json.loads(catalog.read_text())
 qualified={('GET','/auth/push/vapid-key'):('vapid',False),('POST','/auth/mfa/reauth'):('reauth',True),('POST','/auth/mfa/possession/totp'):('possession-totp',True),('POST','/auth/backup-codes/generate'):('backup-generate',True),('POST','/auth/backup-codes/verify'):('backup-verify',True),('POST','/auth/push/verify'):('push-verify',False),('POST','/auth/push/status'):('push-status',True),('POST','/auth/mfa/approve'):('push-approve',True),('POST','/auth/mfa/push/send'):('push-send',True),('POST','/auth/forgot-password/begin'):('recovery-begin',True),('POST','/auth/forgot-password/verify'):('recovery-verify',True),('POST','/auth/mfa/possession/webauthn/begin'):('possession-webauthn-begin',True),('POST','/auth/mfa/possession/webauthn/finish'):('possession-webauthn-finish',True),('*','/auth/push/'):('push-subtree',False),('*','/auth/backup-codes/'):('backup-subtree',False)}

@@ -328,7 +328,7 @@ if [ "${E2E_SKIP_RUST_BUILD:-0}" = "1" ] && \
    { [ "${E2E_MANAGED_OFFICE:-0}" != "1" ] || [ -x "$RUST_BIN_DIR/setjoin-updater" ]; }; then
     echo "[e2e] Using prebuilt Rust binaries from $RUST_BIN_DIR"
 else
-    RUST_PKGS=(-p setjoin-auth -p setjoin-gateway -p setjoin-mailctl)
+    RUST_PKGS=(-p setjoin-auth -p setjoind -p setjoin-mailctl)
     if [ "${E2E_MANAGED_OFFICE:-0}" = "1" ]; then
         command -v docker >/dev/null 2>&1 || { echo "ERROR: E2E_MANAGED_OFFICE=1 requires Docker"; exit 1; }
         RUST_PKGS+=(-p setjoin-updater)

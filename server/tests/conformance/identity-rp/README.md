@@ -23,8 +23,8 @@ upstreams unset, and `--test-threads=1`:
 
 ```sh
 cargo test --locked --manifest-path server/Cargo.toml -p setjoin-auth \
-  --test rp_oracle --test rp_faults --test rp_secrets --test rp_swap \
-  -- --nocapture --test-threads=1
+  --test suite_serial_auth_3 --test suite_misc \
+  -- rp_oracle:: rp_faults:: rp_secrets:: rp_swap:: --nocapture --test-threads=1
 ```
 
 `catalog.py` qualifies the original wire inputs into eight auth/gateway command

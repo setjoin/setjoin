@@ -5,7 +5,7 @@ cd ~/setjoin
 git pull origin main
 
 echo "=== BUILD ==="
-(cd server && cargo build --locked -p setjoin-auth -p setjoin-gateway -p setjoin-mailctl)
+(cd server && cargo build --locked -p setjoin-auth -p setjoind -p setjoin-mailctl)
 rust_target="${CARGO_TARGET_DIR:-server/target}"
 cp -f "$rust_target/debug/setjoin-auth" /tmp/authd && echo "auth: OK"
 cp -f "$rust_target/debug/setjoin-server" /tmp/gwd && echo "gw: OK"

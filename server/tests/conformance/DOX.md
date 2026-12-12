@@ -4,6 +4,13 @@ F21 SAML SP HTTP/binding, shared-link/COMMIT and worker seams (#341): [identity-
 
 The recorded-oracle contract remains in `../../DOX.md`. Fixture identities have
 separate user/mailbox IDs and belong only to their disposable database.
+Domain tests obtain a request `TxFactory` from `harness::request_tx`. The host
+provides verified authority in production. Both paths recheck access through authz.
+
+`route-catalog.json` tracks HTTP implementation paths in the Calendar,
+Mail Security and Platform domains alongside their gateway adapters.
+Keep coverage paths current when a handler moves. Replays still exercise
+the gateway process with its configured credentials and worker adapters.
 
 `scripts/guards/check-conformance-future-dates.sh` scans these fixtures and
 `server/{bins,crates}/*/tests` from today through the same calendar day in ten
@@ -23,7 +30,7 @@ A `DELETE` followed by `BEGIN` in the same simple-query message belongs to that
 transaction, so putting semicolons between them does not release partition locks.
 Do not combine these calls. Do not suspend FK triggers for identity cleanup.
 
-Verification: `setjoin-gateway --test set_seen_db` exercises cleanup after both
+Verification: `cargo test -p setjoind --test suite_misc -- set_seen_db::` exercises cleanup after both
 actual COMMIT-loss outcomes. The full Rust lane must leave the assigned database
 empty for mailctl's bootstrap oracle. Shared cluster lock settings stay unchanged.
 
@@ -74,7 +81,7 @@ SMTP inbound socket/storage and signed webhook recording (#348): [protocol contr
 
 F21 login/key-custody recordings (#112): [identity-login](identity-login/README.md).
 
-F21 token/chain and native Drive issuance (#333): `identity-token/` (front-door `setjoin-auth --test token_oracle`).
+F21 token/chain and native Drive issuance (#333): `identity-token/` (front-door `cargo test -p setjoin-auth --test suite_serial_auth_1 token_oracle::`).
 The #333 [token oracle contract](identity-token/README.md) also covers direct
 chain LISTEN/reconnect admission, SIGHUP boot-mount stability and native Drive
 interchange. Worker recording uses a test overlay; shipped Go stays frozen.
@@ -83,7 +90,7 @@ F21 established-session/refresh HTTP and revocation effects (#332): [oracle](ide
 F21 directory connector slice A (#337): [census and replay](identity-login/README.md#directory-connector-slice-a-337).
 F21 device trust accept side (#341) routes policy and check-in to `rust-auth`.
 The [identity-device corpus](identity-device/README.md) has 17 policy and 32
-check-in observations (`setjoin-auth --test device_oracle`). Event insert
+check-in observations (`cargo test -p setjoin-auth --test suite_auth_catalog device_oracle::`). Event insert
 failure and replay refusal are covered by `--test device_faults`.
 
 TLS/ALPN session recordings, Go-compatible tickets and reviewed ACME P-256 divergence (#413): [tlsfront](tlsfront/README.md).
@@ -135,7 +142,10 @@ F06 spam trainer whole-model and seed/tick recordings (#451): [spam-trainer](spa
 F08 recovery administration, signed airgap files and SSH deployment (#455):
 [Platform qualification contract](../../crates/domains/platform/DOX.md#recovery-administration-455).
 `platform/goldens` holds immutable HTTP/effect/SSH observations; `platform/security`
-holds the reviewed #512 device-scope expectations, and `platform/ssh` holds the RSA test-key pair. The individually selectable floor target is `platform_qualification`.
+holds the reviewed #512 device-scope expectations, and `platform/ssh` holds the RSA test-key pair. The `platform_qualification::`
+and `platform_recovery_admin::` groups in `--test suite_serial_platform`
+share recovery acceptance checks for both message snapshots, including the
+new reply and submission columns.
 F08 storage HTTP and seed-plus-one-run oracle (#459): [storage contract](../../crates/domains/platform/storage.DOX.md).
 
 F21 mailserver-only self-service HTTP/effect recordings (#494): [oracle contract](identity-self-service/README.md).

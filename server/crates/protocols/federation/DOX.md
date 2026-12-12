@@ -169,9 +169,7 @@ notification outage, and verifies dormant TLS admission plus logged retries.
 `GO_WORKERS_OFF=federation-residue-reap`, and requires a database credential.
 Run all protocol targets with supplied DSNs and `REQUIRE_DB=1`:
 `cargo test --locked -p setjoin-federation -- --test-threads=1`.
-Gateway activation: `cargo test --locked -p setjoin-gateway --test
-federation_activation -- --test-threads=1`; Chat regression: `--test
-chat_channels_recorded typing -- --test-threads=1`.
+Gateway activation: `cargo test --locked -p setjoind --test suite_misc -- federation_activation:: --test-threads=1`; Chat regression: `cargo test --locked -p setjoind --test suite_chat chat_channels_recorded::typing -- --test-threads=1`.
 
 On the root/systemd test host, `python3 scripts/deploy/test-federation-systemd.py
 <gateway>` exercises native TLS/recorded delivery through a real named systemd

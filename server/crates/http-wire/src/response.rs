@@ -115,6 +115,30 @@ pub fn json_response<E: Send + Sync + 'static>(
     )
 }
 
+/// Preserve the transfer header for handlers whose response is inspected
+/// before Hyper writes the body. HEAD never advertises chunked transfer.
+pub fn chunked_json_response(
+    body: String,
+    status: u16,
+    head: bool,
+    scheme: &str,
+    id: &str,
+) -> Response<Body> {
+    let chunked = body.len() > 2048 && !head;
+    let mut response = json_response(
+        body,
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        scheme,
+        id,
+    );
+    if chunked {
+        response
+            .headers_mut()
+            .insert("transfer-encoding", HeaderValue::from_static("chunked"));
+    }
+    response
+}
+
 /// Frame an already encoded Problem, including JMAP's distinct projection.
 pub fn problem_response<E: Send + Sync + 'static>(
     body: String,
@@ -136,17 +160,20 @@ pub fn problem_response<E: Send + Sync + 'static>(
     response
 }
 
+/// Empty response without a media type, keeping the endpoint's own status.
+pub fn empty_response<E: Send + Sync + 'static>(
+    status: StatusCode,
+    scheme: &str,
+    request_id: &str,
+) -> Response<BoxBody<Bytes, E>> {
+    build(String::new(), status, None, scheme, request_id)
+}
+
 pub fn no_content<E: Send + Sync + 'static>(
     scheme: &str,
     request_id: &str,
 ) -> Response<BoxBody<Bytes, E>> {
-    build(
-        String::new(),
-        StatusCode::NO_CONTENT,
-        None,
-        scheme,
-        request_id,
-    )
+    empty_response(StatusCode::NO_CONTENT, scheme, request_id)
 }
 
 pub fn plain_response<E: Send + Sync + 'static>(
@@ -162,4 +189,182 @@ pub fn plain_response<E: Send + Sync + 'static>(
         scheme,
         request_id,
     )
+}
+
+use crate::problem::Problem;
+/// The streaming request/response body shared by the gateway and domain adapters.
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+pub type Body = BoxBody<Bytes, BoxError>;
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// Transport metadata supplied by the front door. It confers no authority.
+#[derive(Clone, Copy, Debug)]
+pub struct RequestContext<'a> {
+    pub scheme: &'a str,
+    pub client_ip: std::net::IpAddr,
+}
+
+pub fn random_operation() -> Option<[u8; 16]> {
+    let mut operation = [0; 16];
+    getrandom::getrandom(&mut operation).ok()?;
+    Some(operation)
+}
+
+pub fn render_problem<E: Send + Sync + 'static>(
+    problem: &Problem<'_>,
+    language: Option<&str>,
+    scheme: &str,
+    request_id: &str,
+) -> Response<BoxBody<Bytes, E>> {
+    let status = StatusCode::from_u16(problem.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    problem_response(problem.body(), status, language, scheme, request_id)
+}
+
+/// Go's `httputil.WriteProblemStatus`: minimal problem, empty instance, no language.
+pub fn bare_problem<E>(
+    status: u16,
+    detail: &str,
+    scheme: &str,
+    request_id: &str,
+) -> Response<BoxBody<Bytes, E>>
+where
+    E: Send + Sync + 'static,
+{
+    render_problem(&Problem::new(status, detail), None, scheme, request_id)
+}
+
+/// Go's `httputil.WriteProblem` with an `instance` and `content-language`.
+pub fn instance_problem<E>(
+    status: u16,
+    detail: &str,
+    instance: &str,
+    language: Option<&str>,
+    scheme: &str,
+    request_id: &str,
+) -> Response<BoxBody<Bytes, E>>
+where
+    E: Send + Sync + 'static,
+{
+    render_problem(
+        &Problem::new(status, detail).instance(instance),
+        language,
+        scheme,
+        request_id,
+    )
+}
+
+/// Go's `reducererr.WriteClassified` problem response.
+#[allow(clippy::too_many_arguments)]
+pub fn reducer_problem<E>(
+    status: u16,
+    code: &str,
+    detail: &str,
+    remediation: &str,
+    instance: &str,
+    language: Option<&str>,
+    scheme: &str,
+    request_id: &str,
+) -> Response<BoxBody<Bytes, E>>
+where
+    E: Send + Sync + 'static,
+{
+    let kind = format!(
+        "https://setjoin.com/problems/reducer/{}",
+        code.to_ascii_lowercase()
+    );
+    render_problem(
+        &Problem::new(status, detail)
+            .kind(&kind)
+            .instance(instance)
+            .remediation(remediation)
+            .code(code)
+            .retryable(false),
+        language,
+        scheme,
+        request_id,
+    )
+}
+
+/// Go's `http.Error` style `text/plain; charset=utf-8` response (`format!("{detail}\n")`).
+pub fn plain_line<E>(
+    status: u16,
+    detail: &str,
+    scheme: &str,
+    request_id: &str,
+) -> Response<BoxBody<Bytes, E>>
+where
+    E: Send + Sync + 'static,
+{
+    plain_response(
+        format!("{detail}\n"),
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        scheme,
+        request_id,
+    )
+}
+
+/// Extract a valid BCP-47 tag from `Accept-Language`, defaulting to `"en"`.
+pub fn accept_language(headers: &HeaderMap) -> String {
+    let tag = headers
+        .get("accept-language")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty())
+        .map(|v| v.split([',', ';']).next().unwrap_or("").trim().to_owned());
+    let ok = |t: &str| {
+        let mut parts = t.split('-');
+        let first = parts.next().unwrap_or("");
+        (1..=8).contains(&first.len())
+            && first.bytes().all(|b| b.is_ascii_alphabetic())
+            && parts
+                .all(|p| (1..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric()))
+    };
+    match tag {
+        Some(t) if ok(&t) => t,
+        _ => "en".into(),
+    }
+}
+
+/// 503 Problem response with `x-operation-id` for `CommandOutcome::Unknown`.
+pub fn unknown_outcome<E>(
+    operation_hex: &str,
+    scheme: &str,
+    request_id: &str,
+) -> Response<BoxBody<Bytes, E>>
+where
+    E: Send + Sync + 'static,
+{
+    unknown_problem(
+        "operation outcome unknown",
+        operation_hex,
+        scheme,
+        request_id,
+    )
+}
+
+/// Office and curated-app clients use the original commit-specific wording.
+pub fn unknown_commit<E>(
+    operation_hex: &str,
+    scheme: &str,
+    request_id: &str,
+) -> Response<BoxBody<Bytes, E>>
+where
+    E: Send + Sync + 'static,
+{
+    unknown_problem("commit outcome unknown", operation_hex, scheme, request_id)
+}
+
+fn unknown_problem<E>(
+    detail: &'static str,
+    operation_hex: &str,
+    scheme: &str,
+    request_id: &str,
+) -> Response<BoxBody<Bytes, E>>
+where
+    E: Send + Sync + 'static,
+{
+    let mut response = bare_problem(503, detail, scheme, request_id);
+    if let Ok(value) = HeaderValue::from_str(operation_hex) {
+        response.headers_mut().insert("x-operation-id", value);
+    }
+    response
 }

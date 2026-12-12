@@ -84,6 +84,7 @@ DECLARE
   v_actions JSONB;
   v_action  JSONB;
   v_type    TEXT;
+  v_was_inbox BOOLEAN;
 BEGIN
   PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR KEY SHARE;
 
@@ -105,6 +106,9 @@ BEGIN
       USING ERRCODE = 'BZ042', HINT = '{"type":"notFound"}';
   END IF;
 
+  -- One user gesture can pass through several locations. Observe the
+  -- persisted endpoints under the mailbox lock, never the individual moves.
+  v_was_inbox := public.rule_message_in_inbox(p_mailbox_id, p_message_id, p_received_at);
   FOR v_action IN SELECT * FROM jsonb_array_elements(v_actions) LOOP
     v_type := v_action->>'type';
     -- Re-enforce the allowlist at apply time. A row that predates the set-time
@@ -116,6 +120,10 @@ BEGIN
     -- p_rule_id is NULL: only add_header reads it, and add_header is not allowed.
     PERFORM apply_action(p_message_id, p_received_at, p_mailbox_id, v_action, NULL);
   END LOOP;
+
+  IF NOT v_was_inbox AND public.rule_message_in_inbox(p_mailbox_id, p_message_id, p_received_at) THEN
+    PERFORM public.rule_rescue(p_mailbox_id, p_message_id, p_received_at, 'inbox');
+  END IF;
 
   -- apply_action already pushes per-action via notify_state_change; a final
   -- precise bump guarantees a state change even for a macro whose actions

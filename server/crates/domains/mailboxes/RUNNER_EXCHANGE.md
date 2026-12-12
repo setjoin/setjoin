@@ -41,7 +41,7 @@ modified UTF-7, folder tags incl. the i18n table) over a small protocol client; 
   `orchestrate(complete)` errors. Each active job holds a dedicated session advisory
   lock (`migration-job:<id>`) so `migration_recover_stuck()` on a peer process skips
   live jobs and only fails genuinely orphaned rows.
-- Oracle: `bins/gateway/tests/migration_runner{.rs,_oracle/}` with the scripted source
+- Oracle: `bins/setjoind/tests/migration_runner{.rs,_oracle/}` with the scripted source
   `tests/common/fake_imap.rs` and the fake S3 of `drive_workers_oracle`. Record mode needs
   `172.17.0.1 gofree-mbox6-imap.test` in `/etc/hosts` (Go refuses loopback and wants a named private
   host); replay dials the fake directly through `Dialer::custom`, so it needs no hosts entry.
@@ -54,7 +54,7 @@ project list and run list use the worker credential, as Go's administrator
 handler does. Live `exchange.assessment.read` grants precede reads; the registry
 is installation-wide, project/run lists apply the live admin domain scope in
 SQL. Go ignores unused query parameters and lists foreign project runs as `[]`.
-The HTTP oracle (`bins/gateway/tests/exchange{.rs,_oracle/}`) records frozen Go
+The HTTP oracle (`bins/setjoind/tests/exchange{.rs,_oracle/}`) records frozen Go
 through the front door, then replays with no Go upstream, comparing response
 bytes/headers, committed rows, audit and both Exchange notification channels.
 Per-route status mutants alter the actual response. `exchange_startup` exercises

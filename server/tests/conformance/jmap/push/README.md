@@ -3,14 +3,14 @@
 Recorder rules (skipped cases, presets, client IP): `server/DOX.md#frozen-go-recording-workflow`.
 
 The seam is the real front door, including WebSocket handshakes and live frames.
-`bins/gateway/tests/jmap_push_recorded.rs` records immutable frozen-Go sessions;
+`bins/setjoind/tests/jmap_push_recorded.rs` records immutable frozen-Go sessions;
 ordinary replay has no Go upstream. The test signer/JWKS are public fixtures.
 Each case owns fresh, divergent user/mailbox IDs in the assigned disposable DB.
 
 Run with the owner/direct/application DSNs and `REQUIRE_DB=1`:
 
 ```sh
-cargo test --locked -p setjoin-gateway --test jmap_push_recorded -- --test-threads=1
+cargo test --locked -p setjoind --test suite_jmap_family -- jmap_push_recorded:: --test-threads=1
 ```
 
 Recording additionally sets `GOFREE_RECORD_GO_BINARY`, `GOFREE_GO_SOURCE` and

@@ -21,506 +21,6 @@
       "expect": 1,
       "panic": 0
     },
-    "server/bins/gateway/src/admin_access_reviews.rs": {
-      "unwrap": 0,
-      "expect": 4,
-      "panic": 0
-    },
-    "server/bins/gateway/src/admin_identity.rs": {
-      "unwrap": 0,
-      "expect": 4,
-      "panic": 0
-    },
-    "server/bins/gateway/src/admin_identity/roles.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/admin_identity_v2.rs": {
-      "unwrap": 0,
-      "expect": 14,
-      "panic": 0
-    },
-    "server/bins/gateway/src/admin_identity_v2/transitions.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/admin_identity_v2_upgrade.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/admin_job_workers.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/admin_org_policies.rs": {
-      "unwrap": 0,
-      "expect": 4,
-      "panic": 0
-    },
-    "server/bins/gateway/src/admin_scope_sets.rs": {
-      "unwrap": 0,
-      "expect": 4,
-      "panic": 0
-    },
-    "server/bins/gateway/src/admin_sod.rs": {
-      "unwrap": 0,
-      "expect": 3,
-      "panic": 0
-    },
-    "server/bins/gateway/src/admin_users_lifecycle.rs": {
-      "unwrap": 0,
-      "expect": 6,
-      "panic": 0
-    },
-    "server/bins/gateway/src/approvals.rs": {
-      "unwrap": 0,
-      "expect": 24,
-      "panic": 0
-    },
-    "server/bins/gateway/src/blobs.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/caldav.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/caldav/timezone.rs": {
-      "unwrap": 0,
-      "expect": 6,
-      "panic": 0
-    },
-    "server/bins/gateway/src/caldav/write.rs": {
-      "unwrap": 0,
-      "expect": 3,
-      "panic": 0
-    },
-    "server/bins/gateway/src/calendar.rs": {
-      "unwrap": 0,
-      "expect": 8,
-      "panic": 0
-    },
-    "server/bins/gateway/src/carddav/write.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/catchall.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/chat.rs": {
-      "unwrap": 0,
-      "expect": 4,
-      "panic": 0
-    },
-    "server/bins/gateway/src/chat_b.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/chat_channels.rs": {
-      "unwrap": 0,
-      "expect": 6,
-      "panic": 0
-    },
-    "server/bins/gateway/src/chat_compliance.rs": {
-      "unwrap": 0,
-      "expect": 6,
-      "panic": 0
-    },
-    "server/bins/gateway/src/chat_unfurl.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/compliance.rs": {
-      "unwrap": 0,
-      "expect": 4,
-      "panic": 0
-    },
-    "server/bins/gateway/src/conditional_access.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/conditional_access_more.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/configuration/mod.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/configuration/runtime.rs": {
-      "unwrap": 0,
-      "expect": 4,
-      "panic": 0
-    },
-    "server/bins/gateway/src/contacts.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/devices.rs": {
-      "unwrap": 0,
-      "expect": 3,
-      "panic": 0
-    },
-    "server/bins/gateway/src/directory_sync.rs": {
-      "unwrap": 0,
-      "expect": 3,
-      "panic": 0
-    },
-    "server/bins/gateway/src/discovery.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/dmarc_report.rs": {
-      "unwrap": 0,
-      "expect": 3,
-      "panic": 0
-    },
-    "server/bins/gateway/src/drive.rs": {
-      "unwrap": 0,
-      "expect": 4,
-      "panic": 0
-    },
-    "server/bins/gateway/src/drive/acl.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/drive/b.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/drive/content.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/drive_core.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/exchange.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/exchange_input.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/guest_allowlist.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/guests_input.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/health_alerts.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/jmap/family/args.rs": {
-      "unwrap": 0,
-      "expect": 0,
-      "panic": 1
-    },
-    "server/bins/gateway/src/jmap/family/mod.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/jmap/family/seam/call.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/jmap/family/seam/literals.rs": {
-      "unwrap": 0,
-      "expect": 3,
-      "panic": 0
-    },
-    "server/bins/gateway/src/jmap/hub.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/jmap/mod.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/jmap/push.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/jmap/reply.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/jmap/submission_actions.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/jmap/ws_request.rs": {
-      "unwrap": 0,
-      "expect": 9,
-      "panic": 0
-    },
-    "server/bins/gateway/src/lib.rs": {
-      "unwrap": 0,
-      "expect": 6,
-      "panic": 0
-    },
-    "server/bins/gateway/src/link_protect.rs": {
-      "unwrap": 0,
-      "expect": 4,
-      "panic": 0
-    },
-    "server/bins/gateway/src/mail_security.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/mail_security_dlp.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/mail_security_spam.rs": {
-      "unwrap": 0,
-      "expect": 5,
-      "panic": 0
-    },
-    "server/bins/gateway/src/mail_security_threat.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/mail_security_tls.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/mail_security_trace.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/mailbox_io.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/mailboxes.rs": {
-      "unwrap": 0,
-      "expect": 4,
-      "panic": 0
-    },
-    "server/bins/gateway/src/meet.rs": {
-      "unwrap": 0,
-      "expect": 5,
-      "panic": 0
-    },
-    "server/bins/gateway/src/meet_b.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/meet_c.rs": {
-      "unwrap": 0,
-      "expect": 3,
-      "panic": 0
-    },
-    "server/bins/gateway/src/meet_livekit.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/metrics.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/migration.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/migration_runner/imap.rs": {
-      "unwrap": 0,
-      "expect": 4,
-      "panic": 0
-    },
-    "server/bins/gateway/src/migration_runner/mod.rs": {
-      "unwrap": 0,
-      "expect": 6,
-      "panic": 0
-    },
-    "server/bins/gateway/src/office_provider.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/offline.rs": {
-      "unwrap": 0,
-      "expect": 8,
-      "panic": 0
-    },
-    "server/bins/gateway/src/platform.rs": {
-      "unwrap": 0,
-      "expect": 6,
-      "panic": 0
-    },
-    "server/bins/gateway/src/platform_airgap.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/platform_jobs.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/platform_recovery_admin.rs": {
-      "unwrap": 0,
-      "expect": 5,
-      "panic": 0
-    },
-    "server/bins/gateway/src/platform_storage.rs": {
-      "unwrap": 0,
-      "expect": 7,
-      "panic": 0
-    },
-    "server/bins/gateway/src/platform_terms.rs": {
-      "unwrap": 0,
-      "expect": 3,
-      "panic": 0
-    },
-    "server/bins/gateway/src/platform_updates.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/platform_upgrades.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/platform_webhooks.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/recovery.rs": {
-      "unwrap": 0,
-      "expect": 10,
-      "panic": 0
-    },
-    "server/bins/gateway/src/recovery_begin.rs": {
-      "unwrap": 0,
-      "expect": 3,
-      "panic": 0
-    },
-    "server/bins/gateway/src/recovery_finalize.rs": {
-      "unwrap": 0,
-      "expect": 3,
-      "panic": 0
-    },
-    "server/bins/gateway/src/recovery_worker.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/runtime/routes.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/runtime/workers.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/scim.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/secevents.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/smtp_runtime.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/spam_trainer.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/subscription_sync.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/surface.rs": {
-      "unwrap": 0,
-      "expect": 3,
-      "panic": 0
-    },
-    "server/bins/gateway/src/telemetry.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/tls_rpt.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/user_risk_worker.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/user_settings.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/webhook.rs": {
-      "unwrap": 0,
-      "expect": 11,
-      "panic": 0
-    },
     "server/bins/mailctl/src/backup.rs": {
       "unwrap": 1,
       "expect": 0,
@@ -601,7 +101,17 @@
       "expect": 0,
       "panic": 0
     },
-    "server/bins/setjoind/src/lib.rs": {
+    "server/bins/setjoind/src/router.rs": {
+      "unwrap": 0,
+      "expect": 6,
+      "panic": 0
+    },
+    "server/bins/setjoind/src/runtime/routes.rs": {
+      "unwrap": 0,
+      "expect": 1,
+      "panic": 0
+    },
+    "server/bins/setjoind/src/smtp_runtime.rs": {
       "unwrap": 0,
       "expect": 1,
       "panic": 0
@@ -651,6 +161,121 @@
       "expect": 0,
       "panic": 0
     },
+    "server/crates/admin-adapters/src/admin_access_reviews.rs": {
+      "unwrap": 0,
+      "expect": 4,
+      "panic": 0
+    },
+    "server/crates/admin-adapters/src/admin_identity.rs": {
+      "unwrap": 0,
+      "expect": 4,
+      "panic": 0
+    },
+    "server/crates/admin-adapters/src/admin_identity/roles.rs": {
+      "unwrap": 0,
+      "expect": 2,
+      "panic": 0
+    },
+    "server/crates/admin-adapters/src/admin_identity_v2.rs": {
+      "unwrap": 0,
+      "expect": 14,
+      "panic": 0
+    },
+    "server/crates/admin-adapters/src/admin_identity_v2/transitions.rs": {
+      "unwrap": 0,
+      "expect": 1,
+      "panic": 0
+    },
+    "server/crates/admin-adapters/src/admin_identity_v2_upgrade.rs": {
+      "unwrap": 0,
+      "expect": 2,
+      "panic": 0
+    },
+    "server/crates/admin-adapters/src/admin_org_policies.rs": {
+      "unwrap": 0,
+      "expect": 4,
+      "panic": 0
+    },
+    "server/crates/admin-adapters/src/admin_scope_sets.rs": {
+      "unwrap": 0,
+      "expect": 4,
+      "panic": 0
+    },
+    "server/crates/admin-adapters/src/admin_sod.rs": {
+      "unwrap": 0,
+      "expect": 3,
+      "panic": 0
+    },
+    "server/crates/admin-adapters/src/admin_users_lifecycle.rs": {
+      "unwrap": 0,
+      "expect": 6,
+      "panic": 0
+    },
+    "server/crates/admin-adapters/src/approvals.rs": {
+      "unwrap": 0,
+      "expect": 24,
+      "panic": 0
+    },
+    "server/crates/admin-adapters/src/conditional_access.rs": {
+      "unwrap": 0,
+      "expect": 2,
+      "panic": 0
+    },
+    "server/crates/admin-adapters/src/conditional_access_more.rs": {
+      "unwrap": 0,
+      "expect": 1,
+      "panic": 0
+    },
+    "server/crates/admin-adapters/src/devices.rs": {
+      "unwrap": 0,
+      "expect": 3,
+      "panic": 0
+    },
+    "server/crates/admin-adapters/src/directory_sync.rs": {
+      "unwrap": 0,
+      "expect": 3,
+      "panic": 0
+    },
+    "server/crates/admin-adapters/src/mailbox_io.rs": {
+      "unwrap": 0,
+      "expect": 2,
+      "panic": 0
+    },
+    "server/crates/admin-adapters/src/migration.rs": {
+      "unwrap": 0,
+      "expect": 2,
+      "panic": 0
+    },
+    "server/crates/admin-adapters/src/migration_runner/imap.rs": {
+      "unwrap": 0,
+      "expect": 4,
+      "panic": 0
+    },
+    "server/crates/admin-adapters/src/migration_runner/mod.rs": {
+      "unwrap": 0,
+      "expect": 6,
+      "panic": 0
+    },
+    "server/crates/admin-adapters/src/offline.rs": {
+      "unwrap": 0,
+      "expect": 8,
+      "panic": 0
+    },
+    "server/crates/admin-adapters/src/platform_recovery_admin.rs": {
+      "unwrap": 0,
+      "expect": 1,
+      "panic": 0
+    },
+    "server/crates/admin-adapters/src/scim.rs": {
+      "unwrap": 0,
+      "expect": 2,
+      "panic": 0
+    },
+    "server/crates/admin-adapters/src/user_settings.rs": {
+      "unwrap": 0,
+      "expect": 2,
+      "panic": 0
+    },
     "server/crates/authz/src/dpop.rs": {
       "unwrap": 0,
       "expect": 2,
@@ -689,6 +314,11 @@
     "server/crates/authz/src/signing_keys.rs": {
       "unwrap": 2,
       "expect": 0,
+      "panic": 0
+    },
+    "server/crates/authz/src/ssrf.rs": {
+      "unwrap": 0,
+      "expect": 1,
       "panic": 0
     },
     "server/crates/authz/src/token.rs": {
@@ -871,6 +501,56 @@
       "expect": 5,
       "panic": 0
     },
+    "server/crates/domains/jmap/src/http/family/args.rs": {
+      "unwrap": 0,
+      "expect": 0,
+      "panic": 1
+    },
+    "server/crates/domains/jmap/src/http/family/mod.rs": {
+      "unwrap": 0,
+      "expect": 2,
+      "panic": 0
+    },
+    "server/crates/domains/jmap/src/http/family/seam/call.rs": {
+      "unwrap": 0,
+      "expect": 1,
+      "panic": 0
+    },
+    "server/crates/domains/jmap/src/http/family/seam/literals.rs": {
+      "unwrap": 0,
+      "expect": 3,
+      "panic": 0
+    },
+    "server/crates/domains/jmap/src/http/hub.rs": {
+      "unwrap": 0,
+      "expect": 1,
+      "panic": 0
+    },
+    "server/crates/domains/jmap/src/http/mod.rs": {
+      "unwrap": 0,
+      "expect": 1,
+      "panic": 0
+    },
+    "server/crates/domains/jmap/src/http/push.rs": {
+      "unwrap": 0,
+      "expect": 1,
+      "panic": 0
+    },
+    "server/crates/domains/jmap/src/http/reply.rs": {
+      "unwrap": 0,
+      "expect": 2,
+      "panic": 0
+    },
+    "server/crates/domains/jmap/src/http/submission_actions.rs": {
+      "unwrap": 0,
+      "expect": 1,
+      "panic": 0
+    },
+    "server/crates/domains/jmap/src/http/ws_request.rs": {
+      "unwrap": 0,
+      "expect": 9,
+      "panic": 0
+    },
     "server/crates/domains/jmap/src/session.rs": {
       "unwrap": 1,
       "expect": 0,
@@ -899,6 +579,11 @@
     "server/crates/domains/mailboxes/src/ziparchive.rs": {
       "unwrap": 0,
       "expect": 2,
+      "panic": 0
+    },
+    "server/crates/domains/meet/src/livekit.rs": {
+      "unwrap": 0,
+      "expect": 1,
       "panic": 0
     },
     "server/crates/domains/platform/src/airgap.rs": {
@@ -947,6 +632,121 @@
       "panic": 0
     },
     "server/crates/domains/user-settings/src/lib.rs": {
+      "unwrap": 0,
+      "expect": 3,
+      "panic": 0
+    },
+    "server/crates/http-adapters/src/calendar.rs": {
+      "unwrap": 0,
+      "expect": 1,
+      "panic": 0
+    },
+    "server/crates/http-adapters/src/catchall.rs": {
+      "unwrap": 0,
+      "expect": 2,
+      "panic": 0
+    },
+    "server/crates/http-adapters/src/chat.rs": {
+      "unwrap": 0,
+      "expect": 4,
+      "panic": 0
+    },
+    "server/crates/http-adapters/src/chat_b.rs": {
+      "unwrap": 0,
+      "expect": 2,
+      "panic": 0
+    },
+    "server/crates/http-adapters/src/chat_channels.rs": {
+      "unwrap": 0,
+      "expect": 6,
+      "panic": 0
+    },
+    "server/crates/http-adapters/src/chat_compliance.rs": {
+      "unwrap": 0,
+      "expect": 6,
+      "panic": 0
+    },
+    "server/crates/http-adapters/src/chat_unfurl.rs": {
+      "unwrap": 0,
+      "expect": 2,
+      "panic": 0
+    },
+    "server/crates/http-adapters/src/compliance.rs": {
+      "unwrap": 0,
+      "expect": 4,
+      "panic": 0
+    },
+    "server/crates/http-adapters/src/configuration/runtime.rs": {
+      "unwrap": 0,
+      "expect": 4,
+      "panic": 0
+    },
+    "server/crates/http-adapters/src/drive.rs": {
+      "unwrap": 0,
+      "expect": 4,
+      "panic": 0
+    },
+    "server/crates/http-adapters/src/drive/acl.rs": {
+      "unwrap": 0,
+      "expect": 1,
+      "panic": 0
+    },
+    "server/crates/http-adapters/src/drive/b.rs": {
+      "unwrap": 0,
+      "expect": 1,
+      "panic": 0
+    },
+    "server/crates/http-adapters/src/drive/content.rs": {
+      "unwrap": 0,
+      "expect": 1,
+      "panic": 0
+    },
+    "server/crates/http-adapters/src/drive_core.rs": {
+      "unwrap": 0,
+      "expect": 1,
+      "panic": 0
+    },
+    "server/crates/http-adapters/src/exchange.rs": {
+      "unwrap": 0,
+      "expect": 1,
+      "panic": 0
+    },
+    "server/crates/http-adapters/src/exchange_input.rs": {
+      "unwrap": 0,
+      "expect": 2,
+      "panic": 0
+    },
+    "server/crates/http-adapters/src/guest_allowlist.rs": {
+      "unwrap": 0,
+      "expect": 1,
+      "panic": 0
+    },
+    "server/crates/http-adapters/src/guests_input.rs": {
+      "unwrap": 0,
+      "expect": 1,
+      "panic": 0
+    },
+    "server/crates/http-adapters/src/mailboxes.rs": {
+      "unwrap": 0,
+      "expect": 2,
+      "panic": 0
+    },
+    "server/crates/http-adapters/src/metrics.rs": {
+      "unwrap": 0,
+      "expect": 1,
+      "panic": 0
+    },
+    "server/crates/http-adapters/src/office_provider.rs": {
+      "unwrap": 0,
+      "expect": 1,
+      "panic": 0
+    },
+    "server/crates/http-adapters/src/subscription_sync.rs": {
+      "unwrap": 0,
+      "expect": 2,
+      "panic": 0
+    },
+    "server/crates/http-adapters/src/surface.rs": {
       "unwrap": 0,
       "expect": 3,
       "panic": 0
@@ -1044,6 +844,26 @@
     "server/crates/threat/src/gate.rs": {
       "unwrap": 4,
       "expect": 0,
+      "panic": 0
+    },
+    "server/crates/worker-adapters/src/admin_job_workers.rs": {
+      "unwrap": 0,
+      "expect": 2,
+      "panic": 0
+    },
+    "server/crates/worker-adapters/src/tls_rpt.rs": {
+      "unwrap": 0,
+      "expect": 1,
+      "panic": 0
+    },
+    "server/crates/worker-adapters/src/user_risk_worker.rs": {
+      "unwrap": 0,
+      "expect": 1,
+      "panic": 0
+    },
+    "server/crates/worker-adapters/src/webhook.rs": {
+      "unwrap": 0,
+      "expect": 1,
       "panic": 0
     }
   }

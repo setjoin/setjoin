@@ -11,7 +11,7 @@ Fixtures own two accounts and restore global profiles/toggles after each case.
 Use the assigned disposable schema and all five DSNs with `REQUIRE_DB=1`:
 
 ```
-cargo test --locked -p setjoin-gateway --test migration_runner --test migration_providers --test migration_startup --test migration_runner_startup -- --test-threads=1
+cargo test --locked -p setjoind --test suite_serial_platform --test suite_misc -- migration_runner:: migration_providers:: migration_startup:: migration_runner_startup:: --test-threads=1
 ```
 
 Recording sets `GOFREE_RECORD_GO_BINARY` to a covered frozen Go binary and

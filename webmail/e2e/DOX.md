@@ -40,7 +40,7 @@ only the meta policy and always starts a fresh loopback server through
 Webmail browser CI uses a two-tier posture:
 
 1. **PR static gate (`.github/workflows/webmail.yml`):** runs on `pull_request` and `push` to `main` on `ubuntu-24.04`. Enforces `svelte-check`, ESLint, Stylelint, Vitest coverage thresholds + changed-code coverage, static SPA server unit tests, `test:e2e:csp` (meta CSP on static build), `test:e2e:pr` (mocked/static PR browser gate), and `test:e2e:selftest`, without provisioning PostgreSQL, SeaweedFS, Rust services, or LiveKit.
-2. **Full-stack nightly & manual gate (`.github/workflows/browser-complete.yml`):** runs `scripts/dev/e2e-browser-complete.sh` on `schedule` (`0 4 * * *`) and `workflow_dispatch` on GitHub-hosted `ubuntu-24.04` runners (`timeout-minutes: 90`, `persist-credentials: false`, no `pull_request` or `merge_group` triggers). Provisions disposable PostgreSQL 17 (bootstrapped via `scripts/ci/e2e-test-db-guard.sh --bootstrap`), pinned SeaweedFS (`weed`), prebuilt `setjoin-auth`/`setjoin-gateway`/`setjoin-mailctl` binaries (`E2E_SKIP_RUST_BUILD=1`), and pinned `livekit/livekit-server:v1.13.5`, emits per-phase runtime and retry-flake telemetry to `$GITHUB_STEP_SUMMARY` via `webmail/e2e/scripts/summarize-browser-complete.mjs`, and retains reports, traces, and failure screenshots for 14 days.
+2. **Full-stack nightly & manual gate (`.github/workflows/browser-complete.yml`):** runs `scripts/dev/e2e-browser-complete.sh` on `schedule` (`0 4 * * *`) and `workflow_dispatch` on GitHub-hosted `ubuntu-24.04` runners (`timeout-minutes: 90`, `persist-credentials: false`, no `pull_request` or `merge_group` triggers). Provisions disposable PostgreSQL 17 (bootstrapped via `scripts/ci/e2e-test-db-guard.sh --bootstrap`), pinned SeaweedFS (`weed`), prebuilt `setjoin-auth`/`setjoin-server`/`setjoin-mailctl` binaries (`E2E_SKIP_RUST_BUILD=1`), and pinned `livekit/livekit-server:v1.13.5`, emits per-phase runtime and retry-flake telemetry to `$GITHUB_STEP_SUMMARY` via `webmail/e2e/scripts/summarize-browser-complete.mjs`, and retains reports, traces, and failure screenshots for 14 days.
 
 Promoting `browser-complete.yml` into the merge queue (`#707`) requires all four explicit graduation criteria:
 
@@ -67,6 +67,20 @@ Every spec MUST import `test`, `expect`, and Playwright types from `./fixtures/t
 alice/bob/admin (+ terms/risky/device for CA specs and `e2e-w0`..`e2e-w3` for `user-parallel` workers), passwords and `WORKER_USERS` / `workerAuthFile` in `fixtures/test-data.ts`. The seed also carries the active, enabled, mailbox-less `e2e-drive-guest@external.test` identity used only to prove that employee directory search does not disclose guest principals. alice has 3 numbered inbound messages (`E2E seeded message 1..3` — 1 belongs to email-to-task, 2 to labels-apply, 3 to inbox-read's exact count), one HTML message, and `E2E pile probe` (focused-other's pile-move fixture). Do not repurpose another spec's message; seed your own (via the `deliver()` reducer in seed.sql) or create data through the UI/API with `Date.now()`-unique names.
 
 ## The rules that keep the suite deterministic
+
+`rule-replay.spec.ts` uses `@user-parallel` and two messages delivered to
+the current worker. A real Email/set flags one message. The journey checks
+advisory saves, keyboard narrowing, reopening, the sweep preview and a
+completed job with only the ordinary message archived. The UI reports the
+worker's inspected count, including the protected message. Delete the rule by
+its acknowledged ID and remove both messages through the JMAP Trash and
+destroy steps.
+
+`admin-policy-replay.spec.ts` exercises transport and DLP drafts under
+`@admin` with the seeded cross-mailbox subjects. It checks the read-only
+preview responses, limited-admin denials and persisted values before and
+after editing. Only the test's captured, disabled transport rule is created
+and removed through the product API.
 
 1. **Await the network ACK for persistence.** Optimistic UI renders before the write commits; `page.reload()` aborts in-flight POSTs and silently loses the mutation. Capture `page.waitForResponse(...Email/set|Task/set|your call...)` BEFORE the triggering click, await it after, then reload. Never `networkidle`, never `waitForTimeout` as synchronization.
 2. **Dedicated users for destructive arranges.** Quota/toggle/pref mutations use a NON-alice account (send-quota uses bob) and restore in `afterEach` — alice is the shared protagonist and parallel specs read her state.

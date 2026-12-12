@@ -1104,8 +1104,8 @@ class CoverageScheduler(unittest.TestCase):
     def test_groups_come_from_the_nextest_group_config(self):
         module = self.module()
         groups = module.load_serial_groups(ROOT)
-        self.assertEqual(groups["setjoin-gateway::suite_serial_tls"], groups["setjoin-tls::suite_serial_tls"])
-        self.assertEqual(groups["setjoin-gateway::suite_serial_drain"], groups["setjoin-gateway::suite_serial_mailsec_jmap"])
+        self.assertEqual(groups["setjoind::suite_serial_tls"], groups["setjoin-tls::suite_serial_tls"])
+        self.assertEqual(groups["setjoind::suite_serial_drain"], groups["setjoind::suite_serial_mailsec_jmap"])
         suite = {"cases": [{"replay": {"package": "setjoin-auth", "target": "suite_serial_auth_1", "test": "t"}},
                            {"replay": {"package": "setjoin-auth", "target": "suite_serial_auth_2", "test": "t"}},
                            {"replay": {"package": "setjoin-auth", "target": "no_such_binary", "test": "t"}}]}
@@ -1180,7 +1180,7 @@ echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
         self.assertEqual(printed.returncode, 0, printed.stderr)
         tokens = printed.stdout.split()
         self.assertTrue(tokens and all(token in ("-p", "--test") or not token.startswith("-") for token in tokens))
-        self.assertIn("setjoin-gateway", tokens)
+        self.assertIn("setjoind", tokens)
         self.assertIn("suite_serial_mailsec_jmap", tokens)
 
 
@@ -2002,7 +2002,7 @@ class RustNativeRouteOriginGate(unittest.TestCase):
     def test_valid_rust_native_route_passes_preflight_without_go_goldens(self):
         with tempfile.TemporaryDirectory(prefix="gofree-rust-native-ok-") as d:
             root = Path(d)
-            handler = root / "server/bins/gateway/src/agent.rs"
+            handler = root / "server/crates/admin-adapters/src/agent.rs"
             handler.parent.mkdir(parents=True)
             handler.write_text("pub fn handle_agent() {}\n")
             res = self._run_preflight(
@@ -2016,7 +2016,7 @@ class RustNativeRouteOriginGate(unittest.TestCase):
                     "upstream": "local-rust",
                     "state": "ON",
                     "origin": "rust-native",
-                    "sources": ["server/bins/gateway/src/agent.rs"],
+                    "sources": ["server/crates/admin-adapters/src/agent.rs"],
                     "oracle_commands": [""],
                     "oracle_mutators": [],
                 },
@@ -2027,8 +2027,9 @@ class RustNativeRouteOriginGate(unittest.TestCase):
     def test_rust_native_rejects_go_source_missing_file_and_unknown_origin(self):
         with tempfile.TemporaryDirectory(prefix="gofree-rust-native-bad-") as d:
             root = Path(d)
-            (root / "server/bins/gateway/src").mkdir(parents=True)
-            (root / "server/bins/gateway/src/agent.rs").write_text("pub fn ok() {}\n")
+            handler = root / "server/crates/admin-adapters/src/agent.rs"
+            handler.parent.mkdir(parents=True)
+            handler.write_text("pub fn ok() {}\n")
             base = {
                 "listener": "gateway",
                 "method": "GET",
@@ -2038,7 +2039,7 @@ class RustNativeRouteOriginGate(unittest.TestCase):
                 "upstream": "local-rust",
                 "state": "ON",
                 "origin": "rust-native",
-                "sources": ["server/bins/gateway/src/agent.rs"],
+                "sources": ["server/crates/admin-adapters/src/agent.rs"],
                 "oracle_commands": [""],
                 "oracle_mutators": [],
             }
@@ -2046,7 +2047,7 @@ class RustNativeRouteOriginGate(unittest.TestCase):
             res_go = self._run_preflight(root, bad_go)
             self.assertNotEqual(res_go.returncode, 0)
 
-            bad_missing = {**base, "sources": ["server/bins/gateway/src/missing.rs"]}
+            bad_missing = {**base, "sources": ["server/crates/http-adapters/src/missing.rs"]}
             res_missing = self._run_preflight(root, bad_missing)
             self.assertNotEqual(res_missing.returncode, 0)
 

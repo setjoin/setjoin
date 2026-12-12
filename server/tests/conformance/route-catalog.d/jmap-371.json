@@ -34,14 +34,14 @@
       "mutator": false,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/calendar.rs"
+        "server/crates/domains/jmap/src/http/family/calendar.rs"
       ],
       "cases": [
         {
           "kind": "success",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-get-success.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_get_success"
           }
@@ -50,7 +50,7 @@
           "kind": "success",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-get-ids-not-found.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_get_ids_and_not_found"
           }
@@ -59,7 +59,7 @@
           "kind": "cross-tenant",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-get-cross-tenant.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_get_cross_tenant"
           }
@@ -68,7 +68,7 @@
           "kind": "invalid-input",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-get-invalid-input.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_get_invalid_input"
           }
@@ -77,7 +77,7 @@
           "kind": "delegate-personal",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-get-delegate-personal.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_get_delegate_personal"
           }
@@ -86,7 +86,7 @@
           "kind": "entitlement-denied",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-get-entitlement-denied.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_get_entitlement_denied"
           }
@@ -94,14 +94,14 @@
       ],
       "mutant": {
         "name": "status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_371::calendar_get_status_mutant"
       },
       "family_mutants": [
         {
           "name": "no-tenant-filter",
-          "package": "setjoin-gateway",
+          "package": "setjoind",
           "target": "suite_jmap_family",
           "test": "jmap_family_371::calendar_get_no_tenant_filter_mutant"
         }
@@ -119,14 +119,14 @@
       "mutator": false,
       "state": true,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/calendar.rs"
+        "server/crates/domains/jmap/src/http/family/calendar.rs"
       ],
       "cases": [
         {
           "kind": "success",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-changes-success.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_changes_success"
           }
@@ -135,7 +135,7 @@
           "kind": "state-mismatch",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-changes-state-mismatch.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_changes_state_mismatch"
           }
@@ -144,7 +144,7 @@
           "kind": "invalid-input",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-changes-invalid-input.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_changes_invalid_input"
           }
@@ -153,7 +153,7 @@
           "kind": "cross-tenant",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-changes-cross-tenant.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_changes_cross_tenant"
           }
@@ -162,7 +162,7 @@
           "kind": "delegate-personal",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-changes-delegate-personal.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_changes_delegate_personal"
           }
@@ -171,7 +171,7 @@
           "kind": "entitlement-denied",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-changes-entitlement-denied.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_changes_entitlement_denied"
           }
@@ -179,7 +179,7 @@
       ],
       "mutant": {
         "name": "status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_371::calendar_changes_status_mutant"
       }
@@ -196,7 +196,7 @@
       "mutator": true,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/calendar.rs"
+        "server/crates/domains/jmap/src/http/family/calendar.rs"
       ],
       "cases": [
         {
@@ -204,7 +204,7 @@
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-set-success.json",
           "row_golden": "server/tests/conformance/jmap/families/calendar/calendar-set-success-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_set_success"
           }
@@ -214,7 +214,7 @@
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-set-no-update.json",
           "row_golden": "server/tests/conformance/jmap/families/calendar/calendar-set-no-update-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_set_no_update"
           }
@@ -224,7 +224,7 @@
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-set-foreign-calendar-no-effect.json",
           "row_golden": "server/tests/conformance/jmap/families/calendar/calendar-set-foreign-calendar-no-effect-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_set_foreign_calendar_no_effect"
           }
@@ -234,7 +234,7 @@
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-set-repeat.json",
           "row_golden": "server/tests/conformance/jmap/families/calendar/calendar-set-repeat-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_set_repeat"
           }
@@ -244,7 +244,7 @@
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-set-cross-tenant.json",
           "row_golden": "server/tests/conformance/jmap/families/calendar/calendar-set-cross-tenant-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_set_cross_tenant"
           }
@@ -254,7 +254,7 @@
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-set-invalid-input.json",
           "row_golden": "server/tests/conformance/jmap/families/calendar/calendar-set-invalid-input-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_set_invalid_input"
           }
@@ -264,7 +264,7 @@
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-set-delegate-personal.json",
           "row_golden": "server/tests/conformance/jmap/families/calendar/calendar-set-delegate-personal-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_set_delegate_personal"
           }
@@ -274,7 +274,7 @@
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-set-delegate-revoked.json",
           "row_golden": "server/tests/conformance/jmap/families/calendar/calendar-set-delegate-revoked-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_set_delegate_revoked"
           }
@@ -284,7 +284,7 @@
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-set-entitlement-denied.json",
           "row_golden": "server/tests/conformance/jmap/families/calendar/calendar-set-entitlement-denied-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_set_entitlement_denied"
           }
@@ -292,7 +292,7 @@
       ],
       "mutant": {
         "name": "status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_371::calendar_set_status_mutant"
       }
@@ -309,14 +309,14 @@
       "mutator": false,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/calendar.rs"
+        "server/crates/domains/jmap/src/http/family/calendar.rs"
       ],
       "cases": [
         {
           "kind": "success",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-get-shared-success.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_get_shared_success"
           }
@@ -325,7 +325,7 @@
           "kind": "foreign-object",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-get-shared-foreign-object.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_get_shared_foreign_object"
           }
@@ -334,7 +334,7 @@
           "kind": "cross-tenant",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-get-shared-cross-tenant.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_get_shared_cross_tenant"
           }
@@ -343,7 +343,7 @@
           "kind": "invalid-input",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-get-shared-invalid-input.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_get_shared_invalid_input"
           }
@@ -352,7 +352,7 @@
           "kind": "delegate-personal",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-get-shared-delegate-personal.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_get_shared_delegate_personal"
           }
@@ -361,7 +361,7 @@
           "kind": "entitlement-denied",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-get-shared-entitlement-denied.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_get_shared_entitlement_denied"
           }
@@ -369,7 +369,7 @@
       ],
       "mutant": {
         "name": "status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_371::calendar_get_shared_status_mutant"
       }
@@ -386,14 +386,14 @@
       "mutator": false,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/calendar.rs"
+        "server/crates/domains/jmap/src/http/family/calendar.rs"
       ],
       "cases": [
         {
           "kind": "success",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-share-get-success.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_share_get_success"
           }
@@ -402,7 +402,7 @@
           "kind": "foreign-object",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-share-get-foreign-object.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_share_get_foreign_object"
           }
@@ -411,7 +411,7 @@
           "kind": "cross-tenant",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-share-get-cross-tenant.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_share_get_cross_tenant"
           }
@@ -420,7 +420,7 @@
           "kind": "invalid-input",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-share-get-invalid-input.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_share_get_invalid_input"
           }
@@ -429,7 +429,7 @@
           "kind": "delegate-personal",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-share-get-delegate-personal.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_share_get_delegate_personal"
           }
@@ -438,7 +438,7 @@
           "kind": "entitlement-denied",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-share-get-entitlement-denied.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_share_get_entitlement_denied"
           }
@@ -446,7 +446,7 @@
       ],
       "mutant": {
         "name": "status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_371::calendar_share_get_status_mutant"
       }
@@ -463,7 +463,7 @@
       "mutator": true,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/calendar.rs"
+        "server/crates/domains/jmap/src/http/family/calendar.rs"
       ],
       "cases": [
         {
@@ -471,7 +471,7 @@
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-share-set-success.json",
           "row_golden": "server/tests/conformance/jmap/families/calendar/calendar-share-set-success-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_share_set_success"
           }
@@ -481,7 +481,7 @@
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-share-set-revoke.json",
           "row_golden": "server/tests/conformance/jmap/families/calendar/calendar-share-set-revoke-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_share_set_revoke"
           }
@@ -491,7 +491,7 @@
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-share-set-admin-grantee.json",
           "row_golden": "server/tests/conformance/jmap/families/calendar/calendar-share-set-admin-grantee-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_share_set_admin_grantee"
           }
@@ -501,7 +501,7 @@
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-share-set-repeat.json",
           "row_golden": "server/tests/conformance/jmap/families/calendar/calendar-share-set-repeat-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_share_set_repeat"
           }
@@ -511,7 +511,7 @@
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-share-set-cross-tenant.json",
           "row_golden": "server/tests/conformance/jmap/families/calendar/calendar-share-set-cross-tenant-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_share_set_cross_tenant"
           }
@@ -521,7 +521,7 @@
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-share-set-foreign-object.json",
           "row_golden": "server/tests/conformance/jmap/families/calendar/calendar-share-set-foreign-object-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_share_set_foreign_object"
           }
@@ -531,7 +531,7 @@
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-share-set-delegate-insufficient.json",
           "row_golden": "server/tests/conformance/jmap/families/calendar/calendar-share-set-delegate-insufficient-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_share_set_delegate_insufficient"
           }
@@ -541,7 +541,7 @@
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-share-set-delegate-personal.json",
           "row_golden": "server/tests/conformance/jmap/families/calendar/calendar-share-set-delegate-personal-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_share_set_delegate_personal"
           }
@@ -551,7 +551,7 @@
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-share-set-delegate-revoked.json",
           "row_golden": "server/tests/conformance/jmap/families/calendar/calendar-share-set-delegate-revoked-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_share_set_delegate_revoked"
           }
@@ -561,7 +561,7 @@
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-share-set-invalid-input.json",
           "row_golden": "server/tests/conformance/jmap/families/calendar/calendar-share-set-invalid-input-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_share_set_invalid_input"
           }
@@ -571,7 +571,7 @@
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-share-set-entitlement-denied.json",
           "row_golden": "server/tests/conformance/jmap/families/calendar/calendar-share-set-entitlement-denied-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_share_set_entitlement_denied"
           }
@@ -579,7 +579,7 @@
       ],
       "mutant": {
         "name": "status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_371::calendar_share_set_status_mutant"
       }
@@ -596,14 +596,14 @@
       "mutator": false,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/calendar_delegate.rs"
+        "server/crates/domains/jmap/src/http/family/calendar_delegate.rs"
       ],
       "cases": [
         {
           "kind": "success",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-delegate-list-success.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_delegate_list_success"
           }
@@ -612,7 +612,7 @@
           "kind": "cross-tenant",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-delegate-list-cross-tenant.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_delegate_list_cross_tenant"
           }
@@ -621,7 +621,7 @@
           "kind": "invalid-input",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-delegate-list-invalid-input.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_delegate_list_invalid_input"
           }
@@ -630,7 +630,7 @@
           "kind": "delegate-personal",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-delegate-list-delegate-personal.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_delegate_list_delegate_personal"
           }
@@ -639,7 +639,7 @@
           "kind": "delegate-revoked",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-delegate-list-delegate-revoked.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_delegate_list_delegate_revoked"
           }
@@ -648,7 +648,7 @@
           "kind": "entitlement-denied",
           "golden": "server/tests/conformance/jmap/families/calendar/calendar-delegate-list-entitlement-denied.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_371::calendar_delegate_list_entitlement_denied"
           }
@@ -656,7 +656,7 @@
       ],
       "mutant": {
         "name": "status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_371::calendar_delegate_list_status_mutant"
       }

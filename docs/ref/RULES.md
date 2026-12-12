@@ -57,7 +57,7 @@ permits removal.
 
 ## Condition grammar
 
-**Fields** (`v_cond->>'field'`) supported by `eval_condition()`:
+**Fields** (`v_cond->>'field'`) supported by the rule matcher
 
 | Field | Source | Notes |
 |---|---|---|
@@ -67,6 +67,7 @@ permits removal.
 | `spam_score` | `messages.spam_score` | numeric |
 | `size_bytes` | `messages.size_bytes` | numeric |
 | `has_attachments` | `messages.has_attachments` | boolean |
+| `protected` | Current mailbox and message signals | Personal conditions only. Use `is_true` without a value. See [Exclude protected](#preview-a-personal-rule). |
 | `sender_domain` | `split_part(from_addr,'@',2)` | lowercased |
 | `list_id` | `messages.list_id` | normalized RFC 2919 List-ID. Exact comparisons accept a bare token or a labeled header value |
 | `to_or_cc` | `messages.to_addrs` and `messages.cc_addrs` | matches individual visible email addresses case-insensitively. Excludes display names, Bcc and the envelope recipient |
@@ -116,7 +117,7 @@ header still evaluates to false and participates normally in a NOT group.
 | type | params | Behaviour |
 |---|---|---|
 | `move_to` | `{folder: "..."}` OR `{role: "inbox|sent|drafts|..."}` | Calls `set_message_location()` — replaces all location-group tags, trigger enforces exclusivity |
-| `archive` | — | Removes the location tag from the matched message. Other labels and snooze times survive. A repeated archive leaves state unchanged. The API accepts this action in a saved rule. The Webmail picker currently omits it. |
+| `archive` | — | Choose **Archive** in Webmail to remove the location tag. Other labels and snooze times survive. A repeated archive leaves state unchanged. |
 | `mute_thread` | — | Removes the location tag from the matched message and adds the `Muted` tag (`added_by = 'rule'`) idempotently so future thread replies auto-archive via delivery's muted-thread gate unless To/Cc addresses the recipient. |
 | `mark_read` | — | Sets `is_read = TRUE`, decrements unread count on ALL tags via trigger |
 | `delete` | — | Calls `set_message_location('Trash')` — trigger removes current location |
@@ -217,17 +218,80 @@ OS-level mail category colour). Clients MUST NOT attempt server-side
 actions — `move_to`, `flag`, etc. round-trip through JMAP even if they
 appear in `both` rules, so server state remains authoritative.
 
-## Preview a saved rule
+## Preview a personal rule
 
-`POST /api/admin/rules/{id}/test` calls `rule_dry_run(p_rule_id)` in a
-read-only admin transaction. The reducer evaluates the
-stored condition tree against up to 20 recent tagged messages from the past
-seven days, newest first. A mailbox-scoped rule samples that mailbox. A
-transport rule without a mailbox samples across mailboxes.
+In **Settings → Rules**, finish choosing an action while creating or editing a
+rule. The preview shows matches and warns if the action would hide protected
+messages. **Apply to existing mail** previews the saved program before a
+sweep. The preview covers up to 1,000 recent messages from the last 90 days,
+even when the selected sweep window extends further. Archived mail counts
+even if it has no labels. Previews and sweeps skip deleted messages, unsent
+drafts and pending or cancelled submissions. A retained sent copy counts
+after confirmed handoff. Sweep progress counts messages inspected, including
+those skipped.
 
-The response includes `ruleId`, `conditions`, `actions` and a `matches` array.
-Each sampled message contributes its `messageId`, `receivedAt`, `fromAddr`,
-`subject` and `wouldMatch` result. Preview leaves the messages untouched.
+When a rule has both delivery and organizing actions, the sweep preview shows
+the effect of the organizing actions only. For example, a rule that adds a
+header and archives a message will only archive it during a sweep. Rules with
+delivery actions cannot be edited here, so the preview shows warnings without
+offering **Exclude protected**. Forwarding rules are skipped in full.
+
+**Exclude protected** adds a condition that skips replied-to threads,
+flagged or pinned messages, safe senders, personal contacts, and messages
+or senders protected by a [rule rescue](../../CONTEXT.md#rule-rescue).
+It runs the preview again. The exception stays with the rule after saving.
+Delivery and sweeps evaluate the signals at the time each rule runs.
+On the sweep screen, save the change and reopen **Apply to existing mail**
+before starting a job. A warning is advisory. You can still save the original
+rule or request a sweep. If the preview fails, retry it or proceed deliberately.
+
+`POST /api/settings/rules/replay` accepts only `conditions` and `actions`
+and derives the primary mailbox from the authenticated owner. The body limit
+is 64 KiB. Conditions and actions each allow 16 KiB and 20 entries, with at
+most eight group levels. A two-second deadline returns 503 on timeout without
+partial counts. The result includes `totalScanned`, `matchCount`, `hurtCount`,
+`sampleMatches`, `hurtMatches` and `suggestedException`. Each sample list has up
+to 25 headers containing `messageId`, `receivedAt`, `fromAddr` and `subject`.
+Protected headers add a `reasons` array containing any of `replied`, `marked`,
+`trusted` and `rescued`. A HURT collision counts once even when several reasons
+apply. Hiding actions include archive, moves outside Inbox, delete to Trash,
+discard and mute thread.
+
+When a collision occurs, append the following `suggestedException` to the
+top-level conjunction. For a single root group or leaf, use a two-element
+array containing the original root and the exception. This preserves nested
+AND, OR and NOT semantics without increasing existing group depth. The
+exception uses two entries. The server returns `null` when no collision occurs.
+
+```json
+{"operator":"NOT","conditions":[{"field":"protected","op":"is_true"}]}
+```
+
+## Preview an unsaved policy
+
+In Admin Portal → Mail Rules, preview a draft before saving or enabling it.
+The previous saved-rule test URL has been retired. Each preview requires a
+current organization-wide grant and a committed access audit. The server
+checks the newest 1,000 messages across mailboxes from the last 90 days,
+including untagged archived mail and excluding drafts and deleted messages.
+Requests are capped at 64 KiB. A two-second timeout returns 503 with no partial results.
+
+| POST operation | Global grant | Draft and output |
+| --- | --- | --- |
+| `/api/admin/rules/replay` | `mail.pipeline` | Supply `conditions` and `actions`. Each of `sampleMatches` and `hurtMatches` contains up to 25 header records with `messageId`, `receivedAt`, `fromAddr` and `subject`. |
+| `/api/admin/dlp/replay` | `mail.security` | Supply `regexPatterns`, `keywords`, `minConfidence` (0–1), `blockedFileTypes`, `maxAttachmentSize` (bytes, zero disables the cap) and `action`. The `reasons` array groups counts by the first matching `reasonKind` of `regex`, `keywords`, `attachment_type` or `attachment_size`. No headers, matched text or filenames are returned. |
+
+Both responses include `totalScanned`, `matchCount`, `hurtCount` and
+`hurtBreakdown`. A HURT collision is a match that could hide important mail
+in a replied thread, marked with a flag or pin, from a safe sender or contact,
+or previously rescued by message or sender. The four breakdown counts can
+overlap. Each message contributes at most one collision. For DLP only
+`block` and `quarantine` count as hiding, while `warn` and `notify_admin`
+still report matches.
+
+Previews leave stored rules, patterns and messages unchanged. The DLP pattern
+editor saves the name, regex, severity and enabled state. Extra keyword and
+attachment criteria apply to the preview only. See the [EdgeContract definitions](../../contracts/edge/modules/rules.tsp).
 
 ## Open questions
 

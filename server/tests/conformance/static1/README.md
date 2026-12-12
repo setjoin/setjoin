@@ -5,7 +5,7 @@ Recorder rules (skipped cases, presets, client IP): `server/DOX.md#frozen-go-rec
 `goldens/<case>.json` are frozen-Go observations (response status, headers,
 exact body SHA-256 and length, the small body text, provider exchange, chat audit
 rows, notifications). Translate cases also have `<case>-row-effects.json`
-(complete `chat_audit_log` rows). `bins/gateway/tests/static_recorded.rs` is the
+(complete `chat_audit_log` rows). `bins/setjoind/tests/static_recorded.rs` is the
 only test target; its case table (`tests/static_oracle/cases.rs`) is generated
 from one list, so a case name is a test name, a golden file name (`_` to `-`) and
 a catalog selector. `gen/spec.py` is the single source: `python3 gen/emit_rust.py`
@@ -17,8 +17,8 @@ never overwrites):
 
 ```sh
 GOFREE_RECORD_GO_BINARY=<path to frozen mailserverd> GOFREE_GO_SOURCE=<40-hex commit> \
-GOFREE_RESOURCE_LEDGER=<existing file> cargo test -p setjoin-gateway \
-  --test static_recorded <case> -- --exact
+GOFREE_RESOURCE_LEDGER=<existing file> cargo test -p setjoind \
+  --test suite_static_misc static_recorded::<case> -- --exact
 ```
 
 `GOFREE_ORACLE_EXTRA_ENV` (newline-separated `NAME=value`, read by

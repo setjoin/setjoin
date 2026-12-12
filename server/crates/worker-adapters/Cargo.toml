@@ -1,0 +1,60 @@
+[package]
+name = "setjoin-worker-adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+autotests = false
+
+[dependencies]
+base64 = "=0.22.1"
+bytes = "=1.12.1"
+flate2 = "=1.1.9"
+futures-util = "=0.3.34"
+getrandom = "=0.2.17"
+hmac = "=0.12.1"
+html-escape = "=0.3.0"
+jiff = "=0.2.39"
+mailparse = "=0.16.1"
+prost = "=0.14.4"
+quoted_printable = "=0.5.2"
+regex = "=1.13.1"
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots-no-provider", "gzip", "json"] }
+ring = "=0.17.14"
+scraper = { version = "=0.29.0", default-features = false, features = ["deterministic"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["raw_value"] }
+setjoin-authz = { path = "../authz" }
+setjoin-blobs = { path = "../domains/blobs" }
+setjoin-boot = { path = "../boot" }
+setjoin-calendar = { path = "../domains/calendar" }
+setjoin-compliance = { path = "../domains/compliance" }
+setjoin-config-secret = { path = "../config-secret" }
+setjoin-contracts = { path = "../contracts" }
+setjoin-directory-sync = { path = "../domains/directory-sync" }
+setjoin-guests = { path = "../domains/guests" }
+setjoin-http-wire = { path = "../http-wire", features = ["artifact"] }
+setjoin-mail-security = { path = "../domains/mail-security" }
+setjoin-meet = { path = "../domains/meet" }
+setjoin-mime = { path = "../mime" }
+setjoin-pg = { path = "../pg", features = ["worker-pool"] }
+setjoin-platform = { path = "../domains/platform" }
+setjoin-push = { path = "../push" }
+setjoin-search = { path = "../search" }
+setjoin-smtp = { path = "../protocols/smtp" }
+setjoin-static = { path = "../domains/static" }
+setjoin-tls = { path = "../tls" }
+setjoin-workqueue = { path = "../workqueue", features = ["worker"] }
+sha2 = "=0.10.9"
+tokio = { version = "=1.54.1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "=0.7.20", default-features = false }
+tz-rs = "=0.7.3"
+url = "=2.5.9"
+
+[dev-dependencies]
+setjoin-push = { path = "../push", features = ["oracle-loopback"] }
+tempfile = "=3.27.0"
+tokio = { version = "=1.54.1", features = ["test-util"] }
+
+[lints]
+workspace = true

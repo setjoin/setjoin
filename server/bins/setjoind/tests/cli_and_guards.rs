@@ -2,7 +2,7 @@
 //! conflicting flags (exit 2), retired `GATEWAY_ROUTE_INVENTORY` refusal, and
 //! expand–contract binary guards (#543).
 
-use crate::common;
+use crate::host_fixture as common;
 
 use std::os::unix::fs::symlink;
 use std::process::Command;

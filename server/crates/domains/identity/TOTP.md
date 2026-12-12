@@ -11,7 +11,7 @@ factor/recovery wipe, one generation advance, checked success audit. Refusals
 preserve the step-up; best-effort refusal audit remains a separate statement.
 There is no state bump or notification in Go. Lost COMMIT never returns success.
 
-The front-door HTTP oracle is `setjoin-auth --test mfa_oracle`, with the assigned
+The front-door HTTP oracle is `cargo test -p setjoin-auth --test suite_auth_catalog mfa_oracle::`, with the assigned
 disposable DB and REQUIRE_DB=1, one test thread. Record only new cases with the
 covered frozen-Go auth process via GOFREE_RECORD_UPSTREAM; native replay leaves
 both Go upstreams unset and checks zero Go proxy hops. Existing goldens are

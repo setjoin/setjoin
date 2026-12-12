@@ -24,6 +24,21 @@ pub fn unescape_percent(segment: &str) -> Vec<u8> {
     out
 }
 
+/// Decode the mounted path used in audit records and Problem instances.
+/// Strip only an actual `/api` mount, before interpreting percent escapes.
+pub fn segment_path(path: &str) -> String {
+    let path = path
+        .strip_prefix("/api")
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        .unwrap_or(path);
+    go_utf8(&unescape_percent(path))
+}
+
+/// Go's `r.PathValue` splits the raw path before decoding the selected segment.
+pub fn segment(path: &str, index: usize) -> String {
+    go_utf8(&unescape_percent(path.split('/').nth(index).unwrap_or("")))
+}
+
 /// Decode one URL query component (`+` -> space, `%XX` -> byte), returning `None`
 /// on invalid `%` escapes.
 pub fn decode_query_component_bytes(value: &str) -> Option<Vec<u8>> {
@@ -110,4 +125,22 @@ pub fn query_param_bytes(raw: &str, name: &str) -> Option<Vec<u8>> {
         .filter_map(pair)
         .find(|(key, _)| key == name.as_bytes())
         .map(|(_, value)| value)
+}
+
+/// `strconv.Atoi`/`ParseInt` with the error ignored: syntax errors give 0 and
+/// range errors saturate.
+pub fn atoi(text: &str) -> i64 {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    match digits.parse::<i64>() {
+        Ok(n) if negative => -n,
+        Ok(n) => n,
+        Err(_) if negative => i64::MIN,
+        Err(_) => i64::MAX,
+    }
 }

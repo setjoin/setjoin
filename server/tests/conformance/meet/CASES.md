@@ -1,7 +1,7 @@
 # F13 golden-routes recordings (#285)
 
 Every golden was recorded once from frozen Go (`GOFREE_GO_SOURCE`, production Go
-unchanged since) behind the real front door by `setjoin-gateway --test meet_recorded`.
+unchanged since) behind the real front door by `cargo test -p setjoind --test suite_meet -- meet_recorded::`.
 Go ran as an isolated process against the assigned disposable database with
 `LIVEKIT_*` set to an unreachable address: none of these seven routes calls the
 SFU. Replay unsets Go and serves the bundled ON inventory natively.
@@ -32,7 +32,7 @@ No accepted divergences: `divergences.json` is empty.
 
 # F13 sub-router-a recordings (#286)
 
-Recorded from the same frozen Go build by `setjoin-gateway --test meet_a_recorded`.
+Recorded from the same frozen Go build by `cargo test -p setjoind --test suite_meet -- meet_a_recorded::`.
 Go runs with `LIVEKIT_*` and `MEET_EGRESS_ENABLED` pointing at a fake twirp endpoint
 (`tests/common/meet_peripherals.rs`) that records every `CreateRoom`,
 `RemoveParticipant`, `DeleteRoom` and `StopEgress` call (Go speaks protobuf, Rust
@@ -69,7 +69,7 @@ validation).
 
 # F13 sub-router-b recordings (#287)
 
-Recorded from the same frozen Go build by `setjoin-gateway --test meet_b_recorded`.
+Recorded from the same frozen Go build by `cargo test -p setjoind --test suite_meet -- meet_b_recorded::`.
 Go runs with `LIVEKIT_*`, `MEET_EGRESS_ENABLED`, `S3_ENDPOINT=http://127.0.0.1:9` and an
 `ASR_URL` pointing at fakes (`tests/common/meet_peripherals.rs`): the twirp fake records
 `StartRoomCompositeEgress` (decoded from Go's protobuf, or Rust's JSON, to one canonical

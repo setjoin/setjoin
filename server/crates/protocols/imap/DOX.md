@@ -62,7 +62,7 @@ hostile transports, admission); `tests/hooks.rs` covers the seams below.
   `reconcile`. Gateway #420 now feeds both operations with its process-local worker snapshot and NOTIFY stream.
 - **Login webhooks.** `AuthWebhooks` is the `mailserver/auth` CloudEvent seam. The gateway's
   `imap_runtime::AuthEvents` hands `auth.login`/`auth.login_failed` to the shared webhook
-  `Dispatcher` (#457; Go-recorded fake receiver, `bins/gateway/tests/imap_auth_webhooks_recorded.rs`).
+  `Dispatcher` (#457; Go-recorded fake receiver, `bins/setjoind/tests/imap_auth_webhooks_recorded.rs`).
   `WebhookPolicy::Unwired` drops them and is for protocol tests only; activation refuses it
   (`Server::webhooks_wired()`).
 
@@ -132,7 +132,7 @@ appended rows. `tests/interop_session.rs` runs imaplib on the `test-imap` image.
 Remaining notes on session commands (#345):
 - A missing `user_imap_settings` row means "show all"; a row defaults to subscribed-only (`exposed_tag_ids`).
 - CREATE refuses inbox/sent/drafts/trash/spam (an existing name is an OK no-op); RENAME silently ignores system and unknown names; STATUS echoes the requested folder (INBOX as `Inbox`) and takes the first token only.
-- COPY/MOVE: a missing target completes with zero moved; duplicate membership (PK on `message_tags`) is `NO [CANNOT]`; MOVE to a `location` group goes through `imap_batch_move_location`; COPYUID carries a trailing space.
+- COPY/MOVE: a missing target completes with zero moved; duplicate membership (PK on `message_tags`) is `NO [CANNOT]`; MOVE to a `location` group goes through `imap_batch_move_location`. A self-MOVE leaves the old location in place until the reducer swaps it so only a genuine Inbox return records a [rule rescue](../../../../sql/DOX.md#rule-attribution-and-rescue). COPYUID carries a trailing space.
 - APPEND: reply `* 0 EXISTS`; subject `(appended)`, no sender, `raw_ref`/`thread_id` scoped as `append-<mailbox_id>-<tag_id>-<uid>` (#231); invalid UTF-8 or NUL is `NO APPEND failed` after the quota check.
 - IDLE: continuation is `<tag> + idling`, DONE is trimmed and exact, other lines (also `done`) are ignored, and disconnect ends the session and frees its slots (#294). (LIST NULL `parent_id`, read-only CLOSE/audit, APPEND `raw_ref` collision, malformed APPEND `BAD`, and UNSELECT/DELETE `reset_selected()` are fixed in Wave 5A `#231`.)
 
@@ -144,7 +144,7 @@ never sends unsolicited IDLE data and ends the session on disconnect.
 
 ## Activation (#345)
 
-Whole-listener swap in the gateway (`bins/gateway/src/imap_runtime.rs`,
+Whole-listener swap in the gateway (`bins/setjoind/src/imap_runtime.rs`,
 `activation.rs`): systemd holds the sockets (`FileDescriptorName=imap` for 143 with STARTTLS,
 `imaps` for 993 implicit TLS; the HTTP descriptor keeps working unnamed or under its unit
 name) and Go's listeners are switched off with `GO_LISTENERS_OFF=imap` (Go: `listenerEnabled`

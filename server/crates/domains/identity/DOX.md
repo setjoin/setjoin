@@ -85,7 +85,7 @@ owns refresh/logout/me/session-token and forgot-password. #337 assigns the
 existing password-change registration to `connectors-a` below.
 `token-issuance` (#333) owns the remaining first-party public/internal/device/
 guest/terms endpoints and the chain listener; `gateway * /auth/admin/` is ON natively in
-`bins/gateway/src/auth_admin.rs` (#365), and gateway `/terms/{pending,accept}` aliases are ON
+`crates/admin-adapters/src/auth_admin.rs` (#365), and gateway `/terms/{pending,accept}` aliases are ON
 via `rust-auth` (#363). MFA uses the three slices below; OIDC/SAML,
 identity-links and the OIDC discovery wrapper use the three federation slices below (#339–#341).
 The census includes mailserver `/auth/me/*` aliases; their original Go provenance
@@ -160,7 +160,7 @@ sealed shared proof; uid/email/account, JTI and family are inherited. Output is
 access + scp=drive, capped at twelve hours and source expiry. Device-bound
 sources are refused. No sub/nbf/admin/act/cnf/device/policy claims or fresh JTI
 are added. The mint writes no database row, rotates no key and creates no new
-session. Gateway transport is in bins/gateway/src/drive_native.rs.
+session. Gateway transport is in crates/http-adapters/src/drive_native.rs.
 
 #333's [closing audit](../../../tests/conformance/identity-token/CLOSING-AUDIT.md)
 records the exact unfinished prerequisite shapes and 25 mailserver-local
@@ -448,7 +448,7 @@ Verified SAML ACS, the one non-parity feature here (#546, owner decision on #534
 ## Mailserver self-service (#494)
 
 `self_service` owns the verified-user database boundary for mailserver-only F21
-registrations. The HTTP adapter is `bins/gateway/src/identity_self_service.rs`;
+registrations. The HTTP adapter is `crates/admin-adapters/src/identity_self_service.rs`;
 its routes must not be mistaken for authserver aliases. Recorded qualification
 controls ON state, per registration, in the route inventory and catalog.
 [Transaction map and parity details](SELF_SERVICE.md);

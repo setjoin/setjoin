@@ -1,7 +1,7 @@
 # Drive and sharing (F14, #273–#276)
 
 One family crate; only foundation dependencies. HTTP registration lives in
-`bins/gateway/src/drive.rs` and external paths are mounted at `/api`.
+`crates/http-adapters/src/drive.rs` and external paths are mounted at `/api`.
 Frozen Go is the authority (ARCH-029/030); no accepted divergences.
 
 ## Disjoint inventory slices
@@ -22,7 +22,7 @@ admin sharing/spaces reads and audited default writes run via `AdminPermissionPr
 and CAS-locked chunk promotion uses `TxFactory::run_user_effect_write`. Mailbox
 IDs are independent of user IDs.
 
-Tests: `setjoin-gateway --test drive_recorded`, using only the assigned disposable
+Tests: `cargo test -p setjoind --test suite_drive -- drive_recorded::`, using only the assigned disposable
 database. The covered Go recorder is opt-in; ordinary replay has Go unset.
 
 ## Sharing adapter authority and effects
@@ -59,7 +59,10 @@ invalid-input and repeat recordings. These include complete fixture mailbox
 and calendar rows, JMAP entity state/journals, all sharing rows, verified core
 audits and both notification channels. Early immutable tracers remain useful
 regressions. Recorded query-setup, deferred-row, partial-wire-row and audit
-rollback cases preserve Go's error handling. No accepted divergences.
+rollback cases cover failed reads and writes. A failed read COMMIT discards all
+rows, including the partial-wire overview case. That case now expects the
+complete HTTP 500 problem and verifies the fixture actually sent a row before
+the failure (ARCH-041). A successful partial list would misrepresent grants.
 
 The executable installs `DriveRoute` with request and explicit worker DSNs.
 All ten registrations are mounted at `/api`; inventory OFF overrides retain
@@ -81,7 +84,7 @@ Admin JSON reads preserve Go's first-value, 1 MiB decoder bound: a complete
 value with a larger ignored trailer succeeds; an oversized value is rejected.
 Both cases have frozen-Go HTTP/effect recordings.
 
-`setjoin-gateway --test inventory_guard` checks the four disjoint slice
+`cargo test -p setjoind --test suite_misc -- inventory_guard::` checks the four disjoint slice
 counts across all 79 F14 registrations and this ticket's exact ten route keys.
 
 ## Core transaction adapters (#274)
@@ -102,7 +105,7 @@ full-state V2 observations for write qualification, including independent audit
 chain verification; initial control-plane recordings remain immutable tracers.
 No worker transfers in this slice; shared-effect Drive workers belong to #276.
 
-The core HTTP module is `bins/gateway/src/drive_core.rs` (`drive::core`). Node
+The core HTTP module is `crates/http-adapters/src/drive_core.rs` (`drive::core`). Node
 mutation attempts retain Go's separate committed name-rate transaction. Combined
 rename/move calls `drive_rust_node_patch`; trash, restore and purge call their
 canonical reducers. Chunk staging retains Go's unknown-length multipart sequence
@@ -172,7 +175,7 @@ keeps forwarding pending identity #112's Postgres signing-key authority; this
 slice must never create a competing signer or rotate stored keys.
 
 `src/part_b.rs` contains the user-scoped reducer and projection boundary;
-`bins/gateway/src/drive/b.rs` translates the sub-router HTTP surface. The
+`crates/http-adapters/src/drive/b.rs` translates the sub-router HTTP surface. The
 sealed actor supplies `app.current_user_id`, independently from the primary
 mailbox. Existing reducers retain capability checks and atomic audit/journal/
 notify effects. Mutators use the shared F14 receipt in the same transaction.
@@ -182,7 +185,7 @@ qualification recordings carry explicit request metadata and separate write
 row-effect envelopes. Fixtures remove alarms/grants before their restricted
 space foreign keys, and preserve checksum/refcount verification.
 
-The content byte plane is `bins/gateway/src/drive/content.rs`: capability and
+The content byte plane is `crates/http-adapters/src/drive/content.rs`: capability and
 chat-history-floor scoped metadata precede lazy, bounded S3 chunk streaming.
 Ordinary original bytes retain the protected-classification export gate;
 export consumption commits its one-use grant before streaming, exactly as Go.
@@ -234,7 +237,7 @@ retain the same fresh source-manifest statement after its canonical save, atomic
 `sharing-watch` serves 20 registrations (ACL node detail/subjects/grant/revoke/
 inheritance/quick views, access requests, folder admins, file locks, as-of,
 watches); only the `/drive/` catch-all stays forwarded. Gateway:
-`bins/gateway/src/drive/acl.rs`; reducer boundary: `src/part_c.rs`. Every call
+`crates/http-adapters/src/drive/acl.rs`; reducer boundary: `src/part_c.rs`. Every call
 passes the verified actor first; every write is one receipted F14 command that
 calls Go's own reducer (`drive_acl_*`, `drive_access_request`, `drive_file_lock`,
 `drive_file_unlock`, `drive_folder_admin_*`, `drive_watch_*`). Go's separate
@@ -249,9 +252,9 @@ watch lists use Go's struct field order, as-of is `{"items":<compacted>}`.
 BZ252/BZ253/BZ254/BZ256 map to 400/403/409 with class detail and no slug.
 `feature.drive_access_governance` is read per request.
 
-Oracle: `setjoin-gateway --test drive_c_recorded` (112 tests: V1 goldens in
+Oracle: `cargo test -p setjoind --test suite_drive -- drive_c_recorded::` (112 tests: V1 goldens in
 `tests/conformance/drive-c/goldens`, one status mutant per route) and
-`--test drive_watch` (seed-plus-one-tick worker goldens). Identities and
+`--test suite_misc drive_watch::` (seed-plus-one-tick worker goldens). Identities and
 timestamps are canonicalized, `_checksum` is stripped after the audit chain
 verifies. Recording: see the shared notes `drive4-oracle.md`.
 

@@ -8,16 +8,19 @@ pub mod email_list;
 pub mod email_query;
 pub mod email_set;
 pub mod failure;
+pub mod http;
 pub mod http_blob;
 pub mod identity;
 pub mod mailbox;
 pub mod mailbox_set;
 pub mod messages;
+pub mod ports;
 pub mod push_state;
 pub mod session;
 pub mod set_seen;
 pub mod sql;
 pub mod submission;
+pub mod sync_hub;
 
 pub use email_batch::{email_batch, nudge_dismiss, read_paged, BatchOp, EmailBatch, Paged};
 pub use email_changes::{email_changes, ChangesError};
@@ -35,3 +38,7 @@ pub use set_seen::{
 };
 pub use setjoin_authz::principals::TxFactory;
 pub use sql::SQL_CONTRACTS;
+
+pub use ports::{Body, BoxError, RequestContext};
+pub type BoxFuture<T> = ports::BoxFuture<'static, T>;
+use setjoin_http_wire::{input as guests_input, problem};

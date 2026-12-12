@@ -1,6 +1,6 @@
 //! SCIM 2.0 provisioning (F02, #375): pure wire codecs, row decoders, filter/PATCH
 //! engines, and payload builders. Database execution of the cataloged `crate::sql::SCIM_*`
-//! contracts runs on `WorkerPool` in `bins/gateway/src/scim.rs`.
+//! contracts runs on `WorkerPool` in `crates/admin-adapters/src/scim.rs`.
 #![allow(clippy::result_unit_err)]
 pub mod filter;
 pub mod patch;

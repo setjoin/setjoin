@@ -14,7 +14,7 @@ MUTATORS = {'put', 'put-update', 'delete', 'gal-propfind', 'gal-get',
 
 
 def selector(test):
-    return dict(package='setjoin-gateway', target='carddav', test=test)
+    return dict(package='setjoind', target='carddav', test=test)
 
 
 cases = json.loads((HERE / 'cases.json').read_text())
@@ -32,8 +32,9 @@ entries = []
 for command in COMMANDS:
     entry = dict(listener='gateway', method='*', path='/carddav/', family='F17',
                  command=command, handler_sources=[
-                     'server/bins/gateway/src/carddav.rs',
-                     *['server/bins/gateway/src/carddav/' + name + '.rs'
+                     'server/crates/http-adapters/src/carddav.rs',
+                     'server/crates/domains/calendar/src/http/carddav/mod.rs',
+                     *['server/crates/domains/calendar/src/http/carddav/' + name + '.rs'
                        for name in ['xml', 'report', 'write', 'gal']],
                      'server/crates/domains/calendar/src/carddav.rs'], cases=[],
                  mutant=dict(name='status', **selector('status_mutant_' + command.replace('-', '_'))))
@@ -42,7 +43,7 @@ for command in COMMANDS:
     for case in sorted((c for c in cases if c['route'] == command), key=lambda c: c['label']):
         path = HERE / 'goldens' / (command + '-' + case['label'] + '.json')
         original = json.loads(path.read_text())
-        row = dict(kind=case['kind'], golden=str(path.relative_to(ROOT)), replay=selector(case['test']))
+        row = dict(kind=case['kind'], golden=path.relative_to(ROOT).as_posix(), replay=selector(case['test']))
         if command in MUTATORS:
             effect_path = path.with_stem(path.stem + '-row-effects')
             effect = {key: original[key] for key in ['format', 'route', 'go_source']}
@@ -53,7 +54,7 @@ for command in COMMANDS:
                 with effect_path.open('x') as output:
                     json.dump(effect, output, indent=2, ensure_ascii=False)
                     output.write('\n')
-            row['row_golden'] = str(effect_path.relative_to(ROOT))
+            row['row_golden'] = effect_path.relative_to(ROOT).as_posix()
         entry['cases'].append(row)
     if command == 'put':
         entry['family_mutants'] = [dict(name='no-notify', **selector('mutants_no_notify'))]

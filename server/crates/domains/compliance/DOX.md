@@ -1,7 +1,7 @@
 # Compliance (F04, #289–#291)
 
 `setjoin-compliance` depends only on foundation crates. Gateway adapters are
-`bins/gateway/src/compliance.rs` (mail), `retention_audit.rs` (retention/audit)
+`crates/http-adapters/src/compliance.rs` (mail), `retention_audit.rs` (retention/audit)
 and `chat_compliance.rs` (chat). Frozen Go is authoritative (ARCH-029/030).
 
 ## Slice ownership
@@ -91,7 +91,7 @@ an audited 501.
 
 ## Oracle
 
-`cargo test --locked -p setjoin-gateway --test compliance_recorded -- --test-threads=1`
+`cargo test --locked -p setjoind --test suite_chat -- compliance_recorded:: --test-threads=1`
 needs the disposable schema and documented owner/app/direct DSNs with
 `REQUIRE_DB=1`. There are 167 immutable frozen-Go HTTP/effect cases across all
 12 routes plus seven HEAD recordings, 12 route-status mutants, three family mutants (audit, state and domain

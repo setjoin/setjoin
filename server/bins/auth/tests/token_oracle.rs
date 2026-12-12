@@ -13,7 +13,8 @@ use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
 use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_gateway::{Gateway, RouteTable, TrustedProxies};
+use setjoind::{Gateway, RouteTable};
+use setjoin_http_adapters::TrustedProxies;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -73,7 +74,7 @@ async fn auth_server(server: Arc<AuthServer>, mutant: bool) -> Server {
     }
 }
 async fn gateway(auth: std::net::SocketAddr, record: Option<String>) -> Server {
-    let mut inventory: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED).unwrap();
+    let mut inventory: Value = serde_json::from_str(setjoind::inventory::BUNDLED).unwrap();
     inventory["routes"]
         .as_array_mut()
         .unwrap()
@@ -87,12 +88,12 @@ async fn gateway(auth: std::net::SocketAddr, record: Option<String>) -> Server {
         });
     }
     let gw = Gateway::new(
-        setjoin_gateway::Config {
+        setjoind::Config {
             upstream: record.as_ref().map(|u| u.parse().unwrap()),
             upstream_header_timeout: std::time::Duration::from_secs(30),
             trusted_proxies: TrustedProxies::parse("").unwrap(),
-            edge_limit: Some(setjoin_gateway::jmap::limit::EdgeLimit::for_front_door(
-                setjoin_gateway::jmap::limit::Limiter::new(60000, 60),
+            edge_limit: Some(setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
+                setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
             )),
         },
         RouteTable::proxy_all(),
@@ -1706,29 +1707,29 @@ async fn gateway_front_door(
     ))
     .unwrap();
     let jwks = serde_json::to_vec(&fixture["jwks"]).unwrap();
-    let keys = setjoin_gateway::jmap::jwks::Jwks::with_fetch(Box::new(move || {
+    let keys = setjoin_http_adapters::jmap::jwks::Jwks::with_fetch(Box::new(move || {
         let jwks = jwks.clone();
         Box::pin(async move { Ok(jwks) })
     }));
     let gate = Arc::new(
         setjoin_authz::policy_gate::PolicyGate::new(exec.clone(), Arc::new(keys), "mailserver")
-            .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist)),
+            .with_guest_allowlist(Arc::new(setjoin_http_adapters::http_gate::GatewayGuestAllowlist)),
     );
     let table = RouteTable::proxy_all()
-        .with_policy_gate(setjoin_gateway::http_gate::PolicyGateHttpAdapter::new(gate));
+        .with_policy_gate(setjoin_http_adapters::http_gate::PolicyGateHttpAdapter::new(gate));
     let gw = Gateway::new(
-        setjoin_gateway::Config {
+        setjoind::Config {
             upstream: go_upstream.map(|addr| format!("http://{addr}").parse().unwrap()),
             upstream_header_timeout: std::time::Duration::from_secs(30),
             trusted_proxies: TrustedProxies::parse("").unwrap(),
-            edge_limit: Some(setjoin_gateway::jmap::limit::EdgeLimit::for_front_door(
-                setjoin_gateway::jmap::limit::Limiter::new(60000, 60),
+            edge_limit: Some(setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
+                setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
             )),
         },
         table,
     )
     .unwrap()
-    .with_inventory(setjoin_gateway::inventory::BUNDLED)
+    .with_inventory(setjoind::inventory::BUNDLED)
     .unwrap()
     .with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
     .unwrap();

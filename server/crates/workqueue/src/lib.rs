@@ -8,7 +8,7 @@
 //!   Zero `WorkerPool` or `WorkerTx` types are exposed or compiled.
 //! - `worker` feature: enables `setjoin-pg/worker-pool` and the `WorkQueue`
 //!   claim / heartbeat / settle / reclaim / consumer API. Strictly restricted
-//!   to composition roots (`setjoin-gateway`, `setjoind`) by
+//!   to composition roots (`setjoind`, `setjoind`) by
 //!   `scripts/guards/check-rust-family-isolation.py`.
 //! - `operator` feature: enables `OperatorConnection`-based DLQ helpers for
 //!   `setjoin-mailctl`.

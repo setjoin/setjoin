@@ -2,14 +2,14 @@
 
 Recorder rules (skipped cases, presets, client IP): `server/DOX.md#frozen-go-recording-workflow`.
 
-`bins/gateway/tests/mam.rs` sends requests through the HTTP front door, recording
+`bins/setjoind/tests/mam.rs` sends requests through the HTTP front door, recording
 frozen Go once and replaying Rust with no Go upstream. Independent fixtures and
 request plans are in `mam_oracle/plan.rs`. The oracle compares byte-exact response
 bodies, headers, committed policy/event rows, audit and `device_policy` NOTIFY.
 Only generated identities and timestamps are normalized. Existing goldens are
 rechecked rather than overwritten.
 
-Run `cargo test --locked -p setjoin-gateway --test suite_admin 'mam::' -- --test-threads=1`
+Run `cargo test --locked -p setjoind --test suite_admin 'mam::' -- --test-threads=1`
 with `REQUIRE_DB=1` on an otherwise empty, migrated UTC database. The owner
 credential seeds and observes the fixtures. Rust requests use `DB_APP_DSN`,
 and authorized admin reads use `DB_WORKER_DSN`. Private fault views must be

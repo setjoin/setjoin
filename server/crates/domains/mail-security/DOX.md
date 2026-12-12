@@ -1,13 +1,24 @@
 # Mail security (F06, #320..#328)
 
-`setjoin-mail-security` depends only on foundation crates (`http-wire`, `authz`, `contracts`, `db`, `pg`, `sql-catalog`, `mime`, `spam`, `certificates`)
-and no other family crate. The gateway adapter `bins/gateway/src/mail_security.rs`
-translates HTTP (one `Intercept`, a method/pattern `action()` table, a `gate()` per route);
-business authority stays in reducers. The actor and mailbox come from sealed principals
+`setjoin-mail-security` depends on foundation crates. `src/http/mod.rs`
+maps method and path to an action and a permission gate. The gateway
+installs that handler as one `Intercept` and supplies a `TxFactory`,
+a `MailSecurityWorkerPort`, and startup settings. Worker moderation
+takes an `AdminPermissionProof`, a typed action, a target and an operation
+ID. Queue and quarantine commands keep their receipts and reducer scope
+checks. Business authority stays in reducers. The actor and mailbox come
+from sealed principals
 (`UserPrincipal`, `MailboxPrincipal` capabilities, `AdminPermissionProof`) minted through
 `TxFactory`; path ids, query strings and bodies name targets and never grant authority.
 All SQL statements are static typed `SqlContract` entries in `src/sql.rs` (`SQL_CONTRACTS`).
 Frozen Go is authoritative (ARCH-029/030).
+
+`src/worker` owns the DMARC and TLS report runners, S/MIME trust
+invalidation and spam training. The gateway supplies listener and timer
+lifecycles, mail delivery, object storage and worker-credential SQL.
+`cargo test -p setjoin-mail-security --test domain_seams` checks
+these interfaces. The gateway suites `suite_serial_mailsec_jmap`
+and `suite_serial_drain` replay HTTP requests and worker effects.
 
 ## Slice map (all 56 F06 inventory entries, exactly one slice each)
 
@@ -19,7 +30,7 @@ Guard: `inventory_guard::mail_security_slice_ownership_is_exhaustive_and_disjoin
 | `queue` (#321, `src/queue.rs`) | 4: `/admin/queue`, `/admin/queue/summary`, `/admin/queue/{id}/retry|bounce` | ON |
 | `spam` (#322, `src/spam.rs`) | 15: `/admin/spam*`, `/settings/senders*`, `/settings/trusted-senders*`, `/settings/sender-control*`, `/settings/external-sender`, `POST /report` | ON (routes; trainer worker #451) |
 | `tls` (#323, `src/tls.rs`) | 6: `/admin/tls/*`, `/admin/outbound-tls-policy` | ON |
-| `dmarc` (#324, `src/dmarc.rs`) | 4: `/admin/dmarc/*`, `/admin/auth-log` | ON (plus the `dmarc-report` worker, gateway `src/dmarc_report.rs`) |
+| `dmarc` (#324, `src/dmarc.rs`) | 4: `/admin/dmarc/*`, `/admin/auth-log` | ON (plus the `dmarc-report` worker, `src/worker/dmarc_report.rs`) |
 | `dlp` (#325, `src/dlp.rs`) | 6: `/admin/dlp/patterns`, `/admin/anti-phish`, `/admin/link-protect/audit`, `GET /link-protect` | ON |
 | `threat` (#326, `src/threat.rs`) | 4: `/admin/threat/{view}`, `/admin/threat/ip-rules` (GET, POST), `DELETE /admin/threat/ip-rules/{id}` | ON |
 | `trace` (#327, `src/trace.rs`, `src/received.rs`) | 4: `/admin/trace`, `/admin/trace/export`, `/admin/trace/{messageId}`, `GET /messages/{emailId}/trace` | ON |
@@ -34,13 +45,17 @@ module with `route`, `granted`, `seed`, `request`, `wanted` and `snapshot`, a te
 
 ## Authorization
 
-Admin gates mirror Go: `requireMailPerm` is any of `domains.read|queue.read|reports.read|
-mail.pipeline|mail.security`, `requireMailExport` is `mail.export`, `requireSecurityWrite`
-is `security.write`. A refusal writes Go's durable `console.denied` row and answers the bare
-403. None of these is org-wide-only (`audit.read`/`audit.export` are), so a domain-scoped
-admin is served, and Go has no handler-level domain filter on quarantine: a scoped admin sees
-and acts on every mailbox (mirrored, recorded as the `scoped` cases). User routes need only
-a verified token; ownership is the token's user in the same WHERE as each write.
+`requireMailPerm` accepts any of `domains.read|queue.read|reports.read|mail.pipeline|mail.security`.
+`requireMailExport` needs `mail.export` and `requireSecurityWrite` needs
+`security.write`. A permission refusal writes the durable `console.denied`
+audit entry and returns 403. Audit read and export require an org-wide grant.
+
+Quarantine list, stats, preview, release and reject restrict domain-scoped
+admins to reachable mailbox owners for the route's permission. Preview and
+actions return 404 for a row outside that scope. See the
+[quarantine scope contract](#security-fix-quarantine-domain-scope-448-511).
+User routes use the verified token's user in the ownership predicate of
+each write.
 
 ## Slice `quarantine`
 
@@ -85,7 +100,7 @@ a verified token; ownership is the token's user in the same WHERE as each write.
 
 ## Slice `spam`
 
-- HTTP side: `bins/gateway/src/mail_security_spam.rs` (handlers) and `mail_security_input.rs`
+- HTTP side: `src/http/spam.rs` (handlers) and `src/http/input.rs`
   (Go `encoding/json` decoding: folded keys, per-type `null` rules, strict 64 KiB one-object
   decoder for the sender-control action, `normalize_sender` for trusted senders).
   Reads (`dashboard`, `trusted_list`, `external_get`) tolerate scan errors as Go does.
@@ -109,7 +124,7 @@ a verified token; ownership is the token's user in the same WHERE as each write.
 
 ## Slice `tls`
 
-- HTTP side: `bins/gateway/src/mail_security_tls.rs`. Reads (`status`, `config-get`, `policy-get`)
+- HTTP side: `src/http/tls.rs`. Reads (`status`, `config-get`, `policy-get`)
   need `requireMailPerm`, writes (`config-put`, `import-cert`, `policy-put`) need
   `security.write`; none is org-wide-only. Every error is Go's bare `WriteError`. `system_config`
   is global (no tenant filter).
@@ -179,7 +194,7 @@ Detail: [slices/threat.md](slices/threat.md) (moved verbatim from this file; #32
 - `auth-log`: validates `limit` (`1..=10000`) and `since` (PostgreSQL interval) returning `400`
   on bad input, handles NULL `email` safely (`""`) without truncating rows, and propagates
   DB/scan errors as `500` instead of silently returning `200 []` (#245).
-- `dmarc-report` (`bins/gateway/src/dmarc_report.rs`): gzip-compresses and base64-encodes the
+- `dmarc-report` (`src/worker/dmarc_report.rs`): gzip-compresses and base64-encodes the
   `dmarc.xml.gz` attachment, resolves real `source_ip` from `message_trace` when present, emits
   per-row/per-outcome `<record>` blocks with accurate `dkim`/`spf` results, and orders org-name
   lookup deterministically (`ORDER BY end_time DESC, id DESC LIMIT 1`, #245).
@@ -195,7 +210,7 @@ the route's permission (list/stats `MAIL_CONSOLE`, preview `mail.export`, releas
 reject of a foreign row answer exactly like a missing one (404); stats count only reachable rows;
 release/reject repeat the rule in the UPDATE's own WHERE inside `rust_mailsec_quarantine_*` (R3).
 An organization-wide grant keeps Go's behaviour. Reviewed record: `divergences.json` (entries with
-`baseline`); test `bins/gateway/tests/secfix5.rs`; mutants `scripts/dev/test-secfix5-mutants.py`.
+`baseline`); test `bins/setjoind/tests/secfix5.rs`; mutants `scripts/dev/test-secfix5-mutants.py`.
 
 ## Spam trainer (#451)
 

@@ -47,8 +47,8 @@ discovery errors (only genuine missing optional folders are skipped); legacy
 ICS/VCF imports bump parent `jmap_state` and emit `pg_notify`; sender address/name
 order was fixed in #638 (`#221`).
 
-Protocol test: `cargo test -p setjoin-gateway --test migration_providers`.
-HTTP/effect oracle: `--test migration_runner`, with provider cases using an
+Protocol test: `cargo test -p setjoind --test suite_serial_platform migration_providers::`.
+HTTP/effect oracle: `--test suite_serial_platform migration_runner::`, with provider cases using an
 isolated DNS server, a private CA, fake SOAP/Graph/OAuth and fake S3; no request
 contacts Microsoft. Record with `GOFREE_RECORD_GO_BINARY`/`GOFREE_GO_SOURCE`,
 replay with those unset, the assigned DSNs, `REQUIRE_DB=1 --test-threads=1`.
@@ -60,7 +60,7 @@ default calendar (fail closed when none) and the conflict probe, DELETE and INSE
 calendar-belongs-to-mailbox predicate; (2) `M365Connector::pinned` refuses any Graph request,
 `@odata.nextLink`/`deltaLink` and restored checkpoint link that is not https on the cloud's
 Graph host, default port, no userinfo; (3) the three aux-object reducers are worker-only
-(`sql/DOX.md`). Tests `bins/gateway/tests/secfix9.rs`; mutants
+(`sql/DOX.md`). Tests `bins/setjoind/tests/secfix9.rs`; mutants
 `scripts/dev/test-secfix9-mutants.py`. Reviewed expectations (`tests/conformance/migration/
 divergences.json`, `security/`, sha256-pinned): `start-ews-legacy` (the legacy event now
 imports into the own calendar; Go failed on the calendar FK). The china cases are no longer

@@ -2,7 +2,7 @@
 
 Recorder rules (skipped cases, presets, client IP): `server/DOX.md#frozen-go-recording-workflow`.
 
-`setjoin-gateway --test identity_self_service` records actual covered frozen
+`cargo test -p setjoind --test suite_admin identity_self_service::` records actual covered frozen
 mailserver handlers through the front door, then replays the same requests with
 Go upstreams unset and asserts zero F21 Go hops. The domain/transaction map is
 [SELF_SERVICE.md](../../../crates/domains/identity/SELF_SERVICE.md).

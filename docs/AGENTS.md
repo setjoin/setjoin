@@ -26,6 +26,7 @@ Follow the known source path and relevant owner sections; search for unknown ent
 - Work-order/phases: `phases.md`
 - Feature matrix: `features.md`
 - Product positioning and claim gates: `product-positioning.md`
+- [Mail rules and preview limits](ref/RULES.md#preview-a-personal-rule)
 - Reducer errors: `reducer-error-codes.md`
 - Database security: `standards/DATABASE_SECURITY.md`
 - Input validation: `standards/INPUT_VALIDATION.md`
@@ -65,7 +66,7 @@ flags until a separate rollout decision.
 - Confirm every newly referenced path exists.
 - Run `git diff --check`.
 - Run `bash scripts/guards/check-agent-docs.sh` when changing hot agent/TODO context.
-- When changing reducer-error documentation, cross-check codes against `sql/` and the Rust reducer-error mapper (`server/bins/gateway/src/jmap/family/reducer_error.rs`).
+- When changing reducer-error documentation, cross-check codes against `sql/` and the Rust reducer-error mapper (`server/crates/domains/jmap/src/http/family/reducer_error.rs`).
 
 ## Child DOX Index
 

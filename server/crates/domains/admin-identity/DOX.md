@@ -1,7 +1,7 @@
 # Admin identity (F01, #277)
 
 `setjoin-admin-identity` depends only on foundation crates. The gateway adapter
-`bins/gateway/src/admin_identity.rs` translates HTTP; decoding follows Go's
+`crates/admin-adapters/src/admin_identity.rs` translates HTTP; decoding follows Go's
 `json.NewDecoder(...).Decode` (`admin_identity_input.rs`: first value only,
 case-folded keys, `null` keeps zero values, unknown keys ignored). Later F01
 slices add their own modules to this crate; no other family crate is a dependency.
@@ -110,7 +110,7 @@ whose `granted_by` is NULL; `consoles` is `null` when no console is reachable.
 
 ## Slice `scope-sets` (#279)
 
-`scope_sets.rs` plus the gateway adapter `bins/gateway/src/admin_scope_sets.rs` (its own
+`scope_sets.rs` plus the gateway adapter `crates/admin-adapters/src/admin_scope_sets.rs` (its own
 `Intercept`; the users adapter is untouched). Seven routes, ON by default: list, get (with
 per-type member labels), create, update, delete, add member, remove member. Gate:
 live `scope_sets.manage` (Go's `requireScopeSetsManage`, audited bare 403) and, for writes,
@@ -131,7 +131,7 @@ the adequacy catalog allows one family mutant per name, already taken by the use
 
 ## Slice `access-reviews` (#280)
 
-`access_reviews.rs` plus the gateway adapter `bins/gateway/src/admin_access_reviews.rs` (own
+`access_reviews.rs` plus the gateway adapter `crates/admin-adapters/src/admin_access_reviews.rs` (own
 `Intercept`). Six routes, ON by default: list, get, start, decide one item, decide many,
 close. Gate: live `roles.manage` (Go's `requireRolesManage`, audited bare 403); the actor's
 live domain scope is Go's `DomainScopeFromContext` and goes to every reducer and read
@@ -152,7 +152,7 @@ Oracle: `tests/admin_access_reviews.rs`, goldens `goldens/access-reviews-*`, cas
 
 ## Slice `sod` (#281)
 
-`sod.rs` plus the gateway adapter `bins/gateway/src/admin_sod.rs` (its own `Intercept`).
+`sod.rs` plus the gateway adapter `crates/admin-adapters/src/admin_sod.rs` (its own `Intercept`).
 Five routes, ON by default, **no new reducer and no new SQL**: Go calls the existing
 `admin_role_activate` / `admin_role_deactivate` straight from the handler, so Rust calls the
 same reducers inside one receipted command (identical effects by construction); the policy
@@ -391,7 +391,7 @@ from the stored row; the scope sits in the mutating statement's own WHERE (R3).
   `admin_can_reach_perm`. Email-address policy writes (create/update/delete/reorder/apply) need
   an org-wide `identity.write` grant (`org_policies::org_wide`, 403 + console.denied).
 
-Tests: `bins/gateway/tests/secfix4.rs` (refused foreign / allowed own / allowed global),
+Tests: `bins/setjoind/tests/secfix4.rs` (refused foreign / allowed own / allowed global),
 re-baselined goldens under `tests/conformance/admin-identity/security/`. Mutants:
 `scripts/dev/test-secfix4-mutants.py` (feature `oracle-mutants`, env `SETJOIN_SECFIX3_MUTANT`,
 reducer mutants reload a bug-restored reducer into the disposable DB).

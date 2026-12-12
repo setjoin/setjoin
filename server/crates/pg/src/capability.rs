@@ -800,7 +800,36 @@ impl<M: sealed::TxMode> MailboxTx<M> {
     }
 }
 
+// Only the executor may touch transaction settings. pg_settings reports
+// statement_timeout in milliseconds, independent of the formatted GUC unit.
+// Zero means unlimited, so it must never be sent as a requested ceiling.
+async fn cap_read_statement_timeout(
+    lease: &ManagedLease,
+    ceiling: Duration,
+) -> Result<(), StatementFailure> {
+    let ms = ceiling.as_millis().clamp(1, i32::MAX as u128) as i32;
+    lease
+        .client()
+        .query_typed(
+            "SELECT pg_catalog.set_config('statement_timeout', \
+           LEAST($1, NULLIF((SELECT setting::int FROM pg_catalog.pg_settings \
+             WHERE name = 'statement_timeout'), 0))::text, true)",
+            &[(&ms, Type::INT4)],
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| StatementFailure::from_db(&error))
+}
+
 impl MailboxTx<ReadOnly> {
+    /// Shorten the server-side statement timeout for this read transaction only.
+    pub async fn cap_statement_timeout(
+        &mut self,
+        ceiling: Duration,
+    ) -> Result<(), StatementFailure> {
+        cap_read_statement_timeout(&self.lease, ceiling).await
+    }
+
     /// Execute one admitted `SELECT` inside the `BEGIN READ ONLY` transaction.
     pub async fn query(
         &mut self,
@@ -1420,6 +1449,14 @@ pub struct AdminSensitiveRead {
 }
 
 impl AdminSensitiveRead {
+    /// Shorten the server-side statement timeout for this audited read only.
+    pub async fn cap_statement_timeout(
+        &mut self,
+        ceiling: Duration,
+    ) -> Result<(), StatementFailure> {
+        cap_read_statement_timeout(&self.lease, ceiling).await
+    }
+
     pub const fn actor(&self) -> ActorId {
         self.principal.actor
     }
@@ -5309,11 +5346,23 @@ impl WorkerPool {
         &self,
         timeout: Duration,
     ) -> Result<WorkerTx, StatementFailure> {
+        self.begin_read_committed_write_bounded_with(timeout, None, None)
+            .await
+    }
+
+    /// Require a fresh statement snapshot after waiting for a lock, while also
+    /// bounding lock acquisition and idle time inside the worker transaction.
+    pub async fn begin_read_committed_write_bounded_with(
+        &self,
+        timeout: Duration,
+        idle_in_tx_timeout: Option<Duration>,
+        lock_timeout: Option<Duration>,
+    ) -> Result<WorkerTx, StatementFailure> {
         self.begin_bounded_worker_write(
             "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE",
             timeout,
-            None,
-            None,
+            idle_in_tx_timeout,
+            lock_timeout,
         )
         .await
     }

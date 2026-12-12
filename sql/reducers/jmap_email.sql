@@ -459,7 +459,7 @@ $$ LANGUAGE plpgsql STABLE;
 CREATE OR REPLACE FUNCTION jmap_email_set_update(
   p_mailbox_id BIGINT,
   p_updates    JSONB
-) RETURNS JSONB AS $$
+) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_id           BIGINT;
   v_patch        JSONB;
@@ -469,6 +469,7 @@ DECLARE
   v_new_state    BIGINT;
   v_folder_id    BIGINT;
   v_old_folder   BIGINT;
+  v_msg_received_at TIMESTAMPTZ;
   v_is_read      BOOL;
   -- Patchable message fields before/after this message's patch, and whether
   -- anything (fields or labels) actually changed.
@@ -498,10 +499,10 @@ BEGIN
   LOOP
     BEGIN
       -- Verify message exists
-      SELECT is_read,
+      SELECT is_read, received_at,
              jsonb_build_array(is_read, is_flagged, is_answered, is_draft,
                                flag_due_at, flag_reminder_at, pinned_at)
-      INTO v_is_read, v_fields_before
+      INTO v_is_read, v_msg_received_at, v_fields_before
       FROM messages WHERE id = v_id AND mailbox_id = p_mailbox_id FOR UPDATE;
       v_changed := FALSE;
 
@@ -510,11 +511,11 @@ BEGIN
           jsonb_build_object('type', 'notFound'));
         CONTINUE;
       END IF;
-      SELECT tag_id INTO v_old_folder
-      FROM message_tags
-      WHERE message_id = v_id AND is_primary = TRUE
+      SELECT mt.tag_id INTO v_old_folder
+      FROM message_tags mt JOIN tags t ON t.id = mt.tag_id AND t.mailbox_id = p_mailbox_id
+      WHERE mt.message_id = v_id AND mt.received_at = v_msg_received_at AND mt.is_primary
       LIMIT 1
-      FOR UPDATE;
+      FOR UPDATE OF mt;
 
       IF jsonb_typeof(v_patch) != 'object' THEN
         v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
@@ -610,7 +611,7 @@ BEGIN
           v_old_read BOOL;
         BEGIN
           SELECT is_read INTO v_old_read
-          FROM messages WHERE id = v_id AND mailbox_id = p_mailbox_id;
+          FROM messages WHERE id = v_id AND received_at = v_msg_received_at AND mailbox_id = p_mailbox_id;
 
           UPDATE messages SET
             is_read = COALESCE((v_kw->>'$seen')::BOOL, is_read),
@@ -621,7 +622,7 @@ BEGIN
             -- stale flag_reminder_at never fires for an un-flagged message (A2).
             flag_due_at = CASE WHEN (v_kw->>'$flagged') = 'false' THEN NULL ELSE flag_due_at END,
             flag_reminder_at = CASE WHEN (v_kw->>'$flagged') = 'false' THEN NULL ELSE flag_reminder_at END
-          WHERE id = v_id AND mailbox_id = p_mailbox_id
+          WHERE id = v_id AND received_at = v_msg_received_at AND mailbox_id = p_mailbox_id
           RETURNING is_read INTO v_new_read;
 
           -- Adjust unread count on ALL tags for this message
@@ -633,7 +634,7 @@ BEGIN
               AND id IN (
                 SELECT tag_id FROM message_tags
                 WHERE message_id = v_id
-                  AND received_at = (SELECT received_at FROM messages WHERE id = v_id AND mailbox_id = p_mailbox_id)
+                  AND received_at = v_msg_received_at
               );
           END IF;
         END;
@@ -642,33 +643,31 @@ BEGIN
       -- Handle follow-up flag fields (A2). Stored only; A6's scan fires them.
       IF v_patch ? 'flagDueAt' THEN
         UPDATE messages SET flag_due_at = NULLIF(v_patch->>'flagDueAt', '')::TIMESTAMPTZ
-        WHERE id = v_id AND mailbox_id = p_mailbox_id;
+        WHERE id = v_id AND received_at = v_msg_received_at AND mailbox_id = p_mailbox_id;
       END IF;
       IF v_patch ? 'flagReminderAt' THEN
         UPDATE messages SET flag_reminder_at = NULLIF(v_patch->>'flagReminderAt', '')::TIMESTAMPTZ
-        WHERE id = v_id AND mailbox_id = p_mailbox_id;
+        WHERE id = v_id AND received_at = v_msg_received_at AND mailbox_id = p_mailbox_id;
       END IF;
 
       -- Handle pinned toggle (true → NOW(), null/false → NULL)
       IF v_patch ? 'pinned' THEN
         UPDATE messages SET pinned_at = CASE WHEN (v_patch->>'pinned')::BOOL THEN NOW() ELSE NULL END
-        WHERE id = v_id AND mailbox_id = p_mailbox_id;
+        WHERE id = v_id AND received_at = v_msg_received_at AND mailbox_id = p_mailbox_id;
       END IF;
 
       -- Handle mailboxIds (whole object or RFC 8620 mailboxIds/* patch paths)
       IF v_patch ? 'mailboxIds' OR v_has_mb_patch THEN
         DECLARE
-          v_new_primary BIGINT := v_old_folder;
+          v_new_primary BIGINT;
           v_tag_id      BIGINT;
           v_add_group   TEXT;
-          v_msg_received_at TIMESTAMPTZ;
           v_want_tags   BIGINT[] := '{}'::BIGINT[];
+          v_inbox_id    BIGINT;
+          v_return_to_inbox BOOLEAN;
         BEGIN
-          SELECT received_at INTO v_msg_received_at
-          FROM messages WHERE id = v_id AND mailbox_id = p_mailbox_id;
-
           IF v_patch ? 'mailboxIds' THEN
-            -- Validate every tag of the mailboxIds map; first one becomes primary
+            -- Validate every tag before choosing the primary membership.
             FOR v_tag_id IN SELECT key::BIGINT FROM jsonb_each(v_patch->'mailboxIds')
             LOOP
               -- Verify tag belongs to p_mailbox_id's mailbox (R3: ownership check)
@@ -679,9 +678,6 @@ BEGIN
                   USING ERRCODE = 'BZ002', HINT = '{"type":"forbidden","tag_id":"' || v_tag_id || '"}';
               END IF;
 
-              IF v_new_primary IS NULL THEN
-                v_new_primary := v_tag_id;
-              END IF;
               v_want_tags := array_append(v_want_tags, v_tag_id);
             END LOOP;
           ELSE
@@ -720,16 +716,23 @@ BEGIN
                 v_want_tags := array_append(v_want_tags, v_tag_id);
               END IF;
             END LOOP;
+          END IF;
 
-            IF v_old_folder IS NOT NULL AND v_old_folder = ANY(v_want_tags) THEN
-              v_new_primary := v_old_folder;
-            ELSE
-              SELECT u.t INTO v_new_primary
-              FROM unnest(v_want_tags) WITH ORDINALITY AS u(t, ord)
-              JOIN tags tg ON tg.id = u.t AND tg.mailbox_id = p_mailbox_id
-              ORDER BY (tg.exclusive_group IS NOT DISTINCT FROM 'location') DESC, u.ord
-              LIMIT 1;
-            END IF;
+          SELECT id INTO v_inbox_id FROM public.tags
+           WHERE mailbox_id = p_mailbox_id AND name = 'Inbox'
+             AND exclusive_group = 'location' AND id = ANY(v_want_tags);
+          IF v_old_folder IS NOT NULL AND v_old_folder = ANY(v_want_tags) THEN
+            v_new_primary := v_old_folder;
+          ELSIF v_patch ? 'mailboxIds' THEN
+            -- A return from Trash needs a new primary. Preserve the existing
+            -- whole-map behavior for label-only moves and other destinations.
+            v_new_primary := COALESCE(v_inbox_id, v_old_folder, v_want_tags[1]);
+          ELSE
+            SELECT u.t INTO v_new_primary
+            FROM unnest(v_want_tags) WITH ORDINALITY AS u(t, ord)
+            JOIN tags tg ON tg.id = u.t AND tg.mailbox_id = p_mailbox_id
+            ORDER BY (tg.exclusive_group IS NOT DISTINCT FROM 'location') DESC, u.ord
+            LIMIT 1;
           END IF;
 
           -- Re-label only when the requested (tag, primary) set differs from the
@@ -749,6 +752,12 @@ BEGIN
             UNION ALL
             (SELECT * FROM want EXCEPT SELECT * FROM cur)
           ) THEN
+            -- Relabeling rewrites every membership, even an unchanged Inbox.
+            -- Observe the old membership before deletion. rule_rescue verifies
+            -- the final persisted Inbox after the exclusive-group trigger.
+            v_return_to_inbox := v_inbox_id IS NOT NULL
+              AND NOT public.rule_message_in_inbox(p_mailbox_id, v_id, v_msg_received_at);
+
             -- Remove all current tags (counters handled by trigger)
             DELETE FROM message_tags
             WHERE message_id = v_id AND received_at = v_msg_received_at
@@ -763,6 +772,9 @@ BEGIN
                       v_new_primary IS NOT NULL AND v_tag_id = v_new_primary);
             END LOOP;
 
+            IF v_return_to_inbox THEN
+              PERFORM public.rule_rescue(p_mailbox_id, v_id, v_msg_received_at, 'inbox');
+            END IF;
             -- Bump mailbox state
             PERFORM bump_tag_mailbox_state(p_mailbox_id);
             v_changed := TRUE;
@@ -776,7 +788,7 @@ BEGIN
         SELECT jsonb_build_array(is_read, is_flagged, is_answered, is_draft,
                                  flag_due_at, flag_reminder_at, pinned_at)
         INTO v_fields_after
-        FROM messages WHERE id = v_id AND mailbox_id = p_mailbox_id;
+        FROM messages WHERE id = v_id AND received_at = v_msg_received_at AND mailbox_id = p_mailbox_id;
         v_changed := v_fields_after IS DISTINCT FROM v_fields_before;
       END IF;
       IF v_changed THEN
@@ -982,7 +994,7 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE FUNCTION jmap_email_recover(
   p_mailbox_id BIGINT,
   p_ids        BIGINT[]
-) RETURNS JSONB AS $$
+) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_recovered     JSONB    := '[]'::JSONB;
   v_notRecovered  JSONB    := '{}'::JSONB;
@@ -991,6 +1003,7 @@ DECLARE
   v_received_at   TIMESTAMPTZ;
   v_size_bytes    BIGINT;
   v_recovered_ids BIGINT[] := '{}'::BIGINT[];
+  v_had_inbox     BOOLEAN;
 BEGIN
   -- Canonical #481 lock order (mailboxes -> messages -> message_tags).
   PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
@@ -1023,7 +1036,11 @@ BEGIN
 
       -- Move back to Inbox through the single location seam. Batch loop with ONE
       -- batch-collapsed bump + precise journal rows after the loop.
+      v_had_inbox := public.rule_message_in_inbox(p_mailbox_id, v_id, v_received_at);
       PERFORM transition_message_location(v_id, v_received_at, 'Inbox', p_mailbox_id, 'user', FALSE);
+      IF NOT v_had_inbox THEN
+        PERFORM public.rule_rescue(p_mailbox_id, v_id, v_received_at, 'inbox');
+      END IF;
 
       UPDATE mailboxes SET used_bytes = used_bytes + v_size_bytes
       WHERE id = p_mailbox_id;
@@ -1226,7 +1243,7 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE FUNCTION jmap_email_set_create(
   p_mailbox_id BIGINT,
   p_creates    JSONB
-) RETURNS JSONB AS $$
+) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_created      JSONB := '{}'::JSONB;
   v_notCreated   JSONB := '{}'::JSONB;
@@ -1268,6 +1285,7 @@ DECLARE
   v_vote_options JSONB;
   v_vote_response TEXT;
   v_reply_to_arr JSONB;
+  v_parent       RECORD;
 BEGIN
   SELECT jmap_email_state INTO v_old_state FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
   v_new_state := v_old_state;
@@ -1339,6 +1357,8 @@ BEGIN
         CONTINUE;
       END IF;
 
+      SELECT * INTO v_parent FROM public.resolve_reply_parent(p_mailbox_id, v_obj->'inReplyTo');
+
       -- Generate Message-ID
       v_message_id := '<' || gen_random_uuid()::TEXT || '@mailserver>';
 
@@ -1352,6 +1372,10 @@ BEGIN
         v_raw_msg := v_raw_msg || 'From: ' || email_header_value(v_from_name) || ' <' || email_header_value(v_from_addr) || '>' || E'\r\n';
       ELSE
         v_raw_msg := v_raw_msg || 'From: ' || email_header_value(v_from_addr) || E'\r\n';
+      END IF;
+
+      IF v_parent.message_id IS NOT NULL THEN
+        v_raw_msg := v_raw_msg || 'In-Reply-To: ' || email_header_value(v_parent.message_id) || E'\r\n';
       END IF;
 
       -- To header
@@ -1494,10 +1518,11 @@ BEGIN
         mailbox_id, folder_id,
         message_id, subject, from_addr, from_name,
         to_addrs, cc_addrs, bcc_addrs, reply_to,
+        in_reply_to, reply_parent_id, reply_parent_received_at,
         body_text, body_html,
         size_bytes, has_attachments,
         thread_id, raw_ref, sent_at,
-        is_read, is_draft, imap_uid,
+        is_read, is_draft, submission_handed_off, imap_uid,
         priority, sensitivity, read_receipt_requested, delivery_receipt_requested,
         vote_options, scheduled_at,
         held, received_at
@@ -1505,11 +1530,13 @@ BEGIN
         p_mailbox_id, v_first_tag_id,
         v_message_id, v_subject, v_from_addr, v_from_name,
         v_to_addrs, v_cc_addrs, v_bcc_addrs, v_reply_to,
+        v_parent.message_id, v_parent.id, v_parent.received_at,
         v_text_body, v_html_body,
         v_size_bytes, (jsonb_array_length(v_attachments) > 0),
-        compute_thread_id(v_message_id, v_obj->>'inReplyTo', v_obj->>'references', p_mailbox_id),
+        COALESCE(v_parent.thread_id,
+          compute_thread_id(v_message_id, v_obj->>'inReplyTo', v_obj->>'references', p_mailbox_id)),
         v_raw_msg, COALESCE(v_scheduled_at, v_now),
-        FALSE, TRUE, next_imap_uid_for_tag(v_first_tag_id),
+        FALSE, TRUE, FALSE, next_imap_uid_for_tag(v_first_tag_id),
         v_priority, v_sensitivity, v_read_rr, v_deliver_rr,
         v_vote_options, v_scheduled_at,
         FALSE, v_now

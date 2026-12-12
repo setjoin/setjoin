@@ -44,15 +44,15 @@
       "mutator": false,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/mod.rs",
-        "server/bins/gateway/src/jmap/family/task.rs"
+        "server/crates/domains/jmap/src/http/family/mod.rs",
+        "server/crates/domains/jmap/src/http/family/task.rs"
       ],
       "cases": [
         {
           "kind": "success",
           "golden": "server/tests/conformance/jmap/families/tasks/task-get-success.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_get_success"
           }
@@ -61,7 +61,7 @@
           "kind": "success",
           "golden": "server/tests/conformance/jmap/families/tasks/task-get-mixed-ids.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_get_mixed_ids"
           }
@@ -70,7 +70,7 @@
           "kind": "cross-tenant",
           "golden": "server/tests/conformance/jmap/families/tasks/task-get-cross-tenant.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_get_cross_tenant"
           }
@@ -79,7 +79,7 @@
           "kind": "invalid-input",
           "golden": "server/tests/conformance/jmap/families/tasks/task-get-invalid-input.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_get_invalid_input"
           }
@@ -88,7 +88,7 @@
           "kind": "delegate-personal",
           "golden": "server/tests/conformance/jmap/families/tasks/task-get-delegate-personal.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_get_delegate_personal"
           }
@@ -97,7 +97,7 @@
           "kind": "entitlement-denied",
           "golden": "server/tests/conformance/jmap/families/tasks/task-get-entitlement-denied.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_get_entitlement_denied"
           }
@@ -105,14 +105,14 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_373::task_get_status_mutant"
       },
       "family_mutants": [
         {
           "name": "no-tenant-filter",
-          "package": "setjoin-gateway",
+          "package": "setjoind",
           "target": "suite_jmap_family",
           "test": "jmap_family_373::task_get_no_tenant_filter_mutant"
         }
@@ -130,15 +130,15 @@
       "mutator": false,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/mod.rs",
-        "server/bins/gateway/src/jmap/family/task.rs"
+        "server/crates/domains/jmap/src/http/family/mod.rs",
+        "server/crates/domains/jmap/src/http/family/task.rs"
       ],
       "cases": [
         {
           "kind": "success",
           "golden": "server/tests/conformance/jmap/families/tasks/task-query-success.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_query_success"
           }
@@ -147,7 +147,7 @@
           "kind": "cross-tenant",
           "golden": "server/tests/conformance/jmap/families/tasks/task-query-cross-tenant.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_query_cross_tenant"
           }
@@ -156,7 +156,7 @@
           "kind": "invalid-input",
           "golden": "server/tests/conformance/jmap/families/tasks/task-query-invalid-input.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_query_invalid_input"
           }
@@ -165,7 +165,7 @@
           "kind": "delegate-personal",
           "golden": "server/tests/conformance/jmap/families/tasks/task-query-delegate-personal.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_query_delegate_personal"
           }
@@ -174,7 +174,7 @@
           "kind": "entitlement-denied",
           "golden": "server/tests/conformance/jmap/families/tasks/task-query-entitlement-denied.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_query_entitlement_denied"
           }
@@ -182,7 +182,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_373::task_query_status_mutant"
       }
@@ -199,15 +199,15 @@
       "mutator": false,
       "state": true,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/mod.rs",
-        "server/bins/gateway/src/jmap/family/task.rs"
+        "server/crates/domains/jmap/src/http/family/mod.rs",
+        "server/crates/domains/jmap/src/http/family/task.rs"
       ],
       "cases": [
         {
           "kind": "success",
           "golden": "server/tests/conformance/jmap/families/tasks/task-changes-success.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_changes_success"
           }
@@ -216,7 +216,7 @@
           "kind": "cross-tenant",
           "golden": "server/tests/conformance/jmap/families/tasks/task-changes-cross-tenant.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_changes_cross_tenant"
           }
@@ -225,7 +225,7 @@
           "kind": "invalid-input",
           "golden": "server/tests/conformance/jmap/families/tasks/task-changes-invalid-input.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_changes_invalid_input"
           }
@@ -234,7 +234,7 @@
           "kind": "state-mismatch",
           "golden": "server/tests/conformance/jmap/families/tasks/task-changes-state-mismatch.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_changes_state_mismatch"
           }
@@ -243,7 +243,7 @@
           "kind": "delegate-personal",
           "golden": "server/tests/conformance/jmap/families/tasks/task-changes-delegate-personal.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_changes_delegate_personal"
           }
@@ -252,7 +252,7 @@
           "kind": "entitlement-denied",
           "golden": "server/tests/conformance/jmap/families/tasks/task-changes-entitlement-denied.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_changes_entitlement_denied"
           }
@@ -260,7 +260,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_373::task_changes_status_mutant"
       }
@@ -277,8 +277,8 @@
       "mutator": true,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/mod.rs",
-        "server/bins/gateway/src/jmap/family/task.rs"
+        "server/crates/domains/jmap/src/http/family/mod.rs",
+        "server/crates/domains/jmap/src/http/family/task.rs"
       ],
       "cases": [
         {
@@ -286,7 +286,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-set-success.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-set-success-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_set_success"
           }
@@ -296,7 +296,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-set-repeat.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-set-repeat-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_set_repeat"
           }
@@ -306,7 +306,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-set-update-destroy.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-set-update-destroy-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_set_update_destroy"
           }
@@ -316,7 +316,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-set-cross-tenant.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-set-cross-tenant-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_set_cross_tenant"
           }
@@ -326,7 +326,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-set-invalid-input.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-set-invalid-input-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_set_invalid_input"
           }
@@ -336,7 +336,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-set-delegate-personal.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-set-delegate-personal-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_set_delegate_personal"
           }
@@ -346,7 +346,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-set-entitlement-denied.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-set-entitlement-denied-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_set_entitlement_denied"
           }
@@ -354,7 +354,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_373::task_set_status_mutant"
       }
@@ -371,15 +371,15 @@
       "mutator": false,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/mod.rs",
-        "server/bins/gateway/src/jmap/family/task.rs"
+        "server/crates/domains/jmap/src/http/family/mod.rs",
+        "server/crates/domains/jmap/src/http/family/task.rs"
       ],
       "cases": [
         {
           "kind": "success",
           "golden": "server/tests/conformance/jmap/families/tasks/task-comment-get-success.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_comment_get_success"
           }
@@ -388,7 +388,7 @@
           "kind": "cross-tenant",
           "golden": "server/tests/conformance/jmap/families/tasks/task-comment-get-cross-tenant.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_comment_get_cross_tenant"
           }
@@ -397,7 +397,7 @@
           "kind": "invalid-input",
           "golden": "server/tests/conformance/jmap/families/tasks/task-comment-get-invalid-input.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_comment_get_invalid_input"
           }
@@ -406,7 +406,7 @@
           "kind": "delegate-personal",
           "golden": "server/tests/conformance/jmap/families/tasks/task-comment-get-delegate-personal.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_comment_get_delegate_personal"
           }
@@ -415,7 +415,7 @@
           "kind": "entitlement-denied",
           "golden": "server/tests/conformance/jmap/families/tasks/task-comment-get-entitlement-denied.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_comment_get_entitlement_denied"
           }
@@ -423,7 +423,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_373::task_comment_get_status_mutant"
       }
@@ -440,8 +440,8 @@
       "mutator": true,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/mod.rs",
-        "server/bins/gateway/src/jmap/family/task.rs"
+        "server/crates/domains/jmap/src/http/family/mod.rs",
+        "server/crates/domains/jmap/src/http/family/task.rs"
       ],
       "cases": [
         {
@@ -449,7 +449,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-comment-set-success.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-comment-set-success-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_comment_set_success"
           }
@@ -459,7 +459,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-comment-set-repeat.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-comment-set-repeat-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_comment_set_repeat"
           }
@@ -469,7 +469,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-comment-set-cross-tenant.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-comment-set-cross-tenant-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_comment_set_cross_tenant"
           }
@@ -479,7 +479,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-comment-set-invalid-input.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-comment-set-invalid-input-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_comment_set_invalid_input"
           }
@@ -489,7 +489,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-comment-set-delegate-personal.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-comment-set-delegate-personal-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_comment_set_delegate_personal"
           }
@@ -499,7 +499,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-comment-set-entitlement-denied.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-comment-set-entitlement-denied-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_comment_set_entitlement_denied"
           }
@@ -507,7 +507,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_373::task_comment_set_status_mutant"
       }
@@ -524,15 +524,15 @@
       "mutator": false,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/mod.rs",
-        "server/bins/gateway/src/jmap/family/task_list.rs"
+        "server/crates/domains/jmap/src/http/family/mod.rs",
+        "server/crates/domains/jmap/src/http/family/task_list.rs"
       ],
       "cases": [
         {
           "kind": "success",
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-get-success.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_get_success"
           }
@@ -541,7 +541,7 @@
           "kind": "foreign-object",
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-get-foreign-object.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_get_foreign_object"
           }
@@ -550,7 +550,7 @@
           "kind": "invalid-input",
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-get-invalid-input.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_get_invalid_input"
           }
@@ -559,7 +559,7 @@
           "kind": "entitlement-denied",
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-get-entitlement-denied.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_get_entitlement_denied"
           }
@@ -567,7 +567,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_373::task_list_get_status_mutant"
       }
@@ -584,8 +584,8 @@
       "mutator": true,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/mod.rs",
-        "server/bins/gateway/src/jmap/family/task_list.rs"
+        "server/crates/domains/jmap/src/http/family/mod.rs",
+        "server/crates/domains/jmap/src/http/family/task_list.rs"
       ],
       "cases": [
         {
@@ -593,7 +593,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-set-success.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-list-set-success-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_set_success"
           }
@@ -603,7 +603,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-set-repeat.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-list-set-repeat-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_set_repeat"
           }
@@ -613,7 +613,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-set-update-destroy.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-list-set-update-destroy-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_set_update_destroy"
           }
@@ -623,7 +623,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-set-foreign-object.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-list-set-foreign-object-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_set_foreign_object"
           }
@@ -633,7 +633,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-set-invalid-input.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-list-set-invalid-input-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_set_invalid_input"
           }
@@ -643,7 +643,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-set-entitlement-denied.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-list-set-entitlement-denied-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_set_entitlement_denied"
           }
@@ -651,7 +651,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_373::task_list_set_status_mutant"
       }
@@ -668,8 +668,8 @@
       "mutator": true,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/mod.rs",
-        "server/bins/gateway/src/jmap/family/task_list.rs"
+        "server/crates/domains/jmap/src/http/family/mod.rs",
+        "server/crates/domains/jmap/src/http/family/task_list.rs"
       ],
       "cases": [
         {
@@ -677,7 +677,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-member-set-success.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-list-member-set-success-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_member_set_success"
           }
@@ -687,7 +687,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-member-set-repeat.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-list-member-set-repeat-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_member_set_repeat"
           }
@@ -697,7 +697,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-member-set-self-leave.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-list-member-set-self-leave-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_member_set_self_leave"
           }
@@ -707,7 +707,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-member-set-foreign-object.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-list-member-set-foreign-object-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_member_set_foreign_object"
           }
@@ -717,7 +717,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-member-set-nonexistent-list.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-list-member-set-nonexistent-list-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_member_set_nonexistent_list"
           }
@@ -727,7 +727,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-member-set-invalid-input.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-list-member-set-invalid-input-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_member_set_invalid_input"
           }
@@ -737,7 +737,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-member-set-entitlement-denied.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-list-member-set-entitlement-denied-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_member_set_entitlement_denied"
           }
@@ -745,7 +745,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_373::task_list_member_set_status_mutant"
       }
@@ -762,15 +762,15 @@
       "mutator": false,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/mod.rs",
-        "server/bins/gateway/src/jmap/family/task_list.rs"
+        "server/crates/domains/jmap/src/http/family/mod.rs",
+        "server/crates/domains/jmap/src/http/family/task_list.rs"
       ],
       "cases": [
         {
           "kind": "success",
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-tasks-success.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_tasks_success"
           }
@@ -779,7 +779,7 @@
           "kind": "foreign-object",
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-tasks-foreign-object.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_tasks_foreign_object"
           }
@@ -788,7 +788,7 @@
           "kind": "invalid-input",
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-tasks-invalid-input.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_tasks_invalid_input"
           }
@@ -797,7 +797,7 @@
           "kind": "entitlement-denied",
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-tasks-entitlement-denied.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_tasks_entitlement_denied"
           }
@@ -805,7 +805,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_373::task_list_tasks_status_mutant"
       }
@@ -822,8 +822,8 @@
       "mutator": true,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/mod.rs",
-        "server/bins/gateway/src/jmap/family/task_list.rs"
+        "server/crates/domains/jmap/src/http/family/mod.rs",
+        "server/crates/domains/jmap/src/http/family/task_list.rs"
       ],
       "cases": [
         {
@@ -831,7 +831,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-task-set-success.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-list-task-set-success-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_task_set_success"
           }
@@ -841,7 +841,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-task-set-repeat.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-list-task-set-repeat-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_task_set_repeat"
           }
@@ -851,7 +851,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-task-set-update-destroy.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-list-task-set-update-destroy-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_task_set_update_destroy"
           }
@@ -861,7 +861,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-task-set-foreign-object.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-list-task-set-foreign-object-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_task_set_foreign_object"
           }
@@ -871,7 +871,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-task-set-invalid-input.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-list-task-set-invalid-input-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_task_set_invalid_input"
           }
@@ -881,7 +881,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-task-set-entitlement-denied.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-list-task-set-entitlement-denied-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_list_task_set_entitlement_denied"
           }
@@ -889,7 +889,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_373::task_list_task_set_status_mutant"
       }
@@ -906,15 +906,15 @@
       "mutator": false,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/mod.rs",
-        "server/bins/gateway/src/jmap/family/task_list.rs"
+        "server/crates/domains/jmap/src/http/family/mod.rs",
+        "server/crates/domains/jmap/src/http/family/task_list.rs"
       ],
       "cases": [
         {
           "kind": "success",
           "golden": "server/tests/conformance/jmap/families/tasks/task-assigned-get-success.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_assigned_get_success"
           }
@@ -923,7 +923,7 @@
           "kind": "foreign-object",
           "golden": "server/tests/conformance/jmap/families/tasks/task-assigned-get-foreign-object.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_assigned_get_foreign_object"
           }
@@ -932,7 +932,7 @@
           "kind": "invalid-input",
           "golden": "server/tests/conformance/jmap/families/tasks/task-assigned-get-invalid-input.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_assigned_get_invalid_input"
           }
@@ -941,7 +941,7 @@
           "kind": "entitlement-denied",
           "golden": "server/tests/conformance/jmap/families/tasks/task-assigned-get-entitlement-denied.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_assigned_get_entitlement_denied"
           }
@@ -949,7 +949,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_373::task_assigned_get_status_mutant"
       }
@@ -966,8 +966,8 @@
       "mutator": true,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/mod.rs",
-        "server/bins/gateway/src/jmap/family/task_list.rs"
+        "server/crates/domains/jmap/src/http/family/mod.rs",
+        "server/crates/domains/jmap/src/http/family/task_list.rs"
       ],
       "cases": [
         {
@@ -975,7 +975,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-assigned-set-status-success.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-assigned-set-status-success-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_assigned_set_status_success"
           }
@@ -985,7 +985,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-assigned-set-status-repeat.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-assigned-set-status-repeat-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_assigned_set_status_repeat"
           }
@@ -995,7 +995,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-assigned-set-status-foreign-object.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-assigned-set-status-foreign-object-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_assigned_set_status_foreign_object"
           }
@@ -1005,7 +1005,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-assigned-set-status-invalid-input.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-assigned-set-status-invalid-input-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_assigned_set_status_invalid_input"
           }
@@ -1015,7 +1015,7 @@
           "golden": "server/tests/conformance/jmap/families/tasks/task-assigned-set-status-entitlement-denied.json",
           "row_golden": "server/tests/conformance/jmap/families/tasks/task-assigned-set-status-entitlement-denied-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_373::task_assigned_set_status_entitlement_denied"
           }
@@ -1023,7 +1023,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_373::task_assigned_set_status_status_mutant"
       }

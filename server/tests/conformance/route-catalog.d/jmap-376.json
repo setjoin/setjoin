@@ -40,14 +40,14 @@
       "mutator": false,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/vendor_mail.rs"
+        "server/crates/domains/jmap/src/http/family/vendor_mail.rs"
       ],
       "cases": [
         {
           "kind": "success",
           "golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-list-success.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::saved_search_list_success"
           }
@@ -56,7 +56,7 @@
           "kind": "cross-tenant",
           "golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-list-cross-tenant.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::saved_search_list_cross_tenant"
           }
@@ -65,7 +65,7 @@
           "kind": "invalid-input",
           "golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-list-invalid.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::saved_search_list_invalid"
           }
@@ -74,7 +74,7 @@
           "kind": "delegate-personal",
           "golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-list-delegate-personal.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::saved_search_list_delegate_personal"
           }
@@ -82,7 +82,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_376::saved_search_list_status_mutant"
       }
@@ -99,7 +99,7 @@
       "mutator": true,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/vendor_mail.rs"
+        "server/crates/domains/jmap/src/http/family/vendor_mail.rs"
       ],
       "cases": [
         {
@@ -107,7 +107,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-set-success.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-set-success-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::saved_search_set_success"
           }
@@ -117,7 +117,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-set-cross-tenant.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-set-cross-tenant-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::saved_search_set_cross_tenant"
           }
@@ -127,7 +127,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-set-invalid.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-set-invalid-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::saved_search_set_invalid"
           }
@@ -137,7 +137,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-set-delegate-personal.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-set-delegate-personal-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::saved_search_set_delegate_personal"
           }
@@ -147,7 +147,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-set-repeat.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-set-repeat-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::saved_search_set_repeat"
           }
@@ -155,7 +155,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_376::saved_search_set_status_mutant"
       }
@@ -172,7 +172,7 @@
       "mutator": true,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/vendor_mail.rs"
+        "server/crates/domains/jmap/src/http/family/vendor_mail.rs"
       ],
       "cases": [
         {
@@ -180,7 +180,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-delete-success.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-delete-success-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::saved_search_delete_success"
           }
@@ -190,7 +190,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-delete-cross-tenant.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-delete-cross-tenant-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::saved_search_delete_cross_tenant"
           }
@@ -200,7 +200,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-delete-invalid.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-delete-invalid-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::saved_search_delete_invalid"
           }
@@ -210,7 +210,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-delete-delegate-personal.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-delete-delegate-personal-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::saved_search_delete_delegate_personal"
           }
@@ -220,7 +220,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-delete-repeat.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/saved-search-delete-repeat-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::saved_search_delete_repeat"
           }
@@ -228,7 +228,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_376::saved_search_delete_status_mutant"
       }
@@ -245,14 +245,14 @@
       "mutator": false,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/vendor_mail.rs"
+        "server/crates/domains/jmap/src/http/family/vendor_mail.rs"
       ],
       "cases": [
         {
           "kind": "success",
           "golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-get-success.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::quick_step_get_success"
           }
@@ -261,7 +261,7 @@
           "kind": "cross-tenant",
           "golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-get-cross-tenant.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::quick_step_get_cross_tenant"
           }
@@ -270,7 +270,7 @@
           "kind": "invalid-input",
           "golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-get-invalid.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::quick_step_get_invalid"
           }
@@ -279,7 +279,7 @@
           "kind": "delegate-personal",
           "golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-get-delegate-personal.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::quick_step_get_delegate_personal"
           }
@@ -287,14 +287,14 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_376::quick_step_get_status_mutant"
       },
       "family_mutants": [
         {
           "name": "no-tenant-filter",
-          "package": "setjoin-gateway",
+          "package": "setjoind",
           "target": "suite_jmap_family",
           "test": "jmap_family_376::quick_step_get_no_tenant_filter_mutant"
         }
@@ -312,7 +312,7 @@
       "mutator": true,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/vendor_mail.rs"
+        "server/crates/domains/jmap/src/http/family/vendor_mail.rs"
       ],
       "cases": [
         {
@@ -320,7 +320,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-set-success.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-set-success-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::quick_step_set_success"
           }
@@ -330,7 +330,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-set-update.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-set-update-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::quick_step_set_update"
           }
@@ -340,7 +340,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-set-destroy.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-set-destroy-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::quick_step_set_destroy"
           }
@@ -350,7 +350,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-set-cross-tenant.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-set-cross-tenant-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::quick_step_set_cross_tenant"
           }
@@ -360,7 +360,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-set-invalid.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-set-invalid-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::quick_step_set_invalid"
           }
@@ -370,7 +370,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-set-delegate-personal.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-set-delegate-personal-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::quick_step_set_delegate_personal"
           }
@@ -380,7 +380,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-set-repeat.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-set-repeat-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::quick_step_set_repeat"
           }
@@ -388,7 +388,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_376::quick_step_set_status_mutant"
       }
@@ -405,7 +405,7 @@
       "mutator": true,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/vendor_mail.rs"
+        "server/crates/domains/jmap/src/http/family/vendor_mail.rs"
       ],
       "cases": [
         {
@@ -413,7 +413,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-apply-success.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-apply-success-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::quick_step_apply_success"
           }
@@ -423,7 +423,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-apply-not-found.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-apply-not-found-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::quick_step_apply_not_found"
           }
@@ -433,7 +433,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-apply-cross-tenant.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-apply-cross-tenant-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::quick_step_apply_cross_tenant"
           }
@@ -443,7 +443,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-apply-invalid.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-apply-invalid-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::quick_step_apply_invalid"
           }
@@ -453,7 +453,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-apply-delegate-personal.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-apply-delegate-personal-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::quick_step_apply_delegate_personal"
           }
@@ -463,7 +463,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-apply-repeat.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/quick-step-apply-repeat-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::quick_step_apply_repeat"
           }
@@ -471,7 +471,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_376::quick_step_apply_status_mutant"
       }
@@ -488,14 +488,14 @@
       "mutator": false,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/vendor_mail.rs"
+        "server/crates/domains/jmap/src/http/family/vendor_mail.rs"
       ],
       "cases": [
         {
           "kind": "success",
           "golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-list-success.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::email_template_list_success"
           }
@@ -504,7 +504,7 @@
           "kind": "cross-tenant",
           "golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-list-cross-tenant.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::email_template_list_cross_tenant"
           }
@@ -513,7 +513,7 @@
           "kind": "invalid-input",
           "golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-list-invalid.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::email_template_list_invalid"
           }
@@ -522,7 +522,7 @@
           "kind": "delegate-personal",
           "golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-list-delegate-personal.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::email_template_list_delegate_personal"
           }
@@ -530,7 +530,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_376::email_template_list_status_mutant"
       }
@@ -547,7 +547,7 @@
       "mutator": true,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/vendor_mail.rs"
+        "server/crates/domains/jmap/src/http/family/vendor_mail.rs"
       ],
       "cases": [
         {
@@ -555,7 +555,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-set-success.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-set-success-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::email_template_set_success"
           }
@@ -565,7 +565,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-set-cross-tenant.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-set-cross-tenant-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::email_template_set_cross_tenant"
           }
@@ -575,7 +575,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-set-invalid.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-set-invalid-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::email_template_set_invalid"
           }
@@ -585,7 +585,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-set-delegate-personal.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-set-delegate-personal-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::email_template_set_delegate_personal"
           }
@@ -595,7 +595,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-set-repeat.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-set-repeat-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::email_template_set_repeat"
           }
@@ -603,7 +603,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_376::email_template_set_status_mutant"
       }
@@ -620,7 +620,7 @@
       "mutator": true,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/vendor_mail.rs"
+        "server/crates/domains/jmap/src/http/family/vendor_mail.rs"
       ],
       "cases": [
         {
@@ -628,7 +628,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-delete-success.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-delete-success-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::email_template_delete_success"
           }
@@ -638,7 +638,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-delete-cross-tenant.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-delete-cross-tenant-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::email_template_delete_cross_tenant"
           }
@@ -648,7 +648,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-delete-invalid.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-delete-invalid-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::email_template_delete_invalid"
           }
@@ -658,7 +658,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-delete-delegate-personal.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-delete-delegate-personal-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::email_template_delete_delegate_personal"
           }
@@ -668,7 +668,7 @@
           "golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-delete-repeat.json",
           "row_golden": "server/tests/conformance/jmap/families/vendor-mail/email-template-delete-repeat-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_376::email_template_delete_repeat"
           }
@@ -676,7 +676,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_376::email_template_delete_status_mutant"
       }

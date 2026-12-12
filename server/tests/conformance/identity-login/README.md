@@ -19,7 +19,7 @@ wrong issuer/kid, expired tokens and invalid signatures.
 
 ## HTTP oracle
 
-`cargo test -p setjoin-auth --test oracle -- --test-threads=1` runs the actual
+`cargo test -p setjoin-auth --test suite_auth_catalog -- oracle:: --test-threads=1` runs the actual
 Rust front door and auth listener with both Go upstreams unset. It checks the
 Go-proxy counter stays zero. Use REQUIRE_DB=1 and the assigned disposable DB's
 owner TEST_DB_DSN, request DB_APP_DSN and direct DB_DIRECT_DSN. The fixture holds
@@ -106,7 +106,7 @@ integration queue, not on this shared host.
 
 Direct-connection CSRF regression (#332): `security/record-csrf.py` records real
 Go login requests on HTTP/TLS listeners using a supplied trusted test CA. Native
-`setjoin-auth --test csrf` replays their connection metadata, headers and exact
+`cargo test -p setjoin-auth --test suite_serial_auth_2 csrf::` replays their connection metadata, headers and exact
 response bodies through the public handler; malformed proxy headers fall back to
 the actual TLS/Host values. No credentials are needed: invalid JSON proves the
 request reached the decoder after CSRF admission.

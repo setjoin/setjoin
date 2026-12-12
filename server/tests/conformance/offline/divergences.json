@@ -8,7 +8,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix5.rs::offline_devices_are_confined_to_the_callers_reach",
+    "secure_test": "bins/setjoind/tests/secfix5.rs::offline_devices_are_confined_to_the_callers_reach",
     "mutant": "offline-foreign-device"
   },
   {
@@ -20,7 +20,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix5.rs::offline_devices_are_confined_to_the_callers_reach",
+    "secure_test": "bins/setjoind/tests/secfix5.rs::offline_devices_are_confined_to_the_callers_reach",
     "mutant": "offline-foreign-device"
   },
   {
@@ -32,7 +32,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix5.rs::offline_devices_are_confined_to_the_callers_reach",
+    "secure_test": "bins/setjoind/tests/secfix5.rs::offline_devices_are_confined_to_the_callers_reach",
     "mutant": "offline-foreign-device"
   },
   {
@@ -44,7 +44,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix5.rs::offline_devices_are_confined_to_the_callers_reach",
+    "secure_test": "bins/setjoind/tests/secfix5.rs::offline_devices_are_confined_to_the_callers_reach",
     "mutant": "offline-foreign-device"
   },
   {
@@ -56,7 +56,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix5.rs::offline_devices_are_confined_to_the_callers_reach",
+    "secure_test": "bins/setjoind/tests/secfix5.rs::offline_devices_are_confined_to_the_callers_reach",
     "mutant": "offline-foreign-device"
   },
   {
@@ -68,7 +68,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix5.rs::offline_devices_are_confined_to_the_callers_reach",
+    "secure_test": "bins/setjoind/tests/secfix5.rs::offline_devices_are_confined_to_the_callers_reach",
     "mutant": "offline-foreign-device"
   },
   {
@@ -80,7 +80,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix5.rs::offline_devices_are_confined_to_the_callers_reach",
+    "secure_test": "bins/setjoind/tests/secfix5.rs::offline_devices_are_confined_to_the_callers_reach",
     "mutant": "offline-foreign-device"
   },
   {
@@ -92,7 +92,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix5.rs::offline_devices_are_confined_to_the_callers_reach",
+    "secure_test": "bins/setjoind/tests/secfix5.rs::offline_devices_are_confined_to_the_callers_reach",
     "mutant": "offline-foreign-device"
   },
   {
@@ -104,7 +104,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix5.rs::offline_devices_are_confined_to_the_callers_reach",
+    "secure_test": "bins/setjoind/tests/secfix5.rs::offline_devices_are_confined_to_the_callers_reach",
     "mutant": "offline-foreign-device"
   },
   {

@@ -12,13 +12,38 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 GUARD="$ROOT/scripts/guards/check-edge-contract-ratchet.sh"
-INV="$ROOT/server/bins/gateway/route-inventory.json"
+INV="$ROOT/server/bins/setjoind/route-inventory.json"
 SPEC="$ROOT/contracts/edge/openapi/edge.v1.yaml"
 RATCHET="$ROOT/config/edge-contract-ratchet.json"
 WEBMAIL_SRC="$ROOT/webmail/src"
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/edge-ratchet-selftest.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
+
+# Compare against the actual base contents across the package move, then
+# against a base already using the new path. A new file has no exemptions.
+python3 - "$ROOT" <<'PY'
+from pathlib import Path
+import runpy
+import sys
+from unittest.mock import patch
+
+root = Path(sys.argv[1])
+diff = runpy.run_path(str(root / "scripts/guards/check-edge-contract-ratchet.py"))["diff_inventory_against_git"]
+current = "server/bins/setjoind/route-inventory.json"
+previous = "server/bins/gateway/route-inventory.json"
+base = '{"routes":[{"listener":"gateway","method":"GET","path":"/settings/old"}]}'
+routes = {"routes": [{"listener":"gateway", "method":"GET", "path":"/settings/old"},
+                     {"listener":"gateway", "method":"POST", "path":"/settings/new"}]}
+for files, expected in [
+    ({previous: base}, {"POST /settings/new"}),
+    ({previous: '{"routes":[]}', current: base}, {"POST /settings/new"}),
+    ({}, {"GET /settings/old", "POST /settings/new"}),
+]:
+    with patch.dict(diff.__globals__, git_show_optional=lambda repo, ref, path: files.get(path)):
+        if diff(root, current, routes, "base") != expected:
+            raise SystemExit("SELF-TEST FAIL: missed a contract change across the setjoind move")
+PY
 
 python3 - "$INV" "$tmp/inv_uncovered.json" "$tmp/inv_prefix_trap.json" "$tmp/inv_jmap_ok.json" <<'PY'
 import copy, json, pathlib, sys

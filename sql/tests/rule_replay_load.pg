@@ -1,0 +1,77 @@
+-- #769. Admission and protection on a full recent sample under FORCE RLS.
+BEGIN;
+SELECT plan(6);
+SELECT mk_account('replay-load') AS mb \gset
+SELECT user_id AS actor FROM public.account_scope(:mb) \gset
+-- At equal timestamps, the 1,000 most recent eligible messages must survive
+-- a newer backlog of pending sends and drafts. Exercise the mailbox RLS path.
+INSERT INTO public.messages(mailbox_id,folder_id,message_id,subject,from_addr,thread_id,raw_ref,
+        received_at,is_draft,scheduled_at,sent_at,in_reply_to,submission_handed_off)
+SELECT :mb,get_tag_id('Sent',:mb),'<busy-'||n||'>',kind,'owner@shop.test','thread-'||n,'raw',
+       now(),kind<>'deferred',CASE WHEN kind='deferred' THEN now()+interval '1 hour' END,now(),'<orig>',kind='sent'
+  FROM generate_series(1,3000) n
+ CROSS JOIN LATERAL (SELECT CASE WHEN n<=1000 THEN 'sent' WHEN n<=2000 THEN 'deferred' ELSE 'draft' END) k(kind);
+INSERT INTO public.message_tags(message_id,received_at,tag_id,added_by,is_primary)
+SELECT id,received_at,get_tag_id(CASE WHEN subject='draft' THEN 'Drafts' ELSE 'Sent' END,:mb),
+       CASE subject WHEN 'sent' THEN 'schedule' WHEN 'deferred' THEN 'send' ELSE 'user' END,true
+  FROM public.messages WHERE mailbox_id=:mb AND subject IN ('sent','deferred','draft');
+INSERT INTO public.outbound_queue(mailbox_id,message_pk,message_id,from_addr,rcpt_addrs,raw_ref,status,next_attempt_at)
+SELECT :mb,id,message_id,from_addr,ARRAY['to@shop.test'],'raw','deferred',scheduled_at
+  FROM public.messages WHERE mailbox_id=:mb AND subject='deferred';
+ANALYZE public.messages;
+ANALYZE public.message_tags;
+ANALYZE public.outbound_queue;
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = :'actor';
+SET LOCAL app.current_mailbox_id = :'mb';
+SET LOCAL statement_timeout = '2s';
+SELECT is((WITH recent AS MATERIALIZED (
+    SELECT m.id,m.received_at,m.thread_id,m.subject FROM public.messages m
+     WHERE m.mailbox_id=:mb AND m.received_at BETWEEN now()-interval '90 days' AND now()
+       AND NOT m.is_deleted
+       AND public.rule_replay_eligible(m.mailbox_id,m.id,m.received_at,m.is_draft,m.scheduled_at,m.submission_handed_off)
+     ORDER BY m.received_at DESC,m.id DESC LIMIT 1000
+)
+SELECT count(*) FROM recent m CROSS JOIN LATERAL
+    public.rule_protection(:mb,m.id,m.received_at,m.thread_id,NULL,false,NULL,false) s
+ WHERE m.subject='sent' AND s.replied AND NOT s.rescued), 1000::bigint,
+    'the newest 1,000 eligible messages remain protected under mailbox RLS despite newer unsent mail');
+
+SET LOCAL ROLE setjoin_worker;
+SELECT is(public.admin_transport_replay('{"field":"subject","op":"equals","value":"sent"}',
+    '[{"type":"archive"}]')->'hurtCount','1000'::jsonb,
+    'Transport applies the same 1,000-message handoff filter before evaluating the rule');
+SELECT is(public.admin_dlp_replay('{}',ARRAY['sent'],1::real,'{}',0,'block')->'hurtCount','1000'::jsonb,
+    'DLP applies the same 1,000-message handoff filter before evaluating the policy');
+
+-- Ordinary inbound mail has no private outcome. An unrelated, densely
+-- populated calendar of sends must not cause per-message action scans.
+RESET ROLE;
+SET LOCAL statement_timeout = 0;
+INSERT INTO public.messages(mailbox_id,folder_id,message_id,subject,from_addr,thread_id,raw_ref,received_at)
+SELECT :mb,get_tag_id('Inbox',:mb),'<in-'||n||'>','inbound','customer@shop.test','incoming-'||n,'raw',now()
+  FROM generate_series(1,1000) n;
+INSERT INTO public.scheduled_actions(mailbox_id,action_kind,fire_at,payload)
+SELECT :mb,'send',now()+interval '1 hour',jsonb_build_object('message_id',id,'received_at',received_at)
+  FROM public.messages WHERE mailbox_id=:mb AND subject='draft';
+ANALYZE public.messages;
+ANALYZE public.scheduled_actions;
+SET LOCAL ROLE setjoin_app;
+SET LOCAL statement_timeout = '2s';
+SELECT is((SELECT count(*) FROM (
+    SELECT m.subject FROM public.messages m
+     WHERE m.mailbox_id=:mb AND m.received_at BETWEEN now()-interval '90 days' AND now()
+       AND NOT m.is_deleted
+       AND public.rule_replay_eligible(m.mailbox_id,m.id,m.received_at,m.is_draft,m.scheduled_at,m.submission_handed_off)
+     ORDER BY m.received_at DESC,m.id DESC LIMIT 1000
+) recent WHERE subject='inbound'),1000::bigint,
+    'ordinary inbound mail takes the bounded mailbox path alongside 1,000 active send actions');
+SET LOCAL ROLE setjoin_worker;
+SELECT is(public.admin_transport_replay('{"field":"subject","op":"equals","value":"inbound"}',
+    '[{"type":"archive"}]')->'matchCount','1000'::jsonb,
+    'Transport samples 1,000 ordinary messages despite unrelated active sends');
+SELECT is(public.admin_dlp_replay('{}',ARRAY['inbound'],1::real,'{}',0,'block')->'matchCount','1000'::jsonb,
+    'DLP samples 1,000 ordinary messages despite unrelated active sends');
+
+SELECT * FROM finish();
+ROLLBACK;

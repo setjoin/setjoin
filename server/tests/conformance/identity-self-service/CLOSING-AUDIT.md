@@ -55,8 +55,8 @@ The updated workspace build and all four default guards pass; five connector tes
 13 regressions, initial 79 mail-security tests and SMTP five S/MIME tests also pass.
 
 Reproduce: source the assigned IDLOGIN4 env.sh, then
-`cargo test --locked --manifest-path server/Cargo.toml -p setjoin-gateway
---test identity_self_service -- --test-threads=1 --nocapture`. The final receipt
+`cargo test --locked --manifest-path server/Cargo.toml -p setjoind
+--test suite_admin -- identity_self_service:: --test-threads=1 --nocapture`. The final receipt
 is retained in IDLOGIN4-evidence/final-full-native.log. Four required default
 guards cover adequacy, family isolation, inventory and context budgets. The full
 server-Rust lane and adequacy execution/coverage are deferred to the orchestrator.

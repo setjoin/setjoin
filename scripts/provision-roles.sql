@@ -281,6 +281,8 @@ BEGIN
         ('public.rust_smtp_imip_cancel_occurrence(text,bigint,text,timestamptz)'),
         -- #473: bounded retention sweep for rust_operation_receipts (worker-only).
         ('public.prune_rust_operation_receipts(integer)'),
+        ('public.prune_rule_applications(integer)'),
+        ('public.rule_rescue_deferred_reply()'),
         -- #546c: worker/admin-only system_config & outbound_queue owning reducers.
         ('public.rust_system_config_upsert_batch(text[],text[],text)'),
         ('public.rust_system_config_upsert(text,text,boolean)'),
@@ -373,6 +375,10 @@ BEGIN
         ('public.search_purge_evict_trg_fn()'),
         -- #299 (V302): webauthn_login_replays retention pruner stays strictly worker-only.
         ('public.rust_identity_webauthn_replays_prune(integer)'),
+        -- #769: historical admin policy replay uses an audited org-wide read.
+        ('public.admin_transport_replay(jsonb,jsonb)'),
+        ('public.admin_dlp_replay(text[],text[],real,text[],bigint,text)'),
+        ('public.dlp_candidate_reason(text[],text[],real,text[],bigint,text,text,text,jsonb)'),
         -- #763: switch readiness and the audited switch writer use the admin transaction credential.
         ('public.admin_switch_readiness()'),
         ('public.admin_switch_update(bigint,text,boolean,text,text,boolean)'),
@@ -538,6 +544,12 @@ END $$;
 -- Restore SELECT-only sweep access after blanket runtime grants.
 DO $$
 BEGIN
+  IF to_regclass('public.rule_applications') IS NOT NULL THEN
+    REVOKE ALL ON TABLE public.rule_applications FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON SEQUENCE public.rule_applications_id_seq FROM PUBLIC, setjoin_app;
+    GRANT SELECT ON TABLE public.rule_applications TO setjoin_app;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.rule_applications TO setjoin_worker;
+  END IF;
   IF to_regclass('public.rules_retro_sweeps') IS NOT NULL THEN
     REVOKE ALL ON TABLE public.rules_retro_sweeps FROM PUBLIC, setjoin_app;
     GRANT SELECT ON TABLE public.rules_retro_sweeps TO setjoin_app;

@@ -188,7 +188,7 @@ Verification: `tests/legacy_jwt.rs` replays SM2, Drive-native (`mailserver-drive
 synthetic fixture keys, never production material.
 
 `clientip` (#331) is the gateway's trusted-proxy resolver moved verbatim into
-this foundation. `bins/gateway::forwarded` re-exports it, preserving its API and
+this foundation. `crates/http-adapters::forwarded` re-exports it, preserving its API and
 rightmost-hop semantics/tests. setjoin-auth uses the same parser, with Go's
 TRUSTED_PROXY_IP exact socket-peer trust for auth-event/sign-in IPs; request
 headers cannot supply a peer. Its cookie forwarding trust remains Go's separate
@@ -208,11 +208,14 @@ loads existing ES256 plus deployment HS256/SM2 keys once, without rotation.
 
 `go_url` is the existing gateway link-protect net/url authority parser moved
 verbatim into the shared foundation; the gateway re-exports its public API.
-`ssrf::blocked` likewise holds the existing literal-IP policy, re-exported by
-gateway ssrf without changing its URL parser. Authserver WebPush registration
-uses the Go parser plus this policy; DNS/dial-time enforcement stays with the
-sender. Go's cheap ValidateURL accepts both http and https and treats nonstandard
-numeric hosts as hostnames; registration must preserve that behavior.
+`ssrf::blocked` holds the literal-IP policy and `ssrf::valid_url` the
+HTTP and HTTPS URL checks. The gateway re-exports both. Authserver WebPush registration
+uses the Go parser plus this policy. The shared `ssrf::safe_http_client`
+uses the canonical TLS provider, filters DNS answers to public addresses and
+disables proxies and redirects. Webhook delivery, JMAP one-click unsubscribe,
+chat previews and mail policy requests retain their caller-specific timeouts.
+Callers check literal IP addresses before sending. Registration preserves
+Go's ValidateURL behavior for HTTP, HTTPS and nonstandard numeric hostnames.
 
 ## Go NumericDate and scoped-path admission (#354)
 
@@ -291,7 +294,7 @@ acceptance).
 
 ## Runtime gates (#405)
 
-The gateway installs the central [runtime chain](../../bins/gateway/runtime-access.DOX.md)
+The gateway installs the central [runtime chain](../../bins/setjoind/runtime-access.DOX.md)
 before concrete authenticated adapters. `gates` no longer defers these toggle shapes.
 `runtime::Proof` seals configured-key member access claims; malformed nested device/risk/cnf
 claims fail verification. Terminal guest admission is the #406 hook alongside runtime gates; unported protocol

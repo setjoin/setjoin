@@ -12,7 +12,7 @@
 //! 3. Exact JSON round-trip equality (`live JSON Value == DTO -> JSON Value`)
 //!    through `setjoin_edge_contract::generated::*` plain `serde` DTOs.
 
-use crate::common;
+use crate::host_fixture as common;
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;

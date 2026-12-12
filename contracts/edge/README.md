@@ -11,7 +11,7 @@ Schema-first TypeSpec definitions that compile to the committed OpenAPI 3.1 base
 - `common/problem.tsp` — RFC 9457 `ProblemDetails` model and error response envelopes.
 - `common/pagination.tsp` — shared cursor and offset pagination query/envelope models.
 - `modules/health.tsp` — `/health`, `/healthz`, `/_gateway/healthz`, `/ready`.
-- `modules/rules.tsp` — `/api/settings/rules-list`, `/api/settings/rules`, `/api/settings/rules/{id}`, `/api/settings/rules/{id}/apply`, `/api/settings/rules/apply/{actionId}`.
+- `modules/rules.tsp` — personal rules and [`POST /api/settings/rules/replay`](../../docs/ref/RULES.md#preview-a-personal-rule), sweeps, templates, admin rule configuration and forwarding, plus unsaved `POST /api/admin/rules/replay` and `POST /api/admin/dlp/replay`. See [preview fields and limits](../../docs/ref/RULES.md#preview-an-unsaved-policy).
 - `modules/delivery.tsp` — `/api/messages/{emailId}/trace`.
 - `modules/offline.tsp` — `/api/offline/size-estimate`, `/api/user/quota`, `/api/settings/view`.
 - `modules/admin.tsp` — admin roles/permissions, Dengbao SoD mode, access reviews, and guest/profile management (`/api/admin/permissions`, `/api/admin/roles*`, `/api/admin/users/{id}/effective-permissions`, `/api/admin/dengbao/sod-mode`, `/api/admin/access-reviews*`, `/api/admin/guests*`, `/api/admin/guest-profiles*`, `/api/admin/guest-profile-domains`).
@@ -59,5 +59,5 @@ Once first GA activates `EDGE_CONTRACT_ENFORCE_COMPAT_WINDOW=1`, all contracted 
 
 ## Coverage Ratchet & Proc-Macro Ban
 
-- `scripts/guards/check-edge-contract-ratchet.sh` + `config/edge-contract-ratchet.json` enforce a monotonic coverage ratchet over non-JMAP/non-DAV HTTP routes in `server/bins/gateway/route-inventory.json`: no new contractable route may land without an `EdgeContract` entry, and covered routes can never regress.
+- `scripts/guards/check-edge-contract-ratchet.sh` + `config/edge-contract-ratchet.json` enforce a monotonic coverage ratchet over non-JMAP/non-DAV HTTP routes in `server/bins/setjoind/route-inventory.json`: no new contractable route may land without an `EdgeContract` entry, and covered routes can never regress.
 - `scripts/guards/check-openapi-proc-macro-ban.sh` enforces that OpenAPI proc-macro crates (`utoipa`, `aide`, `poem-openapi`, `schemars`, etc.) never enter `server/crates/domains/*`, `server/crates/contracts/*`, or `server/crates/pg/*`.

@@ -23,45 +23,268 @@ path = "src/bin/setjoin-server-shim.rs"
 name = "setjoin-auth-shim"
 path = "src/bin/setjoin-auth-shim.rs"
 
+[[bin]]
+name = "setjoin-server"
+path = "src/bin/setjoin-server.rs"
+
+[features]
+# Historical route subsets are only available to the conformance test harnesses.
+recorded-routes = ["setjoin-http-adapters/recorded-routes"]
+# Test-only: restores the frozen-Go S/MIME listener defects (SETJOIN_MAILSEC_MUTANT).
+oracle-mutants = ["setjoin-mail-security/oracle-mutants", "setjoin-contracts/oracle-mutants", "setjoin-authz/oracle-mutants", "setjoin-rules/oracle-mutants", "setjoin-devices/oracle-mutants", "setjoin-calendar/oracle-mutants", "setjoin-compliance/oracle-mutants", "setjoin-imap/oracle-mutants", "setjoin-platform/oracle-mutants"]
+
 [dependencies]
+base64 = "=0.22.1"
+bytes = "=1.12.1"
+futures-util = "=0.3.34"
+hmac = "=0.12.1"
+html-escape = "=0.3.0"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.12.0", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "http2", "server", "server-auto", "tokio"] }
+jiff = "=0.2.39"
+ring = "=0.17.14"
+rustls-native-certs = "=0.8.5"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["raw_value"] }
+setjoin-admin-adapters = { path = "../../crates/admin-adapters" }
+setjoin-admin-identity = { path = "../../crates/domains/admin-identity" }
+setjoin-approvals = { path = "../../crates/domains/approvals" }
 setjoin-auth = { path = "../auth", features = ["in-process-authority"] }
 setjoin-authz = { path = "../../crates/authz" }
+setjoin-backup = { path = "../../crates/backup" }
 setjoin-boot = { path = "../../crates/boot" }
+setjoin-calendar = { path = "../../crates/domains/calendar" }
+setjoin-compliance = { path = "../../crates/domains/compliance" }
 setjoin-config-secret = { path = "../../crates/config-secret" }
-setjoin-gateway = { path = "../gateway" }
+setjoin-contracts = { path = "../../crates/contracts" }
+setjoin-devices = { path = "../../crates/domains/devices" }
+setjoin-directory-sync = { path = "../../crates/domains/directory-sync" }
+setjoin-drive = { path = "../../crates/domains/drive" }
+setjoin-edge-contract = { path = "../../crates/edge-contract" }
+setjoin-federation = { path = "../../crates/protocols/federation" }
+setjoin-http-adapters = { path = "../../crates/http-adapters" }
+setjoin-http-wire = { path = "../../crates/http-wire", features = ["artifact"] }
 setjoin-identity = { path = "../../crates/domains/identity", features = ["in-process-authority"] }
+setjoin-imap = { path = "../../crates/protocols/imap" }
+setjoin-mail-security = { path = "../../crates/domains/mail-security" }
+setjoin-mailboxes = { path = "../../crates/domains/mailboxes" }
 setjoin-pg = { path = "../../crates/pg", features = ["worker-pool"] }
+setjoin-platform = { path = "../../crates/domains/platform" }
+setjoin-push = { path = "../../crates/push" }
+setjoin-rules = { path = "../../crates/domains/rules" }
 setjoin-schema = { path = "../../crates/schema" }
+setjoin-search = { path = "../../crates/search" }
+setjoin-smtp = { path = "../../crates/protocols/smtp" }
+setjoin-spam = { path = "../../crates/spam" }
+setjoin-static = { path = "../../crates/domains/static" }
 setjoin-threat = { path = "../../crates/threat" }
-setjoin-tls = { path = "../../crates/tls", default-features = false }
-tokio = { version = "=1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+setjoin-tls = { path = "../../crates/tls" }
+setjoin-worker-adapters = { path = "../../crates/worker-adapters" }
+setjoin-workqueue = { path = "../../crates/workqueue", features = ["worker"] }
+tokio = { version = "=1.54.1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-util = { version = "=0.7.20", default-features = false }
-serde_json = "=1.0.157"
+tz-rs = "=0.7.3"
+x509-parser = "=0.18.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "=0.2.191"
 
 [dev-dependencies]
+aes = "=0.8.4"
+aes-gcm = { version = "=0.10.3", default-features = false, features = ["alloc", "zeroize"] }
+async_zip = { version = "=0.0.19", default-features = false, features = ["tokio", "deflate"] }
 base64 = "=0.22.1"
 bcrypt = "=0.17.1"
-bytes = "=1.12.1"
-http-body-util = "=0.1.5"
-hyper = { version = "=1.12.0", features = ["client", "http1", "server"] }
-hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "tokio"] }
+encoding_rs = "=0.8.35"
+flate2 = "=1.1.9"
+futures-lite = "=2.6.1"
+getrandom = "=0.2.17"
+hickory-resolver = { version = "=0.26.3", default-features = false, features = ["system-config", "tokio"] }
+html5gum = "=0.9.0"
+http-body-util = { version = "=0.1.5", features = ["channel"] }
+httpdate = "=1.0.3"
+ipnet = "=2.12.2"
 libc = "=0.2.191"
+mailparse = "=0.16.1"
+multer = "=3.1.0"
+negotiate-auth = "=0.4.0"
+p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "std"] }
+percent-encoding = "=2.3.2"
+prost = "=0.14.4"
+quick-xml = { version = "=0.41.0", features = ["serialize"] }
+quoted_printable = "=0.5.2"
+rand = "=0.10.3"
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
+regex = "=1.13.1"
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots-no-provider"] }
-serde = "=1.0.230"
+russh = { version = "=0.65.1", default-features = false, features = ["ring"] }
+rust-s3 = { version = "=0.38.0", default-features = false, features = ["with-tokio"] }
+scraper = { version = "=0.29.0", default-features = false, features = ["deterministic"] }
 serde-saphyr = { version = "=2.0.0", default-features = false, features = ["deserialize"] }
+setjoin-agent = { path = "../../crates/domains/agent" }
+setjoin-blobs = { path = "../../crates/domains/blobs" }
+setjoin-calendar-format = { path = "../../crates/calendar-format" }
+setjoin-chat = { path = "../../crates/domains/chat" }
+setjoin-conditional-access = { path = "../../crates/domains/conditional-access" }
+setjoin-config-secret = { path = "../../crates/config-secret" }
 setjoin-conformance = { path = "../../tests/conformance" }
-setjoin-edge-contract = { path = "../../crates/edge-contract" }
-setjoin-mail-security = { path = "../../crates/domains/mail-security" }
+setjoin-db = { path = "../../crates/db" }
+setjoin-guests = { path = "../../crates/domains/guests" }
+setjoin-jmap = { path = "../../crates/domains/jmap" }
+setjoin-meet = { path = "../../crates/domains/meet" }
+setjoin-mime = { path = "../../crates/mime" }
+setjoin-office = { path = "../../crates/domains/office" }
+setjoin-push = { path = "../../crates/push", features = ["oracle-loopback"] }
+setjoin-user-settings = { path = "../../crates/domains/user-settings" }
+setjoind = { path = ".", features = ["recorded-routes"] }
+sha1 = "=0.10.7"
+sha2 = "=0.10.9"
+sm4 = { version = "=0.5.1", default-features = false, features = ["zeroize"] }
+ssh-key = { version = "=0.7.0-rc.11", default-features = false, features = ["rsa"] }
 tempfile = "=3.27.0"
+tokio = { version = "=1.54.1", features = ["test-util"] }
 tokio-postgres = "=0.7.18"
+tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["connect", "handshake"] }
+url = "=2.5.9"
+zeroize = "=1.9.1"
+
+[[test]]
+name = "admin_identity_v2"
+path = "tests/admin_identity_v2.rs"
+
+[[test]]
+name = "admin_job_workers_recorded"
+path = "tests/admin_job_workers_recorded.rs"
+
+[[test]]
+name = "backup_worker"
+path = "tests/backup_worker.rs"
+
+[[test]]
+name = "booking_expiry"
+path = "tests/booking_expiry.rs"
+
+[[test]]
+name = "caldav"
+path = "tests/caldav.rs"
+
+[[test]]
+name = "carddav"
+path = "tests/carddav.rs"
+
+[[test]]
+name = "chat_cron_recorded"
+path = "tests/chat_cron_recorded.rs"
+
+[[test]]
+name = "cron_catalog_recorded"
+path = "tests/cron_catalog_recorded.rs"
+
+[[test]]
+name = "drive_dispatch"
+path = "tests/drive_dispatch.rs"
+
+[[test]]
+name = "identity_source_runtime"
+path = "tests/identity_source_runtime.rs"
+
+[[test]]
+name = "ldap_runtime"
+path = "tests/ldap_runtime.rs"
+
+[[test]]
+name = "meet_a_dispatch"
+path = "tests/meet_a_dispatch.rs"
+
+[[test]]
+name = "meet_b_dispatch"
+path = "tests/meet_b_dispatch.rs"
+
+[[test]]
+name = "meet_c_dispatch"
+path = "tests/meet_c_dispatch.rs"
+
+[[test]]
+name = "meet_dispatch"
+path = "tests/meet_dispatch.rs"
+
+[[test]]
+name = "setup_control_recorded"
+path = "tests/setup_control_recorded.rs"
+
+[[test]]
+name = "subscription_sync"
+path = "tests/subscription_sync.rs"
+
+[[test]]
+name = "suite_admin"
+path = "tests/suite_admin.rs"
+
+[[test]]
+name = "suite_blobs"
+path = "tests/suite_blobs.rs"
+
+[[test]]
+name = "suite_calendar_mail"
+path = "tests/suite_calendar_mail.rs"
+
+[[test]]
+name = "suite_chat"
+path = "tests/suite_chat.rs"
+
+[[test]]
+name = "suite_drive"
+path = "tests/suite_drive.rs"
+
+[[test]]
+name = "suite_jmap_family"
+path = "tests/suite_jmap_family.rs"
+
+[[test]]
+name = "suite_meet"
+path = "tests/suite_meet.rs"
 
 [[test]]
 name = "suite_misc"
 path = "tests/suite_misc.rs"
+
+[[test]]
+name = "suite_recovery"
+path = "tests/suite_recovery.rs"
+
+[[test]]
+name = "suite_serial_drain"
+path = "tests/suite_serial_drain.rs"
+
+[[test]]
+name = "suite_serial_mailsec_jmap"
+path = "tests/suite_serial_mailsec_jmap.rs"
+
+[[test]]
+name = "suite_serial_platform"
+path = "tests/suite_serial_platform.rs"
+
+[[test]]
+name = "suite_serial_rtc"
+path = "tests/suite_serial_rtc.rs"
+
+[[test]]
+name = "suite_serial_tls"
+path = "tests/suite_serial_tls.rs"
+
+[[test]]
+name = "suite_settings"
+path = "tests/suite_settings.rs"
+
+[[test]]
+name = "suite_static_misc"
+path = "tests/suite_static_misc.rs"
+
+[[test]]
+name = "user_risk_worker"
+path = "tests/user_risk_worker.rs"
 
 [lints]
 workspace = true

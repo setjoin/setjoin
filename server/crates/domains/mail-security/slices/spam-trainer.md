@@ -26,7 +26,9 @@ features and never authorize a network dial. The compatibility recorder is
 
 ### Trainer flush (#451)
 
-`bins/gateway/src/spam_trainer.rs::SpamTrainer` owns the collector and tick.
+`src/worker/spam_trainer.rs::SpamTrainerRunner` owns the collector and tick.
+`crates/worker-adapters/src/spam_trainer.rs` supplies the database and object store
+adapters, LISTEN connection and timer.
 `on_notification` uses the shared Go JSON decoder (numeric int64 IDs, folded
 keys, null/duplicate semantics); opposite labels cancel, repeated labels
 deduplicate by message ID. A tick removes at most 100 events, retaining the
@@ -48,7 +50,7 @@ log success or requeue the batch. There is no new reducer, audit or notify.
 ticks yields 101; #320, divergence `D-320-1`), and continuation lines of an
 ignored duplicate header do not mutate the first retained header (#320, `D-320-2`).
 
-`bins/gateway/tests/spam_trainer_recorded.rs` replays 27 immutable frozen-Go
+`bins/setjoind/tests/spam_trainer_recorded.rs` replays 27 immutable frozen-Go
 seed/tick cases: complete model blobs, row counters/flags and independently
 verified signed S3 requests, including five save-fence races and 100+1 carryover.
 Record/replay details: [oracle](../../../tests/conformance/spam-trainer/README.md).

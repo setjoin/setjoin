@@ -8,7 +8,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix5.rs::exchange_group_domain_scope_confines_a_scoped_admin",
+    "secure_test": "bins/setjoind/tests/secfix5.rs::exchange_group_domain_scope_confines_a_scoped_admin",
     "mutant": "sql:exchange-group-scope-ignored"
   },
   {
@@ -20,7 +20,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix5.rs::exchange_group_domain_scope_confines_a_scoped_admin",
+    "secure_test": "bins/setjoind/tests/secfix5.rs::exchange_group_domain_scope_confines_a_scoped_admin",
     "mutant": "sql:exchange-group-scope-ignored"
   },
   {

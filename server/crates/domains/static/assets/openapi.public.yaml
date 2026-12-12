@@ -5943,6 +5943,28 @@ paths:
             summary: List settings rules
             tags:
                 - generated
+    /api/settings/rules/replay:
+        post:
+            responses:
+                "200":
+                    description: Recent matches and protected messages
+                "400":
+                    description: Invalid personal rule
+                "401":
+                    description: Not authenticated
+                "403":
+                    description: Forbidden
+                "413":
+                    description: Payload too large
+                "429":
+                    description: Too many requests
+                "500":
+                    description: Internal server error
+                "503":
+                    description: Preview unavailable
+            summary: Preview a personal rule against up to 1000 recent messages without changing mail
+            tags:
+                - Rules
     /api/settings/rules/{id}:
         delete:
             responses:

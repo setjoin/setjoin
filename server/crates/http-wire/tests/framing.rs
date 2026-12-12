@@ -104,3 +104,41 @@ async fn no_content_has_no_media_type_or_body_and_keeps_security_headers() {
         .to_bytes()
         .is_empty());
 }
+
+#[test]
+fn large_json_marks_the_transfer_before_header_inspection() {
+    for (size, head, expected) in [
+        (2048, false, false),
+        (2049, false, true),
+        (2049, true, false),
+    ] {
+        let response =
+            response::chunked_json_response("x".repeat(size), 201, head, "https", "operation");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(response.headers()["x-request-id"], "operation");
+        assert_eq!(
+            response.headers().contains_key("transfer-encoding"),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn empty_successes_keep_their_status_without_a_json_media_type() {
+    use http_body_util::BodyExt;
+    for status in [StatusCode::OK, StatusCode::ACCEPTED] {
+        let reply = response::empty_response::<Infallible>(status, "https", "job");
+        assert_eq!(reply.status(), status);
+        assert_eq!(reply.headers()["cache-control"], "no-store");
+        assert_eq!(reply.headers()["x-request-id"], "job");
+        assert!(!reply.headers().contains_key("content-type"));
+        assert!(reply
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty());
+    }
+}

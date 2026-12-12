@@ -2,7 +2,7 @@
 
 Recorder rules (skipped cases, presets, client IP): `server/DOX.md#frozen-go-recording-workflow`.
 
-`bins/gateway/tests/jmap_sse_recorded.rs` observes `GET /jmap/eventsource`
+`bins/setjoind/tests/jmap_sse_recorded.rs` observes `GET /jmap/eventsource`
 through the real front door. Goldens come from frozen Go with coverage enabled;
 native replay has no Go upstream. Frames are compared as bytes, including
 JSON key order, whitespace and the terminating blank line. Fixture mailbox IDs
@@ -12,7 +12,7 @@ Run with the disposable owner/direct/app DSNs, `REQUIRE_DB=1` and bounded
 Cargo settings specified by the task:
 
 ```
-cargo test --locked -p setjoin-gateway --test jmap_sse_recorded -- --test-threads=1
+cargo test --locked -p setjoind --test suite_jmap_family -- jmap_sse_recorded:: --test-threads=1
 ```
 
 Recording sets `GOFREE_RECORD_GO_BINARY` to a covered frozen-Go executable and

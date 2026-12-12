@@ -49,19 +49,183 @@ impl Mount {
     }
 }
 
+/// App routers run their own method checks after authentication and entitlement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum App {
+    Chat,
+    Drive,
+    Meet,
+}
+
+/// The listener or router that owns a registration. The public gateway can
+/// delegate to auth, but direct auth operations never enter its route set.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Scope {
+    Auth,
+    DirectAuth,
+    Outer,
+    /// Standalone native handlers added outside the recorded outer mux.
+    Endpoint,
+    Nested(App),
+    Root,
+    App(App),
+}
+
+impl Scope {
+    pub fn gateway(self) -> bool {
+        !matches!(self, Self::Auth | Self::DirectAuth)
+    }
+
+    pub fn outer(self) -> bool {
+        matches!(self, Self::Outer | Self::Root | Self::App(_))
+    }
+
+    pub fn fallback(self) -> bool {
+        matches!(self, Self::Root | Self::App(_))
+    }
+}
+
 /// Registrations sharing an owner and middleware. Missing middleware inherits the
 /// surrounding mux; explicit middleware with no limiter shadows a limited subtree.
 pub struct RouteGroup {
-    pub listener: &'static str,
+    pub scope: Scope,
     pub family: usize,
     pub target: Target,
-    pub outer: bool,
     pub mount: Mount,
     pub middleware: Option<Middleware>,
     pub registrations: &'static [(&'static str, &'static str)],
 }
 
 pub use crate::route_catalog::{registrations, rule_registrations, ROUTE_GROUPS};
+
+/// A borrowed registration. Pattern strings remain in the compiled catalog.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EdgeRoute<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub scope: Scope,
+    pub family: usize,
+    pub mount: Mount,
+    pub target: Target,
+}
+
+pub fn edge_routes() -> impl Iterator<Item = EdgeRoute<'static>> {
+    registrations().map(|(group, method, path)| EdgeRoute {
+        method,
+        path,
+        scope: group.scope,
+        family: group.family,
+        mount: group.mount,
+        target: group.target,
+    })
+}
+
+/// Split first, then decode. An escaped slash cannot create a segment.
+pub fn is_auth_path(path: &str) -> bool {
+    path.strip_prefix('/')
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(first, _)| unescape_percent(first) == b"auth")
+}
+
+/// Resolve public ownership. Gateway declarations win on shared probes and
+/// discovery, while concrete auth operations outrank gateway auth stubs.
+pub fn match_route(method: &str, path: &str) -> Option<EdgeRoute<'static>> {
+    resolve(edge_routes(), method, path, false)
+}
+
+fn mux_routes(app: Option<App>) -> impl Iterator<Item = EdgeRoute<'static>> {
+    edge_routes().filter(move |route| match app {
+        Some(app) => route.scope == Scope::Nested(app),
+        None => {
+            matches!(route.scope, Scope::Outer | Scope::App(_))
+                || (route.scope == Scope::Endpoint && route.mount == Mount::Api)
+        }
+    })
+}
+
+/// Resolve a path relative to the API mount or an authenticated app router.
+pub fn match_mux(method: &str, path: &str, app: Option<App>) -> Option<EdgeRoute<'static>> {
+    mux_routes(app)
+        .filter_map(|route| Some((match_score(route.method, route.path, method, path)?, route)))
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, route)| route)
+}
+
+/// Compute the Allow header in the current router. A wildcard accepts every
+/// method, so a declined wildcard is a 404 and has no Allow header.
+pub fn allow_header(path: &str, app: Option<App>) -> Option<String> {
+    let mut methods = std::collections::BTreeSet::new();
+    let slash = (!path.ends_with('/')).then(|| format!("{path}/"));
+    for route in mux_routes(app) {
+        if path_score(route.path, path).is_some()
+            || slash
+                .as_deref()
+                .is_some_and(|p| path_score(route.path, p).is_some())
+        {
+            if route.method == "*" {
+                return None;
+            }
+            methods.insert(route.method);
+            if route.method == "GET" {
+                methods.insert("HEAD");
+            }
+        }
+    }
+    (!methods.is_empty()).then(|| methods.into_iter().collect::<Vec<_>>().join(", "))
+}
+
+/// The recording harness supplies a subset of the same registration metadata.
+pub fn resolve<'a>(
+    routes: impl Iterator<Item = EdgeRoute<'a>>,
+    method: &str,
+    path: &str,
+    auth_only: bool,
+) -> Option<EdgeRoute<'a>> {
+    let auth_path = is_auth_path(path);
+    // The mount itself must be literal. Only its downstream segments are decoded.
+    let stripped = path
+        .strip_prefix("/api")
+        .filter(|rest| rest.starts_with('/'));
+    routes
+        .filter_map(|route| {
+            if (auth_path && route.family != 21)
+                || (auth_only && route.scope.gateway())
+                || (!auth_only && route.scope == Scope::DirectAuth)
+            {
+                return None;
+            }
+            let method = method_score(route.method, method)?;
+            let (rest, mounted) = match route.mount {
+                Mount::Api => (stripped?, true),
+                Mount::DualApi | Mount::DualRoot => (stripped.unwrap_or(path), stripped.is_some()),
+                Mount::Root => {
+                    if stripped.is_none()
+                        && route.path.starts_with("/api/")
+                        && route.scope != Scope::Root
+                    {
+                        return None;
+                    }
+                    (path, false)
+                }
+            };
+            let mut score = path_score(route.path, rest).or_else(|| {
+                if route.mount.dual() && route.path.ends_with('/') && !rest.ends_with('/') {
+                    path_score(route.path, &format!("{rest}/"))
+                } else {
+                    None
+                }
+            })?;
+            if mounted {
+                score.insert(0, 2);
+            }
+            score.push(method);
+            score.push(u8::from(!mounted));
+            score.push(u8::from(route.scope.gateway() != auth_path));
+            Some((score, route))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, route)| route)
+}
 
 /// Segment specificity in registration order: subtree, parameter, literal, then exact end.
 pub fn path_score(pattern: &str, path: &str) -> Option<Vec<u8>> {
@@ -122,4 +286,66 @@ pub fn match_score(
     let mut score = path_score(pattern, path)?;
     score.push(method);
     Some(score)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rule_previews_are_native_api_endpoints_with_their_own_budgets() {
+        for (path, limiter) in [
+            ("/settings/rules/replay", None),
+            ("/admin/rules/replay", Some(RouteLimit::Admin)),
+            ("/admin/dlp/replay", Some(RouteLimit::Admin)),
+        ] {
+            let public = match_route("POST", &format!("/api{path}")).expect("mounted preview");
+            let api = match_mux("POST", path, None).expect("API preview");
+            for route in [public, api] {
+                assert_eq!(route.path, path);
+                assert_eq!(route.scope, Scope::Endpoint, "{path}");
+                assert_eq!(route.mount, Mount::Api);
+                assert_eq!(route.target, Target::LocalRust);
+            }
+            let middleware = registrations()
+                .find(|(_, method, pattern)| *method == "POST" && *pattern == path)
+                .and_then(|(group, _, _)| group.middleware);
+            assert_eq!(
+                middleware,
+                Some(Middleware {
+                    session: true,
+                    limiter
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn allow_includes_native_methods_and_stays_within_the_selected_router() {
+        for (path, app, expected) in [
+            (
+                "/admin/rules/42",
+                None,
+                Some("DELETE, GET, HEAD, PATCH, PUT"),
+            ),
+            ("/admin/switches", None, Some("GET, HEAD")),
+            ("/admin/offline/enabled", None, Some("GET, HEAD, PUT")),
+            ("/admin/users", None, Some("GET, HEAD, POST")),
+            (
+                "/chat/channels/a%2Fb/changes",
+                Some(App::Chat),
+                Some("GET, HEAD"),
+            ),
+            ("/chat/channels/a%2Fb/changes", Some(App::Meet), None),
+            ("/chat/channels/a%2Fb/changes", None, None),
+            ("/auth/totp/", None, None),
+            ("/not-registered", None, None),
+        ] {
+            assert_eq!(
+                allow_header(path, app).as_deref(),
+                expected,
+                "{path} {app:?}"
+            );
+        }
+    }
 }

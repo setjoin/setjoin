@@ -1,0 +1,86 @@
+[package]
+name = "setjoin-http-adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+autotests = false
+
+[features]
+recorded-routes = []
+
+[dependencies]
+async_zip = { version = "=0.0.19", default-features = false, features = ["tokio", "deflate"] }
+base64 = "=0.22.1"
+bytes = "=1.12.1"
+flate2 = "=1.1.9"
+futures-lite = "=2.6.1"
+futures-util = "=0.3.34"
+getrandom = "=0.2.17"
+hmac = "=0.12.1"
+html-escape = "=0.3.0"
+html5gum = "=0.9.0"
+http-body-util = "=0.1.5"
+httpdate = "=1.0.3"
+hyper = { version = "=1.12.0", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "http2", "server", "server-auto", "tokio"] }
+ipnet = "=2.12.2"
+jiff = "=0.2.39"
+libc = "=0.2.191"
+mailparse = "=0.16.1"
+quick-xml = { version = "=0.41.0", features = ["serialize"] }
+rand = "=0.10.3"
+regex = "=1.13.1"
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots-no-provider", "gzip", "json"] }
+ring = "=0.17.14"
+rust-s3 = { version = "=0.38.0", default-features = false, features = ["with-tokio"] }
+rustls-native-certs = "=0.8.5"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["raw_value"] }
+setjoin-authz = { path = "../authz" }
+setjoin-backup = { path = "../backup" }
+setjoin-blobs = { path = "../domains/blobs" }
+setjoin-boot = { path = "../boot" }
+setjoin-calendar = { path = "../domains/calendar" }
+setjoin-calendar-format = { path = "../calendar-format" }
+setjoin-chat = { path = "../domains/chat" }
+setjoin-compliance = { path = "../domains/compliance" }
+setjoin-config-secret = { path = "../config-secret" }
+setjoin-contracts = { path = "../contracts" }
+setjoin-directory-sync = { path = "../domains/directory-sync" }
+setjoin-drive = { path = "../domains/drive" }
+setjoin-edge-contract = { path = "../edge-contract" }
+setjoin-federation = { path = "../protocols/federation" }
+setjoin-http-wire = { path = "../http-wire", features = ["artifact"] }
+setjoin-identity = { path = "../domains/identity" }
+setjoin-jmap = { path = "../domains/jmap" }
+setjoin-mail-security = { path = "../domains/mail-security" }
+setjoin-mailboxes = { path = "../domains/mailboxes" }
+setjoin-meet = { path = "../domains/meet" }
+setjoin-mime = { path = "../mime" }
+setjoin-office = { path = "../domains/office" }
+setjoin-pg = { path = "../pg", features = ["worker-pool"] }
+setjoin-platform = { path = "../domains/platform" }
+setjoin-search = { path = "../search" }
+setjoin-smtp = { path = "../protocols/smtp" }
+setjoin-static = { path = "../domains/static" }
+setjoin-threat = { path = "../threat" }
+setjoin-tls = { path = "../tls" }
+setjoin-worker-adapters = { path = "../worker-adapters" }
+setjoin-workqueue = { path = "../workqueue" }
+sha2 = "=0.10.9"
+tokio = { version = "=1.54.1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tokio-util = { version = "=0.7.20", default-features = false }
+tz-rs = "=0.7.3"
+url = "=2.5.9"
+zeroize = "=1.9.1"
+
+[dev-dependencies]
+http-body-util = { version = "=0.1.5", features = ["channel"] }
+setjoin-conformance = { path = "../../tests/conformance" }
+tokio = { version = "=1.54.1", features = ["test-util"] }
+tokio-postgres = "0.7.18"
+
+[lints]
+workspace = true

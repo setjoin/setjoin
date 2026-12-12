@@ -1,7 +1,7 @@
 //! End-to-end Issue #720 ("Agent Access 2: OAuth 2.1 + PKCE, RFC 9728 / RFC 8707,
 //! and CIMD Authentication for MCP") tests against live `setjoind --subsystems=all` + PG17.
 
-use crate::common;
+use crate::host_fixture as common;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde_json::{json, Value};
 use std::process::Command;

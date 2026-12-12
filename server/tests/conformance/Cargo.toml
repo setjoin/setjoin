@@ -10,7 +10,9 @@ rust-version.workspace = true
 # the reducer today and the Rust command later (#214).
 autotests = false
 [dependencies]
+setjoin-authz = { path = "../../crates/authz" }
 setjoin-contracts = { path = "../../crates/contracts" }
+setjoin-pg = { path = "../../crates/pg" }
 setjoin-tls = { path = "../../crates/tls", default-features = false }
 # Same requirements as setjoin-pg, so the workspace resolves one copy of each.
 tokio-postgres = "0.7.18"
@@ -25,7 +27,6 @@ serde_json = "=1.0.157"
 [dev-dependencies]
 setjoin-db = { path = "../../crates/db" }
 setjoin-jmap = { path = "../../crates/domains/jmap" }
-setjoin-pg = { path = "../../crates/pg" }
 
 [[test]]
 name = "suite_misc"

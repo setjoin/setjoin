@@ -2,7 +2,7 @@
 //! `JWT_SECRET` or `SM2_PRIVATE_KEY_FILE` talking to `--subsystems=auth` over
 //! loopback via `RemoteAuthAuthority`) (#543).
 
-use crate::common;
+use crate::host_fixture as common;
 
 use std::collections::BTreeMap;
 use std::process::Command;
@@ -143,7 +143,7 @@ fn settings_validation_allows_edge_smx_without_private_keys_and_requires_them_on
     env.insert("MINIO_ACCESS_KEY".into(), "minio".into());
     env.insert("MINIO_SECRET_KEY".into(), "miniosecret".into());
     env.insert("CRYPTO_ALGORITHM_PROFILE".into(), "smx".into());
-    let settings = setjoin_gateway::configuration::Settings::parse("", &env).unwrap();
+    let settings = setjoin_http_adapters::configuration::Settings::parse("", &env).unwrap();
 
     let edge = setjoin_boot::Subsystems {
         http: true,
