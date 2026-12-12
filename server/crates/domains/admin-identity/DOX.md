@@ -121,13 +121,14 @@ does Rust; only member-add checks the actor's reach (`admin_scope_within`, `admi
 Each write is one reducer (`rust_admin_scope_set_*`, [SQL DOX](../../../../sql/DOX.md#rust-admin-scope-set-transactions-279)):
 mutation and audit commit together, refusals are statuses that roll the command back, 23505
 is the 409 duplicate, P0001 (in use) is a 409 with the grant count. Unknown commit outcomes
-answer 503 with `X-Operation-ID`. Edge validation follows Go's order (path id, JSON, required
-fields). The duplicate message uses Go's `%q` (`go_quote`).
+answer 503 with `X-Operation-ID`. Validate the path ID, the complete JSON document and
+required fields in order. Duplicate names and source diagnostics use JSON
+quoting, including escaped quotes, backslashes and control characters.
 
-Oracle: `tests/admin_scope_sets.rs`, goldens `goldens/scope-sets-*`, cases in
-[CASES.md](../../../tests/conformance/admin-identity/CASES.md). Family faults are tests only
-(`*_fault`: audit-suppressing trigger per write, reach-bypass private functions for member-add);
-the adequacy catalog allows one family mutant per name, already taken by the users slice.
+[Scope-set integration tests](../../../bins/setjoind/tests/admin_scope_sets.rs)
+verify memberships, domain reach, duplicate and in-use conflicts, before and
+after state, audit reasons and notifications on each call.
+
 
 ## Slice `access-reviews` (#280)
 

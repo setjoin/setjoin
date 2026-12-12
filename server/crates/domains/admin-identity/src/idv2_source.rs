@@ -5,7 +5,6 @@
 //! ever see ciphertext.
 use super::idv2::{compact, valid_source_key};
 use super::idv2_writes::{members, BODY_MAX};
-use super::scope_sets::go_quote;
 use super::{deadline, envelope, invalid, s, sql, FAMILY};
 use serde_json::value::RawValue;
 use serde_json::Value;
@@ -162,7 +161,7 @@ fn validate_kind(kind: &str, spec: &BTreeMap<String, Box<RawValue>>) -> Result<(
         if let Some(key) = capabilities.keys().find(|k| !allowed.contains(&k.as_str())) {
             return Err(format!(
                 "unsupported identity source capability {}",
-                go_quote(key)
+                s(key)
             ));
         }
     }
@@ -278,7 +277,7 @@ pub fn validate(raw: &str) -> Validation {
                                 _ => {
                                     return Validation::Refuse(format!(
                                         "invalid identity source document: json: unknown field {}",
-                                        go_quote(&name)
+                                        s(&name)
                                     ))
                                 }
                             };
@@ -303,7 +302,7 @@ pub fn validate(raw: &str) -> Validation {
                     _ => {
                         return Validation::Refuse(format!(
                             "invalid identity source document: json: unknown field {}",
-                            go_quote(&name)
+                            s(&name)
                         ))
                     }
                 }
@@ -332,7 +331,7 @@ pub fn validate(raw: &str) -> Validation {
     if let Some(name) = spec.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Validation::Refuse(format!(
             "unsupported identity source spec field {}",
-            go_quote(name)
+            s(name)
         ));
     }
     if let Err(detail) = validate_kind(&source_type, &spec) {

@@ -3,8 +3,7 @@
 //! Foundation dependencies only. The actor and mailbox come from the sealed auth
 //! context / capability principals; request ids name targets but never grant
 //! authority. Permissions and domain scope are resolved live through `PolicyGate`.
-//! Responses are rendered in `encoding/json` field order (structs) or sorted key
-//! order (maps), HTML-escaped, with the trailing newline of Go's `Encoder`.
+//! JSON strings use standard JSON escaping. Clients read named fields.
 #![forbid(unsafe_code)]
 pub mod access_reviews;
 pub mod idv2;
@@ -150,10 +149,6 @@ pub async fn console_denied(
         )
         .await
 }
-
-/// encoding/json HTML escaping of an already rendered document.
-
-/// Go's `encoding/json` key folding for the characters that fold across ASCII.
 
 pub(crate) fn s(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())

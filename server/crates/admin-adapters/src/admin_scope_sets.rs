@@ -259,7 +259,7 @@ impl<K: KeySource + 'static> Intercept for AdminScopeSetsRoute<K> {
                                 conflict(
                                     &format!(
                                         "a set named {} already exists in this domain",
-                                        db::go_quote(&body.name)
+                                        setjoin_http_wire::json_string(&body.name)
                                     ),
                                     &go_path,
                                     &c,
