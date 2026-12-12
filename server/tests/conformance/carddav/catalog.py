@@ -43,7 +43,7 @@ for command in COMMANDS:
     for case in sorted((c for c in cases if c['route'] == command), key=lambda c: c['label']):
         path = HERE / 'goldens' / (command + '-' + case['label'] + '.json')
         original = json.loads(path.read_text())
-        row = dict(kind=case['kind'], golden=str(path.relative_to(ROOT)), replay=selector(case['test']))
+        row = dict(kind=case['kind'], golden=path.relative_to(ROOT).as_posix(), replay=selector(case['test']))
         if command in MUTATORS:
             effect_path = path.with_stem(path.stem + '-row-effects')
             effect = {key: original[key] for key in ['format', 'route', 'go_source']}
@@ -54,7 +54,7 @@ for command in COMMANDS:
                 with effect_path.open('x') as output:
                     json.dump(effect, output, indent=2, ensure_ascii=False)
                     output.write('\n')
-            row['row_golden'] = str(effect_path.relative_to(ROOT))
+            row['row_golden'] = effect_path.relative_to(ROOT).as_posix()
         entry['cases'].append(row)
     if command == 'put':
         entry['family_mutants'] = [dict(name='no-notify', **selector('mutants_no_notify'))]
