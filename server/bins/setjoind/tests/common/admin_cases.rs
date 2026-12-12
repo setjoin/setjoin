@@ -107,6 +107,8 @@ pub fn reducer(status: u16, path: &str, code: &str, detail: &str) -> Value {
         403 => "Complete the required authorization, approval, or recovery step before retrying.",
         409 => "Refresh current state, resolve the conflict, and retry.",
         404 => "Refresh the target identifier and retry only if the resource still exists.",
+        422 => "Correct the requested operation using the documented runbook and retry.",
+        507 => "Reduce usage or raise the applicable quota before retrying.",
         _ => panic!("no reducer remediation for {status}"),
     });
     value

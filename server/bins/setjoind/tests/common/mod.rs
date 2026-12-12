@@ -5,6 +5,7 @@
 //! `setjoind::Gateway` bound to an ephemeral loopback port.
 #![allow(dead_code)]
 
+pub mod admin_cases;
 pub mod approval_admin;
 pub mod approvals;
 pub mod boot;
@@ -407,7 +408,6 @@ pub mod approval_submit;
 
 pub mod approval_notify;
 
-pub mod approval_probe;
 
 /// Owner-approved security fixes (2026-11-05): a frozen-Go baseline replaced by a
 /// reviewed expectation pinned (path, sha256, reason) in the family's divergences.json.

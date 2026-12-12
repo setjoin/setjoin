@@ -17,3 +17,6 @@ clear filters. A null element rejects the entire request before mutation. `src/p
 reducer errors to the shared HTTP responses without database diagnostics.
 [SSO group mappings](../domains/admin-identity/DOX.md#group-mapping-replacement-760)
 and [DLP rules](../domains/mail-security/slices/dlp.md) require explicit lists.
+
+[Approval mutations](../domains/approvals/DOX.md#inputs-and-links) use
+separate request types for submission, decisions and policy operations.

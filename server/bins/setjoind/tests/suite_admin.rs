@@ -1,7 +1,6 @@
 //! Consolidated integration test suite `suite_admin` (preserves exact submodule test coverage).
 
-#[path = "common/admin_cases.rs"]
-mod admin_cases;
+use common::admin_cases;
 
 #[allow(dead_code)]
 pub mod admin_access_reviews_oracle;

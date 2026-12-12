@@ -1,8 +1,8 @@
 //! F10 HTTP boundary shared by executable and replay.
 use crate::{Body, BoxFuture, Intercept, RequestContext};
-use http_body_util::BodyExt;
 use hyper::{Request, Response};
 use setjoin_authz::token::KeySource;
+use setjoin_http_wire::input::read_json_object;
 use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::Arc;
 
@@ -296,7 +296,8 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                     };
                 }
                 if r.uri().path() == "/api/admin/approval-policies/reorder" {
-                    let Ok(body) = read_one::<CreatePolicyBody>(&mut r, 1 << 20).await else {
+                    let Ok(body) = read_json_object::<ReorderPolicyBody>(&mut r, 1 << 20).await
+                    else {
                         return problem(400, "invalid JSON", r.uri().path(), &c, request_id);
                     };
                     if !setjoin_approvals::valid_consumer(&body.consumer_type) {
@@ -394,7 +395,8 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                             }
                         };
                     }
-                    let Ok(body) = read_one::<PatchPolicyBody>(&mut r, 1 << 20).await else {
+                    let Ok(body) = read_json_object::<PatchPolicyBody>(&mut r, 1 << 20).await
+                    else {
                         return problem(400, "invalid JSON", r.uri().path(), &c, request_id);
                     };
                     for (field, message) in [
@@ -444,7 +446,7 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                     };
                 }
                 if manage {
-                    let body = read_one::<CreatePolicyBody>(&mut r, 1 << 20).await;
+                    let body = read_json_object::<CreatePolicyBody>(&mut r, 1 << 20).await;
                     let Ok(body) = body else {
                         return problem(400, "invalid JSON", r.uri().path(), &c, request_id);
                     };
@@ -551,7 +553,7 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                 };
             }
             if r.uri().path() == "/api/me/approvals/hr" {
-                let Ok(body) = read_one::<CreatePolicyBody>(&mut r, 1 << 20).await else {
+                let Ok(body) = read_json_object::<Submission>(&mut r, 1 << 20).await else {
                     return problem(400, "invalid JSON", r.uri().path(), &c, request_id);
                 };
                 match setjoin_approvals::hr_enabled(&tx, &body.kind).await {
@@ -597,11 +599,7 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                     return problem(400, "invalid id", r.uri().path(), &c, request_id);
                 };
                 let consumer = setjoin_approvals::visible_consumer(&tx, &user, id).await;
-                let raw = read_body(&mut r, 4096).await;
-                let body = raw
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Decision>(&bytes).ok());
-                let Some(body) = body else {
+                let Ok(body) = read_json_object::<Decision>(&mut r, 4096).await else {
                     return problem(400, "invalid JSON", r.uri().path(), &c, request_id);
                 };
                 if !matches!(body.decision.as_str(), "approve" | "deny") {
@@ -686,14 +684,14 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                 }
                 if consumer == "drive.access" {
                     let epoch = body
-                        ._expected_epoch
+                        .expected_epoch
                         .as_ref()
                         .and_then(|s| s.parse::<i64>().ok())
                         .filter(|n| *n >= 0);
                     if (body.decision == "approve" && epoch.is_none())
-                        || (body._expected_epoch.is_some() && epoch.is_none())
+                        || (body.expected_epoch.is_some() && epoch.is_none())
                         || body
-                            ._expires_at
+                            .expires_at
                             .as_ref()
                             .is_some_and(|s| s.parse::<jiff::Timestamp>().is_err())
                     {
@@ -712,10 +710,10 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                         &body.decision,
                         body.comment.as_deref(),
                         setjoin_approvals::DriveDecision {
-                            capabilities: body._capabilities.as_deref(),
-                            propagation: body._propagation.as_deref(),
-                            expires_at: body._expires_at.as_deref(),
-                            max_uses: body._max_uses,
+                            capabilities: body.capabilities.as_deref(),
+                            propagation: body.propagation.as_deref(),
+                            expires_at: body.expires_at.as_deref(),
+                            max_uses: body.max_uses,
                             expected_epoch: epoch,
                         },
                         operation,
@@ -1044,72 +1042,18 @@ fn decision_target(path: &str) -> Option<&str> {
         .strip_suffix("/decide")
         .filter(|s| !s.is_empty() && !s.contains('/'))
 }
-#[derive(Default)]
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Decision {
     decision: String,
     comment: Option<String>,
-    _capabilities: Option<Vec<String>>,
-    _propagation: Option<String>,
-    _expires_at: Option<String>,
-    _max_uses: Option<i64>,
-    _expected_epoch: Option<String>,
+    capabilities: Option<Vec<String>>,
+    propagation: Option<String>,
+    expires_at: Option<String>,
+    max_uses: Option<i64>,
+    expected_epoch: Option<String>,
 }
-impl<'de> serde::Deserialize<'de> for Decision {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> serde::de::Visitor<'de> for Fields {
-            type Value = Decision;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an approval decision object")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Decision, E> {
-                Ok(Decision::default())
-            }
-            fn visit_map<M: serde::de::MapAccess<'de>>(
-                self,
-                mut fields: M,
-            ) -> Result<Decision, M::Error> {
-                let mut result = Decision::default();
-                while let Some(name) = fields.next_key::<String>()? {
-                    match name.as_str() {
-                        // encoding/json ignores null for non-pointer strings,
-                        // including a null that follows an earlier duplicate.
-                        "decision" => {
-                            let value: Option<String> = fields.next_value()?;
-                            if let Some(value) = value {
-                                result.decision = value;
-                            }
-                        }
-                        "comment" => result.comment = fields.next_value()?,
-                        "capabilities" => result._capabilities = fields.next_value()?,
-                        "propagation" => result._propagation = fields.next_value()?,
-                        "expiresAt" => result._expires_at = fields.next_value()?,
-                        "maxUses" => result._max_uses = fields.next_value()?,
-                        "expectedEpoch" => result._expected_epoch = fields.next_value()?,
-                        _ => return Err(serde::de::Error::custom("unknown approval field")),
-                    }
-                }
-                Ok(result)
-            }
-        }
-        decoder.deserialize_any(Fields)
-    }
-}
-
-async fn read_body(request: &mut Request<Body>, maximum: usize) -> Result<Vec<u8>, ()> {
-    let mut bytes = Vec::new();
-    while let Some(frame) = request.body_mut().frame().await {
-        let frame = frame.map_err(|_| ())?;
-        if let Ok(data) = frame.into_data() {
-            if bytes.len().saturating_add(data.len()) > maximum {
-                return Err(());
-            }
-            bytes.extend_from_slice(&data);
-        }
-    }
-    Ok(bytes)
-}
-
 fn query_value(uri: &hyper::Uri, name: &str) -> Option<String> {
     fn decode(value: &str) -> Option<String> {
         let input = value.as_bytes();
@@ -1141,102 +1085,32 @@ fn query_value(uri: &hyper::Uri, name: &str) -> Option<String> {
     None
 }
 
-#[derive(Default)]
-struct CreatePolicyBody {
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ReorderPolicyBody {
     consumer_type: String,
-    ordered_ids: Option<Vec<i64>>,
+    ordered_ids: Vec<i64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Submission {
     kind: String,
     form: Option<Box<serde_json::value::RawValue>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct CreatePolicyBody {
+    consumer_type: String,
     name: String,
+    #[serde(default)]
     enabled: bool,
+    #[serde(default)]
     requires_approval: bool,
     conditions: Option<Box<serde_json::value::RawValue>>,
     approver_spec: Option<Box<serde_json::value::RawValue>>,
 }
-impl<'de> serde::Deserialize<'de> for CreatePolicyBody {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> serde::de::Visitor<'de> for Fields {
-            type Value = CreatePolicyBody;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a policy object")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(CreatePolicyBody::default())
-            }
-            fn visit_map<M: serde::de::MapAccess<'de>>(
-                self,
-                mut fields: M,
-            ) -> Result<Self::Value, M::Error> {
-                let mut body = CreatePolicyBody::default();
-                while let Some(name) = fields.next_key::<String>()? {
-                    match name.as_str() {
-                        "kind" => {
-                            if let Some(v) = fields.next_value::<Option<String>>()? {
-                                body.kind = v;
-                            }
-                        }
-                        "form" => body.form = Some(fields.next_value()?),
-                        "orderedIds" => body.ordered_ids = fields.next_value()?,
-                        "consumerType" => {
-                            if let Some(v) = fields.next_value::<Option<String>>()? {
-                                body.consumer_type = v;
-                            }
-                        }
-                        "name" => {
-                            if let Some(v) = fields.next_value::<Option<String>>()? {
-                                body.name = v;
-                            }
-                        }
-                        "enabled" => {
-                            if let Some(v) = fields.next_value::<Option<bool>>()? {
-                                body.enabled = v;
-                            }
-                        }
-                        "requiresApproval" => {
-                            if let Some(v) = fields.next_value::<Option<bool>>()? {
-                                body.requires_approval = v;
-                            }
-                        }
-                        "conditions" => body.conditions = Some(fields.next_value()?),
-                        "approverSpec" => body.approver_spec = Some(fields.next_value()?),
-                        _ => {
-                            let _: serde::de::IgnoredAny = fields.next_value()?;
-                        }
-                    }
-                }
-                Ok(body)
-            }
-        }
-        decoder.deserialize_any(Fields)
-    }
-}
-async fn read_one<T: serde::de::DeserializeOwned>(
-    request: &mut Request<Body>,
-    maximum: usize,
-) -> Result<T, ()> {
-    let mut bytes = Vec::new();
-    let mut ended = false;
-    loop {
-        let mut decoder = serde_json::Deserializer::from_slice(&bytes);
-        match T::deserialize(&mut decoder) {
-            Ok(value) => return Ok(value),
-            Err(error) if error.is_eof() && !ended && bytes.len() < maximum => {}
-            Err(_) => return Err(()),
-        }
-        match request.body_mut().frame().await {
-            None => ended = true,
-            Some(Err(_)) => return Err(()),
-            Some(Ok(frame)) => {
-                if let Ok(data) = frame.into_data() {
-                    let take = data.len().min(maximum - bytes.len());
-                    bytes.extend_from_slice(&data[..take]);
-                }
-            }
-        }
-    }
-}
-
 fn policy_target(path: &str) -> Option<&str> {
     path.strip_prefix("/api/admin/approval-policies/")
         .filter(|s| !s.is_empty() && !s.contains('/') && *s != "reorder")
@@ -1271,9 +1145,6 @@ impl<'de> serde::Deserialize<'de> for PatchPolicyBody {
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("policy patch")
             }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(PatchPolicyBody::default())
-            }
             fn visit_map<M: serde::de::MapAccess<'de>>(
                 self,
                 mut map: M,
@@ -1286,10 +1157,7 @@ impl<'de> serde::Deserialize<'de> for PatchPolicyBody {
                         "requiresApproval" => "requiresApproval",
                         "conditions" => "conditions",
                         "approverSpec" => "approverSpec",
-                        _ => {
-                            let _: serde::de::IgnoredAny = map.next_value()?;
-                            continue;
-                        }
+                        _ => return Err(serde::de::Error::custom("unknown policy field")),
                     };
                     let value: Box<serde_json::value::RawValue> = map.next_value()?;
                     if canonical == "name" {
