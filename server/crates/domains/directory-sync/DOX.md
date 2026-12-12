@@ -174,14 +174,13 @@ manager GUID lookups in chunks of 100). `config`: shared `EnvConfig`, `enabled_f
 and `setjoin-auth`/`setjoind`). `SystemResolver` is hickory-resolver on
 `/etc/resolv.conf`; `NameServerResolver` asks one server (tests).
 
-Go's handler-built worker always runs the identity-source pipeline (`SetIdentitySourceStore`
-binds `legacy:ad` to every worker), so `ad/sync.go`'s legacy upsert path (departments,
-proxy aliases, `ad_sync_last_usn`, `source='ad'` log rows) is unreachable from the routes and
-is not ported; `ad::runtime::AdConnector` is `ad.normalizedConnector` (label `AD`, usn cursor `{"usn":"<n>"}`,
-no preflight, duplicate subjects rejected before `identity_source_batch_begin`, #183).
-`ldap::normalized::Connector` and `sync_with` are the shared engine (paused/busy lease returns
-a populated `duration`, #183); the LDAP connector is the other implementation. Every effect is
-a reducer call; ownership is the source row and lease (worker pool `DB_WORKER_DSN`).
+All AD jobs use the identity source `legacy:ad` and the shared worker adapter in
+`directory_sync_workers/ldap_normalized.rs`. Only an absent checkpoint starts at zero
+implicitly. Stored checkpoints contain exactly one field `{"usn":"<n>"}` where `n`
+is the canonical nonnegative decimal spelling of an i64. Reject other shapes before
+fetching entries. Reject duplicate subjects before `identity_source_batch_begin`.
+A paused or leased source reports a skip with duration. The worker pool
+(`DB_WORKER_DSN`) owns the source lease and submits changes through reducers.
 
 State: nothing cached. `AdRuntime::reload` runs on demand (no stale worker cache and SRV retried
 per request/tick): not enabled means no worker; no `ad_sync_` rows (matched literally with
@@ -215,10 +214,12 @@ shuffles within a priority); discovery is retried on every request and tick (Go 
 once per reload); Go's startup failure of discovery leaves no worker until the next config
 write, Rust retries.
 
-Oracle: `cargo test -p setjoind --test suite_serial_platform -- ad_runtime:: --test-threads=1` as root (the
-fake directory binds `127.0.0.1:636`, the fake DNS `127.0.0.77:53`; Go gets a mounted
-`resolv.conf` through `GOFREE_ORACLE_RESOLV_CONF`). Cases `tests/ad_oracle/scenarios.rs`,
-goldens `goldens/ad-<route>-<case>.json`, fakes `tests/conformance/src/{ldap_fake,dns_fake}.rs`.
+Run `cargo test -p setjoind --test suite_serial_platform -- ad_runtime:: --test-threads=1`
+with an isolated PostgreSQL database and permission to bind `127.0.0.1:636`.
+The tests exercise the gateway and scheduled worker using a loopback LDAPS peer
+and an ephemeral DNS SRV service. They check every request, operation sequence,
+account, link, quarantine, log, audit, configuration receipt and committed cursor.
+Use the lane database wrapper to isolate the shared AD source and configuration.
 
 ## Gateway configuration (#414)
 

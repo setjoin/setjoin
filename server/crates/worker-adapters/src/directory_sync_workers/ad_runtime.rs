@@ -1,11 +1,7 @@
-//! AD worker state (`admin.ADHandler.ReloadConfig`, `ad.SyncWorker`) and the
-//! `ad-sync` loop.
+//! Active Directory connections and the scheduled sync loop.
 //!
-//! Like the LDAP runtime nothing is cached: `reload` is Go's `ReloadConfig` run
-//! on demand (per request and per tick). Whether AD sync is on is Go's resolved
-//! `feature.ad_sync`, which `main.go` always pins to the environment value
-//! `AD_SYNC_ENABLED` (the database toggle is never consulted), so the runtime
-//! carries that boolean from the process environment.
+//! Each request or scheduled tick reloads configuration. Process-level
+//! `AD_SYNC_ENABLED` controls this feature independently of runtime toggles.
 use super::ldap_engine::Res;
 use super::ldap_normalized::{sync_with, Connector, FetchError, Object};
 use super::ldap_runtime::{load_env_codec, read_prefixed};
@@ -105,7 +101,7 @@ impl AdRuntime {
             .clone()
     }
 
-    /// Go `ReloadConfig`: `Ok(None)` is "no worker".
+    /// Return no worker when the service is disabled or unconfigured.
     pub async fn reload(&self) -> Res<Option<Loaded>> {
         if !self.enabled {
             return Ok(None);
@@ -166,7 +162,7 @@ impl AdRuntime {
 }
 
 impl AdWorker {
-    /// Go `SyncNow`: one cycle through the identity-source pipeline.
+    /// Run one cycle through the identity-source pipeline.
     pub async fn sync(&self) -> Res<SyncResult> {
         sync_with(
             &AdConnector(self),
@@ -177,7 +173,7 @@ impl AdWorker {
         .await
     }
 
-    /// Go `DryRun`: bind and read the whole user set, zero database writes.
+    /// Read the directory without writing to the database.
     pub async fn dry_run(&self) -> Res<i64> {
         let (users, _) = self.read(0).await.map_err(|e| e.message)?;
         Ok(users.len() as i64)
@@ -203,7 +199,7 @@ impl AdWorker {
     }
 }
 
-/// `ad.normalizedConnector`: usn cursor, no preflight, duplicate GUIDs rejected before batch begin (#183).
+/// Reject duplicate GUIDs before staging a batch. The source cursor is the highest observed USN.
 pub struct AdConnector<'a>(pub &'a AdWorker);
 
 impl Connector for AdConnector<'_> {
@@ -217,22 +213,19 @@ impl Connector for AdConnector<'_> {
         if committed.is_empty() {
             return Ok("0".into());
         }
-        let value: serde_json::Value =
-            serde_json::from_str(committed).map_err(|e| e.to_string())?;
-        // Go decodes into `struct{USN string}`: a non-string `usn` is an error.
-        let object = value
-            .as_object()
-            .ok_or("json: cannot unmarshal into Go value of type struct")?;
-        match object.iter().find(|(k, _)| k.eq_ignore_ascii_case("usn")) {
-            None => Ok("0".into()),
-            Some((_, serde_json::Value::Null)) => Ok("0".into()),
-            Some((_, serde_json::Value::String(text))) if text.is_empty() => Ok("0".into()),
-            Some((_, serde_json::Value::String(text))) => text
-                .parse::<i64>()
-                .map(|n| n.to_string())
-                .map_err(|e| format!("decode AD committed uSNChanged: {e}")),
-            Some(_) => Err("json: cannot unmarshal into Go struct field of type string".into()),
+        // A missing checkpoint is the only implicit start of a full sync.
+        // Never rewind an existing cursor on a malformed or unknown shape.
+        let fields: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(committed).map_err(|_| "invalid AD cursor object")?;
+        let text = fields
+            .get("usn")
+            .filter(|_| fields.len() == 1)
+            .ok_or("expected AD cursor with a single usn")?;
+        let number = text.parse::<i64>().map_err(|_| "invalid AD uSNChanged")?;
+        if number < 0 || number.to_string() != *text {
+            return Err("AD uSNChanged must be a canonical unsigned decimal".into());
         }
+        Ok(text.clone())
     }
     fn encode_cursor(&self, state: &str) -> String {
         serde_json::json!({"usn": state}).to_string()
