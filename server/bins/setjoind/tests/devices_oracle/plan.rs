@@ -18,7 +18,7 @@ const LS: [i64; 4] = L_ALL;
 pub const P1: i64 = 970001;
 pub const P2: i64 = 970002;
 pub const P3: i64 = 970003;
-const NEXT_POLICY: i64 = 970100;
+pub const NEXT_POLICY: i64 = 970100;
 pub const MISSING: i64 = 999_999_999;
 
 pub struct Fx {
@@ -33,11 +33,9 @@ pub struct Fx {
 
 pub struct Plan {
     pub method: &'static str,
-    pub pattern: &'static str,
     pub path: String,
     pub query: String,
     pub body: String,
-    pub recorded_body: String,
     /// Send the request once before the observed one.
     pub repeat: bool,
     pub head: bool,
@@ -69,10 +67,6 @@ pub fn access(action: &str, label: &str) -> (Vec<&'static str>, bool) {
         perms,
         matches!(label, "foreign" | "foreign-own" | "foreign-target"),
     )
-}
-
-pub fn root_secret() -> &'static str {
-    "seed-secret"
 }
 
 impl Fx {
@@ -138,16 +132,13 @@ impl Fx {
         let mut sql = String::new();
         let d1_extra = match (action, label) {
             ("mdm-wipe", "conflict-level") => "wipe_requested,wipe_level,wipe_requested_at|'pending','account',now()-interval '1 hour'",
-            ("mdm-wipe", "repeat") => "",
             _ => "",
         };
         sql.push_str(&state(D1, a, "ios", 1, "compliant", d1_extra));
         sql.push(';');
         sql.push_str(&state(D2, b, "android", 4, "non_compliant", "non_compliance_reasons,wipe_requested,wipe_level,wipe_requested_at|ARRAY['passcode <weak>','jailbreak & root'],'pending','device',now()-interval '2 hours'"));
         sql.push(';');
-        let d3 = if (action, label) == ("mdm-wipe", "executed") {
-            "wipe_requested,wipe_level,wipe_requested_at,wipe_acked_at|'executed','account',now()-interval '5 hours',now()-interval '4 hours'"
-        } else {
+        let d3 = {
             "wipe_requested,wipe_level,wipe_requested_at,wipe_acked_at|'executed','account',now()-interval '5 hours',now()-interval '4 hours'"
         };
         sql.push_str(&state(D3, a, "ios", 3, "compliant", d3));
@@ -268,34 +259,6 @@ impl Fx {
         fixture::remove(c, &self.b).await?;
         Ok(())
     }
-
-    /// Ids a case may mention, keyed by the JSON key that carries them.
-    pub fn ids(&self) -> Vec<(&'static str, i64, String)> {
-        let mut out: Vec<(&'static str, i64, String)> = vec![];
-        for key in [
-            "user_id",
-            "actor_id",
-            "actor_user_id",
-            "enrolled_by",
-            "approved_by",
-            "owner_user_id",
-            "armed_by",
-            "updated_by",
-            "created_by",
-        ] {
-            out.push((key, self.a.user, "<admin>".into()));
-            out.push((key, self.b.user, "<other>".into()));
-        }
-        out.push(("domain_scope", self.a.domain, "<domain-a>".into()));
-        out.push(("domain_scope", self.b.domain, "<domain-b>".into()));
-        out
-    }
-
-    /// Domain names carry a per-run suffix.
-    pub fn names(&self, text: &str) -> String {
-        text.replace(&self.a_domain, "host-a.test")
-            .replace(&self.b_domain, "host-b.test")
-    }
 }
 
 /// Remove every fixed-id row a case (or an aborted one) may have left.
@@ -324,35 +287,28 @@ async fn clear_fixed(c: &Client) -> Result<(), BoxError> {
     Ok(())
 }
 
-fn base(method: &'static str, pattern: &'static str, path: String) -> Plan {
+fn base(method: &'static str, path: String) -> Plan {
     Plan {
         method,
-        pattern,
         path,
         query: String::new(),
         body: String::new(),
-        recorded_body: String::new(),
         repeat: false,
         head: false,
     }
 }
-fn with_body(method: &'static str, pattern: &'static str, path: &str, body: &str) -> Plan {
+fn with_body(method: &'static str, path: &str, body: &str) -> Plan {
     Plan {
         body: body.to_owned(),
-        recorded_body: body.to_owned(),
-        ..base(method, pattern, path.to_owned())
+        ..base(method, path.to_owned())
     }
 }
 
 const MDM_DEVICES: &str = "/admin/mdm/devices";
-const MDM_DEVICE: &str = "/admin/mdm/devices/{device_id}";
-const MDM_WIPE: &str = "/admin/mdm/devices/{device_id}/wipe";
 const POLICIES: &str = "/admin/mdm/policies";
-const POLICY: &str = "/admin/mdm/policies/{id}";
 const REORDER: &str = "/admin/mdm/policies/reorder";
 const QUEUE: &str = "/admin/devices/queue";
 const DEVICES: &str = "/admin/devices";
-const TRANSITION: &str = "/admin/devices/{id}/{action}";
 
 /// The request of an (action, label) case.
 pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
@@ -372,10 +328,9 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
     } else {
         label
     };
-    let guarded = matches!(label, "foreign" | "denied" | "wrong-perm");
     match action {
         "mdm-devices" => {
-            let mut p = base("GET", MDM_DEVICES, MDM_DEVICES.to_owned());
+            let mut p = base("GET", MDM_DEVICES.to_owned());
             p.head = label == "head";
             if label == "ignored-query" {
                 p.query = "?status=nosuch&platform=zzz&user_id=abc".into();
@@ -391,13 +346,14 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
                 "missing" => ("00000000-0000-4000-8000-0000000000ff".to_owned(), false),
                 "invalid" => ("not-a-uuid".to_owned(), false),
                 "upper" => (D1.to_uppercase(), false),
+                "wrapper" => (format!("x{D1}y"), false),
                 "braced" => (format!("%7B{D1}%7D"), false),
                 "urn" => (format!("urn:uuid:{D1}"), false),
                 "compact" => (D1.replace('-', ""), false),
                 "head" => (D1.to_owned(), true),
                 _ => (D1.to_owned(), false),
             };
-            let mut p = base("GET", MDM_DEVICE, format!("/admin/mdm/devices/{id}"));
+            let mut p = base("GET", format!("/admin/mdm/devices/{id}"));
             p.head = head;
             p
         }
@@ -405,36 +361,49 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
             let path = |id: &str| format!("/admin/mdm/devices/{id}/wipe");
             match label {
                 "success" | "foreign-own" | "denied" | "wrong-perm" => {
-                    with_body("POST", MDM_WIPE, &path(D1), r#"{"level":"account"}"#)
+                    with_body("POST", &path(D1), r#"{"level":"account"}"#)
                 }
-                "foreign" => with_body("POST", MDM_WIPE, &path(D2), r#"{"level":"account"}"#),
-                "device-level" => with_body("POST", MDM_WIPE, &path(D1), r#"{"level":"device"}"#),
-                "repeat" => Plan { repeat: true, ..with_body("POST", MDM_WIPE, &path(D1), r#"{"level":"account"}"#) },
-                "conflict-level" => with_body("POST", MDM_WIPE, &path(D1), r#"{"level":"device"}"#),
-                "executed" => with_body("POST", MDM_WIPE, &path(D3), r#"{"level":"account"}"#),
-                "missing" => with_body("POST", MDM_WIPE, &path("00000000-0000-4000-8000-0000000000ff"), r#"{"level":"account"}"#),
-                "invalid" => with_body("POST", MDM_WIPE, &path("nope"), r#"{"level":"account"}"#),
-                "bad-json" => with_body("POST", MDM_WIPE, &path(D1), r#"{"level":"#),
-                "empty-body" => with_body("POST", MDM_WIPE, &path(D1), ""),
-                "null-body" => with_body("POST", MDM_WIPE, &path(D1), "null"),
-                "bad-level" => with_body("POST", MDM_WIPE, &path(D1), r#"{"level":"nuke"}"#),
-                "typed" => with_body("POST", MDM_WIPE, &path(D1), r#"{"level":5}"#),
-                "case-key" => with_body("POST", MDM_WIPE, &path(D1), r#"{"LEVEL":"device"}"#),
-                "unknown-keys" => with_body("POST", MDM_WIPE, &path(D1), r#"{"extra":1,"level":"account","x":[1]}"#),
-                "trailing" => with_body("POST", MDM_WIPE, &path(D1), r#"{"level":"account"} junk"#),
+                "foreign" => with_body("POST", &path(D2), r#"{"level":"account"}"#),
+                "device-level" => with_body("POST", &path(D1), r#"{"level":"device"}"#),
+                "repeat" => Plan {
+                    repeat: true,
+                    ..with_body("POST", &path(D1), r#"{"level":"account"}"#)
+                },
+                "conflict-level" => with_body("POST", &path(D1), r#"{"level":"device"}"#),
+                "executed" => with_body("POST", &path(D3), r#"{"level":"account"}"#),
+                "missing" => with_body(
+                    "POST",
+                    &path("00000000-0000-4000-8000-0000000000ff"),
+                    r#"{"level":"account"}"#,
+                ),
+                "invalid" => with_body("POST", &path("nope"), r#"{"level":"account"}"#),
+                "bad-json" => with_body("POST", &path(D1), r#"{"level":"#),
+                "empty-body" => with_body("POST", &path(D1), ""),
+                "null-body" => with_body("POST", &path(D1), "null"),
+                "bad-level" => with_body("POST", &path(D1), r#"{"level":"nuke"}"#),
+                "typed" => with_body("POST", &path(D1), r#"{"level":5}"#),
+                "case-key" => with_body("POST", &path(D1), r#"{"LEVEL":"device"}"#),
+                "unknown-keys" => with_body(
+                    "POST",
+                    &path(D1),
+                    r#"{"extra":1,"level":"account","x":[1]}"#,
+                ),
+                "trailing" => with_body("POST", &path(D1), r#"{"level":"account"} junk"#),
                 _ => unreachable!("{label}"),
             }
         }
         "policies" => {
-            let mut p = base("GET", POLICIES, POLICIES.to_owned());
+            let mut p = base("GET", POLICIES.to_owned());
             p.head = label == "head";
             p
         }
         "policy-create" => {
-            let b = |body: &str| with_body("POST", POLICIES, POLICIES, body);
+            let b = |body: &str| with_body("POST", POLICIES, body);
             match label {
                 "success" | "foreign" | "denied" | "wrong-perm" => b(r#"{"name":"New policy"}"#),
-                "full" => b(r#"{"name":"Full","description":"every field","priority":7,"scope_type":"group","scope_id":42,"enabled":false,"passcode_min_length":8,"passcode_complexity":"complex","passcode_max_age_days":30,"passcode_history_count":3,"max_failed_attempts":4,"inactivity_lock_mins":2,"block_screenshots":true,"block_copy_paste":true,"require_device_encryption":false,"min_os_version_ios":"16.0","min_os_version_android":"13","jailbreak_action":"block","heartbeat_interval_secs":600,"grace_period_mins":15}"#),
+                "full" => b(
+                    r#"{"name":"Full","description":"every field","priority":7,"scope_type":"group","scope_id":42,"enabled":false,"passcode_min_length":8,"passcode_complexity":"complex","passcode_max_age_days":30,"passcode_history_count":3,"max_failed_attempts":4,"inactivity_lock_mins":2,"block_screenshots":true,"block_copy_paste":true,"require_device_encryption":false,"min_os_version_ios":"16.0","min_os_version_android":"13","jailbreak_action":"block","heartbeat_interval_secs":600,"grace_period_mins":15}"#,
+                ),
                 "implicit" => b(r#"{"name":"Defaults","enabled":null,"priority":null}"#),
                 "html" => b(r#"{"name":"A <b>&</b> é ","description":"line\nbreak"}"#),
                 "no-name" => b(r#"{"description":"nameless"}"#),
@@ -450,7 +419,9 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
                 "typed-bool" => b(r#"{"name":"x","enabled":"yes"}"#),
                 "typed-scope-id" => b(r#"{"name":"x","scope_id":true}"#),
                 "overflow" => b(r#"{"name":"x","priority":3000000000}"#),
-                "check-fail" => b(r#"{"name":"x","passcode_complexity":"none","jailbreak_action":"none","scope_type":"user","heartbeat_interval_secs":-5,"grace_period_mins":99999999999}"#),
+                "check-fail" => b(
+                    r#"{"name":"x","passcode_complexity":"none","jailbreak_action":"none","scope_type":"user","heartbeat_interval_secs":-5,"grace_period_mins":99999999999}"#,
+                ),
                 "null-body" => b("null"),
                 "array-body" => b("[1,2]"),
                 "case-keys" => b(r#"{"NAME":"Folded","Priority":3,"ENABLED":false}"#),
@@ -461,11 +432,16 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
         }
         "policy-update" => {
             let path = |id: &str| format!("/admin/mdm/policies/{id}");
-            let b = |id: &str, body: &str| with_body("PUT", POLICY, &path(id), body);
+            let b = |id: &str, body: &str| with_body("PUT", &path(id), body);
             let p1 = P1.to_string();
             match label {
-                "success" | "foreign" | "denied" | "wrong-perm" => b(&p1, r#"{"name":"Renamed","priority":99,"scope_id":7}"#),
-                "full" => b(&P2.to_string(), r#"{"name":"Full","description":"every field","priority":7,"scope_type":"user","scope_id":42,"enabled":false,"passcode_min_length":8,"passcode_complexity":"complex","passcode_max_age_days":30,"passcode_history_count":3,"max_failed_attempts":4,"inactivity_lock_mins":2,"block_screenshots":true,"block_copy_paste":true,"require_device_encryption":false,"min_os_version_ios":"16.0","min_os_version_android":"13","jailbreak_action":"block","heartbeat_interval_secs":600,"grace_period_mins":15}"#),
+                "success" | "foreign" | "denied" | "wrong-perm" => {
+                    b(&p1, r#"{"name":"Renamed","priority":99,"scope_id":7}"#)
+                }
+                "full" => b(
+                    &P2.to_string(),
+                    r#"{"name":"Full","description":"every field","priority":7,"scope_type":"user","scope_id":42,"enabled":false,"passcode_min_length":8,"passcode_complexity":"complex","passcode_max_age_days":30,"passcode_history_count":3,"max_failed_attempts":4,"inactivity_lock_mins":2,"block_screenshots":true,"block_copy_paste":true,"require_device_encryption":false,"min_os_version_ios":"16.0","min_os_version_android":"13","jailbreak_action":"block","heartbeat_interval_secs":600,"grace_period_mins":15}"#,
+                ),
                 "scope-reset" => b(&P3.to_string(), r#"{"description":"scope id dropped"}"#),
                 "missing" => b(&MISSING.to_string(), r#"{"name":"x"}"#),
                 "invalid" => b("abc", r#"{"name":"x"}"#),
@@ -476,7 +452,10 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
                 "typed" => b(&p1, r#"{"enabled":"no"}"#),
                 "empty-object" => b(&p1, "{}"),
                 "overflow" => b(&p1, r#"{"priority":3000000000}"#),
-                "check-fail" => b(&p1, r#"{"scope_type":"user","passcode_min_length":99999999999}"#),
+                "check-fail" => b(
+                    &p1,
+                    r#"{"scope_type":"user","passcode_min_length":99999999999}"#,
+                ),
                 _ => unreachable!("{label}"),
             }
         }
@@ -487,12 +466,14 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
                 "last-global" | "disabled-global" => P1.to_string(),
                 _ => P2.to_string(),
             };
-            base("DELETE", POLICY, format!("/admin/mdm/policies/{id}"))
+            base("DELETE", format!("/admin/mdm/policies/{id}"))
         }
         "policy-reorder" => {
-            let b = |body: &str| with_body("PUT", REORDER, REORDER, body);
+            let b = |body: &str| with_body("PUT", REORDER, body);
             match label {
-                "success" | "foreign" | "denied" | "wrong-perm" => b(&format!(r#"{{"ids":[{P3},{P1},{P2}]}}"#)),
+                "success" | "foreign" | "denied" | "wrong-perm" => {
+                    b(&format!(r#"{{"ids":[{P3},{P1},{P2}]}}"#))
+                }
                 "single" => b(&format!(r#"{{"ids":[{P2}]}}"#)),
                 "repeat-ids" => b(&format!(r#"{{"ids":[{P1},{P2},{P1}]}}"#)),
                 "unknown-ids" => b(&format!(r#"{{"ids":[{MISSING},{P2},0,-1]}}"#)),
@@ -508,7 +489,7 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
             }
         }
         "queue" => {
-            let mut p = base("GET", QUEUE, QUEUE.to_owned());
+            let mut p = base("GET", QUEUE.to_owned());
             p.query = match label {
                 "approved" | "foreign-target" => "?state=approved".into(),
                 "revoked" => "?state=revoked".into(),
@@ -527,7 +508,7 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
             p
         }
         "devices-list" => {
-            let mut p = base("GET", DEVICES, DEVICES.to_owned());
+            let mut p = base("GET", DEVICES.to_owned());
             p.query = match label {
                 "other-user" | "foreign-target" => format!("?user_id={}", fx.b.user),
                 "no-user" => String::new(),
@@ -542,9 +523,11 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
         }
         "transition" => {
             let path = |id: i64, a: &str| format!("/admin/devices/{id}/{a}");
-            let b = |id: i64, a: &str, body: &str| with_body("POST", TRANSITION, &path(id, a), body);
+            let b = |id: i64, a: &str, body: &str| with_body("POST", &path(id, a), body);
             match label {
-                "success" | "foreign" | "denied" | "wrong-perm" => b(L1, "approve", r#"{"reason":"looks fine"}"#),
+                "success" | "foreign" | "denied" | "wrong-perm" => {
+                    b(L1, "approve", r#"{"reason":"looks fine"}"#)
+                }
                 "enroll" => b(L3, "enroll", r#"{"reason":"onboarding"}"#),
                 "rls" => b(L2, "revoke", r#"{"reason":"row security"}"#),
                 "rls-own" => b(L1, "approve", r#"{"reason":"own device row security"}"#),
@@ -554,24 +537,27 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
                 "illegal" => b(L2, "enroll", r#"{"reason":"again"}"#),
                 "missing" => b(MISSING, "approve", "{}"),
                 "unknown-action" => b(L1, "promote", "{}"),
-                "invalid-id" => with_body("POST", TRANSITION, "/admin/devices/abc/approve", "{}"),
+                "invalid-id" => with_body("POST", "/admin/devices/abc/approve", "{}"),
                 "reason" => b(L1, "approve", r#"{"REASON":"folded","extra":[1]}"#),
                 "no-body" => b(L1, "approve", ""),
                 "bad-json" => b(L1, "approve", r#"{"reason":"#),
+                "duplicate" => b(L1, "approve", r#"{"reason":"ok","reason":"wrong"}"#),
+                "trailing" => b(L1, "approve", "{}{}"),
+                "oversized" => b(
+                    L1,
+                    "approve",
+                    &format!(r#"{{"reason":"{}"}}"#, "a".repeat(65536)),
+                ),
+                "valid-reason" => b(L1, "approve", r#"{"reason":"inspected"}"#),
                 "reason-typed" => b(L1, "approve", r#"{"reason":5}"#),
                 "zero-id" => b(0, "approve", "{}"),
-                "repeat" => Plan { repeat: true, ..b(L1, "approve", r#"{"reason":"first"}"#) },
+                "repeat" => Plan {
+                    repeat: true,
+                    ..b(L1, "approve", r#"{"reason":"first"}"#)
+                },
                 _ => unreachable!("{label}"),
             }
         }
         _ => unreachable!("{action}"),
     }
-    .tap(guarded)
 }
-
-trait Tap: Sized {
-    fn tap(self, _guarded: bool) -> Self {
-        self
-    }
-}
-impl Tap for Plan {}

@@ -1,12 +1,10 @@
-//! MDM console (Go's `admin.MDMHandler` and `mdm.Engine`): device state reads,
-//! the wipe arm and the policy CRUD.
+//! Device compliance, wipe requests and mobile device management policies.
 use super::{command, deadline, done, envelope, input, invalid, opt, s, sql, StatementFailure};
 use input::{Kind, V};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, Rejection, Row};
 
-/// `DeviceState.MarshalJSON`: Go's field order, `omitempty` on the optional
-/// fields, and the attestation marker once a wipe is armed.
+/// Optional timestamps are omitted. An armed wipe carries the attestation marker.
 fn device_json(row: &Row) -> Result<String, StatementFailure> {
     let g =
         |i: usize| -> Result<String, StatementFailure> { row.try_get(i).map_err(|_| invalid()) };
@@ -87,19 +85,19 @@ pub async fn list_devices(
     )))
 }
 
-/// `GET /admin/mdm/devices/{device_id}`: `None` for a missing or out-of-scope
-/// device and for any read failure, which Go answers alike with 404.
+/// A missing or unreachable device is distinct from a failed query or projection.
 pub async fn get_device(
     factory: &TxFactory,
     proof: &AdminPermissionProof,
     device: &str,
     domain_scope: i64,
-) -> Option<String> {
+) -> Result<Option<String>, StatementFailure> {
     let rows = factory
         .run_admin_read_contract(proof, &sql::MDM_GET_DEVICE, &[&device, &domain_scope])
-        .await
-        .ok()?;
-    device_json(rows.first()?).ok().map(done)
+        .await?;
+    rows.first()
+        .map(|row| device_json(row).map(done))
+        .transpose()
 }
 
 /// What the wipe arm's reducer answered, as `Engine.mapWipeArmError` projects it.
@@ -112,7 +110,7 @@ pub enum WipeRefusal {
         field: &'static str,
         message: String,
     },
-    /// Anything else: Go's 500.
+    /// A failed write or unrecognized refusal.
     Failed,
 }
 
@@ -191,8 +189,7 @@ pub async fn arm_wipe(
 
 // ---- policies ----
 
-/// `GET /admin/mdm/policies`: Go's `policyRow` (the outer fields shadow the
-/// embedded `mdm.Policy`'s `id` and `name`), highest priority first.
+/// Organization policies with all effective fields, highest priority first.
 pub async fn list_policies(
     factory: &TxFactory,
     proof: &AdminPermissionProof,
@@ -222,7 +219,7 @@ pub async fn list_policies(
     )))
 }
 
-/// Go's `policyRequest`: every field optional.
+/// Policy request: every field optional.
 #[derive(Default, Debug)]
 pub struct PolicyFields {
     pub name: Option<String>,
@@ -312,7 +309,7 @@ impl PolicyFields {
         })
     }
 
-    /// `policyRequest.validate`: the `(field, message)` Go answers with.
+    /// `policyRequest.validate`: the `(field, message)` for a rejected value.
     pub fn validate(&self) -> Option<(&'static str, &'static str)> {
         if self.name.as_deref() == Some("") {
             return Some(("name", "name cannot be empty"));
@@ -345,7 +342,7 @@ impl PolicyFields {
     }
 }
 
-/// `POST /admin/mdm/policies`: Go's INSERT with the defaults applied, one statement.
+/// `POST /admin/mdm/policies`: Single insert with the defaults applied, one statement.
 pub async fn create_policy(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -420,7 +417,7 @@ pub async fn create_policy(
         .await
 }
 
-/// `PUT /admin/mdm/policies/{id}`: Go's dynamic UPDATE (absent fields keep their
+/// `PUT /admin/mdm/policies/{id}`: Partial update (absent fields keep their
 /// value, but `scope_id` is always written). `true` when a row matched.
 pub async fn update_policy(
     factory: &TxFactory,

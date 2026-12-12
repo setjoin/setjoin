@@ -1,12 +1,10 @@
-//! CA-2 device lockdown console (Go's `admin.DeviceLockdownHandler` over
-//! `shared/device`): the org-wide approval queue, a per-user device list and the
-//! lifecycle transitions.
+//! Device enrollment, approval and revocation in the administrative console.
 use super::{command, deadline, done, envelope, invalid, opt, s, sql, StatementFailure};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_contracts::mutants;
 use setjoin_pg::{CommandOutcome, Rejection};
 
-/// `GET /admin/devices/queue`: Go's `ListApprovalQueue`.
+/// `GET /admin/devices/queue`.
 pub async fn queue(
     factory: &TxFactory,
     proof: &AdminPermissionProof,
@@ -71,7 +69,7 @@ pub async fn queue(
     Ok(done(format!("[{}]", items.join(","))))
 }
 
-/// `GET /admin/devices?user_id=`: Go's `ListDevicesForUser`.
+/// `GET /admin/devices?user_id=`.
 pub async fn devices_of(
     factory: &TxFactory,
     proof: &AdminPermissionProof,
@@ -107,21 +105,26 @@ pub async fn devices_of(
     Ok(done(format!("[{}]", items.join(","))))
 }
 
-/// Go's `caErrorStatus`/`caErrorDetail` for the transition: BZ095 is a 409 with
-/// the reducer HINT (message when empty); 23514 a 400 with its hint; anything
-/// else a 500 `request failed`.
-pub fn transition_refusal(error: &Rejection<StatementFailure>) -> (u16, String) {
+/// Project only the public device conflict categories. Internal SQL messages
+/// and reducer hints never become HTTP error text.
+pub fn transition_refusal(error: &Rejection<StatementFailure>) -> (u16, &'static str) {
     let (Rejection::Statement(e) | Rejection::Body(e)) = error else {
-        return (500, "request failed".into());
-    };
-    let text = |hint: &Option<String>| match hint.as_deref() {
-        Some(h) if !h.is_empty() => h.to_owned(),
-        _ => e.message.clone(),
+        return (500, "request failed");
     };
     match e.sqlstate.as_deref() {
-        Some("BZ095") => (409, text(&e.hint)),
-        Some("23514") => (400, text(&e.hint)),
-        _ => (500, "request failed".into()),
+        Some("BZ095") => {
+            let hint = e
+                .hint
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+            match hint.as_ref().and_then(|value| value["type"].as_str()) {
+                Some("device_not_found") => (409, "device not found"),
+                Some("illegal_transition") => (409, "illegal device transition"),
+                _ => (409, "device transition conflict"),
+            }
+        }
+        Some("23514") => (400, "invalid device transition"),
+        _ => (500, "request failed"),
     }
 }
 

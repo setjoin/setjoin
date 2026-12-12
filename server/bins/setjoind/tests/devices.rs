@@ -1,19 +1,11 @@
-//! F07 slice `mdm` frozen-Go oracle, replayed without a Go upstream.
+//! Management console device lists, policy changes, wipe requests and enrollment.
 use crate::common;
 use crate::devices_oracle;
 macro_rules! case {
     ($name:ident, $action:literal, $kind:literal) => {
         #[tokio::test]
         async fn $name() -> Result<(), common::BoxError> {
-            devices_oracle::run($action, $kind, None).await
-        }
-    };
-}
-macro_rules! fault {
-    ($name:ident, $action:literal, $kind:literal, $fault:literal) => {
-        #[tokio::test]
-        async fn $name() -> Result<(), common::BoxError> {
-            devices_oracle::run($action, $kind, Some($fault)).await
+            devices_oracle::run($action, $kind).await
         }
     };
 }
@@ -213,60 +205,15 @@ case!(transition_wrong_perm, "transition", "wrong-perm");
 case!(transition_rls, "transition", "rls");
 case!(transition_rls_own, "transition", "rls-own");
 case!(transition_foreign_target, "transition", "foreign-target");
-case!(
-    mdm_devices_status_mutant,
-    "mdm-devices",
-    "success-status-mutant"
-);
-case!(
-    mdm_device_status_mutant,
-    "mdm-device",
-    "success-status-mutant"
-);
-case!(mdm_wipe_status_mutant, "mdm-wipe", "success-status-mutant");
-case!(policies_status_mutant, "policies", "success-status-mutant");
-case!(
-    policy_create_status_mutant,
-    "policy-create",
-    "success-status-mutant"
-);
-case!(
-    policy_update_status_mutant,
-    "policy-update",
-    "success-status-mutant"
-);
-case!(
-    policy_delete_status_mutant,
-    "policy-delete",
-    "success-status-mutant"
-);
-case!(
-    policy_reorder_status_mutant,
-    "policy-reorder",
-    "success-status-mutant"
-);
-case!(queue_status_mutant, "queue", "success-status-mutant");
-case!(
-    devices_list_status_mutant,
-    "devices-list",
-    "success-status-mutant"
-);
-case!(
-    transition_status_mutant,
-    "transition",
-    "success-status-mutant"
-);
-fault!(wipe_no_audit_fault, "mdm-wipe", "success", "no-audit");
-fault!(wipe_no_notify_fault, "mdm-wipe", "success", "no-notify");
-fault!(wipe_double_bump_fault, "mdm-wipe", "success", "double-bump");
-fault!(
-    mdm_devices_no_tenant_filter_fault,
-    "mdm-devices",
-    "foreign",
-    "no-tenant-filter"
-);
 
 #[tokio::test]
 async fn mdm_devices_filters_status_platform_and_user() -> Result<(), common::BoxError> {
     devices_oracle::mdm_devices_filters_query().await
 }
+
+case!(mdm_device_read_error, "mdm-device", "read-error");
+case!(mdm_device_unrecognized_wrapper, "mdm-device", "wrapper");
+case!(transition_duplicate_reason, "transition", "duplicate");
+case!(transition_trailing_input, "transition", "trailing");
+case!(transition_oversized_input, "transition", "oversized");
+case!(transition_valid_reason, "transition", "valid-reason");

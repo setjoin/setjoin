@@ -20,3 +20,9 @@ and [DLP rules](../domains/mail-security/slices/dlp.md) require explicit lists.
 
 [Approval mutations](../domains/approvals/DOX.md#inputs-and-links) use
 separate request types for submission, decisions and policy operations.
+
+
+[Device management](../domains/devices/DOX.md) accepts an omitted body for
+enrollment transitions. Supplied bodies follow the same strict object rules.
+Policy validation and wipe conflicts use the shared problem response with
+`invalid-params`. A failed device query returns 500.

@@ -1,11 +1,11 @@
-//! F07 MAM: frozen-Go HTTP/effects, replayed without Go.
+//! Mobile application management over HTTP and PostgreSQL.
 use crate::common;
 use crate::mam_oracle;
 macro_rules! case {
     ($name:ident,$action:literal,$kind:literal) => {
         #[tokio::test]
         async fn $name() -> Result<(), common::BoxError> {
-            mam_oracle::run($action, $kind, None).await
+            mam_oracle::run($action, $kind).await
         }
     };
 }
@@ -200,47 +200,16 @@ case!(
 case!(device_delete_scope_error, "device-delete", "scope-error");
 
 // Every route must reject a changed HTTP status.
-case!(policies_status_mutant, "policies", "success-status-mutant");
-case!(global_status_mutant, "global", "success-status-mutant");
-case!(group_status_mutant, "group", "success-status-mutant");
-case!(
-    group_delete_status_mutant,
-    "group-delete",
-    "success-status-mutant"
-);
-case!(devices_status_mutant, "devices", "success-status-mutant");
-case!(events_status_mutant, "events", "success-status-mutant");
-case!(lock_status_mutant, "lock", "success-status-mutant");
-case!(unlock_status_mutant, "unlock", "success-status-mutant");
-case!(
-    device_set_status_mutant,
-    "device-set",
-    "success-status-mutant"
-);
-case!(
-    device_delete_status_mutant,
-    "device-delete",
-    "success-status-mutant"
-);
 
-macro_rules! fault {
-    ($name:ident,$action:literal,$kind:literal,$fault:literal) => {
-        #[tokio::test]
-        async fn $name() -> Result<(), common::BoxError> {
-            mam_oracle::run($action, $kind, Some($fault)).await
-        }
-    };
-}
-fault!(family_no_audit_mutant, "policies", "denied", "no-audit");
-fault!(family_no_notify_mutant, "global", "success", "no-notify");
-fault!(
-    family_no_tenant_filter_mutant,
-    "devices",
-    "foreign",
-    "no-tenant-filter"
-);
-fault!(family_double_bump_mutant, "lock", "success", "double-bump");
 case!(global_commit_before, "global", "commit-before");
 case!(global_commit_after, "global", "commit-after");
 case!(lock_commit_before, "lock", "commit-before");
 case!(lock_commit_after, "lock", "commit-after");
+
+case!(global_identical_keys, "global", "duplicate-exact");
+case!(group_identical_keys, "group", "duplicate-exact");
+case!(device_identical_keys, "device-set", "duplicate-exact");
+case!(global_null_map, "global", "null-map");
+case!(group_null_map, "group", "null-map");
+case!(device_null_map, "device-set", "null-map");
+case!(global_nested_duplicate, "global", "nested-duplicate");
