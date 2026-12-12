@@ -789,7 +789,6 @@ pub(crate) fn send_imip(cx: &Cx<'_>, mail: Imip) {
         tx_factory.clone(),
         store,
         cx.primary.actor(),
-        cx.user,
         cx.method.name,
         mail,
     );

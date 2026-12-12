@@ -1,43 +1,43 @@
-//! Booking expiry (Go's `booking.Sweeper`): every ten minutes, mark pending
-//! requests whose verification window has passed as expired. One fixed reducer
-//! statement on the worker credential; Go waits a full interval before its
-//! first sweep and logs-and-continues on error, as this does.
+//! Gateway `WorkerPool` adapter over `setjoin_calendar::worker::booking_expiry`.
+pub use setjoin_calendar::worker::booking_expiry::INTERVAL;
+use setjoin_calendar::worker::booking_expiry::{
+    BookingExpiryRunner, BookingExpiryStore, BoxFuture,
+};
 use setjoin_pg::WorkerPool;
-use std::{future::Future, time::Duration};
+use std::{future::Future, sync::Arc};
 
-pub const INTERVAL: Duration = Duration::from_secs(600);
+struct GatewayBookingExpiryStore(WorkerPool);
+
+impl BookingExpiryStore for GatewayBookingExpiryStore {
+    fn expire_due(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let mut tx = self.0.begin_read_write().await.map_err(|e| e.message)?;
+            if let Err(err) = tx.query(setjoin_calendar::EXPIRE_DUE, &[]).await {
+                let _ = tx.rollback().await;
+                return Err(err.message);
+            }
+            tx.commit().await.map_err(|e| e.message)?;
+            Ok(())
+        })
+    }
+}
 
 pub struct BookingExpiry {
-    pool: WorkerPool,
+    runner: BookingExpiryRunner,
 }
 
 impl BookingExpiry {
     pub fn new(pool: WorkerPool) -> Self {
-        Self { pool }
+        Self {
+            runner: BookingExpiryRunner::new(Arc::new(GatewayBookingExpiryStore(pool))),
+        }
     }
 
-    /// One sweep: Go's `SELECT booking_expire_due()`.
     pub async fn tick(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
-        if let Err(err) = tx.query(setjoin_calendar::EXPIRE_DUE, &[]).await {
-            let _ = tx.rollback().await;
-            return Err(err.message.into());
-        }
-        tx.commit().await.map_err(|e| e.message)?;
-        Ok(())
+        self.runner.tick().await.map_err(Into::into)
     }
 
     pub async fn run_until(self, stop: impl Future<Output = ()> + Send) {
-        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + INTERVAL, INTERVAL);
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        tokio::pin!(stop);
-        loop {
-            tokio::select! {biased; _ = &mut stop => return, _ = ticks.tick() => {}}
-            tokio::select! {biased; _ = &mut stop => return, result = self.tick() => {
-                if result.is_err() {
-                    eprintln!("booking sweeper: booking_expire_due failed");
-                }
-            }}
-        }
+        self.runner.run_until(stop).await
     }
 }

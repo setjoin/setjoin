@@ -1305,24 +1305,7 @@ pub(crate) fn problem(
     );
     response
 }
-pub(crate) fn problem_language(headers: &hyper::HeaderMap) -> String {
-    let valid = || -> Option<&str> {
-        let raw = std::str::from_utf8(headers.get("accept-language")?.as_bytes()).ok()?;
-        let tag = raw.split([',', ';']).next()?.trim();
-        let mut parts = tag.split('-');
-        let first = parts.next()?;
-        if first.is_empty() || first.len() > 8 || !first.bytes().all(|b| b.is_ascii_alphabetic()) {
-            return None;
-        }
-        if !parts.all(|part| {
-            !part.is_empty() && part.len() <= 8 && part.bytes().all(|b| b.is_ascii_alphanumeric())
-        }) {
-            return None;
-        }
-        Some(tag)
-    };
-    valid().unwrap_or("en").into()
-}
+pub(crate) use setjoin_http_wire::response::accept_language as problem_language;
 
 pub(crate) enum ReadError {
     Transport,
@@ -1350,24 +1333,7 @@ pub(crate) fn decode_fields(bytes: &[u8]) -> Result<crate::chat::Fields, ()> {
     d.end().map_err(|_| ())?;
     Ok(fields)
 }
-pub(crate) fn fold(key: &str) -> String {
-    key.chars()
-        .map(|c| match c {
-            '\u{017f}' => 'S',
-            '\u{212a}' => 'K',
-            c => c.to_ascii_uppercase(),
-        })
-        .collect()
-}
-pub(crate) fn text_field(fields: &crate::chat::Fields, key: &str) -> Result<String, ()> {
-    let mut value = String::new();
-    for (k, v) in &fields.0 {
-        if fold(k) == key && v.get() != "null" {
-            value = serde_json::from_str(v.get()).map_err(|_| ())?;
-        }
-    }
-    Ok(value)
-}
+pub(crate) use setjoin_http_wire::input::{fold_upper as fold, number_field, text_field};
 fn rejected(
     error: &setjoin_pg::Rejection<setjoin_pg::StatementFailure>,
     path: &str,
@@ -1415,16 +1381,6 @@ fn void_response(
         }
         setjoin_pg::CommandOutcome::RolledBack(error) => rejected(&error, path, c, id, language),
     }
-}
-
-pub(crate) fn number_field(fields: &crate::chat::Fields, key: &str) -> Result<i64, ()> {
-    let mut value = 0;
-    for (k, v) in &fields.0 {
-        if fold(k) == key && v.get() != "null" {
-            value = serde_json::from_str(v.get()).map_err(|_| ())?;
-        }
-    }
-    Ok(value)
 }
 
 pub(crate) fn optional_field<T: serde::de::DeserializeOwned>(

@@ -225,10 +225,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         exec: exec.clone(),
         worker: worker_exec.clone(),
         jobs: {
-            let jobs = crate::compliance::SearchJobs::new(
-                shared_worker_pool.clone(),
-                pool,
-            );
+            let jobs = crate::compliance::SearchJobs::new(shared_worker_pool.clone(), pool);
             match search_work_queue {
                 Some(q) => jobs.with_tier2_work_queue(q),
                 None => jobs,
@@ -322,7 +319,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         issuer: issuer.clone(),
         tx_factory: tx_factory.clone(),
     };
-    let mut trace_config = crate::mail_security_trace::TraceConfig::from_settings(settings);
+    let mut trace_config = crate::mail_security_trace::trace_config_from_settings(settings);
     if let Some(listen_addr) = http_listen_addr.as_deref() {
         trace_config = trace_config.with_jmap_base(
             &crate::mail_security_trace::jmap_base_from_listen_addr(listen_addr),
@@ -588,7 +585,6 @@ async fn build_with_keys<K: KeySource + 'static>(
     );
     let platform_jobs = crate::platform_jobs::PlatformJobsRoute {
         exec: exec.clone(),
-        worker: compliance.worker.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),
         storage: platform_storage,

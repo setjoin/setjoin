@@ -16869,8 +16869,10 @@
         "server/bins/gateway/src/surface.rs",
         "server/crates/domains/static/src/health.rs",
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/bins/gateway/src/meet_livekit.rs",
-        "server/bins/gateway/src/health_alerts.rs"
+        "server/bins/gateway/src/health_alerts.rs",
+        "server/crates/domains/platform/src/health_alerts.rs"
       ],
       "cases": [
         {
@@ -17306,7 +17308,7 @@
       "mutator": false,
       "handler_sources": [
         "server/bins/gateway/src/surface.rs",
-        "server/bins/gateway/src/discovery.rs"
+        "server/crates/domains/platform/src/discovery.rs"
       ],
       "cases": [
         {
@@ -40775,6 +40777,7 @@
       "family": "F17",
       "handler_sources": [
         "server/bins/gateway/src/calendar.rs",
+        "server/crates/domains/calendar/src/http/calendar.rs",
         "server/crates/domains/calendar/src/lib.rs"
       ],
       "cases": [
@@ -40838,6 +40841,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/calendar.rs",
+        "server/crates/domains/calendar/src/http/calendar.rs",
         "server/crates/domains/calendar/src/lib.rs"
       ],
       "cases": [
@@ -40997,6 +41001,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/calendar.rs",
+        "server/crates/domains/calendar/src/http/calendar.rs",
         "server/crates/domains/calendar/src/lib.rs"
       ],
       "cases": [
@@ -41075,6 +41080,7 @@
       "family": "F17",
       "handler_sources": [
         "server/bins/gateway/src/calendar.rs",
+        "server/crates/domains/calendar/src/http/calendar.rs",
         "server/crates/domains/calendar/src/lib.rs"
       ],
       "cases": [
@@ -41147,6 +41153,7 @@
       "family": "F17",
       "handler_sources": [
         "server/bins/gateway/src/calendar.rs",
+        "server/crates/domains/calendar/src/http/calendar.rs",
         "server/crates/domains/calendar/src/lib.rs"
       ],
       "cases": [
@@ -41238,8 +41245,10 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/calendar.rs",
+        "server/crates/domains/calendar/src/http/calendar.rs",
         "server/crates/domains/calendar/src/lib.rs",
-        "server/bins/gateway/src/booking_mail.rs"
+        "server/bins/gateway/src/booking_mail.rs",
+        "server/crates/domains/calendar/src/booking_mail.rs"
       ],
       "cases": [
         {
@@ -41408,8 +41417,10 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/calendar.rs",
+        "server/crates/domains/calendar/src/http/calendar.rs",
         "server/crates/domains/calendar/src/lib.rs",
-        "server/bins/gateway/src/booking_mail.rs"
+        "server/bins/gateway/src/booking_mail.rs",
+        "server/crates/domains/calendar/src/booking_mail.rs"
       ],
       "cases": [
         {
@@ -41488,6 +41499,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/calendar.rs",
+        "server/crates/domains/calendar/src/http/calendar.rs",
         "server/crates/domains/calendar/src/lib.rs"
       ],
       "cases": [
@@ -41570,6 +41582,7 @@
       "family": "F17",
       "handler_sources": [
         "server/bins/gateway/src/calendar.rs",
+        "server/crates/domains/calendar/src/http/calendar.rs",
         "server/crates/domains/calendar/src/lib.rs",
         "server/crates/contracts/src/go_time.rs"
       ],
@@ -41751,6 +41764,7 @@
       "family": "F17",
       "handler_sources": [
         "server/bins/gateway/src/calendar.rs",
+        "server/crates/domains/calendar/src/http/calendar.rs",
         "server/crates/domains/calendar/src/lib.rs"
       ],
       "cases": [
@@ -41797,6 +41811,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/calendar.rs",
+        "server/crates/domains/calendar/src/http/calendar.rs",
         "server/crates/domains/calendar/src/lib.rs"
       ],
       "cases": [
@@ -44667,6 +44682,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/calendar.rs",
+        "server/crates/domains/calendar/src/http/calendar.rs",
         "server/crates/domains/calendar/src/lib.rs",
         "server/bins/gateway/src/ssrf.rs"
       ],
@@ -44777,8 +44793,9 @@
       "command": "csv-preview",
       "handler_sources": [
         "server/bins/gateway/src/contacts.rs",
-        "server/bins/gateway/src/contacts_csv.rs",
-        "server/bins/gateway/src/contacts_vcard.rs",
+        "server/crates/domains/calendar/src/http/contacts.rs",
+        "server/crates/domains/calendar/src/http/contacts_csv.rs",
+        "server/crates/domains/calendar/src/http/contacts_vcard.rs",
         "server/crates/domains/calendar/src/contacts.rs"
       ],
       "cases": [
@@ -44889,8 +44906,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/contacts.rs",
-        "server/bins/gateway/src/contacts_csv.rs",
-        "server/bins/gateway/src/contacts_vcard.rs",
+        "server/crates/domains/calendar/src/http/contacts.rs",
+        "server/crates/domains/calendar/src/http/contacts_csv.rs",
+        "server/crates/domains/calendar/src/http/contacts_vcard.rs",
         "server/crates/domains/calendar/src/contacts.rs"
       ],
       "cases": [
@@ -45111,8 +45129,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/contacts.rs",
-        "server/bins/gateway/src/contacts_csv.rs",
-        "server/bins/gateway/src/contacts_vcard.rs",
+        "server/crates/domains/calendar/src/http/contacts.rs",
+        "server/crates/domains/calendar/src/http/contacts_csv.rs",
+        "server/crates/domains/calendar/src/http/contacts_vcard.rs",
         "server/crates/domains/calendar/src/contacts.rs"
       ],
       "cases": [
@@ -45232,8 +45251,9 @@
       "command": "csv-export",
       "handler_sources": [
         "server/bins/gateway/src/contacts.rs",
-        "server/bins/gateway/src/contacts_csv.rs",
-        "server/bins/gateway/src/contacts_vcard.rs",
+        "server/crates/domains/calendar/src/http/contacts.rs",
+        "server/crates/domains/calendar/src/http/contacts_csv.rs",
+        "server/crates/domains/calendar/src/http/contacts_vcard.rs",
         "server/crates/domains/calendar/src/contacts.rs"
       ],
       "cases": [
@@ -45307,8 +45327,9 @@
       "command": "vcf-export",
       "handler_sources": [
         "server/bins/gateway/src/contacts.rs",
-        "server/bins/gateway/src/contacts_csv.rs",
-        "server/bins/gateway/src/contacts_vcard.rs",
+        "server/crates/domains/calendar/src/http/contacts.rs",
+        "server/crates/domains/calendar/src/http/contacts_csv.rs",
+        "server/crates/domains/calendar/src/http/contacts_vcard.rs",
         "server/crates/domains/calendar/src/contacts.rs"
       ],
       "cases": [
@@ -61228,6 +61249,7 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/quarantine.rs"
       ],
@@ -61336,6 +61358,7 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/quarantine.rs"
       ],
@@ -61383,6 +61406,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/quarantine.rs"
       ],
@@ -61477,6 +61501,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/quarantine.rs"
       ],
@@ -61566,6 +61591,7 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/quarantine.rs"
       ],
@@ -61737,6 +61763,7 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/quarantine.rs"
       ],
@@ -61792,6 +61819,7 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/quarantine.rs"
       ],
@@ -61866,6 +61894,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/quarantine.rs"
       ],
@@ -61956,6 +61985,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/quarantine.rs"
       ],
@@ -62045,6 +62075,7 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/queue.rs"
       ],
@@ -62109,6 +62140,7 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/queue.rs"
       ],
@@ -62327,6 +62359,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/queue.rs"
       ],
@@ -62447,6 +62480,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/queue.rs"
       ],
@@ -62556,10 +62590,11 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/spam.rs",
-        "server/bins/gateway/src/mail_security_spam.rs",
-        "server/bins/gateway/src/mail_security_input.rs"
+        "server/crates/domains/mail-security/src/http/spam.rs",
+        "server/crates/domains/mail-security/src/http/input.rs"
       ],
       "cases": [
         {
@@ -62623,10 +62658,11 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/spam.rs",
-        "server/bins/gateway/src/mail_security_spam.rs",
-        "server/bins/gateway/src/mail_security_input.rs"
+        "server/crates/domains/mail-security/src/http/spam.rs",
+        "server/crates/domains/mail-security/src/http/input.rs"
       ],
       "cases": [
         {
@@ -62745,10 +62781,11 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/spam.rs",
-        "server/bins/gateway/src/mail_security_spam.rs",
-        "server/bins/gateway/src/mail_security_input.rs"
+        "server/crates/domains/mail-security/src/http/spam.rs",
+        "server/crates/domains/mail-security/src/http/input.rs"
       ],
       "cases": [
         {
@@ -62847,10 +62884,11 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/spam.rs",
-        "server/bins/gateway/src/mail_security_spam.rs",
-        "server/bins/gateway/src/mail_security_input.rs"
+        "server/crates/domains/mail-security/src/http/spam.rs",
+        "server/crates/domains/mail-security/src/http/input.rs"
       ],
       "cases": [
         {
@@ -62938,10 +62976,11 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/spam.rs",
-        "server/bins/gateway/src/mail_security_spam.rs",
-        "server/bins/gateway/src/mail_security_input.rs"
+        "server/crates/domains/mail-security/src/http/spam.rs",
+        "server/crates/domains/mail-security/src/http/input.rs"
       ],
       "cases": [
         {
@@ -62987,10 +63026,11 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/spam.rs",
-        "server/bins/gateway/src/mail_security_spam.rs",
-        "server/bins/gateway/src/mail_security_input.rs"
+        "server/crates/domains/mail-security/src/http/spam.rs",
+        "server/crates/domains/mail-security/src/http/input.rs"
       ],
       "cases": [
         {
@@ -63089,10 +63129,11 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/spam.rs",
-        "server/bins/gateway/src/mail_security_spam.rs",
-        "server/bins/gateway/src/mail_security_input.rs"
+        "server/crates/domains/mail-security/src/http/spam.rs",
+        "server/crates/domains/mail-security/src/http/input.rs"
       ],
       "cases": [
         {
@@ -63147,10 +63188,11 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/spam.rs",
-        "server/bins/gateway/src/mail_security_spam.rs",
-        "server/bins/gateway/src/mail_security_input.rs"
+        "server/crates/domains/mail-security/src/http/spam.rs",
+        "server/crates/domains/mail-security/src/http/input.rs"
       ],
       "cases": [
         {
@@ -63241,10 +63283,11 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/spam.rs",
-        "server/bins/gateway/src/mail_security_spam.rs",
-        "server/bins/gateway/src/mail_security_input.rs"
+        "server/crates/domains/mail-security/src/http/spam.rs",
+        "server/crates/domains/mail-security/src/http/input.rs"
       ],
       "cases": [
         {
@@ -63502,10 +63545,11 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/spam.rs",
-        "server/bins/gateway/src/mail_security_spam.rs",
-        "server/bins/gateway/src/mail_security_input.rs"
+        "server/crates/domains/mail-security/src/http/spam.rs",
+        "server/crates/domains/mail-security/src/http/input.rs"
       ],
       "cases": [
         {
@@ -63560,10 +63604,11 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/spam.rs",
-        "server/bins/gateway/src/mail_security_spam.rs",
-        "server/bins/gateway/src/mail_security_input.rs"
+        "server/crates/domains/mail-security/src/http/spam.rs",
+        "server/crates/domains/mail-security/src/http/input.rs"
       ],
       "cases": [
         {
@@ -63682,10 +63727,11 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/spam.rs",
-        "server/bins/gateway/src/mail_security_spam.rs",
-        "server/bins/gateway/src/mail_security_input.rs"
+        "server/crates/domains/mail-security/src/http/spam.rs",
+        "server/crates/domains/mail-security/src/http/input.rs"
       ],
       "cases": [
         {
@@ -63773,10 +63819,11 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/spam.rs",
-        "server/bins/gateway/src/mail_security_spam.rs",
-        "server/bins/gateway/src/mail_security_input.rs"
+        "server/crates/domains/mail-security/src/http/spam.rs",
+        "server/crates/domains/mail-security/src/http/input.rs"
       ],
       "cases": [
         {
@@ -63849,10 +63896,11 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/spam.rs",
-        "server/bins/gateway/src/mail_security_spam.rs",
-        "server/bins/gateway/src/mail_security_input.rs"
+        "server/crates/domains/mail-security/src/http/spam.rs",
+        "server/crates/domains/mail-security/src/http/input.rs"
       ],
       "cases": [
         {
@@ -63951,10 +63999,11 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/spam.rs",
-        "server/bins/gateway/src/mail_security_spam.rs",
-        "server/bins/gateway/src/mail_security_input.rs"
+        "server/crates/domains/mail-security/src/http/spam.rs",
+        "server/crates/domains/mail-security/src/http/input.rs"
       ],
       "cases": [
         {
@@ -64009,9 +64058,11 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/tls.rs",
         "server/bins/gateway/src/mail_security_tls.rs",
+        "server/crates/domains/mail-security/src/http/tls.rs",
         "server/crates/certificates/src/certificate.rs"
       ],
       "cases": [
@@ -64147,9 +64198,11 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/tls.rs",
-        "server/bins/gateway/src/mail_security_tls.rs"
+        "server/bins/gateway/src/mail_security_tls.rs",
+        "server/crates/domains/mail-security/src/http/tls.rs"
       ],
       "cases": [
         {
@@ -64213,9 +64266,11 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/tls.rs",
-        "server/bins/gateway/src/mail_security_tls.rs"
+        "server/bins/gateway/src/mail_security_tls.rs",
+        "server/crates/domains/mail-security/src/http/tls.rs"
       ],
       "cases": [
         {
@@ -64434,9 +64489,11 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/tls.rs",
-        "server/bins/gateway/src/mail_security_tls.rs"
+        "server/bins/gateway/src/mail_security_tls.rs",
+        "server/crates/domains/mail-security/src/http/tls.rs"
       ],
       "cases": [
         {
@@ -64614,9 +64671,11 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/tls.rs",
-        "server/bins/gateway/src/mail_security_tls.rs"
+        "server/bins/gateway/src/mail_security_tls.rs",
+        "server/crates/domains/mail-security/src/http/tls.rs"
       ],
       "cases": [
         {
@@ -64725,9 +64784,11 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/tls.rs",
-        "server/bins/gateway/src/mail_security_tls.rs"
+        "server/bins/gateway/src/mail_security_tls.rs",
+        "server/crates/domains/mail-security/src/http/tls.rs"
       ],
       "cases": [
         {
@@ -64955,6 +65016,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/system.rs"
       ],
@@ -65010,6 +65072,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/system.rs"
       ],
@@ -65065,6 +65128,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/system.rs"
       ],
@@ -65111,6 +65175,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/system.rs"
       ],
@@ -65157,6 +65222,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/system.rs"
       ],
@@ -65230,6 +65296,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/system.rs"
       ],
@@ -65309,6 +65376,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/system.rs"
       ],
@@ -65355,6 +65423,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/system.rs"
       ],
@@ -65401,6 +65470,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/config.rs"
       ],
@@ -65483,6 +65553,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/config.rs"
       ],
@@ -65593,6 +65664,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/config.rs"
       ],
@@ -65792,6 +65864,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/config.rs"
       ],
@@ -65848,6 +65921,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/config.rs"
       ],
@@ -67269,8 +67343,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_input.rs",
+        "server/crates/domains/platform/src/http/input.rs",
         "server/crates/domains/platform/src/health.rs"
       ],
       "cases": [
@@ -67352,8 +67427,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_input.rs",
+        "server/crates/domains/platform/src/http/input.rs",
         "server/crates/domains/platform/src/features.rs"
       ],
       "cases": [
@@ -67418,8 +67494,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_input.rs",
+        "server/crates/domains/platform/src/http/input.rs",
         "server/crates/domains/platform/src/features.rs"
       ],
       "cases": [
@@ -67659,8 +67736,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_input.rs",
+        "server/crates/domains/platform/src/http/input.rs",
         "server/crates/domains/platform/src/features.rs"
       ],
       "cases": [
@@ -67760,8 +67838,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_input.rs",
+        "server/crates/domains/platform/src/http/input.rs",
         "server/crates/domains/platform/src/features.rs"
       ],
       "cases": [
@@ -67900,8 +67979,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_input.rs",
+        "server/crates/domains/platform/src/http/input.rs",
         "server/crates/domains/platform/src/sod.rs"
       ],
       "cases": [
@@ -67975,8 +68055,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_input.rs",
+        "server/crates/domains/platform/src/http/input.rs",
         "server/crates/domains/platform/src/sod.rs"
       ],
       "cases": [
@@ -68105,8 +68186,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_input.rs",
+        "server/crates/domains/platform/src/http/input.rs",
         "server/crates/domains/platform/src/welcome.rs"
       ],
       "cases": [
@@ -68171,8 +68253,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_input.rs",
+        "server/crates/domains/platform/src/http/input.rs",
         "server/crates/domains/platform/src/welcome.rs"
       ],
       "cases": [
@@ -68352,8 +68435,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_input.rs",
+        "server/crates/domains/platform/src/http/input.rs",
         "server/crates/domains/platform/src/welcome.rs"
       ],
       "cases": [
@@ -68482,8 +68566,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_input.rs",
+        "server/crates/domains/platform/src/http/input.rs",
         "server/crates/domains/platform/src/jit.rs"
       ],
       "cases": [
@@ -68548,8 +68633,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_input.rs",
+        "server/crates/domains/platform/src/http/input.rs",
         "server/crates/domains/platform/src/jit.rs"
       ],
       "cases": [
@@ -68698,8 +68784,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_input.rs",
+        "server/crates/domains/platform/src/http/input.rs",
         "server/crates/domains/platform/src/auth_methods.rs"
       ],
       "cases": [
@@ -68755,8 +68842,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_input.rs",
+        "server/crates/domains/platform/src/http/input.rs",
         "server/crates/domains/platform/src/auth_methods.rs"
       ],
       "cases": [
@@ -71722,6 +71810,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
         "server/crates/domains/platform/src/lib.rs"
       ],
       "cases": [
@@ -71785,6 +71874,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
         "server/crates/domains/platform/src/lib.rs"
       ],
       "cases": [
@@ -71830,6 +71920,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
         "server/crates/domains/platform/src/lib.rs"
       ],
       "cases": [
@@ -71875,6 +71966,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
         "server/crates/domains/platform/src/lib.rs"
       ],
       "cases": [
@@ -71920,6 +72012,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
         "server/crates/domains/platform/src/lib.rs"
       ],
       "cases": [
@@ -71965,6 +72058,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
         "server/crates/domains/platform/src/lib.rs"
       ],
       "cases": [
@@ -72010,6 +72104,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
         "server/crates/domains/platform/src/lib.rs"
       ],
       "cases": [
@@ -72055,6 +72150,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/updates.rs"
       ],
@@ -72128,6 +72224,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/updates.rs"
       ],
@@ -72201,6 +72298,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/updates.rs"
       ],
@@ -72329,6 +72427,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/updates.rs"
       ],
@@ -72488,8 +72587,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_upgrades.rs",
+        "server/crates/domains/platform/src/http/upgrades.rs",
         "server/crates/domains/platform/src/upgrades.rs"
       ],
       "cases": [
@@ -72544,8 +72644,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_upgrades.rs",
+        "server/crates/domains/platform/src/http/upgrades.rs",
         "server/crates/domains/platform/src/upgrades.rs"
       ],
       "cases": [
@@ -72600,8 +72701,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_upgrades.rs",
+        "server/crates/domains/platform/src/http/upgrades.rs",
         "server/crates/domains/platform/src/upgrades.rs"
       ],
       "cases": [
@@ -72674,8 +72776,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_upgrades.rs",
+        "server/crates/domains/platform/src/http/upgrades.rs",
         "server/crates/domains/platform/src/upgrades.rs"
       ],
       "cases": [
@@ -72739,8 +72842,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_upgrades.rs",
+        "server/crates/domains/platform/src/http/upgrades.rs",
         "server/crates/domains/platform/src/upgrades.rs"
       ],
       "cases": [
@@ -72904,8 +73008,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_upgrades.rs",
+        "server/crates/domains/platform/src/http/upgrades.rs",
         "server/crates/domains/platform/src/upgrades.rs"
       ],
       "cases": [
@@ -73115,8 +73220,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_upgrades.rs",
+        "server/crates/domains/platform/src/http/upgrades.rs",
         "server/crates/domains/platform/src/upgrades.rs"
       ],
       "cases": [
@@ -73336,8 +73442,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_upgrades.rs",
+        "server/crates/domains/platform/src/http/upgrades.rs",
         "server/crates/domains/platform/src/upgrades.rs"
       ],
       "cases": [
@@ -73547,8 +73654,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_upgrades.rs",
+        "server/crates/domains/platform/src/http/upgrades.rs",
         "server/crates/domains/platform/src/upgrades.rs"
       ],
       "cases": [
@@ -73738,8 +73846,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_upgrades.rs",
+        "server/crates/domains/platform/src/http/upgrades.rs",
         "server/crates/domains/platform/src/upgrades.rs"
       ],
       "cases": [
@@ -73999,8 +74108,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_upgrades.rs",
+        "server/crates/domains/platform/src/http/upgrades.rs",
         "server/crates/domains/platform/src/upgrades.rs"
       ],
       "cases": [
@@ -75855,6 +75965,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_webhooks.rs",
+        "server/crates/domains/platform/src/http/webhooks.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/webhooks.rs",
         "server/crates/domains/platform/src/webhook_secret.rs"
@@ -75930,6 +76041,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_webhooks.rs",
+        "server/crates/domains/platform/src/http/webhooks.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/webhooks.rs",
         "server/crates/domains/platform/src/webhook_secret.rs"
@@ -76161,6 +76273,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_webhooks.rs",
+        "server/crates/domains/platform/src/http/webhooks.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/webhooks.rs",
         "server/crates/domains/platform/src/webhook_secret.rs"
@@ -76242,6 +76355,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_webhooks.rs",
+        "server/crates/domains/platform/src/http/webhooks.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/webhooks.rs",
         "server/crates/domains/platform/src/webhook_secret.rs"
@@ -76362,6 +76476,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_webhooks.rs",
+        "server/crates/domains/platform/src/http/webhooks.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/webhooks.rs",
         "server/crates/domains/platform/src/webhook_secret.rs"
@@ -76436,6 +76551,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_webhooks.rs",
+        "server/crates/domains/platform/src/http/webhooks.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/webhooks.rs",
         "server/crates/domains/platform/src/webhook_secret.rs"
@@ -76483,6 +76599,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_jobs.rs",
+        "server/crates/domains/platform/src/http/jobs.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/jobs.rs",
         "server/crates/domains/platform/src/storage.rs"
@@ -76584,6 +76701,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_jobs.rs",
+        "server/crates/domains/platform/src/http/jobs.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/jobs.rs",
         "server/crates/domains/platform/src/storage.rs"
@@ -76758,6 +76876,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_jobs.rs",
+        "server/crates/domains/platform/src/http/jobs.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/jobs.rs",
         "server/crates/domains/platform/src/storage.rs"
@@ -76848,6 +76967,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_jobs.rs",
+        "server/crates/domains/platform/src/http/jobs.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/jobs.rs",
         "server/crates/domains/platform/src/storage.rs"
@@ -76932,6 +77052,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_jobs.rs",
+        "server/crates/domains/platform/src/http/jobs.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/jobs.rs",
         "server/crates/domains/platform/src/storage.rs"
@@ -77032,6 +77153,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_jobs.rs",
+        "server/crates/domains/platform/src/http/jobs.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/jobs.rs",
         "server/crates/domains/platform/src/storage.rs"
@@ -77097,6 +77219,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_jobs.rs",
+        "server/crates/domains/platform/src/http/jobs.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/jobs.rs",
         "server/crates/domains/platform/src/storage.rs"
@@ -77207,6 +77330,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_jobs.rs",
+        "server/crates/domains/platform/src/http/jobs.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/jobs.rs",
         "server/crates/domains/platform/src/storage.rs"
@@ -77281,6 +77405,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_jobs.rs",
+        "server/crates/domains/platform/src/http/jobs.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/jobs.rs",
         "server/crates/domains/platform/src/storage.rs"
@@ -77391,6 +77516,7 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/terms.rs"
       ],
@@ -77528,6 +77654,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/terms.rs"
       ],
@@ -77928,6 +78055,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/terms.rs"
       ],
@@ -78248,6 +78376,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/terms.rs"
       ],
@@ -78397,8 +78526,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_terms/domains.rs",
+        "server/crates/domains/platform/src/http/terms/domains.rs",
         "server/crates/domains/platform/src/domains.rs"
       ],
       "cases": [
@@ -78462,8 +78592,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_terms/domains.rs",
+        "server/crates/domains/platform/src/http/terms/domains.rs",
         "server/crates/domains/platform/src/domains.rs"
       ],
       "cases": [
@@ -78636,8 +78767,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_terms/domains.rs",
+        "server/crates/domains/platform/src/http/terms/domains.rs",
         "server/crates/domains/platform/src/domains.rs"
       ],
       "cases": [
@@ -79157,8 +79289,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_terms/domains.rs",
+        "server/crates/domains/platform/src/http/terms/domains.rs",
         "server/crates/domains/platform/src/domains.rs"
       ],
       "cases": [
@@ -79668,8 +79801,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_terms/domains.rs",
+        "server/crates/domains/platform/src/http/terms/domains.rs",
         "server/crates/domains/platform/src/domains.rs"
       ],
       "cases": [
@@ -79838,8 +79972,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_terms/alerts.rs",
+        "server/crates/domains/platform/src/http/terms/alerts.rs",
         "server/crates/domains/platform/src/alerts.rs"
       ],
       "cases": [
@@ -79931,8 +80066,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_terms/alerts.rs",
+        "server/crates/domains/platform/src/http/terms/alerts.rs",
         "server/crates/domains/platform/src/alerts.rs"
       ],
       "cases": [
@@ -80202,8 +80338,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_terms/alerts.rs",
+        "server/crates/domains/platform/src/http/terms/alerts.rs",
         "server/crates/domains/platform/src/alerts.rs"
       ],
       "cases": [
@@ -80472,8 +80609,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_terms/alerts.rs",
+        "server/crates/domains/platform/src/http/terms/alerts.rs",
         "server/crates/domains/platform/src/alerts.rs"
       ],
       "cases": [
@@ -80538,8 +80676,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_terms/alerts.rs",
+        "server/crates/domains/platform/src/http/terms/alerts.rs",
         "server/crates/domains/platform/src/alerts.rs"
       ],
       "cases": [
@@ -80848,8 +80987,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_terms/monitor.rs",
+        "server/crates/domains/platform/src/http/terms/monitor.rs",
         "server/crates/domains/platform/src/monitor.rs"
       ],
       "cases": [
@@ -81021,8 +81161,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_terms/monitor.rs",
+        "server/crates/domains/platform/src/http/terms/monitor.rs",
         "server/crates/domains/platform/src/monitor.rs"
       ],
       "cases": [
@@ -81221,8 +81362,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_terms/apps.rs",
+        "server/crates/domains/platform/src/http/terms/apps.rs",
         "server/crates/domains/platform/src/apps.rs"
       ],
       "cases": [
@@ -81341,8 +81483,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_terms/apps.rs",
+        "server/crates/domains/platform/src/http/terms/apps.rs",
         "server/crates/domains/platform/src/apps.rs"
       ],
       "cases": [
@@ -81812,8 +81955,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_terms/apps.rs",
+        "server/crates/domains/platform/src/http/terms/apps.rs",
         "server/crates/domains/platform/src/apps.rs"
       ],
       "cases": [
@@ -82152,8 +82296,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_terms/dns.rs",
+        "server/crates/domains/platform/src/http/terms/dns.rs",
         "server/crates/domains/platform/src/dns.rs"
       ],
       "cases": [
@@ -82316,8 +82461,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_terms/dns.rs",
+        "server/crates/domains/platform/src/http/terms/dns.rs",
         "server/crates/domains/platform/src/dns.rs"
       ],
       "cases": [
@@ -82579,8 +82725,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_terms/federation.rs",
+        "server/crates/domains/platform/src/http/terms/federation.rs",
         "server/crates/domains/platform/src/federation.rs"
       ],
       "cases": [
@@ -82654,8 +82801,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_terms/federation.rs",
+        "server/crates/domains/platform/src/http/terms/federation.rs",
         "server/crates/domains/platform/src/federation.rs"
       ],
       "cases": [
@@ -83085,8 +83233,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_terms/federation.rs",
+        "server/crates/domains/platform/src/http/terms/federation.rs",
         "server/crates/domains/platform/src/federation.rs"
       ],
       "cases": [
@@ -83205,8 +83354,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_terms/branding.rs",
+        "server/crates/domains/platform/src/http/terms/branding.rs",
         "server/crates/domains/platform/src/branding.rs"
       ],
       "cases": [
@@ -83307,8 +83457,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs",
         "server/crates/domains/platform/src/lib.rs",
-        "server/bins/gateway/src/platform_terms/branding.rs",
+        "server/crates/domains/platform/src/http/terms/branding.rs",
         "server/crates/domains/platform/src/branding.rs"
       ],
       "cases": [
@@ -86295,6 +86446,7 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/dmarc.rs"
       ],
@@ -86359,6 +86511,7 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/dmarc.rs"
       ],
@@ -86459,6 +86612,7 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/dmarc.rs"
       ],
@@ -86523,6 +86677,7 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/dmarc.rs"
       ],
@@ -86695,9 +86850,10 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/dlp.rs",
-        "server/bins/gateway/src/mail_security_dlp.rs"
+        "server/crates/domains/mail-security/src/http/dlp.rs"
       ],
       "cases": [
         {
@@ -86761,10 +86917,11 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/dlp.rs",
-        "server/bins/gateway/src/mail_security_dlp.rs",
-        "server/bins/gateway/src/mail_security_input.rs"
+        "server/crates/domains/mail-security/src/http/dlp.rs",
+        "server/crates/domains/mail-security/src/http/input.rs"
       ],
       "cases": [
         {
@@ -86952,9 +87109,10 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/dlp.rs",
-        "server/bins/gateway/src/mail_security_dlp.rs"
+        "server/crates/domains/mail-security/src/http/dlp.rs"
       ],
       "cases": [
         {
@@ -87036,10 +87194,11 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/dlp.rs",
-        "server/bins/gateway/src/mail_security_dlp.rs",
-        "server/bins/gateway/src/mail_security_input.rs"
+        "server/crates/domains/mail-security/src/http/dlp.rs",
+        "server/crates/domains/mail-security/src/http/input.rs"
       ],
       "cases": [
         {
@@ -87207,9 +87366,10 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/dlp.rs",
-        "server/bins/gateway/src/mail_security_dlp.rs"
+        "server/crates/domains/mail-security/src/http/dlp.rs"
       ],
       "cases": [
         {
@@ -87417,9 +87577,11 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/dlp.rs",
-        "server/bins/gateway/src/link_protect.rs"
+        "server/bins/gateway/src/link_protect.rs",
+        "server/crates/domains/mail-security/src/http/link_protect.rs"
       ],
       "cases": [
         {
@@ -90078,10 +90240,11 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/threat.rs",
-        "server/bins/gateway/src/mail_security_threat.rs",
-        "server/bins/gateway/src/mail_security_input.rs"
+        "server/crates/domains/mail-security/src/http/threat.rs",
+        "server/crates/domains/mail-security/src/http/input.rs"
       ],
       "cases": [
         {
@@ -90648,10 +90811,11 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/threat.rs",
-        "server/bins/gateway/src/mail_security_threat.rs",
-        "server/bins/gateway/src/mail_security_input.rs"
+        "server/crates/domains/mail-security/src/http/threat.rs",
+        "server/crates/domains/mail-security/src/http/input.rs"
       ],
       "cases": [
         {
@@ -90769,10 +90933,11 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/threat.rs",
-        "server/bins/gateway/src/mail_security_threat.rs",
-        "server/bins/gateway/src/mail_security_input.rs"
+        "server/crates/domains/mail-security/src/http/threat.rs",
+        "server/crates/domains/mail-security/src/http/input.rs"
       ],
       "cases": [
         {
@@ -91171,10 +91336,11 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/threat.rs",
-        "server/bins/gateway/src/mail_security_threat.rs",
-        "server/bins/gateway/src/mail_security_input.rs"
+        "server/crates/domains/mail-security/src/http/threat.rs",
+        "server/crates/domains/mail-security/src/http/input.rs"
       ],
       "cases": [
         {
@@ -91312,9 +91478,10 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/smime.rs",
-        "server/bins/gateway/src/mail_security_smime.rs"
+        "server/crates/domains/mail-security/src/http/smime.rs"
       ],
       "cases": [
         {
@@ -91396,9 +91563,10 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/smime.rs",
-        "server/bins/gateway/src/mail_security_smime.rs",
+        "server/crates/domains/mail-security/src/http/smime.rs",
         "server/crates/certificates/src/certificate.rs"
       ],
       "cases": [
@@ -91838,9 +92006,10 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/smime.rs",
-        "server/bins/gateway/src/mail_security_smime.rs"
+        "server/crates/domains/mail-security/src/http/smime.rs"
       ],
       "cases": [
         {
@@ -91988,9 +92157,10 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/smime.rs",
-        "server/bins/gateway/src/mail_security_smime.rs",
+        "server/crates/domains/mail-security/src/http/smime.rs",
         "server/crates/certificates/src/certificate.rs"
       ],
       "cases": [
@@ -92054,10 +92224,12 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/trace.rs",
         "server/crates/domains/mail-security/src/received.rs",
-        "server/bins/gateway/src/mail_security_trace.rs"
+        "server/bins/gateway/src/mail_security_trace.rs",
+        "server/crates/domains/mail-security/src/http/trace.rs"
       ],
       "cases": [
         {
@@ -92471,10 +92643,12 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/trace.rs",
         "server/crates/domains/mail-security/src/received.rs",
-        "server/bins/gateway/src/mail_security_trace.rs"
+        "server/bins/gateway/src/mail_security_trace.rs",
+        "server/crates/domains/mail-security/src/http/trace.rs"
       ],
       "cases": [
         {
@@ -92663,10 +92837,12 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/trace.rs",
         "server/crates/domains/mail-security/src/received.rs",
-        "server/bins/gateway/src/mail_security_trace.rs"
+        "server/bins/gateway/src/mail_security_trace.rs",
+        "server/crates/domains/mail-security/src/http/trace.rs"
       ],
       "cases": [
         {
@@ -92909,10 +93085,12 @@
       "family": "F06",
       "handler_sources": [
         "server/bins/gateway/src/mail_security.rs",
+        "server/crates/domains/mail-security/src/http/mod.rs",
         "server/crates/domains/mail-security/src/lib.rs",
         "server/crates/domains/mail-security/src/trace.rs",
         "server/crates/domains/mail-security/src/received.rs",
-        "server/bins/gateway/src/mail_security_trace.rs"
+        "server/bins/gateway/src/mail_security_trace.rs",
+        "server/crates/domains/mail-security/src/http/trace.rs"
       ],
       "cases": [
         {
@@ -103208,6 +103386,7 @@
       "mutator": false,
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs",
         "server/bins/gateway/src/configuration/mod.rs",
         "server/bins/gateway/src/configuration/runtime.rs"
       ],
@@ -106046,6 +106225,7 @@
       "command": "device-proof",
       "handler_sources": [
         "server/bins/gateway/src/telemetry.rs",
+        "server/crates/domains/platform/src/telemetry.rs",
         "server/crates/authz/src/device.rs"
       ],
       "mutant": {
@@ -106101,7 +106281,8 @@
       "command": "toggle-off",
       "handler_sources": [
         "server/bins/gateway/src/surface.rs",
-        "server/bins/gateway/src/telemetry.rs"
+        "server/bins/gateway/src/telemetry.rs",
+        "server/crates/domains/platform/src/telemetry.rs"
       ],
       "mutant": {
         "name": "changed-status",
@@ -106118,11 +106299,13 @@
       "command": "options",
       "handler_sources": [
         "server/bins/gateway/src/caldav.rs",
-        "server/bins/gateway/src/caldav/xml.rs",
-        "server/bins/gateway/src/caldav/ical.rs",
-        "server/bins/gateway/src/caldav/report.rs",
-        "server/bins/gateway/src/caldav/write.rs",
+        "server/crates/domains/calendar/src/http/caldav/mod.rs",
+        "server/crates/domains/calendar/src/http/caldav/xml.rs",
+        "server/crates/domains/calendar/src/http/caldav/ical.rs",
+        "server/crates/domains/calendar/src/http/caldav/report.rs",
+        "server/crates/domains/calendar/src/http/caldav/write.rs",
         "server/bins/gateway/src/caldav/timezone.rs",
+        "server/crates/domains/calendar/src/http/caldav/timezone.rs",
         "server/crates/domains/calendar/src/dav.rs"
       ],
       "cases": [
@@ -106169,11 +106352,13 @@
       "command": "propfind",
       "handler_sources": [
         "server/bins/gateway/src/caldav.rs",
-        "server/bins/gateway/src/caldav/xml.rs",
-        "server/bins/gateway/src/caldav/ical.rs",
-        "server/bins/gateway/src/caldav/report.rs",
-        "server/bins/gateway/src/caldav/write.rs",
+        "server/crates/domains/calendar/src/http/caldav/mod.rs",
+        "server/crates/domains/calendar/src/http/caldav/xml.rs",
+        "server/crates/domains/calendar/src/http/caldav/ical.rs",
+        "server/crates/domains/calendar/src/http/caldav/report.rs",
+        "server/crates/domains/calendar/src/http/caldav/write.rs",
         "server/bins/gateway/src/caldav/timezone.rs",
+        "server/crates/domains/calendar/src/http/caldav/timezone.rs",
         "server/crates/domains/calendar/src/dav.rs"
       ],
       "cases": [
@@ -106283,11 +106468,13 @@
       "command": "get",
       "handler_sources": [
         "server/bins/gateway/src/caldav.rs",
-        "server/bins/gateway/src/caldav/xml.rs",
-        "server/bins/gateway/src/caldav/ical.rs",
-        "server/bins/gateway/src/caldav/report.rs",
-        "server/bins/gateway/src/caldav/write.rs",
+        "server/crates/domains/calendar/src/http/caldav/mod.rs",
+        "server/crates/domains/calendar/src/http/caldav/xml.rs",
+        "server/crates/domains/calendar/src/http/caldav/ical.rs",
+        "server/crates/domains/calendar/src/http/caldav/report.rs",
+        "server/crates/domains/calendar/src/http/caldav/write.rs",
         "server/bins/gateway/src/caldav/timezone.rs",
+        "server/crates/domains/calendar/src/http/caldav/timezone.rs",
         "server/crates/domains/calendar/src/dav.rs"
       ],
       "cases": [
@@ -106397,11 +106584,13 @@
       "command": "query",
       "handler_sources": [
         "server/bins/gateway/src/caldav.rs",
-        "server/bins/gateway/src/caldav/xml.rs",
-        "server/bins/gateway/src/caldav/ical.rs",
-        "server/bins/gateway/src/caldav/report.rs",
-        "server/bins/gateway/src/caldav/write.rs",
+        "server/crates/domains/calendar/src/http/caldav/mod.rs",
+        "server/crates/domains/calendar/src/http/caldav/xml.rs",
+        "server/crates/domains/calendar/src/http/caldav/ical.rs",
+        "server/crates/domains/calendar/src/http/caldav/report.rs",
+        "server/crates/domains/calendar/src/http/caldav/write.rs",
         "server/bins/gateway/src/caldav/timezone.rs",
+        "server/crates/domains/calendar/src/http/caldav/timezone.rs",
         "server/crates/domains/calendar/src/dav.rs"
       ],
       "cases": [
@@ -106448,11 +106637,13 @@
       "command": "multiget",
       "handler_sources": [
         "server/bins/gateway/src/caldav.rs",
-        "server/bins/gateway/src/caldav/xml.rs",
-        "server/bins/gateway/src/caldav/ical.rs",
-        "server/bins/gateway/src/caldav/report.rs",
-        "server/bins/gateway/src/caldav/write.rs",
+        "server/crates/domains/calendar/src/http/caldav/mod.rs",
+        "server/crates/domains/calendar/src/http/caldav/xml.rs",
+        "server/crates/domains/calendar/src/http/caldav/ical.rs",
+        "server/crates/domains/calendar/src/http/caldav/report.rs",
+        "server/crates/domains/calendar/src/http/caldav/write.rs",
         "server/bins/gateway/src/caldav/timezone.rs",
+        "server/crates/domains/calendar/src/http/caldav/timezone.rs",
         "server/crates/domains/calendar/src/dav.rs"
       ],
       "cases": [
@@ -106499,11 +106690,13 @@
       "command": "freebusy",
       "handler_sources": [
         "server/bins/gateway/src/caldav.rs",
-        "server/bins/gateway/src/caldav/xml.rs",
-        "server/bins/gateway/src/caldav/ical.rs",
-        "server/bins/gateway/src/caldav/report.rs",
-        "server/bins/gateway/src/caldav/write.rs",
+        "server/crates/domains/calendar/src/http/caldav/mod.rs",
+        "server/crates/domains/calendar/src/http/caldav/xml.rs",
+        "server/crates/domains/calendar/src/http/caldav/ical.rs",
+        "server/crates/domains/calendar/src/http/caldav/report.rs",
+        "server/crates/domains/calendar/src/http/caldav/write.rs",
         "server/bins/gateway/src/caldav/timezone.rs",
+        "server/crates/domains/calendar/src/http/caldav/timezone.rs",
         "server/crates/domains/calendar/src/dav.rs"
       ],
       "cases": [
@@ -106550,11 +106743,13 @@
       "command": "sync",
       "handler_sources": [
         "server/bins/gateway/src/caldav.rs",
-        "server/bins/gateway/src/caldav/xml.rs",
-        "server/bins/gateway/src/caldav/ical.rs",
-        "server/bins/gateway/src/caldav/report.rs",
-        "server/bins/gateway/src/caldav/write.rs",
+        "server/crates/domains/calendar/src/http/caldav/mod.rs",
+        "server/crates/domains/calendar/src/http/caldav/xml.rs",
+        "server/crates/domains/calendar/src/http/caldav/ical.rs",
+        "server/crates/domains/calendar/src/http/caldav/report.rs",
+        "server/crates/domains/calendar/src/http/caldav/write.rs",
         "server/bins/gateway/src/caldav/timezone.rs",
+        "server/crates/domains/calendar/src/http/caldav/timezone.rs",
         "server/crates/domains/calendar/src/dav.rs"
       ],
       "cases": [
@@ -106601,11 +106796,13 @@
       "command": "put",
       "handler_sources": [
         "server/bins/gateway/src/caldav.rs",
-        "server/bins/gateway/src/caldav/xml.rs",
-        "server/bins/gateway/src/caldav/ical.rs",
-        "server/bins/gateway/src/caldav/report.rs",
-        "server/bins/gateway/src/caldav/write.rs",
+        "server/crates/domains/calendar/src/http/caldav/mod.rs",
+        "server/crates/domains/calendar/src/http/caldav/xml.rs",
+        "server/crates/domains/calendar/src/http/caldav/ical.rs",
+        "server/crates/domains/calendar/src/http/caldav/report.rs",
+        "server/crates/domains/calendar/src/http/caldav/write.rs",
         "server/bins/gateway/src/caldav/timezone.rs",
+        "server/crates/domains/calendar/src/http/caldav/timezone.rs",
         "server/crates/domains/calendar/src/dav.rs"
       ],
       "cases": [
@@ -106804,11 +107001,13 @@
       "command": "delete",
       "handler_sources": [
         "server/bins/gateway/src/caldav.rs",
-        "server/bins/gateway/src/caldav/xml.rs",
-        "server/bins/gateway/src/caldav/ical.rs",
-        "server/bins/gateway/src/caldav/report.rs",
-        "server/bins/gateway/src/caldav/write.rs",
+        "server/crates/domains/calendar/src/http/caldav/mod.rs",
+        "server/crates/domains/calendar/src/http/caldav/xml.rs",
+        "server/crates/domains/calendar/src/http/caldav/ical.rs",
+        "server/crates/domains/calendar/src/http/caldav/report.rs",
+        "server/crates/domains/calendar/src/http/caldav/write.rs",
         "server/bins/gateway/src/caldav/timezone.rs",
+        "server/crates/domains/calendar/src/http/caldav/timezone.rs",
         "server/crates/domains/calendar/src/dav.rs"
       ],
       "cases": [
@@ -106879,11 +107078,13 @@
       "command": "mkcalendar",
       "handler_sources": [
         "server/bins/gateway/src/caldav.rs",
-        "server/bins/gateway/src/caldav/xml.rs",
-        "server/bins/gateway/src/caldav/ical.rs",
-        "server/bins/gateway/src/caldav/report.rs",
-        "server/bins/gateway/src/caldav/write.rs",
+        "server/crates/domains/calendar/src/http/caldav/mod.rs",
+        "server/crates/domains/calendar/src/http/caldav/xml.rs",
+        "server/crates/domains/calendar/src/http/caldav/ical.rs",
+        "server/crates/domains/calendar/src/http/caldav/report.rs",
+        "server/crates/domains/calendar/src/http/caldav/write.rs",
         "server/bins/gateway/src/caldav/timezone.rs",
+        "server/crates/domains/calendar/src/http/caldav/timezone.rs",
         "server/crates/domains/calendar/src/dav.rs"
       ],
       "cases": [
@@ -106930,11 +107131,13 @@
       "command": "unsupported",
       "handler_sources": [
         "server/bins/gateway/src/caldav.rs",
-        "server/bins/gateway/src/caldav/xml.rs",
-        "server/bins/gateway/src/caldav/ical.rs",
-        "server/bins/gateway/src/caldav/report.rs",
-        "server/bins/gateway/src/caldav/write.rs",
+        "server/crates/domains/calendar/src/http/caldav/mod.rs",
+        "server/crates/domains/calendar/src/http/caldav/xml.rs",
+        "server/crates/domains/calendar/src/http/caldav/ical.rs",
+        "server/crates/domains/calendar/src/http/caldav/report.rs",
+        "server/crates/domains/calendar/src/http/caldav/write.rs",
         "server/bins/gateway/src/caldav/timezone.rs",
+        "server/crates/domains/calendar/src/http/caldav/timezone.rs",
         "server/crates/domains/calendar/src/dav.rs"
       ],
       "cases": [
@@ -106981,11 +107184,13 @@
       "command": "entitlement",
       "handler_sources": [
         "server/bins/gateway/src/caldav.rs",
-        "server/bins/gateway/src/caldav/xml.rs",
-        "server/bins/gateway/src/caldav/ical.rs",
-        "server/bins/gateway/src/caldav/report.rs",
-        "server/bins/gateway/src/caldav/write.rs",
+        "server/crates/domains/calendar/src/http/caldav/mod.rs",
+        "server/crates/domains/calendar/src/http/caldav/xml.rs",
+        "server/crates/domains/calendar/src/http/caldav/ical.rs",
+        "server/crates/domains/calendar/src/http/caldav/report.rs",
+        "server/crates/domains/calendar/src/http/caldav/write.rs",
         "server/bins/gateway/src/caldav/timezone.rs",
+        "server/crates/domains/calendar/src/http/caldav/timezone.rs",
         "server/crates/domains/calendar/src/dav.rs"
       ],
       "cases": [
@@ -109386,10 +109591,11 @@
       "command": "options",
       "handler_sources": [
         "server/bins/gateway/src/carddav.rs",
-        "server/bins/gateway/src/carddav/xml.rs",
-        "server/bins/gateway/src/carddav/report.rs",
-        "server/bins/gateway/src/carddav/write.rs",
-        "server/bins/gateway/src/carddav/gal.rs",
+        "server/crates/domains/calendar/src/http/carddav/mod.rs",
+        "server/crates/domains/calendar/src/http/carddav/xml.rs",
+        "server/crates/domains/calendar/src/http/carddav/report.rs",
+        "server/crates/domains/calendar/src/http/carddav/write.rs",
+        "server/crates/domains/calendar/src/http/carddav/gal.rs",
         "server/crates/domains/calendar/src/carddav.rs"
       ],
       "cases": [
@@ -109445,10 +109651,11 @@
       "command": "propfind",
       "handler_sources": [
         "server/bins/gateway/src/carddav.rs",
-        "server/bins/gateway/src/carddav/xml.rs",
-        "server/bins/gateway/src/carddav/report.rs",
-        "server/bins/gateway/src/carddav/write.rs",
-        "server/bins/gateway/src/carddav/gal.rs",
+        "server/crates/domains/calendar/src/http/carddav/mod.rs",
+        "server/crates/domains/calendar/src/http/carddav/xml.rs",
+        "server/crates/domains/calendar/src/http/carddav/report.rs",
+        "server/crates/domains/calendar/src/http/carddav/write.rs",
+        "server/crates/domains/calendar/src/http/carddav/gal.rs",
         "server/crates/domains/calendar/src/carddav.rs"
       ],
       "cases": [
@@ -109549,10 +109756,11 @@
       "command": "get",
       "handler_sources": [
         "server/bins/gateway/src/carddav.rs",
-        "server/bins/gateway/src/carddav/xml.rs",
-        "server/bins/gateway/src/carddav/report.rs",
-        "server/bins/gateway/src/carddav/write.rs",
-        "server/bins/gateway/src/carddav/gal.rs",
+        "server/crates/domains/calendar/src/http/carddav/mod.rs",
+        "server/crates/domains/calendar/src/http/carddav/xml.rs",
+        "server/crates/domains/calendar/src/http/carddav/report.rs",
+        "server/crates/domains/calendar/src/http/carddav/write.rs",
+        "server/crates/domains/calendar/src/http/carddav/gal.rs",
         "server/crates/domains/calendar/src/carddav.rs"
       ],
       "cases": [
@@ -109626,10 +109834,11 @@
       "command": "query",
       "handler_sources": [
         "server/bins/gateway/src/carddav.rs",
-        "server/bins/gateway/src/carddav/xml.rs",
-        "server/bins/gateway/src/carddav/report.rs",
-        "server/bins/gateway/src/carddav/write.rs",
-        "server/bins/gateway/src/carddav/gal.rs",
+        "server/crates/domains/calendar/src/http/carddav/mod.rs",
+        "server/crates/domains/calendar/src/http/carddav/xml.rs",
+        "server/crates/domains/calendar/src/http/carddav/report.rs",
+        "server/crates/domains/calendar/src/http/carddav/write.rs",
+        "server/crates/domains/calendar/src/http/carddav/gal.rs",
         "server/crates/domains/calendar/src/carddav.rs"
       ],
       "cases": [
@@ -109721,10 +109930,11 @@
       "command": "multiget",
       "handler_sources": [
         "server/bins/gateway/src/carddav.rs",
-        "server/bins/gateway/src/carddav/xml.rs",
-        "server/bins/gateway/src/carddav/report.rs",
-        "server/bins/gateway/src/carddav/write.rs",
-        "server/bins/gateway/src/carddav/gal.rs",
+        "server/crates/domains/calendar/src/http/carddav/mod.rs",
+        "server/crates/domains/calendar/src/http/carddav/xml.rs",
+        "server/crates/domains/calendar/src/http/carddav/report.rs",
+        "server/crates/domains/calendar/src/http/carddav/write.rs",
+        "server/crates/domains/calendar/src/http/carddav/gal.rs",
         "server/crates/domains/calendar/src/carddav.rs"
       ],
       "cases": [
@@ -109780,10 +109990,11 @@
       "command": "sync",
       "handler_sources": [
         "server/bins/gateway/src/carddav.rs",
-        "server/bins/gateway/src/carddav/xml.rs",
-        "server/bins/gateway/src/carddav/report.rs",
-        "server/bins/gateway/src/carddav/write.rs",
-        "server/bins/gateway/src/carddav/gal.rs",
+        "server/crates/domains/calendar/src/http/carddav/mod.rs",
+        "server/crates/domains/calendar/src/http/carddav/xml.rs",
+        "server/crates/domains/calendar/src/http/carddav/report.rs",
+        "server/crates/domains/calendar/src/http/carddav/write.rs",
+        "server/crates/domains/calendar/src/http/carddav/gal.rs",
         "server/crates/domains/calendar/src/carddav.rs"
       ],
       "cases": [
@@ -109893,10 +110104,11 @@
       "command": "put",
       "handler_sources": [
         "server/bins/gateway/src/carddav.rs",
-        "server/bins/gateway/src/carddav/xml.rs",
-        "server/bins/gateway/src/carddav/report.rs",
-        "server/bins/gateway/src/carddav/write.rs",
-        "server/bins/gateway/src/carddav/gal.rs",
+        "server/crates/domains/calendar/src/http/carddav/mod.rs",
+        "server/crates/domains/calendar/src/http/carddav/xml.rs",
+        "server/crates/domains/calendar/src/http/carddav/report.rs",
+        "server/crates/domains/calendar/src/http/carddav/write.rs",
+        "server/crates/domains/calendar/src/http/carddav/gal.rs",
         "server/crates/domains/calendar/src/carddav.rs"
       ],
       "cases": [
@@ -110055,10 +110267,11 @@
       "command": "put-update",
       "handler_sources": [
         "server/bins/gateway/src/carddav.rs",
-        "server/bins/gateway/src/carddav/xml.rs",
-        "server/bins/gateway/src/carddav/report.rs",
-        "server/bins/gateway/src/carddav/write.rs",
-        "server/bins/gateway/src/carddav/gal.rs",
+        "server/crates/domains/calendar/src/http/carddav/mod.rs",
+        "server/crates/domains/calendar/src/http/carddav/xml.rs",
+        "server/crates/domains/calendar/src/http/carddav/report.rs",
+        "server/crates/domains/calendar/src/http/carddav/write.rs",
+        "server/crates/domains/calendar/src/http/carddav/gal.rs",
         "server/crates/domains/calendar/src/carddav.rs"
       ],
       "cases": [
@@ -110179,10 +110392,11 @@
       "command": "delete",
       "handler_sources": [
         "server/bins/gateway/src/carddav.rs",
-        "server/bins/gateway/src/carddav/xml.rs",
-        "server/bins/gateway/src/carddav/report.rs",
-        "server/bins/gateway/src/carddav/write.rs",
-        "server/bins/gateway/src/carddav/gal.rs",
+        "server/crates/domains/calendar/src/http/carddav/mod.rs",
+        "server/crates/domains/calendar/src/http/carddav/xml.rs",
+        "server/crates/domains/calendar/src/http/carddav/report.rs",
+        "server/crates/domains/calendar/src/http/carddav/write.rs",
+        "server/crates/domains/calendar/src/http/carddav/gal.rs",
         "server/crates/domains/calendar/src/carddav.rs"
       ],
       "cases": [
@@ -110313,10 +110527,11 @@
       "command": "unsupported",
       "handler_sources": [
         "server/bins/gateway/src/carddav.rs",
-        "server/bins/gateway/src/carddav/xml.rs",
-        "server/bins/gateway/src/carddav/report.rs",
-        "server/bins/gateway/src/carddav/write.rs",
-        "server/bins/gateway/src/carddav/gal.rs",
+        "server/crates/domains/calendar/src/http/carddav/mod.rs",
+        "server/crates/domains/calendar/src/http/carddav/xml.rs",
+        "server/crates/domains/calendar/src/http/carddav/report.rs",
+        "server/crates/domains/calendar/src/http/carddav/write.rs",
+        "server/crates/domains/calendar/src/http/carddav/gal.rs",
         "server/crates/domains/calendar/src/carddav.rs"
       ],
       "cases": [
@@ -110426,10 +110641,11 @@
       "command": "gal-options",
       "handler_sources": [
         "server/bins/gateway/src/carddav.rs",
-        "server/bins/gateway/src/carddav/xml.rs",
-        "server/bins/gateway/src/carddav/report.rs",
-        "server/bins/gateway/src/carddav/write.rs",
-        "server/bins/gateway/src/carddav/gal.rs",
+        "server/crates/domains/calendar/src/http/carddav/mod.rs",
+        "server/crates/domains/calendar/src/http/carddav/xml.rs",
+        "server/crates/domains/calendar/src/http/carddav/report.rs",
+        "server/crates/domains/calendar/src/http/carddav/write.rs",
+        "server/crates/domains/calendar/src/http/carddav/gal.rs",
         "server/crates/domains/calendar/src/carddav.rs"
       ],
       "cases": [
@@ -110476,10 +110692,11 @@
       "command": "gal-propfind",
       "handler_sources": [
         "server/bins/gateway/src/carddav.rs",
-        "server/bins/gateway/src/carddav/xml.rs",
-        "server/bins/gateway/src/carddav/report.rs",
-        "server/bins/gateway/src/carddav/write.rs",
-        "server/bins/gateway/src/carddav/gal.rs",
+        "server/crates/domains/calendar/src/http/carddav/mod.rs",
+        "server/crates/domains/calendar/src/http/carddav/xml.rs",
+        "server/crates/domains/calendar/src/http/carddav/report.rs",
+        "server/crates/domains/calendar/src/http/carddav/write.rs",
+        "server/crates/domains/calendar/src/http/carddav/gal.rs",
         "server/crates/domains/calendar/src/carddav.rs"
       ],
       "cases": [
@@ -110580,10 +110797,11 @@
       "command": "gal-get",
       "handler_sources": [
         "server/bins/gateway/src/carddav.rs",
-        "server/bins/gateway/src/carddav/xml.rs",
-        "server/bins/gateway/src/carddav/report.rs",
-        "server/bins/gateway/src/carddav/write.rs",
-        "server/bins/gateway/src/carddav/gal.rs",
+        "server/crates/domains/calendar/src/http/carddav/mod.rs",
+        "server/crates/domains/calendar/src/http/carddav/xml.rs",
+        "server/crates/domains/calendar/src/http/carddav/report.rs",
+        "server/crates/domains/calendar/src/http/carddav/write.rs",
+        "server/crates/domains/calendar/src/http/carddav/gal.rs",
         "server/crates/domains/calendar/src/carddav.rs"
       ],
       "cases": [
@@ -110694,10 +110912,11 @@
       "command": "gal-query",
       "handler_sources": [
         "server/bins/gateway/src/carddav.rs",
-        "server/bins/gateway/src/carddav/xml.rs",
-        "server/bins/gateway/src/carddav/report.rs",
-        "server/bins/gateway/src/carddav/write.rs",
-        "server/bins/gateway/src/carddav/gal.rs",
+        "server/crates/domains/calendar/src/http/carddav/mod.rs",
+        "server/crates/domains/calendar/src/http/carddav/xml.rs",
+        "server/crates/domains/calendar/src/http/carddav/report.rs",
+        "server/crates/domains/calendar/src/http/carddav/write.rs",
+        "server/crates/domains/calendar/src/http/carddav/gal.rs",
         "server/crates/domains/calendar/src/carddav.rs"
       ],
       "cases": [
@@ -110798,10 +111017,11 @@
       "command": "gal-multiget",
       "handler_sources": [
         "server/bins/gateway/src/carddav.rs",
-        "server/bins/gateway/src/carddav/xml.rs",
-        "server/bins/gateway/src/carddav/report.rs",
-        "server/bins/gateway/src/carddav/write.rs",
-        "server/bins/gateway/src/carddav/gal.rs",
+        "server/crates/domains/calendar/src/http/carddav/mod.rs",
+        "server/crates/domains/calendar/src/http/carddav/xml.rs",
+        "server/crates/domains/calendar/src/http/carddav/report.rs",
+        "server/crates/domains/calendar/src/http/carddav/write.rs",
+        "server/crates/domains/calendar/src/http/carddav/gal.rs",
         "server/crates/domains/calendar/src/carddav.rs"
       ],
       "cases": [
@@ -110872,10 +111092,11 @@
       "command": "gal-sync",
       "handler_sources": [
         "server/bins/gateway/src/carddav.rs",
-        "server/bins/gateway/src/carddav/xml.rs",
-        "server/bins/gateway/src/carddav/report.rs",
-        "server/bins/gateway/src/carddav/write.rs",
-        "server/bins/gateway/src/carddav/gal.rs",
+        "server/crates/domains/calendar/src/http/carddav/mod.rs",
+        "server/crates/domains/calendar/src/http/carddav/xml.rs",
+        "server/crates/domains/calendar/src/http/carddav/report.rs",
+        "server/crates/domains/calendar/src/http/carddav/write.rs",
+        "server/crates/domains/calendar/src/http/carddav/gal.rs",
         "server/crates/domains/calendar/src/carddav.rs"
       ],
       "cases": [
@@ -111006,10 +111227,11 @@
       "command": "gal-put",
       "handler_sources": [
         "server/bins/gateway/src/carddav.rs",
-        "server/bins/gateway/src/carddav/xml.rs",
-        "server/bins/gateway/src/carddav/report.rs",
-        "server/bins/gateway/src/carddav/write.rs",
-        "server/bins/gateway/src/carddav/gal.rs",
+        "server/crates/domains/calendar/src/http/carddav/mod.rs",
+        "server/crates/domains/calendar/src/http/carddav/xml.rs",
+        "server/crates/domains/calendar/src/http/carddav/report.rs",
+        "server/crates/domains/calendar/src/http/carddav/write.rs",
+        "server/crates/domains/calendar/src/http/carddav/gal.rs",
         "server/crates/domains/calendar/src/carddav.rs"
       ],
       "cases": [
@@ -111074,10 +111296,11 @@
       "command": "gal-delete",
       "handler_sources": [
         "server/bins/gateway/src/carddav.rs",
-        "server/bins/gateway/src/carddav/xml.rs",
-        "server/bins/gateway/src/carddav/report.rs",
-        "server/bins/gateway/src/carddav/write.rs",
-        "server/bins/gateway/src/carddav/gal.rs",
+        "server/crates/domains/calendar/src/http/carddav/mod.rs",
+        "server/crates/domains/calendar/src/http/carddav/xml.rs",
+        "server/crates/domains/calendar/src/http/carddav/report.rs",
+        "server/crates/domains/calendar/src/http/carddav/write.rs",
+        "server/crates/domains/calendar/src/http/carddav/gal.rs",
         "server/crates/domains/calendar/src/carddav.rs"
       ],
       "cases": [
@@ -111142,10 +111365,11 @@
       "command": "entitlement",
       "handler_sources": [
         "server/bins/gateway/src/carddav.rs",
-        "server/bins/gateway/src/carddav/xml.rs",
-        "server/bins/gateway/src/carddav/report.rs",
-        "server/bins/gateway/src/carddav/write.rs",
-        "server/bins/gateway/src/carddav/gal.rs",
+        "server/crates/domains/calendar/src/http/carddav/mod.rs",
+        "server/crates/domains/calendar/src/http/carddav/xml.rs",
+        "server/crates/domains/calendar/src/http/carddav/report.rs",
+        "server/crates/domains/calendar/src/http/carddav/write.rs",
+        "server/crates/domains/calendar/src/http/carddav/gal.rs",
         "server/crates/domains/calendar/src/carddav.rs"
       ],
       "cases": [
@@ -113662,7 +113886,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
-        "server/bins/gateway/src/platform_recovery_admin.rs"
+        "server/crates/domains/platform/src/http/updates.rs",
+        "server/bins/gateway/src/platform_recovery_admin.rs",
+        "server/crates/domains/platform/src/http/recovery_admin.rs"
       ],
       "cases": [
         {
@@ -113707,7 +113933,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
-        "server/bins/gateway/src/platform_recovery_admin.rs"
+        "server/crates/domains/platform/src/http/updates.rs",
+        "server/bins/gateway/src/platform_recovery_admin.rs",
+        "server/crates/domains/platform/src/http/recovery_admin.rs"
       ],
       "cases": [
         {
@@ -113752,7 +113980,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
-        "server/bins/gateway/src/platform_recovery_admin.rs"
+        "server/crates/domains/platform/src/http/updates.rs",
+        "server/bins/gateway/src/platform_recovery_admin.rs",
+        "server/crates/domains/platform/src/http/recovery_admin.rs"
       ],
       "cases": [
         {
@@ -113797,7 +114027,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
-        "server/bins/gateway/src/platform_recovery_admin.rs"
+        "server/crates/domains/platform/src/http/updates.rs",
+        "server/bins/gateway/src/platform_recovery_admin.rs",
+        "server/crates/domains/platform/src/http/recovery_admin.rs"
       ],
       "mutator": true,
       "cases": [
@@ -113856,7 +114088,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
-        "server/bins/gateway/src/platform_recovery_admin.rs"
+        "server/crates/domains/platform/src/http/updates.rs",
+        "server/bins/gateway/src/platform_recovery_admin.rs",
+        "server/crates/domains/platform/src/http/recovery_admin.rs"
       ],
       "mutator": true,
       "cases": [
@@ -113923,7 +114157,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
-        "server/bins/gateway/src/platform_recovery_admin.rs"
+        "server/crates/domains/platform/src/http/updates.rs",
+        "server/bins/gateway/src/platform_recovery_admin.rs",
+        "server/crates/domains/platform/src/http/recovery_admin.rs"
       ],
       "mutator": true,
       "cases": [
@@ -113990,7 +114226,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
-        "server/bins/gateway/src/platform_recovery_admin.rs"
+        "server/crates/domains/platform/src/http/updates.rs",
+        "server/bins/gateway/src/platform_recovery_admin.rs",
+        "server/crates/domains/platform/src/http/recovery_admin.rs"
       ],
       "mutator": true,
       "cases": [
@@ -114057,7 +114295,8 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
-        "server/bins/gateway/src/platform_airgap.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
+        "server/crates/domains/platform/src/http/airgap.rs",
         "server/crates/domains/platform/src/airgap.rs"
       ],
       "cases": [
@@ -114103,7 +114342,8 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
-        "server/bins/gateway/src/platform_airgap.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
+        "server/crates/domains/platform/src/http/airgap.rs",
         "server/crates/domains/platform/src/airgap.rs"
       ],
       "cases": [
@@ -114149,7 +114389,8 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
-        "server/bins/gateway/src/platform_airgap.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
+        "server/crates/domains/platform/src/http/airgap.rs",
         "server/crates/domains/platform/src/airgap.rs"
       ],
       "mutator": true,
@@ -114209,7 +114450,8 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
-        "server/bins/gateway/src/platform_deploy.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
+        "server/crates/domains/platform/src/http/deploy.rs",
         "server/crates/domains/platform/src/deploy.rs",
         "server/crates/domains/platform/src/deploy/ssh.rs",
         "server/crates/domains/platform/src/deploy/commands.rs"
@@ -114257,7 +114499,8 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
-        "server/bins/gateway/src/platform_deploy.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
+        "server/crates/domains/platform/src/http/deploy.rs",
         "server/crates/domains/platform/src/deploy.rs",
         "server/crates/domains/platform/src/deploy/ssh.rs",
         "server/crates/domains/platform/src/deploy/commands.rs"
@@ -114319,7 +114562,8 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_updates.rs",
-        "server/bins/gateway/src/platform_deploy.rs",
+        "server/crates/domains/platform/src/http/updates.rs",
+        "server/crates/domains/platform/src/http/deploy.rs",
         "server/crates/domains/platform/src/deploy.rs",
         "server/crates/domains/platform/src/deploy/ssh.rs",
         "server/crates/domains/platform/src/deploy/commands.rs"
@@ -114381,7 +114625,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_jobs.rs",
+        "server/crates/domains/platform/src/http/jobs.rs",
         "server/bins/gateway/src/platform_storage.rs",
+        "server/crates/domains/platform/src/storage_runtime.rs",
         "server/crates/domains/platform/src/lib.rs"
       ],
       "cases": [
@@ -114490,7 +114736,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_jobs.rs",
+        "server/crates/domains/platform/src/http/jobs.rs",
         "server/bins/gateway/src/platform_storage.rs",
+        "server/crates/domains/platform/src/storage_runtime.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/storage.rs"
       ],
@@ -114601,7 +114849,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_jobs.rs",
+        "server/crates/domains/platform/src/http/jobs.rs",
         "server/bins/gateway/src/platform_storage.rs",
+        "server/crates/domains/platform/src/storage_runtime.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/storage.rs"
       ],
@@ -114712,7 +114962,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_jobs.rs",
+        "server/crates/domains/platform/src/http/jobs.rs",
         "server/bins/gateway/src/platform_storage.rs",
+        "server/crates/domains/platform/src/storage_runtime.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/storage.rs"
       ],
@@ -114913,7 +115165,9 @@
       "family": "F08",
       "handler_sources": [
         "server/bins/gateway/src/platform_jobs.rs",
+        "server/crates/domains/platform/src/http/jobs.rs",
         "server/bins/gateway/src/platform_storage.rs",
+        "server/crates/domains/platform/src/storage_runtime.rs",
         "server/crates/domains/platform/src/lib.rs",
         "server/crates/domains/platform/src/storage.rs"
       ],
@@ -117967,7 +118221,8 @@
       "path": "/setup/status",
       "family": "F08",
       "handler_sources": [
-        "server/bins/gateway/src/platform_terms.rs"
+        "server/bins/gateway/src/platform_terms.rs",
+        "server/crates/domains/platform/src/http/terms/mod.rs"
       ],
       "cases": [
         {

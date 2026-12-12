@@ -1,6 +1,6 @@
 ## Slice `smime`
 
-- HTTP side: `bins/gateway/src/mail_security_smime.rs` (its own `action()` consulted first by the
+- HTTP side: `src/http/smime.rs` (its own `action()` consulted first by the
   shared table). List needs `requireMailPerm`; import and delete need `mail.security`
   (`MAIL_SECURITY`, audited denial, not org-wide-only so a domain-scoped admin is served);
   `GET /user/cert-status` needs only a verified token. The caller's domain scope comes from the
@@ -29,7 +29,7 @@
   or look up a user S/MIME row. Go-recorded lifecycle cases live in `mail-security/divfix/`.
 - `smime::trust::TrustCache` is Go's per-domain pool cache (`smimeRootsForDomain`: deployment-wide plus
   the domain's rows, only certificates whose DER fingerprint equals the row's) and
-  `SmimeTrustListener` (gateway) clears it on `smime_trust_changed`; see the gateway DOX.
+  The gateway forwards `smime_trust_changed` to `SmimeTrustController` in `src/worker/smime_trust.rs` to clear it; see the gateway DOX.
 - Oracle: `tests/mailsec_oracle/smime.rs` stashes and restores the global table; fixed certificates live
   in `tests/conformance/mail-security/smime-certs/` and their validity dates are masked by name. A
   `scoped-<variant>` label is a domain-scoped persona. Family faults `no-smime-notify` and

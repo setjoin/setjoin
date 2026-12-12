@@ -26,7 +26,7 @@
 //! }
 //! ```
 
-pub mod acme;
+pub use setjoin_platform::acme;
 pub mod activation;
 pub mod admin_agent;
 pub mod agent;
@@ -887,15 +887,11 @@ pub mod admin_sod;
 pub mod blob_retention;
 pub mod health_alerts;
 pub mod platform;
-mod platform_airgap;
-mod platform_deploy;
-mod platform_input;
 pub mod platform_jobs;
 mod platform_recovery_admin;
 pub mod platform_storage;
 pub mod platform_terms;
 pub mod platform_updates;
-mod platform_upgrades;
 pub mod platform_webhooks;
 mod switch_observer;
 pub mod webhook;
@@ -906,9 +902,8 @@ pub mod caldav;
 pub mod calendar;
 pub mod carddav;
 pub mod contacts;
-pub mod contacts_csv;
-pub mod contacts_vcard;
-pub mod ics;
+pub use setjoin_calendar::http::{contacts_csv, contacts_vcard};
+pub use setjoin_calendar_format as ics;
 mod ssrf;
 pub mod subscription_sync;
 mod unmatched;
@@ -920,13 +915,12 @@ mod conditional_access_more;
 pub mod devices;
 pub mod directory_sync;
 pub mod link_protect;
-pub mod link_protect_pages;
+pub use setjoin_mail_security::http::link_protect_pages;
 pub mod mail_security;
-pub mod mail_security_dlp;
-pub mod mail_security_input;
-pub mod mail_security_smime;
-pub mod mail_security_spam;
-pub mod mail_security_threat;
+pub use setjoin_mail_security::http::{
+    dlp as mail_security_dlp, input as mail_security_input, smime as mail_security_smime,
+    spam as mail_security_spam, threat as mail_security_threat,
+};
 pub mod mail_security_tls;
 pub mod mail_security_trace;
 pub mod mail_workers;
@@ -971,7 +965,7 @@ pub mod configuration;
 
 pub mod telemetry;
 
-pub mod discovery;
+pub use setjoin_platform::discovery;
 pub mod spam_trainer;
 
 mod identity_migration;

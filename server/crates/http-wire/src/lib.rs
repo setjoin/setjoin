@@ -42,10 +42,19 @@ pub fn go_json(value: &serde_json::Value) -> String {
 
 /// Escape HTML text as Go's html.EscapeString does.
 pub fn html_escape(value: &str) -> String {
+    escape_html(value, "&#34;")
+}
+
+/// HTML templates use a named double quote entity for placeholders.
+pub fn html_template_escape(value: &str) -> String {
+    escape_html(value, "&quot;")
+}
+
+fn escape_html(value: &str, quote: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
-        .replace('"', "&#34;")
+        .replace('"', quote)
         .replace('\'', "&#39;")
 }

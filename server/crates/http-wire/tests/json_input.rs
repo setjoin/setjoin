@@ -93,3 +93,67 @@ async fn first_value_ignores_trailing_syntax_after_reading_the_whole_bounded_bod
     let mut request = Request::new(StreamBody::new(futures_util::stream::iter(interrupted)));
     assert_eq!(read_first_json::<Value>(&mut request, 2).await, Err(()));
 }
+
+#[test]
+fn ordered_fields_accept_null_and_repeated_go_folded_names() {
+    use setjoin_http_wire::input::{number_field, text_field, Fields};
+    let fields: Fields =
+        serde_json::from_str(r#"{"Key":"one","key":null,"KEY":"two","uſage":4,"USAGE":null}"#)
+            .unwrap();
+    assert_eq!(text_field(&fields, "KEY").unwrap(), "two");
+    assert_eq!(number_field(&fields, "USAGE").unwrap(), 4);
+    assert!(number_field(&fields, "KEY").is_err());
+    let empty: Fields = serde_json::from_str("null").unwrap();
+    assert_eq!(text_field(&empty, "KEY").unwrap(), "");
+    assert_eq!(number_field(&empty, "USAGE").unwrap(), 0);
+}
+
+#[tokio::test]
+async fn capped_readers_distinguish_a_valid_prefix_from_an_oversized_document() {
+    use setjoin_http_wire::input::{header_text, read_capped, read_prefix_json};
+    let make = || {
+        Request::builder()
+            .header("X-Operation", "  42  ")
+            .body(Full::new(Bytes::from_static(b"{}extra")))
+            .unwrap()
+    };
+    let mut request = make();
+    assert_eq!(header_text(&request, "x-operation"), "  42  ");
+    assert!(header_text(&request, "missing").is_empty());
+    assert_eq!(
+        read_capped(&mut request, 2).await.unwrap(),
+        (b"{}".to_vec(), true)
+    );
+    assert_eq!(
+        read_capped(&mut make(), 7).await.unwrap(),
+        (b"{}extra".to_vec(), false)
+    );
+    assert_eq!(
+        read_prefix_json::<Value>(&mut make(), 2).await.unwrap(),
+        serde_json::json!({})
+    );
+    assert!(read_prefix_json::<Value>(&mut make(), 1).await.is_err());
+    assert!(read_json_body::<Value>(&mut make(), 2).await.is_err());
+}
+
+#[cfg(feature = "multipart")]
+#[tokio::test]
+async fn multipart_checks_boundary_and_transport_limit_before_returning_fields() {
+    use setjoin_http_wire::input::read_multipart;
+    let data = b"--a\r\nContent-Disposition: form-data; name=\"label\"\r\n\r\nhello\r\n--a--\r\n";
+    let make = || {
+        Request::builder()
+            .header("content-type", "multipart/form-data; boundary=a")
+            .body(Full::new(Bytes::from_static(data)))
+            .unwrap()
+    };
+    assert!(read_multipart(&mut make(), data.len() - 1).await.is_err());
+    let mut missing_boundary = Request::new(Full::new(Bytes::from_static(data)));
+    assert!(read_multipart(&mut missing_boundary, data.len())
+        .await
+        .is_err());
+    let mut form = read_multipart(&mut make(), data.len()).await.unwrap();
+    let field = form.next_field().await.unwrap().unwrap();
+    assert_eq!(field.name(), Some("label"));
+    assert_eq!(field.bytes().await.unwrap(), "hello");
+}

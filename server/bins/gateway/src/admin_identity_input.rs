@@ -70,23 +70,7 @@ body!(Entitlement {
     enabled: bool = "enabled"
 });
 
-/// `strconv.Atoi`/`ParseInt` with the error ignored: syntax errors give 0 and
-/// range errors saturate.
-pub fn atoi(text: &str) -> i64 {
-    let (negative, digits) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text.strip_prefix('+').unwrap_or(text)),
-    };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return 0;
-    }
-    match digits.parse::<i64>() {
-        Ok(n) if negative => -n,
-        Ok(n) => n,
-        Err(_) if negative => i64::MIN,
-        Err(_) => i64::MAX,
-    }
-}
+pub use setjoin_http_wire::query::atoi;
 
 /// Go `r.URL.Query().Get(name)`: pairs with `;` or bad escapes are dropped.
 pub fn query(uri: &hyper::Uri, name: &str) -> Option<String> {
@@ -151,70 +135,7 @@ pub fn strings(items: Vec<Option<String>>) -> Vec<String> {
     items.into_iter().map(Option::unwrap_or_default).collect()
 }
 
-/// Go's `time.Parse(time.RFC3339, raw)`: the instant, or `None` when Go refuses.
-pub fn rfc3339(raw: &str) -> Option<jiff::Timestamp> {
-    let b = raw.as_bytes();
-    let digits = |from: usize, len: usize| -> Option<i64> {
-        let part = b.get(from..from + len)?;
-        part.iter()
-            .all(u8::is_ascii_digit)
-            .then(|| part.iter().fold(0i64, |n, d| n * 10 + i64::from(d - b'0')))
-    };
-    let delimiters = [(4, b'-'), (7, b'-'), (10, b'T'), (13, b':'), (16, b':')];
-    if b.len() < 20 || delimiters.iter().any(|(i, c)| b[*i] != *c) {
-        return None;
-    }
-    let (year, month, day) = (digits(0, 4)?, digits(5, 2)?, digits(8, 2)?);
-    let (hour, minute, second) = (digits(11, 2)?, digits(14, 2)?, digits(17, 2)?);
-    if hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
-    let mut at = 19;
-    let mut nanos = 0u32;
-    if matches!(b[at], b'.' | b',') {
-        let start = at + 1;
-        let mut end = start;
-        while end < b.len() && b[end].is_ascii_digit() {
-            end += 1;
-        }
-        if end == start {
-            return None;
-        }
-        for (i, d) in b[start..end].iter().take(9).enumerate() {
-            nanos += u32::from(d - b'0') * 10u32.pow(8 - i as u32);
-        }
-        at = end;
-    }
-    let offset = if b.get(at) == Some(&b'Z') && at + 1 == b.len() {
-        0
-    } else if b.len() == at + 6 && matches!(b[at], b'+' | b'-') && b[at + 3] == b':' {
-        let (hh, mm) = (digits(at + 1, 2)?, digits(at + 4, 2)?);
-        if hh > 24 || mm > 59 {
-            return None;
-        }
-        let seconds = hh * 3600 + mm * 60;
-        if b[at] == b'-' {
-            -seconds
-        } else {
-            seconds
-        }
-    } else {
-        return None;
-    };
-    let date = jiff::civil::Date::new(year as i16, month as i8, day as i8).ok()?;
-    let dt = date.at(hour as i8, minute as i8, second as i8, nanos as i32);
-    let local = jiff::tz::Offset::UTC.to_timestamp(dt).ok()?;
-    local
-        .checked_sub(jiff::SignedDuration::from_secs(offset))
-        .ok()
-}
-
-/// A UTC instant as Postgres `timestamptz` text, truncated to microseconds as pgx does.
-pub fn timestamptz(at: jiff::Timestamp) -> String {
-    at.to_zoned(jiff::tz::TimeZone::UTC)
-        .strftime("%Y-%m-%d %H:%M:%S%.6f+00")
-        .to_string()
-}
+pub use setjoin_http_wire::input::time::{rfc3339, timestamptz};
 
 #[cfg(test)]
 mod tests {

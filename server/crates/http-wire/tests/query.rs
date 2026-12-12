@@ -29,3 +29,14 @@ fn parses_ordered_pairs_and_keeps_each_consumers_decoding_contract() {
     assert_eq!(query::unescape_percent("a+b%2Fc%zz%"), b"a+b/c%zz%");
     assert_eq!(query::parse_query(None), (vec![], false));
 }
+
+#[test]
+fn path_segments_keep_mount_and_decoding_boundaries() {
+    let path = "/api/admin/tags/a%2Fb+c/%ff";
+    assert_eq!(query::segment_path(path), "/admin/tags/a/b+c/�");
+    assert_eq!(query::segment(path, 4), "a/b+c");
+    assert_eq!(query::segment(path, 5), "�");
+    assert_eq!(query::segment(path, 6), "");
+    assert_eq!(query::segment_path("/apiary/path"), "/apiary/path");
+    assert_eq!(query::segment_path("/api%2Foff"), "/api/off");
+}

@@ -208,8 +208,8 @@ loads existing ES256 plus deployment HS256/SM2 keys once, without rotation.
 
 `go_url` is the existing gateway link-protect net/url authority parser moved
 verbatim into the shared foundation; the gateway re-exports its public API.
-`ssrf::blocked` likewise holds the existing literal-IP policy, re-exported by
-gateway ssrf without changing its URL parser. Authserver WebPush registration
+`ssrf::blocked` holds the literal-IP policy and `ssrf::valid_url` the
+HTTP and HTTPS URL checks. The gateway re-exports both. Authserver WebPush registration
 uses the Go parser plus this policy; DNS/dial-time enforcement stays with the
 sender. Go's cheap ValidateURL accepts both http and https and treats nonstandard
 numeric hosts as hostnames; registration must preserve that behavior.

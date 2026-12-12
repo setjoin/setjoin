@@ -86,27 +86,7 @@
       "expect": 1,
       "panic": 0
     },
-    "server/bins/gateway/src/caldav.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/caldav/timezone.rs": {
-      "unwrap": 0,
-      "expect": 6,
-      "panic": 0
-    },
-    "server/bins/gateway/src/caldav/write.rs": {
-      "unwrap": 0,
-      "expect": 3,
-      "panic": 0
-    },
     "server/bins/gateway/src/calendar.rs": {
-      "unwrap": 0,
-      "expect": 8,
-      "panic": 0
-    },
-    "server/bins/gateway/src/carddav/write.rs": {
       "unwrap": 0,
       "expect": 1,
       "panic": 0
@@ -161,27 +141,12 @@
       "expect": 4,
       "panic": 0
     },
-    "server/bins/gateway/src/contacts.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
     "server/bins/gateway/src/devices.rs": {
       "unwrap": 0,
       "expect": 3,
       "panic": 0
     },
     "server/bins/gateway/src/directory_sync.rs": {
-      "unwrap": 0,
-      "expect": 3,
-      "panic": 0
-    },
-    "server/bins/gateway/src/discovery.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/dmarc_report.rs": {
       "unwrap": 0,
       "expect": 3,
       "panic": 0
@@ -227,11 +192,6 @@
       "panic": 0
     },
     "server/bins/gateway/src/guests_input.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/health_alerts.rs": {
       "unwrap": 0,
       "expect": 1,
       "panic": 0
@@ -291,41 +251,6 @@
       "expect": 6,
       "panic": 0
     },
-    "server/bins/gateway/src/link_protect.rs": {
-      "unwrap": 0,
-      "expect": 4,
-      "panic": 0
-    },
-    "server/bins/gateway/src/mail_security.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/mail_security_dlp.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/mail_security_spam.rs": {
-      "unwrap": 0,
-      "expect": 5,
-      "panic": 0
-    },
-    "server/bins/gateway/src/mail_security_threat.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/mail_security_tls.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/mail_security_trace.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
     "server/bins/gateway/src/mailbox_io.rs": {
       "unwrap": 0,
       "expect": 2,
@@ -333,7 +258,7 @@
     },
     "server/bins/gateway/src/mailboxes.rs": {
       "unwrap": 0,
-      "expect": 4,
+      "expect": 2,
       "panic": 0
     },
     "server/bins/gateway/src/meet.rs": {
@@ -386,49 +311,9 @@
       "expect": 8,
       "panic": 0
     },
-    "server/bins/gateway/src/platform.rs": {
-      "unwrap": 0,
-      "expect": 6,
-      "panic": 0
-    },
-    "server/bins/gateway/src/platform_airgap.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/platform_jobs.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
     "server/bins/gateway/src/platform_recovery_admin.rs": {
       "unwrap": 0,
-      "expect": 5,
-      "panic": 0
-    },
-    "server/bins/gateway/src/platform_storage.rs": {
-      "unwrap": 0,
-      "expect": 7,
-      "panic": 0
-    },
-    "server/bins/gateway/src/platform_terms.rs": {
-      "unwrap": 0,
-      "expect": 3,
-      "panic": 0
-    },
-    "server/bins/gateway/src/platform_updates.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/platform_upgrades.rs": {
-      "unwrap": 0,
       "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/platform_webhooks.rs": {
-      "unwrap": 0,
-      "expect": 2,
       "panic": 0
     },
     "server/bins/gateway/src/recovery.rs": {
@@ -466,17 +351,7 @@
       "expect": 2,
       "panic": 0
     },
-    "server/bins/gateway/src/secevents.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
     "server/bins/gateway/src/smtp_runtime.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/spam_trainer.rs": {
       "unwrap": 0,
       "expect": 1,
       "panic": 0
@@ -491,14 +366,9 @@
       "expect": 3,
       "panic": 0
     },
-    "server/bins/gateway/src/telemetry.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
     "server/bins/gateway/src/tls_rpt.rs": {
       "unwrap": 0,
-      "expect": 2,
+      "expect": 1,
       "panic": 0
     },
     "server/bins/gateway/src/user_risk_worker.rs": {
@@ -513,7 +383,7 @@
     },
     "server/bins/gateway/src/webhook.rs": {
       "unwrap": 0,
-      "expect": 11,
+      "expect": 2,
       "panic": 0
     },
     "server/bins/mailctl/src/backup.rs": {

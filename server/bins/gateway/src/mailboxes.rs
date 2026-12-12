@@ -124,12 +124,7 @@ pub(crate) fn action(method: &Method, path: &str) -> Option<Action> {
         .map(|(_, _, action)| *action)
 }
 
-/// Go's `r.PathValue`: the percent-decoded segment at `index` of the full path.
-pub(crate) fn segment(path: &str, index: usize) -> String {
-    crate::guests_input::go_utf8(&crate::routes::unescape(
-        path.split('/').nth(index).unwrap_or(""),
-    ))
-}
+pub(crate) use setjoin_http_wire::query::{segment, segment_path};
 
 /// Go `encoding/json` field merge semantics on duplicate keys (#327): `null`
 /// clears slices (`Vec<T>`) and nullable pointers (`Option<T>`), while leaving
@@ -343,53 +338,7 @@ async fn strict_body<T: serde::de::DeserializeOwned>(
     }
 }
 
-/// `github.com/google/uuid` `Parse`, to the canonical lowercase form.
-pub(crate) fn parse_uuid(s: &str) -> Option<String> {
-    let mut s = s.as_bytes();
-    match s.len() {
-        36 => {}
-        45 => {
-            if !s[..9].eq_ignore_ascii_case(b"urn:uuid:") {
-                return None;
-            }
-            s = &s[9..];
-        }
-        38 => s = &s[1..],
-        32 => {
-            let mut bytes = [0u8; 16];
-            for (i, b) in bytes.iter_mut().enumerate() {
-                *b = hex(s[i * 2])? << 4 | hex(s[i * 2 + 1])?;
-            }
-            return Some(format_uuid(&bytes));
-        }
-        _ => return None,
-    }
-    if s[8] != b'-' || s[13] != b'-' || s[18] != b'-' || s[23] != b'-' {
-        return None;
-    }
-    let mut bytes = [0u8; 16];
-    for (i, x) in [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34]
-        .into_iter()
-        .enumerate()
-    {
-        bytes[i] = hex(s[x])? << 4 | hex(s[x + 1])?;
-    }
-    Some(format_uuid(&bytes))
-}
-fn hex(b: u8) -> Option<u8> {
-    (b as char).to_digit(16).map(|d| d as u8)
-}
-fn format_uuid(b: &[u8; 16]) -> String {
-    let h: Vec<String> = b.iter().map(|x| format!("{x:02x}")).collect();
-    format!(
-        "{}-{}-{}-{}-{}",
-        h[0..4].concat(),
-        h[4..6].concat(),
-        h[6..8].concat(),
-        h[8..10].concat(),
-        h[10..16].concat()
-    )
-}
+pub(crate) use setjoin_contracts::ids::go_uuid as parse_uuid;
 const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
 
 pub(crate) async fn json_body<T: serde::de::DeserializeOwned>(
@@ -535,24 +484,7 @@ fn nonempty(s: &str) -> Option<&str> {
 }
 
 pub(crate) fn language(r: &Request<Body>) -> String {
-    let tag = r
-        .headers()
-        .get("accept-language")
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| !v.is_empty())
-        .map(|v| v.split([',', ';']).next().unwrap_or("").trim().to_owned());
-    let ok = |t: &str| {
-        let mut parts = t.split('-');
-        let first = parts.next().unwrap_or("");
-        (1..=8).contains(&first.len())
-            && first.bytes().all(|b| b.is_ascii_alphabetic())
-            && parts
-                .all(|p| (1..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric()))
-    };
-    match tag {
-        Some(t) if ok(&t) => t,
-        _ => "en".into(),
-    }
+    setjoin_http_wire::response::accept_language(r.headers())
 }
 
 pub(crate) fn render(
@@ -561,14 +493,7 @@ pub(crate) fn render(
     c: &RequestContext,
     id: &str,
 ) -> Response<Body> {
-    let status = hyper::StatusCode::from_u16(problem.status).expect("status");
-    setjoin_http_wire::response::problem_response(
-        problem.body(),
-        status,
-        language,
-        c.identity.proto,
-        id,
-    )
+    setjoin_http_wire::response::render_problem(&problem, language, c.identity.proto, id)
 }
 
 /// Go's `WriteProblemStatus`: a minimal problem, empty instance, no language.
@@ -581,14 +506,11 @@ pub(crate) fn unknown_outcome(
     c: &RequestContext,
     id: &str,
 ) -> Response<Body> {
-    let mut response = bare(503, "operation outcome unknown", c, id);
-    response.headers_mut().insert(
-        "x-operation-id",
-        setjoin_pg::operation_hex(operation)
-            .parse()
-            .expect("operation"),
-    );
-    response
+    setjoin_http_wire::response::unknown_outcome(
+        &setjoin_pg::operation_hex(operation),
+        c.identity.proto,
+        id,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -757,17 +679,13 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
             let head = r.method() == Method::HEAD;
             let lang = language(&r);
             let reply = |body: String| {
-                // net/http buffers 2 KiB of a handler's output; a larger single
-                // write is flushed before the handler returns and sent chunked.
-                let chunked = body.len() > 2048 && !head;
-                let mut response = crate::jmap::reply::response(body, c.identity.proto, id.clone());
-                if chunked {
-                    response.headers_mut().insert(
-                        "transfer-encoding",
-                        hyper::header::HeaderValue::from_static("chunked"),
-                    );
-                }
-                response
+                setjoin_http_wire::response::chunked_json_response(
+                    body,
+                    200,
+                    head,
+                    c.identity.proto,
+                    &id,
+                )
             };
             let full = |status: u16, detail: &str| {
                 render(
@@ -1107,19 +1025,7 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
                     let headers = r.headers().clone();
                     // Go's `writeMailboxLifecycleRaw`: the reducer's jsonb text, no newline (the
                     // gateway's middleware still adds `Cache-Control: no-store`).
-                    let raw = |body: String| {
-                        // Same 2 KiB net/http buffering rule as `reply`.
-                        let chunked = body.len() > 2048 && !head;
-                        let mut response =
-                            crate::jmap::reply::response(body, c.identity.proto, id.clone());
-                        if chunked {
-                            response.headers_mut().insert(
-                                "transfer-encoding",
-                                hyper::header::HeaderValue::from_static("chunked"),
-                            );
-                        }
-                        response
-                    };
+                    let raw = reply;
                     let classified = |e: &StatementFailure, fallback: &str| {
                         match setjoin_mailboxes::lifecycle::classify_failure(e) {
                             Some(k) => render(
@@ -1443,13 +1349,6 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
             }
         })
     }
-}
-
-/// Go sees the `/api`-stripped request path, decoded.
-pub(crate) fn segment_path(path: &str) -> String {
-    crate::guests_input::go_utf8(&crate::routes::unescape(
-        path.strip_prefix("/api").unwrap_or(path),
-    ))
 }
 
 #[cfg(test)]

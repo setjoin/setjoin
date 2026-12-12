@@ -1,7 +1,8 @@
 # Storage execution (#459)
 
-Parent: [Platform](DOX.md). HTTP adapter: `bins/gateway/src/platform_jobs.rs`;
-process owner: `bins/gateway/src/platform_storage.rs`.
+[Platform](DOX.md) routes requests through `src/http/jobs.rs`.
+`src/storage_runtime.rs` owns admission, worker sequencing and shutdown.
+`bins/gateway/src/platform_storage.rs` supplies the SQL and S3 adapters.
 
 Storage metadata, blob catalog repair and migration jobs are server-wide objects.
 Go gates status with Mail-console permissions and mutations with `system.config`;
@@ -13,7 +14,7 @@ OU/set-confined holder gets the bare 403 and a `console.denied` row. Reads keep 
 `platform/security/` expectations; mutants `storage-scoped-grant-{scan,reconcile,migrate,cancel}`
 (`scripts/dev/test-secfix10-mutants.py`). Request bodies never supply ownership.
 The sealed actor binds request transactions and operation receipts. Background
-maintenance uses `DB_WORKER_DSN` (fallback `DB_DSN`), never pooled `SET ROLE`.
+maintenance uses a dedicated worker credential.
 
 Each request write is one receipted statement because each Go transaction is that
 single statement: scan admission, blob reimport and reimport-count update. There
@@ -44,8 +45,8 @@ the executable's outer 60-second overrun terminates the process. A failed or
 interrupted scan can retain its running row, as frozen Go does. HTTP inventory
 ownership prevents Go from admitting a second copy of these on-demand jobs.
 
-Oracle: `setjoin-gateway --test platform_storage_runtime`; existing nine-route
-regressions: `--test platform_jobs_storage`. Use the documented disposable DSNs,
+The gateway's `--test suite_serial_platform` includes `platform_storage_runtime`
+and the nine-route `platform_jobs_storage` regressions. Use the documented disposable DSNs,
 `REQUIRE_DB=1` and `--test-threads=1`. The shared Platform runner records the real
 covered Go process behind the front door, fake S3 and (for status) master on
 127.0.0.1:9333. Replay needs no Go upstream and asserts F08 proxy count zero.
@@ -60,13 +61,14 @@ source blobs with the primary `S3Store` credentials (`self.store.clone()`, #321)
 target creation uses the `STORAGE_*` configuration. Provider labels and
 case-sensitive target validation match Go.
 
-Backfill streams the `public.blob_live_catalog()` catalog in sha order on a separate worker
+After persisting the backfill status, `MigrationSource` streams the `public.blob_live_catalog()` catalog in sha order on a separate worker
 connection from its progress writes. Verified existing targets are skipped only
 after a size+SHA-256 read-back. Source bytes stream through a private 0600 staging
 file, keeping memory bounded; target writes are durable/atomic through the
 foundation store (including `backup_s3` over HTTP via the seekable `TempFile`, #321).
-Source and target integrity failures withhold cutover and remove unverified objects
-best effort. `total_blobs` tracks all catalog rows attempted, separate from
+The source size and SHA-256 must match the catalog before a target write.
+After the write, failed read-back verification attempts to remove the bad
+copy. Either failure withholds cutover. `total_blobs` tracks all catalog rows attempted, separate from
 `migrated` (#321). Errors are enumerated in logs, never written to `error_message`.
 Success rests at `cutover`, awaiting operator config cutover + restart (live
 dual-write and runtime driver hot-swap remain unimplemented).

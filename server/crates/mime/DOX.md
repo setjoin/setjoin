@@ -3,7 +3,8 @@
 `setjoin-mime` is the existing F05 port of frozen Go `internal/mimeutil`, moved
 verbatim into the foundation when SMTP needed it. It owns Go-compatible byte
 strings, header unfolding/decoding, address parsing, body/charset extraction,
-MIME traversal and date parsing. It performs no database, network or crypto I/O.
+MIME traversal and date parsing. `quoted_printable` encodes outbound
+guest and calendar text with Go-compatible line endings and soft breaks. It performs no database, network or crypto I/O.
 `ImportFields` stores the parsed email address in `from_addr` and display name in
 `from_name` (fixed in `#221`, retiring Go's historical swap); SMTP uses the individual
 functions directly.

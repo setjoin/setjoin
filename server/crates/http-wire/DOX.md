@@ -4,8 +4,24 @@ The gateway and standalone auth process share the Problem encoder. Domain crates
 
 Replacing a response body preserves its status and headers. Hyper receives a fixed-length body for the replacement, including bodies larger than 2 KiB. The HTTP/1 regression test covers GET and HEAD on both sides of that boundary.
 
-The query helpers preserve repeated pairs in encounter order and report malformed pairs. The strict query-component decoder rejects invalid UTF-8. Raw-byte lookup and path decoding preserve octets, and a plus sign in a path stays literal.
+The query helpers preserve repeated pairs in encounter order and report malformed pairs. The strict query-component decoder rejects invalid UTF-8. Raw-byte lookup and path decoding preserve octets, and a plus sign in a path stays literal. `query::segment` splits the raw path before decoding one segment. `query::segment_path` removes an exact `/api` mount before decoding the full path for logging and Problem instances.
 
-Both JSON readers check the cumulative data-frame size before appending bytes. The strict reader requires a complete document. The first-value reader accepts trailing syntax after a successfully decoded value while still enforcing transport errors and the size limit on the entire body. Field-name matching and malformed UTF-8/UTF-16 handling follow the Go wire contract. Raw JSON compaction preserves numeric spelling.
+`read_json_body` and `read_first_json` check the cumulative data-frame size before appending bytes. The strict reader requires a complete document. The first-value reader accepts trailing syntax after a successfully decoded value while still enforcing transport errors and the size limit on the entire body. Field-name matching and malformed UTF-8/UTF-16 handling follow the Go wire contract. Raw JSON compaction preserves numeric spelling.
+
+`input::read_prefix_json` preserves the limited-reader behavior of
+Platform endpoints that stop at their byte limit. `read_capped` reports
+whether more bytes followed, so strict routes can preserve their own
+error messages. The optional `multipart` feature adds `read_multipart`,
+which checks the boundary and entire body limit before exposing fields.
+
+With the `wire` feature, `input::Fields` keeps ordered raw fields for
+case-insensitive lookup, repeated keys and explicit nulls. `input::time`
+shares timestamp parsing and serialization. `html_template_escape`
+preserves the template spelling `&quot;` where the standard HTML escaper
+uses a numeric entity.
+
+`response` defines the request context, body and future aliases, operation
+ID generation, bare and instance problems and reducer errors. An unknown
+commit returns HTTP 503 and the operation ID for receipt lookup.
 
 Gateway response builders apply the listener security headers, request ID and cache policy. On HTTP/1, GET responses up to 2048 bytes carry Content-Length and larger responses use chunked transfer. HEAD responses suppress the body. The separate replacement-body helper keeps fixed-length framing.

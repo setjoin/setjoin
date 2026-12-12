@@ -5,6 +5,11 @@ F21 SAML SP HTTP/binding, shared-link/COMMIT and worker seams (#341): [identity-
 The recorded-oracle contract remains in `../../DOX.md`. Fixture identities have
 separate user/mailbox IDs and belong only to their disposable database.
 
+`route-catalog.json` tracks HTTP implementation paths in the Calendar,
+Mail Security and Platform domains alongside their gateway adapters.
+Keep coverage paths current when a handler moves. Replays still exercise
+the gateway process with its configured credentials and worker adapters.
+
 `scripts/guards/check-conformance-future-dates.sh` scans these fixtures and
 `server/{bins,crates}/*/tests` from today through the same calendar day in ten
 years. Use relative dates for live validation. Pin an immutable recording as

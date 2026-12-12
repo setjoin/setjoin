@@ -23,13 +23,6 @@ use setjoin_pg::MailboxAuthContext;
 
 use super::Method;
 
-/// Parse strict RFC 3339 text into `(civil DateTime, fixed Offset, UTC Timestamp)` via seam.
-pub(super) fn parse_rfc3339_jiff(
-    raw: &str,
-) -> Option<(jiff::civil::DateTime, jiff::tz::Offset, jiff::Timestamp)> {
-    go_time::parse_rfc3339_jiff(raw)
-}
-
 /// Validate and normalize an RFC 3339 timestamp while preserving its numeric offset.
 pub(super) fn parse_rfc3339(raw: &str) -> Option<String> {
     let (dt, offset, _) = go_time::parse_rfc3339_jiff(raw)?;

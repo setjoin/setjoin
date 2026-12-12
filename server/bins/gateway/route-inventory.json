@@ -18055,7 +18055,8 @@
       "upstream": "local-rust",
       "state": "ON",
       "sources": [
-        "server/bins/gateway/src/platform.rs"
+        "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs"
       ],
       "oracle_commands": [
         ""
@@ -18072,7 +18073,8 @@
       "upstream": "local-rust",
       "state": "ON",
       "sources": [
-        "server/bins/gateway/src/platform.rs"
+        "server/bins/gateway/src/platform.rs",
+        "server/crates/domains/platform/src/http/mod.rs"
       ],
       "oracle_commands": [
         ""

@@ -75,3 +75,38 @@ pub fn valid_public_http(raw: &str) -> bool {
     };
     host.parse::<IpAddr>().map_or(true, |ip| !blocked(ip))
 }
+
+fn valid_escapes(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.iter().enumerate().all(|(at, value)| {
+        *value != b'%'
+            || bytes
+                .get(at + 1..at + 3)
+                .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
+    })
+}
+
+/// `true` when Go's `ValidateURL` accepts `raw`.
+pub fn valid_url(raw: &str) -> bool {
+    let (resource, fragment) = raw
+        .split_once('#')
+        .map_or((raw, None), |(head, tail)| (head, Some(tail)));
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || !valid_escapes(resource.split('?').next().unwrap_or(resource))
+        || fragment.is_some_and(|value| !valid_escapes(value))
+    {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return false;
+    }
+    match url.host() {
+        None => false,
+        Some(url::Host::Domain(domain)) => !domain.is_empty(),
+        Some(url::Host::Ipv4(ip)) => !blocked(IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => !blocked(IpAddr::V6(ip)),
+    }
+}

@@ -81,7 +81,7 @@ CONFIG_RUST_FILES=(
   "$ROOT/server/bins/gateway/src/runtime/mod.rs"
   "$ROOT/server/bins/gateway/src/runtime/routes.rs"
   "$ROOT/server/bins/gateway/src/runtime/workers.rs"
-  "$ROOT/server/bins/gateway/src/acme.rs"
+  "$ROOT/server/crates/domains/platform/src/acme.rs"
   "$ROOT/server/bins/gateway/src/configuration/mod.rs"
   "$ROOT/server/crates/boot/src/host_config.rs"
   "$ROOT/server/bins/auth/src/config.rs"

@@ -33,7 +33,8 @@ for command in COMMANDS:
     entry = dict(listener='gateway', method='*', path='/carddav/', family='F17',
                  command=command, handler_sources=[
                      'server/bins/gateway/src/carddav.rs',
-                     *['server/bins/gateway/src/carddav/' + name + '.rs'
+                     'server/crates/domains/calendar/src/http/carddav/mod.rs',
+                     *['server/crates/domains/calendar/src/http/carddav/' + name + '.rs'
                        for name in ['xml', 'report', 'write', 'gal']],
                      'server/crates/domains/calendar/src/carddav.rs'], cases=[],
                  mutant=dict(name='status', **selector('status_mutant_' + command.replace('-', '_'))))

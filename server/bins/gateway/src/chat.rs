@@ -665,32 +665,7 @@ struct MutationBody {
     classification: String,
     worm_mode: String,
 }
-pub(crate) struct Fields(pub(crate) Vec<(String, Box<serde_json::value::RawValue>)>);
-impl<'de> Deserialize<'de> for Fields {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Object;
-        impl<'de> serde::de::Visitor<'de> for Object {
-            type Value = Fields;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an object or null")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Fields, E> {
-                Ok(Fields(Vec::new()))
-            }
-            fn visit_map<M: serde::de::MapAccess<'de>>(
-                self,
-                mut map: M,
-            ) -> Result<Fields, M::Error> {
-                let mut fields = Vec::new();
-                while let Some(k) = map.next_key::<String>()? {
-                    fields.push((k, map.next_value()?));
-                }
-                Ok(Fields(fields))
-            }
-        }
-        d.deserialize_any(Object)
-    }
-}
+pub(crate) use setjoin_http_wire::input::Fields;
 fn decode_mutation(action: &str, bytes: &[u8]) -> Result<MutationBody, ()> {
     let text = go_json_text(bytes);
     let mut decoder = serde_json::Deserializer::from_str(&text);

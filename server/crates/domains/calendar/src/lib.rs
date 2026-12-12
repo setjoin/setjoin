@@ -7,10 +7,15 @@
 //! (`booking_*`, `calendar_free_busy_multi`); this crate only calls them the way
 //! frozen Go does and returns their JSON text unchanged.
 #![forbid(unsafe_code)]
+pub mod booking_mail;
 pub mod carddav;
 pub mod contacts;
 pub mod dav;
+pub mod http;
+mod ical_wire;
+pub mod imip;
 pub mod sql;
+pub mod worker;
 pub use sql::SQL_CONTRACTS;
 
 use setjoin_authz::principals::{CalendarCapability, TxFactory, UserPrincipal};

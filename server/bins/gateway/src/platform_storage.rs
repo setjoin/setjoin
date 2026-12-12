@@ -1,42 +1,284 @@
-//! Process storage adapters for F08 (#459). Database contracts live in setjoin-platform.
-use crate::recovery_worker::S3Store;
+//! Thin gateway adapter for F08 storage runtime (#459) over `setjoin_platform::storage_runtime`.
+use crate::recovery_worker::{ObjectStore as _, S3Store};
 use futures_util::TryStreamExt;
-use serde_json::{json, Value};
-use std::{sync::Arc, time::Duration};
+use serde_json::Value;
+use setjoin_pg::WorkerPool;
+pub use setjoin_platform::storage_runtime::{
+    BoxFuture, MigrationConfig, MigrationSource, MigrationVisitor, ObjectMetadata, ObjectPage,
+    RefcountDrift, StorageFailure as Failure, StorageObjectStore, StorageRuntime,
+    StorageRuntimeStore,
+};
+use std::{collections::BTreeSet, path::Path, sync::Arc};
+use tokio_util::sync::CancellationToken;
 
-pub struct Runtime {
-    store: Arc<S3Store>,
-    master: String,
-    http: reqwest::Client,
-    pool: Option<setjoin_pg::WorkerPool>,
-    migration: MigrationConfig,
-    state: std::sync::Mutex<State>,
-    changed: tokio::sync::Notify,
-    stopping: tokio_util::sync::CancellationToken,
-}
+struct GatewayStorageObjectStore(Arc<S3Store>);
 
-impl Runtime {
-    pub fn new(store: Arc<S3Store>, master: String) -> Result<Self, String> {
-        let migration = MigrationConfig {
-            bucket: store.bucket_name(),
-            ..MigrationConfig::default()
-        };
-        setjoin_tls::install_default_provider();
-        Ok(Self {
-            store,
-            migration,
-            master,
-            pool: None,
-            state: std::sync::Mutex::new(State::default()),
-            changed: tokio::sync::Notify::new(),
-            stopping: tokio_util::sync::CancellationToken::new(),
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(30))
-                .build()
-                .map_err(|e| e.to_string())?,
+impl StorageObjectStore for GatewayStorageObjectStore {
+    fn bucket_name(&self) -> String {
+        self.0.bucket_name()
+    }
+
+    fn bucket_count(&self) -> BoxFuture<'_, usize> {
+        Box::pin(async move {
+            match self.0.bucket().await {
+                Ok(bucket) => match bucket.credentials().await {
+                    Ok(credentials) => {
+                        setjoin_tls::install_default_provider();
+                        s3::Bucket::list_buckets(bucket.region(), credentials)
+                            .await
+                            .map(|b| b.buckets.bucket.len())
+                            .unwrap_or(0)
+                    }
+                    Err(_) => 0,
+                },
+                Err(_) => 0,
+            }
         })
     }
 
+    fn stage_reactivation<'a>(
+        &'a self,
+        sha: &'a str,
+        operation: [u8; 16],
+    ) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let key = format!(
+                "{}{}",
+                crate::blob_retention::BLOB_STAGING_PREFIX,
+                setjoin_backup::hex(&operation)
+            );
+            self.0.promote(sha, &key).await?;
+            Ok(key)
+        })
+    }
+    fn delete_staging<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.0
+                .delete_blob_checked(key, crate::blob_gc::DEFAULT_S3_HTTP_TIMEOUT)
+                .await
+                .map(|_| ())
+        })
+    }
+
+    fn head_object<'a>(&'a self, sha: &'a str) -> BoxFuture<'a, Result<ObjectMetadata, String>> {
+        Box::pin(async move {
+            let bucket = self.0.bucket().await?;
+            let (head, code) = bucket.head_object(sha).await.map_err(|e| e.to_string())?;
+            Ok(ObjectMetadata {
+                content_length: head.content_length,
+                content_type: head.content_type,
+                code,
+            })
+        })
+    }
+
+    fn list_page(
+        &self,
+        continuation_token: Option<String>,
+    ) -> BoxFuture<'_, Result<ObjectPage, String>> {
+        Box::pin(async move {
+            let bucket = self.0.bucket().await?;
+            let (page, code) = bucket
+                .list_page(String::new(), None, continuation_token, None, Some(1000))
+                .await
+                .map_err(|e| e.to_string())?;
+            let items = page
+                .contents
+                .into_iter()
+                .map(|obj| (obj.key, obj.size as i64))
+                .collect();
+            let next = page.next_continuation_token.filter(|_| page.is_truncated);
+            Ok(ObjectPage {
+                contents: items,
+                next_token: next,
+                code,
+            })
+        })
+    }
+}
+
+impl MigrationSource for GatewayStorageObjectStore {
+    fn download_source_to_file<'a>(
+        &'a self,
+        key: &'a str,
+        minio_ref: &'a str,
+        dest: &'a Path,
+        expected: u64,
+        stop: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<(u64, String), String>> {
+        Box::pin(async move {
+            use s3::request::Request as _;
+            use sha2::{Digest, Sha256};
+            use tokio::io::AsyncWriteExt;
+            let bucket = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Err("migration stopped".into()),
+                bucket = self.0.bucket() => bucket?,
+            };
+            let preferred = setjoin_backup::worker::resolve_primary_source_key(key, minio_ref);
+            let fallback = if preferred == key {
+                format!("blobs/{key}")
+            } else {
+                key.to_owned()
+            };
+            let mut response = {
+                let request = s3::request::tokio_backend::ReqwestRequest::new(
+                    &bucket,
+                    &preferred,
+                    s3::command::Command::GetObject,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                let first = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Err("migration stopped".into()),
+                    response = request.response() => response.map_err(|e| e.to_string())?,
+                };
+                if first.status().as_u16() == 404 {
+                    let alt_req = s3::request::tokio_backend::ReqwestRequest::new(
+                        &bucket,
+                        &fallback,
+                        s3::command::Command::GetObject,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => return Err("migration stopped".into()),
+                        response = alt_req.response() => response.map_err(|e| e.to_string())?,
+                    }
+                } else {
+                    first
+                }
+            };
+            if response.status().as_u16() != 200 {
+                return Err(format!("source HTTP {}", response.status()));
+            }
+            let modified = response
+                .headers()
+                .get("last-modified")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if ![
+                "%a, %-d %b %Y %H:%M:%S GMT",
+                "%a, %e %b %Y %H:%M:%S GMT",
+                "%a, %e %b %y %H:%M:%S GMT",
+            ]
+            .iter()
+            .any(|f| jiff::civil::DateTime::strptime(f, modified).is_ok())
+            {
+                return Err("invalid source Last-Modified".into());
+            }
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(dest)
+                .await
+                .map_err(|e| e.to_string())?;
+            let (mut hash, mut count) = (Sha256::new(), 0u64);
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Err("migration stopped".into()),
+                    next = response.chunk() => next.map_err(|e| e.to_string())?,
+                };
+                let Some(bytes) = next else { break };
+                if bytes.len() as u64 > expected - count {
+                    return Err("source exceeds catalog length".into());
+                }
+                hash.update(&bytes);
+                count += bytes.len() as u64;
+                file.write_all(&bytes).await.map_err(|e| e.to_string())?;
+            }
+            file.sync_all().await.map_err(|e| e.to_string())?;
+            drop(file);
+            Ok((count, format!("{:x}", hash.finalize())))
+        })
+    }
+}
+
+struct GatewayStorageRuntimeStore(WorkerPool);
+
+impl StorageRuntimeStore for GatewayStorageRuntimeStore {
+    fn scan_keys(&self) -> BoxFuture<'_, Result<BTreeSet<String>, String>> {
+        Box::pin(scan_keys(&self.0))
+    }
+    fn scan_drift(&self) -> BoxFuture<'_, Result<Vec<RefcountDrift>, String>> {
+        Box::pin(scan_drift(&self.0))
+    }
+    fn scan_failed(&self, id: i64) -> BoxFuture<'_, ()> {
+        Box::pin(scan_failed(&self.0, id))
+    }
+    fn scan_progress<'a>(
+        &'a self,
+        id: i64,
+        counts: [i64; 4],
+        details: &'a [Value],
+        complete: bool,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(scan_progress(&self.0, id, counts, details, complete))
+    }
+    fn migration_rows<'a>(
+        &'a self,
+        stop: &'a CancellationToken,
+        visitor: &'a mut dyn MigrationVisitor,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let pool = &self.0;
+            let mut tx = pool
+                .begin_repeatable_read_only()
+                .await
+                .map_err(|e| e.message)?;
+            let mut rows = tx.query_stream(
+            "SELECT sha256,size_bytes,minio_ref FROM public.blob_live_catalog() ORDER BY sha256",
+            &[],
+        ).await.map_err(|e| e.message)?;
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Err("migration stopped".into()),
+                    row = rows.try_next() => row.map_err(|e| e.message)?,
+                };
+                let Some(row) = next else { break };
+                let sha: String = row.try_get(0).map_err(|e| e.to_string())?;
+                let size: i64 = row.try_get(1).map_err(|e| e.to_string())?;
+                let minio_ref: String = row.try_get(2).map_err(|e| e.to_string())?;
+                visitor.visit(sha, size, minio_ref).await?;
+            }
+            if stop.is_cancelled() {
+                return Err("migration stopped".into());
+            }
+            drop(rows);
+            tx.commit().await.map_err(|e| e.message)
+        })
+    }
+    fn migration_status_write<'a>(
+        &'a self,
+        id: i64,
+        status: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(migration_status_write(&self.0, id, status))
+    }
+    fn migration_progress<'a>(
+        &'a self,
+        id: i64,
+        migrated: i64,
+        total: i64,
+        last_key: Option<&'a str>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(migration_progress(&self.0, id, migrated, total, last_key))
+    }
+    fn migration_orphans(&self) -> BoxFuture<'_, Result<Vec<(i64, String)>, String>> {
+        Box::pin(migration_orphans(&self.0))
+    }
+}
+
+pub struct Runtime(StorageRuntime);
+
+impl Runtime {
+    pub fn new(store: Arc<S3Store>, master: String) -> Result<Self, String> {
+        StorageRuntime::new(Arc::new(GatewayStorageObjectStore(store)), master).map(Self)
+    }
     /// The master URL uses the shared S3 scheme and host, replacing an explicit port.
     pub fn from_env() -> Result<Self, String> {
         let store = Arc::new(S3Store::from_env()?);
@@ -66,842 +308,24 @@ impl Runtime {
         )
     }
 
-    async fn seaweed(&self, path: &str) -> Result<Value, String> {
-        // Go intentionally ignores the HTTP status if the response is valid JSON.
-        let response = self
-            .http
-            .get(format!("{}{path}", self.master))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        let value: Value = response.json().await.map_err(|e| e.to_string())?;
-        if !value.is_object() && !value.is_null() {
-            return Err("invalid storage master document".into());
-        }
-        Ok(value)
-    }
-
-    pub async fn status(&self) -> Result<String, String> {
-        let cluster = self.seaweed("/cluster/status").await?;
-        let directory = self.seaweed("/dir/status").await.unwrap_or(Value::Null);
-        let mut topology = Vec::new();
-        let mut volumes = Vec::new();
-        fn push_datacenters(dcs: &[Value], topology: &mut Vec<Value>, volumes: &mut Vec<Value>) {
-            for dc in dcs.iter().filter(|d| d.is_object()) {
-                let dc_name = dc["Id"].as_str().unwrap_or("");
-                let mut racks = Vec::new();
-                if let Some(rack_list) = dc["Racks"].as_array() {
-                    for rack in rack_list.iter().filter(|r| r.is_object()) {
-                        let rack_name = rack["Id"].as_str().unwrap_or("");
-                        let nodes = rack["DataNodes"].as_array();
-                        racks.push(json!({"name": rack_name, "nodes": nodes.map_or(0, Vec::len)}));
-                        for node in nodes.into_iter().flatten().filter(|n| n.is_object()) {
-                            let vol_count = node["Volumes"]
-                                .as_array()
-                                .map(|a| a.len() as u64)
-                                .or_else(|| node["Volumes"].as_u64())
-                                .unwrap_or(0);
-                            volumes.push(json!({"url": node["Url"], "volumes": vol_count, "free": node["Free"], "max": node["Max"]}));
-                        }
-                    }
-                }
-                topology.push(json!({"name": dc_name, "racks": racks}));
-            }
-        }
-        // #321: project modern SeaweedFS DataCenters topology arrays as well as legacy map topology.
-        if let Some(dcs) = directory["Topology"]["DataCenters"].as_array() {
-            push_datacenters(dcs, &mut topology, &mut volumes);
-        } else if let Some(centers) = directory["Topology"].as_object() {
-            for (name, center) in centers {
-                if let Some(dcs) = center["DataCenters"].as_array() {
-                    push_datacenters(dcs, &mut topology, &mut volumes);
-                    continue;
-                }
-                let mut racks = Vec::new();
-                if let Some(rack_map) = center.as_object() {
-                    for (rack_name, rack) in rack_map {
-                        let Some(nodes) = rack["DataNodes"].as_array() else {
-                            continue;
-                        };
-                        racks.push(json!({"name":rack_name,"nodes":nodes.len()}));
-                        for node in nodes.iter().filter(|n| n.is_object()) {
-                            volumes.push(json!({"url":node["Url"],"volumes":node["Volumes"].as_array().map_or(0, Vec::len),"free":node["Free"],"max":node["Max"]}));
-                        }
-                    }
-                }
-                topology.push(json!({"name":name,"racks":racks}));
-            }
-        }
-        let buckets = match self.store.bucket().await {
-            Ok(bucket) => match bucket.credentials().await {
-                Ok(credentials) => {
-                    setjoin_tls::install_default_provider();
-                    s3::Bucket::list_buckets(bucket.region(), credentials)
-                        .await
-                        .map(|b| b.buckets.bucket.len())
-                        .unwrap_or(0)
-                }
-                Err(_) => 0,
-            },
-            Err(_) => 0,
-        };
-        let response = json!({
-            "mode":"distributed", "version":directory["Version"].as_str().unwrap_or(""),
-            "isLeader":cluster["IsLeader"].as_bool().unwrap_or(false),
-            "leader":cluster["Leader"].as_str().unwrap_or(""),
-            "buckets":{"count":buckets},
-            "topology": if topology.is_empty() {Value::Null} else {json!(topology)},
-            "volumes": if volumes.is_empty() {Value::Null} else {json!(volumes)},
-        });
-        Ok(format!("{}\n", setjoin_platform::config::go_any(&response)))
-    }
-}
-
-pub enum Failure {
-    Problem(u16, String),
-    Unknown(setjoin_contracts::ids::OperationId),
-}
-
-impl Runtime {
-    pub async fn reconcile(
-        &self,
-        factory: &setjoin_authz::principals::TxFactory,
-        user: &setjoin_authz::principals::UserPrincipal,
-        admin: &setjoin_authz::principals::AdminPermissionProof,
-        id: i64,
-        operation: [u8; 16],
-    ) -> Result<String, Failure> {
-        use setjoin_pg::CommandOutcome;
-        use setjoin_platform::storage;
-        let Some((status, raw)) = storage::reconcile_details(factory, admin, id)
-            .await
-            .map_err(|_| Failure::Problem(500, "database error".into()))?
-        else {
-            return Err(Failure::Problem(404, "scan not found".into()));
-        };
-        if status != "completed" {
-            return Err(Failure::Problem(
-                409,
-                "scan must be completed before reconcile".into(),
-            ));
-        }
-        let details = raw
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .filter(|v| {
-                v.is_null()
-                    || v.as_array()
-                        .is_some_and(|xs| xs.iter().all(|x| x.is_object() || x.is_null()))
-            })
-            .ok_or_else(|| Failure::Problem(500, "invalid scan details".into()))?;
-        let mut reimported = 0;
-        for detail in details.as_array().into_iter().flatten() {
-            if detail["issue"].as_str() != Some("orphaned") {
-                continue;
-            }
-            let Some(sha) = detail["sha256"].as_str().filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            // Serialize with Mark-and-Sweep GC (#550/#551) BEFORE probing S3: stage a
-            // copy under tmp/blob-upload/* FIRST, then call blob_gc_reactivate_v2() so
-            // purging_at is cleared ONLY in the same transaction that durably enqueues
-            // blob.promote_verify. Clean up staging permanently if was_purging == false.
-            let mut already_present = false;
-            if crate::blob_gc::is_bare_sha256(sha) {
-                use crate::recovery_worker::ObjectStore as _;
-                let Some(op) = crate::jmap::random() else {
-                    continue;
-                };
-                let staging_key = format!(
-                    "{}{}",
-                    crate::blob_retention::BLOB_STAGING_PREFIX,
-                    crate::jmap::reply::hex(&op)
-                );
-                if self.store.promote(sha, &staging_key).await.is_err() {
-                    continue;
-                }
-                let Ok(raw) =
-                    storage::reactivate_blob_v2(factory, user, op, sha, Some(staging_key.as_str()))
-                        .await
-                else {
-                    // Leave staging_key intact on an ambiguous DB error so a committed
-                    // blob.promote_verify keeps its bytes; 24h sweep reaps if uncommitted.
-                    continue;
-                };
-                let parsed = serde_json::from_str::<Value>(&raw).ok();
-                already_present = parsed
-                    .as_ref()
-                    .and_then(|v| v.get("reactivated").and_then(Value::as_bool))
-                    .unwrap_or(false);
-                let was_purging = parsed
-                    .as_ref()
-                    .and_then(|v| v.get("was_purging").and_then(Value::as_bool))
-                    .unwrap_or(false);
-                if !was_purging {
-                    let _ = self
-                        .store
-                        .delete_blob_checked(&staging_key, crate::blob_gc::DEFAULT_S3_HTTP_TIMEOUT)
-                        .await;
-                }
-            }
-            // #321: if the blob already existed in `blobs` (conflict/no-op), do not count it as reimported.
-            if already_present {
-                continue;
-            }
-            let Ok(bucket) = self.store.bucket().await else {
-                continue;
-            };
-            let Ok((head, code)) = bucket.head_object(sha).await else {
-                continue;
-            };
-            if code != 200 {
-                continue;
-            }
-            let content_type = head
-                .content_type
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("application/octet-stream");
-            let Some(blob_operation) = crate::jmap::random() else {
-                return Err(Failure::Problem(503, "service unavailable".into()));
-            };
-            match storage::reimport_blob(
-                factory,
-                user,
-                admin,
-                blob_operation,
-                sha,
-                &format!("{}/{sha}", bucket.name()),
-                head.content_length.unwrap_or(0),
-                content_type,
-            )
-            .await
-            {
-                CommandOutcome::Committed(()) => reimported += 1,
-                CommandOutcome::RolledBack(_) => {}
-                CommandOutcome::Unknown { operation } => return Err(Failure::Unknown(operation)),
-            }
-        }
-        if let CommandOutcome::Unknown { operation } =
-            storage::reconcile_count(factory, user, admin, operation, id, reimported).await
-        {
-            return Err(Failure::Unknown(operation));
-        }
-        Ok(format!("{{\"reimported\":{reimported}}}\n"))
-    }
-}
-
-#[derive(Default)]
-struct State {
-    closing: bool,
-    pending: usize,
-    runs: std::collections::HashMap<(&'static str, i64), Run>,
-}
-#[derive(Clone)]
-struct Run {
-    stop: tokio_util::sync::CancellationToken,
-    cancel_requested: Arc<std::sync::atomic::AtomicBool>,
-    done: tokio::sync::watch::Receiver<Option<&'static str>>,
-}
-struct Admission(Arc<Runtime>);
-impl Drop for Admission {
-    fn drop(&mut self) {
-        self.0.state.lock().expect("storage registry").pending -= 1;
-        self.0.changed.notify_waiters();
-    }
-}
-struct Completion {
-    runtime: Arc<Runtime>,
-    key: (&'static str, i64),
-    outcome: &'static str,
-    done: tokio::sync::watch::Sender<Option<&'static str>>,
-}
-impl Drop for Completion {
-    fn drop(&mut self) {
-        self.runtime
-            .state
-            .lock()
-            .expect("storage registry")
-            .runs
-            .remove(&self.key);
-        self.done.send_replace(Some(self.outcome));
-        self.runtime.changed.notify_waiters();
-    }
-}
-impl Runtime {
-    pub fn with_database(mut self, pool: setjoin_pg::WorkerPool) -> Self {
-        self.pool = Some(pool);
-        self
-    }
-    fn admit(self: &Arc<Self>) -> Result<Admission, Failure> {
-        let mut state = self.state.lock().expect("storage registry");
-        if state.closing {
-            return Err(Failure::Problem(
-                503,
-                "migration admission is closed — service shutdown in progress".into(),
-            ));
-        }
-        state.pending += 1;
-        Ok(Admission(self.clone()))
-    }
-    fn register(
-        self: &Arc<Self>,
-        kind: &'static str,
-        id: i64,
-    ) -> (
-        tokio_util::sync::CancellationToken,
-        Arc<std::sync::atomic::AtomicBool>,
-        Completion,
-    ) {
-        let stop = self.stopping.child_token();
-        let (done, rx) = tokio::sync::watch::channel(None);
-        let cancel_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.state.lock().expect("storage registry").runs.insert(
-            (kind, id),
-            Run {
-                stop: stop.clone(),
-                cancel_requested: cancel_requested.clone(),
-                done: rx,
-            },
-        );
-        (
-            stop,
-            cancel_requested,
-            Completion {
-                runtime: self.clone(),
-                key: (kind, id),
-                outcome: "failed",
-                done,
-            },
+    pub fn with_database(self, pool: WorkerPool) -> Self {
+        Self(
+            self.0
+                .with_database(Arc::new(GatewayStorageRuntimeStore(pool))),
         )
     }
-    /// Closing is visible before pending admissions are joined. Dependencies remain live
-    /// after a drain timeout: only observed task exits release execution ownership.
-    pub async fn shutdown(&self) {
-        self.state.lock().expect("storage registry").closing = true;
-        self.stopping.cancel();
-        if tokio::time::timeout(Duration::from_secs(20), self.drained())
-            .await
-            .is_err()
-        {
-            eprintln!("storage migration drain expired; execution ownership retained; waiting for live tasks");
-            self.drained().await;
-        }
+    pub fn with_migration_config(self, config: MigrationConfig) -> Self {
+        Self(self.0.with_migration_config(config))
     }
-    async fn drained(&self) {
-        loop {
-            let changed = self.changed.notified();
-            {
-                let state = self.state.lock().expect("storage registry");
-                if state.pending == 0 && state.runs.is_empty() {
-                    return;
-                }
-            }
-            changed.await;
-        }
-    }
-    pub async fn start_scan(
-        self: &Arc<Self>,
-        factory: &setjoin_authz::principals::TxFactory,
-        user: &setjoin_authz::principals::UserPrincipal,
-        admin: &setjoin_authz::principals::AdminPermissionProof,
-        operation: [u8; 16],
-    ) -> Result<String, Failure> {
-        let _admission = self.admit()?;
-        let pool = self
-            .pool
-            .clone()
-            .ok_or_else(|| Failure::Problem(500, "database error".into()))?;
-        let id = match setjoin_platform::storage::begin_scan(factory, user, admin, operation).await
-        {
-            setjoin_pg::CommandOutcome::Committed(id) => id,
-            setjoin_pg::CommandOutcome::RolledBack(_) => {
-                return Err(Failure::Problem(500, "database error".into()))
-            }
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                return Err(Failure::Unknown(operation))
-            }
-        };
-        let (stop, _cancel_requested, mut completion) = self.register("scan", id);
-        let runtime = self.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _=stop.cancelled()=>{},
-                result=tokio::time::timeout(Duration::from_secs(2*60*60),runtime.scan(&pool,id))=>{
-                    if matches!(result, Ok(true)) { completion.outcome="completed"; }
-                }
-            }
-            drop(completion);
-        });
-        Ok(format!("{{\"id\":{id}}}\n"))
-    }
-    async fn scan(&self, pool: &setjoin_pg::WorkerPool, id: i64) -> bool {
-        let Ok(mut keys) = scan_keys(pool).await else {
-            scan_failed(pool, id).await;
-            return false;
-        };
-        let mut counts = [0i64; 4];
-        let mut details = vec![];
-        // #321: bucket/listing failures must fail the scan instead of completing with false missing counts.
-        let Ok(bucket) = self.store.bucket().await else {
-            scan_failed(pool, id).await;
-            return false;
-        };
-        let mut token = None;
-        loop {
-            let Ok((page, code)) = bucket
-                .list_page(String::new(), None, token, None, Some(1000))
-                .await
-            else {
-                scan_failed(pool, id).await;
-                return false;
-            };
-            if code != 200 {
-                scan_failed(pool, id).await;
-                return false;
-            }
-            for object in page.contents {
-                counts[0] += 1;
-                if !keys.remove(&object.key) {
-                    counts[1] += 1;
-                    details
-                        .push(json!({"sha256":object.key,"issue":"orphaned","size":object.size}));
-                }
-                if counts[0] % 1000 == 0 {
-                    scan_progress(pool, id, counts, &details, false).await;
-                    details.clear();
-                }
-            }
-            token = page.next_continuation_token.filter(|_| page.is_truncated);
-            if token.is_none() {
-                break;
-            }
-        }
-        for sha in keys {
-            counts[2] += 1;
-            details.push(json!({"sha256":sha,"issue":"missing"}));
-        }
-        let Ok(rows) = scan_drift(pool).await else {
-            scan_failed(pool, id).await;
-            return false;
-        };
-        for (sha, expected, actual) in rows {
-            counts[3] += 1;
-            details.push(json!({"sha256":sha,"issue":"refcount_drift","refCountExpected":expected,"refCountActual":actual}));
-        }
-        scan_progress(pool, id, counts, &details, true).await;
-        true
+    pub fn as_domain(&self) -> &StorageRuntime {
+        &self.0
     }
 }
 
-#[derive(Clone, Default)]
-pub struct MigrationConfig {
-    pub provider: String,
-    pub endpoint: String,
-    pub access: String,
-    pub secret: String,
-    pub bucket: String,
-}
-impl Runtime {
-    pub fn with_migration_config(mut self, config: MigrationConfig) -> Self {
-        self.migration = config;
-        self
-    }
-    /// Go has no production exclusivity attestation. Recovery therefore observes
-    /// orphan rows and cannot authorize reclaiming another process's live job.
-    pub async fn recover(&self) {
-        let Some(pool) = &self.pool else { return };
-        let observed = migration_orphans(pool).await;
-        match observed {
-            Ok(rows) => {
-                for (id, status) in rows {
-                    eprintln!("storage migration {id} remains {status}; exclusive execution ownership not proven; reclaim deferred");
-                }
-            }
-            Err(error) => eprintln!("storage migration startup recovery failed: {error}"),
-        }
-    }
-    pub async fn start_migration(
-        self: &Arc<Self>,
-        factory: &setjoin_authz::principals::TxFactory,
-        user: &setjoin_authz::principals::UserPrincipal,
-        admin: &setjoin_authz::principals::AdminPermissionProof,
-        operation: [u8; 16],
-        requested: &str,
-    ) -> Result<String, Failure> {
-        let target = if requested.is_empty() {
-            &self.migration.provider
-        } else {
-            requested
-        };
-        if target.is_empty() || target == "s3" {
-            return Err(Failure::Problem(
-                400,
-                "target provider required and must differ from current".into(),
-            ));
-        }
-        if !matches!(target, "posix" | "backup_s3" | "oss") {
-            return Err(Failure::Problem(
-                500,
-                format!(
-                    "failed to create target driver: storage: unknown provider {}",
-                    setjoin_contracts::go_quote::quote(target.as_bytes())
-                ),
-            ));
-        }
-        let config = &self.migration;
-        let target_store = setjoin_backup::store::Store::driver(
-            target,
-            &config.endpoint,
-            "us-east-1",
-            &config.bucket,
-            &config.access,
-            &config.secret,
-        )
-        .map_err(|e| Failure::Problem(500, format!("failed to create target driver: {e}")))?;
-        let target_store = if target == "backup_s3" {
-            target_store.with_aws_operation_query()
-        } else if target == "oss" {
-            target_store.with_signing_region(String::new())
-        } else {
-            target_store
-        };
-        // #321: read source blobs with the primary store's own credentials, not the target's STORAGE_* credentials.
-        let source = self.store.clone();
-        let _admission = self.admit()?;
-        let pool = self
-            .pool
-            .clone()
-            .ok_or_else(|| Failure::Problem(500, "database error".into()))?;
-        let local = target == "posix";
-        let provider = if target == "backup_s3" { "s3" } else { target };
-        let id = match setjoin_platform::storage::begin_migration(
-            factory, user, admin, operation, provider,
-        )
-        .await
-        {
-            setjoin_pg::CommandOutcome::Committed(id) => id,
-            setjoin_pg::CommandOutcome::RolledBack(_) => {
-                return Err(Failure::Problem(
-                    500,
-                    "failed to start migration: migration: record start: database error".into(),
-                ))
-            }
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                return Err(Failure::Unknown(operation))
-            }
-        };
-        let (stop, cancel_requested, mut completion) = self.register("migration", id);
-        let runtime = self.clone();
-        tokio::spawn(async move {
-            completion.outcome = runtime
-                .migrate(
-                    &pool,
-                    id,
-                    source,
-                    target_store,
-                    stop,
-                    cancel_requested,
-                    local,
-                )
-                .await;
-            drop(completion);
-        });
-        Ok(format!("{{\"id\":{id},\"status\":\"started\"}}\n"))
-    }
-    #[allow(clippy::too_many_arguments)]
-    async fn migrate(
-        &self,
-        pool: &setjoin_pg::WorkerPool,
-        id: i64,
-        source: Arc<S3Store>,
-        target: setjoin_backup::store::Store,
-        stop: tokio_util::sync::CancellationToken,
-        cancel_requested: Arc<std::sync::atomic::AtomicBool>,
-        local: bool,
-    ) -> &'static str {
-        let _ = Self::set_migration_status(pool, id, "backfill").await;
-        // A dropped filesystem future can leave Tokio blocking work copying after
-        // the run "exited". Join it; only cooperative network I/O may be interrupted.
-        let result = self
-            .backfill(pool, id, &source, &target, &stop, local)
-            .await;
-        let status = if stop.is_cancelled() {
-            if cancel_requested.load(std::sync::atomic::Ordering::SeqCst) {
-                "cancelled"
-            } else {
-                "failed"
-            }
-        } else if result.is_ok_and(|failed| failed == 0) {
-            "cutover"
-        } else {
-            "failed"
-        };
-        // #321: never acknowledge a terminal outcome (e.g. cancelled) when persistence failed.
-        if !Self::set_migration_status(pool, id, status).await {
-            return "persist_failed";
-        }
-        status
-    }
-    async fn set_migration_status(pool: &setjoin_pg::WorkerPool, id: i64, status: &str) -> bool {
-        let result = tokio::time::timeout(
-            Duration::from_secs(10),
-            migration_status_write(pool, id, status),
-        )
-        .await;
-        match result {
-            Ok(Ok(())) => true,
-            result => {
-                eprintln!("storage migration {id} intended {status}; persistence failed {result:?}; reconcile row manually");
-                false
-            }
-        }
-    }
-    #[allow(clippy::too_many_arguments)]
-    async fn backfill(
-        &self,
-        pool: &setjoin_pg::WorkerPool,
-        id: i64,
-        source: &S3Store,
-        target: &setjoin_backup::store::Store,
-        stop: &tokio_util::sync::CancellationToken,
-        local: bool,
-    ) -> Result<usize, String> {
-        let mut tx = pool
-            .begin_repeatable_read_only()
-            .await
-            .map_err(|e| e.message)?;
-        let mut rows = tx.query_stream(
-            "SELECT sha256,size_bytes,minio_ref FROM public.blob_live_catalog() ORDER BY sha256",
-            &[],
-        ).await.map_err(|e| e.message)?;
-        let (mut total, mut migrated, mut failed) = (0i64, 0i64, 0usize);
-        loop {
-            let next = tokio::select! {
-                biased;
-                _ = stop.cancelled() => return Err("migration stopped".into()),
-                row = rows.try_next() => row.map_err(|e| e.message)?,
-            };
-            let Some(row) = next else { break };
-            let sha: String = row.try_get(0).map_err(|e| e.to_string())?;
-            let size: i64 = row.try_get(1).map_err(|e| e.to_string())?;
-            let minio_ref: String = row.try_get(2).map_err(|e| e.to_string())?;
-            total += 1;
-            // Go verifies a target by GET/read-back, never by existence alone.
-            if Self::verify_cooperatively(target, &sha, size, stop, local).await? {
-                migrated += 1;
-                continue;
-            }
-            if stop.is_cancelled() {
-                return Err("migration stopped".into());
-            }
-            match Self::copy_blob(source, target, &sha, &minio_ref, size, stop, local).await {
-                Ok(()) => {
-                    migrated += 1;
-                    if migrated % 1000 == 0 && !stop.is_cancelled() {
-                        migration_progress(pool, id, migrated, total, Some(&sha)).await;
-                    }
-                }
-                Err(error) => {
-                    if stop.is_cancelled() {
-                        return Err(error);
-                    }
-                    failed += 1;
-                    eprintln!("storage migration {id} unreconciled object {sha}: {error}");
-                }
-            }
-        }
-        if stop.is_cancelled() {
-            return Err("migration stopped".into());
-        }
-        drop(rows);
-        tx.commit().await.map_err(|e| e.message)?;
-        // #321: record total_blobs as all catalog blobs seen, not only successful copies.
-        migration_progress(pool, id, migrated, total, None).await;
-        Ok(failed)
-    }
-    async fn verified(target: &setjoin_backup::store::Store, key: &str, size: i64) -> bool {
-        target.body_digest(key).await.is_ok_and(|(hash, count)| {
-            count as i128 == size as i128 && hash.eq_ignore_ascii_case(key)
-        })
-    }
-    async fn verify_cooperatively(
-        target: &setjoin_backup::store::Store,
-        key: &str,
-        size: i64,
-        stop: &tokio_util::sync::CancellationToken,
-        local: bool,
-    ) -> Result<bool, String> {
-        if local {
-            return Ok(Self::verified(target, key, size).await);
-        }
-        tokio::select! {biased;_=stop.cancelled()=>Err("migration stopped".into()),verified=Self::verified(target,key,size)=>Ok(verified)}
-    }
-    async fn copy_blob(
-        source: &S3Store,
-        target: &setjoin_backup::store::Store,
-        key: &str,
-        minio_ref: &str,
-        size: i64,
-        stop: &tokio_util::sync::CancellationToken,
-        local: bool,
-    ) -> Result<(), String> {
-        use s3::request::Request as _;
-        use sha2::{Digest, Sha256};
-        use tokio::io::AsyncWriteExt;
-        let prefix =
-            std::env::var("GOFREE_RESOURCE_PREFIX").unwrap_or_else(|_| "setjoin-storage".into());
-        let temp = setjoin_backup::TempFile::new(&format!("{prefix}-migration-"), ".blob")?;
-        let bucket = tokio::select! {biased;_=stop.cancelled()=>return Err("migration stopped".into()),bucket=source.bucket()=>bucket?};
-        let preferred = setjoin_backup::worker::resolve_primary_source_key(key, minio_ref);
-        let fallback = if preferred == key {
-            format!("blobs/{key}")
-        } else {
-            key.to_owned()
-        };
-        let mut response = {
-            let request = s3::request::tokio_backend::ReqwestRequest::new(
-                &bucket,
-                &preferred,
-                s3::command::Command::GetObject,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            let first = tokio::select! {biased;_=stop.cancelled()=>return Err("migration stopped".into()),response=request.response()=>response.map_err(|e|e.to_string())?};
-            if first.status().as_u16() == 404 {
-                let alt_req = s3::request::tokio_backend::ReqwestRequest::new(
-                    &bucket,
-                    &fallback,
-                    s3::command::Command::GetObject,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-                tokio::select! {biased;_=stop.cancelled()=>return Err("migration stopped".into()),response=alt_req.response()=>response.map_err(|e|e.to_string())?}
-            } else {
-                first
-            }
-        };
-        if response.status().as_u16() != 200 {
-            return Err(format!("source HTTP {}", response.status()));
-        }
-        let modified = response
-            .headers()
-            .get("last-modified")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if ![
-            "%a, %-d %b %Y %H:%M:%S GMT",
-            "%a, %e %b %Y %H:%M:%S GMT",
-            "%a, %e %b %y %H:%M:%S GMT",
-        ]
-        .iter()
-        .any(|f| jiff::civil::DateTime::strptime(f, modified).is_ok())
-        {
-            return Err("invalid source Last-Modified".into());
-        }
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&temp.path)
-            .await
-            .map_err(|e| e.to_string())?;
-        let (mut hash, mut count) = (Sha256::new(), 0u64);
-        loop {
-            let next = tokio::select! {biased;_=stop.cancelled()=>return Err("migration stopped".into()),next=response.chunk()=>next.map_err(|e|e.to_string())?};
-            let Some(bytes) = next else { break };
-            hash.update(&bytes);
-            count += bytes.len() as u64;
-            file.write_all(&bytes).await.map_err(|e| e.to_string())?;
-        }
-        file.sync_all().await.map_err(|e| e.to_string())?;
-        drop(file);
-        if stop.is_cancelled() {
-            return Err("migration stopped".into());
-        }
-        if local {
-            target.put_file(key, &temp.path).await?;
-        } else {
-            tokio::select! {biased;_=stop.cancelled()=>return Err("migration stopped".into()),result=target.put_file(key,&temp.path)=>result?};
-        }
-        let source_valid = count as i128 == size as i128
-            && format!("{:x}", hash.finalize()).eq_ignore_ascii_case(key);
-        let target_valid = if source_valid {
-            Self::verify_cooperatively(target, key, size, stop, local).await?
-        } else {
-            false
-        };
-        if !source_valid || !target_valid {
-            let deleted = if local {
-                target.delete(key).await
-            } else {
-                tokio::select! {biased;_=stop.cancelled()=>return Err("migration stopped".into()),result=target.delete(key)=>result}
-            };
-            if let Err(error) = deleted {
-                eprintln!("migration partial delete failed {key}: {error}");
-            }
-            return Err("copied object failed integrity verification".into());
-        }
-        Ok(())
-    }
-}
-
-impl Runtime {
-    pub async fn cancel_migration(
-        &self,
-        factory: &setjoin_authz::principals::TxFactory,
-        admin: &setjoin_authz::principals::AdminPermissionProof,
-        id: i64,
-    ) -> Result<String, Failure> {
-        let status = setjoin_platform::storage::migration_row_status(factory, admin, id)
-            .await
-            .ok_or_else(|| Failure::Problem(404, "migration not found".into()))?;
-        let quote = |s: &str| setjoin_contracts::go_quote::quote(s.as_bytes());
-        if !matches!(status.as_str(), "dual_write" | "backfill") {
-            return Err(Failure::Problem(
-                409,
-                format!(
-                    "migration: not in a cancellable state: migration {id} is {}",
-                    quote(&status)
-                ),
-            ));
-        }
-        let run = {
-            self.state
-                .lock()
-                .expect("storage registry")
-                .runs
-                .get(&("migration", id))
-                .cloned()
-        };
-        let Some(mut run) = run else {
-            return Err(Failure::Problem(409,format!("migration: no live run for this migration in this process: migration {id} (row status {})",quote(&status))));
-        };
-        run.cancel_requested
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        run.stop.cancel();
-        let outcome = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some(outcome) = *run.done.borrow() {
-                    return outcome;
-                }
-                if run.done.changed().await.is_err() {
-                    return "failed";
-                }
-            }
-        })
-        .await
-        .map_err(|_| {
-            Failure::Problem(
-                503,
-                "migration: cancel drain deadline expired — run goroutine still live".into(),
-            )
-        })?;
-        match outcome {
-            "cancelled"=>Ok("{\"status\":\"cancelled\"}\n".into()),
-            "persist_failed"=>Err(Failure::Problem(500,format!("migration: failed to persist terminal state for migration {id}"))),
-            "cutover"=>Err(Failure::Problem(409,format!("migration: not in a cancellable state: migration {id} rests at \"cutover\" — the run completed its backfill before the handshake could stop it"))),
-            other=>Err(Failure::Problem(409,format!("migration: not in a cancellable state: migration {id} stopped at {} — not the cancelled outcome",quote(other)))),
-        }
+impl std::ops::Deref for Runtime {
+    type Target = StorageRuntime;
+    fn deref(&self) -> &StorageRuntime {
+        self.as_domain()
     }
 }
 
@@ -928,7 +352,7 @@ async fn scan_keys(
     Ok(keys)
 }
 
-async fn scan_drift(pool: &setjoin_pg::WorkerPool) -> Result<Vec<(String, i64, i64)>, String> {
+async fn scan_drift(pool: &setjoin_pg::WorkerPool) -> Result<Vec<RefcountDrift>, String> {
     let mut tx = pool
         .begin_repeatable_read_only()
         .await
@@ -953,7 +377,11 @@ async fn scan_drift(pool: &setjoin_pg::WorkerPool) -> Result<Vec<(String, i64, i
         if let (Ok(key), Ok(expected), Ok(actual)) =
             (row.try_get(0), row.try_get(1), row.try_get(2))
         {
-            drift.push((key, expected, actual));
+            drift.push(RefcountDrift {
+                sha: key,
+                expected,
+                actual,
+            });
         }
     }
     drop(rows);
@@ -1211,14 +639,11 @@ mod tests {
             }
         });
 
-        let source =
-            S3Store::new(&format!("http://{addr}"), "mailblobs", "ak", "sk").expect("source s3");
-        let tmp = std::env::temp_dir().join(format!(
-            "setjoin-platform-backfill-test-{}",
-            std::process::id()
+        let source = GatewayStorageObjectStore(Arc::new(
+            S3Store::new(&format!("http://{addr}"), "mailblobs", "ak", "sk").expect("source s3"),
         ));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let root = tempfile::tempdir().unwrap();
+        let tmp = root.path();
         let target = setjoin_backup::store::Store::driver(
             "posix",
             "",
@@ -1231,7 +656,7 @@ mod tests {
         let stop = tokio_util::sync::CancellationToken::new();
 
         // 1. Bare source key (minio_ref = "mailblobs/<sha>")
-        Runtime::copy_blob(
+        StorageRuntime::copy_blob(
             &source,
             &target,
             &bare_sha,
@@ -1248,7 +673,7 @@ mod tests {
         );
 
         // 2. Prefixed-only source key (minio_ref = "blobs/<sha>")
-        Runtime::copy_blob(
+        StorageRuntime::copy_blob(
             &source,
             &target,
             &prefixed_sha,
@@ -1268,6 +693,5 @@ mod tests {
         );
 
         server.abort();
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

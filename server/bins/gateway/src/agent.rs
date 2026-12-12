@@ -376,15 +376,12 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                                 {
                                     if let Ok(imip_str) = serde_json::to_string(imip_val) {
                                         if let Some(imip) =
-                                            crate::jmap::family::calendar_event::build_invite_imip(
-                                                &imip_str,
-                                            )
+                                            setjoin_calendar::imip::Imip::invite(&imip_str)
                                         {
                                             crate::jmap::imip::spawn(
                                                 tx.clone(),
                                                 store,
                                                 admission.actor(),
-                                                admission.user_id(),
                                                 "CalendarEvent/set",
                                                 imip,
                                             );
@@ -2079,10 +2076,15 @@ mod tests {
             }
         }
         let exec = AppPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
-        let worker = WorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        let worker =
+            WorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
         let tx_factory = setjoin_authz::principals::TxFactory::without_listener(exec.clone(), None);
         let keys = Arc::new(NoKeys);
-        let policy_gate = Arc::new(PolicyGate::from_tx_factory(tx_factory.clone(), keys.clone(), "https://iss.test"));
+        let policy_gate = Arc::new(PolicyGate::from_tx_factory(
+            tx_factory.clone(),
+            keys.clone(),
+            "https://iss.test",
+        ));
         let route = AgentRoute {
             exec,
             worker,
@@ -2095,8 +2097,11 @@ mod tests {
             drive_store: None,
         };
 
-
-        let empty_body = || http_body_util::Empty::<bytes::Bytes>::new().map_err(|n| match n {}).boxed();
+        let empty_body = || {
+            http_body_util::Empty::<bytes::Bytes>::new()
+                .map_err(|n| match n {})
+                .boxed()
+        };
         let req_mcp = Request::post("/mcp").body(empty_body()).unwrap();
         assert!(route.owns_policy_gate(&req_mcp));
         assert!(route.skips_outer_guest_belt(&req_mcp));
@@ -2131,10 +2136,15 @@ mod tests {
             }
         }
         let exec = AppPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
-        let worker = WorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        let worker =
+            WorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
         let tx_factory = setjoin_authz::principals::TxFactory::without_listener(exec.clone(), None);
         let keys = Arc::new(NoKeys);
-        let policy_gate = Arc::new(PolicyGate::from_tx_factory(tx_factory.clone(), keys.clone(), "https://iss.test"));
+        let policy_gate = Arc::new(PolicyGate::from_tx_factory(
+            tx_factory.clone(),
+            keys.clone(),
+            "https://iss.test",
+        ));
         let route = AgentRoute {
             exec,
             worker,
@@ -2146,7 +2156,11 @@ mod tests {
             auth_authority: None,
             drive_store: None,
         };
-        let empty_body = || http_body_util::Empty::<bytes::Bytes>::new().map_err(|n| match n {}).boxed();
+        let empty_body = || {
+            http_body_util::Empty::<bytes::Bytes>::new()
+                .map_err(|n| match n {})
+                .boxed()
+        };
         let ctx = RequestContext {
             identity: crate::ClientIdentity {
                 client_ip: "127.0.0.1".parse().unwrap(),
@@ -2162,14 +2176,46 @@ mod tests {
         let conf_resp = route.handle(req_conf, ctx.clone()).await;
         assert_eq!(conf_resp.status(), StatusCode::UNAUTHORIZED);
         for (method, path, expected_status) in [
-            (Method::GET, "/.well-known/oauth-protected-resource", StatusCode::SERVICE_UNAVAILABLE),
-            (Method::GET, "/.well-known/oauth-protected-resource/mcp", StatusCode::SERVICE_UNAVAILABLE),
-            (Method::GET, "/.well-known/oauth-authorization-server/api/v1/agent/oauth", StatusCode::SERVICE_UNAVAILABLE),
-            (Method::POST, "/api/v1/agent/oauth/register", StatusCode::FORBIDDEN),
-            (Method::POST, "/api/v1/agent/oauth/token", StatusCode::INTERNAL_SERVER_ERROR),
-            (Method::GET, "/api/v1/agent/oauth/authorize?response_type=token", StatusCode::UNAUTHORIZED),
-            (Method::GET, "/api/v1/agent/oauth/authorize?response_type=code&code_challenge_method=plain", StatusCode::UNAUTHORIZED),
-            (Method::POST, "/api/v1/agent/mail/search", StatusCode::SERVICE_UNAVAILABLE),
+            (
+                Method::GET,
+                "/.well-known/oauth-protected-resource",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                Method::GET,
+                "/.well-known/oauth-protected-resource/mcp",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                Method::GET,
+                "/.well-known/oauth-authorization-server/api/v1/agent/oauth",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                Method::POST,
+                "/api/v1/agent/oauth/register",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Method::POST,
+                "/api/v1/agent/oauth/token",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+            (
+                Method::GET,
+                "/api/v1/agent/oauth/authorize?response_type=token",
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                Method::GET,
+                "/api/v1/agent/oauth/authorize?response_type=code&code_challenge_method=plain",
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                Method::POST,
+                "/api/v1/agent/mail/search",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
         ] {
             let req = Request::builder()
                 .method(method.clone())

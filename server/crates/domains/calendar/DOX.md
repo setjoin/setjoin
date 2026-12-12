@@ -4,7 +4,14 @@
 depends on it. Slice 1 (`calendar-booking`, #296) holds the booking pages, the
 batch free/busy query and the webcal subscription list/delete/create; slice 2
 (`contacts`, #297) is the contacts CSV/vCard import and export; CalDAV/CardDAV
-(`dav`, #426/#427) is the third slice of the inventory. CalDAV and CardDAV are ON (#426/#427), completing all F17 HTTP slices. The booking adapter is `bins/gateway/src/calendar.rs`.
+(`dav`, #426/#427) is the third slice of the inventory. CalDAV and CardDAV are ON (#426/#427), completing all F17 HTTP slices.
+
+`src/http` owns booking and subscription requests, contacts, CalDAV and
+CardDAV. The gateway installs `TxFactory`, the booking worker store,
+object storage, and a subscription kick when the worker is enabled. Worker
+ticks live in `src/worker`. Schedules and database connections stay in the
+gateway. `cargo test -p setjoin-calendar --test domain_seams` exercises
+these interfaces without network access.
 
 ## Contract
 
@@ -32,18 +39,29 @@ batch free/busy query and the webcal subscription list/delete/create; slice 2
   is off (or its lookup fails) the adapter returns Go's unregistered 404, and an
   entitlement denial returns Go's 403 plus `audit_app_blocked`.
 - Mail: the verification link, owner heads-up and the confirm iMIP invite are
-  built like Go (`booking_mail.rs`), stored as content-addressed objects and
+  built in `src/booking_mail.rs`, stored as content-addressed objects and
   queued with one plain `INSERT` on the worker credential. Confirm sends them
   detached from the request. Public booking rejects unparseable addresses (`400
   invalid email`) and non-RFC3339 start timestamps (`400 invalid start`),
   coalesces omitted/null `answers` to `{}`, and `booking_mail` refuses to store
   or queue empty MIME payloads (#205).
+- JMAP and Agent Access both use `src/imip.rs` after the calendar mutation
+  commits. The gateway binds `RequestMailQueue` to the verified request
+  actor and app credential. The sender must resolve to the actor or a
+  mailbox granting `send_as` or `full_access`. Calendar checks the exact
+  seven headers and 10 MiB limit, discards invalid recipients, and refuses
+  an empty recipient set. Only the content-addressed upload can retry.
+  The queue receives one request after successful storage.
+- `src/ical_wire.rs` shares address and parameter encoding between the
+  mail renderers. Booking and CalDAV escape carriage returns and fold
+  after 75 bytes. iMIP drops carriage returns and counts the continuation
+  space toward each line's 75-byte limit.
 - `POST /calendar/subscriptions` (#298) is ON: the detached first fetch is the
-  calendar-subscription-sync worker's `SyncKick` (`subscription_sync.rs`), which the
+  gateway's `SyncKick` (`bins/gateway/src/subscription_sync.rs`), which the
   gateway installs only when that worker runs in Rust; without it the route still
   commits the subscription row and returns 201 without an immediate worker kick.
-- The `calendar-subscription-sync` worker (`subscription_sync.rs`, parser in
-  `ics.rs`) ports Go's `calendarsync.Worker`: 15 min + up to 3 min jitter, claim 20
+- The `calendar-subscription-sync` worker (`src/worker/subscription_sync.rs`,
+  parser in `setjoin-calendar-format`) ports Go's `calendarsync.Worker`: 15 min + up to 3 min jitter, claim 20
   due rows (`FOR UPDATE SKIP LOCKED`, stamped in the claim), conditional GET, 5
   redirects each re-validated, 5 MiB cap, reducer plus bookkeeping in one
   transaction. The fetch is SSRF-safe: a resolver that returns public addresses
@@ -52,7 +70,7 @@ batch free/busy query and the webcal subscription list/delete/create; slice 2
   and `GO_WORKERS_OFF=calendar-subscription-sync`. Zones come from the host
   zoneinfo through `tz-rs`, like Go without embedded tzdata. Divergence: no
   `Accept-Encoding: gzip` is sent.
-- The `booking-expiry` worker (`booking_worker.rs`) runs Go's one statement
+- The `booking-expiry` worker (`src/worker/booking_expiry.rs`) runs Go's one statement
   `SELECT booking_expire_due()` every ten minutes on the worker credential; it
   starts only with `RUST_WORKERS_ON=booking-expiry` and `GO_WORKERS_OFF=booking-expiry`.
 
@@ -61,9 +79,9 @@ batch free/busy query and the webcal subscription list/delete/create; slice 2
 - Routes: `/api/contacts/import/*` and `/api/contacts/export/*` (two `*` inventory
   entries, five commands: `csv-preview`, `csv-import`, `vcf-import`, `csv-export`,
   `vcf-export`). Go dispatches on the path suffix; anything else under the subtree
-  is the bare 404 after auth. Adapter `bins/gateway/src/contacts.rs`; Go's
+  is the bare 404 after auth. Adapter `src/http/contacts.rs`; Go's
   `encoding/csv` reader/writer, column mapping and row-to-vCard projection are in
-  `contacts_csv.rs`, vCard parse/split/serialize in `contacts_vcard.rs`; statements
+  `src/http/contacts_csv.rs`, vCard parse/split/serialize in `src/http/contacts_vcard.rs`; statements
   in `src/contacts.rs` of this crate.
 - The `contacts` entitlement check runs locally (403 plus `audit_app_blocked`
   on denial or lookup failure). The address-book gate (`mailboxes.user_id` = verified user) is a
@@ -79,7 +97,7 @@ batch free/busy query and the webcal subscription list/delete/create; slice 2
 
 ## Oracle
 
-`cargo test -p setjoin-gateway --test calendar` replays frozen-Go recordings
+`cargo test -p setjoin-gateway --test suite_calendar_mail -- calendar::` replays frozen-Go recordings
 (`tests/conformance/calendar/goldens`) with real HTTP, SQL, object-store and NOTIFY
 observations and no Go upstream; record with `GOFREE_RECORD_GO_BINARY` and
 `GOFREE_GO_SOURCE`. The workers have `--test booking_expiry` (seed plus one tick of
@@ -97,7 +115,8 @@ and mail. Replay and Go verification normalize the historical request-metadata a
 
 ## CalDAV HTTP slice (#426)
 
-The native adapter is `bins/gateway/src/caldav.rs`, using direct `hyper::Method`
+CalDAV and CardDAV share mount matching, decoded paths, response headers and
+body errors in `src/http/dav_wire.rs`. The native CalDAV adapter is `src/http/caldav/mod.rs`, using direct `hyper::Method`
 dispatch (`OPTIONS`, `PROPFIND`, `REPORT`, `MKCALENDAR`, etc., replacing
 `dav-server` in `#449`) and frozen-Go wire semantics. The whole `/caldav/` dav inventory entry is
 ON; all methods have native dispatch. Qualification lives in `--test caldav`;
@@ -113,14 +132,14 @@ assigned separately by the orchestrator; the immutable recording stays unchanged
 
 GET's first qualified resource case selects the owned master row (detached
 occurrences never own a URI). The iCalendar serializer lives in
-`bins/gateway/src/caldav/ical.rs`; generated DTSTAMP is normalized, while all
+`src/http/caldav/ical.rs`; generated DTSTAMP is normalized, while all
 other bytes and the wire Content-Length are checked. The GET corpus additionally records VEVENT/VTODO/VJOURNAL, all-day values,
 IANA timezone output, UTF-8 line folding, and detached-occurrence resources.
 Calendar-owned overrides are selected with the same verified user predicate.
 Go omits organizer/attendees and VTODO priority/completion/due fields; Rust
 retains that projection.
 
-REPORT uses `caldav/report.rs`: strict namespace/root decoding follows Go's
+REPORT uses `src/http/caldav/report.rs`: strict namespace/root decoding follows Go's
 substring dispatch. Calendar-query filters owned masters; sync-collection calls
 `caldav_changes` with its verified collection-owner mailbox GUC. Free/busy calls
 `calendar_free_busy` with the caller's primary mailbox and owned target. Go's
@@ -147,7 +166,7 @@ PUT updates and occurrence reconciliation use Go's canonical reducers and
 independent user-scoped transactions; normal reducer refusals in occurrence
 reconciliation remain best effort. Unknown commits always return uncertainty.
 Go's update ETag is empty and a recurring create's ETag predates reconciliation;
-both wire quirks are recorded. Shared `ics.rs` adds attendee/occurrence fields
+both wire quirks are recorded. Shared `setjoin-calendar-format` adds attendee/occurrence fields
 without adding them to subscription JSON. DELETE uses `jmap_calendar_event_set_destroy` with the same actor-bound
 transaction/receipt and ownership check. MKCALENDAR preserves Go's unconditional
 403 caused by its invalid LIMIT-before-UNION SQL, so it writes no calendar.
