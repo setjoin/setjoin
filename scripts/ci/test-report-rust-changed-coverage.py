@@ -1001,6 +1001,8 @@ class RustChangedCoverageTests(unittest.TestCase):
             subprocess.run(
                 ["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True
             )
+            # Literal arguments and a closing delimiter need not have their
+            # own LLVM counts. Give every line an operation in both branches.
             src.write_text(
                 "fn add(a: i32, b: i32) -> i32 {\n"
                 "    a + b\n"
@@ -1008,14 +1010,14 @@ class RustChangedCoverageTests(unittest.TestCase):
                 "pub fn compute(flag: bool) -> i32 {\n"
                 "    if flag {\n"
                 "        add(\n"
-                "            1,\n"
-                "            2,\n"
-                "        )\n"
+                "            std::hint::black_box(1),\n"
+                "            std::hint::black_box(2),\n"
+                "        ).abs()\n"
                 "    } else {\n"
                 "        add(\n"
-                "            3,\n"
-                "            4,\n"
-                "        )\n"
+                "            std::hint::black_box(3),\n"
+                "            std::hint::black_box(4),\n"
+                "        ).abs()\n"
                 "    }\n"
                 "}\n"
                 "#[cfg(test)]\n"
@@ -1069,22 +1071,21 @@ class RustChangedCoverageTests(unittest.TestCase):
             )
             cov_json.write_text(raw_json)
             out = repo / "out.json"
-            res = run_reporter(
-                [
-                    "--root",
-                    str(repo),
-                    "--base",
-                    "main",
-                    "--coverage",
-                    str(cov_json),
-                    "--config",
-                    str(ROOT / "config/rust-coverage-exclusions.json"),
-                    "--mode",
-                    "enforce",
-                    "--output",
-                    str(out),
-                ]
-            )
+            args = [
+                "--root",
+                str(repo),
+                "--base",
+                "main",
+                "--coverage",
+                str(cov_json),
+                "--config",
+                str(ROOT / "config/rust-coverage-exclusions.json"),
+                "--mode",
+                "enforce",
+                "--output",
+                str(out),
+            ]
+            res = run_reporter(args)
             self.assertNotEqual(res.returncode, 0)
             doc = json.loads(out.read_text())
             self.assertEqual(doc["status"], "below-threshold")
@@ -1093,6 +1094,30 @@ class RustChangedCoverageTests(unittest.TestCase):
                 all(ln in doc["files"][0]["missedLines"] for ln in (11, 12, 13, 14)),
                 doc,
             )
+            self.assertTrue(
+                set(range(6, 10)).isdisjoint(doc["files"][0]["missedLines"]), doc
+            )
+
+            # A compiler can split each call into separate segments. Exercise
+            # the single spanning region explicitly as well, including the
+            # exclusive column-one endpoint on the next line.
+            regions = [
+                [6, 9, 1, True, True, False],
+                [10, 1, 0, False, False, False],
+                [11, 9, 0, True, True, False],
+                [15, 1, 0, False, False, False],
+            ]
+            cov_json.write_text(
+                json.dumps(llvm_cov_doc([llvm_file(str(src), regions)]))
+            )
+            out.unlink()
+            span = run_reporter(args)
+            self.assertNotEqual(span.returncode, 0)
+            doc = json.loads(out.read_text())
+            self.assertEqual(doc["status"], "below-threshold")
+            self.assertEqual(doc["executableLines"], 8)
+            self.assertEqual(doc["coveredLines"], 4)
+            self.assertEqual(doc["files"][0]["missedLines"], [11, 12, 13, 14])
 
     def test_export_rust_shard_coverage_end_to_end(self):
         import os
@@ -1323,7 +1348,9 @@ class RustChangedCoverageTests(unittest.TestCase):
         self.assertNotIn("test_only", scanner.strip_cfg_test(inner))
         self.assertIn("fn production()", scanner.strip_cfg_test(inner))
 
-        generic = "#[cfg(test)]\nfn test<T, U>() { fn inner() {} }\nfn production() {}\n"
+        generic = (
+            "#[cfg(test)]\nfn test<T, U>() { fn inner() {} }\nfn production() {}\n"
+        )
         self.assertEqual(scanner.find_cfg_test_lines(generic), {1, 2})
         self.assertNotIn("fn inner()", scanner.strip_cfg_test(generic))
         self.assertIn("fn production()", scanner.strip_cfg_test(generic))
@@ -1374,13 +1401,17 @@ class RustChangedCoverageTests(unittest.TestCase):
                 ("pub const EXAMPLE: &str = stringify! [fn sample() {}];\n", False),
                 ("pub const EXAMPLE: &str = stringify! {fn sample() {}};\n", False),
                 (
-                    "pub const EXAMPLE: &str = stringify!(fn sample() {});\n"
-                    "pub fn production() {}\n",
+                    (
+                        "pub const EXAMPLE: &str = stringify!(fn sample() {});\n"
+                        "pub fn production() {}\n"
+                    ),
                     True,
                 ),
                 (
-                    "pub const FLAG: bool = if !{ fn sample() {} true } "
-                    "{ true } else { false };\n",
+                    (
+                        "pub const FLAG: bool = if !{ fn sample() {} true } "
+                        "{ true } else { false };\n"
+                    ),
                     True,
                 ),
                 (data, False),

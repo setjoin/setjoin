@@ -318,11 +318,12 @@ struct InProcessAuthBundle {
 }
 
 async fn init_in_process_auth(
+    settings: &setjoin_boot::HostConfig,
     unified_with_http: bool,
     listen_hub: Option<&ListenHub>,
     boot_posture: Arc<setjoin_boot::BootPosture>,
 ) -> Result<InProcessAuthBundle, String> {
-    let config = setjoin_auth::Config::from_env_for(unified_with_http)?;
+    let config = setjoin_auth::Config::from_host(settings, unified_with_http)?;
     let shared_runtime = setjoin_threat::admit_runtime(
         &std::env::var("RUST_WORKERS_ON").unwrap_or_default(),
         &std::env::var("GO_WORKERS_OFF").unwrap_or_default(),
@@ -480,8 +481,13 @@ pub async fn run_subsystems(
 
     // Auth-only mode (`--subsystems=auth`): bind standalone auth listener or Slot::Auth.
     if subsystems.auth && !subsystems.http && !subsystems.protocols && !subsystems.workers {
-        let mut auth =
-            init_in_process_auth(false, listen_hub.as_ref(), boot_posture.clone()).await?;
+        let mut auth = init_in_process_auth(
+            &configuration.startup_settings(),
+            false,
+            listen_hub.as_ref(),
+            boot_posture.clone(),
+        )
+        .await?;
         let auth_runtime_task = auth.auth_runtime.take().map(|tasks| {
             let stop = shutdown.clone();
             tokio::spawn(async move {
@@ -573,9 +579,13 @@ pub async fn run_subsystems(
     // OR RemoteAuthAuthority (when `subsystems.auth` is false).
     let (mut auth_bundle, auth_authority, shared_gate, standalone_auth_listener) =
         if subsystems.auth {
-            let bundle =
-                init_in_process_auth(subsystems.http, listen_hub.as_ref(), boot_posture.clone())
-                    .await?;
+            let bundle = init_in_process_auth(
+                &configuration.startup_settings(),
+                subsystems.http,
+                listen_hub.as_ref(),
+                boot_posture.clone(),
+            )
+            .await?;
             let authority = bundle.authority.clone();
             let gate = bundle.shared_gate.clone();
             // In unified mode (`http` + `auth`), `auth` does NOT bind LISTEN_ADDR;
