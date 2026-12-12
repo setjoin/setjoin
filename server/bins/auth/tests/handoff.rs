@@ -1,6 +1,5 @@
-//! Native AuthServer routes and Go http.ServeMux fallback parity (#357 Part B).
-//! Threat admission (#349), device proof (#350), CA/device-trust (#351), DPoP (#352),
-//! and unmatched/wrong-method fallbacks (#357 Part B) are all native with zero Go forwards.
+//! Check real auth dispatch, including method errors and the caller's
+//! durable device proof and token binding on password login.
 use crate::common;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use http_body_util::BodyExt;
@@ -9,7 +8,7 @@ use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
 use setjoin_conformance::{fixture, harness::Db};
 use sha2::{Digest, Sha256};
-use tokio::{net::TcpListener, sync::mpsc};
+use setjoin_conformance::check;
 type Error = Box<dyn std::error::Error + Send + Sync>;
 async fn check_unmatched_handoff() -> Result<(), Error> {
     let db = Db::for_case("IDLOGIN1-handoff").unwrap();
@@ -36,19 +35,19 @@ async fn check_unmatched_handoff() -> Result<(), Error> {
         .query_one("SELECT email FROM users WHERE id=$1", &[&a.user])
         .await?
         .get(0);
-    let (_listener_addr, mut seen, spy) = spy().await?;
     let result = async {
         let f: Value = serde_json::from_str(include_str!(
             "../../../tests/conformance/identity-login/keys.json"
         ))?;
-        let cfg = Config::for_secret(f["secret"].as_str().unwrap().into());
-        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
+        let mut cfg = Config::for_secret(f["secret"].as_str().unwrap().into());
+        cfg.signing_alg="ES256".into();
+        let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2)
             .map_err(|e| e.0)?;
         let server = AuthServer::load(exec, cfg)
             .await?
-            .with_threat_gate(&db.dsn)
+            .with_threat_gate(db.worker_dsn())
             .await?;
-        // #351: login handles CA natively and never forwards even when feature.conditional_access=true.
+        // Conditional access is enabled for this login.
         let ca_raw = json!({"email": email, "password": "Password1!"}).to_string();
         let ca_resp = server
             .handle(
@@ -57,14 +56,8 @@ async fn check_unmatched_handoff() -> Result<(), Error> {
                     .body(body(ca_raw))?,
             )
             .await;
-        let ca_status = ca_resp.status().as_u16();
-        assert!(
-            seen.try_recv().is_err(),
-            "CA login must execute natively without forwarding"
-        );
-        assert_eq!(ca_status, 200);
-        // #357 Part B: unmatched and wrong-method routes answer natively with Go
-        // http.ServeMux 404/405 parity and never forward to Go.
+        verify_login(ca_resp,&c,&a,&email,None).await?;
+        // Unmatched routes and method errors carry different Allow headers.
         for (method, target, want_status, want_allow, want_body) in [
             (
                 "POST",
@@ -148,10 +141,6 @@ async fn check_unmatched_handoff() -> Result<(), Error> {
                         }))?,
                 )
                 .await;
-            assert!(
-                seen.try_recv().is_err(),
-                "{method} {target} must not forward to Go"
-            );
             assert_eq!(
                 response.status().as_u16(),
                 want_status,
@@ -202,11 +191,11 @@ async fn check_unmatched_handoff() -> Result<(), Error> {
 
         let mut internal_cfg = Config::for_secret(f["secret"].as_str().unwrap().into());
         internal_cfg.internal_api_key = "handoff-internal-key".into();
-        let exec2 = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
+        let exec2 = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2)
             .map_err(|e| e.0)?;
         let internal_server = AuthServer::load(exec2, internal_cfg)
             .await?
-            .with_threat_gate(&db.dsn)
+            .with_threat_gate(db.worker_dsn())
             .await?;
         for path in ["/auth/scim/disable", "/auth/agent/token", "/admin/reload"] {
             let reply = internal_server
@@ -216,7 +205,6 @@ async fn check_unmatched_handoff() -> Result<(), Error> {
                         .body(body(""))?,
                 )
                 .await;
-            assert!(seen.try_recv().is_err(), "GET {path} must stay local");
             assert_eq!(reply.status().as_u16(), 405, "{path}");
             assert_eq!(
                 reply.headers().get("allow").and_then(|v| v.to_str().ok()),
@@ -242,14 +230,11 @@ async fn check_unmatched_handoff() -> Result<(), Error> {
                 )
                 .await;
             assert_eq!(reply.status().as_u16(), expected);
-            assert!(seen.try_recv().is_err());
         }
         drop(internal_server);
         Ok::<_, Error>(())
     }
     .await;
-    spy.abort();
-    let _ = spy.await;
     c.execute("DELETE FROM sessions WHERE user_id=$1", &[&a.user])
         .await?;
     c.execute("DELETE FROM auth_event_log WHERE email=$1", &[&email])
@@ -262,61 +247,45 @@ async fn check_unmatched_handoff() -> Result<(), Error> {
     c.execute("INSERT INTO feature_toggles SELECT * FROM jsonb_populate_recordset(NULL::feature_toggles,$1::text::jsonb)",&[&flags]).await?;
     result
 }
-async fn spy() -> Result<
-    (
-        std::net::SocketAddr,
-        mpsc::Receiver<(String, String, Vec<u8>)>,
-        tokio::task::JoinHandle<()>,
-    ),
-    Error,
-> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let (tx, rx) = mpsc::channel(1);
-    let task = tokio::spawn(async move {
-        let mut tasks = tokio::task::JoinSet::new();
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let tx = tx.clone();
-            tasks.spawn(async move {
-                let service =
-                    hyper::service::service_fn(move |r: Request<hyper::body::Incoming>| {
-                        let tx = tx.clone();
-                        async move {
-                            let method = r.method().to_string();
-                            let path = r.uri().to_string();
-                            let b = r.into_body().collect().await.unwrap().to_bytes().to_vec();
-                            let _ = tx.send((method, path, b)).await;
-                            Ok::<_, std::convert::Infallible>(
-                                Response::builder()
-                                    .status(403)
-                                    .header("content-type", "application/json")
-                                    .body(body(
-                                        include_bytes!(
-                                            "../../setjoind/tests/golden/go-threat-blocked.json"
-                                        )
-                                        .as_slice(),
-                                    ))
-                                    .unwrap(),
-                            )
-                        }
-                    });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-                    .await;
-            });
+async fn verify_login(response:Response<setjoin_auth::Body>, c:&tokio_postgres::Client, account:&fixture::Account, email:&str, jkt:Option<&str>)->Result<(),Error>{
+    if response.status()!=200{return Err(format!("login status {}",response.status()).into())}
+    check::header(response.headers(),"content-type",Some("application/json"))?;
+    let (head,body)=response.into_parts();
+    let doc:Value=serde_json::from_slice(&body.collect().await?.to_bytes())?;
+    let access=doc["access_token"].as_str().ok_or("missing access token")?;
+    let refresh=doc["refresh_token"].as_str().ok_or("missing refresh token")?;
+    check::same("login body",&json!({"access_token":access,"refresh_token":refresh,"expires_in":3600}),&doc)?;
+    check::header(&head.headers,"set-cookie",Some(&format!("access_token={access}; Path=/; Max-Age=3600; HttpOnly; SameSite=Strict")))?;
+    let now=jiff::Timestamp::now().as_second();
+    let keys=common::fixture_keyset();
+    let mut family=None;
+    for (kind,token,seconds) in [("access",access,3600),("refresh",refresh,2_592_000)]{
+        let claims=Value::Object(keys.validate(token,"mailserver",now as f64).ok_or("invalid signature or issuer")?);
+        if claims["uid"]!=account.user || claims["typ"]!=kind || claims["email"]!=email
+            || claims["exp"]!=claims["iat"].as_i64().ok_or("missing issuance time")?+seconds
+            || claims.get("cnf").cloned()!=jkt.map(|value|json!({"jkt":value})){
+            return Err("wrong login identity, binding or lifetime".into());
         }
-    });
-    Ok((addr, rx, task))
+        let current=uuid::Uuid::parse_str(claims["fam"].as_str().ok_or("missing family")?)?;
+        if family.replace(current).is_some_and(|previous|previous!=current){return Err("different session families".into())}
+        let hash=Sha256::digest(token).to_vec();
+        if kind=="access"{
+            let id=claims["jti"].as_str().ok_or("no session identifier")?;
+            c.query_one("SELECT 1 FROM sessions WHERE user_id=$1 AND token_hash=$2 AND id=$3",&[&account.user,&hash,&id]).await?;
+        }else{
+            c.query_one("SELECT 1 FROM oauth_tokens WHERE user_id=$1 AND token_hash=$2 AND token_type='refresh' AND family_id=$3::text::uuid AND revoked_at IS NULL",
+                &[&account.user,&hash,&current.to_string()]).await?;
+        }
+    }
+    Ok(())
 }
+
 #[tokio::test]
-async fn unmatched_and_wrong_method_routes_answer_natively_without_forwarding() {
+async fn unmatched_and_wrong_method_routes_return_distinct_errors() {
     check_unmatched_handoff().await.unwrap();
 }
 #[tokio::test]
-async fn device_proof_login_resolves_natively_without_forwarding() {
+async fn device_login_consumes_the_nonce() {
     let db = Db::for_case("IDLOGIN1-handoff-device").unwrap();
     let c = db.connect().await.unwrap();
     c.query_one(
@@ -373,14 +342,14 @@ async fn device_proof_login_resolves_natively_without_forwarding() {
         .await
         .unwrap()
         .get(0);
-    let (_listener_addr, mut seen, spy) = spy().await.unwrap();
     let result: Result<(), Error> = async {
-        let cfg = Config::for_secret(f["secret"].as_str().unwrap().into());
-        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
+        let mut cfg = Config::for_secret(f["secret"].as_str().unwrap().into());
+        cfg.signing_alg="ES256".into();
+        let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2)
             .map_err(|e| e.0)?;
         let server = AuthServer::load(exec, cfg)
             .await?
-            .with_threat_gate(&db.dsn)
+            .with_threat_gate(db.worker_dsn())
             .await?;
         let path = "/auth/login?next=%2F";
         let raw = json!({"email": email, "password": "Password1!"}).to_string();
@@ -409,8 +378,7 @@ async fn device_proof_login_resolves_natively_without_forwarding() {
                     .body(body(raw))?,
             )
             .await;
-        let status = response.status().as_u16();
-        let returned = response.into_body().collect().await?.to_bytes();
+        verify_login(response,&c,&a,&email,None).await?;
         let claimed: i64 = c
             .query_one(
                 "SELECT count(*) FROM device_auth_nonces WHERE device_id=$1 AND nonce=$2",
@@ -419,14 +387,10 @@ async fn device_proof_login_resolves_natively_without_forwarding() {
             .await?
             .get(0);
         drop(server);
-        assert!(seen.try_recv().is_err(), "device proof must not forward");
-        assert_eq!(status, 200, "body={}", String::from_utf8_lossy(&returned));
         assert_eq!(claimed, 1, "device proof nonce must be consumed natively");
         Ok(())
     }
     .await;
-    spy.abort();
-    let _ = spy.await;
     let _ = c
         .execute(
             "DELETE FROM device_auth_nonces WHERE device_id=$1",
@@ -461,15 +425,8 @@ async fn device_proof_login_resolves_natively_without_forwarding() {
     result.unwrap();
 }
 
-fn jwt_cnf_jkt(token: &str) -> Option<String> {
-    let payload = token.split('.').nth(1)?;
-    let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
-    let v: Value = serde_json::from_slice(&bytes).ok()?;
-    v["cnf"]["jkt"].as_str().map(str::to_owned)
-}
-
 #[tokio::test]
-async fn duplicate_dpop_map_binds_natively_without_forwarding() {
+async fn a_single_dpop_key_binds_both_credentials_and_duplicates_fail() {
     let db = Db::for_case("IDLOGIN1-handoff-dpop").unwrap();
     let c = db.connect().await.unwrap();
     c.query_one(
@@ -505,20 +462,24 @@ async fn duplicate_dpop_map_binds_natively_without_forwarding() {
         .await
         .unwrap()
         .get(0);
-    let (_listener_addr, mut seen, spy) = spy().await.unwrap();
     let result: Result<(), Error> = async {
         let f: Value = serde_json::from_str(include_str!(
             "../../../tests/conformance/identity-login/keys.json"
         ))?;
-        let cfg = Config::for_secret(f["secret"].as_str().unwrap().into());
-        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
+        let mut cfg = Config::for_secret(f["secret"].as_str().unwrap().into());
+        cfg.signing_alg="ES256".into();
+        let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2)
             .map_err(|e| e.0)?;
         let server = AuthServer::load(exec, cfg)
             .await?
-            .with_threat_gate(&db.dsn)
+            .with_threat_gate(db.worker_dsn())
             .await?;
         let jwk = &f["jwks"]["keys"][0];
-        let expected_jkt = setjoin_authz::dpop::thumbprint(jwk).unwrap();
+        // RFC 7638 includes just the public EC parameters, serialized in lexical order.
+        let canonical=json!({"crv":jwk["crv"],"kty":"EC","x":jwk["x"],"y":jwk["y"]});
+        let expected_jkt=URL_SAFE_NO_PAD.encode(Sha256::digest(canonical.to_string()));
+        let since:String=c.query_one("SELECT clock_timestamp()::text",&[]).await?.get(0);
+        let before=common::factors::scoped_snapshot(&c,&[a.user],&[a.mailbox],&since).await?;
         let raw = format!(
             r#"{{"email":{},"password":"Password1!","dpop_jwk":{},"dpop_jwk":{{}}}}"#,
             serde_json::to_string(&email)?,
@@ -531,25 +492,19 @@ async fn duplicate_dpop_map_binds_natively_without_forwarding() {
                     .body(body(raw))?,
             )
             .await;
-        let status = response.status().as_u16();
-        let returned = response.into_body().collect().await?.to_bytes();
-        drop(server);
-        assert!(seen.try_recv().is_err(), "DPoP issuance must not forward");
-        assert_eq!(status, 200, "body={}", String::from_utf8_lossy(&returned));
-        let json: Value = serde_json::from_slice(&returned)?;
-        let access = json["access_token"]
-            .as_str()
-            .ok_or("missing access_token")?;
-        let refresh = json["refresh_token"]
-            .as_str()
-            .ok_or("missing refresh_token")?;
-        assert_eq!(jwt_cnf_jkt(access).as_deref(), Some(expected_jkt.as_str()));
-        assert_eq!(jwt_cnf_jkt(refresh).as_deref(), Some(expected_jkt.as_str()));
+        let (status,fields,expected)=common::factors::problem(400,"/auth/login","invalid JSON");
+        if response.status().as_u16()!=status{return Err("duplicate dpop_jwk was accepted".into())}
+        check::header(response.headers(),"content-type",fields["content-type"].as_str())?;
+        check::same("duplicate binding problem",&expected,&serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?)?;
+        let after=common::factors::scoped_snapshot(&c,&[a.user],&[a.mailbox],&since).await?;
+        check::same("duplicate binding must leave state unchanged",&before,&after)?;
+        let input=json!({"email":email,"password":"Password1!","dpop_jwk":jwk});
+        let response=server.handle(Request::post("/auth/login?next=%2F").header("host","auth.idlogin1.test")
+            .body(body(input.to_string()))?).await;
+        verify_login(response,&c,&a,&email,Some(&expected_jkt)).await?;
         Ok(())
     }
     .await;
-    spy.abort();
-    let _ = spy.await;
     let _ = c
         .execute("DELETE FROM sessions WHERE user_id=$1", &[&a.user])
         .await;

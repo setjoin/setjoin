@@ -1,20 +1,15 @@
-//! OIDC RP public HTTP seam through the real front door; frozen-Go captures.
-use crate::common;
-include!("rp_oracle/harness.rs");
-#[path = "rp_oracle/flows.rs"]
-mod flows;
-#[path = "rp_oracle/idp.rs"]
-mod idp;
+//! Relying-party login, explicit linking, callback and provider refresh.
+use crate::rp::*;
 
 #[tokio::test]
-async fn enabled_rp_rejects_unknown_provider_without_go() {
+async fn enabled_rp_rejects_unknown_provider() {
     use std::os::unix::process::CommandExt;
     if std::env::var_os("IDFED2_CONFIG_PROBE").is_none() {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg0("gofree-idfed2-config-probe")
+            .arg0("idfed2-config-probe")
             .args([
                 "--exact",
-                "enabled_rp_rejects_unknown_provider_without_go",
+                "rp_oracle::enabled_rp_rejects_unknown_provider",
                 "--nocapture",
             ])
             .env("IDFED2_CONFIG_PROBE", "1")
@@ -22,15 +17,10 @@ async fn enabled_rp_rejects_unknown_provider_without_go() {
             .env("OIDC_ENABLED", "true")
             .env("JWT_SECRET", fixture()["secret"].as_str().unwrap())
             .env("CRYPTO_ALGORITHM_PROFILE", "standard")
-            .env_remove("AUTH_GO_UPSTREAM")
             .output()
             .unwrap();
-        assert!(
-            out.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "the RP startup child must pass exactly once");
         return;
     }
     let db = Db::for_case("IDFED2-rp").expect("assigned DB required");
@@ -44,7 +34,7 @@ async fn enabled_rp_rejects_unknown_provider_without_go() {
     common::signing_key(&c).await;
     let config = Config::from_env().unwrap();
     let auth = AuthServer::load(
-        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
+        setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).unwrap(),
         config,
     )
     .await
@@ -57,37 +47,31 @@ async fn enabled_rp_rejects_unknown_provider_without_go() {
                 .unwrap(),
         )
         .await;
-    assert_eq!(r.status(), 400);
-    let bytes = r.into_body().collect().await.unwrap().to_bytes();
-    assert!(String::from_utf8_lossy(&bytes).contains("unknown OIDC provider"));
-}
-fn fixture() -> Value {
-    serde_json::from_str(include_str!(
-        "../../../tests/conformance/identity-login/keys.json"
-    ))
-    .unwrap()
+    let (head,body)=r.into_parts();
+    let bytes=body.collect().await.unwrap().to_bytes();
+    let (status,_,problem)=common::factors::problem(400,flows::LOGIN,"unknown OIDC provider");
+    assert_eq!(head.status,status);
+    check::header(&head.headers,"content-type",Some("application/problem+json")).unwrap();
+    check::header(&head.headers,"cache-control",Some("no-store")).unwrap();
+    check::same("startup problem",&problem,&serde_json::from_slice(&bytes).unwrap()).unwrap();
 }
 
 #[tokio::test]
 async fn login_success() {
-    flows::login("success", false).await.unwrap();
+    flows::login("success" ).await.unwrap();
 }
 
 #[tokio::test]
 async fn login_cross_tenant() {
-    flows::login("cross-tenant", false).await.unwrap();
+    flows::login("cross-tenant" ).await.unwrap();
 }
 #[tokio::test]
 async fn login_invalid_input() {
-    flows::login("invalid-input", false).await.unwrap();
+    flows::login("invalid-input" ).await.unwrap();
 }
 #[tokio::test]
 async fn login_head() {
-    flows::login("head", false).await.unwrap();
-}
-#[tokio::test]
-async fn login_status_mutant() {
-    flows::login("success", true).await.unwrap();
+    flows::login("head" ).await.unwrap();
 }
 #[tokio::test]
 async fn callback_invalid_input() {
@@ -144,8 +128,6 @@ async fn callback_verified_assertion_guards() {
     }
 }
 
-#[path = "rp_oracle/settlement.rs"]
-mod settlement;
 #[tokio::test]
 async fn callback_success() {
     settlement::run("success").await.unwrap();
@@ -155,7 +137,8 @@ async fn callback_success() {
 async fn rp_ssrf_private_issuer() {
     for host in ["127.0.0.1", "localhost"] {
         let _serial = SERIAL.lock().await;
-        let listener = TcpListener::bind("127.0.0.1:19442").await.unwrap();
+        for outer in [false,true]{
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = hits.clone();
         let (stop, rx) = oneshot::channel();
@@ -171,24 +154,18 @@ async fn rp_ssrf_private_issuer() {
             task,
             addr,
         };
-        let env = flows::Env::issuer(false, &format!("https://{host}:19442"))
+        let env = flows::Env::issuer(outer, &format!("https://{host}:{}",addr.port()))
             .await
             .unwrap();
         let result=async{
-            let response=request(env.gw.addr,"GET","/auth/oidc/login?provider=idfed2",String::new(),&[]).await?;
-            let count=hits.load(std::sync::atomic::Ordering::SeqCst);
-            let actual=json!({"format":1,"go_source":SOURCE,"route":"GET /auth/oidc/login","case":format!("ssrf-{host}"),"observation":{"request":{"method":"GET","path":"/auth/oidc/login","query":"provider=idfed2"},"response":{"status":response.0,"headers":response.1,"body":response.2},"effects":[],"audit":[],"notify":[],"private_tcp_connections":count}});
-            let path=corpus().join("goldens").join(format!("ssrf-{host}.json"));
-            if env.recording&&!path.exists(){setjoin_conformance::golden::record(&path,&actual)?;}
-            let expected:Value=serde_json::from_slice(&std::fs::read(path)?)?;
-            setjoin_conformance::golden::compare(&expected,&actual)?;
-            if count!=0||response.0!=400{return Err("private issuer reached network or survived reload".into());}
-            observation::replay(&actual,env.recording)?;
+            flows::unavailable(&env).await?;
+            if hits.load(std::sync::atomic::Ordering::SeqCst)!=0{return Err("unexpected private issuer connection".into());}
             Ok::<(),Err>(())
         }.await;
         env.close().await.unwrap();
         peer.close().await;
         result.unwrap();
+        }
     }
 }
 
@@ -210,25 +187,23 @@ async fn oidc_rp_worker_seed_and_tick() {
     let _serial = SERIAL.lock().await;
     let env = flows::Env::worker_test().await.unwrap();
     let result=async{
-        let seed=request(env.gw.addr,"GET","/auth/oidc/login?provider=idfed2",String::new(),&[]).await?;
-        let (seed,_)=flows::normalize_flow(seed)?;
+        flows::login_flow(&env).await?;
         // The DELETE trigger must invalidate the running registry.
         let removed = env.c.execute("DELETE FROM system_config WHERE key='oidc_provider_idfed2_config'", &[]).await?;
         if removed != 1 {
             return Err("OIDC fixture provider was not deleted".into());
         }
         let deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(5);
-        let tick=loop{
+        loop {
             let response=request(env.gw.addr,"GET","/auth/oidc/login?provider=idfed2",String::new(),&[]).await?;
-            if response.0==400||tokio::time::Instant::now()>deadline{break response;}
+            if response.0==400{
+                common::factors::verify(flows::LOGIN,response,common::factors::problem(400,flows::LOGIN,"unknown OIDC provider"))?;
+                break;
+            }
+            flows::flow(response,"GET",None)?;
+            if tokio::time::Instant::now()>deadline{return Err("deleted provider stayed available".into());}
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        };
-        let (tick,_)=flows::normalize_flow(tick)?;
-        let actual=json!({"format":1,"go_source":SOURCE,"worker":"oidc_rp","seed":seed,"tick":tick,"effects":[],"audit":[],"notify":[]});
-        let path=corpus().join("worker.json");
-        if env.recording&&!path.exists(){setjoin_conformance::golden::record(&path,&actual)?;}
-        let expected=observation::expected_for(&path,&actual)?;
-        setjoin_conformance::golden::compare(&expected,&actual)?;
+        }
         Ok::<(),Err>(())
     }.await;
     env.close().await.unwrap();
@@ -263,8 +238,6 @@ async fn callback_normalized_identity() {
     }
 }
 
-#[path = "rp_oracle/link.rs"]
-mod link;
 #[tokio::test]
 async fn link_success() {
     link::begin("success").await.unwrap();
@@ -311,53 +284,33 @@ async fn link_repeat() {
     link::begin("repeat").await.unwrap();
 }
 #[tokio::test]
-async fn callback_status_mutant() {
-    settlement::run_variant("success", true).await.unwrap();
-}
-#[tokio::test]
-async fn link_status_mutant() {
-    link::begin_variant("success", true).await.unwrap();
-}
-#[path = "rp_oracle/mux.rs"]
-mod mux;
-#[tokio::test]
 async fn alias_success() {
-    mux::run("alias", "success", false).await.unwrap();
+    mux::run("alias", "success" ).await.unwrap();
 }
 #[tokio::test]
 async fn alias_cross_tenant() {
-    mux::run("alias", "cross-tenant", false).await.unwrap();
+    mux::run("alias", "cross-tenant" ).await.unwrap();
 }
 #[tokio::test]
 async fn alias_invalid_input() {
-    mux::run("alias", "invalid-input", false).await.unwrap();
+    mux::run("alias", "invalid-input" ).await.unwrap();
 }
 #[tokio::test]
 async fn alias_head() {
-    mux::run("alias", "head", false).await.unwrap();
-}
-#[tokio::test]
-async fn alias_status_mutant() {
-    mux::run("alias", "success", true).await.unwrap();
+    mux::run("alias", "head" ).await.unwrap();
 }
 #[tokio::test]
 async fn mux_success() {
-    mux::run("mux", "success", false).await.unwrap();
+    mux::run("mux", "success" ).await.unwrap();
 }
 #[tokio::test]
 async fn mux_cross_tenant() {
-    mux::run("mux", "cross-tenant", false).await.unwrap();
+    mux::run("mux", "cross-tenant" ).await.unwrap();
 }
 #[tokio::test]
 async fn mux_invalid_input() {
-    mux::run("mux", "invalid-input", false).await.unwrap();
+    mux::run("mux", "invalid-input" ).await.unwrap();
 }
-#[tokio::test]
-async fn mux_status_mutant() {
-    mux::run("mux", "success", true).await.unwrap();
-}
-#[path = "rp_oracle/observation.rs"]
-mod observation;
 
 #[tokio::test]
 async fn callback_client_secret() {

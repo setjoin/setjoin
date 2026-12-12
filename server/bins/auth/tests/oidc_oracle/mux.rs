@@ -1,21 +1,31 @@
-use super::grants::Env;
+//! Public namespace ownership and the auth handler's own unknown-child replies.
 use super::*;
-pub(super) async fn run(route: &str, kind: &str, mutant: bool) -> Result<(), Err> {
-    let _serial = SERIAL.lock().await;
-    let env = Env::start(false).await?;
-    let result=async{
-  let(path,key)=match route{"well_known_mux"=>("/.well-known/not-a-provider-route","* /.well-known/ mux"),"authorize_mux"=>("/authorize/unknown","* /authorize/"),"oauth_namespace"=>("/oauth","* /oauth"),"gateway_oauth_mux"=>("/oauth/unknown","* /oauth/"),_=>("/oauth/unknown","* /oauth/ mux")};
-  let before=env.stores(&[]).await?;env.status_mutation.store(mutant,std::sync::atomic::Ordering::SeqCst);
-  let public=matches!(route,"authorize_mux"|"oauth_namespace"|"gateway_oauth_mux");
-  let front=if public{Some(gateway_mode(env.auth.addr,if env.recording{Some(std::env::var("GOFREE_RECORD_GATEWAY_UPSTREAM").expect("public namespace recording requires the owned Go mail gateway"))}else{None},true,Some(env.status_mutation.clone())).await)}else{None};
-  let response=request(front.as_ref().map_or(env.gw.addr,|f|f.addr),"GET",path,if kind=="invalid-input"{"{".into()}else{String::new()},if kind=="cross-tenant"{&[("authorization","Bearer foreign")]}else{&[]}).await;
-  if let Some(front)=front{let metrics=request(front.addr,"GET","/_gateway/metrics",String::new(),&[]).await;front.close().await;if !env.recording&&!setjoin_conformance::active_metrics(&metrics?.2){return Err("invalid host metrics".into());}}let response=response?;
-  if !mutant&&response.0!=404{return Err(format!("mux status {} body {}",response.0,response.2).into());}
-  let after=env.stores(&[]).await?;
-  let actual=json!({"format":1,"go_source":SOURCE,"route":key,"case":format!("{route}-{kind}"),"observation":{"request":{"method":"*","path":key.split(' ').nth(1).unwrap(),"wire_method":"GET","wire_path":path},"response":{"status":response.0,"headers":response.1,"body":response.2},"effects":[{"table":"auth_attempts","before":before["attempts"],"after":after["attempts"]}],"audit":[],"notify":[]}});
-  let file=corpus().join("goldens").join(format!("{route}-{kind}.json"));if env.recording&&!file.exists(){golden::record(&file,&actual)?;}
-  super::grants::observe(env.recording,&file,&actual,&before,&after,mutant)?;Ok::<(),Err>(())
- }.await;
+
+pub(super) async fn run(route:&str,kind:&str)->Result<(),Err>{
+    let _serial=SERIAL.lock().await;
+    let public=matches!(route,"authorize_mux"|"oauth_namespace"|"gateway_oauth_mux");
+    let env=grants::Env::start(public).await?;
+    let result=check(&env,route,kind).await;
     env.close().await?;
     result
+}
+
+pub(super) async fn check(env:&grants::Env,route:&str,kind:&str)->Result<(),Err>{
+    let mut headers=json!({"content-type":"text/plain; charset=utf-8","x-content-type-options":"nosniff"});
+    let path=match route{
+        "well_known_mux"=>"/.well-known/not-a-provider-route",
+        "authorize_mux"=>"/authorize/unknown",
+        "oauth_namespace"=>"/oauth",
+        "gateway_oauth_mux"|"oauth_mux"=>"/oauth/unknown",
+        _=>return Err("unknown namespace".into()),
+    };
+    if matches!(route,"well_known_mux"|"oauth_mux"){headers["vary"]=json!("Origin")}
+    else {headers["cache-control"]=json!("no-store")}
+    let (body,hs)=match kind{
+        "success"=>("",vec![]),
+        "cross-tenant"=>("",vec![("authorization","Bearer foreign")]),
+        "invalid-input"=>("{",vec![]),
+        _=>return Err("unknown namespace check".into()),
+    };
+    env.send("GET",path,body.into(),&hs).await?.verify((404,headers,json!("404 page not found\n")),&[])
 }

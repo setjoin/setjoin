@@ -326,11 +326,17 @@ WebAuthn (#335) lives in `src/webauthn.rs` and the Identity domain's
 [profile contract](../../crates/domains/identity/WEBAUTHN.md). Listing and naming
 share established-session signature/revocation admission and naming retains
 CSRF. The single naming UPDATE repeats verified user ownership; missing,
-foreign and revoked targets remain Go's empty200 no-op. Unknown COMMIT returns
-an operation ID and never success. Detailed HTTP/effect oracle: `webauthn_oracle`.
+foreign and revoked targets return an empty 200 without a change. Unknown COMMIT returns
+an operation ID and never success. The `webauthn_oracle` tests check HTTP responses and committed effects.
+A failed user-handle write at registration or credential update during
+revocation returns a 500 problem with the
+stable detail `database error`. Keep PostgreSQL diagnostics inside the authority.
+Login completion validates JSON before the assertion. A malformed document
+or duplicate binding field returns 400 without consuming the challenge,
+changing the credential counter or recording a login event.
 
-The seven WebAuthn registrations and gateway subtree are ON by default after
-recorded HTTP/effect replay. Public login reads a MAC-authenticated Go cookie
+The seven WebAuthn registrations and the gateway subtree are enabled by
+default. Public login reads a MAC-authenticated cookie
 principal and verifies the owned stored credential before counter/token writes;
 registration and revocation consume the complete possession tuple under the
 person/users fence. Unknown commits return an actor-bound opaque operation ID.

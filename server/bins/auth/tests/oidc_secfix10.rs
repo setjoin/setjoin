@@ -1,17 +1,7 @@
-//! Secure-behaviour tests for #525 (owner-approved security fix 2026-11-05): every
-//! credential-keyed `oidc_tokens` lookup of the Rust OP goes through a worker-owned reducer
-//! that derives the user from the credential. RLS on the table is staged for the Go-deletion
-//! ticket (mailserver/sql/staged/), so these tests prove the reducer call itself: with
-//! EXECUTE revoked from the app role the flow must fail, and it works with it granted. Each
-//! fails against the matching direct-SELECT mutant restored by
-//! `scripts/dev/test-secfix10-mutants.py` (feature `oracle-mutants`, `SETJOIN_SECFIX10_MUTANT`).
-#[allow(unused_imports)]
-use crate::common;
-include!("oidc_oracle/harness.rs");
-#[path = "oidc_oracle/grants.rs"]
-mod grants;
-#[path = "oidc_oracle/tokens.rs"]
-mod tokens;
+//! Provider lookups under RLS require the worker-owned, credential-scoped reducers (#525).
+//! Revoke and restore their execution grants in the isolated test database.
+use crate::provider::{grants,tokens,SERIAL,request};
+use serde_json::Value;
 use grants::{Env, CLIENT};
 
 const FORM: (&str, &str) = ("content-type", "application/x-www-form-urlencoded");

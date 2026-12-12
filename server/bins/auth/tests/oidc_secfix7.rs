@@ -1,13 +1,7 @@
-//! Secure-behaviour tests for the owner-approved OIDC provider security fixes
-//! (2026-11-05, #523). Each test fails against the matching frozen-Go defect
-//! restored by `scripts/dev/test-secfix7-mutants.py` (feature `oracle-mutants`).
-#[allow(unused_imports)]
-use crate::common;
-include!("oidc_oracle/harness.rs");
-#[path = "oidc_oracle/grants.rs"]
-mod grants;
-#[path = "oidc_oracle/tokens.rs"]
-mod tokens;
+//! OIDC provider behavior approved in #523.
+use crate::provider::{grants,tokens,SERIAL,request,corpus};
+use serde_json::{json,Value};
+use setjoin_conformance::harness::Db;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use grants::{Env, CLIENT, OTHER};
 

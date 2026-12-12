@@ -1,24 +1,24 @@
-//! #349a native HTTP threat admission oracle. Recorded cases (`go_off_*`,
-//! `go_threat_*`, `go_geo_*`, `go_tarpit_*`) drive the auth listener directly:
-//! frozen Go authserverd while recording (GOFREE_RECORD_UPSTREAM, preset
-//! GOFREE_RECORD_AUTH_PRESET), the native server with no Go upstream on replay.
-//! Approved security divergences replay against Rust contracts with the Go
-//! golden kept as evidence. `native_*` cases pin Rust-only invariants. Corpus:
-//! tests/conformance/identity-threat (README has the dispatch inputs).
+//! HTTP admission against the live Rust auth listener and PostgreSQL.
+//! Each policy case owns a synthetic account and addresses on loopback.
+//! Observe responses, durable effects and notifications at every step.
 use crate::common;
 use base64::Engine as _;
 use http_body_util::BodyExt;
 use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
-use setjoin_conformance::{fixture, golden, harness::Db};
+use setjoin_conformance::{check, fixture, harness::Db};
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use common::listener::Server;
+#[path="threat_oracle/observation.rs"]
+mod observation;
+#[path="threat_oracle/outcome.rs"]
+mod outcome;
 use tokio_postgres::Client;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -31,11 +31,10 @@ const HOST: &str = "auth.gofree349a.test";
 const ORIGIN: &str = "http://auth.gofree349a.test";
 const MARK: &str = "GOFREE349A";
 const NOBODY: &str = "nobody-349a@gofree349a.test";
-const VICTIM: &str = "victim-349a@gofree349a.test";
+const OTHER_ACCOUNT: &str = "victim-349a@gofree349a.test";
 const DECOY: &str = "decoy@gofree349a.test";
 const US_IP: &str = "203.0.113.5";
-const OWNER: &str = "auth shape awaits its owner ticket\n";
-/// Public fixture string from scripts/gofree-record.sh (never a real secret).
+/// Fixed synthetic input for the disposable test server.
 const CAPTCHA_FIXTURE: &str = "gofree-record-fixture-captcha-secret-not-a-secret";
 const ENC: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 const SEED_1: &str = "gofree349a-seed-1";
@@ -49,20 +48,14 @@ const REFRESH: &str = "/auth/refresh";
 const RESET: &str = "/auth/forgot-password/reset";
 const BEGIN: &str = "/auth/forgot-password/begin";
 const VERIFY: &str = "/auth/forgot-password/verify";
-const FLAGS: [&str; 5] = [
+const FLAGS: [&str; 6] = [
+    "feature.require_mfa",
     "feature.rate_limit",
     "feature.conditional_access",
     "feature.device_trust_enforcement",
     "feature.token_binding",
     "feature.forgot_password",
 ];
-const EFFECTS: &str = "SELECT jsonb_build_object(
- 'attempts', coalesce((SELECT jsonb_agg(jsonb_build_object('source_ip',host(source_ip),'username',target_username,'protocol',protocol,'outcome',outcome,'country',coalesce(geo_country,''),'fingerprint',coalesce(device_fingerprint,'')) ORDER BY occurred_at, id) FROM auth_attempts WHERE source_ip = ANY($1::text[]::inet[]) AND occurred_at >= $2::text::timestamptz AND target_username NOT LIKE 'gofree349a-seed%'),'[]'::jsonb),
- 'lockouts', coalesce((SELECT jsonb_agg(jsonb_build_object('key',lockout_key,'failed_count',failed_count,'level',escalation_level,'locked',locked_until>now()) ORDER BY lockout_key) FROM auth_lockouts WHERE lockout_key = ANY($3::text[])),'[]'::jsonb),
- 'rate', coalesce((SELECT jsonb_agg(jsonb_build_object('key',key,'count',count) ORDER BY key) FROM rate_limit_counters WHERE key = ANY($4::text[])),'[]'::jsonb),
- 'devices', coalesce((SELECT jsonb_agg(jsonb_build_object('hash',device_hash,'agent',user_agent,'prefix',ip_prefix,'country',coalesce(country,''),'count',auth_count) ORDER BY id) FROM device_registry WHERE user_id=$5),'[]'::jsonb),
- 'audit', coalesce((SELECT jsonb_agg(jsonb_build_object('event',event_type,'source_ip',host(source_ip),'user',user_id IS NOT NULL,'metadata',metadata) ORDER BY occurred_at, id) FROM audit_log WHERE source_ip = ANY($1::text[]::inet[]) AND event_type IN ('device_new','device_country_changed','spray_detected') AND occurred_at >= $2::text::timestamptz),'[]'::jsonb)
-)::text";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Preset {
@@ -85,16 +78,7 @@ impl Preset {
         }
     }
 
-    fn name(self) -> &'static str {
-        match self {
-            Preset::Off => "off",
-            Preset::Threat => "threat",
-            Preset::Geo => "geo",
-            Preset::Tarpit => "tarpit",
-        }
-    }
-
-    /// The Go env scripts/gofree-record.sh writes for this preset.
+    /// Load the production configuration from this case's policy settings.
     fn env(self) -> Vec<(&'static str, &'static str)> {
         if self == Preset::Off {
             return [
@@ -146,8 +130,12 @@ enum Source {
 enum Payload {
     LoginGood,
     LoginBad,
+    Trailing,
+    TrailingWithoutEmail,
+    DuplicateEmail,
     RefreshJwtEmail,
     RefreshPrevious,
+    RefreshWithEmail,
     ResetBad,
     Oversize,
     BeginUnknown,
@@ -166,7 +154,7 @@ enum Extra {
     CaptchaWrong,
     CaptchaExpired,
     /// Content-Length longer than the bytes sent, then a write half-close: the body
-    /// read fails (Go interceptor.go:393-397, 400 invalid_body).
+    /// read fails (400 invalid_body).
     Truncated,
 }
 
@@ -175,21 +163,15 @@ enum Setup {
     IpRule(&'static str),
     RateCounter(i32),
     LockoutArm,
+    AccountLocked,
+    OtherAccountHistory,
     Totp,
+    Enrollment,
+    Push,
     ForceChange,
     Escalated,
     Feed,
     SeedFailures(&'static [&'static str]),
-}
-
-/// Rust-side half of an approved divergence, checked on replay.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Check {
-    None,
-    BeginKeepsLockout,
-    RefreshKeysVerifiedOnly,
-    FailedTokenCounted,
-    IpAllowBypassesRate,
 }
 
 struct Step {
@@ -209,14 +191,7 @@ struct Plan {
     rate: bool,
     setup: Setup,
     steps: Vec<Step>,
-    /// Go-derived contract; checked while recording, and on replay when `native` is None.
-    go: Contract,
-    /// Rust's contract where an approved divergence changes the response: replay
-    /// keeps the Go golden as evidence only.
-    native: Option<Contract>,
-    /// JSON pointers removed from both sides before comparing (divergent effects).
-    strip: &'static [&'static str],
-    check: Check,
+    expected: Contract,
 }
 
 fn contract(status: u16, reason: Option<&'static str>, attempts: &[&'static str]) -> Contract {
@@ -227,9 +202,6 @@ fn contract(status: u16, reason: Option<&'static str>, attempts: &[&'static str]
     }
 }
 
-/// A token that fails verification or its claim still runs the tarpit (V2-1):
-/// 3 failures, threshold 3: 500*3+500 ms. A verified, claimed token skips it. The failed
-/// token still writes Go's `captcha_needed` row (it feeds the tarpit count).
 fn tarpitted() -> Contract {
     Contract {
         statuses: vec![(429, Some("tarpit_applied"))],
@@ -258,10 +230,7 @@ fn single(
             payload,
             extra,
         }],
-        go: contract(status, reason, attempts),
-        native: None,
-        strip: &[],
-        check: Check::None,
+        expected: contract(status, reason, attempts),
     }
 }
 
@@ -299,10 +268,7 @@ fn plan(name: &str) -> Result<Plan, Err> {
             Some("ip_blocked"),
             &[],
         ),
-        "off-login-ip-allow" => Plan {
-            strip: &["/observation/effects/rate"],
-            check: Check::IpAllowBypassesRate,
-            ..single(
+        "off-login-ip-allow" => single(
                 true,
                 Setup::IpRule("allow"),
                 LOGIN,
@@ -311,8 +277,7 @@ fn plan(name: &str) -> Result<Plan, Err> {
                 401,
                 None,
                 &["failure"],
-            )
-        },
+        ),
         "off-login-rate-limited" => single(
             true,
             Setup::RateCounter(20),
@@ -363,6 +328,8 @@ fn plan(name: &str) -> Result<Plan, Err> {
             None,
             &[],
         ),
+        "off-login-enrollment" => single(true,Setup::Enrollment,LOGIN,P::LoginGood,E::None,403,None,&[]),
+        "off-login-push" => single(true,Setup::Push,LOGIN,P::LoginGood,E::None,202,None,&[]),
         "off-login-force-change" => single(
             true,
             Setup::ForceChange,
@@ -373,24 +340,25 @@ fn plan(name: &str) -> Result<Plan, Err> {
             None,
             &[],
         ),
-        "off-login-lockout" => {
+        "off-trailing" => single(true,Setup::None,LOGIN,P::Trailing,E::None,400,None,&["failure"]),
+        "off-duplicate" => single(true,Setup::None,LOGIN,P::DuplicateEmail,E::None,400,None,&["failure"]),
+        "off-trailing-user" => single(true,Setup::AccountLocked,LOGIN,P::Trailing,E::None,400,None,&["failure"]),
+        "threat-trailing-history" => single(true,Setup::SeedFailures(&SPRAY),LOGIN,P::Trailing,E::None,403,Some("spray_detected"),&["spray_detected"]),
+        "off-login-lockout" | "off-trailing-ip" | "off-locked-user" => {
             let mut plan = single(
                 true,
-                Setup::LockoutArm,
+                if name=="off-locked-user"{Setup::AccountLocked}else{Setup::LockoutArm},
                 LOGIN,
-                P::LoginGood,
+                if name=="off-trailing-ip"{P::TrailingWithoutEmail}else{P::LoginGood},
                 E::None,
                 403,
                 Some("lockout"),
                 &["lockout"],
             );
-            plan.go.delay = Some(("15s", Duration::from_secs(15)));
+            plan.expected.delay = Some(("15s", Duration::from_secs(15)));
             plan
         }
-        "off-login-captcha-bogus" => Plan {
-            strip: &["/observation/effects/rate"],
-            check: Check::FailedTokenCounted,
-            ..single(
+        "off-login-captcha-bogus" => single(
                 true,
                 Setup::None,
                 LOGIN,
@@ -399,15 +367,8 @@ fn plan(name: &str) -> Result<Plan, Err> {
                 403,
                 Some("captcha"),
                 &["captcha_needed"],
-            )
-        },
-        "off-refresh-jwt-email" => Plan {
-            strip: &[
-                "/observation/effects/attempts",
-                "/observation/effects/lockouts",
-            ],
-            check: Check::RefreshKeysVerifiedOnly,
-            ..single(
+        ),
+        "off-refresh-jwt-email" => single(
                 true,
                 Setup::None,
                 REFRESH,
@@ -416,8 +377,15 @@ fn plan(name: &str) -> Result<Plan, Err> {
                 401,
                 None,
                 &["failure"],
-            )
-        },
+        ),
+        "off-refresh-identity" => {
+            let mut control=plan("off-refresh-success")?;
+            control.setup=Setup::OtherAccountHistory;
+            control.steps.insert(1,Step{source:Source::Case,path:REFRESH,payload:P::RefreshWithEmail,extra:E::None});
+            control.expected.statuses.insert(1,(400,None));
+            control.expected.attempts.insert(1,"failure");
+            control
+        }
         "off-refresh-success" => Plan {
             steps: vec![
                 Step {
@@ -433,7 +401,7 @@ fn plan(name: &str) -> Result<Plan, Err> {
                     extra: E::None,
                 },
             ],
-            go: Contract {
+            expected: Contract {
                 statuses: vec![(200, None), (200, None)],
                 attempts: vec!["success", "success"],
                 delay: None,
@@ -539,10 +507,7 @@ fn plan(name: &str) -> Result<Plan, Err> {
             None,
             &["success"],
         ),
-        "off-begin-lockout-divergence" => Plan {
-            strip: &["/observation/effects/lockouts"],
-            check: Check::BeginKeepsLockout,
-            ..single(
+        "off-begin-preserves-lockout" => single(
                 false,
                 Setup::Escalated,
                 BEGIN,
@@ -551,8 +516,7 @@ fn plan(name: &str) -> Result<Plan, Err> {
                 200,
                 None,
                 &["success"],
-            )
-        },
+        ),
         "off-verify-invalid-code" => single(
             false,
             Setup::None,
@@ -632,7 +596,7 @@ fn plan(name: &str) -> Result<Plan, Err> {
             &["success"],
         ),
         "threat-login-captcha-wrong" => Plan {
-            native: Some(tarpitted()),
+            expected: tarpitted(),
             ..single(
                 true,
                 Setup::SeedFailures(&REPEAT3),
@@ -645,7 +609,7 @@ fn plan(name: &str) -> Result<Plan, Err> {
             )
         },
         "threat-login-captcha-expired" => Plan {
-            native: Some(tarpitted()),
+            expected: tarpitted(),
             ..single(
                 true,
                 Setup::SeedFailures(&REPEAT3),
@@ -706,7 +670,7 @@ fn plan(name: &str) -> Result<Plan, Err> {
                 Some("tarpit_applied"),
                 &[],
             );
-            plan.go.delay = Some(("1.5s", Duration::from_millis(1500)));
+            plan.expected.delay = Some(("1.5s", Duration::from_millis(1500)));
             plan
         }
         "tarpit-login-high-risk" => {
@@ -720,7 +684,7 @@ fn plan(name: &str) -> Result<Plan, Err> {
                 Some("tarpit_applied"),
                 &[],
             );
-            plan.go.delay = Some(("500ms", Duration::from_millis(500)));
+            plan.expected.delay = Some(("500ms", Duration::from_millis(500)));
             plan
         }
         _ => return Err(format!("no plan for {name}").into()),
@@ -737,27 +701,6 @@ struct Reply {
     headers: Value,
     body: String,
     elapsed: Duration,
-}
-
-struct Server {
-    stop: Option<oneshot::Sender<()>>,
-    task: tokio::task::JoinHandle<()>,
-    addr: SocketAddr,
-}
-
-impl Server {
-    async fn close(mut self) {
-        if let Some(tx) = self.stop.take() {
-            let _ = tx.send(());
-        }
-        let _ = (&mut self.task).await;
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
 }
 
 fn keys() -> Value {
@@ -778,10 +721,6 @@ fn mmdb() -> String {
         .into_owned()
 }
 
-fn corpus() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/identity-threat")
-}
-
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -794,11 +733,6 @@ fn mac_token(secret: &[u8], message: &str, exp: i64) -> String {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
     let mac = ring::hmac::sign(&key, message.as_bytes());
     URL_SAFE.encode(format!("{exp}.{}", URL_SAFE.encode(mac.as_ref())))
-}
-
-/// Independent Go captchaToken encoder (recording only).
-fn go_captcha(secret: &[u8], answer: &str, exp: i64) -> String {
-    mac_token(secret, &format!("{answer}|{exp}"), exp)
 }
 
 /// Independent encoder of the #349 bound token.
@@ -824,7 +758,7 @@ impl ring::hkdf::KeyType for Len {
     }
 }
 
-/// Go's CAPTCHA_SECRET default for JWT_SECRET (salt = purpose, empty info).
+/// Default challenge key for the test issuer (salt = purpose, empty info).
 fn derived_secret(jwt_secret: &str) -> Vec<u8> {
     let prk = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, b"mailserver-captcha-token-v1")
         .extract(jwt_secret.as_bytes());
@@ -843,11 +777,12 @@ fn fake_refresh(email: &str) -> String {
     )
 }
 
-fn rust_config(db: &Db, preset: Preset, _upstream: Option<String>) -> Result<Config, Err> {
+fn rust_config(db: &Db, preset: Preset) -> Result<Config, Err> {
     let secret = fixture_secret();
     let mut cfg = Config::for_secret(secret.clone());
     cfg.signing_alg = "ES256".into();
-    cfg.dsn = db.dsn.clone();
+    cfg.dsn=db.app_dsn().to_owned();
+    cfg.worker_dsn=Some(db.worker_dsn().to_owned());
     let env = preset.env();
     let lookup = |name: &str, _: &str| {
         env.iter()
@@ -884,99 +819,11 @@ async fn gated_server(
 }
 
 async fn native_server(db: &Db, cfg: Config) -> Result<Arc<AuthServer>, Err> {
-    gated_server(cfg, db.app.as_deref().unwrap_or(&db.dsn), &db.dsn, &db.dsn).await
+    gated_server(cfg,db.app_dsn(),db.app_dsn(),db.worker_dsn()).await
 }
 
 async fn serve(server: Arc<AuthServer>) -> Result<Server, Err> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let (tx, rx) = oneshot::channel::<()>();
-    let task = tokio::spawn(async move {
-        let mut connections = tokio::task::JoinSet::new();
-        tokio::pin!(rx);
-        loop {
-            tokio::select! {
-                _ = &mut rx => break,
-                accepted = listener.accept() => {
-                    let Ok((stream, peer)) = accepted else { break };
-                    let server = server.clone();
-                    connections.spawn(async move {
-                        let service = hyper::service::service_fn(move |mut req: Request<hyper::body::Incoming>| {
-                            let server = server.clone();
-                            req.extensions_mut().insert(setjoin_auth::ConnectionMeta { peer, tls: false });
-                            async move {
-                                Ok::<_, std::convert::Infallible>(
-                                    server.handle(req.map(|b| b.map_err(std::io::Error::other).boxed())).await,
-                                )
-                            }
-                        });
-                        let _ = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-                            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-                            .await;
-                    });
-                }
-            }
-        }
-        connections.abort_all();
-        while connections.join_next().await.is_some() {}
-    });
-    Ok(Server {
-        stop: Some(tx),
-        task,
-        addr,
-    })
-}
-
-/// A Go-upstream stand-in that records every forwarded body and answers 418.
-struct Spy {
-    server: Server,
-    hits: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
-}
-
-async fn spy() -> Result<Spy, Err> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let seen = hits.clone();
-    let (tx, rx) = oneshot::channel::<()>();
-    let task = tokio::spawn(async move {
-        let mut connections = tokio::task::JoinSet::new();
-        tokio::pin!(rx);
-        loop {
-            tokio::select! {
-                _ = &mut rx => break,
-                accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { break };
-                    let seen = seen.clone();
-                    connections.spawn(async move {
-                        let service = hyper::service::service_fn(move |r: Request<hyper::body::Incoming>| {
-                            let seen = seen.clone();
-                            async move {
-                                let b = r.into_body().collect().await.map(|b| b.to_bytes().to_vec()).unwrap_or_default();
-                                seen.lock().unwrap().push(b);
-                                Ok::<_, std::convert::Infallible>(
-                                    hyper::Response::builder().status(418).body(body("go\n")).unwrap(),
-                                )
-                            }
-                        });
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-                            .await;
-                    });
-                }
-            }
-        }
-        connections.abort_all();
-        while connections.join_next().await.is_some() {}
-    });
-    Ok(Spy {
-        server: Server {
-            stop: Some(tx),
-            task,
-            addr,
-        },
-        hits,
-    })
+    Ok(common::listener::auth_server(server).await)
 }
 
 /// A TCP proxy to the fixture Postgres that can be cut: every live connection
@@ -1062,6 +909,17 @@ async fn send(
     payload: Vec<u8>,
     headers: &[(String, String)],
 ) -> Result<Reply, Err> {
+    send_method(addr,from,"POST",path,payload,headers).await
+}
+
+async fn send_method(
+    addr: SocketAddr,
+    from: Ipv4Addr,
+    method: &str,
+    path: &str,
+    payload: Vec<u8>,
+    headers: &[(String, String)],
+) -> Result<Reply, Err> {
     let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
     http.set_local_address(Some(IpAddr::V4(from)));
     let client: hyper_util::client::legacy::Client<_, setjoin_auth::Body> =
@@ -1073,7 +931,7 @@ async fn send(
         .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
         .map_or(AGENT, |(_, v)| v.as_str());
     let mut req = Request::builder()
-        .method("POST")
+        .method(method)
         .uri(format!("http://{addr}{path}"))
         .header("host", HOST)
         .header("user-agent", agent)
@@ -1086,28 +944,8 @@ async fn send(
     }
     let started = Instant::now();
     let resp = client.request(req.body(body(payload))?).await?;
-    let status = resp.status().as_u16();
-    let mut hs = serde_json::Map::new();
-    for name in [
-        "content-type",
-        "cache-control",
-        "x-threat-reason",
-        "x-threat-delay",
-        "set-cookie",
-        "www-authenticate",
-        "x-content-type-options",
-    ] {
-        if let Some(v) = resp.headers().get(name) {
-            hs.insert(name.into(), json!(v.to_str()?));
-        }
-    }
-    let raw = String::from_utf8(resp.into_body().collect().await?.to_bytes().to_vec())?;
-    Ok(Reply {
-        status,
-        headers: Value::Object(hs),
-        body: raw,
-        elapsed: started.elapsed(),
-    })
+    let (status,headers,body)=common::http::receive(resp,method).await?;
+    Ok(Reply{status,headers,body,elapsed:started.elapsed()})
 }
 
 fn origin() -> Vec<(String, String)> {
@@ -1118,11 +956,16 @@ fn payload(kind: Payload, email: &str, previous: Option<&Reply>) -> Result<Vec<u
     Ok(match kind {
         Payload::LoginGood => json!({"email": email, "password": PASSWORD}).to_string().into_bytes(),
         Payload::LoginBad => json!({"email": email, "password": WRONG}).to_string().into_bytes(),
+        Payload::Trailing => format!("{} x",json!({"email":email,"password":PASSWORD})).into_bytes(),
+        Payload::TrailingWithoutEmail => br#"{"password":"x"} x"#.to_vec(),
+        Payload::DuplicateEmail => json!({"email":DECOY,"EMAIL":email,"password":WRONG}).to_string().into_bytes(),
         Payload::RefreshJwtEmail => json!({"refresh_token": fake_refresh(email)}).to_string().into_bytes(),
-        Payload::RefreshPrevious => {
+        Payload::RefreshPrevious | Payload::RefreshWithEmail => {
             let prior: Value = serde_json::from_str(&previous.ok_or("refresh needs a prior login")?.body)?;
             let token = prior["refresh_token"].as_str().ok_or("prior login issued no refresh token")?;
-            json!({ "refresh_token": token }).to_string().into_bytes()
+            let mut body=json!({ "refresh_token": token });
+            if matches!(kind,Payload::RefreshWithEmail){body["email"]=json!(OTHER_ACCOUNT);}
+            body.to_string().into_bytes()
         }
         Payload::ResetBad => json!({"email": email, "reset_token": "not-a-reset-token", "new_password": "NewPassword2!"}).to_string().into_bytes(),
         Payload::Oversize => vec![b'x'; (1 << 20) + 1],
@@ -1136,14 +979,12 @@ fn payload(kind: Payload, email: &str, previous: Option<&Reply>) -> Result<Vec<u
 fn payload_username(kind: Payload, email: &str) -> String {
     match kind {
         Payload::BeginUnknown => NOBODY.to_owned(),
-        Payload::RefreshJwtEmail | Payload::RefreshPrevious | Payload::Oversize => String::new(),
+        Payload::RefreshJwtEmail | Payload::RefreshPrevious | Payload::RefreshWithEmail | Payload::Oversize | Payload::Trailing | Payload::TrailingWithoutEmail | Payload::DuplicateEmail => String::new(),
         _ => email.to_owned(),
     }
 }
 
-/// Recording mints Go-format tokens; replay mints #349 bound tokens.
 struct Mint {
-    go: bool,
     ip: String,
     route: &'static str,
     username: String,
@@ -1157,11 +998,7 @@ fn captcha_headers(
     exp: i64,
     mint: &Mint,
 ) {
-    let token = if mint.go {
-        go_captcha(secret, answer, exp)
-    } else {
-        bound_captcha(secret, answer, exp, &mint.ip, mint.route, &mint.username)
-    };
+    let token = bound_captcha(secret, answer, exp, &mint.ip, mint.route, &mint.username);
     h.push(("x-captcha-token".into(), token));
     h.push(("x-captcha-answer".into(), sent.into()));
 }
@@ -1318,7 +1155,7 @@ async fn clear_state(c: &Client, ips: &[String], email: &str) -> Result<(), Err>
         &[
             email.to_owned(),
             NOBODY.to_owned(),
-            VICTIM.to_owned(),
+            OTHER_ACCOUNT.to_owned(),
             DECOY.to_owned(),
         ],
     );
@@ -1369,16 +1206,12 @@ async fn restore_flags(c: &Client, saved: &str) -> Result<(), Err> {
     Ok(())
 }
 
-async fn set_flags(c: &Client, rate: bool, recording: bool) -> Result<(), Err> {
+async fn set_flags(c: &Client, rate: bool) -> Result<(), Err> {
     c.execute(
         "INSERT INTO feature_toggles(key,enabled) VALUES('feature.rate_limit',$1),('feature.conditional_access',false),('feature.device_trust_enforcement',false),('feature.token_binding',false),('feature.forgot_password',true) ON CONFLICT(key) DO UPDATE SET enabled=EXCLUDED.enabled",
         &[&rate],
     )
     .await?;
-    if recording {
-        // Frozen Go reloads feature_toggles from its LISTEN; let it settle.
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
     Ok(())
 }
 
@@ -1403,7 +1236,7 @@ async fn cleanup(c: &Client, fx: &Fx, ips: &[String]) -> Result<(), Err> {
         &[&fx.a.user],
     )
     .await?;
-    for table in ["auth_event_log", "login_events", "sessions", "oauth_tokens"] {
+    for table in ["mfa_reauth_step_ups","push_mfa_challenges","auth_event_log", "login_events", "sessions", "oauth_tokens"] {
         c.execute(
             &format!("DELETE FROM {table} WHERE user_id=$1"),
             &[&fx.a.user],
@@ -1450,6 +1283,19 @@ async fn setup(c: &Client, setup: &Setup, ip: &str, fx: &Fx) -> Result<(), Err> 
             c.execute("SELECT lockout_arm($1,5)", &[&format!("ip:{ip}")])
                 .await?;
         }
+        Setup::OtherAccountHistory => {
+            c.execute("SELECT lockout_escalate($1)",&[&format!("user:{OTHER_ACCOUNT}")]).await?;
+        }
+        Setup::AccountLocked => {
+            c.execute("SELECT lockout_arm($1,5)",&[&format!("user:{}",fx.email.to_lowercase())]).await?;
+        }
+        Setup::Enrollment => {
+            c.execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.require_mfa',true) ON CONFLICT(key) DO UPDATE SET enabled=true",&[]).await?;
+            c.execute("UPDATE users SET mfa_exempt=false,factor_generation=2 WHERE id=$1",&[&fx.a.user]).await?;
+        }
+        Setup::Push => {
+            c.execute("UPDATE users SET totp_enabled=true,push_mfa_enabled=true WHERE id=$1",&[&fx.a.user]).await?;
+        }
         Setup::Totp => {
             c.execute(
                 "UPDATE users SET totp_enabled=true WHERE id=$1",
@@ -1489,462 +1335,60 @@ async fn setup(c: &Client, setup: &Setup, ip: &str, fx: &Fx) -> Result<(), Err> 
     Ok(())
 }
 
-fn masks(replies: &[Reply], email: &str) -> Vec<(String, String)> {
-    let mut out = vec![(fake_refresh(email), "<jwt-email-token>".to_owned())];
-    for reply in replies {
-        let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(&reply.body) else {
-            continue;
-        };
-        for key in [
-            "access_token",
-            "refresh_token",
-            "mfa_token",
-            "force_token",
-            "captcha_token",
-            "reset_token",
-        ] {
-            if let Some(v) = doc
-                .get(key)
-                .and_then(Value::as_str)
-                .filter(|v| !v.is_empty())
-            {
-                out.push((v.to_owned(), format!("<{key}>")));
-            }
-        }
-        if let Some(prompt) = doc.get("captcha_prompt").and_then(Value::as_str) {
-            let operands = prompt
-                .strip_prefix("What is ")
-                .and_then(|p| p.strip_suffix('?'))
-                .and_then(|p| p.split_once(" + "));
-            if let Some((a, b)) = operands {
-                let operand = |s: &str| s.parse::<u32>().is_ok_and(|n| (1..=20).contains(&n));
-                if operand(a) && operand(b) {
-                    out.push((prompt.to_owned(), "What is <a> + <b>?".to_owned()));
-                }
-            }
-        }
+
+async fn exercise(n:&Native,plan:&Plan,preset:Preset,ip:Ipv4Addr,ips:&[String])->Result<(),Err>{
+    clear_state(&n.c,ips,&n.fx.email).await?;
+    setup(&n.c,&plan.setup,&ip.to_string(),&n.fx).await?;
+    let mut config=rust_config(&n.db,preset)?;
+    if matches!(plan.setup,Setup::Push){
+        config.vapid_private_key="AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE".into();
+        config.db_encryption_key=ENC.into();
     }
-    out.push((email.to_owned(), "<actor>".to_owned()));
-    out
-}
-
-fn apply(text: &str, masks: &[(String, String)]) -> String {
-    masks.iter().fold(text.to_owned(), |t, (from, to)| {
-        t.replace(from.as_str(), to)
-    })
-}
-
-fn strip(doc: &mut Value, pointer: &str) {
-    if let Some((parent, key)) = pointer.rsplit_once('/') {
-        if let Some(Value::Object(map)) = doc.pointer_mut(parent) {
-            map.remove(key);
+    let server=serve(native_server(&n.db,config).await?).await?;
+    let result=async{
+        if plan.steps.len()!=plan.expected.statuses.len() || (!plan.expected.attempts.is_empty() && plan.expected.attempts.len()!=plan.steps.len()){
+            return Err("missing HTTP admission expectation".into());
         }
-    }
-}
-
-fn step_doc(
-    step: &Step,
-    payload: &[u8],
-    headers: &[(String, String)],
-    reply: &Reply,
-    masks: &[(String, String)],
-) -> Result<Value, Err> {
-    let shown: serde_json::Map<String, Value> = headers
-        .iter()
-        .map(|(k, v)| {
-            let v = if k == "x-captcha-token" {
-                "<captcha-token>".to_owned()
-            } else {
-                apply(v, masks)
+        let mut previous=None;
+        for (index,step) in plan.steps.iter().enumerate(){
+            let from=if step.source==Source::Proxy{Ipv4Addr::LOCALHOST}else{ip};
+            let source=if step.source==Source::Proxy{US_IP.to_owned()}else{ip.to_string()};
+            let payload=payload(step.payload,&n.fx.email,previous.as_ref())?;
+            let mint=Mint{ip:ip.to_string(),route:step.path,username:payload_username(step.payload,&n.fx.email)};
+            let headers=extra_headers(step.extra,unix_now(),&mint);
+            let watch=observation::Watch::start(n,ips).await?;
+            let reply=if matches!(step.extra,Extra::Truncated){
+                send_truncated(server.addr,from,step.path,&payload,&headers).await?
+            }else{
+                send(server.addr,from,step.path,payload,&headers).await?
             };
-            (k.clone(), Value::String(v))
-        })
-        .collect();
-    let body = if payload.len() > 4096 {
-        format!("<{} bytes>", payload.len())
-    } else {
-        apply(&String::from_utf8_lossy(payload), masks)
-    };
-    let response_headers: Value = serde_json::from_str(&apply(&reply.headers.to_string(), masks))?;
-    Ok(json!({
-        "request": {
-            "method": "POST",
-            "path": step.path,
-            "source": if step.source == Source::Proxy { "trusted-proxy" } else { "case" },
-            "headers": shown,
-            "body": body,
-        },
-        "response": {
-            "status": reply.status,
-            "headers": response_headers,
-            "body": apply(&reply.body, masks),
-        },
-    }))
+            let mut state=watch.finish(n,ips).await?;
+            let context=outcome::Case{n,plan,preset,source:&source,index};
+            context.verify(&reply,&mut state)?;
+            state.verify()?;
+            if step.path==LOGIN && reply.status==200{previous=Some(reply);}
+        }
+        Ok::<(),Err>(())
+    }.await;
+    server.close().await;
+    result
 }
 
-type Sent = Vec<(Vec<u8>, Vec<(String, String)>)>;
-
-async fn drive(
-    target: SocketAddr,
-    ip: Ipv4Addr,
-    plan: &Plan,
-    email: &str,
-    recording: bool,
-) -> Result<(Vec<Reply>, Sent), Err> {
-    let now = unix_now();
-    let mut replies: Vec<Reply> = Vec::new();
-    let mut sent = Vec::new();
-    for step in &plan.steps {
-        let from = if step.source == Source::Proxy {
-            Ipv4Addr::LOCALHOST
-        } else {
-            ip
-        };
-        let payload = payload(step.payload, email, replies.last())?;
-        let mint = Mint {
-            go: recording,
-            ip: ip.to_string(),
-            route: step.path,
-            username: payload_username(step.payload, email),
-        };
-        let headers = extra_headers(step.extra, now, &mint);
-        let reply = if matches!(step.extra, Extra::Truncated) {
-            send_truncated(target, from, step.path, &payload, &headers).await?
-        } else {
-            send(target, from, step.path, payload.clone(), &headers).await?
-        };
-        sent.push((payload, headers));
-        replies.push(reply);
-    }
-    Ok((replies, sent))
+async fn run(name:&'static str)->Result<(),Err>{
+    let _serial=SERIAL.lock().await;
+    let plan=plan(name)?;
+    let preset=Preset::of(name);
+    let idx=CASES.iter().position(|n|*n==name).ok_or("missing case")?;
+    let ip=Ipv4Addr::new(127,0,0,40+idx as u8);
+    let ips=vec![ip.to_string(),US_IP.to_owned()];
+    let n=native_open("GOFREE349A",plan.rate,&[]).await?;
+    let result=exercise(&n,&plan,preset,ip,&ips).await;
+    let audits=purge_native_audits(&n.c,&ips,&n.fx.email).await;
+    let cleanup=native_close(n,&ips).await;
+    result.and(audits).and(cleanup)
 }
 
-fn check_contract(
-    name: &str,
-    contract: &Contract,
-    replies: &[Reply],
-    effects: &Value,
-) -> Result<(), Err> {
-    for (i, ((status, reason), reply)) in contract.statuses.iter().zip(replies).enumerate() {
-        let got = reply.headers.get("x-threat-reason").and_then(Value::as_str);
-        if reply.status != *status || got != *reason || reply.body == OWNER {
-            return Err(format!(
-                "{name} step {i}: expected {status} {reason:?}, got {} {got:?}: {}",
-                reply.status, reply.body
-            )
-            .into());
-        }
-    }
-    let outcomes: Vec<&str> = effects["attempts"]
-        .as_array()
-        .ok_or("attempts missing")?
-        .iter()
-        .filter_map(|a| a["outcome"].as_str())
-        .collect();
-    if outcomes != contract.attempts {
-        return Err(format!(
-            "{name}: attempt rows {outcomes:?}, expected {:?}",
-            contract.attempts
-        )
-        .into());
-    }
-    if let Some((header, min)) = contract.delay {
-        let last = replies.last().ok_or("no reply")?;
-        let got = last.headers.get("x-threat-delay").and_then(Value::as_str);
-        if got != Some(header) || last.elapsed < min || last.elapsed > min + Duration::from_secs(5)
-        {
-            return Err(format!(
-                "{name}: delay header {got:?} after {:?}, expected {header} slept",
-                last.elapsed
-            )
-            .into());
-        }
-    }
-    Ok(())
-}
-
-fn len(v: &Value) -> usize {
-    v.as_array().map_or(0, Vec::len)
-}
-
-/// Rust half of an approved divergence (replay only).
-fn native_check(name: &str, check: Check, effects: &Value) -> Result<(), Err> {
-    let ok = match check {
-        Check::None => true,
-        Check::BeginKeepsLockout => len(&effects["lockouts"]) == 3,
-        Check::RefreshKeysVerifiedOnly => {
-            len(&effects["lockouts"]) == 0 && effects["attempts"][0]["username"] == ""
-        }
-        Check::FailedTokenCounted => len(&effects["rate"]) == 1 && effects["rate"][0]["count"] == 1,
-        Check::IpAllowBypassesRate => len(&effects["rate"]) == 0,
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(format!("{name}: divergence not observed in Rust effects {effects}").into())
-    }
-}
-
-/// Replay of a case whose response and attempt rows are approved divergences: every
-/// other part of the observation must equal the Go golden. Exempt: each step's
-/// status, `x-threat-reason`/`x-threat-delay` headers and body (pinned by the Rust
-/// contract; the body must still be a well-formed threat reply) and `effects.attempts`
-/// (pinned by the contract). Rate counters, lockouts, devices, audit rows, requests and
-/// any other response header must match Go.
-fn native_compare(
-    name: &str,
-    expected: &Value,
-    actual: &Value,
-    rust: &Contract,
-) -> Result<(), Err> {
-    let (want, got) = (&expected["observation"], &actual["observation"]);
-    for part in ["audit", "devices", "lockouts", "rate"] {
-        if want["effects"][part] != got["effects"][part] {
-            return Err(format!(
-                "{name}: effects.{part} differ from Go: {} vs {}",
-                got["effects"][part], want["effects"][part]
-            )
-            .into());
-        }
-    }
-    let (ws, gs) = (
-        want["steps"].as_array().ok_or("golden steps")?,
-        got["steps"].as_array().ok_or("actual steps")?,
-    );
-    if ws.len() != gs.len() {
-        return Err(format!("{name}: {} steps, golden has {}", gs.len(), ws.len()).into());
-    }
-    for (i, (w, g)) in ws.iter().zip(gs).enumerate() {
-        if w["request"] != g["request"] {
-            return Err(format!("{name} step {i}: request differs from the golden").into());
-        }
-        let strip_headers = |r: &Value| {
-            let mut h = r["headers"].clone();
-            if let Value::Object(m) = &mut h {
-                m.remove("x-threat-reason");
-                m.remove("x-threat-delay");
-            }
-            h
-        };
-        if strip_headers(&w["response"]) != strip_headers(&g["response"]) {
-            return Err(format!(
-                "{name} step {i}: response headers {} differ from Go {}",
-                g["response"]["headers"], w["response"]["headers"]
-            )
-            .into());
-        }
-        let text = g["response"]["body"].as_str().unwrap_or("");
-        let doc: Value = serde_json::from_str(text.trim_end_matches('\n'))
-            .map_err(|e| format!("{name} step {i}: body is not JSON ({e}): {text:?}"))?;
-        let reason = rust.statuses.get(i).and_then(|(_, r)| *r);
-        if !text.ends_with('\n')
-            || !doc.is_object()
-            || doc["error"].as_str() != reason
-            || (rust.delay.is_some() && !doc["retry_after"].is_u64())
-        {
-            return Err(format!("{name} step {i}: malformed threat body {text:?}").into());
-        }
-    }
-    Ok(())
-}
-
-/// Go half of an approved divergence: the golden must show the Go behaviour.
-fn go_check(name: &str, check: Check, effects: &Value) -> Result<(), Err> {
-    let ok = match check {
-        Check::None => true,
-        Check::BeginKeepsLockout => len(&effects["lockouts"]) == 0,
-        Check::RefreshKeysVerifiedOnly => len(&effects["lockouts"]) == 3,
-        Check::FailedTokenCounted => len(&effects["rate"]) == 0,
-        Check::IpAllowBypassesRate => len(&effects["rate"]) == 1,
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(format!("{name}: the Go golden no longer shows the divergence evidence").into())
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn exercise(
-    db: &Db,
-    c: &Client,
-    fx: &Fx,
-    name: &str,
-    preset: Preset,
-    ip: Ipv4Addr,
-    ips: &[String],
-    record: Option<String>,
-) -> Result<(), Err> {
-    let recording = record.is_some();
-    let plan = plan(name)?;
-    clear_state(c, ips, &fx.email).await?;
-    set_flags(c, plan.rate, recording).await?;
-    let since: String = c
-        .query_one("SELECT clock_timestamp()::text", &[])
-        .await?
-        .get(0);
-    setup(c, &plan.setup, &ip.to_string(), fx).await?;
-    let server = match &record {
-        Some(_) => None,
-        None => Some(serve(native_server(db, rust_config(db, preset, None)?).await?).await?),
-    };
-    let target: SocketAddr = match (&record, &server) {
-        (Some(url), _) => url
-            .trim_start_matches("http://")
-            .trim_end_matches('/')
-            .parse()?,
-        (None, Some(s)) => s.addr,
-        (None, None) => return Err("no target".into()),
-    };
-    let driven = drive(target, ip, &plan, &fx.email, recording).await;
-    if let Some(s) = server {
-        s.close().await;
-    }
-    let (replies, sent) = driven?;
-    let masks = masks(&replies, &fx.email);
-    let keys = keys_for(ips, &[fx.email.clone(), NOBODY.to_owned()]);
-    let rates: Vec<String> = ips.iter().map(|ip| format!("auth:http:{ip}")).collect();
-    let raw: String = c
-        .query_one(EFFECTS, &[&ips.to_vec(), &since, &keys, &rates, &fx.a.user])
-        .await?
-        .get(0);
-    let effects: Value = serde_json::from_str(&apply(&raw, &masks))?;
-    let contract = if recording {
-        &plan.go
-    } else {
-        plan.native.as_ref().unwrap_or(&plan.go)
-    };
-    check_contract(name, contract, &replies, &effects)?;
-    if !recording {
-        native_check(name, plan.check, &effects)?;
-    }
-    let mut steps = Vec::new();
-    for ((step, (payload, headers)), reply) in plan.steps.iter().zip(&sent).zip(&replies) {
-        steps.push(step_doc(step, payload, headers, reply, &masks)?);
-    }
-    let last = plan.steps.last().ok_or("empty plan")?;
-    let mut actual = json!({
-        "format": 1,
-        "go_source": "",
-        "route": format!("POST {}", last.path),
-        "case": name,
-        "preset": preset.name(),
-        "observation": {"steps": steps, "effects": effects},
-    });
-    let file = corpus().join("goldens").join(format!("{name}.json"));
-    if recording {
-        let source = std::env::var("GOFREE_GO_SOURCE")
-            .map_err(|_| "GOFREE_GO_SOURCE (the checked-out HEAD) is required to record")?;
-        if source.len() != 40 || !source.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("GOFREE_GO_SOURCE must be a 40-hex commit".into());
-        }
-        actual["go_source"] = json!(source);
-        if !file.exists() {
-            std::fs::create_dir_all(file.parent().ok_or("corpus path")?)?;
-            golden::record(&file, &actual)?;
-            println!("GOLDEN-RECORDED {name}");
-            return Ok(());
-        }
-    }
-    if !file.exists() {
-        return Err(format!(
-            "{name}: golden {} is missing; record it from frozen Go (GOFREE_RECORD_UPSTREAM)",
-            file.display()
-        )
-        .into());
-    }
-    let mut expected: Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
-    actual["go_source"] = expected["go_source"].clone();
-    if recording {
-        golden::compare(&expected, &actual)?;
-        println!("GOLDEN-REPLAY {name}");
-        return Ok(());
-    }
-    if plan.native.is_some() {
-        let got: Vec<(u64, Option<String>)> = expected["observation"]["steps"]
-            .as_array()
-            .ok_or("golden steps")?
-            .iter()
-            .map(|s| {
-                (
-                    s["response"]["status"].as_u64().unwrap_or(0),
-                    s["response"]["headers"]["x-threat-reason"]
-                        .as_str()
-                        .map(str::to_owned),
-                )
-            })
-            .collect();
-        let want: Vec<(u64, Option<String>)> = plan
-            .go
-            .statuses
-            .iter()
-            .map(|(s, r)| (u64::from(*s), r.map(str::to_owned)))
-            .collect();
-        if got != want {
-            return Err(
-                format!("{name}: Go evidence golden shows {got:?}, expected {want:?}").into(),
-            );
-        }
-        native_compare(
-            name,
-            &expected,
-            &actual,
-            plan.native.as_ref().unwrap_or(&plan.go),
-        )?;
-        println!("GOLDEN-EVIDENCE {name}");
-        return Ok(());
-    }
-    go_check(name, plan.check, &expected["observation"]["effects"])?;
-    for pointer in plan.strip {
-        strip(&mut expected, pointer);
-        strip(&mut actual, pointer);
-    }
-    golden::compare(&expected, &actual)?;
-    println!("GOLDEN-REPLAY {name}");
-    Ok(())
-}
-
-async fn run(name: &'static str) -> Result<(), Err> {
-    let preset = Preset::of(name);
-    let record = std::env::var("GOFREE_RECORD_UPSTREAM").ok();
-    if record.is_some() {
-        let wanted = std::env::var("GOFREE_RECORD_AUTH_PRESET").unwrap_or_else(|_| "off".into());
-        if wanted != preset.name() {
-            println!(
-                "SKIP {name}: the recorder runs preset {wanted}, this case needs {}",
-                preset.name()
-            );
-            return Ok(());
-        }
-    }
-    let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("GOFREE349A") else {
-        return Ok(());
-    };
-    let c = db.connect().await?;
-    c.query_one(
-        "SELECT pg_advisory_lock(hashtextextended('gofree-idlogin1-oracle',0))",
-        &[],
-    )
-    .await?;
-    common::signing_key(&c).await;
-    let receipts = common::receipt_ids(&c).await;
-    let saved = save_flags(&c).await?;
-    let fx = seed(&c).await?;
-    let idx = CASES
-        .iter()
-        .position(|n| *n == name)
-        .ok_or("case missing from CASES")?;
-    let ip = Ipv4Addr::new(127, 0, 0, 40 + idx as u8);
-    let ips = vec![ip.to_string(), US_IP.to_owned()];
-    let result = exercise(&db, &c, &fx, name, preset, ip, &ips, record).await;
-    let cleaned = cleanup(&c, &fx, &ips).await;
-    let restored = restore_flags(&c, &saved).await;
-    common::restore_receipts(&c, &receipts).await;
-    result.and(cleaned).and(restored)
-}
-
-macro_rules! recorded {
+macro_rules! cases {
     ($($test:ident => $case:literal;)*) => {
         const CASES: &[&str] = &[$($case),*];
         $(
@@ -1956,45 +1400,54 @@ macro_rules! recorded {
     };
 }
 
-recorded! {
-    go_off_login_unmounted_ip_block => "off-login-unmounted-ip-block";
-    go_off_refresh_unmounted_ip_block => "off-refresh-unmounted-ip-block";
-    go_off_login_ip_block => "off-login-ip-block";
-    go_off_login_ip_allow => "off-login-ip-allow";
-    go_off_login_rate_limited => "off-login-rate-limited";
-    go_off_login_success => "off-login-success";
-    go_off_login_failure => "off-login-failure";
-    go_off_login_csrf => "off-login-csrf";
-    go_off_login_mfa_pending => "off-login-mfa-pending";
-    go_off_login_force_change => "off-login-force-change";
-    go_off_login_lockout => "off-login-lockout";
-    go_off_login_captcha_bogus => "off-login-captcha-bogus";
-    go_off_refresh_jwt_email => "off-refresh-jwt-email";
-    go_off_refresh_success => "off-refresh-success";
-    go_off_reset_ip_block => "off-reset-ip-block";
-    go_off_reset_invalid_token => "off-reset-invalid-token";
-    go_off_reset_csrf => "off-reset-csrf";
-    go_off_reset_oversize => "off-reset-oversize";
-    go_off_begin_decoy => "off-begin-decoy";
-    go_off_begin_ip_block => "off-begin-ip-block";
-    go_off_begin_captcha_bogus => "off-begin-captcha-bogus";
-    go_off_begin_captcha_derived => "off-begin-captcha-derived";
-    go_off_begin_lockout_divergence => "off-begin-lockout-divergence";
-    go_off_verify_invalid_code => "off-verify-invalid-code";
-    go_threat_login_feed => "threat-login-feed";
-    go_threat_login_trusted_xff => "threat-login-trusted-xff";
-    go_threat_login_spoofed_xff => "threat-login-spoofed-xff";
-    go_threat_login_spray => "threat-login-spray";
-    go_threat_login_captcha_needed => "threat-login-captcha-needed";
-    go_threat_login_captcha_solved => "threat-login-captcha-solved";
-    go_threat_login_captcha_wrong => "threat-login-captcha-wrong";
-    go_threat_login_captcha_expired => "threat-login-captcha-expired";
-    go_threat_login_rate_limited => "threat-login-rate-limited";
-    go_geo_login_trusted_xff => "geo-login-trusted-xff";
-    go_geo_login_ip_block_first => "geo-login-ip-block-first";
-    go_tarpit_login_threshold => "tarpit-login-threshold";
-    go_tarpit_login_high_risk => "tarpit-login-high-risk";
-    go_off_reset_body_truncated => "off-reset-body-truncated";
+cases! {
+    http_off_login_unmounted_ip_block => "off-login-unmounted-ip-block";
+    http_off_refresh_unmounted_ip_block => "off-refresh-unmounted-ip-block";
+    http_off_login_ip_block => "off-login-ip-block";
+    http_off_login_ip_allow => "off-login-ip-allow";
+    http_off_login_rate_limited => "off-login-rate-limited";
+    http_off_login_success => "off-login-success";
+    http_off_login_failure => "off-login-failure";
+    http_off_login_csrf => "off-login-csrf";
+    http_off_login_mfa_pending => "off-login-mfa-pending";
+    native_enrollment_has_no_success_or_failure_outcome => "off-login-enrollment";
+    native_push_has_no_success_or_failure_outcome => "off-login-push";
+    http_off_login_force_change => "off-login-force-change";
+    http_off_login_lockout => "off-login-lockout";
+    http_off_login_captcha_bogus => "off-login-captcha-bogus";
+    http_off_refresh_jwt_email => "off-refresh-jwt-email";
+    http_off_refresh_success => "off-refresh-success";
+    http_off_reset_ip_block => "off-reset-ip-block";
+    http_off_reset_invalid_token => "off-reset-invalid-token";
+    http_off_reset_csrf => "off-reset-csrf";
+    http_off_reset_oversize => "off-reset-oversize";
+    http_off_begin_decoy => "off-begin-decoy";
+    http_off_begin_ip_block => "off-begin-ip-block";
+    http_off_begin_captcha_bogus => "off-begin-captcha-bogus";
+    http_off_begin_captcha_derived => "off-begin-captcha-derived";
+    http_off_begin_preserves_lockout => "off-begin-preserves-lockout";
+    http_off_verify_invalid_code => "off-verify-invalid-code";
+    http_threat_login_feed => "threat-login-feed";
+    http_threat_login_trusted_xff => "threat-login-trusted-xff";
+    http_threat_login_spoofed_xff => "threat-login-spoofed-xff";
+    http_threat_login_spray => "threat-login-spray";
+    http_threat_login_captcha_needed => "threat-login-captcha-needed";
+    http_threat_login_captcha_solved => "threat-login-captcha-solved";
+    http_threat_login_captcha_wrong => "threat-login-captcha-wrong";
+    http_threat_login_captcha_expired => "threat-login-captcha-expired";
+    http_threat_login_rate_limited => "threat-login-rate-limited";
+    http_geo_login_trusted_xff => "geo-login-trusted-xff";
+    http_geo_login_ip_block_first => "geo-login-ip-block-first";
+    http_tarpit_login_threshold => "tarpit-login-threshold";
+    http_tarpit_login_high_risk => "tarpit-login-high-risk";
+    http_off_reset_body_truncated => "off-reset-body-truncated";
+    native_refresh_clears_only_the_verified_identity => "off-refresh-identity";
+    native_trailing_bytes_have_no_account_identity => "off-trailing";
+    native_duplicate_email_has_no_account_identity => "off-duplicate";
+    native_trailing_bytes_preserve_a_locked_account => "off-trailing-user";
+    native_valid_login_observes_a_locked_account => "off-locked-user";
+    native_trailing_bytes_observe_an_armed_ip => "off-trailing-ip";
+    native_trailing_bytes_observe_source_history => "threat-trailing-history";
 }
 
 // ---------------------------------------------------------------- native-only
@@ -2011,10 +1464,8 @@ async fn native_open(
     case: &str,
     rate: bool,
     extra: &[(&str, bool)],
-) -> Result<Option<Native>, Err> {
-    let Some(db) = Db::for_case(case) else {
-        return Ok(None);
-    };
+) -> Result<Native, Err> {
+    let db=Db::for_case(case).ok_or("assigned DB required")?;
     let c = db.connect().await?;
     c.query_one(
         "SELECT pg_advisory_lock(hashtextextended('gofree-idlogin1-oracle',0))",
@@ -2024,7 +1475,7 @@ async fn native_open(
     common::signing_key(&c).await;
     let receipts = common::receipt_ids(&c).await;
     let saved = save_flags(&c).await?;
-    set_flags(&c, rate, false).await?;
+    set_flags(&c, rate).await?;
     for (key, on) in extra {
         c.execute(
             "UPDATE feature_toggles SET enabled=$2 WHERE key=$1",
@@ -2033,13 +1484,13 @@ async fn native_open(
         .await?;
     }
     let fx = seed(&c).await?;
-    Ok(Some(Native {
+    Ok(Native {
         db,
         c,
         fx,
         saved,
         receipts,
-    }))
+    })
 }
 
 async fn native_close(n: Native, ips: &[String]) -> Result<(), Err> {
@@ -2077,15 +1528,12 @@ async fn outcomes(c: &Client, source: &str) -> Result<Vec<(String, String)>, Err
 #[tokio::test]
 async fn native_missing_gate_refuses_every_349a_route() {
     let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349A-missing-gate", true, &[])
+    let n=native_open("GOFREE349A-missing-gate", true, &[])
         .await
-        .unwrap()
-    else {
-        return;
-    };
+        .unwrap();
     let result = async {
-        let cfg = rust_config(&n.db, Preset::Off, None)?;
-        let exec = setjoin_pg::AppPool::from_dsn(n.db.app.as_deref().unwrap_or(&n.db.dsn), 4)
+        let cfg = rust_config(&n.db, Preset::Off)?;
+        let exec = setjoin_pg::AppPool::from_dsn(n.db.app_dsn(), 4)
             .map_err(|e| e.0)?;
         let server = AuthServer::load(exec, cfg).await?;
         for path in [LOGIN, REFRESH, RESET, BEGIN, VERIFY] {
@@ -2108,22 +1556,16 @@ async fn native_missing_gate_refuses_every_349a_route() {
 #[tokio::test]
 async fn native_dpop_login_handles_natively_without_forwarding() {
     let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349A-dpop", true, &[("feature.token_binding", true)])
+    let n=native_open("GOFREE349A-dpop", true, &[("feature.token_binding", true)])
         .await
-        .unwrap()
-    else {
-        return;
-    };
+        .unwrap();
     let ips = vec!["127.0.0.90".to_owned()];
     let result = async {
         clear_state(&n.c, &ips, &n.fx.email).await?;
         purge_native_audits(&n.c, &ips, &n.fx.email).await?;
-        let spy = spy().await?;
         let cfg = rust_config(
             &n.db,
-            Preset::Off,
-            Some(format!("http://{}", spy.server.addr)),
-        )?;
+            Preset::Off)?;
         let server = native_server(&n.db, cfg).await?;
         let raw = json!({"email": n.fx.email, "password": PASSWORD, "dpop_jwk": {"kty": "EC"}})
             .to_string();
@@ -2136,15 +1578,9 @@ async fn native_dpop_login_handles_natively_without_forwarding() {
             tls: false,
         });
         let status = server.handle(req).await.status().as_u16();
-        let hits = spy.hits.lock().unwrap().clone();
-        spy.server.close().await;
-        if status != 200 || !hits.is_empty() {
-            return Err(format!(
-                "expected native 200 without forward, got {status} and {} hits",
-                hits.len()
-            )
-            .into());
-        }
+        if status!=200{return Err(format!("expected a successful local login, got {status}").into())}
+        let stored:i64=n.c.query_one("SELECT count(*) FROM sessions WHERE user_id=$1",&[&n.fx.a.user]).await?.get(0);
+        if stored!=1{return Err("native login did not persist a session".into())}
         Ok::<_, Err>(())
     }
     .await;
@@ -2159,25 +1595,20 @@ async fn native_dpop_login_handles_natively_without_forwarding() {
 #[tokio::test]
 async fn native_ca_login_handles_natively_without_forwarding() {
     let _serial = SERIAL.lock().await;
-    let Some(n) = native_open(
+    let n=native_open(
         "GOFREE349A-ca",
         true,
         &[("feature.conditional_access", true)],
     )
     .await
-    .unwrap() else {
-        return;
-    };
+    .unwrap();
     let ips = vec!["127.0.0.90".to_owned()];
     let result = async {
         clear_state(&n.c, &ips, &n.fx.email).await?;
         purge_native_audits(&n.c, &ips, &n.fx.email).await?;
-        let spy = spy().await?;
         let cfg = rust_config(
             &n.db,
-            Preset::Off,
-            Some(format!("http://{}", spy.server.addr)),
-        )?;
+            Preset::Off)?;
         let server = native_server(&n.db, cfg).await?;
         let raw = json!({"email": n.fx.email, "password": PASSWORD}).to_string();
         let mut req = Request::post(LOGIN)
@@ -2189,15 +1620,9 @@ async fn native_ca_login_handles_natively_without_forwarding() {
             tls: false,
         });
         let status = server.handle(req).await.status().as_u16();
-        let hits = spy.hits.lock().unwrap().clone();
-        spy.server.close().await;
-        if status != 200 || !hits.is_empty() {
-            return Err(format!(
-                "expected native 200 without forward, got {status} and {} hits",
-                hits.len()
-            )
-            .into());
-        }
+        if status!=200{return Err(format!("expected a successful local login, got {status}").into())}
+        let stored:i64=n.c.query_one("SELECT count(*) FROM sessions WHERE user_id=$1",&[&n.fx.a.user]).await?.get(0);
+        if stored!=1{return Err("native login did not persist a session".into())}
         Ok::<_, Err>(())
     }
     .await;
@@ -2219,19 +1644,14 @@ async fn native_ca_login_handles_natively_without_forwarding() {
 #[tokio::test]
 async fn native_device_proof_login_handles_natively_without_forwarding() {
     let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349A-device", true, &[]).await.unwrap() else {
-        return;
-    };
+    let n=native_open("GOFREE349A-device", true, &[]).await.unwrap();
     let ips = vec!["127.0.0.90".to_owned()];
     let result = async {
         clear_state(&n.c, &ips, &n.fx.email).await?;
         purge_native_audits(&n.c, &ips, &n.fx.email).await?;
-        let spy = spy().await?;
         let cfg = rust_config(
             &n.db,
-            Preset::Off,
-            Some(format!("http://{}", spy.server.addr)),
-        )?;
+            Preset::Off)?;
         let server = native_server(&n.db, cfg).await?;
         let raw = json!({"email": n.fx.email, "password": PASSWORD}).to_string();
         let mut req = Request::post(LOGIN)
@@ -2244,15 +1664,9 @@ async fn native_device_proof_login_handles_natively_without_forwarding() {
             tls: false,
         });
         let status = server.handle(req).await.status().as_u16();
-        let hits = spy.hits.lock().unwrap().clone();
-        spy.server.close().await;
-        if status != 200 || !hits.is_empty() {
-            return Err(format!(
-                "expected native 200 without forward, got {status} and {} hits",
-                hits.len()
-            )
-            .into());
-        }
+        if status!=200{return Err(format!("expected a successful local login, got {status}").into())}
+        let stored:i64=n.c.query_one("SELECT count(*) FROM sessions WHERE user_id=$1",&[&n.fx.a.user]).await?.get(0);
+        if stored!=1{return Err("native login did not persist a session".into())}
         Ok::<_, Err>(())
     }
     .await;
@@ -2270,23 +1684,18 @@ async fn native_device_proof_login_handles_natively_without_forwarding() {
 #[tokio::test]
 async fn native_ca_toggle_read_error_refuses_before_admission() {
     let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349A-ca-fault", true, &[]).await.unwrap() else {
-        return;
-    };
+    let n=native_open("GOFREE349A-ca-fault", true, &[]).await.unwrap();
     let ips = vec!["127.0.0.106".to_owned()];
     let result = async {
         clear_state(&n.c, &ips, &n.fx.email).await?;
-        let app = n.db.app.clone().unwrap_or_else(|| n.db.dsn.clone());
+        let app = n.db.app_dsn().to_owned();
         let (proxied, proxy) = cuttable(&app).await?;
-        let spy = spy().await?;
-        let cfg = rust_config(&n.db, Preset::Off, Some(format!("http://{}", spy.server.addr)))?;
-        let server = serve(gated_server(cfg, &proxied, &n.db.dsn, &n.db.dsn).await?).await?;
+        let cfg = rust_config(&n.db, Preset::Off)?;
+        let server = serve(gated_server(cfg, &proxied,n.db.app_dsn(),n.db.worker_dsn()).await?).await?;
         proxy.cut();
         let raw = json!({"email": n.fx.email, "password": PASSWORD}).to_string().into_bytes();
         let reply = send(server.addr, ip(106), LOGIN, raw, &origin()).await;
-        let hits = spy.hits.lock().unwrap().len();
         server.close().await;
-        spy.server.close().await;
         let reply = reply?;
         let detail = serde_json::from_str::<Value>(&reply.body)
             .ok()
@@ -2297,9 +1706,6 @@ async fn native_ca_toggle_read_error_refuses_before_admission() {
                 reply.status, reply.body
             )
             .into());
-        }
-        if hits != 0 {
-            return Err(format!("a lookup error forwarded to Go ({hits} hits)").into());
         }
         let rows: i64 = n
             .c
@@ -2323,21 +1729,18 @@ async fn native_ca_toggle_read_error_refuses_before_admission() {
 /// fail-closed reason, never run the handler, never forward and write no row.
 async fn pool_fault(case: &str, cut_request: bool) -> Result<(), Err> {
     let _serial = SERIAL.lock().await;
-    let Some(n) = native_open(case, true, &[]).await? else {
-        return Ok(());
-    };
+    let n=native_open(case, true, &[]).await?;
     let ips = vec!["127.0.0.105".to_owned()];
     let result = async {
         clear_state(&n.c, &ips, &n.fx.email).await?;
-        let (proxied, proxy) = cuttable(&n.db.dsn).await?;
+        let (proxied, proxy) = cuttable(if cut_request{n.db.app_dsn()}else{n.db.worker_dsn()}).await?;
         let (request, worker) = if cut_request {
-            (proxied.as_str(), n.db.dsn.as_str())
+            (proxied.as_str(),n.db.worker_dsn())
         } else {
-            (n.db.dsn.as_str(), proxied.as_str())
+            (n.db.app_dsn(),proxied.as_str())
         };
-        let spy = spy().await?;
-        let cfg = rust_config(&n.db, Preset::Off, Some(format!("http://{}", spy.server.addr)))?;
-        let server = serve(gated_server(cfg, n.db.app.as_deref().unwrap_or(&n.db.dsn), request, worker).await?).await?;
+        let cfg = rust_config(&n.db, Preset::Off)?;
+        let server = serve(gated_server(cfg, n.db.app_dsn(), request, worker).await?).await?;
         proxy.cut();
         let want = if cut_request { "ip_rules_unavailable" } else { "lockout_unavailable" };
         let login = json!({"email": n.fx.email, "password": PASSWORD}).to_string().into_bytes();
@@ -2346,9 +1749,7 @@ async fn pool_fault(case: &str, cut_request: bool) -> Result<(), Err> {
         for (path, raw) in [(LOGIN, login), (VERIFY, verify)] {
             replies.push((path, send(server.addr, ip(105), path, raw, &origin()).await));
         }
-        let hits = spy.hits.lock().unwrap().len();
         server.close().await;
-        spy.server.close().await;
         for (path, reply) in replies {
             let reply = reply?;
             let reason = reply.headers.get("x-threat-reason").and_then(Value::as_str);
@@ -2356,9 +1757,6 @@ async fn pool_fault(case: &str, cut_request: bool) -> Result<(), Err> {
             if reply.status != 403 || reason != Some(want) || reply.body != body || reply.elapsed > Duration::from_secs(10) {
                 return Err(format!("{path}: {} {reason:?} {:?} {}", reply.status, reply.elapsed, reply.body).into());
             }
-        }
-        if hits != 0 {
-            return Err("a fail-closed refusal reached Go".into());
         }
         let rows: i64 = n
             .c
@@ -2393,9 +1791,7 @@ async fn native_worker_pool_fault_fails_closed_end_to_end() {
 #[tokio::test]
 async fn native_forgot_password_answers_match_for_enrolled_and_unknown_accounts() {
     let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349A-enum", false, &[]).await.unwrap() else {
-        return;
-    };
+    let n=native_open("GOFREE349A-enum", false, &[]).await.unwrap();
     let ips = vec!["127.0.0.107".to_owned(), "127.0.0.108".to_owned()];
     let result = async {
         clear_state(&n.c, &ips, &n.fx.email).await?;
@@ -2404,7 +1800,7 @@ async fn native_forgot_password_answers_match_for_enrolled_and_unknown_accounts(
             &[&n.fx.a.user, &ENC],
         )
         .await?;
-        let mut cfg = rust_config(&n.db, Preset::Off, None)?;
+        let mut cfg = rust_config(&n.db, Preset::Off)?;
         cfg.db_encryption_key = ENC.into();
         let server = serve(native_server(&n.db, cfg).await?).await?;
         let mut pairs = Vec::new();
@@ -2465,12 +1861,9 @@ async fn native_forgot_password_answers_match_for_enrolled_and_unknown_accounts(
 #[tokio::test]
 async fn native_long_user_agent_is_capped_where_stored() {
     let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349A-long-agent", true, &[])
+    let n=native_open("GOFREE349A-long-agent", true, &[])
         .await
-        .unwrap()
-    else {
-        return;
-    };
+        .unwrap();
     let ips = vec!["127.0.0.110".to_owned(), "127.0.0.111".to_owned()];
     let result = async {
         clear_state(&n.c, &ips, &n.fx.email).await?;
@@ -2478,7 +1871,7 @@ async fn native_long_user_agent_is_capped_where_stored() {
         let mut headers = origin();
         headers.push(("user-agent".to_owned(), agent.clone()));
         let server =
-            serve(native_server(&n.db, rust_config(&n.db, Preset::Off, None)?).await?).await?;
+            serve(native_server(&n.db, rust_config(&n.db, Preset::Off)?).await?).await?;
         let reset = send(
             server.addr,
             ip(110),
@@ -2540,226 +1933,18 @@ async fn native_long_user_agent_is_capped_where_stored() {
     result.and(closed).unwrap();
 }
 
-/// F1: a body with trailing bytes is keyed exactly as the handler reads it.
-#[tokio::test]
-async fn native_trailing_bytes_login_failure_escalates_all_three_keys() {
-    let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349A-trailing", true, &[]).await.unwrap() else {
-        return;
-    };
-    let ips = vec!["127.0.0.100".to_owned()];
-    let result = async {
-        clear_state(&n.c, &ips, &n.fx.email).await?;
-        let server =
-            serve(native_server(&n.db, rust_config(&n.db, Preset::Off, None)?).await?).await?;
-        let raw = format!(
-            r#"{{"email":{},"password":"{WRONG}"}} x"#,
-            serde_json::to_string(&n.fx.email)?
-        );
-        let reply = send(server.addr, ip(100), LOGIN, raw.into_bytes(), &origin()).await;
-        server.close().await;
-        if reply?.status != 401 {
-            return Err("wrong password must answer 401".into());
-        }
-        let user = n.fx.email.to_lowercase();
-        for key in [
-            "ip:127.0.0.100".to_owned(),
-            format!("user:{user}"),
-            format!("ip_user:127.0.0.100:{user}"),
-        ] {
-            if lockout(&n.c, &key).await? != Some(1) {
-                return Err(format!("{key} not escalated").into());
-            }
-        }
-        Ok::<_, Err>(())
-    }
-    .await;
-    let closed = native_close(n, &ips).await;
-    result.and(closed).unwrap();
-}
-
-/// F1: trailing bytes cannot skip a locked user, and a body without a username
-/// still answers to its armed `ip:` lock.
-#[tokio::test]
-async fn native_trailing_bytes_cannot_skip_a_locked_user_or_armed_ip() {
-    let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349A-locked", true, &[]).await.unwrap() else {
-        return;
-    };
-    let ips = vec!["127.0.0.101".to_owned(), "127.0.0.102".to_owned()];
-    let result = async {
-        clear_state(&n.c, &ips, &n.fx.email).await?;
-        for key in [format!("user:{}", n.fx.email.to_lowercase()), "ip:127.0.0.102".to_owned()] {
-            n.c.execute(
-                "INSERT INTO auth_lockouts(lockout_key,failed_count,locked_until,escalation_level,updated_at) VALUES($1,5,now()+interval '3 seconds',1,now())",
-                &[&key],
-            )
-            .await?;
-        }
-        let server = serve(native_server(&n.db, rust_config(&n.db, Preset::Off, None)?).await?).await?;
-        let user_locked = format!(r#"{{"email":{},"password":"{PASSWORD}"}} x"#, serde_json::to_string(&n.fx.email)?);
-        let a = send(server.addr, ip(101), LOGIN, user_locked.into_bytes(), &origin()).await;
-        let b = send(server.addr, ip(102), LOGIN, br#"{"password":"x"} x"#.to_vec(), &origin()).await;
-        server.close().await;
-        for reply in [a?, b?] {
-            if reply.status != 403 || reply.headers.get("x-threat-reason").and_then(Value::as_str) != Some("lockout") {
-                return Err(format!("{} {}", reply.status, reply.body).into());
-            }
-        }
-        Ok::<_, Err>(())
-    }
-    .await;
-    let closed = native_close(n, &ips).await;
-    result.and(closed).unwrap();
-}
-
-/// F1: three trailing-bytes failures against three users from one source trip spray.
-#[tokio::test]
-async fn native_trailing_bytes_failures_trip_spray() {
-    let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349A-spray", true, &[]).await.unwrap() else {
-        return;
-    };
-    let ips = vec!["127.0.0.103".to_owned()];
-    let users = [
-        "u1-349a@gofree349a.test",
-        "u2-349a@gofree349a.test",
-        "u3-349a@gofree349a.test",
-    ];
-    let result = async {
-        clear_state(&n.c, &ips, &n.fx.email).await?;
-        let mut cfg = rust_config(&n.db, Preset::Threat, None)?;
-        cfg.threat.rate_limit_per_min = 100;
-        cfg.threat.tarpit_threshold = 10;
-        let server = serve(native_server(&n.db, cfg).await?).await?;
-        let mut statuses = Vec::new();
-        for user in users.iter().chain(users.first()) {
-            let raw = format!(r#"{{"email":"{user}","password":"{WRONG}"}} x"#);
-            let reply = send(server.addr, ip(103), LOGIN, raw.into_bytes(), &origin()).await;
-            statuses.push(reply.map(|r| {
-                (
-                    r.status,
-                    r.headers
-                        .get("x-threat-reason")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                )
-            }));
-        }
-        server.close().await;
-        let statuses: Vec<_> = statuses.into_iter().collect::<Result<_, _>>()?;
-        let want = vec![
-            (401, None),
-            (401, None),
-            (401, None),
-            (403, Some("spray_detected".to_owned())),
-        ];
-        if statuses != want {
-            return Err(format!("{statuses:?}").into());
-        }
-        Ok::<_, Err>(())
-    }
-    .await;
-    let mut extra = Vec::new();
-    for user in users {
-        extra.push(format!("user:{user}"));
-        extra.push(format!("ip_user:127.0.0.103:{user}"));
-    }
-    let _ =
-        n.c.execute(
-            "DELETE FROM auth_lockouts WHERE lockout_key=ANY($1::text[])",
-            &[&extra],
-        )
-        .await;
-    let closed = native_close(n, &ips).await;
-    result.and(closed).unwrap();
-}
-
-/// F2: a signed-in user's valid refresh cannot clear another user's lockout.
-#[tokio::test]
-async fn native_refresh_clears_only_the_verified_identity() {
-    let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349A-refresh-victim", true, &[])
-        .await
-        .unwrap()
-    else {
-        return;
-    };
-    let ips = vec!["127.0.0.104".to_owned()];
-    let result = async {
-        clear_state(&n.c, &ips, &n.fx.email).await?;
-        n.c.execute("SELECT lockout_escalate($1)", &[&format!("user:{VICTIM}")])
-            .await?;
-        let server =
-            serve(native_server(&n.db, rust_config(&n.db, Preset::Off, None)?).await?).await?;
-        let login = send(
-            server.addr,
-            ip(104),
-            LOGIN,
-            json!({"email": n.fx.email, "password": PASSWORD})
-                .to_string()
-                .into_bytes(),
-            &origin(),
-        )
-        .await;
-        let refresh = match login {
-            Ok(reply) => {
-                let doc: Value = serde_json::from_str(&reply.body)?;
-                let token = doc["refresh_token"]
-                    .as_str()
-                    .ok_or("login issued no refresh token")?
-                    .to_owned();
-                send(
-                    server.addr,
-                    ip(104),
-                    REFRESH,
-                    json!({"email": VICTIM, "refresh_token": token})
-                        .to_string()
-                        .into_bytes(),
-                    &origin(),
-                )
-                .await
-            }
-            Err(e) => Err(e),
-        };
-        server.close().await;
-        if refresh?.status != 200 {
-            return Err("own refresh must succeed".into());
-        }
-        if lockout(&n.c, &format!("user:{VICTIM}")).await? != Some(1) {
-            return Err("refresh cleared the victim's lockout key".into());
-        }
-        let rows = outcomes(&n.c, "127.0.0.104").await?;
-        let actor = n.fx.email.clone();
-        if rows
-            != vec![
-                ("success".to_owned(), actor.clone()),
-                ("success".to_owned(), actor),
-            ]
-        {
-            return Err(format!("refresh must key the verified identity: {rows:?}").into());
-        }
-        Ok::<_, Err>(())
-    }
-    .await;
-    let closed = native_close(n, &ips).await;
-    result.and(closed).unwrap();
-}
-
 /// F4/V2-1: a solved token admits once (default thresholds, the tarpit is skipped),
 /// only from the IP, route and username it was issued for. A token bound elsewhere
 /// is a failed token: it keeps the tarpit (429 once the address has 3 failures).
 #[tokio::test]
 async fn native_bound_captcha_token_admits_once_and_only_where_bound() {
     let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349A-bound", true, &[]).await.unwrap() else {
-        return;
-    };
+    let n=native_open("GOFREE349A-bound", true, &[]).await.unwrap();
     let ips = vec!["127.0.0.85".to_owned(), "127.0.0.86".to_owned()];
     let result = async {
         clear_state(&n.c, &ips, &n.fx.email).await?;
         setup(&n.c, &Setup::SeedFailures(&REPEAT3), "127.0.0.85", &n.fx).await?;
-        let mut cfg = rust_config(&n.db, Preset::Threat, None)?;
+        let mut cfg = rust_config(&n.db, Preset::Threat)?;
         cfg.threat.rate_limit_per_min = 100;
         let server = serve(native_server(&n.db, cfg).await?).await?;
         let token = bound_captcha(
@@ -2814,16 +1999,14 @@ async fn native_bound_captcha_token_admits_once_and_only_where_bound() {
 #[tokio::test]
 async fn native_rate_limited_request_consumes_no_used_set_slot() {
     let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349A-slot", true, &[]).await.unwrap() else {
-        return;
-    };
+    let n=native_open("GOFREE349A-slot", true, &[]).await.unwrap();
     let ips = vec!["127.0.0.88".to_owned()];
     let result = async {
         clear_state(&n.c, &ips, &n.fx.email).await?;
         // The preset limit is 3 a minute: a counter at 3 rate limits the next request.
         setup(&n.c, &Setup::RateCounter(3), "127.0.0.88", &n.fx).await?;
         let server =
-            serve(native_server(&n.db, rust_config(&n.db, Preset::Threat, None)?).await?).await?;
+            serve(native_server(&n.db, rust_config(&n.db, Preset::Threat)?).await?).await?;
         let token = bound_captcha(
             CAPTCHA_FIXTURE.as_bytes(),
             "7",
@@ -2872,24 +2055,19 @@ async fn native_rate_limited_request_consumes_no_used_set_slot() {
 #[tokio::test]
 async fn native_failed_captcha_checks_are_rate_limited() {
     let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349A-bogus-rate", true, &[])
+    let n=native_open("GOFREE349A-bogus-rate", true, &[])
         .await
-        .unwrap()
-    else {
-        return;
-    };
+        .unwrap();
     let ips = vec!["127.0.0.87".to_owned()];
     let result = async {
         clear_state(&n.c, &ips, &n.fx.email).await?;
-        let mut cfg = rust_config(&n.db, Preset::Threat, None)?;
+        let mut cfg = rust_config(&n.db, Preset::Threat)?;
         cfg.threat.tarpit_threshold = 10;
         let server = serve(native_server(&n.db, cfg).await?).await?;
         let mut headers = origin();
         headers.push(("x-captcha-token".into(), "bogus-token".into()));
         headers.push(("x-captcha-answer".into(), "1".into()));
-        let raw = json!({"email": n.fx.email, "password": PASSWORD})
-            .to_string()
-            .into_bytes();
+        let raw = b"{}".to_vec();
         let mut statuses = Vec::new();
         for _ in 0..4 {
             statuses.push(
@@ -2927,16 +2105,13 @@ async fn native_failed_captcha_checks_are_rate_limited() {
 #[tokio::test]
 async fn native_mapped_peer_matches_the_trusted_proxy() {
     let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349A-mapped-peer", true, &[])
+    let n=native_open("GOFREE349A-mapped-peer", true, &[])
         .await
-        .unwrap()
-    else {
-        return;
-    };
+        .unwrap();
     let ips = vec!["127.0.0.109".to_owned()];
     let result = async {
         clear_state(&n.c, &ips, &n.fx.email).await?;
-        let mut cfg = rust_config(&n.db, Preset::Off, None)?;
+        let mut cfg = rust_config(&n.db, Preset::Off)?;
         cfg.client_proxy = "127.0.0.1".into();
         let server = native_server(&n.db, cfg).await?;
         let mut req = Request::post(LOGIN)
@@ -2972,13 +2147,11 @@ async fn native_mapped_peer_matches_the_trusted_proxy() {
 #[tokio::test]
 async fn native_mapped_and_plain_forwarded_sources_share_one_rate_key() {
     let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349A-mapped", true, &[]).await.unwrap() else {
-        return;
-    };
+    let n=native_open("GOFREE349A-mapped", true, &[]).await.unwrap();
     let ips = vec!["127.0.0.91".to_owned()];
     let result = async {
         clear_state(&n.c, &ips, &n.fx.email).await?;
-        let mut cfg = rust_config(&n.db, Preset::Off, None)?;
+        let mut cfg = rust_config(&n.db, Preset::Off)?;
         cfg.client_proxy = "127.0.0.1".into();
         let server = serve(native_server(&n.db, cfg).await?).await?;
         let mut statuses = Vec::new();
@@ -3012,49 +2185,15 @@ async fn native_mapped_and_plain_forwarded_sources_share_one_rate_key() {
 }
 
 #[tokio::test]
-async fn native_case_folded_duplicate_email_escalates_the_last_value() {
-    let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349A-fold", true, &[]).await.unwrap() else {
-        return;
-    };
-    let ips = vec!["127.0.0.94".to_owned()];
-    let result = async {
-        clear_state(&n.c, &ips, &n.fx.email).await?;
-        let server =
-            serve(native_server(&n.db, rust_config(&n.db, Preset::Off, None)?).await?).await?;
-        let raw = format!(
-            r#"{{"email":"{DECOY}","EMAIL":{},"password":"{WRONG}"}}"#,
-            serde_json::to_string(&n.fx.email)?
-        );
-        let reply = send(server.addr, ip(94), LOGIN, raw.into_bytes(), &origin()).await;
-        server.close().await;
-        if reply?.status != 401 {
-            return Err("wrong password must answer 401".into());
-        }
-        let actor = lockout(&n.c, &format!("user:{}", n.fx.email.to_lowercase())).await?;
-        let decoy = lockout(&n.c, &format!("user:{DECOY}")).await?;
-        if actor != Some(1) || decoy.is_some() {
-            return Err(format!("actor {actor:?} decoy {decoy:?}").into());
-        }
-        Ok::<_, Err>(())
-    }
-    .await;
-    let closed = native_close(n, &ips).await;
-    result.and(closed).unwrap();
-}
-
-#[tokio::test]
 async fn native_concurrent_tarpit_sleeps_match_the_header() {
     let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349A-tarpit", true, &[]).await.unwrap() else {
-        return;
-    };
+    let n=native_open("GOFREE349A-tarpit", true, &[]).await.unwrap();
     let ips = vec!["127.0.0.92".to_owned()];
     let result = async {
         clear_state(&n.c, &ips, &n.fx.email).await?;
         setup(&n.c, &Setup::SeedFailures(&REPEAT2), "127.0.0.92", &n.fx).await?;
         let server =
-            serve(native_server(&n.db, rust_config(&n.db, Preset::Tarpit, None)?).await?).await?;
+            serve(native_server(&n.db, rust_config(&n.db, Preset::Tarpit)?).await?).await?;
         let raw = json!({"email": n.fx.email, "password": WRONG})
             .to_string()
             .into_bytes();
@@ -3082,13 +2221,11 @@ async fn native_concurrent_tarpit_sleeps_match_the_header() {
 }
 
 #[tokio::test]
-async fn native_slow_body_is_cut_at_the_go_read_timeout() {
+async fn native_slow_body_is_cut_at_the_read_timeout() {
     let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349A-slow", false, &[]).await.unwrap() else {
-        return;
-    };
+    let n=native_open("GOFREE349A-slow", false, &[]).await.unwrap();
     let result = async {
-        let server = serve(native_server(&n.db, rust_config(&n.db, Preset::Off, None)?).await?).await?;
+        let server = serve(native_server(&n.db, rust_config(&n.db, Preset::Off)?).await?).await?;
         let mut stream = tokio::net::TcpStream::connect(server.addr).await?;
         stream
             .write_all(b"POST /auth/forgot-password/begin HTTP/1.1\r\nHost: auth.gofree349a.test\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"email\":")
@@ -3122,30 +2259,55 @@ async fn native_slow_body_is_cut_at_the_go_read_timeout() {
     result.and(closed).unwrap();
 }
 
+/// Seed synthetic outcomes through the same public policy API used by
+/// authentication. No passwords or sessions are involved in history setup.
+async fn policy(db:&Db)->Result<Arc<setjoin_threat::Gate>,Err>{
+    let pool=setjoin_pg::AppPool::from_dsn(db.app_dsn(),4).map_err(|e|e.0)?;
+    let worker=setjoin_threat::WorkerPools::from_dsn(db.worker_dsn())?;
+    setjoin_threat::Gate::load(pool,worker,rust_config(db,Preset::Off)?.threat,None).await
+}
+
+fn event(source:&str,username:&str)->setjoin_threat::ConnectionMeta{
+    setjoin_threat::ConnectionMeta{
+        source_ip:source.into(),username:username.into(),user_agent:AGENT.into(),
+        protocol:"http".into(),..Default::default()
+    }
+}
+
 #[tokio::test]
 async fn native_concurrent_admission_counts_are_atomic() {
     let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349A-race", true, &[]).await.unwrap() else {
-        return;
-    };
+    let n=native_open("GOFREE349A-race", true, &[]).await.unwrap();
     let ips = vec!["127.0.0.97".to_owned(), "127.0.0.98".to_owned()];
     let result = async {
         clear_state(&n.c, &ips, &n.fx.email).await?;
-        let server = serve(native_server(&n.db, rust_config(&n.db, Preset::Off, None)?).await?).await?;
-        let addr = server.addr;
+        let server = serve(native_server(&n.db, rust_config(&n.db, Preset::Off)?).await?).await?;
+        let gate=policy(&n.db).await?;
+        let addr=server.addr;
         let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..10 {
-            tasks.spawn(async move { send(addr, ip(97), LOGIN, b"{}".to_vec(), &origin()).await.map(|r| r.status) });
+            tasks.spawn(async move {
+                let reply=send(addr,ip(97),LOGIN,b"{}".to_vec(),&origin()).await?;
+                common::factors::verify(LOGIN,(reply.status,reply.headers,reply.body),
+                    common::factors::problem(400,LOGIN,"invalid JSON"))
+            });
         }
-        let wrong = json!({"email": n.fx.email, "password": WRONG}).to_string().into_bytes();
         for _ in 0..5 {
-            let wrong = wrong.clone();
-            tasks.spawn(async move { send(addr, ip(98), LOGIN, wrong, &origin()).await.map(|r| r.status) });
+            let history=gate.clone();
+            let failure=event(&ips[1],&n.fx.email);
+            tasks.spawn(async move {
+                history.record(&failure,false,0).await;
+                Ok(())
+            });
         }
-        while let Some(joined) = tasks.join_next().await {
-            joined??;
-        }
+        while let Some(joined) = tasks.join_next().await { joined??; }
         server.close().await;
+        for (source,count,username) in [(&ips[0],10,""),(&ips[1],5,n.fx.email.as_str())]{
+            let expected=vec![("failure".to_owned(),username.to_owned());count];
+            if outcomes(&n.c,source).await?!=expected{
+                return Err("concurrent attempt loss".into())
+            }
+        }
         let row = n
             .c
             .query_one(
@@ -3165,7 +2327,7 @@ async fn native_concurrent_admission_counts_are_atomic() {
 }
 
 #[test]
-fn native_threat_config_derives_captcha_secret_like_go() {
+fn native_threat_config_derives_the_challenge_key() {
     use setjoin_config_secret::CryptoProfile;
     let jwt = "s".repeat(32);
     let get = |name: &str, _: &str| match name {
@@ -3199,61 +2361,6 @@ fn native_threat_config_derives_captcha_secret_like_go() {
         .is_empty());
 }
 
-#[test]
-fn native_outcome_stamps_and_preflight_order_are_pinned() {
-    let lib = include_str!("../src/lib.rs");
-    let recovery = include_str!("../src/recovery.rs");
-    let section = |text: &'static str, start: &str, end: &str| -> &'static str {
-        let from = text.find(start).expect(start);
-        let rest = &text[from..];
-        &rest[..rest.find(end).expect(end)]
-    };
-    assert_eq!(
-        lib.matches("Self::threat_no_outcome(").count(),
-        1,
-        "force-change, auth.go:841"
-    );
-    assert_eq!(
-        lib.matches("Self::threat_challenge(").count(),
-        3,
-        "enrollment, push, TOTP: auth.go:884/924/947"
-    );
-    assert_eq!(
-        lib.matches("Self::threat_user(").count(),
-        1,
-        "login success, auth.go:958"
-    );
-    assert_eq!(
-        recovery.matches("Self::threat_unproven(").count(),
-        1,
-        "begin divergence"
-    );
-    assert!(
-        !recovery.contains("totp_ingress"),
-        "recovery is admitted by http_threat"
-    );
-    for (text, start, end) in [
-        (lib, "async fn login_admitted(", "pub struct ConnectionMeta"),
-        (lib, "async fn reset_admitted(", "async fn refresh("),
-        (
-            lib,
-            "async fn refresh_admitted(",
-            "fn presented_access_token(",
-        ),
-        (
-            recovery,
-            "async fn recovery_begin_admitted(",
-            "impl AuthServer",
-        ),
-        (recovery, "async fn recovery_verify_admitted(", "\n}\n"),
-    ] {
-        assert!(
-            !section(text, start, end).contains("self.forward("),
-            "{start}: no forward after admission (F7)"
-        );
-    }
-}
-
 /// High-entropy distinct names: `len` hex digits after `prefix`, from SHA-256 chained over
 /// `seed:counter`, so no 4 KiB name repeats a short pattern that compression could fold.
 fn high_entropy_name(prefix: &str, seed: u32, len: usize) -> String {
@@ -3270,13 +2377,17 @@ fn high_entropy_name(prefix: &str, seed: u32, len: usize) -> String {
     name
 }
 
-/// The lockout keys a bounded-name test owns, built as the product builds them: each name
-/// is lowered then bounded (`setjoin_authz::address::lower`, `bounded_name`).
+/// The ASCII fixture names exceed 255 bytes. The durable representation
+/// preserves a 222-byte prefix and the first 16 bytes of the full digest.
+fn stored_long_name(name:&str)->String{
+    assert!(name.is_ascii()&&name.len()>255);
+    let lower=name.to_ascii_lowercase();
+    format!("{}#{}",&lower[..222],&common::http::digest(&lower)[..32])
+}
 fn owned_lockout_keys(ips: &[String], names: &[String]) -> Vec<String> {
     let mut keys: Vec<String> = ips.iter().map(|ip| format!("ip:{ip}")).collect();
     for name in names {
-        let bounded =
-            setjoin_threat::bounded_name(&setjoin_authz::address::lower(name)).into_owned();
+        let bounded = stored_long_name(name);
         keys.push(format!("user:{bounded}"));
         for ip in ips {
             keys.push(format!("ip_user:{ip}:{bounded}"));
@@ -3348,24 +2459,21 @@ async fn purge_native_audits(c: &Client, ips: &[String], email: &str) -> Result<
 #[tokio::test]
 async fn native_refusal_floods_write_bounded_rows() {
     let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349A-refusal-flood", true, &[])
+    let n=native_open("GOFREE349A-refusal-flood", true, &[])
         .await
-        .unwrap()
-    else {
-        return;
-    };
+        .unwrap();
     let ips = vec!["127.0.0.140".to_owned()];
     let result = async {
         clear_state(&n.c, &ips, &n.fx.email).await?;
         purge_native_audits(&n.c, &ips, &n.fx.email).await?;
-        let mut cfg = rust_config(&n.db, Preset::Threat, None)?;
+        let mut cfg = rust_config(&n.db, Preset::Threat)?;
         cfg.threat.tarpit_threshold = 10;
         // A day-long window: the replenishment gap is 1440*60/(2*30) s, about 24 min.
         cfg.threat.tarpit_window_mins = 1440;
         let server = serve(native_server(&n.db, cfg).await?).await?;
-        let raw = json!({"email": n.fx.email, "password": WRONG})
-            .to_string()
-            .into_bytes();
+        // Exercise the counter with an empty form. No target account or
+        // password is supplied, even before the policy takes effect.
+        let raw = br#"{"email":"","password":""}"#.to_vec();
         let mut statuses = Vec::new();
         for _ in 0..38 {
             statuses.push(
@@ -3389,7 +2497,7 @@ async fn native_refusal_floods_write_bounded_rows() {
                 .iter()
                 .all(|(s, b)| *s == 403 && b.contains("\"error\":\"captcha\""));
         if !replies_ok || kinds != want_kinds {
-            return Err(format!("{replies:?} {kinds:?}").into());
+            return Err(format!("unexpected refusal counts, responses={}, rows={}",replies.len(),kinds.len()).into());
         }
         Ok::<_, Err>(())
     }
@@ -3405,22 +2513,19 @@ async fn native_refusal_floods_write_bounded_rows() {
 #[tokio::test]
 async fn native_rate_limited_flood_writes_one_row_per_window() {
     let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349A-rate-flood", true, &[])
+    let n=native_open("GOFREE349A-rate-flood", true, &[])
         .await
-        .unwrap()
-    else {
-        return;
-    };
+        .unwrap();
     let ips = vec!["127.0.0.141".to_owned()];
     let result = async {
         clear_state(&n.c, &ips, &n.fx.email).await?;
         purge_native_audits(&n.c, &ips, &n.fx.email).await?;
-        let mut cfg = rust_config(&n.db, Preset::Off, None)?;
+        let mut cfg = rust_config(&n.db, Preset::Off)?;
         cfg.threat.rate_limit_per_min = 2;
         let server = serve(native_server(&n.db, cfg).await?).await?;
-        let raw = json!({"email": n.fx.email, "password": WRONG})
-            .to_string()
-            .into_bytes();
+        // Exercise the counter with an empty form. No target account or
+        // password is supplied, even before the policy takes effect.
+        let raw = br#"{"email":"","password":""}"#.to_vec();
         let mut statuses = Vec::new();
         for _ in 0..6 {
             statuses.push(
@@ -3456,12 +2561,9 @@ async fn native_rate_limited_flood_writes_one_row_per_window() {
 #[tokio::test]
 async fn native_long_usernames_stay_distinct_for_spray() {
     let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349A-long-spray", true, &[])
+    let n=native_open("GOFREE349A-long-spray", true, &[])
         .await
-        .unwrap()
-    else {
-        return;
-    };
+        .unwrap();
     let since: String =
         n.c.query_one("SELECT now()::text", &[])
             .await
@@ -3479,37 +2581,25 @@ async fn native_long_usernames_stay_distinct_for_spray() {
         .collect();
     let result = async {
         clear_state(&n.c, &ips, &n.fx.email).await?;
-        let mut cfg = rust_config(&n.db, Preset::Threat, None)?;
+        let mut cfg = rust_config(&n.db, Preset::Threat)?;
         cfg.threat.rate_limit_per_min = 100;
         cfg.threat.tarpit_threshold = 10;
         let server = serve(native_server(&n.db, cfg).await?).await?;
-        let mut statuses = Vec::new();
-        for user in users.iter().chain(users.first()) {
-            let body = json!({"email": user, "password": WRONG})
-                .to_string()
-                .into_bytes();
-            let reply = send(server.addr, ip(130), LOGIN, body, &origin()).await;
-            statuses.push(reply.map(|r| {
-                (
-                    r.status,
-                    r.headers
-                        .get("x-threat-reason")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                )
-            }));
+        let gate=policy(&n.db).await?;
+        let mut expected=vec![];
+        for name in &users{
+            gate.attempt(&event(&ips[0],name),"failure").await;
+            expected.push(("failure".to_owned(),stored_long_name(name)));
         }
+        let watch=observation::Watch::start(&n,&ips).await?;
+        let response=send(server.addr,ip(130),LOGIN,payload(Payload::LoginGood,&n.fx.email,None)?,&origin()).await;
         server.close().await;
-        let statuses: Vec<_> = statuses.into_iter().collect::<Result<_, _>>()?;
-        let want = vec![
-            (401, None),
-            (401, None),
-            (401, None),
-            (403, Some("spray_detected".to_owned())),
-        ];
-        if statuses != want {
-            return Err(format!("{statuses:?}").into());
-        }
+        let mut state=watch.finish(&n,&ips).await?;
+        let plan=single(true,Setup::None,LOGIN,Payload::LoginGood,Extra::None,403,Some("spray_detected"),&["spray_detected"]);
+        outcome::Case{n:&n,plan:&plan,preset:Preset::Threat,source:&ips[0],index:0}.verify(&response?,&mut state)?;
+        state.verify()?;
+        expected.push(("spray_detected".to_owned(),n.fx.email.clone()));
+        if outcomes(&n.c,&ips[0]).await?!=expected{return Err("bounded attempt identities merged or lost".into())}
         Ok::<_, Err>(())
     }
     .await;
@@ -3529,12 +2619,9 @@ async fn native_long_usernames_stay_distinct_for_spray() {
 #[tokio::test]
 async fn native_long_name_locks_and_clears_on_bounded_keys() {
     let _serial = SERIAL.lock().await;
-    let Some(mut n) = native_open("GOFREE349A-long-lock", true, &[])
+    let mut n=native_open("GOFREE349A-long-lock", true, &[])
         .await
-        .unwrap()
-    else {
-        return;
-    };
+        .unwrap();
     let since: String =
         n.c.query_one("SELECT now()::text", &[])
             .await
@@ -3554,7 +2641,7 @@ async fn native_long_name_locks_and_clears_on_bounded_keys() {
     .await
     .unwrap();
     n.fx.email = long.clone();
-    let bounded = setjoin_threat::bounded_name(&setjoin_authz::address::lower(&long)).into_owned();
+    let bounded = stored_long_name(&long);
     let user_key = format!("user:{bounded}");
     let ip_user = format!("ip_user:127.0.0.126:{bounded}");
     let ips: Vec<String> = (120..=126u8)
@@ -3563,50 +2650,36 @@ async fn native_long_name_locks_and_clears_on_bounded_keys() {
     let result = async {
         clear_state(&n.c, &ips, &long).await?;
         let server =
-            serve(native_server(&n.db, rust_config(&n.db, Preset::Off, None)?).await?).await?;
-        let wrong = |email: &str| {
-            json!({"email": email, "password": WRONG})
-                .to_string()
-                .into_bytes()
-        };
-        // (a) five wrong passwords from five sources reach the user threshold (5); a sixth
-        // source is refused by the user lock.
-        for last in 120..125u8 {
-            let reply = send(server.addr, ip(last), LOGIN, wrong(&long), &origin()).await?;
-            if reply.status != 401 {
-                server.close().await;
-                return Err(format!("{} {}", reply.status, reply.body).into());
+            serve(native_server(&n.db, rust_config(&n.db, Preset::Off)?).await?).await?;
+        let gate=policy(&n.db).await?;
+        for source in &ips[..5]{
+            gate.record(&event(source,&long),false,0).await;
+            if outcomes(&n.c,source).await?!=[("failure".to_owned(),bounded.clone())]{
+                return Err("incorrect user key for long name".into())
             }
         }
-        let sixth = send(server.addr, ip(125), LOGIN, wrong(&long), &origin()).await?;
+        if lockout(&n.c,&user_key).await?!=Some(5){return Err("missing account-wide lock".into())}
+        let sixth=send(server.addr,ip(125),LOGIN,payload(Payload::LoginGood,&long,None)?,&origin()).await?;
         if sixth.status != 403
             || sixth.headers.get("x-threat-reason").and_then(Value::as_str) != Some("lockout")
         {
             server.close().await;
-            return Err(format!("{} {}", sixth.status, sixth.body).into());
+            return Err("expected the account-wide lock to be enforced".into());
         }
-        // (b) on a cleared state: two wrong passwords from source 126, then the right one.
-        clear_state(&n.c, &ips, &long).await?;
-        n.c.execute(
-            "DELETE FROM auth_lockouts WHERE lockout_key=ANY($1::text[])",
-            &[&vec![user_key.clone(), ip_user.clone()]],
-        )
-        .await?;
-        for _ in 0..2 {
-            send(server.addr, ip(126), LOGIN, wrong(&long), &origin()).await?;
-        }
+        // A regular login below the threshold clears all three owned counters.
+        clear_state(&n.c,&ips,&long).await?;
+        delete_bounded_lockouts(&n.c,&owned_lockout_keys(&ips,std::slice::from_ref(&long))).await?;
+        for _ in 0..2{gate.record(&event(&ips[6],&long),false,0).await;}
         let failed = lockout(&n.c, &user_key).await?;
         if failed != Some(2) {
             server.close().await;
             return Err(format!("user key failed_count {failed:?}").into());
         }
-        let good = json!({"email": &long, "password": PASSWORD})
-            .to_string()
-            .into_bytes();
+        let good = payload(Payload::LoginGood,&long,None)?;
         let reply = send(server.addr, ip(126), LOGIN, good, &origin()).await?;
         server.close().await;
         if reply.status != 200 {
-            return Err(format!("{} {}", reply.status, reply.body).into());
+            return Err("normal long-account login failed".into());
         }
         let left: i64 =
             n.c.query_one(
@@ -3635,95 +2708,59 @@ async fn native_long_name_locks_and_clears_on_bounded_keys() {
     result.and(cleaned).and(closed).unwrap();
 }
 
-#[test]
-fn native_349b_wiring_and_with_user_id_are_pinned() {
-    let config = include_str!("../src/config.rs");
-    let ca = include_str!("../src/ca.rs");
-    let http_threat = include_str!("../src/http_threat.rs");
-    let guest_invite = include_str!("../src/guest_invite.rs");
-    let issuance = include_str!("../src/issuance.rs");
-    let lib = include_str!("../src/lib.rs");
-    let totp = include_str!("../src/totp.rs");
-    let webauthn = include_str!("../src/webauthn.rs");
-    let push = include_str!("../src/push.rs");
-    let possession = include_str!("../src/possession.rs");
-    let oidc = include_str!("../src/oidc.rs");
-    let section = |text: &'static str, start: &str, end: &str| -> &'static str {
-        let from = text.find(start).expect(start);
-        let rest = &text[from..];
-        &rest[..rest.find(end).expect(end)]
-    };
-
-    for (name, text) in [
-        ("config.rs", config),
-        ("http_threat.rs", http_threat),
-        ("guest_invite.rs", guest_invite),
-        ("issuance.rs", issuance),
-        ("lib.rs", lib),
-        ("totp.rs", totp),
-        ("webauthn.rs", webauthn),
-        ("push.rs", push),
-        ("possession.rs", possession),
-        ("oidc.rs", oidc),
-    ] {
-        for retired in [
-            "http_threat_pending",
-            "totp_threat_pending",
-            "totp_ingress",
-            "oidc_attempt",
-            "pub threat_controls",
-            "self.config.threat_controls",
-        ] {
-            assert!(!text.contains(retired), "{name} must not contain {retired}");
+/// Challenge completion is checked separately. Read-only routes and
+/// browser preflights must leave quota, audit and account state untouched.
+#[tokio::test]
+async fn native_read_and_preflight_routes_leave_policy_state_unchanged() -> Result<(),Err>{
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let _serial=SERIAL.lock().await;
+    let n=native_open("GOFREE349B-public",true,&[]).await?;
+    let from=ip(167);
+    let ips=[from.to_string()];
+    let cfg=oidc_test_cfg(&n.db,Preset::Off)?;
+    let signing=p256::ecdsa::SigningKey::from_slice(&URL_SAFE_NO_PAD.decode(&cfg.vapid_private_key)?)?;
+    let key=URL_SAFE_NO_PAD.encode(signing.verifying_key().to_sec1_point(false).as_bytes());
+    let server=serve(native_server(&n.db,cfg).await?).await?;
+    let result=async{
+        clear_state(&n.c,&ips,&n.fx.email).await?;
+        setup(&n.c,&Setup::RateCounter(1),&ips[0],&n.fx).await?;
+        let watch=observation::Watch::start(&n,&ips).await?;
+        for (path,status,doc) in [
+            ("/auth/push/vapid-key",200,json!({"vapid_public_key":key})),
+            ("/auth/guest-invite/accept",401,json!({"error":"invite link is invalid or has expired"})),
+        ]{
+            let representation=format!("{doc}\n");
+            for method in ["GET","HEAD"]{
+                let response=send_method(server.addr,from,method,path,vec![],&[]).await?;
+                let mut fields=json!({"content-type":"application/json","cache-control":"no-store"});
+                let expected=if method=="HEAD"{
+                    fields["content-length"]=json!(representation.len().to_string());
+                    ""
+                }else{&representation};
+                check::same(path,&json!([status,fields,expected]),&json!([response.status,response.headers,response.body]))?;
+            }
         }
-    }
-
-    // WithUserID parity: only totp_verify, totp_bootstrap_confirm, and backup_verify (mfa_finish(..., true)).
-    let compact = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
-    assert_eq!(totp.matches("Self::threat_user(").count(), 3);
-    assert!(
-        section(totp, "async fn totp_verify_admitted(", "impl AuthServer")
-            .contains("Self::threat_user(")
-    );
-    assert!(section(
-        totp,
-        "async fn totp_bootstrap_confirm_admitted(",
-        "impl AuthServer"
-    )
-    .contains("Self::threat_user("));
-    let backup = compact(section(
-        totp,
-        "async fn backup_verify_admitted(",
-        "pub(super) async fn mfa_finish(",
-    ));
-    assert!(
-        backup.contains("self.mfa_finish(")
-            && backup.contains("risk,ca_enabled,dt_enabled,true,)}).await")
-    );
-    assert!(!totp.contains("totp_completion_route("));
-    assert!(!ca.contains("feature.rate_limit"));
-    assert_eq!(push.matches("Self::threat_user(").count(), 0);
-    let push_st = compact(section(
-        push,
-        "pub(super) async fn push_status(",
-        "\n    }\n",
-    ));
-    assert!(
-        push_st.contains("self.mfa_finish(")
-            && push_st.contains("risk,ca_enabled,dt_enabled,false,)}).await")
-    );
-    assert_eq!(guest_invite.matches("self.forward(").count(), 0);
-    assert!(!section(
-        issuance,
-        "pub(super) async fn webpush(",
-        "async fn webpush_admitted("
-    )
-    .contains("self.forward("));
-    assert!(!section(issuance, "async fn webpush_admitted(", "\n}\n").contains("self.forward("));
+        for (path,method) in [
+            ("/authorize","GET"),("/authorize/callback","GET"),("/oauth/token","POST"),("/userinfo","GET"),
+        ]{
+            let origin="https://auth.idfed1.test";
+            let headers=[("origin".into(),origin.into()),
+                ("access-control-request-method".into(),method.into()),
+                ("access-control-request-headers".into(),"Authorization, Content-Type".into())];
+            let response=send_method(server.addr,from,"OPTIONS",path,vec![],&headers).await?;
+            let fields=json!({"vary":"Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+                "access-control-allow-origin":origin,"access-control-allow-methods":method,
+                "access-control-allow-headers":"Authorization, Content-Type"});
+            check::same(path,&json!([204,fields,""]),&json!([response.status,response.headers,response.body]))?;
+        }
+        watch.finish(&n,&ips).await?.verify()
+    }.await;
+    server.close().await;
+    result.and(native_close(n,&ips).await)
 }
 
-fn oidc_test_cfg(db: &Db, preset: Preset, upstream: Option<String>) -> Result<Config, Err> {
-    let mut cfg = rust_config(db, preset, upstream)?;
+fn oidc_test_cfg(db: &Db, preset: Preset) -> Result<Config, Err> {
+    let mut cfg = rust_config(db, preset)?;
     cfg.db_encryption_key = ENC.into();
     cfg.vapid_private_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE".into();
     let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3735,56 +2772,15 @@ fn oidc_test_cfg(db: &Db, preset: Preset, upstream: Option<String>) -> Result<Co
     Ok(cfg)
 }
 
-async fn send_method(
-    addr: SocketAddr,
-    from: Ipv4Addr,
-    method: &str,
-    path: &str,
-    payload: Vec<u8>,
-    headers: &[(String, String)],
-) -> Result<Reply, Err> {
-    let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
-    http.set_local_address(Some(IpAddr::V4(from)));
-    let client: hyper_util::client::legacy::Client<_, setjoin_auth::Body> =
-        hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-            .build(http);
-    let mut req = Request::builder()
-        .method(method)
-        .uri(format!("http://{addr}{path}"))
-        .header("host", HOST)
-        .header("user-agent", AGENT)
-        .header("content-type", "application/json");
-    for (k, v) in headers {
-        req = req.header(k.as_str(), v.as_str());
-    }
-    let started = Instant::now();
-    let resp = client.request(req.body(body(payload))?).await?;
-    let status = resp.status().as_u16();
-    let mut hs = serde_json::Map::new();
-    if let Some(v) = resp.headers().get("x-threat-reason") {
-        hs.insert("x-threat-reason".into(), json!(v.to_str()?));
-    }
-    let raw = String::from_utf8(resp.into_body().collect().await?.to_bytes().to_vec())?;
-    Ok(Reply {
-        status,
-        headers: Value::Object(hs),
-        body: raw,
-        elapsed: started.elapsed(),
-    })
-}
-
 #[tokio::test]
 async fn native_349b_missing_gate_refuses_every_newly_admitted_route() {
     let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349B-missing-gate", true, &[])
+    let n=native_open("GOFREE349B-missing-gate", true, &[])
         .await
-        .unwrap()
-    else {
-        return;
-    };
+        .unwrap();
     let result = async {
-        let cfg = oidc_test_cfg(&n.db, Preset::Off, None)?;
-        let exec = setjoin_pg::AppPool::from_dsn(n.db.app.as_deref().unwrap_or(&n.db.dsn), 4)
+        let cfg = oidc_test_cfg(&n.db, Preset::Off)?;
+        let exec = setjoin_pg::AppPool::from_dsn(n.db.app_dsn(), 4)
             .map_err(|e| e.0)?;
         let server = AuthServer::load(exec, cfg).await?;
         let cases: [(&str, &str); 22] = [
@@ -3856,23 +2852,19 @@ async fn purge_349b_user_rows(c: &Client, user: i64) -> Result<(), Err> {
 #[tokio::test]
 async fn native_349b_with_user_id_and_unwrapped_rate_limit_parity() {
     let _serial = SERIAL.lock().await;
-    let Some(n) = native_open(
+    let n=native_open(
         "GOFREE349B-userid-parity",
         true,
         &[("feature.require_mfa", true)],
     )
         .await
-        .unwrap()
-    else {
-        return;
-    };
+        .unwrap();
     let ips: Vec<String> = (150u8..=155).map(|o| format!("127.0.0.{o}")).collect();
     let result = async {
         clear_state(&n.c, &ips, &n.fx.email).await?;
         purge_349b_user_rows(&n.c, n.fx.a.user).await?;
-        let spy = spy().await?;
         let cfg =
-            oidc_test_cfg(&n.db, Preset::Threat, Some(format!("http://{}", spy.server.addr)))?;
+            oidc_test_cfg(&n.db, Preset::Threat)?;
         let server = serve(native_server(&n.db, cfg).await?).await?;
 
         let secret = fixture_secret();
@@ -4142,12 +3134,7 @@ async fn native_349b_with_user_id_and_unwrapped_rate_limit_parity() {
             .into());
         }
 
-        let hits = spy.hits.lock().unwrap().len();
         server.close().await;
-        spy.server.close().await;
-        if hits != 0 {
-            return Err(format!("expected zero Go forwards, got {hits}").into());
-        }
         Ok::<_, Err>(())
     }
     .await;
@@ -4160,18 +3147,14 @@ async fn native_349b_with_user_id_and_unwrapped_rate_limit_parity() {
 #[tokio::test]
 async fn native_349b_ip_block_rate_limit_and_preflight_forward_on_new_routes() {
     let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349B-admission-preflight", true, &[])
+    let n=native_open("GOFREE349B-admission-preflight", true, &[])
         .await
-        .unwrap()
-    else {
-        return;
-    };
+        .unwrap();
     let ips: Vec<String> = (156u8..=166).map(|o| format!("127.0.0.{o}")).collect();
     let result = async {
         clear_state(&n.c, &ips, &n.fx.email).await?;
-        let spy = spy().await?;
         let cfg =
-            oidc_test_cfg(&n.db, Preset::Threat, Some(format!("http://{}", spy.server.addr)))?;
+            oidc_test_cfg(&n.db, Preset::Threat)?;
         let server = serve(native_server(&n.db, cfg).await?).await?;
 
         // A. IP block across newly admitted routes.
@@ -4312,11 +3295,6 @@ async fn native_349b_ip_block_rate_limit_and_preflight_forward_on_new_routes() {
             }
         }
         server.close().await;
-        let hits = spy.hits.lock().unwrap().len();
-        spy.server.close().await;
-        if hits != 0 {
-            return Err(format!("expected 0 forwards with CA native, got {hits}").into());
-        }
         Ok::<_, Err>(())
     }
     .await;

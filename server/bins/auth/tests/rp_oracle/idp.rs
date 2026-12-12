@@ -3,17 +3,17 @@ use super::*;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Mutex};
-pub(super) const ISSUER: &str = "https://idp.idfed2.test:19440";
-pub(super) const CLIENT: &str = "setjoin-client-340";
-pub(super) const REDIRECT: &str = "https://auth.idfed2.test/auth/oidc/callback";
-pub(super) struct State {
+pub(crate) const ISSUER: &str = "https://idp.idfed2.test:19440";
+pub(crate) const CLIENT: &str = "setjoin-client-340";
+pub(crate) const REDIRECT: &str = "https://auth.idfed2.test/auth/oidc/callback";
+pub(crate) struct State {
     pub calls: Mutex<Vec<Value>>,
     pub codes: Mutex<BTreeMap<String, (String, String, Value)>>,
     /// Test-only overrides merged into the discovery document (#530 fixes).
     pub discovery: Mutex<Value>,
     key: setjoin_identity::oidc::SigningKey,
 }
-pub(super) struct Idp {
+pub(crate) struct Idp {
     pub state: Arc<State>,
     server: Server,
 }
@@ -104,7 +104,7 @@ impl State {
             .unwrap_or("")
             .to_owned();
         let raw = req.into_body().collect().await.unwrap().to_bytes();
-        let mut fields = setjoin_identity::issuance::query(&String::from_utf8_lossy(&raw));
+        let fields=form_urlencoded::parse(&raw).into_owned().collect::<BTreeMap<_,_>>();
         let reply = match path.as_str() {
             "/.well-known/openid-configuration" => {
                 let mut doc = json!({"issuer":ISSUER,"authorization_endpoint":format!("{ISSUER}/authorize"),"token_endpoint":format!("{ISSUER}/token"),"jwks_uri":format!("{ISSUER}/keys"),"response_types_supported":["code"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["RS256"],"token_endpoint_auth_methods_supported":["client_secret_basic"],"code_challenge_methods_supported":["S256"]});
@@ -150,12 +150,6 @@ impl State {
                     }
                     _ => json!({"error":"invalid_grant"}),
                 };
-                fields
-                    .entry("code".into())
-                    .and_modify(|v| *v = "_code".into());
-                if let Some(verifier) = fields.get_mut("code_verifier") {
-                    *verifier = "_verifier".into();
-                }
                 out
             }
             _ => json!({"error":"not_found"}),
@@ -163,7 +157,7 @@ impl State {
         self.calls
             .lock()
             .unwrap()
-            .push(json!({"method":method,"path":path,"authorization":authorization,"form":fields}));
+            .push(json!({"method":method,"path":path,"authorization":authorization,"form":String::from_utf8_lossy(&raw)}));
         let status = if reply.get("error").is_some() {
             400
         } else {
@@ -210,7 +204,7 @@ impl setjoin_identity::rp::Http for PinnedHttp {
         })
     }
 }
-pub(super) fn http() -> Result<Arc<dyn setjoin_identity::rp::Http>, Err> {
+pub(crate) fn http() -> Result<Arc<dyn setjoin_identity::rp::Http>, Err> {
     setjoin_tls::install_default_provider();
     let ca = reqwest::Certificate::from_pem(&std::fs::read(corpus().join("ca-cert.pem"))?)?;
     Ok(Arc::new(PinnedHttp {

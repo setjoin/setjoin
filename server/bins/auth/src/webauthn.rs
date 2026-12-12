@@ -170,10 +170,10 @@ impl AuthServer {
             Ok(b) => b.to_bytes(),
             Err(_) => return Self::failure(400, "invalid request body", &path),
         };
-        let dpop_jwk = ingress::typed_fields(&raw, &[("dpop_jwk", ingress::Field::Object)])
-            .ok()
-            .and_then(|mut m| m.remove("dpop_jwk"))
-            .filter(Value::is_object);
+        let dpop_jwk = match ingress::typed_fields(&raw, &[("dpop_jwk", ingress::Field::Object)]) {
+            Ok(mut fields) => fields.remove("dpop_jwk").filter(Value::is_object),
+            Err(_) => return Self::failure(400, "invalid JSON", &path),
+        };
         let dpop_jkt = match self.resolve_dpop_cnf(dpop_jwk.as_ref(), &path).await {
             Ok(jkt) => jkt,
             Err(reply) => return reply,
@@ -525,14 +525,7 @@ impl AuthServer {
                     Self::totp_reauth(&path)
                 }
                 Some("revoked") => Self::totp_reauth(&path),
-                Some("webauthn_error") => Self::failure(
-                    500,
-                    &format!(
-                        "webauthn error: {}",
-                        v.outcome["detail"].as_str().unwrap_or("internal error")
-                    ),
-                    &path,
-                ),
+                Some("webauthn_error") => Self::failure(500, "database error", &path),
                 _ => Self::failure(500, "internal error", &path),
             },
             setjoin_pg::CommandOutcome::Unknown { operation } => {
@@ -751,14 +744,7 @@ impl AuthServer {
                 Some("missing") => {
                     Self::failure(400, "credential not found or already revoked", &path)
                 }
-                Some("update_error") => Self::failure(
-                    500,
-                    &format!(
-                        "failed: {}",
-                        v["detail"].as_str().unwrap_or("database error")
-                    ),
-                    &path,
-                ),
+                Some("update_error") => Self::failure(500, "database error", &path),
                 Some("revoked") => Self::totp_reauth(&path),
                 Some("reauth_gate" | "proving_factor") => {
                     let detail = if v["status"] == "proving_factor" {

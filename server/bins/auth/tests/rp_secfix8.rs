@@ -1,26 +1,8 @@
-#![allow(dead_code)]
-//! Owner-approved OIDC relying-party security fixes (#530, 2026-11-06). Each
-//! test states the secure behaviour; `scripts/dev/test-secfix8-mutants.py` restores
-//! the frozen-Go defect and requires the matching test to fail.
-use crate::common;
-include!("rp_oracle/harness.rs");
-#[path = "rp_oracle/flows.rs"]
-mod flows;
-#[path = "rp_oracle/idp.rs"]
-mod idp;
-#[path = "rp_oracle/observation.rs"]
-mod observation;
-#[path = "rp_oracle/settlement.rs"]
-mod settlement;
+//! Provider configuration and assertion behavior (#530).
+use crate::rp::*;
 use setjoin_conformance::fixture as fx;
 use setjoin_identity::rp::{Provider, Registry};
 
-fn fixture() -> Value {
-    serde_json::from_str(include_str!(
-        "../../../tests/conformance/identity-login/keys.json"
-    ))
-    .unwrap()
-}
 
 async fn registry() -> Arc<Registry> {
     let app_dsn = std::env::var("DB_APP_DSN").unwrap();
@@ -316,7 +298,7 @@ impl World {
         )
         .await
         .unwrap();
-        let (_, flow) = flows::normalize_flow(response).unwrap();
+        let flow=flows::flow(response,"GET",None).unwrap();
         let cookie = flow
             .iter()
             .map(|(k, v)| format!("{k}={v}"))
