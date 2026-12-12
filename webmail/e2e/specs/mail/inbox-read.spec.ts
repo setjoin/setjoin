@@ -1,10 +1,16 @@
-import { test, expect } from '../../fixtures/test';
+import { test, expect, type Page } from '../../fixtures/test';
 import { loginAsUser, psql, reloadAfterServiceWorkerControl } from '../../helpers';
 
-// Real inbox reading journey over the seeded messages (seed.sql delivers alice 3
-// inbound messages). Rail nav (button-based), web-first assertions, no fixed
-// sleeps. The previous version was theater (a[href*=] nav, asserted "no messages"
-// which is now wrong, "/new email/" button that no longer exists).
+// Earlier journeys deliver newer messages to Alice. Reach the original seed
+// through the virtualized grid without opening it or changing the sort order.
+async function showSeededRows(page: Page) {
+  const inbox = page.getByRole('grid', { name: 'Messages' });
+  await expect(inbox.getByRole('row').first()).toBeVisible();
+  await inbox.evaluate((grid) => { grid.scrollTop = grid.scrollHeight; });
+  await expect(inbox.getByRole('button', { name: /E2E seeded message 1/ })).toBeVisible();
+  return inbox;
+}
+
 test.describe('Inbox reading @user', () => {
   test.beforeEach(async ({ page }, _testInfo) => {
     // The seeded messages belong to alice (the user project); admin's inbox is
@@ -16,14 +22,13 @@ test.describe('Inbox reading @user', () => {
 
   test('seeded messages render as rows in the list', async ({ page }) => {
     // MailRow is role=button, aria-label="[Unread, ]message from <sender>: <subject>[, <time>]".
-    // Exact count: the numbered messages belong to THIS spec (pile moves use the
-    // dedicated 'E2E pile probe' fixture, so nothing else relocates these rows).
-    await expect(page.getByRole('button', { name: /E2E seeded message 1/ })).toBeVisible();
-    await expect(page.getByRole('button', { name: /message from .*E2E seeded message/ })).toHaveCount(3);
+    const inbox = await showSeededRows(page);
+    await expect(inbox.getByRole('button', { name: /message from .*E2E seeded message/ })).toHaveCount(3);
   });
 
   test('opening a message shows its subject and body in the reading pane', async ({ page }) => {
-    await page.getByRole('button', { name: /E2E seeded message 1/ }).click();
+    const inbox = await showSeededRows(page);
+    await inbox.getByRole('button', { name: /E2E seeded message 1/ }).click();
     // Subject renders in the main frame (reading-pane header).
     await expect(page.getByText('E2E seeded message 1', { exact: false }).first()).toBeVisible();
     // The plain-text seeded body renders in the reading pane (HTML bodies sandbox
@@ -37,7 +42,8 @@ test.describe('Inbox reading @user', () => {
     // reading pane fell back to the truncated preview and HTML never rendered. Opening
     // an HTML message must now surface the HTML/plain toggle — present only when
     // bodyHTML was actually fetched — and the body marker beyond the 256-char cap.
-    await page.getByRole('button', { name: /E2E HTML render check/ }).click();
+    const inbox = await showSeededRows(page);
+    await inbox.getByRole('button', { name: /E2E HTML render check/ }).click();
     await expect(page.getByText('E2E HTML render check', { exact: false }).first()).toBeVisible();
     await expect(page.getByRole('button', { name: /Show (HTML|Plain Text)/ })).toBeVisible({ timeout: 10000 });
   });
@@ -103,7 +109,9 @@ test.describe('Inbox synchronization @user', () => {
     });
 
     await page.goto('/inbox');
-    await expect(page.getByRole('button', { name: /E2E seeded message 1/ })).toBeVisible();
+    const inbox = await showSeededRows(page);
+    // Return to newest mail before the message arrives during the disconnect.
+    await inbox.evaluate((grid) => { grid.scrollTop = 0; });
     await expect.poll(() => primaryAttaches).toBe(1);
     expect(connections).toBe(1);
 

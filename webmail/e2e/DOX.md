@@ -32,8 +32,11 @@ The evidence checker runs each phase's Playwright `--list --reporter=json`
 selector and compares every listed case by exact source file, source line,
 project, and title with the retained result report. A non-empty narrowed report,
 an extra project, or a same-title pass in another project fails closed. Every
-main-phase skip has an exact gate rule in that manifest; native and
-not-applicable exclusions carry an explicit reason. The live gateway browser
+main-phase skip must match the manifest. Native and not-applicable exclusions
+carry a reason. A separately run installer must match one file, project, title
+and Playwright skip reason, with its own command and prerequisites under
+`externalGates`. It stays in the source inventory and skipped count. Its
+installation result must come from that dedicated lane. The live gateway browser
 run sets `E2E_CSP_REQUIRE_GATEWAY_HEADER=1` so `csp.spec.ts` checks the actual
 `Content-Security-Policy` response header; the standalone static CSP run checks
 only the meta policy and always starts a fresh loopback server through
@@ -96,6 +99,8 @@ and removed through the product API.
 8. **Async jobs: poll the job-status endpoint, don't race the worker.** A background worker's tick interval (eapjobs = 3s, slower on a cold stack) beats any fixed-timeout UI assertion. Capture the enqueue ACK's job id, `expect.poll` the same status endpoint the page itself polls until the job settles, then assert the UI's done state (`email-address-policies.spec.ts` is the reference).
 9. **Do not bypass append-only evidence for cosmetic cleanup.** If a product has no delete endpoint and its audit FK intentionally prevents raw space deletion, use a unique run name and retain the bounded test artifact. Drive's member-picker journey revokes the added member through the product API, but retains its empty space because `drive_audit_log` is immutable.
 10. **Serial main vs worker-isolated `user-parallel`.** The `chromium`/`admin-chromium` projects share seeded Alice/Admin identities, feature toggles, and visual baselines; `playwright.config.ts` therefore keeps `workers: 1` as default. Stateless/self-seeding specs tagged `@user-parallel` run in the `user-parallel` project with `fullyParallel: true` and per-worker `e2e-w0`..`e2e-w3` accounts (`workerUser` fixture). Do not raise `chromium`/`admin-chromium` workers or move specs that mutate shared state (`setFeature()`, Alice inbox rows, delegations, or `*-chromium.png` snapshots) into `@user-parallel`. A test that creates an active reminder must dismiss it through the product UI before returning.
+    Inbox reading and reconnect tests scroll the Messages grid to the seeded rows. New mail from earlier cases can put older rows outside the virtualized window.
+
 11. **Visual baselines protect layout, not host rasterization.** `guest-invite-accept-ui.spec.ts` is the first release-gated pixel baseline. It uses the production build, self-hosted fonts, fixed locale/timezone/viewport/theme, disabled animation, and mocked pre-auth disclosure/policy responses. `playwright.config.ts` deliberately omits the host OS from the snapshot path and allows only a small antialiasing delta; do not raise that tolerance to hide real spacing, wrapping, overflow, focus, or hierarchy drift. Regenerate a baseline only after a reviewed intentional UI change, then inspect the new PNG before accepting it.
 12. **Install first-document state before the first navigation.** Specs that control local/session storage for first-run behavior authenticate with `apiLogin`, register `page.addInitScript`, and then navigate once. The canonical `chromium` and `admin-chromium` feature projects block service workers so unrelated product journeys cannot race the first-install `clients.claim()` handoff. The real SW lifecycle remains mandatory in `webmail-performance.spec.ts`, whose explicit browser contexts use the browser default and prove cold/warm navigation plus the CacheStorage public-data boundary. Persistence journeys still use `page = await reloadAfterServiceWorkerControl(page)`; it preserves page-scoped routes, init scripts, viewport/emulation, cookies, origin storage, and server state and also fences the handoff when a caller deliberately enables service workers. Neither helper retries a journey or assertion.
 
@@ -153,7 +158,9 @@ bytes, versions, and History remain available, then restores every feature OFF.
 It uses a test-only proof-disabled provider solely inside the disposable DB;
 renderer fidelity remains the separately declared live Collabora/corpus gate.
 
-`office-managed-install.spec.ts` is the gated real-install continuation. With
+`office-managed-install.spec.ts` always verifies that the real Apps endpoint
+and administrator card with managed delivery disabled offer no installation.
+The Docker continuation is the separate `office-managed-install` gate. With
 `E2E_MANAGED_OFFICE=1`, it configures an inactive provider, clicks the curated
 Apps card, proves the reducer queue reaches the updater/Docker runner, waits via
 the admin API for `connected_inactive`, checks the browser-visible terminal

@@ -41,6 +41,9 @@ export function flattenPlaywrightReport(report, { listed = false, allowEmpty = f
 						project: testCase.projectName ?? testCase.projectId,
 						status,
 						attempts,
+						skipReasons: (testCase.annotations ?? [])
+							.filter(({ type }) => type === 'skip')
+							.map(({ description }) => description),
 						durationMs,
 						retryFlake,
 						id: testCase.id ?? spec.id,

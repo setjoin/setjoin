@@ -228,6 +228,35 @@ async function launch(
   }>;
 }
 
+test.describe("Managed Collabora availability @admin", () => {
+  test("disabled delivery shows the Collabora card without offering an install", async ({
+    page,
+  }) => {
+    const catalog = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === "/api/admin/apps" &&
+        response.request().method() === "GET",
+    );
+    await page.goto("/admin/apps");
+    const response = await catalog;
+    expect(response.status()).toBe(200);
+    const { app } = await response.json();
+    expect(app.managedDeliveryEnabled).toBe(false);
+    expect(app.allowedActions).not.toContain("install");
+    await expect(
+      page.getByRole("heading", { name: "Collabora CODE", exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Enable Managed CODE delivery before installing.", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Install", exact: true }),
+    ).toHaveCount(0);
+  });
+});
+
 test.describe("Managed Collabora install continuity @admin", () => {
   test.skip(
     !live,

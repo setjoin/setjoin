@@ -17,6 +17,7 @@ function reportFor(cases, listed = false) {
         title: item.title,
         tests: [{
           projectName: item.project,
+          annotations: item.annotations ?? [],
           results: listed ? [] : [{ status: item.status }],
         }],
       }],
@@ -80,6 +81,49 @@ function run(fixtureData, overrides = {}) {
     quiet: true,
   });
 }
+
+function externalFixture() {
+  const data = fixture();
+  const manifest = JSON.parse(fs.readFileSync(data.manifestPath, 'utf8'));
+  const entry = data.cases.main[3];
+  const { file, title, project } = entry;
+  const skipReason = 'dedicated installer runtime required';
+  const gate = {
+    id: 'installer', command: 'bash scripts/dev/installer.sh', includedIn: [], requires: ['Docker'],
+    reason: 'Dedicated Docker host', browserCase: { file, project, title, skipReason },
+  };
+  manifest.externalGates.push(gate);
+  entry.status = 'skipped';
+  entry.annotations = [{ type: 'skip', description: skipReason }];
+  writeJSON(data.manifestPath, manifest);
+  return { data, manifest, entry, gate };
+}
+
+test('external installer remains a named exclusion and does not count as a browser pass', () => {
+  const { data, gate } = externalFixture();
+  const verdict = run(data, { main: data.cases.main });
+  assert.equal(verdict.phases.main.skipped, 3);
+  assert.equal(verdict.phases.main.passed, 1);
+  assert.deepEqual(verdict.externalGates, [gate]);
+});
+
+test('external installer requires an exact source, project, title, reason and separate command', () => {
+  for (const mutate of [
+    ({ gate }) => { gate.browserCase.project = '*'; },
+    ({ gate }) => { gate.browserCase.title = '*'; },
+    ({ gate }) => { gate.browserCase.file = 'other.spec.ts'; },
+    ({ gate }) => { gate.command = ''; },
+    ({ gate }) => { gate.includedIn = ['main']; },
+    ({ entry }) => { entry.annotations = []; },
+    ({ entry }) => { entry.annotations[0].description = 'another reason'; },
+    ({ manifest, gate }) => { manifest.externalGates.push(gate); },
+  ]) {
+    const f = externalFixture();
+    mutate(f);
+    writeJSON(f.data.manifestPath, f.manifest);
+    assert.throws(() => run(f.data, { main: f.data.cases.main }), /external|main skip/);
+  }
+});
 
 test('complete-browser evidence accepts the exact source/project inventory', () => {
   const data = fixture();

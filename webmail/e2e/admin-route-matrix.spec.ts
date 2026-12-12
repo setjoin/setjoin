@@ -72,6 +72,10 @@ const EXPECTED_HTTP_FAILURES: Record<string, ExpectedHTTPFailure[]> = {
 // The heading can render before a response replaces the page with its error
 // boundary. Require the real initial reads and a usable view after settlement.
 const REQUIRED_GETS: Record<string, string[]> = {
+  "/admin/updates": [
+    "/api/admin/updates/summary",
+    "/api/admin/updates/devices?limit=50",
+  ],
   "/admin/dmarc": [
     "/api/admin/dmarc/live",
     "/api/admin/dmarc/failures?limit=100",
@@ -171,7 +175,20 @@ test.describe("Canonical admin route matrix @admin", () => {
       });
 
       await expect(heading).toBeVisible();
-      if (item.path === "/admin/drive") {
+      if (item.path === "/admin/updates") {
+        const summary = await loaded[0].json();
+        const { devices } = await loaded[1].json();
+        expect(Array.isArray(devices)).toBe(true);
+        await expect(heading).toHaveText("Client Versions");
+        await expect(page.getByText("Total devices", { exact: true })).toBeVisible();
+        if (summary.total_devices === 0) {
+          expect(devices).toHaveLength(0);
+          await expect(page.getByText("No devices registered.", { exact: true })).toBeVisible();
+        } else {
+          expect(devices.length).toBeGreaterThan(0);
+          await expect(page.getByText("Version Distribution", { exact: true })).toBeVisible();
+        }
+      } else if (item.path === "/admin/drive") {
         const spaces = await loaded[0].json();
         expect(Array.isArray(spaces)).toBe(true);
         await expect(page.getByText(spaces.length ? "Active checkouts" : "No spaces found.", { exact: true })).toBeVisible();
