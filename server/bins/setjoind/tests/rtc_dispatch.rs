@@ -51,7 +51,7 @@ fn sfu_response(
 }
 
 #[tokio::test]
-async fn executable_proxies_rtc_without_go() -> Result<(), BoxError> {
+async fn executable_proxies_rtc_natively() -> Result<(), BoxError> {
     run(Mode::Native).await
 }
 #[tokio::test]
@@ -126,6 +126,9 @@ async fn executable_proxies_rtc_to_configured_livekit_url_port() -> Result<(), B
     let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
     command.arg("--subsystems=http");
     command.arg0("gofree-meet5-gateway-custom-rtc").env_clear();
+    if let Ok(profile) = std::env::var("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
     for (key, value) in [
         ("GATEWAY_LISTEN", address.to_string()),
         ("AUTHSERVER_URL", format!("http://{jwks}")),
@@ -218,10 +221,7 @@ impl GuestCleanup {
             .map(|r| r.get(0));
         self.saved_toggle = Some(prev);
         owner
-            .execute(
-                "INSERT INTO feature_toggles(key,enabled) VALUES('feature.guest_accounts',true) ON CONFLICT(key) DO UPDATE SET enabled=true",
-                &[],
-            )
+            .execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.guest_accounts',true) ON CONFLICT(key) DO UPDATE SET enabled=true", &[])
             .await?;
         let domain: i64 = owner
             .query_one(
@@ -237,12 +237,7 @@ impl GuestCleanup {
             (&mut active_user, "active"),
             (&mut inactive_user, "expired"),
         ] {
-            let row = owner
-                .query_one(
-                    "INSERT INTO users(username,domain_id,email,display_name,password_hash) VALUES('meet5-guest-'||gen_random_uuid()::text,(SELECT id FROM domains WHERE name='guest.invalid'),'meet5-guest-'||gen_random_uuid()::text||'@example.test','meet5 guest','x') RETURNING id, email",
-                    &[],
-                )
-                .await?;
+            let row = owner.query_one("INSERT INTO users(username,domain_id,email,display_name,password_hash) VALUES('meet5-guest-'||gen_random_uuid()::text,(SELECT id FROM domains WHERE name='guest.invalid'),'meet5-guest-'||gen_random_uuid()::text||'@example.test','meet5 guest','x') RETURNING id, email", &[]).await?;
             let user: i64 = row.get(0);
             let guest_email: String = row.get(1);
             self.users.push(user);
@@ -442,15 +437,15 @@ async fn standalone_rtc_route_enforces_guest_belt_natively() -> Result<(), BoxEr
     }
     let result = std::panic::AssertUnwindSafe(async {
         let (active_user, inactive_user) = guest_cleanup.seed(&owner).await?;
-        let go_hits = Arc::new(AtomicUsize::new(0));
-        let go_seen = go_hits.clone();
-        let go = common::fake_upstream(move |_| {
-            let go_seen = go_seen.clone();
+        let auth_hits = Arc::new(AtomicUsize::new(0));
+        let auth_seen = auth_hits.clone();
+        let auth_probe = common::fake_upstream(move |_| {
+            let auth_seen = auth_seen.clone();
             async move {
-                go_seen.fetch_add(1, Ordering::SeqCst);
+                auth_seen.fetch_add(1, Ordering::SeqCst);
                 Response::builder()
                     .status(218)
-                    .body(common::full("from go"))
+                    .body(common::full("auth upstream response"))
                     .unwrap()
             }
         })
@@ -510,7 +505,7 @@ async fn standalone_rtc_route_enforces_guest_belt_natively() -> Result<(), BoxEr
             },
             RouteTable::default().with(rtc),
         )?;
-        let gateway = crate::common::with_auth_probe(gateway, Some(go));
+        let gateway = crate::common::with_auth_probe(gateway, Some(auth_probe));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let _server = AbortOnDrop(tokio::spawn(gateway.serve(listener)));
@@ -602,8 +597,8 @@ async fn standalone_rtc_route_enforces_guest_belt_natively() -> Result<(), BoxEr
             )
             .into());
         }
-        if go_hits.load(Ordering::SeqCst) != 0 {
-            return Err("expected zero Go hits".into());
+        if auth_hits.load(Ordering::SeqCst) != 0 {
+            return Err("unexpected delegation to the auth upstream".into());
         }
         if sfu_hits.load(Ordering::SeqCst) != expected_sfu {
             return Err("unexpected SFU request count".into());
@@ -665,17 +660,17 @@ async fn run(mode: Mode) -> Result<(), BoxError> {
         if let Some(owner) = &owner {
             guest_ids = Some(guest_cleanup.seed(owner).await?);
         }
-        let go_hits = Arc::new(AtomicUsize::new(0));
-        let observed = go_hits.clone();
-        let go = common::fake_upstream(move |_| {
+        let auth_hits = Arc::new(AtomicUsize::new(0));
+        let observed = auth_hits.clone();
+        let auth_probe = common::fake_upstream(move |_| {
             let observed = observed.clone();
             async move {
                 observed.fetch_add(1, Ordering::SeqCst);
-                Response::builder().status(218).body(common::full("from go")).unwrap()
+                Response::builder().status(218).body(common::full("auth upstream response")).unwrap()
             }
         })
         .await;
-        // Go's hard-coded SFU signal address; a busy port is a test failure.
+        // A busy default SFU signaling port fails this test.
         let sfu_hits = Arc::new(AtomicUsize::new(0));
         let seen = sfu_hits.clone();
         let sfu_requests = Arc::new(AtomicUsize::new(0));
@@ -701,48 +696,24 @@ async fn run(mode: Mode) -> Result<(), BoxError> {
                 tokio::spawn(async move {
                     let svc = hyper::service::service_fn(move |req| {
                         requests.fetch_add(1, Ordering::SeqCst);
-                        std::future::ready(Ok::<_, std::convert::Infallible>(sfu_response(
-                            req, &seen, "success",
-                        )))
+                        std::future::ready(Ok::<_, std::convert::Infallible>(sfu_response(req, &seen, "success")))
                     });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
-                        .await;
+                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(stream), svc).await;
                 });
             }
         });
-        let jwks = common::fake_upstream(|_| async {
-            Response::builder()
-                .header("content-type", "application/json")
-                .body(common::full(
-                    include_bytes!("../../../tests/conformance/jmap/test-jwks.json").as_slice(),
-                ))
-                .unwrap()
-        })
-        .await;
+        let jwks = common::fake_upstream(|_| async { Response::builder().header("content-type", "application/json").body(common::full(include_bytes!("../../../tests/conformance/jmap/test-jwks.json").as_slice())).unwrap() }).await;
         let reserved = setjoin_conformance::ports::listener().await;
         let address = reserved.local_addr()?;
         drop(reserved);
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../test-results/gofree-meet5");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../test-results/gofree-meet5");
         std::fs::create_dir_all(&dir)?;
         let tag = format!("{}", std::process::id());
         let log = std::fs::File::create(dir.join(format!("gofree-meet5-rtc-exec-{tag}.log")))?;
         let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
-    command.arg("--subsystems=http");
+        command.arg("--subsystems=http");
         command.arg0("gofree-meet5-gateway").env_clear();
-        for (key, value) in [
-            ("GATEWAY_LISTEN", address.to_string()),
-
-            ("AUTHSERVER_URL", format!("http://{go}")),
-            ("DB_DSN", db.app_dsn().to_owned()),
-            ("DB_WORKER_DSN", db.worker_dsn().to_owned()),
-            ("DB_DIRECT_DSN", db.direct.clone()),
-            ("DB_ENCRYPTION_KEY", "22".repeat(32)),
-            ("AUTHSERVER_JWKS_URL", format!("http://{jwks}/.well-known/jwks.json")),
-            ("CORE_RATE_LIMIT", "100000".into()),
-            ("ADMIN_RATE_LIMIT", "100000".into()),
-        ] {
+        for (key, value) in [("GATEWAY_LISTEN", address.to_string()), ("AUTHSERVER_URL", format!("http://{auth_probe}")), ("DB_DSN", db.app_dsn().to_owned()), ("DB_WORKER_DSN", db.worker_dsn().to_owned()), ("DB_DIRECT_DSN", db.direct.clone()), ("DB_ENCRYPTION_KEY", "22".repeat(32)), ("AUTHSERVER_JWKS_URL", format!("http://{jwks}/.well-known/jwks.json")), ("CORE_RATE_LIMIT", "100000".into()), ("ADMIN_RATE_LIMIT", "100000".into())] {
             command.env(key, value);
         }
         let mut _spa_guard = None;
@@ -756,26 +727,15 @@ async fn run(mode: Mode) -> Result<(), BoxError> {
             let spa_dir = dir.join(format!("spa-{tag}"));
             std::fs::create_dir_all(spa_dir.join("_app"))?;
             std::fs::write(spa_dir.join("index.html"), "<html>spa</html>")?;
-            std::fs::write(
-                spa_dir.join("_app/version.json"),
-                r#"{"version":"rtc-test-1"}"#,
-            )?;
-            std::fs::write(
-                spa_dir.join("static-representations.v1.json"),
-                r#"{"schemaVersion":1,"buildId":"rtc-test-1","assets":[{"path":"/index.html","identityBytes":16,"identitySha256":"188de08849366011502c4c7899a28cea27d7895d8ae936327be5febcc8103b0e"},{"path":"/_app/version.json","identityBytes":24,"identitySha256":"33b90da906b6b41be35ccdad735e0c5aa9b7cd1228cdb46e75815b28d66892a8"}]}"#,
-            )?;
+            std::fs::write(spa_dir.join("_app/version.json"), r#"{"version":"rtc-test-1"}"#)?;
+            std::fs::write(spa_dir.join("static-representations.v1.json"), r#"{"schemaVersion":1,"buildId":"rtc-test-1","assets":[{"path":"/index.html","identityBytes":16,"identitySha256":"188de08849366011502c4c7899a28cea27d7895d8ae936327be5febcc8103b0e"},{"path":"/_app/version.json","identityBytes":24,"identitySha256":"33b90da906b6b41be35ccdad735e0c5aa9b7cd1228cdb46e75815b28d66892a8"}]}"#)?;
             command.env("WEBSITE_DIR", &spa_dir);
             _spa_guard = Some(RemoveDir(spa_dir));
         } else {
-            command
-                .env("LIVEKIT_API_KEY", "meet5-key")
-                .env("LIVEKIT_API_SECRET", "meet5-secret-meet5-secret-meet5-secret")
-                .env("LIVEKIT_URL", "ws://127.0.0.1:7880");
+            command.env("LIVEKIT_API_KEY", "meet5-key").env("LIVEKIT_API_SECRET", "meet5-secret-meet5-secret-meet5-secret").env("LIVEKIT_URL", "ws://127.0.0.1:7880");
         }
-for path in ["/rtc", "/rtc/"] {
-            let route = setjoin_edge_contract::routes::edge_routes()
-                .find(|r| r.method == "*" && r.path == path && r.scope.gateway())
-                .expect("registered RTC path");
+        for path in ["/rtc", "/rtc/"] {
+            let route = setjoin_edge_contract::routes::edge_routes().find(|r| r.method == "*" && r.path == path && r.scope.gateway()).expect("registered RTC path");
             assert_eq!(route.target, setjoin_edge_contract::routes::Target::LocalRust);
             assert_eq!(route.family, 13);
         }
@@ -785,12 +745,7 @@ for path in ["/rtc", "/rtc/"] {
             command.env("LLVM_PROFILE_FILE", path);
         }
         ledger(&format!("Plan gofree-meet5-gateway executable at {address}, assigned DB only; fake SFU on 127.0.0.1:7880"))?;
-        let mut child = Owned(
-            command
-                .stdout(Stdio::from(log.try_clone()?))
-                .stderr(if invalid.is_some() { Stdio::piped() } else { Stdio::from(log) })
-                .spawn_boot()?,
-        );
+        let mut child = Owned(command.stdout(Stdio::from(log.try_clone()?)).stderr(if invalid.is_some() { Stdio::piped() } else { Stdio::from(log) }).spawn_boot()?);
         ledger(&format!("Started gofree-meet5-gateway PID {}", child.0.id()))?;
         if let Some(diagnostic) = invalid {
             child.0.expect_refusal(diagnostic).await?;
@@ -801,7 +756,7 @@ for path in ["/rtc", "/rtc/"] {
 
             ledger(&format!("Stopped/reaped gofree-meet5-gateway PID {pid}; fake SFU closed"))?;
 
-            if go_hits.load(Ordering::SeqCst) != 0 || sfu_requests.load(Ordering::SeqCst) != 0 {
+            if auth_hits.load(Ordering::SeqCst) != 0 || sfu_requests.load(Ordering::SeqCst) != 0 {
                 return Err("unexpected auth or SFU request count".into());
             }
             return Ok::<_, BoxError>(());
@@ -821,13 +776,7 @@ for path in ["/rtc", "/rtc/"] {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let probes: Vec<Probe> = match mode {
-            Mode::ForeignCredential => vec![(
-                "GET",
-                "/rtc/rtc/validate?access_token=good",
-                vec![("authorization", "Bearer not-a-token".to_owned())],
-                200,
-                Some("success"),
-            )],
+            Mode::ForeignCredential => vec![("GET", "/rtc/rtc/validate?access_token=good", vec![("authorization", "Bearer not-a-token".to_owned())], 200, Some("success"))],
             Mode::ActiveGuest => {
                 let (active_user, inactive_user) = guest_ids.unwrap();
                 guest_probes(active_user, inactive_user)
@@ -837,43 +786,14 @@ for path in ["/rtc", "/rtc/"] {
                 let inactive_auth = format!("Bearer {}", common::recovery_token(inactive_user));
                 vec![
                     ("GET", "/rtc", vec![], 200, Some("<html>spa</html>")),
-                    (
-                        "GET",
-                        "/rtc/rtc/validate?access_token=good",
-                        vec![("authorization", inactive_auth.clone())],
-                        200,
-                        Some("<html>spa</html>"),
-                    ),
+                    ("GET", "/rtc/rtc/validate?access_token=good", vec![("authorization", inactive_auth.clone())], 200, Some("<html>spa</html>")),
                     ("POST", "/%72tc", vec![], 404, Some("404 page not found\n")),
-                    (
-                        "GET",
-                        "/api/rtc/rtc/validate?access_token=good",
-                        vec![],
-                        404,
-                        Some("404 page not found\n"),
-                    ),
-                    (
-                        "GET",
-                        "/api/%72tc/rtc/validate?access_token=good",
-                        vec![],
-                        404,
-                        Some("404 page not found\n"),
-                    ),
-                    (
-                        "GET",
-                        "/api/rtc/rtc/validate?access_token=good",
-                        vec![("authorization", inactive_auth)],
-                        401,
-                        None,
-                    ),
+                    ("GET", "/api/rtc/rtc/validate?access_token=good", vec![], 404, Some("404 page not found\n")),
+                    ("GET", "/api/%72tc/rtc/validate?access_token=good", vec![], 404, Some("404 page not found\n")),
+                    ("GET", "/api/rtc/rtc/validate?access_token=good", vec![("authorization", inactive_auth)], 401, None),
                 ]
             }
-            Mode::Native => vec![
-                ("GET", "/rtc/rtc/validate?access_token=good", vec![], 200, Some("success")),
-                ("GET", "/rtc", vec![], 200, Some("success")),
-                ("GET", "/api/rtc/rtc/validate?access_token=good", vec![], 200, Some("success")),
-                ("GET", "/api/%72tc/rtc/validate?access_token=good", vec![], 200, Some("success")),
-            ],
+            Mode::Native => vec![("GET", "/rtc/rtc/validate?access_token=good", vec![], 200, Some("success")), ("GET", "/rtc", vec![], 200, Some("success")), ("GET", "/api/rtc/rtc/validate?access_token=good", vec![], 200, Some("success")), ("GET", "/api/%72tc/rtc/validate?access_token=good", vec![], 200, Some("success"))],
             Mode::BadCapacity | Mode::BadProxy => unreachable!("refusal cases exited before probing"),
         };
         let (count, expected_sfu) = run_probes(address, &probes).await?;
@@ -882,7 +802,7 @@ for path in ["/rtc", "/rtc/"] {
         assert_eq!(response.status(), 200);
         let metrics = String::from_utf8(common::body_bytes(response).await.to_vec())?;
         assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
-        if go_hits.load(Ordering::SeqCst) != 0 {
+        if auth_hits.load(Ordering::SeqCst) != 0 {
             return Err("unexpected auth forwarding".into());
         }
         let expected_sfu = if mode == Mode::Unconfigured { 0 } else { expected_sfu };

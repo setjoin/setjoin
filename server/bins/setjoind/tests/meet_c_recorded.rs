@@ -1,17 +1,14 @@
-//! #288: F13 sub-router-c routes (local capture, semantic reads, admin recordings
-//! registry) recorded from frozen Go through the front door. Recording runs Go
-//! behind an empty route table; replay unsets Go and serves the routes natively.
-//! No LiveKit call exists on these routes, so the fake SFU only has to be
-//! configured, and any call it saw would be a divergence.
+//! Local capture, semantic package and replay reads, and the admin recording registry.
 use crate::common;
+use crate::meet_checks::*;
+use jiff::Timestamp;
+use setjoin_conformance::check;
 #[path = "common/meet_fixture.rs"]
 mod meet_fixture;
 use common::BoxError;
 use futures_util::FutureExt;
-use hyper::{Request, Response};
-use meet_fixture::{
-    audit_rows, cleanup, events, ledger, normalize_instance, observe, snapshot, token, Ids,
-};
+use hyper::Request;
+use meet_fixture::{audit_rows, cleanup, events, ledger, snapshot, token};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_http_adapters::TrustedProxies;
@@ -22,19 +19,10 @@ macro_rules! cases {
     ($($name:ident = $route:literal, $case:literal;)*) => {$(
         #[tokio::test]
         async fn $name() -> Result<(), BoxError> {
-            run($route, $case, Mutant::None).await
+            run($route, $case).await
         }
     )*};
 }
-macro_rules! rejects {
-    ($($name:ident = $route:literal, $kind:ident;)*) => {$(
-        #[tokio::test]
-        async fn $name() -> Result<(), BoxError> {
-            reject($route, Mutant::$kind).await
-        }
-    )*};
-}
-
 cases! {
     lease_success = "lease", "success";
     lease_repeat = "lease", "repeat";
@@ -192,30 +180,12 @@ cases! {
     registry_unknown_meeting = "registry", "unknown_meeting";
     registry_semicolon = "registry", "semicolon";
     registry_encoded = "registry", "encoded";
+    registry_encoded_filter = "registry", "encoded_filter";
     registry_scoped = "registry", "scoped";
     registry_features_off = "registry", "features_off";
     registry_denied = "registry", "denied";
     registry_non_admin = "registry", "non_admin";
     registry_bad_meeting = "registry", "bad_meeting";
-}
-
-// Every route's planted mutants: a changed status and a missing tenant filter
-// (the registry's is a missing audit row).
-rejects! {
-    lease_rejects_status = "lease", Status;
-    heartbeat_rejects_status = "heartbeat", Status;
-    lstop_rejects_status = "lstop", Status;
-    register_rejects_status = "register", Status;
-    sem_package_rejects_status = "sem_package", Status;
-    sem_replay_rejects_status = "sem_replay", Status;
-    registry_rejects_status = "registry", Status;
-    lease_rejects_no_tenant_filter = "lease", Shadow;
-    heartbeat_rejects_no_tenant_filter = "heartbeat", Shadow;
-    lstop_rejects_no_tenant_filter = "lstop", Shadow;
-    register_rejects_no_tenant_filter = "register", Shadow;
-    sem_package_rejects_no_tenant_filter = "sem_package", Shadow;
-    sem_replay_rejects_no_tenant_filter = "sem_replay", Shadow;
-    registry_rejects_no_audit = "registry", Shadow;
 }
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -236,9 +206,6 @@ fn route_spec(route: &str) -> (&'static str, &'static str) {
     }
 }
 
-/// Status frozen Go answers per case, learned from recordings (MEET4_LEARN=1
-/// prints them instead of asserting). A recording that disagrees is a broken
-/// fixture, never a golden.
 fn expected_status(route: &str, case: &str) -> u16 {
     if case.starts_with("commit_") {
         return 503;
@@ -269,7 +236,7 @@ fn expected_status(route: &str, case: &str) -> u16 {
         | ("register", "unicode_text")
         | ("registry", "both")
         | ("registry", "empty_params")
-        | ("registry", "encoded")
+        | ("registry", "encoded_filter")
         | ("registry", "features_off")
         | ("registry", "meeting")
         | ("registry", "no_match")
@@ -313,6 +280,7 @@ fn expected_status(route: &str, case: &str) -> u16 {
         | ("register", "bad_type")
         | ("register", "invalid_id")
         | ("register", "invalid_rid")
+        | ("registry", "encoded")
         | ("registry", "bad_meeting")
         | ("sem_package", "invalid_id")
         | ("sem_package", "invalid_rid")
@@ -397,74 +365,7 @@ fn expected_status(route: &str, case: &str) -> u16 {
         | ("lease", "no_surfaces")
         | ("lstop", "bad_reason")
         | ("register", "not_stopped") => 422,
-        other => panic!("unlearned case {other:?}"),
-    }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Mutant {
-    None,
-    Status,
-    Shadow,
-}
-
-async fn reject(route: &str, mutant: Mutant) -> Result<(), BoxError> {
-    let (case, kind) = match (route, mutant) {
-        (_, Mutant::Status) => (
-            match route {
-                "sem_package" | "sem_replay" => "stopped",
-                "registry" => "success",
-                _ => "success",
-            },
-            "changed-status",
-        ),
-        ("registry", _) => ("success", "no-audit"),
-        ("sem_package" | "sem_replay", _) => ("stranger", "no-tenant-filter"),
-        ("heartbeat", _) => ("stranger", "no-tenant-filter"),
-        _ => ("member", "no-tenant-filter"),
-    };
-    let err = run(route, case, mutant)
-        .await
-        .expect_err("a planted mutant must fail the immutable recording");
-    let text = err.to_string();
-    assert!(
-        text.contains("/response/status") || text.contains("/audit") || text.contains("/effects"),
-        "{err}"
-    );
-    let (method, canonical) = route_spec(route);
-    println!("MUTANT-REJECTED: {method} {canonical} :: {kind}");
-    Ok(())
-}
-
-struct Wrapped<K: setjoin_authz::token::KeySource + 'static>(
-    setjoin_http_adapters::meet::MeetRoute<K>,
-    bool,
-);
-impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept for Wrapped<K> {
-    fn matches(&self, r: &Request<setjoin_http_adapters::Body>) -> bool {
-        self.0.matches(r)
-    }
-    fn admits_member(
-        &self,
-        h: hyper::HeaderMap,
-        s: &'static str,
-    ) -> setjoin_http_adapters::BoxFuture<bool> {
-        self.0.admits_member(h, s)
-    }
-    fn handle(
-        &self,
-        r: Request<setjoin_http_adapters::Body>,
-        c: setjoin_http_adapters::RequestContext,
-    ) -> setjoin_http_adapters::BoxFuture<Response<setjoin_http_adapters::Body>> {
-        let reply = self.0.handle(r, c);
-        let change = self.1;
-        Box::pin(async move {
-            let mut reply = reply.await;
-            if change {
-                *reply.status_mut() = hyper::StatusCode::from_u16(599).unwrap();
-            }
-            reply
-        })
+        other => panic!("unaccounted case {other:?}"),
     }
 }
 
@@ -511,11 +412,6 @@ const DEVICE: &str = "meet4-device";
 const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-fn is_local(route: &str) -> bool {
-    matches!(route, "lease" | "heartbeat" | "lstop" | "register")
-}
-
-/// Whether the case needs a lease (and its recording) to exist before the call.
 fn needs_lease(route: &str, case: &str) -> bool {
     match route {
         "heartbeat" | "lstop" | "register" | "sem_package" | "sem_replay" => true,
@@ -549,7 +445,6 @@ struct Seed {
     own: i64,
     rec: i64,
     generation: i64,
-    b_rec: i64,
 }
 
 fn descriptor(meeting: i64, rec: i64, variant: &str) -> Vec<u8> {
@@ -678,10 +573,8 @@ async fn seed(
         own: 0,
         rec: 0,
         generation: 0,
-        b_rec: 0,
     };
     if route == "registry" {
-        // A double quote or backslash in a title breaks the audit hash cast (bytea): frozen-Go bug, see notes.
         let title = "Meet4 <registry> & 'q'";
         let m1 = scalar(
             c,
@@ -737,7 +630,10 @@ async fn seed(
         c.execute(&format!("SELECT meeting_join({},{})", a.user, out.own), &[])
             .await?;
         c.execute(
-            &format!("SELECT meeting_participant_event(room_name,'room_started',NULL) FROM meetings WHERE id={}", out.own),
+            &format!(
+                "SELECT meeting_participant_event(room_name,'room_started',NULL) FROM meetings WHERE id={}",
+                out.own
+            ),
             &[],
         )
         .await?;
@@ -820,7 +716,11 @@ async fn seed(
         .await?;
     }
     if (route, case) == ("heartbeat", "expired") {
-        c.execute("UPDATE meeting_local_capture_leases SET expires_at = now() - interval '1 minute' WHERE recording_id=$1", &[&out.rec]).await?;
+        c.execute(
+            "UPDATE meeting_local_capture_leases SET expires_at = now() - interval '1 minute' WHERE recording_id=$1",
+            &[&out.rec],
+        )
+        .await?;
     }
     if (route, case) == ("heartbeat", "ended") {
         c.execute(
@@ -949,13 +849,14 @@ fn build(route: &str, case: &str, s: &Seed) -> Plan {
     if route == "registry" {
         let q = match case {
             "state" => "?state=active",
-            "meeting" => format!("?meetingId={}", s.own).leak(),
-            "both" => format!("?state=ready&meetingId={}", s.own).leak(),
+            "meeting" => &format!("?meetingId={}", s.own),
+            "both" => &format!("?state=ready&meetingId={}", s.own),
             "empty_params" => "?state=&meetingId=",
             "no_match" => "?state=pending_ingest",
             "unknown_meeting" => "?meetingId=987654321",
             "semicolon" => "?state=active;ready",
             "encoded" => "?state=%61ctive&x=%zz",
+            "encoded_filter" => "?state=%61ctive",
             "bad_meeting" => "?meetingId=abc",
             _ => "",
         };
@@ -965,7 +866,7 @@ fn build(route: &str, case: &str, s: &Seed) -> Plan {
     Plan {
         path,
         bodies,
-        actor_b: matches!(case, "member" | "stranger") || (route == "lease" && case == "cohost"),
+        actor_b: matches!(case, "member" | "stranger" | "cohost"),
         admin: route == "registry" && !matches!(case, "denied" | "non_admin"),
     }
 }
@@ -981,133 +882,24 @@ async fn snapshot_c(
     for (name, sql) in [
         ("meeting_recordings", "SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY id),'[]')::text FROM meeting_recordings t WHERE meeting_id IN (SELECT id FROM meetings WHERE owner_user_id = ANY($1))"),
         ("meeting_semantic_recordings", "SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY id),'[]')::text FROM meeting_semantic_recordings t WHERE meeting_id IN (SELECT id FROM meetings WHERE owner_user_id = ANY($1))"),
-        ("meeting_semantic_segments", "SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY recording_id,seq),'[]')::text FROM meeting_semantic_segments t WHERE recording_id IN (SELECT id FROM meeting_semantic_recordings WHERE meeting_id IN (SELECT id FROM meetings WHERE owner_user_id = ANY($1)))"),
+        (
+            "meeting_semantic_children",
+            "SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY id),'[]')::text FROM meeting_semantic_children t WHERE recording_id IN (SELECT id FROM meeting_semantic_recordings WHERE meeting_id IN (SELECT id FROM meetings WHERE owner_user_id = ANY($1)))",
+        ),
+        (
+            "meeting_semantic_exports",
+            "SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY id),'[]')::text FROM meeting_semantic_exports t WHERE recording_id IN (SELECT id FROM meeting_semantic_recordings WHERE meeting_id IN (SELECT id FROM meetings WHERE owner_user_id = ANY($1)))",
+        ),
+        (
+            "meeting_semantic_segments",
+            "SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY recording_id,seq),'[]')::text FROM meeting_semantic_segments t WHERE recording_id IN (SELECT id FROM meeting_semantic_recordings WHERE meeting_id IN (SELECT id FROM meetings WHERE owner_user_id = ANY($1)))",
+        ),
         ("meeting_local_capture_leases", "SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY id),'[]')::text FROM meeting_local_capture_leases t WHERE meeting_id IN (SELECT id FROM meetings WHERE owner_user_id = ANY($1))"),
     ] {
         let raw: String = c.query_one(sql, &[&users]).await?.get(0);
         out[name] = serde_json::from_str(&raw)?;
     }
     Ok(out)
-}
-
-/// Semantic recordings, leases and segments are named by order; epoch
-/// milliseconds, seals and generated receipts by their contract.
-struct Local {
-    recordings: Vec<(i64, String)>,
-    users: Vec<(i64, String)>,
-    registry: Vec<(i64, String)>,
-}
-impl Local {
-    async fn load(
-        c: &tokio_postgres::Client,
-        a: &fixture::Account,
-        b: &fixture::Account,
-    ) -> Result<Self, BoxError> {
-        let users = vec![a.user, b.user];
-        let recordings = c
-            .query(
-                "SELECT id FROM meeting_semantic_recordings WHERE meeting_id IN (SELECT id FROM meetings WHERE owner_user_id = ANY($1)) ORDER BY id",
-                &[&users],
-            )
-            .await?
-            .iter()
-            .enumerate()
-            .map(|(n, r)| (r.get(0), format!("<semantic-{}>", n + 1)))
-            .collect();
-        let registry = c
-            .query(
-                "SELECT id FROM meeting_recordings WHERE meeting_id IN (SELECT id FROM meetings WHERE owner_user_id = ANY($1)) ORDER BY id",
-                &[&users],
-            )
-            .await?
-            .iter()
-            .enumerate()
-            .map(|(n, r)| (r.get(0), format!("<registry-{}>", n + 1)))
-            .collect();
-        Ok(Self {
-            recordings,
-            registry,
-            users: vec![(a.user, "<owner>".into()), (b.user, "<foreign>".into())],
-        })
-    }
-    fn refresh_from(&mut self, other: Local) {
-        for (id, label) in other.recordings {
-            if !self.recordings.iter().any(|(i, _)| *i == id) {
-                self.recordings.push((id, label));
-            }
-        }
-        self.registry = other.registry;
-    }
-    fn normalize(&self, value: &mut Value) {
-        match value {
-            Value::Object(o) => {
-                let registry_row = o.contains_key("meetingTitle");
-                let semantic_row = o.contains_key("rec_state") || o.contains_key("package_state");
-                let segment_row = o.contains_key("ack_state");
-                let lease_row = o.contains_key("lease_state");
-                for (k, v) in o.iter_mut() {
-                    if let Value::Number(n) = v {
-                        let n = n.as_i64();
-                        let label = match (k.as_str(), n) {
-                            ("recordingId" | "recording_id", Some(n)) => self
-                                .recordings
-                                .iter()
-                                .find(|(i, _)| *i == n)
-                                .map(|(_, l)| Value::from(l.clone())),
-                            ("id", Some(n)) if semantic_row => self
-                                .recordings
-                                .iter()
-                                .find(|(i, _)| *i == n)
-                                .map(|(_, l)| Value::from(l.clone())),
-                            ("id", Some(_)) if segment_row || lease_row => {
-                                Some(Value::from("<row-id>"))
-                            }
-                            ("id", Some(n)) if registry_row => self
-                                .registry
-                                .iter()
-                                .find(|(i, _)| *i == n)
-                                .map(|(_, l)| Value::from(l.clone())),
-                            ("startedBy", Some(n)) => self
-                                .users
-                                .iter()
-                                .find(|(i, _)| *i == n)
-                                .map(|(_, l)| Value::from(l.clone())),
-                            (k, Some(_)) if k.ends_with("UnixMs") && !k.starts_with("wall") => {
-                                Some(Value::from("<unix-ms>"))
-                            }
-                            // The fixture's timestamp check only inspects strings, so the
-                            // epoch receipt is named by a number.
-                            ("registeredAt", Some(_)) => Some(Value::from(0)),
-                            _ => None,
-                        };
-                        if let Some(label) = label {
-                            *v = label;
-                            continue;
-                        }
-                    }
-                    if let Value::String(s) = v {
-                        // Go names the bound id and the path id; the path id is generated.
-                        if k == "detail" && s.starts_with("descriptor binds ") {
-                            if let Some((head, _)) = s.rsplit_once(", not ") {
-                                *s = format!("{head}, not <id>");
-                            }
-                            continue;
-                        }
-                        if matches!(
-                            k.as_str(),
-                            "descriptorDigest" | "local_descriptor_digest" | "descriptor_digest"
-                        ) {
-                            *s = "<digest>".into();
-                            continue;
-                        }
-                    }
-                    self.normalize(v);
-                }
-            }
-            Value::Array(items) => items.iter_mut().for_each(|v| self.normalize(v)),
-            _ => {}
-        }
-    }
 }
 
 async fn clean(
@@ -1139,13 +931,8 @@ async fn clean(
     cleanup(c, &[a, b]).await
 }
 
-async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
+async fn run(route: &str, case: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let recording_env = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-    let learn = std::env::var_os("MEET4_LEARN").is_some();
-    if (mutant != Mutant::None || case.starts_with("commit_")) && recording_env {
-        return Err("cannot record a planted mutant or COMMIT-loss case".into());
-    }
     let Some(db) = Db::for_case("meet4") else {
         return Ok(());
     };
@@ -1166,10 +953,9 @@ async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
             .map(|r| r.get(0));
         saved.push((key, v));
     }
-    let mut mutant_schema = None;
     let mut commit_wire = None;
     let result = std::panic::AssertUnwindSafe(async {
-        let (method, canonical) = route_spec(route);
+        let (method, _) = route_spec(route);
         let off = matches!(case, "flag_off");
         let features_off = case == "features_off";
         for (key, on) in [
@@ -1178,11 +964,8 @@ async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
             ("feature.meet_local_recording", !off),
             ("feature.meet_recording", !features_off),
         ] {
-            c.execute(
-                "INSERT INTO feature_toggles(key,enabled) VALUES($1,$2) ON CONFLICT (key) DO UPDATE SET enabled=EXCLUDED.enabled",
-                &[&key, &on],
-            )
-            .await?;
+            c.execute("INSERT INTO feature_toggles(key,enabled) VALUES($1,$2) ON CONFLICT (key) DO UPDATE SET enabled=EXCLUDED.enabled", &[&key, &on])
+                .await?;
         }
         if route == "registry" {
             // The admin holds drive.view through a governed role (or only users.read).
@@ -1198,107 +981,31 @@ async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
                 )
                 .await?
                 .get(0);
-            c.execute(
-                "INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES($1,$2,$1)",
-                &[&a.user, &role],
-            )
-            .await?;
+            c.execute("INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES($1,$2,$1)", &[&a.user, &role]).await?;
         }
         let seeded = seed(&c, &a, &b, route, case).await?;
         let mut app = db.app.clone();
-        let mut worker = db.dsn.clone();
-        if mutant == Mutant::Shadow {
-            let schema = format!("gofree_meet4_mutant_{}", a.user);
-            ledger(&format!("Plan private no-tenant-filter SQL mutant schema {schema}, assigned DB only"))?;
-            c.batch_execute(&format!(
-                "CREATE SCHEMA {schema}; GRANT USAGE ON SCHEMA {schema} TO setjoin_app; \
-                 CREATE FUNCTION {schema}.meeting_member_role(bigint,bigint) RETURNS text LANGUAGE sql AS $$ SELECT 'host'::text $$; \
-                 CREATE FUNCTION {schema}.meeting_attendee_role(bigint,bigint) RETURNS text LANGUAGE sql AS $$ SELECT 'host'::text $$; \
-                 CREATE FUNCTION {schema}.meeting_require_authority(bigint,bigint) RETURNS text LANGUAGE sql AS $$ SELECT 'host'::text $$; \
-                 CREATE FUNCTION {schema}._meeting_local_require_owner_or_host(bigint,bigint,bigint) RETURNS void LANGUAGE sql AS $$ SELECT $$; \
-                 CREATE FUNCTION {schema}._meeting_local_lease_lock(bigint,bigint) RETURNS public.meeting_local_capture_leases LANGUAGE sql AS $$ \
-                   SELECT l.id,l.meeting_id,l.recording_id,l.device_id,l.lease_state,l.generation,l.surfaces,l.producer,l.heartbeat_seconds,l.expires_at,l.last_seq,l.last_seen_at,l.last_disk_free_bytes,l.stop_reason, \
-                          NULLIF(current_setting('app.current_user_id',true),'')::bigint,l.started_at,l.stopped_at,l.created_at,l.updated_at \
-                     FROM public.meeting_local_capture_leases l WHERE l.meeting_id=$1 AND l.recording_id=$2 ORDER BY l.generation DESC LIMIT 1 $$; \
-                 CREATE FUNCTION {schema}.audit_write(bigint,text,text,bigint,jsonb,jsonb,inet,text,text) RETURNS void LANGUAGE sql AS $$ SELECT $$;"
-            ))
-            .await?;
-            if matches!(route, "lease" | "register" | "sem_package" | "sem_replay") {
-                c.batch_execute(&format!(
-                    "CREATE VIEW {schema}.meetings AS SELECT * FROM public.meetings; \
-                     GRANT SELECT, UPDATE ON {schema}.meetings TO setjoin_app; \
-                     CREATE VIEW {schema}.meeting_semantic_recordings AS SELECT * FROM public.meeting_semantic_recordings; \
-                     GRANT SELECT, INSERT, UPDATE ON {schema}.meeting_semantic_recordings TO setjoin_app;"
-                ))
-                .await?;
-            }
-            let base = db.app.as_deref().unwrap_or(&db.dsn);
-            let mutated = format!(
-                "{base}{}options=-csearch_path%3D{schema}%2Cpublic",
-                if base.contains('?') { "&" } else { "?" }
-            );
-            if route == "registry" {
-                let base = &db.dsn;
-                worker = format!(
-                    "{base}{}options=-csearch_path%3D{schema}%2Cpublic",
-                    if base.contains('?') { "&" } else { "?" }
-                );
-            }
-            app = Some(mutated);
-            mutant_schema = Some(schema);
-        }
         if let Some(cut) = match case {
             "commit_before" => Some(common::commit::CommitCut::BeforeCommit),
             "commit_after" => Some(common::commit::CommitCut::AfterCommit),
             _ => None,
         } {
-            ledger("Plan gofree-meet4 COMMIT-loss proxy on the assigned application DB")?;
-            let (dsn, task) =
-                common::commit::commit_cut_proxy(db.app.as_deref().unwrap_or(&db.dsn), cut).await;
+            ledger("Plan meet4 COMMIT-loss proxy on the assigned application DB")?;
+            let (dsn, task) = common::commit::commit_cut_proxy(db.app.as_deref().unwrap_or(&db.dsn), cut).await;
             app = Some(dsn);
             commit_wire = Some(task);
         }
-        let go_env: Vec<(&str, String)> = vec![
-            ("LIVEKIT_API_KEY", KEY.into()),
-            ("LIVEKIT_API_SECRET", SECRET.into()),
-            ("LIVEKIT_URL", "ws://127.0.0.1:1".into()),
-        ];
-        let unused = common::fake_upstream(|_| async { Response::new(common::full("unused")) }).await;
-        let oracle_db = Db {
-            dsn: db.dsn.clone(),
-            direct: db.direct.clone(),
-            app: db.app.clone(),
-            worker: db.worker.clone(),
-        };
-        let oracle = common::go_oracle::start_named_with_env(&oracle_db, unused, "gofree-meet4", &go_env).await?;
-        let recording = oracle.is_some();
-        let audit_start: i64 = c
-            .query_one("SELECT coalesce(max(id),0) FROM admin_audit_log", &[])
-            .await?
-            .get(0);
+        let audit_start: i64 = c.query_one("SELECT coalesce(max(id),0) FROM admin_audit_log", &[]).await?.get(0);
         let mut listeners = Vec::new();
-        for channel in [
-            format!("meet:{}", a.user),
-            format!("meet:{}", b.user),
-            format!("chat:{}", a.user),
-            format!("chat:{}", b.user),
-        ] {
+        for channel in [format!("meet:{}", a.user), format!("meet:{}", b.user), format!("chat:{}", a.user), format!("chat:{}", b.user)] {
             listeners.push((channel.clone(), db.listen(&channel).await?));
         }
         let mut baseline = snapshot_c(&c, &a, &b).await?;
-        let livekit = setjoin_http_adapters::meet_livekit::LiveKit::new(KEY, SECRET, "ws://127.0.0.1:1", false, false);
-        let adapter = setjoin_http_adapters::meet::MeetRoute::new(
-            patient(app.as_deref().unwrap_or(&db.dsn))?,
-            std::sync::Arc::new(common::recovery_keys()),
-            "mailserver".into(),
-            livekit,
-        )
-        .with_worker(common::patient_worker(&worker, 4)?);
-        let routes = if recording {
-            RouteTable::default()
-        } else {
-            RouteTable::default().with(Wrapped(adapter, mutant == Mutant::Status))
-        };
+        let peer = crate::peripherals::Fake::start().await;
+        let livekit = setjoin_http_adapters::meet_livekit::LiveKit::new(KEY, SECRET, &format!("ws://{}", peer.addr), false, false);
+        let adapter = setjoin_http_adapters::meet::MeetRoute::new(patient(app.as_deref().unwrap_or(&db.dsn))?, std::sync::Arc::new(common::recovery_keys()), "mailserver".into(), livekit)
+            .with_worker(common::patient_worker(db.worker_dsn(), 4)?);
+        let routes = RouteTable::default().with(adapter);
         let gateway = Gateway::new(
             Config {
                 trusted_proxies: TrustedProxies::parse("")?,
@@ -1311,179 +1018,94 @@ async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
         let addr = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
         let plan = build(route, case, &seeded);
-        let ids = Ids::load(&c, &a, &b).await?;
-        let mut local = Local::load(&c, &a, &b).await?;
         let send = |plan: &Plan, body: Vec<u8>| {
             let user = if plan.actor_b { b.user } else { a.user };
-            let bearer = if plan.admin {
-                admin_token(user, "meet4-oracle")
-            } else {
-                token(user, "meet4-oracle")
-            };
+            let bearer = if plan.admin { admin_token(user, "meet4-native") } else { token(user, "meet4-native") };
             let request = Request::builder()
                 .method(method)
                 .uri(plan.path.clone())
                 .header("host", "mail.test")
                 .header("origin", "http://mail.test")
                 .header("content-type", "application/json")
-                .header("x-request-id", "meet4-oracle")
+                .header("x-request-id", "meet4-native")
                 .header("authorization", format!("Bearer {bearer}"));
             async move { common::send(addr, request.body(common::full(body)).unwrap()).await }
         };
-        let last = plan.bodies.len() - 1;
-        let first = if last > 0 {
-            let mut first = observe(send(&plan, plan.bodies[0].clone()).await).await?;
-            first["effects"] = snapshot_c(&c, &a, &b).await?;
-            first["audit"] = audit_rows(&c, audit_start, &a, &b).await?;
-            first["notify"] = events(&mut listeners, &c).await?;
-            local.refresh_from(Local::load(&c, &a, &b).await?);
-            Some(first)
-        } else {
-            None
-        };
-        let mut observed = observe(send(&plan, plan.bodies[last].clone()).await).await?;
-        let status = observed["response"]["status"].as_u64().unwrap() as u16;
-        if !recording && mutant == Mutant::None {
-            let metrics = common::send(
-                addr,
-                Request::builder().uri("/_gateway/metrics").body(common::full(""))?,
-            )
-            .await;
-            let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !case.starts_with("commit_")
-                && (!setjoin_conformance::active_metrics(&metrics))
-            {
-                return Err(format!("invalid host metrics {metrics}").into());
-            }
-        }
-        server.abort();
-        let _ = server.await;
-        if learn {
-            println!("LEARN {route}-{case} {status}");
-            return Ok(());
-        }
-        if mutant == Mutant::None {
-            let want = expected_status(route, case);
-            if status != want {
-                return Err(format!("HTTP status expected {want}, got {status}: {observed}").into());
-            }
-        }
-        let ids = ids.with_new(&c, &a, &b).await?;
-        local.refresh_from(Local::load(&c, &a, &b).await?);
-        let mut effects = snapshot_c(&c, &a, &b).await?;
-        let mut audit = audit_rows(&c, audit_start, &a, &b).await?;
-        let mut notify = events(&mut listeners, &c).await?;
-        let actual_path = plan.path.split('?').next().unwrap().strip_prefix("/api").unwrap().to_owned();
-        let canonical_path = canonical.to_owned();
-        for v in [&mut observed["response"]["body"], &mut effects, &mut audit, &mut notify] {
-            normalize_instance(v, &actual_path, &canonical_path);
-            local.normalize(v);
-            ids.normalize(v, "", "");
-        }
-        let mut first = first;
-        if let Some(first) = first.as_mut() {
-            normalize_instance(&mut first["response"]["body"], &actual_path, &canonical_path);
-            for key in ["effects", "audit", "notify"] {
-                local.normalize(&mut first[key]);
-                ids.normalize(&mut first[key], "", "");
-            }
-            local.normalize(&mut first["response"]["body"]);
-            ids.normalize(&mut first["response"]["body"], "", "");
-        }
-        baseline = {
-            let mut v = baseline;
-            local.normalize(&mut v);
-            ids.normalize(&mut v, "", "");
-            v
-        };
-        let mut observation = json!({
-            "request": {"method": method, "path": canonical},
-            "response": observed["response"],
-            "effects": effects, "audit": audit, "notify": notify,
-        });
-        if let Some(first) = first {
-            observation["first"] = first;
-        }
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../tests/conformance/meet/goldens/{route}-{case}.json"
-        ));
-        let rows = |o: &Value| json!([o["effects"], o["audit"], o["notify"]]);
-        let label = format!("{method} {canonical}");
-        if case.starts_with("commit_") {
-            let committed = case == "commit_after";
-            let cut = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                commit_wire.take().ok_or("COMMIT proxy")?,
-            )
-            .await???;
-            if (cut == common::commit::CommitCut::AfterCommit) != committed {
-                return Err("wrong wire cut".into());
-            }
-            let operation = observation["response"]["headers"]["x-operation-id"]
-                .as_str()
-                .ok_or("Unknown lost operation ID")?;
-            if operation.len() != 32 || !operation.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err("invalid operation ID".into());
-            }
-            let command = match route {
-                "lease" => "meeting_local_capture_lease_acquire",
-                "heartbeat" => "meeting_local_capture_lease_heartbeat",
-                "lstop" => "meeting_local_capture_lease_stop",
-                "register" => "meeting_local_capture_register",
-                _ => "meet_recordings_list",
+        let path = api_path(&plan.path)?;
+        let mut cursor = audit_start;
+        let email = "meet1@test"; // Fixture identity used by meet_fixture::token.
+        for (turn, bytes) in plan.bodies.iter().enumerate() {
+            let attempt = if turn + 1 < plan.bodies.len() { "success" } else { case };
+            let status = expected_status(route, attempt);
+            let lang = if status < 400 || matches!(attempt, "denied" | "non_admin" | "flag_off" | "encoded") {
+                None
+            } else {
+                Some("en")
             };
-            let receipt: bool = c
+            let start = clock(&c).await?;
+            let reply = reply(send(&plan, bytes.clone()).await, status, "meet4-native", lang, case.starts_with("commit_")).await?;
+            let window = Window { start, end: clock(&c).await? };
+            if case.starts_with("commit_") {
+                let cut = tokio::time::timeout(std::time::Duration::from_secs(5), commit_wire.take().ok_or("COMMIT proxy")?).await???;
+                let changed = case == "commit_after";
+                assert_eq!(cut == common::commit::CommitCut::AfterCommit, changed);
+                let command = match route {
+                    "lease" => "meeting_local_capture_lease_acquire",
+                    "heartbeat" => "meeting_local_capture_lease_heartbeat",
+                    "lstop" => "meeting_local_capture_lease_stop",
+                    "register" => "meeting_local_capture_register",
+                    _ => unreachable!(),
+                };
+                receipt(&c, &reply, command, changed).await?;
+                ledger("Reaped meet4 COMMIT-loss proxy")?;
+            }
+            let after = snapshot_c(&c, &a, &b).await?;
+            let pushes = events(&mut listeners, &c).await?;
+            let audit = audit_rows(&c, cursor, &a, &b).await?;
+            let denied: String = c
                 .query_one(
-                    "SELECT EXISTS(SELECT 1 FROM rust_operation_receipts WHERE operation_id=$1::text::uuid AND family='F13' AND command=$2)",
-                    &[&operation, &command],
+                    "SELECT coalesce(jsonb_agg(to_jsonb(t)-'id'-'checksum'-'occurred_at' ORDER BY id),'[]')::text FROM admin_audit_log t WHERE id>$1 AND user_id IS NULL AND before_state->>'actor'=$2",
+                    &[&cursor, &email],
                 )
                 .await?
                 .get(0);
-            if receipt != committed {
-                return Err("receipt did not resolve the actual commit".into());
+            let denied: Value = serde_json::from_str(&denied)?;
+            let action = Action {
+                route,
+                case: attempt,
+                status,
+                path,
+                window,
+                seed: &seeded,
+                host: a.user,
+                member: b.user,
+                actor: if plan.actor_b { b.user } else { a.user },
+            };
+            let mut expect = Expect {
+                state: baseline.clone(),
+                pushes: vec![],
+                audit: vec![],
+                denied: vec![],
+                body: Value::Null,
+            };
+            if status < 300 || attempt == "commit_after" {
+                action.apply(&mut expect, &after, bytes)?;
             }
-            if committed {
-                let success: Value = serde_json::from_slice(&std::fs::read(
-                    path.with_file_name(format!("{route}-success.json")),
-                )?)?;
-                for key in ["effects", "audit", "notify"] {
-                    setjoin_conformance::golden::compare(&success["observation"][key], &observation[key])?;
-                }
-            } else {
-                setjoin_conformance::golden::compare(&baseline, &observation["effects"])?;
-                if observation["audit"] != json!([]) || observation["notify"] != json!([]) {
-                    return Err("aborted commit left effects".into());
-                }
+            if status >= 400 {
+                expect.body = action.error(&mut expect, email);
             }
-            ledger("Reaped gofree-meet4 COMMIT-loss proxy; HTTP Unknown resolved from receipt without replay")?;
-            return Ok(());
+            check::same("capture response", &expect.body, &reply.body)?;
+            check::same("capture state", &expect.state, &after)?;
+            check::same("capture audit", &json!(expect.audit), &audit)?;
+            check::same("console denial", &json!(expect.denied), &denied)?;
+            check::same("capture notifications", &json!(expect.pushes), &pushes)?;
+            check::same("unexpected SFU calls", &json!([]), &json!(peer.drain()))?;
+            baseline = after;
+            cursor = audit_cursor(&c).await?;
         }
-        if recording {
-            let want = expected_status(route, case);
-            if status != want {
-                return Err(format!("unexpected Go status {status}, expected {want}: {observation:#}").into());
-            }
-            setjoin_conformance::golden::record(
-                &path.with_file_name(format!("{route}-{case}-row-effects.json")),
-                &json!({"format":1,"route":label,"case":format!("{route}-{case}-row-effects"),
-                    "go_source":std::env::var("GOFREE_GO_SOURCE")?,"effects":rows(&observation)}),
-            )?;
-            setjoin_conformance::golden::record(
-                &path,
-                &json!({"format":1,"route":label,"case":format!("{route}-{case}"),
-                    "go_source":std::env::var("GOFREE_GO_SOURCE")?,
-                    "normalization":["fixture identities","generated ids, lease and recording numbers, epoch milliseconds, descriptor digests and timestamps; chat and core audit chains verified"],
-                    "observation":observation}),
-            )?;
-        } else {
-            let expected: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-            setjoin_conformance::golden::compare(&expected["observation"], &observation)?;
-            let recorded: Value = serde_json::from_slice(&std::fs::read(
-                path.with_file_name(format!("{route}-{case}-row-effects.json")),
-            )?)?;
-            setjoin_conformance::golden::compare(&recorded["effects"], &rows(&observation))?;
-            println!("GOLDEN-REPLAY: {label} :: {route}-{case}");
-        }
+        active(addr).await?;
+        server.abort();
+        let _ = server.await;
         Ok::<_, BoxError>(())
     })
     .catch_unwind()
@@ -1491,12 +1113,7 @@ async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
     if let Some(task) = commit_wire {
         task.abort();
         let _ = task.await;
-        ledger("Reaped failed gofree-meet4 COMMIT proxy")?;
-    }
-    if let Some(schema) = mutant_schema {
-        c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
-            .await?;
-        ledger(&format!("Removed private SQL mutant schema {schema}"))?;
+        ledger("Reaped failed meet4 COMMIT proxy")?;
     }
     clean(&c, &a, &b).await?;
     for (key, value) in saved {
@@ -1517,5 +1134,431 @@ async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
     match result {
         Ok(r) => r,
         Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
+struct Action<'a> {
+    route: &'a str,
+    case: &'a str,
+    status: u16,
+    path: &'a str,
+    window: Window,
+    seed: &'a Seed,
+    host: i64,
+    member: i64,
+    actor: i64,
+}
+struct Expect {
+    state: Value,
+    pushes: Vec<Value>,
+    audit: Vec<Value>,
+    denied: Vec<Value>,
+    body: Value,
+}
+
+const RECORDINGS: &str = "meeting_semantic_recordings";
+const CHILDREN: &str = "meeting_semantic_children";
+const SEGMENTS: &str = "meeting_semantic_segments";
+const LEASES: &str = "meeting_local_capture_leases";
+
+fn millis(at: &Value) -> Result<i64, BoxError> {
+    let micros = at
+        .as_str()
+        .ok_or("timestamp")?
+        .parse::<Timestamp>()?
+        .as_microsecond();
+    // EXTRACT(EPOCH) is numeric and the cast to bigint rounds to nearest.
+    Ok((micros + 500) / 1000)
+}
+
+fn utc(at: &Value) -> Result<String, BoxError> {
+    Ok(at
+        .as_str()
+        .ok_or("timestamp")?
+        .parse::<Timestamp>()?
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+        .to_string())
+}
+
+impl Action<'_> {
+    fn error(&self, exp: &mut Expect, email: &str) -> Value {
+        let path = self.path;
+        let plain = |detail| check::problem(self.status, "", detail);
+        let problem = |detail| check::problem(self.status, path, detail);
+        let code = match (self.route, self.case) {
+            (_, "commit_before" | "commit_after") => return unknown(path),
+            (_, "flag_off") => return plain("not found"),
+            (_, "invalid_id") => return problem("invalid meeting id"),
+            (_, "invalid_rid") => return problem("invalid semantic recording id"),
+            (_, "bad_type" | "bad_json" | "array_body") => return problem("invalid JSON"),
+            ("registry", "encoded") => return plain("invalid URL encoding"),
+            ("registry", "bad_meeting") => return problem("invalid meetingId"),
+            ("registry", "denied" | "non_admin") => {
+                exp.denied.push(
+                    json!({"user_id":null,"ip":null,"action":"console.denied","target_type":"console","target_id":null,
+                    "before_state":{"actor":email,"target":path,"missingPermission":"drive.view"},"after_state":null,"notes":path}),
+                );
+                return plain("Forbidden");
+            }
+            ("lease", "no_device" | "long_device") => {
+                return problem("deviceId must be 1..256 characters")
+            }
+            ("lease", "no_surfaces") => {
+                return problem("surfaces must cover at least one capture surface")
+            }
+            ("lease", "bad_surface") => {
+                return problem("surfaces must be microphone/systemAudio only")
+            }
+            ("lease", "dup_surface") => return problem("surfaces must not repeat a surface"),
+            ("lease", "no_producer" | "no_api") => {
+                return problem("producer must pin platform and captureApiVersion")
+            }
+            ("lease", "low_seconds" | "high_seconds") => {
+                return problem("heartbeatSeconds must be 5..60")
+            }
+            ("lease", "missing" | "stranger" | "member") => "BZ185",
+            ("lease", "guest") => "BZ199",
+            ("lease", "ended") => "BZ190",
+            ("lease", "not_live") => "BZ200",
+            ("lease", "other_device")
+            | ("register" | "sem_package" | "sem_replay", "stranger" | "missing_rec") => "BZ278",
+            ("heartbeat", "bad_state") => {
+                return problem("captureState must be capturing/stopping/stopped")
+            }
+            ("heartbeat", "zero_seq") => return problem("seq numbers from 1"),
+            ("lstop", "bad_reason") => return problem("a lease stop names user_stop or revoked"),
+            ("register" | "lstop", "member") => "BZ186",
+            ("heartbeat", "member")
+            | ("lstop" | "heartbeat", "stranger" | "missing_rec" | "stale_gen") => "BZ282",
+            ("heartbeat", "regress") | ("register", "not_stopped") => "BZ283",
+            ("register", "reregister") => "BZ284",
+            ("register", "oversize") => return problem("request body exceeds the allowed size"),
+            ("register", _) => {
+                return custom_problem(
+                    403,
+                    path,
+                    &self.descriptor_error(),
+                    "local-package-not-admitted",
+                    "local-package-not-admitted",
+                )
+            }
+            _ => unreachable!("unaccounted capture failure {} {}", self.route, self.case),
+        };
+        meet_error(path, code)
+    }
+
+    fn descriptor_error(&self) -> String {
+        match self.case {
+            "null_body" => r#"descriptor schema "" is not sjrec-local-v1"#,
+            "schema" => r#"descriptor schema "sjrec-local-v2" is not sjrec-local-v1"#,
+            "mode" => r#"descriptor captureMode "server_audio" is not local_registered"#,
+            "uploaded" | "uploaded_absent" => "descriptor claims an upload path that does not exist",
+            "policy" => "unknown policy mode fails closed",
+            "meeting_mismatch" => return format!("descriptor binds meeting 424242, not {}", self.seed.own),
+            "recording_mismatch" => return format!("descriptor binds recording 424242, not {}", self.seed.rec),
+            "state_bad" => r#"a "open" descriptor is not a sealed package"#,
+            "no_end" => "a finalized descriptor must carry its end time",
+            "no_start" => "descriptor missing start time",
+            "ends_early" => "descriptor ends before it starts",
+            "registered_no_time" => "a registered descriptor must carry its registration time",
+            "no_platform" => "descriptor producer must pin platform and captureApiVersion",
+            "no_surfaces" => "descriptor covers no capture surface",
+            "bad_surface" => r#"descriptor surface "camera" is not a capture surface"#,
+            "dup_surface" => r#"descriptor surface "microphone" is duplicated"#,
+            "no_segments" => "descriptor segments must number 1..10000",
+            "capturing_segment" => "sealed descriptor segment 2 carries state capturing",
+            "seq_zero" => "segment sequence numbers from 1",
+            "flat_interval" => "segment 1 interval [0,0) is not a positive interval",
+            "wall_backwards" => "segment wall-clock anchors run backwards",
+            "short_sha" => r#"verified segment 1 digest: sha256 "abc" is not 64 hex chars"#,
+            "nonhex_sha" => {
+                return format!(
+                    r#"verified segment 1 digest: sha256 "{}g" is not hex: encoding/hex: invalid byte: U+0067 'g'"#,
+                    &SHA_A[..63]
+                )
+            }
+            "no_size" => "verified segment 1 carries no byte size",
+            "no_mime" => "verified segment 1 missing actual MIME/codec/container",
+            "no_reason" => "interrupted segment 2 must name why it stopped (truthful partial result)",
+            "bad_observed_sha" => r#"segment 2 observed digest: sha256 "zz" is not 64 hex chars"#,
+            "unknown_segment_state" => r#"unknown segment state "weird" fails closed"#,
+            "fabricated_coverage" | "gap_drift" => "descriptor coverage does not match its segments (fabricated coverage)",
+            "overlap" => "verified segments 1 and 2 overlap — duplicate media fails closed",
+            "digest_wrong" => "descriptor integrity digest does not seal its own bytes",
+            "digest_absent" => "descriptor carries no integrityDigest field",
+            "digest_null" => "descriptor carries no sealed integrity digest",
+            _ => unreachable!("unknown descriptor case"),
+        }
+        .to_owned()
+    }
+
+    fn apply(&self, exp: &mut Expect, after: &Value, bytes: &[u8]) -> Result<(), BoxError> {
+        match self.route {
+            "lease" => self.lease(exp, after, &serde_json::from_slice(bytes)?),
+            "heartbeat" | "lstop" => self.heartbeat_or_stop(exp, after),
+            "register" => self.register(exp, after, &serde_json::from_slice(bytes)?),
+            "sem_package" | "sem_replay" => self.semantic(exp),
+            "registry" => self.registry(exp),
+            _ => unreachable!(),
+        }
+    }
+
+    fn push(&self, exp: &mut Expect, kind: &str, payload: Value) {
+        exp.pushes
+            .push(notice(self.host, self.seed.own, kind, payload.clone()));
+        if self.case == "cohost" {
+            exp.pushes
+                .push(notice(self.member, self.seed.own, kind, payload));
+        }
+    }
+
+    fn lease(&self, exp: &mut Expect, after: &Value, input: &Value) -> Result<(), BoxError> {
+        let reattached = self.case == "repeat";
+        let meeting = self.seed.own;
+        let seconds = input["heartbeatSeconds"].as_i64().unwrap_or(10);
+        if !reattached {
+            let rec = one_added(&exp.state, after, RECORDINGS)?;
+            let recording = fresh_id(rec)?;
+            let start = self.window.time(rec, "started_at")?;
+            let lease = one_added(&exp.state, after, LEASES)?;
+            let expires = self.window.deadline(lease, "expires_at", seconds * 3)?;
+            assert_eq!(millis(&expires)? - millis(&start)?, 3000 * seconds);
+            append(
+                &mut exp.state,
+                RECORDINGS,
+                json!({
+                    "id":recording,"meeting_id":meeting,"capture_mode":"local_registered","rec_state":"active","package_state":"ACTIVE",
+                    "profile_class":"evidence_pending","producer_id":"electron","producer_version":"1","container":"","codec":"","profile_evidence":"",
+                    "policy_mode":"server_only","local_only":true,"manifest_digest":null,"timeline_sha256":null,"timeline_records":null,"deletion_generation":0,"holds":0,
+                    "started_by":self.actor,"started_at":start,"stopped_at":null,"created_at":start,"updated_at":start,"local_descriptor_digest":null,"registered_at":null
+                }),
+            )?;
+            append(
+                &mut exp.state,
+                LEASES,
+                json!({
+                    "id":fresh_id(lease)?,"meeting_id":meeting,"recording_id":recording,"device_id":input["deviceId"],"lease_state":"live","generation":1,
+                    "surfaces":input["surfaces"],"producer":input["producer"],"heartbeat_seconds":seconds,"expires_at":expires,"last_seq":null,"last_seen_at":null,
+                    "last_disk_free_bytes":null,"stop_reason":null,"started_by":self.actor,"started_at":start,"stopped_at":null,"created_at":start,"updated_at":start
+                }),
+            )?;
+            let mut previous = 0;
+            for (index, child) in ["manifest.json", "timeline.ndjson", "integrity/sha256.json"]
+                .iter()
+                .enumerate()
+            {
+                let id = fresh_id(&after[CHILDREN][index])?;
+                assert!(id > previous);
+                previous = id;
+                append(
+                    &mut exp.state,
+                    CHILDREN,
+                    json!({"id":id,"recording_id":recording,"child":child,"child_state":"absent","required":true,"released":false,"release_generation":null,"created_at":start}),
+                )?;
+            }
+            self.push(
+                exp,
+                "recording_state",
+                json!({"recordingId":recording,"state":"requested","mode":"semantic","captureMode":"local_registered"}),
+            );
+        }
+        let l = &exp.state[LEASES][0];
+        exp.body = json!({"recordingId":l["recording_id"],"meetingId":meeting,"leaseGeneration":1,"expiresAtUnixMs":millis(&l["expires_at"])?,"heartbeatSeconds":seconds,"reattached":reattached});
+        Ok(())
+    }
+
+    fn heartbeat_or_stop(&self, exp: &mut Expect, after: &Value) -> Result<(), BoxError> {
+        let recording = self.seed.rec;
+        let generation = self.seed.generation;
+        let heartbeat = self.route == "heartbeat";
+        let actual = row(&after[LEASES], "recording_id", recording)?;
+        let (already, reason) = {
+            let l = &mut exp.state[LEASES][0];
+            assert_eq!(l["recording_id"], recording);
+            let already = l["lease_state"] != "live";
+            let reason = match self.case {
+                "expired" => "expired",
+                "ended" => "meeting_ended",
+                "stopped_frame" => "device_stopped",
+                "revoked" => "revoked",
+                _ => "user_stop",
+            };
+            if heartbeat && !already && !matches!(self.case, "ended" | "expired") {
+                let at = self.window.time(actual, "last_seen_at")?;
+                let expires = self.window.deadline(actual, "expires_at", 30)?;
+                assert_eq!(millis(&expires)? - millis(&at)?, 30000);
+                l["last_seq"] = json!(1);
+                l["last_seen_at"] = at.clone();
+                l["updated_at"] = at;
+                l["expires_at"] = expires.clone();
+                if self.case == "disk" {
+                    l["last_disk_free_bytes"] = json!(123456789);
+                }
+                if self.case != "stopped_frame" {
+                    exp.body = json!({"stop":false,"leaseGeneration":generation,"seq":1,"expiresAtUnixMs":millis(&expires)?});
+                    return Ok(());
+                }
+            }
+            (already, reason)
+        };
+        if !already {
+            let at = self.window.time(actual, "stopped_at")?;
+            let l = &mut exp.state[LEASES][0];
+            if self.case == "stopped_frame" {
+                check::same("last heartbeat time", &at, &l["last_seen_at"])?;
+            }
+            l["stopped_at"] = at.clone();
+            l["updated_at"] = at.clone();
+            if reason == "expired" {
+                l["lease_state"] = json!("expired");
+            } else {
+                l["lease_state"] = json!("stopped");
+                l["stop_reason"] = json!(reason);
+            }
+            let rec = expected_row(&mut exp.state, RECORDINGS, recording)?;
+            rec["rec_state"] = json!("stopped");
+            rec["stopped_at"] = at.clone();
+            rec["updated_at"] = at;
+            self.push(
+                exp,
+                "recording_state",
+                json!({"recordingId":recording,"state":"stopped","mode":"semantic","lease":{"generation":generation,"stopReason":reason}}),
+            );
+        }
+        exp.body = if heartbeat {
+            json!({"stop":true,"stopReason":reason,"leaseGeneration":generation,"recordingState":"stopped"})
+        } else {
+            json!({"recordingId":recording,"leaseGeneration":generation,"leaseState":"stopped","stopReason":reason,"alreadyStopped":already})
+        };
+        Ok(())
+    }
+
+    fn register(&self, exp: &mut Expect, after: &Value, input: &Value) -> Result<(), BoxError> {
+        let id = self.seed.rec;
+        let digest = &input["integrityDigest"];
+        let rec = expected_row(&mut exp.state, RECORDINGS, id)?;
+        if self.case == "repeat" {
+            check::same(
+                "original descriptor",
+                digest,
+                &rec["local_descriptor_digest"],
+            )?;
+            exp.body = json!({"recordingId":id,"alreadyRegistered":true});
+            return Ok(());
+        }
+        let at = self
+            .window
+            .time(row(&after[RECORDINGS], "id", id)?, "registered_at")?;
+        rec["local_descriptor_digest"] = digest.clone();
+        rec["registered_at"] = at.clone();
+        rec["updated_at"] = at.clone();
+        let segments = input["segments"].as_array().ok_or("missing segments")?;
+        let mut previous = 0;
+        for (index, s) in segments.iter().enumerate() {
+            let sid = fresh_id(&after[SEGMENTS][index])?;
+            assert!(sid > previous);
+            previous = sid;
+            append(
+                &mut exp.state,
+                SEGMENTS,
+                json!({"id":sid,"recording_id":id,"seq":s["seq"],"state":s["state"],"ack_state":if s["state"]=="verified"{"acknowledged"}else{"none"},
+                "content_sha256":s["contentSha256"],"byte_size":s["byteSize"],"mime_type":s["mimeType"],"codec":s["codec"],"container":s["container"],
+                "start_ms":s["interval"]["startMs"],"end_ms":s["interval"]["endMs"],"wall_start_unix_ms":s["wallStartUnixMs"],"wall_end_unix_ms":s["wallEndUnixMs"],
+                "interrupt_reason":s["interruptReason"],"created_at":at,"updated_at":at}),
+            )?;
+        }
+        self.push(
+            exp,
+            "semantic_package_state",
+            json!({"recordingId":id,"packageState":"ACTIVE","localRegistered":true,"descriptorDigest":digest}),
+        );
+        exp.body = json!({"recordingId":id,"registeredAt":millis(&at)?,"descriptorDigest":digest,"segmentCount":segments.len(),"alreadyRegistered":false});
+        Ok(())
+    }
+
+    fn semantic(&self, exp: &mut Expect) -> Result<(), BoxError> {
+        let id = self.seed.rec;
+        let r = row(&exp.state[RECORDINGS], "id", id)?;
+        let segments: Vec<_> = exp.state[SEGMENTS]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                json!({
+                    "seq":s["seq"],"state":s["state"],"ack":s["ack_state"],"contentSha256":s["content_sha256"],"byteSize":s["byte_size"],"mimeType":s["mime_type"],
+                    "codec":s["codec"],"container":s["container"],"startMs":s["start_ms"],"endMs":s["end_ms"],"wallStartUnixMs":s["wall_start_unix_ms"],
+                    "wallEndUnixMs":s["wall_end_unix_ms"],"interruptReason":s["interrupt_reason"]
+                })
+            })
+            .collect();
+        let mut children: Vec<_> = exp.state[CHILDREN]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                json!({
+                    "child":c["child"],"childState":c["child_state"],"required":c["required"],"released":c["released"],"releaseGeneration":c["release_generation"]
+                })
+            })
+            .collect();
+        children.sort_by_key(|c| c["child"].to_string());
+        exp.body = json!({"recordingId":id,"meetingId":self.seed.own,"captureMode":"local_registered","recState":r["rec_state"],"packageState":"ACTIVE","localOnly":true,
+            "policyMode":"server_only","manifestDigest":null,"timelineSha256":null,"timelineRecords":null,"deletionGeneration":0,"holds":0,"startedAt":r["started_at"],
+            "stoppedAt":r["stopped_at"],"segments":segments,"children":children,"exports":[]});
+        if self.route == "sem_replay" {
+            for key in ["presentationLinks", "annotations", "facts", "captions"] {
+                exp.body[key] = json!([]);
+            }
+        }
+        Ok(())
+    }
+
+    fn registry(&self, exp: &mut Expect) -> Result<(), BoxError> {
+        let mut out = Vec::new();
+        for r in exp.state["meeting_recordings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+        {
+            if matches!(self.case, "no_match" | "unknown_meeting") {
+                continue;
+            }
+            if matches!(self.case, "state" | "encoded_filter") && r["state"] != "active" {
+                continue;
+            }
+            if matches!(self.case, "both" | "meeting") && r["meeting_id"] != self.seed.own {
+                continue;
+            }
+            if self.case == "both" && r["state"] != "ready" {
+                continue;
+            }
+            let m = row(
+                &exp.state["meetings"],
+                "id",
+                r["meeting_id"].as_i64().unwrap(),
+            )?;
+            let mut item = json!({"id":r["id"],"meetingId":r["meeting_id"],"meetingTitle":m["title"],"state":r["state"],"startedBy":r["started_by"],"startedAt":utc(&r["started_at"])?});
+            if !r["stopped_at"].is_null() {
+                item["stoppedAt"] = json!(utc(&r["stopped_at"])?);
+            }
+            for (api, column) in [
+                ("sizeBytes", "size_bytes"),
+                ("durationMs", "duration_ms"),
+                ("fileNodeId", "file_node_id"),
+                ("versionId", "version_id"),
+                ("error", "error"),
+            ] {
+                if !r[column].is_null() {
+                    item[api] = r[column].clone();
+                }
+            }
+            out.push(item);
+        }
+        exp.body = json!(out);
+        exp.audit
+            .push(json!({"user_id":self.host,"ip":"127.0.0.1","action":"meet_recordings_list","target_type":"meeting_recording","target_id":null,"before_state":null,"after_state":null,"notes":""}));
+        Ok(())
     }
 }

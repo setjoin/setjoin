@@ -1,4 +1,3 @@
-#![allow(dead_code)] // Shared across independent Office HTTP test binaries.
 use crate::common::{full, BoxError};
 use hyper::{server::conn::http1, service::service_fn, Response};
 use hyper_util::rt::TokioIo;
@@ -55,13 +54,10 @@ pub async fn start_with_document(doc: &[u8]) -> Result<Provider, BoxError> {
     let served = document.clone();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let observed = requests.clone();
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
-    socket.connect("192.0.2.1:9")?;
-    let ip = socket.local_addr()?.ip();
-    let host = std::env::var("GOFREE_OFFICE_PROVIDER_HOST")
-        .unwrap_or_else(|_| format!("{}.nip.io", ip.to_string().replace('.', "-")));
+    // Both clients pin this test certificate's hostname to the local listener.
+    let host = "127-0-0-1.nip.io";
     let origin = format!("https://{host}:{port}");
     let task = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {

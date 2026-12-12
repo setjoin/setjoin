@@ -237,44 +237,17 @@ async fn structured_body(
     limit: usize,
     allow_empty: bool,
 ) -> Result<Value, ()> {
-    let mut bytes = Vec::new();
-    let mut eof = false;
-    let mut overflow = false;
-    while bytes.len() < limit {
-        let Some(frame) = r.body_mut().frame().await else {
-            eof = true;
-            break;
-        };
-        let frame = frame.map_err(|_| ())?;
-        if let Some(data) = frame.data_ref() {
-            let take = data.len().min(limit - bytes.len());
-            overflow |= take < data.len();
-            bytes.extend_from_slice(&data[..take]);
-            if let Ok(value) = structured_decode(&bytes, fields) {
-                return Ok(value);
-            }
-        }
-    }
+    let bytes = setjoin_http_wire::input::read_body(r, limit)
+        .await
+        .map_err(|_| ())?;
     if allow_empty
         && bytes
             .iter()
-            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            .all(|b| matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
     {
-        if overflow {
-            return Err(());
-        }
-        if !eof {
-            while let Some(frame) = r.body_mut().frame().await {
-                let frame = frame.map_err(|_| ())?;
-                if frame.data_ref().is_some_and(|data| !data.is_empty()) {
-                    return Err(());
-                }
-            }
-        }
-        Ok(json!({}))
-    } else {
-        structured_decode(&bytes, fields)
+        return Ok(json!({}));
     }
+    structured_decode(&bytes, fields)
 }
 pub(super) fn command_response(
     out: setjoin_pg::CommandOutcome<Value, StatementFailure>,
@@ -856,20 +829,6 @@ fn structured_decode(bytes: &[u8], known: &[(&str, bool)]) -> Result<Value, ()> 
                 continue;
             }
             if raw.get() == "null" {
-                if matches!(
-                    *name,
-                    "contentType"
-                        | "baseVersionId"
-                        | "note"
-                        | "deviceLabel"
-                        | "branchId"
-                        | "spaceId"
-                        | "threshold"
-                        | "windowMinutes"
-                        | "newName"
-                ) {
-                    out.remove(*name);
-                }
                 continue;
             }
             let value = if *integer {
@@ -878,6 +837,8 @@ fn structured_decode(bytes: &[u8], known: &[(&str, bool)]) -> Result<Value, ()> 
                 json!(serde_json::from_str::<String>(raw.get()).map_err(|_| ())?)
             };
             out.insert((*name).into(), value);
+        } else {
+            return Err(());
         }
     }
     Ok(Value::Object(out))
@@ -967,6 +928,9 @@ async fn branch_patch_body(r: &mut Request<Body>) -> Result<Value, PatchError> {
     if name == fields.contains_key("status") {
         return Err(PatchError::Choice);
     }
+    if fields.len() != 1 {
+        return Err(PatchError::Json);
+    }
     let key = if name { "name" } else { "status" };
     let raw = fields[key].get();
     let value = if raw == "null" {
@@ -999,19 +963,20 @@ fn input_problem(
 }
 
 async fn alarm_patch_body(r: &mut Request<Body>) -> Result<Value, ()> {
-    let mut bytes = Vec::new();
-    while let Some(frame) = r.body_mut().frame().await {
-        let frame = frame.map_err(|_| ())?;
-        if let Some(data) = frame.data_ref() {
-            if data.len() > (16 << 10) - bytes.len() {
-                return Err(());
-            }
-            bytes.extend_from_slice(data)
-        }
+    let bytes = setjoin_http_wire::input::read_body(r, 16 << 10)
+        .await
+        .map_err(|_| ())?;
+    let Fields(fields) = setjoin_http_wire::input::parse_json::<Fields>(&bytes).map_err(|_| ())?;
+    if fields.iter().any(|(key, _)| {
+        !matches!(
+            key.as_str(),
+            "spaceId" | "threshold" | "enabled" | "windowMinutes" | "actionPattern"
+        )
+    }) {
+        return Err(());
     }
     let text = std::str::from_utf8(&bytes).map_err(|_| ())?;
-    let patch: Box<serde_json::value::RawValue> = serde_json::from_str(text).map_err(|_| ())?;
-    Ok(json!({"_rawPatch":patch.get()}))
+    Ok(json!({"_rawPatch":text}))
 }
 
 use setjoin_contracts::ids::parse_uuid as launch_uuid;

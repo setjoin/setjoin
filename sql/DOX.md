@@ -555,8 +555,31 @@ The `CalendarEvent/set` **create** path used to be the one place the Go gateway 
 - **Capabilities** include a Drive access flag. `effective_capabilities` and the request gate both call `check_user_app_entitlement`.
 - **Deferred to P5** (Locked resolutions in the plan): R4 — the `'drive.share'` approval-consumer routing raises BZ141 today (the `approval_policies`/`approval_requests` CHECK constraint for `drive.share` ships in a later migration); R5 — the WORM Object-Lock storage call (`PutObjectRetention`) is not wired, `put_version` keeps `wormPending:false` bookkeeping only.
 - **SoD:** `drive.view`/`drive.manage` are seeded but deliberately OUTSIDE the 等保 SoD class map in P1 (no `PermClasses`/`sod_exclusion_guard()` entry) — safe because `feature.drive` is OFF at GA of this phase; classify `drive.manage` as `"security"` (the V100 recipe) in the compliance phase.
-- Go: `internal/drive/` — see `mailserver/internal/AGENTS.md`'s `drive` row for the full route/worker/native-token breakdown. Webmail: `webmail/AGENTS.md`'s Drive entry (`src/lib/components/drive/`, `src/routes/drive/`).
+- [Drive HTTP and workers](../server/crates/domains/drive/DOX.md) cover membership, version saves, content and notifications. Webmail owns the Drive client in `src/lib/components/drive/` and `src/routes/drive/`.
 - Spec: `retired-docs:superpowers/specs/2026-07-09-drive-v1-spec.md`. Plan: `retired-docs:superpowers/plans/archive/2026-07-09-drive-P1-core.md`.
+
+### Drive version checkouts
+
+[`drive_file_put_version`](reducers/drive_file_put_version.sql) checks the
+actor's `modify_content` capability and serializes saves on the target ref.
+Main uses `FOR UPDATE` on `drive_files`. A branch save takes `FOR NO KEY UPDATE`
+on that branch, then `FOR KEY SHARE` on its file. This preserves the lock order
+of `drive_branch_resolve` and lets a concurrent checkout check its branch
+foreign key. Both save paths wait for `drive_file_lock` to finish acquiring,
+renewing or escalating a checkout on the file before reading its mode.
+
+The checkout lookup uses the existing SELECT policy in a fresh statement.
+The UPDATE policy only sees the holder's own row. A live hard checkout held
+by another editor on the same ref returns `BZ149` with `holderId` before
+charging quota or consuming claims. The rejected save leaves the head,
+versions, audit, journal and notifications unchanged. A soft checkout creates
+an automatic branch even at the current head. The holder, an expired lock
+and a lock on a different ref follow the usual base-version rules.
+
+[V330](dbschema/V330__drive_version_checkout.sql) delivers the same invoker
+function on upgrade. [The constrained editor tests](tests/drive_lock_enforce.pg)
+check both refs, quota and release. The mounted [Drive tests](../server/crates/domains/drive/DOX.md#verification)
+also cover a branch save waiting for a soft checkout to become hard.
 
 ### Drive node ACL and access governance (V184–V193)
 
@@ -1841,6 +1864,7 @@ grep -rn 'CREATE OR REPLACE FUNCTION' sql/reducers/ --include='*.sql' | wc -l
 
 ## Child DOX Index
 
+- [Drive version checkouts](#drive-version-checkouts) cover per-ref saves, hard-lock rejection and soft-lock branching.
 - [Reducer contracts](reducers/README.md#rule-engine) include action outcomes, sweep attribution, Quick Steps, reply resolution, rescue and expiry.
 - [Authentication reducers](auth/AGENTS.md) own authentication-specific SQL.
 
@@ -1879,40 +1903,40 @@ no existing reducer is bypassed by the new policy commands.
 
 ### Rust Drive core transaction wrappers (#274)
 
-`drive_rust_list_spaces` preserves frozen Go's provision-then-list transaction.
+`drive_rust_list_spaces` provisions and lists spaces in one transaction.
 It binds `p_user_id`, filters through Drive access helpers, and retains the
-existing personal-space reducer's audit/state/notify. Public result, repeat
-and constrained-app isolation checks: `tests/drive_rust_list_spaces.pg`;
-HTTP/effect oracle: `server/bins/setjoind/tests/drive_core_recorded.rs`.
+existing personal-space reducer's audit, state and notifications.
+`tests/drive_rust_list_spaces.pg` checks results, repeats and constrained-app
+isolation. The [Drive suite](../server/crates/domains/drive/DOX.md#verification)
+checks HTTP and committed rows.
 `drive_rust_node_patch` composes rename then move without splitting their
-transaction; `tests/drive_rust_node_patch.pg` checks combined success,
+transaction. `tests/drive_rust_node_patch.pg` checks combined success,
 move-failure rollback and foreign denial under the constrained app role.
-`drive_rust_preview_audit` retains Go's fifteen-minute actor/version audit
+`drive_rust_preview_audit` retains the fifteen-minute actor/version audit
 window and calls the canonical audit writer. Direct calls default to a current version/space capability fence. The adapter
 sets its internal admission flag only after verified metadata admission, preserving
-Go's audit of an already admitted open after concurrent revocation. Constrained-app
+the audit of an already admitted open after concurrent revocation. Constrained-app
 pgTAP retains foreign no-effects without admission and checks this admitted-read
 case as well as sequential deduplication. This composes existing authority, without bypass.
 
 ### Rust Drive content-view audit transaction (#275)
 
-`drive_access_audit_view` (in `sql/reducers/drive_access_audit.sql`, consolidated
-from retired `rust_drive_audit_view` in #144 / V305) preserves the post-admission
-transaction: query the actor/space/version view in the preceding 15 minutes, then
-append via `drive_access_audit` only when absent. The gateway supplies an authenticated
-actor and admitted metadata; the reducer also checks the current-user GUC.
+`drive_access_audit_view` in `sql/reducers/drive_access_audit.sql` looks up views
+by actor, space and version in the preceding 15 minutes. It appends via
+`drive_access_audit` only when absent. The gateway supplies an authenticated
+actor and admitted metadata. The reducer also checks the current-user GUC.
 There is no new uniqueness lock, state bump or notification. The public
-pgTAP contract is `tests/rust_drive_audit_view.pg`; recorded HTTP repeats
-compare the full audit chain and absence of unrelated writes.
+pgTAP contract is `tests/rust_drive_audit_view.pg`. Repeated HTTP reads
+verify the full audit chain and absence of unrelated writes.
 
 ### Rust Drive statement snapshots (#275)
 
 `rust_drive_content_meta` preserves metadata admission and subsequent
 manifest SELECT as separate statements in one user-scoped transaction.
-VOLATILE is required: a membership revocation committed between them changes
-manifest RLS visibility. The admitted metadata still drives the later view
-audit. `drive_b_recorded::content_revoked` compares the empty,
-truncated stream, retained audit and absence of storage I/O against frozen Go.
+The function is volatile so a membership revocation committed between them
+changes manifest RLS visibility. The admitted metadata still drives the later view
+audit. The `content_revoked` test checks the empty, truncated stream,
+retained audit and absence of storage I/O.
 `drive_file_restore_version_with_manifest` (in `sql/reducers/drive_file_restore_version.sql`,
 consolidated from retired `rust_drive_restore_version` in #144 / V305) wraps the
 canonical restore and fresh source-manifest read; any read failure rolls the whole

@@ -1,5 +1,4 @@
 //! Deliver one real row, then a real PostgreSQL protocol error to the client.
-//! Both recorded Go and native replay use this owned, read-only fault seam.
 use std::{
     collections::HashSet,
     io,

@@ -1,280 +1,169 @@
 # Drive and sharing (F14, #273–#276)
 
-One family crate; only foundation dependencies. HTTP registration lives in
-`crates/http-adapters/src/drive.rs` and external paths are mounted at `/api`.
-Frozen Go is the authority (ARCH-029/030); no accepted divergences.
+The [HTTP adapters](../../http-adapters/DOX.md) serve Drive and sharing under
+`/api`. The domain depends on foundation crates. [Typed SQL contracts](src/sql.rs)
+bind each statement to a verified principal. The [Drive reducers](../../../../sql/reducers/README.md)
+own capability checks and changes to business data, audit, state and notifications.
 
-## Disjoint inventory slices
-
-- `golden-routes` (#273): ten direct `/me/sharing` and `/admin/sharing` registrations.
-- `sub-router-a` (#274): core `handler.go` space/node/chunk/sync routes (19).
-- `sub-router-b` (#275): content, branches, history, Office, exports, search,
-  audit/WORM, activity, trash and native-token routes (29).
-- `sharing-watch` (#276): ACL governance, folder admins, locks, as-of/watches
-  and the `/drive/` catch-all (21); closes the shared-effect watch worker.
-
-The catch-all forwards until the remaining handlers qualify. All Drive and sharing
-SQL lives in `src/sql.rs` (`SQL_CONTRACTS`, 116 typed `SqlContract` entries) with
-`drive_*` recursive/closure reducers retained in PL/pgSQL (`ARCH-036`). Domain
-entrypoints take `TxFactory` + `UserPrincipal` (or `AdminPermissionProof` for
-admin routes); sharing self-service runs user-scoped on `AppPool` (`UserTx`),
-admin sharing/spaces reads and audited default writes run via `AdminPermissionProof`,
-and CAS-locked chunk promotion uses `TxFactory::run_user_effect_write`. Mailbox
-IDs are independent of user IDs.
-
-Tests: `cargo test -p setjoind --test suite_drive -- drive_recorded::`, using only the assigned disposable
-database. The covered Go recorder is opt-in; ordinary replay has Go unset.
+Use `TxFactory` with `UserPrincipal` or `AdminPermissionProof`. Derive the mailbox
+separately from the user ID. The actor on a receipted command must match the
+verified actor. Part B reads bind the actor as `$1`, target as `$2` and payload
+as `$3`. The audit action catalog checks the actor even when the target is zero.
 
 ## Sharing adapter authority and effects
 
-The ten sharing adapters are qualified and ON by default. Member routes bind actor and primary mailbox from shared ES256
-admission. Admin routes resolve current active, unexpired governed permission
-assignments and the narrowest domain override, matching frozen Go. Signed
-non-admin permissions retain Go's behavior. Scope is not inferred from a
-request-owned identity. Organization-wide sharing audit is permission-gated.
+The ten routes under `/me/sharing` and `/admin/sharing` use
+[`DriveRoute`](../../http-adapters/src/drive.rs). Self-service derives ownership
+from the active principal and live primary mailbox, including on a concurrent
+mailbox change. Request identity fields cannot change that scope. Admin actions
+check current, unexpired permissions and the applicable domain scope. Sharing
+audit reads require permission.
 
-All six mutators call existing mailbox-delegate or sharing-default reducers
-through `run_receipted_command` with family F14. The reducer owns business
-rows, audits, calendar state and notifications; the foundation receipt commits
-in that transaction. Unknown returns 503 and an opaque X-Operation-ID, never
-success. No Go or canonical SQL source is changed and no reducer bypass is
-introduced. Delegate re-grants/revokes are idempotent; repeated default clears
-return Go's not-found problem. Self-service ignores spoofed ownership fields.
+The six mutators call mailbox-delegate or sharing-default reducers via
+`run_receipted_command`. A receipt commits with the write. Repeated delegate
+grants and revokes are idempotent. Clearing a missing default returns `BZ114`.
+An unknown commit returns 503 with `X-Operation-ID`. Check the receipt before
+issuing another command.
 
-`drive_recorded` compares HTTP replies and committed rows, verifies the core
-audit chain, and observes both fixture calendar notification channels. It
-retains immutable early tracer recordings with explicit legacy normalization.
-The unqualified first admin-list recording is retained under `historical/`;
-its stale fixture rows are not admitted into the route catalog. Fixture
-cleanup runs after errors and unwinding. Route status mutants affect actual
-HTTP replies; family SQL mutants use owned private schemas and never alter
-the observer or canonical database definitions.
+Read the [complete query result](../../pg/DOX.md#complete-query-results-760)
+before responding. A missing or out-of-scope oversight target returns 404.
+An error reading that target returns 500. A subsequent row, decode or COMMIT
+failure discards previously returned rows.
 
-List reads require [complete query results](../../pg/DOX.md#complete-query-results-760).
-Propagate statement, decode and transaction-end errors before returning any
-rows. Apply the same rule to authority and ownership lookups.
+## Command bodies
 
-## Qualified cutover
+Use the [HTTP input helpers](../../http-wire/DOX.md#input) for UTF-8 JSON,
+exact property names, duplicate keys and trailing bytes. A supplied command
+must be an object. Lock, watch and restore accept an omitted or whitespace-only
+body. A literal `null` is a supplied value. Validate the entire body, including
+whitespace after a complete object, within the applicable limit.
 
-The route catalog binds each mutator's full-state V2 success, foreign-caller,
-invalid-input and repeat recordings. These include complete fixture mailbox
-and calendar rows, JMAP entity state/journals, all sharing rows, verified core
-audits and both notification channels. Early immutable tracers remain useful
-regressions. Recorded query-setup, deferred-row, partial-wire-row and audit
-rollback cases cover failed reads and writes. A failed read COMMIT discards all
-rows, including the partial-wire overview case. That case now expects the
-complete HTTP 500 problem and verifies the fixture actually sent a row before
-the failure (ARCH-041). A successful partial list would misrepresent grants.
+| Command | Maximum |
+| --- | --- |
+| Admin sharing defaults, file version creation | 1 MiB |
+| Export request | 1 KiB |
+| Office sub-router commands | 32 KiB |
+| Branch commands, restore, alarms, ACL, lock and watch | 16 KiB |
 
-The executable installs `DriveRoute` with request and explicit worker DSNs.
-All ten registrations mount at `/api`. `drive_dispatch` exercises every route on
-the real host, checks for unexpected delegate requests and verifies startup
-refusal for invalid listener settings.
-
-`drive_recorded` cuts the actual PostgreSQL COMMIT request and acknowledgement.
-Both outcomes return 503/X-Operation-ID; the committed receipt resolves the
-actual outcome without replaying a write. The after-COMMIT case compares the
-full V2 Go business effects, audit and notifications; the before-COMMIT case
-retains the seeded snapshot. Concurrent primary-mailbox changes resolve the
-caller's live primary mailbox and run the delegate grant/revoke reducer with it
-rather than forwarding to Go. Shared-authz unsupported token/guest/security cases
-retain ARCH-027 forwarding pending identity #112–#114. Drive workers: #276
-(watch) and #409 (maintenance, preview; see the gateway DOX).
-
-Admin JSON requires one complete UTF-8 document within 1 MiB. Reject
-oversized trailers and duplicate fields. Drive commands use the specified
-object schema and strictly parsed UUIDs.
-
-`cargo test -p setjoind --test suite_misc -- inventory_guard::` checks the four disjoint slice
-counts across all 79 F14 registrations and this ticket's exact ten route keys.
+Reject unknown fields on closed commands. A branch patch selects exactly one
+of `name` and `status`. Alarm patches preserve the validated JSON text for
+the reducer. Lock requests accept `mode`, `branchId`, `versionId`, `deviceLabel`
+and `ttlMinutes`. A watch request accepts `ops`. Use the shared
+[UUID parser](../../contracts/DOX.md#uuid-identifiers-760) for launch IDs.
 
 ## Core transaction adapters (#274)
 
-`src/core.rs` owns the core slice's scoped statements. The list-spaces GET
-is a mutator: `drive_rust_list_spaces` provisions the personal space and
-projects accessible non-chat/non-meeting spaces in the same transaction.
-Its receipt is system metadata; all business effects stay reducer-owned.
-Public HTTP recordings and replay live in `drive_core_recorded` and
-`tests/conformance/drive/core/`; Go runs only in opt-in recording mode.
+[`CoreRoute`](../../http-adapters/src/drive_core.rs) handles space, membership,
+tree, chunk, preview and sync operations before the sharing adapter. All
+nineteen core routes retain their `/api/drive` mount and F14 attribution.
+[`src/core.rs`](src/core.rs) binds the verified user on each statement.
+Listing spaces is a mutation. `drive_rust_list_spaces` provisions the personal
+space and returns accessible spaces outside Chat and Meet in one transaction.
+Admin listing checks live `drive.view` on the application pool before the
+worker metadata read. A failed WORM-count merge contributes zero.
 
-The active Webmail Drive coordinator passes `limit` (1–64) and `maxBytes` (1–2 MiB) to changes and tree reads. The changes reducer limits the scanned journal before ACL filtering. Folder pages use a stable folder-kind/name/ID order and include the space journal head from the same statement. The gateway fits serialized entries to the byte allowance and returns HTTP 413 if the next entry cannot fit. Unpaged requests retain their original response shapes.
+The Webmail coordinator supplies `limit` (1–64) and `maxBytes` (1–2 MiB) to
+changes and tree reads. The changes reducer limits the journal before ACL
+filtering. Folder pages use stable folder-kind, name and ID order with a
+journal head from the same statement. The gateway returns 413 if even the
+next entry cannot fit. Unpaged replies retain their original shapes.
 
-Core membership, tree, batch metadata and managed-client sync adapters bind the
-verified user in the statement and call the existing Drive capability helpers.
-All run under the user's transaction-local GUC. The core oracle also retains
-full-state V2 observations for write qualification, including independent audit
-chain verification; initial control-plane recordings remain immutable tracers.
-No worker transfers in this slice; shared-effect Drive workers belong to #276.
+Node name attempts consume a separately committed rate slot. Combined rename
+and move calls `drive_rust_node_patch`. Trash, restore and purge use their
+canonical reducers. Delegated folder membership uses the `?folder=` target.
 
-The core HTTP module is `crates/http-adapters/src/drive_core.rs` (`drive::core`). Node
-mutation attempts retain Go's separate committed name-rate transaction. Combined
-rename/move calls `drive_rust_node_patch`; trash, restore and purge call their
-canonical reducers. Chunk staging retains Go's unknown-length multipart sequence
-through `S3Store::stage_drive_chunk`; authorization and the advisory lock precede
-canonical copy, registration and the receipt share the command transaction, and
-only temporary bytes are cleaned after Unknown. Preview streams ready manifests
-without adding original-content gates or hash checks that Go does not perform.
+Chunk upload starts S3 multipart staging before consuming the bounded input.
+Abort staging on a size violation or read failure. Authorization and the
+advisory lock precede canonical copy. Registration and the receipt share the
+`run_user_effect_write` transaction. After an unknown commit, clean up only
+temporary bytes. A registration failure leaves no committed chunk or claim.
 
-The observer preserves audit sequence numbers, epochs, relationships and event
-counts. It validates audit checksums before replacing them and normalizes only
-generated identities/timestamps. `core/legacy-identities.json` declares exact
-fixture-ID pointers in the immutable early patch/preview recordings; each rule
-asserts its recorded original scalar. Multipart control XML normalizes equivalent
-namespace/MIME serialization; object metadata, bytes and operation order remain
-strict. The fake S3 peer independently verifies SigV4 and streamed part signatures.
-
-Core policy/quota PATCH precedence and delegated `?folder=` membership reuse
-canonical reducers. Admin listing checks live `drive.view` on the scoped app
-pool before the explicit worker metadata read; WORM merge failures degrade to
-zero as in Go. Preview `none` requests call `drive_preview_request`; audited
-ready opens use `drive_rust_preview_audit` for Go's fifteen-minute dedup window.
-Staging starts multipart before consuming the bounded body and aborts on read
-or size failure. The S3 observer keeps a bijection of temporary keys across
-repeated calls, including copy and cleanup. Empty streamed parts retain Go's
-signed-header/zero-length transport shape.
-
-The executable installs `CoreRoute` before the sharing adapter, sharing F15's S3
-client. All nineteen core entries keep their `/api/drive` mount and F14
-attribution. The executable oracle verifies native responses, delegate traffic
-and startup refusal for invalid listener settings.
-The catalog binds each route's full-state floors and live changed-status mutant;
-mutators include first/second call snapshots. Qualified metadata projections
-retain the original Go recording SHA-256 and assert identical business data;
-the replay reads and checks their row-effect projections too. PostgreSQL wire
-cuts before and after the provisioning COMMIT verify 503/operation receipts and
-unchanged versus committed Go business effects without replaying the command.
-No accepted divergences. Existing workspace/root index lines already cover F14
-slices and are intentionally unchanged.
-
-Unconfigured preview storage fails closed with 503 (`storage unavailable`) before
-any audit write; its executable adapter regression checks unchanged
-rows/notifications and zero Go forwarding. Fault fixtures are owned by the disposable database and restored even
-on panic: app read grants, private worker views, renamed canonical functions,
-and actor/space-scoped audit or chunk-registration triggers. Registration failure
-after S3 copy preserves Go's temporary cleanup and leaves no committed chunk or
-claim; business rows, rate attempts and notification order remain observable.
-
-The recorded `preview-revoked-audit-state` deterministically revokes membership
-inside the admitted metadata projection. Frozen Go then reads an empty manifest
-in a fresh scoped transaction and still records the admitted open. Rust retains
-both boundaries. The audit wrapper's admission flag is internal, set only after
-that verified metadata read; it is never taken from request fields. Its default
-keeps direct unadmitted calls capability-fenced, including the original foreign
-pgTAP assertion. Fresh foreign HTTP requests fail before this path. This is Go
-parity, with no accepted divergence or canonical-reducer bypass.
-
-Admin fixtures use custom Drive-only roles, preserving the last-Super-Admin
-protection. Repeated name mutations avoid the last fifteen seconds of a minute
-before either request so both strict counter observations share Go's bucket;
-counts are never normalized away.
+Preview requests with state `none` call `drive_preview_request`. Opening
+a ready preview calls `drive_rust_preview_audit` with a fifteen-minute
+actor/version deduplication window. Only verified metadata admission can set
+the internal admission flag. A subsequent membership revocation can empty
+the fresh manifest read, while the admitted open remains auditable.
+Unconfigured preview storage returns 503 before writing an audit event.
 
 ## Sub-router B (#275)
 
-The authored HTTP/effect case table lives in
-`tests/conformance/drive-b/CASES.md` (workspace-relative). Native-token issuance
-keeps forwarding pending identity #112's Postgres signing-key authority; this
-slice must never create a competing signer or rotate stored keys.
+[`src/part_b.rs`](src/part_b.rs) runs projections and commands under
+`app.current_user_id`. The [HTTP adapter](../../http-adapters/src/drive/b.rs)
+handles versions, branches, history, Office, exports, search, audit, alarms,
+activity and trash. The native-token route uses the identity signer.
 
-`src/part_b.rs` contains the user-scoped reducer and projection boundary;
-`crates/http-adapters/src/drive/b.rs` translates the sub-router HTTP surface. The
-sealed actor supplies `app.current_user_id`, independently from the primary
-mailbox. Existing reducers retain capability checks and atomic audit/journal/
-notify effects. Mutators use the shared F14 receipt in the same transaction.
-The private HTTP observer compares complete scoped table sets; HTTP arrays and
-notifications keep their ordering. Initial tracer envelopes remain immutable;
-qualification recordings carry explicit request metadata and separate write
-row-effect envelopes. Fixtures remove alarms/grants before their restricted
-space foreign keys, and preserve checksum/refcount verification.
+[Version checkouts](../../../../sql/DOX.md#drive-version-checkouts) apply to
+the exact file and ref. A null branch ID means main. A live hard checkout
+held by a different editor returns HTTP 423, `BZ149`, the `locked` problem
+type and the holder's `holderId`. The save leaves quota, upload claims,
+heads, versions, audit and notifications untouched. A soft checkout preserves
+the editor's work on an automatic branch. Restore uses
+`drive_file_restore_version_with_manifest` to perform the save and a fresh
+source-manifest read atomically.
 
-The content byte plane is `crates/http-adapters/src/drive/content.rs`: capability and
-chat-history-floor scoped metadata precede lazy, bounded S3 chunk streaming.
-Ordinary original bytes retain the protected-classification export gate;
-export consumption commits its one-use grant before streaming, exactly as Go.
-The executable supplies the configured S3 store; sharing-only tests may omit it.
-Office launch/export credentials use fresh 32-byte randomness, pass only their
-hashes to reducers and expose plaintext only in the HTTP response. The oracle
-checks returned credentials against those stored hashes and validates S3 SigV4.
+[Content reads](../../http-adapters/src/drive/content.rs) check capability
+and the chat-history floor before streaming bounded chunks from S3.
+`rust_drive_content_meta` uses separate statement snapshots for metadata
+and manifest. If access is revoked between them the manifest is empty,
+no storage read occurs and an admitted view can still be audited.
+`drive_access_audit_view` deduplicates actor, space and version for 15 minutes.
+HEAD performs the storage read without returning a body. Preserve committed
+headers on a later stream failure.
 
-Content view auditing calls `drive_access_audit_view` (consolidated into
-`sql/reducers/drive_access_audit.sql`, #144) after download admission,
-preserving the snapshot-visible 15-minute dedup transaction. The byte plane
-keeps Go's range-error CSP/disposition, performs HEAD storage reads, and keeps
-uploaded JSON-looking bytes intact. CSV export streams 1,000-row pages through
-the same audit reducer, formula-escapes data cells, stops after 50,000 rows,
-and preserves Go's header-only 200 when a page fails or is forbidden.
+Protected originals require a governed export grant. Export consumption
+commits the one-use grant before streaming. Office launch and export values
+use fresh randomness, and reducers receive only their hashes. GXP saves
+apply per-chunk S3 Object Lock after committing metadata. A worker records
+retention for the accepted version and actor. Storage or bookkeeping failure
+leaves the version saved and sets `wormPending`.
 
-GXP put/restore applies per-chunk S3 Object Lock after metadata commits. The
-explicit worker credential records successful retention with a same-statement
-accepted-version/actor guard. Storage or bookkeeping failure only changes
-`wormPending`; committed versions remain saved. No process worker transfers
-here (#276). Frozen Go performs its original post-commit bookkeeping too.
-
-`drive_b_recorded` plants private-schema branch audit/notify/tenant/state
-mutants and verifies that full-state comparison rejects each. Real PostgreSQL
-COMMIT request/acknowledgement cuts return 503 with an operation ID; the receipt
-resolves absent versus committed without replay. The committed branch effects
-are compared with frozen Go; the absent case retains the original snapshot.
-Query/permission faults, post-consume metadata failure and reducer audit
-rollback have separate Go recordings. These scoped handlers check Rows.Err;
-ordinary fail-closed reads are intentional here.
-
-`drive_b_dispatch` exercises 28 registrations on `setjoind`. The native token
-route calls the identity signer. Its test supplies `DRIVE_NATIVE_TOKEN_SECRET`
-to the split HTTP host and checks the resulting token.
-
-Metadata and manifest reads intentionally use separate statement snapshots
-inside `rust_drive_content_meta` (VOLATILE), matching frozen Go. A concurrent
-membership revocation after metadata admission makes the content manifest
-empty, while the admitted view is still audited. `content_revoked` forces this
-with an owned advisory barrier; it compares the truncated response and zero
-storage calls. Restore uses `drive_file_restore_version_with_manifest`
-(consolidated into `sql/reducers/drive_file_restore_version.sql`, #144) to
-retain the same fresh source-manifest statement after its canonical save, atomically.
+CSV audit export reads 1,000-row pages with a 50,000-row ceiling. Escape
+formula cells before CSV quoting. A failed or forbidden first page leaves
+the 200 response with its header row.
 
 ## Sharing, locks, watches and the drive-watch worker (#276)
 
-`sharing-watch` serves 20 registrations (ACL node detail/subjects/grant/revoke/
-inheritance/quick views, access requests, folder admins, file locks, as-of,
-watches); only the `/drive/` catch-all stays forwarded. Gateway:
-`crates/http-adapters/src/drive/acl.rs`; reducer boundary: `src/part_c.rs`. Every call
-passes the verified actor first; every write is one receipted F14 command that
-calls Go's own reducer (`drive_acl_*`, `drive_access_request`, `drive_file_lock`,
-`drive_file_unlock`, `drive_folder_admin_*`, `drive_watch_*`). Go's separate
-per-user ACL mutation rate check is its own receipted command, exactly as Go
-commits it in its own transaction (429 + `Retry-After: 60`).
+The [ACL adapter](../../http-adapters/src/drive/acl.rs) and
+[`src/part_c.rs`](src/part_c.rs) handle ACL grants, revocation, inheritance,
+subject lookup, quick views, access requests, folder admins, locks, as-of
+queries and watches. Pass the verified actor first to each reducer. The
+per-user ACL mutation budget commits independently. Exhaustion returns
+429 with `Retry-After: 60`. Check `feature.drive_access_governance` on
+each request. `BZ252` maps to 400, `BZ253` to 403, and `BZ254` and `BZ256`
+to 409. These ACL errors carry class detail without a slug.
 
-Parity quirks kept from frozen Go: ACL bodies are one JSON value (16 KiB, no
-unknown fields, case-insensitive keys, null leaves a scalar unchanged) followed
-by EOF; lock/watch bodies are optional, take the first complete value and ignore
-unknown fields. Reducer JSON is passed through verbatim (`::text`), lock and
-watch lists use Go's struct field order, as-of is `{"items":<compacted>}`.
-BZ252/BZ253/BZ254/BZ256 map to 400/403/409 with class detail and no slug.
-`feature.drive_access_governance` is read per request.
-
-Oracle: `cargo test -p setjoind --test suite_drive -- drive_c_recorded::` (112 tests: V1 goldens in
-`tests/conformance/drive-c/goldens`, one status mutant per route) and
-`--test suite_misc drive_watch::` (seed-plus-one-tick worker goldens). Identities and
-timestamps are canonicalized, `_checksum` is stripped after the audit chain
-verifies. Recording: see the shared notes `drive4-oracle.md`.
-
-`setjoin_drive::watch::DriveWatch` is the Rust `drive-watch` worker: LISTEN
-`drive`, resolve the change/lock node, fan out to `drive-watch:<uid>` for every
-watcher up the ancestor chain whose ops admit the event and who still holds
-`read_metadata` and a process-local 60-second deduplication window.
-Select `RUST_WORKERS_ON=drive-watch` with `DB_DIRECT_DSN` for LISTEN
-and `DB_WORKER_DSN` for cross-tenant operations.
+[`DriveWatch`](src/watch.rs) listens to `drive` with `DB_DIRECT_DSN`.
+It resolves changes or locks and eligible ancestor watchers with
+`DB_WORKER_DSN`. The watcher must request the operation and retain
+`read_metadata`. Delivery uses `drive-watch:<uid>` with a process-local
+60-second deduplication window per user, node and operation. Select this
+worker with `RUST_WORKERS_ON=drive-watch`.
 
 ## Mailbox-less guest admission (#188)
 
-User adapters accept live guest proof only through the shared program/route belt.
-`UserPrincipal` carries user-only scope for a mailbox-less guest; scoped mirror
-containment and every node/space membership predicate remain in force. User command
-wrapper guards assert the verified actor rather than requiring a fictitious mailbox.
-Members preserve real mailbox scope. The shared guest-domain corpus records native
-preview lookup on a mailbox-less user; no S3 grant is manufactured by authentication.
+Guest admission requires live guest proof and route approval. A mailbox-less
+guest uses the principal's user scope. Keep mirror, node and space checks in
+force. A preview lookup alone confers no S3 grant. Members keep mailbox scope.
 
-Binding detail: receipted commands bind the verified actor from `UserPrincipal`
-(no legacy `from_authenticated_session`). Plain user reads bind their explicit
-contract parameters; Part B `simple_read` binds actor `$1`, target `$2`, payload `$3`.
-Its audit-action catalog therefore tests positive actor `$1`, even though its unused
-target is zero.
+## Verification
+
+Use the assigned disposable database and [lane wrapper](../../../DOX.md#parallel-full-lane-550)
+with `REQUIRE_DB=1`. Run `setjoind` targets `suite_drive`, `drive_dispatch`
+and the Drive dispatch and stream tests in `suite_misc`. The executable
+tests require native responses, no unexpected upstream traffic and startup
+refusal for invalid listener settings.
+
+The mounted requests use the constrained application connection. Compare
+complete responses with independent fixture expectations and observe both
+accounts' committed rows, audit chains, ordered notifications and storage
+calls. Check generated IDs against their rows, times against the database
+clock, and request retries against the first committed state. The S3 peer
+checks signatures, multipart bytes, copy and cleanup order. Keep late-row
+failures, real COMMIT cuts on both sides of acknowledgement and audit
+rollback in the disposable fixture.
+
+`put_version_locked` checks a hard checkout on main.
+`put_version_waits_for_branch_checkout` holds the editor's soft-to-hard
+transition until the save is waiting, then verifies that only the checkout
+committed. [Reducer tests](../../../../sql/tests/drive_lock_enforce.pg) also
+cover the holder, automatic branch, expired lock, other ref and lock break.

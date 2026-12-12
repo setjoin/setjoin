@@ -264,7 +264,7 @@ The VIP senders use of BZ122 retains its invalid-arguments classification.
 - **BZ146** = export grant invalid — unknown/expired/consumed/wrong-grantee, deliberately indistinguishable (`drive_export_consume.sql`, P5 Task 4, invariant I-7).
 - **BZ147** = legacy duplicate-name code retained for compatibility; new node create/rename/move/restore responses use opaque BZ260 `nameUnavailable`.
 - **BZ148** = space storage quota or per-upload size limit exceeded (`drive_space_quota_charge` / `drive_file_put_version`'s upload-limit check). `ClassOverQuota` → 507 in the shared projection; `mailserver/internal/drive/problem.go` overrides the wire status to 413 for the drive REST surface (§7 — a 4 MiB chunk PUT reads more naturally as "too large" than "storage full").
-- **BZ149** = file hard-locked by another user (checkout rejection) — `drive_file_lock.sql` (mode conflict), `drive_file_put_version.sql` (same-txn save rejection, I-12). Wire status 423 (Go mapping lands with plan Task 9); the client offer is "save as a branch instead".
+- **BZ149** means another editor has a live hard checkout on the target ref. [Version saves](../sql/DOX.md#drive-version-checkouts) return HTTP 423 with `holderId` and leave quota and the head unchanged. A competing checkout request to `drive_file_lock` returns `status = held`.
 - **BZ150** = branch error — unknown/not-open branch, case-insensitive name collision, an ineligible `set_status`/`resolve` transition, or resolve-authorization failure framed as a branch-state issue. Raised in `drive_file_lock.sql`, `drive_file_put_version.sql`, `drive_branch_create.sql`, `drive_branch_rename.sql`, `drive_branch_set_status.sql`, `drive_branch_resolve.sql`. Wire status 409 (Go mapping lands with plan Task 9).
 
 | Code | Type Slug | Human Message | Used In | Context Fields |
@@ -279,7 +279,7 @@ The VIP senders use of BZ122 retains its invalid-arguments classification.
 | **BZ147** | `conflict` | Legacy duplicate live name response (reserved) | compatibility only | — |
 | **BZ148** | `overQuota` | Space quota or upload-size limit exceeded | `drive_space_quota_charge` (via `drive_file_put_version.sql`) | — |
 | **BZ146** | `invalid-grant` | Export grant invalid (unknown/expired/consumed/wrong-grantee, opaque) | `drive_export_consume.sql` | — |
-| **BZ149** | `locked` | File checked out (hard lock) by another user | `drive_file_lock.sql`, `drive_file_put_version.sql` | holderId |
+| **BZ149** | `locked` | File checked out (hard lock) by another user | `drive_file_put_version.sql` | holderId |
 | **BZ150** | `branchError` | Branch not found/open, name collision, ineligible transition, or resolve-authorization failure | `drive_file_lock.sql`, `drive_file_put_version.sql`, `drive_branch_create.sql`, `drive_branch_rename.sql`, `drive_branch_set_status.sql`, `drive_branch_resolve.sql` | — |
 
 ### BZ160 – BZ171 {#BZ160}
