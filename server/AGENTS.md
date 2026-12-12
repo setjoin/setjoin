@@ -37,8 +37,8 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
 ## Verification
 
 - `python3 scripts/ci/report-gofree-oracle-coverage.py` measures per-handler coverage for golden replays (`-C instrument-coverage`, `llvm-tools`, DB-backed, no skip).
-- Gateway routing and middleware use compiled registrations in `crates/edge-contract/src/route_catalog.rs`. Gateway tests compare them with recorded route and middleware fixtures and the generated OpenAPI operations. Edge contract guards are `scripts/guards/check-edge-contract-{drift,ratchet}.sh`.
-- The boot crate owns the [notification-intent drain](crates/boot/DOX.md#notification-intent-drain) shared by standalone auth, gateway and unified hosts. Gateway `suite_serial_drain` checks the host-specific schedules and worker transaction lifecycle.
+- Gateway `RouteTable` uses [Edge registrations](crates/edge-contract/DOX.md) for listener and mount selection, nested routing, middleware and `405 Allow`. The inventory is a conformance and CI fixture. Verify `inventory_guard`, `unmatched_recorded` and `subtree_dispatch` in gateway `suite_misc`, plus `scripts/guards/check-edge-contract-{drift,ratchet}.sh`.
+- The boot crate owns [host configuration](crates/boot/DOX.md#host-configuration), [private auth path checks](crates/boot/DOX.md#private-auth-paths) and the [notification-intent drain](crates/boot/DOX.md#notification-intent-drain) shared by standalone auth, gateway and unified hosts. Gateway `suite_static_misc` checks public auth dispatch and reload. `suite_serial_drain` checks the host-specific schedules and worker transaction lifecycle.
 - Gateway `tests/proxy.rs` covers dispatch, direct `setjoin-auth` routing, and proxy metrics; `tests/startup.rs` checks startup, direct LISTEN, and graceful shutdown.
 - `bash scripts/guards/check-server-rust.sh` — `cargo test --locked` across workspace and `bench-mark-read` (`SERVER_RUST_NEXTEST=1` for nextest; [DOX.md](DOX.md#parallel-full-lane-550)).
 - Oracle adequacy gate and coverage: [DOX.md](DOX.md#oracle-adequacy).
@@ -47,4 +47,5 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
 - Runtime cron, blob GC and recovery use supervisor schedule leases and the dedicated worker pool.
 - `crates/pg/tests/workers.rs` and `bins/gateway/tests/workers.rs` cover cron/interval scheduling, locks, cancellation, and denylist oracle.
 - Conformance, JMAP DB tests, guard self-test, gateway coverage, RP07/stalled-read, and image qualification: [DOX.md](DOX.md#conformance-and-jmap-db-tests), [DOX.md](DOX.md#verification-detail), [DOX.md](DOX.md#manual-evidence-and-image-qualification).
+- [Rule application evidence](../sql/DOX.md#rule-attribution-and-rescue) spans the gateway worker scheduler, JMAP, IMAP, [agent draft edits](crates/domains/agent/DOX.md#reply-drafts) and submission. The [setjoind checks](bins/setjoind/DOX.md#verification) exercise account isolation, retries and idle cleanup.
 - `bins/gateway/tests/jmap_db.rs` verifies shared authz ignores request-supplied identity/scope and enforces guest belts.

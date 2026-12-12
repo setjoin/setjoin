@@ -207,7 +207,7 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
         }
         _ => {
             let raw = r.uri().path().split('/').nth(5).unwrap_or("");
-            let domain = crate::guests_input::go_utf8(&crate::inventory::unescape(raw));
+            let domain = crate::guests_input::go_utf8(&crate::routes::unescape(raw));
             let domain = crate::guests_input::lower(domain.trim());
             let domain = domain.trim().to_owned();
             if domain.is_empty() {

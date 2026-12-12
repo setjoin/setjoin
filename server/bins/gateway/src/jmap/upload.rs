@@ -26,7 +26,7 @@ impl<K: KeySource> JmapCommands<K> {
         let Some(raw) = req.uri().path().get(13..) else {
             return fail(400, "accountNotFound", "invalid accountId");
         };
-        let account = String::from_utf8(crate::inventory::unescape(raw)).unwrap_or_default();
+        let account = String::from_utf8(crate::routes::unescape(raw)).unwrap_or_default();
         let Some(account_id) = account.parse::<i64>().ok().filter(|n| *n > 0) else {
             return fail(400, "accountNotFound", "invalid accountId");
         };

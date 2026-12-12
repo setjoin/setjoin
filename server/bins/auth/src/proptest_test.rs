@@ -1,10 +1,10 @@
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 
-use crate::authority::normalize_path;
 use crate::dpop::{forwarded_proto_token, sanitized_forwarded_host};
 use crate::oidc::{form_error, valid_form};
 use crate::rp::cookie_value;
+use setjoin_boot::AuthPath;
 
 fn cfg() -> ProptestConfig {
     ProptestConfig {
@@ -25,11 +25,16 @@ proptest! {
         cookie_name in "[a-zA-Z0-9_-]{1,16}",
         cookie_val in "[a-zA-Z0-9._-]{1,32}",
     ) {
-        let normalized = normalize_path(&raw);
-        if normalized.len() > 1 {
-            prop_assert!(!normalized.ends_with('/'));
+        for path in [&raw, &format!("/auth//{raw}/")] {
+            if let AuthPath::Public(normalized) = AuthPath::classify(path) {
+                prop_assert!(normalized.starts_with('/'));
+                if normalized.len() > 1 {
+                    prop_assert!(!normalized.ends_with('/'));
+                }
+                prop_assert!(!normalized.contains("//"));
+                prop_assert!(!normalized.split('/').any(|part| matches!(part, "." | "..")));
+            }
         }
-        prop_assert!(!normalized.contains("//"));
 
         let _ = forwarded_proto_token(&raw);
         let _ = sanitized_forwarded_host(&raw);

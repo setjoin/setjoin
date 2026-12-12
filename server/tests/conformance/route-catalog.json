@@ -60271,7 +60271,7 @@
       "family": "F22",
       "handler_sources": [
         "server/bins/gateway/src/catchall.rs",
-        "server/bins/gateway/src/inventory.rs",
+        "server/crates/edge-contract/src/routes.rs",
         "server/bins/gateway/src/catchall/static_file.rs",
         "server/crates/domains/static/src/website.rs"
       ],
@@ -60894,7 +60894,7 @@
       "family": "F22",
       "handler_sources": [
         "server/bins/gateway/src/catchall.rs",
-        "server/bins/gateway/src/inventory.rs",
+        "server/crates/edge-contract/src/routes.rs",
         "server/bins/gateway/src/catchall/static_file.rs",
         "server/crates/domains/static/src/website.rs"
       ],
@@ -60959,7 +60959,7 @@
       "family": "F12",
       "handler_sources": [
         "server/bins/gateway/src/catchall.rs",
-        "server/bins/gateway/src/inventory.rs",
+        "server/crates/edge-contract/src/routes.rs",
         "server/bins/gateway/src/catchall/static_file.rs",
         "server/crates/domains/static/src/website.rs"
       ],
@@ -61033,7 +61033,7 @@
       "family": "F14",
       "handler_sources": [
         "server/bins/gateway/src/catchall.rs",
-        "server/bins/gateway/src/inventory.rs",
+        "server/crates/edge-contract/src/routes.rs",
         "server/bins/gateway/src/catchall/static_file.rs",
         "server/crates/domains/static/src/website.rs"
       ],
@@ -61098,7 +61098,7 @@
       "family": "F13",
       "handler_sources": [
         "server/bins/gateway/src/catchall.rs",
-        "server/bins/gateway/src/inventory.rs",
+        "server/crates/edge-contract/src/routes.rs",
         "server/bins/gateway/src/catchall/static_file.rs",
         "server/crates/domains/static/src/website.rs"
       ],
@@ -61154,7 +61154,7 @@
       "family": "F13",
       "handler_sources": [
         "server/bins/gateway/src/catchall.rs",
-        "server/bins/gateway/src/inventory.rs",
+        "server/crates/edge-contract/src/routes.rs",
         "server/bins/gateway/src/catchall/static_file.rs",
         "server/crates/domains/static/src/website.rs"
       ],

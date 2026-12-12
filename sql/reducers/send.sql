@@ -37,7 +37,7 @@ CREATE OR REPLACE FUNCTION send(
   -- alerts, vacation auto-reply — both p_has_attachments=>FALSE) simply omit it.
   p_source_message_id   BIGINT DEFAULT NULL,
   p_source_received_at  TIMESTAMPTZ DEFAULT NULL
-) RETURNS BIGINT AS $$
+) RETURNS BIGINT SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_mailbox       RECORD;
   v_sent_folder   BIGINT;
@@ -47,6 +47,9 @@ DECLARE
   v_domain        TEXT;
   v_is_local      BOOL;
   v_sending_quota INT;
+  v_parent_id     BIGINT;
+  v_parent_at     TIMESTAMPTZ;
+  v_parent_thread TEXT;
   v_is_owner      BOOL;
   v_can_send_as   BOOL;
   v_can_on_behalf BOOL;
@@ -156,6 +159,39 @@ BEGIN
       USING ERRCODE = 'BZ004', HINT = jsonb_build_object('type', 'sending_quota_exceeded', 'mailbox_id', p_mailbox_id)::TEXT;
   END IF;
 
+  -- Resolve once, before an approval can park this submission. During replay
+  -- only an exact live parent of the locked, approved request is eligible.
+  -- Missing and explicitly unresolved snapshots never fall back to a fresh
+  -- Message-ID lookup, even if that header is now unique.
+  IF v_is_owner AND NULLIF(p_in_reply_to, '') IS NOT NULL
+     AND NULLIF(current_setting('app.current_agent_grant_id', true), '') IS NULL THEN
+    IF p_skip_approval THEN
+      SELECT m.id, m.received_at, m.thread_id INTO v_parent_id, v_parent_at, v_parent_thread
+        FROM public.approval_requests a
+        CROSS JOIN LATERAL public.verified_reply_parent(p_mailbox_id,
+          (a.payload #>> '{reply_parent,id}')::bigint,
+          (a.payload #>> '{reply_parent,received_at}')::timestamptz, p_in_reply_to) m
+       WHERE a.id = NULLIF(current_setting('app.mail_approval_request_id', true), '')::bigint
+         AND public.rls_caller_is_privileged()
+         AND a.consumer_type = 'mail.external_send' AND a.status = 'approved'
+         AND a.requester_user_id = p_user_id AND a.payload->>'p_mailbox_id' = p_mailbox_id::text
+         AND a.payload->>'p_message_id' = p_message_id AND a.payload->>'p_in_reply_to' = p_in_reply_to
+         AND a.payload->>'p_webhook_origin' IN ('jmap_submission','smtp_submission');
+    ELSIF p_source_message_id IS NOT NULL AND current_setting('app.webhook_origin', true) = 'jmap_submission' THEN
+      SELECT m.id, m.received_at, m.thread_id
+        INTO v_parent_id, v_parent_at, v_parent_thread
+        FROM public.messages d
+        CROSS JOIN LATERAL public.verified_reply_parent(p_mailbox_id,
+          d.reply_parent_id, d.reply_parent_received_at, p_in_reply_to) m
+       WHERE d.mailbox_id = p_mailbox_id AND d.id = p_source_message_id
+         AND d.received_at = p_source_received_at AND d.in_reply_to = p_in_reply_to
+         AND d.reply_parent_id IS NOT NULL AND NOT d.is_deleted;
+    ELSIF p_source_message_id IS NULL AND current_setting('app.webhook_origin', true) = 'smtp_submission' THEN
+      SELECT id, received_at, thread_id INTO v_parent_id, v_parent_at, v_parent_thread
+        FROM public.resolve_reply_parent(p_mailbox_id, jsonb_build_array(p_in_reply_to));
+    END IF;
+  END IF;
+
   -- 2.6 Outbound external-send approval hold (T7). When approval.mail_external is on
   -- and a real user is sending to an external recipient, a matching policy can park the
   -- whole submission as an approval_request and RETURN NULL — BEFORE the Sent copy,
@@ -236,6 +272,9 @@ BEGIN
                 'p_is_encrypted',    p_is_encrypted,
                 'p_source_message_id',  p_source_message_id,
                 'p_source_received_at', p_source_received_at,
+                -- Private replay metadata, never a send() argument.
+                'reply_parent', CASE WHEN v_parent_id IS NOT NULL THEN
+                  jsonb_build_object('id', v_parent_id, 'received_at', v_parent_at) END,
                 -- Protocol wrappers set these transaction-local values before
                 -- calling send(). They are replay context only; send() itself
                 -- never publishes, and generic/system callers leave them NULL.
@@ -300,7 +339,7 @@ BEGIN
     mailbox_id, folder_id,
     message_id, subject, from_addr, from_name,
     to_addrs, cc_addrs, bcc_addrs,
-    in_reply_to, references_hdr,
+    in_reply_to, references_hdr, reply_parent_id, reply_parent_received_at,
     body_text, body_html,
     size_bytes, has_attachments,
     thread_id, raw_ref, sent_at,
@@ -315,14 +354,15 @@ BEGIN
     p_message_id, p_subject, p_from_addr,
     (SELECT display_name FROM users WHERE id = p_user_id),
     p_to_addrs, p_cc_addrs, p_bcc_addrs,
-    p_in_reply_to, p_references_hdr,
+    p_in_reply_to, p_references_hdr, v_parent_id, v_parent_at,
     -- SP1 encrypted-at-rest: store NO cleartext for the Sent copy. raw_ref carries
     -- the ciphertext; the FTS trigger blanks body_tsv from a NULL body_text.
     -- subject stays. DLP at step 5a still scans the cleartext p_body_text args.
     CASE WHEN p_is_encrypted THEN NULL ELSE p_body_text END,
     CASE WHEN p_is_encrypted THEN NULL ELSE p_body_html END,
     p_size_bytes, p_has_attachments,
-    compute_thread_id(p_message_id, p_in_reply_to, p_references_hdr, p_mailbox_id),
+    COALESCE(v_parent_thread,
+      compute_thread_id(p_message_id, p_in_reply_to, p_references_hdr, p_mailbox_id)),
     p_raw_ref, coalesce(p_send_at, now()),
     TRUE,   -- sent messages are pre-read
     next_imap_uid_for_tag(v_sent_folder),
@@ -353,7 +393,7 @@ BEGIN
     -- such action fired this is a no-op (re-reads back the same values).
     SELECT to_addrs, cc_addrs, bcc_addrs, body_text, body_html
     INTO p_to_addrs, p_cc_addrs, p_bcc_addrs, p_body_text, p_body_html
-    FROM messages WHERE id = v_message_id;
+    FROM messages WHERE id = v_message_id AND received_at = now() AND mailbox_id = p_mailbox_id;
   END IF;
 
   -- 5a. DLP check (skip if feature.dlp disabled)
@@ -374,7 +414,9 @@ BEGIN
       SELECT jsonb_agg(jsonb_build_object('filename', filename, 'size_bytes', size_bytes))
         INTO v_attachments
       FROM message_attachments
-      WHERE message_id = p_source_message_id AND received_at = p_source_received_at;
+      WHERE message_id = p_source_message_id AND received_at = p_source_received_at
+        AND EXISTS (SELECT 1 FROM public.messages src WHERE src.id = p_source_message_id
+          AND src.received_at = p_source_received_at AND src.mailbox_id = p_mailbox_id);
     END IF;
 
     SELECT * INTO v_violation FROM dlp_check(
@@ -397,7 +439,7 @@ BEGIN
           PERFORM transition_message_location(v_message_id, now()::TIMESTAMPTZ, 'Spam', p_mailbox_id, 'dlp', FALSE);
         WHEN 'notify_admin' THEN
           UPDATE messages SET spam_headers = coalesce(spam_headers,'{}') || jsonb_build_object('dlp_flag', TRUE)
-          WHERE id = v_message_id;
+          WHERE id = v_message_id AND received_at = now() AND mailbox_id = p_mailbox_id;
         ELSE NULL;
       END CASE;
     END IF;
@@ -479,6 +521,10 @@ BEGIN
         VALUES
           (p_message_id, p_from_addr, v_external_rcpts, p_raw_ref, 'deferred', p_send_at, p_mailbox_id, v_message_id);
       END IF;
+    END IF;
+    IF v_parent_id IS NOT NULL AND cardinality(v_rcpts) > 0 AND
+       (p_send_at IS NULL OR p_send_at <= now() OR cardinality(v_external_rcpts) = 0) THEN
+      PERFORM public.rule_rescue(p_mailbox_id, v_parent_id, v_parent_at, 'reply', p_user_id);
     END IF;
   END;
 

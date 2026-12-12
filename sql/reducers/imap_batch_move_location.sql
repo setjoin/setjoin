@@ -34,11 +34,13 @@ CREATE OR REPLACE FUNCTION imap_batch_move_location(
     p_new_location_tag_name TEXT,
     p_mailbox_id            BIGINT,
     p_added_by              TEXT    DEFAULT 'imap'
-) RETURNS TABLE (out_message_id BIGINT, out_received_at TIMESTAMPTZ, out_imap_uid BIGINT) AS $$
+) RETURNS TABLE (out_message_id BIGINT, out_received_at TIMESTAMPTZ, out_imap_uid BIGINT)
+SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
     v_count       INT;
     v_dest_tag_id BIGINT;
     v_i           INT;
+    v_inbox_move  BOOLEAN;
 BEGIN
     v_count := COALESCE(cardinality(p_message_ids), 0);
     IF v_count <> COALESCE(cardinality(p_received_ats), 0) THEN
@@ -75,10 +77,15 @@ BEGIN
     -- before UID assignment, which is what pins destination UIDs (and the
     -- gateway's COPYUID pairing) to the source view's UID order.
     FOR v_i IN 1..v_count LOOP
+        v_inbox_move := p_added_by = 'imap' AND p_new_location_tag_name = 'Inbox'
+            AND NOT public.rule_message_in_inbox(p_mailbox_id, p_message_ids[v_i], p_received_ats[v_i]);
         PERFORM transition_message_location(
             p_message_ids[v_i], p_received_ats[v_i],
             p_new_location_tag_name, p_mailbox_id, p_added_by);
 
+        IF v_inbox_move THEN
+            PERFORM public.rule_rescue(p_mailbox_id, p_message_ids[v_i], p_received_ats[v_i], 'inbox');
+        END IF;
         out_message_id  := p_message_ids[v_i];
         out_received_at := p_received_ats[v_i];
         SELECT mt.imap_uid INTO out_imap_uid

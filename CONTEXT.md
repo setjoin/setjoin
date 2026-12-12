@@ -396,7 +396,7 @@ A candidate Mail Rule or Admin DLP/Transport Rule replay match where a hiding or
 
 ## Rule rescue
 
-A user moving a rule-organized message back to `Inbox` or replying to it within 7 days of delivery, recorded as negative outcome evidence against the acting rule so high-regret rules are flagged for human-confirmed narrowing.
+A user moving a rule-organized message back to `Inbox` or submitting a reply within 168 hours of the rule acting on it. Delivery and each historical sweep have separate application times. One rescue per application protects the message and its sender in that mailbox for the rest of the window.
 
 - _Avoid_: **silent rule auto-editing** or disabling user rules in the background without confirmation.
 

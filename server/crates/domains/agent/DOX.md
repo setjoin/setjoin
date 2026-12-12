@@ -14,6 +14,20 @@ Domain crate owning the **Agent Access Door** business logic (`#719`, `#720`, `#
 - Organization-wide Admin Portal governance & audit export (`admin.rs`, `#727`): `/api/admin/agent/{overview,feature,policy,clients,clients/revoke,grants,grants/{grantId}/revoke,audit,audit/export}` exposed exclusively on `ProtocolSurface::Http` (`AdminAgentRoute`) using `AdminRead`/`AdminSensitiveRead` (`audit_write(..., 'core')` before `BEGIN READ ONLY`)/`AdminWriteTx` (`ReducerWritesCoreAudit`) on `AdminWorkerPool`; enforces global-only RBAC for org feature/policy/allowlist changes, `admin_can_reach_perm` reach for user grant inspection/emergency revocation and `agent_audit_log` query/export (JSON & formula-escaped CSV via `setjoin_contracts::csv`), and `audit_policy` retention/`reason_required_areas`.
 - Typed SQL contracts (`sql.rs`, `SQL_CONTRACTS`) registered in `verify-sql-contracts`.
 
+## Reply drafts
+
+For `mail_upsert_draft`, omit `inReplyTo` (REST) or `in_reply_to` (MCP) to keep
+the current reply. An empty string clears it. A local Email id or unique
+Message-ID selects a new parent in the authorized mailbox. The reducer updates
+the thread, wire header and internal id and timestamp together. An unresolved
+edit clears the previous association.
+
+Confirmation binds the wire reference, References and exact local parent in
+the existing draft digest. Clients cannot supply the local key through the
+draft fields. An unchanged plain draft staged before V322 can still be sent.
+An older unbound reply requires fresh confirmation. See the
+[SQL contract](../../../../sql/DOX.md#rule-attribution-and-rescue).
+
 ## Security Invariants
 
 1. Zero `AppPool`, `WorkerPool`, `ScopedExecutor`, `::mint`, or raw pool imports — all DB I/O runs through `TxFactory` with sealed `UserPrincipal` / `AgentPrincipal` / `MailboxPrincipal` (`ReadCapability` / `SubmitCapability` / `MutateCapability` / `CalendarCapability`).

@@ -194,7 +194,7 @@ async fn unmatched_auth_paths_never_reach_either_go_upstream() -> Result<(), Box
         config(mail, None)?,
         RouteTable::proxy_all().with_catchall(CatchallRoute::new()),
     )?
-    .with_auth_upstream(format!("http://{auth}").parse()?)?;
+    .with_rust_auth_upstream(format!("http://{auth}").parse()?)?;
     let addr = serve(gateway).await?;
     for (method, uri, status) in [
         ("GET", "/auth/unknown", 404),

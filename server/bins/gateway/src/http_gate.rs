@@ -141,7 +141,7 @@ pub(crate) fn protected(r: &Request<Body>) -> bool {
     setjoin_edge_contract::routes::registrations().any(|(group, method, pattern)| {
         group.middleware.is_some_and(|policy| policy.session)
             && setjoin_edge_contract::routes::method_score(method, r.method().as_str()).is_some()
-            && crate::inventory::path_score(pattern, &path).is_some()
+            && crate::routes::path_score(pattern, &path).is_some()
     })
 }
 
@@ -906,7 +906,6 @@ mod tests {
                 client_ip: "127.0.0.1".parse().unwrap(),
                 proto: "https",
             },
-            upstream: crate::proxy::Upstream::disabled(),
         };
         let req = Request::get("/api/v1/mail")
             .header(header::AUTHORIZATION, "Basic dXNlcjpzZWNyZXQ=")

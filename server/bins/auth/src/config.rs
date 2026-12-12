@@ -1,5 +1,5 @@
 //! Boot configuration for the ported auth process. JWT key custody is startup-only in Go.
-use serde_json::Value;
+use setjoin_boot::HostConfig;
 use setjoin_config_secret::CryptoProfile;
 pub struct Config {
     pub saml_enabled: bool,
@@ -131,27 +131,18 @@ impl Config {
     /// listener, so standalone `LISTEN_ADDR` non-loopback TLS / `AUTHSERVER_URL`
     /// checks are skipped (the `http` listener / ACME owns public TLS).
     pub fn from_env_for(unified: bool) -> Result<Self, String> {
-        let yaml: Value = match std::env::var("SETJOIN_CONFIG")
-            .ok()
-            .filter(|s| !s.is_empty())
-        {
-            Some(path) => {
-                serde_saphyr::from_slice(&std::fs::read(path).map_err(|_| "read SETJOIN_CONFIG")?)
-                    .map_err(|_| "parse SETJOIN_CONFIG")?
-            }
-            None => Value::Null,
-        };
-        let get = |env: &str, path: &str| -> Option<String> {
-            std::env::var(env).ok().or_else(|| {
-                let v = path.split('.').try_fold(&yaml, |v, k| v.get(k))?;
-                match v {
-                    Value::String(s) => Some(s.clone()),
-                    Value::Bool(b) => Some(b.to_string()),
-                    Value::Number(n) => Some(n.to_string()),
-                    _ => None,
-                }
-            })
-        };
+        let environment: Vec<_> = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect();
+        let host =
+            HostConfig::load_ordered(&environment).map_err(|_| "could not load SETJOIN_CONFIG")?;
+        Self::from_host(&host, unified)
+    }
+
+    /// Reuse the startup snapshot when co-located. Exact process keys include
+    /// freshly bootstrapped settings that were unavailable at YAML load time.
+    pub fn from_host(host: &HostConfig, unified: bool) -> Result<Self, String> {
+        let get = |env: &str, path: &str| std::env::var(env).ok().or_else(|| host.explicit(path));
         let mut c = Self::for_secret(get("JWT_SECRET", "jwt.secret").unwrap_or_default());
         c.saml_enabled = get("SAML_ENABLED", "saml.enabled").is_some_and(|s| go_bool(&s));
         c.saml_cert_file = get("SAML_CERT_FILE", "saml.cert_file").unwrap_or_default();
@@ -201,7 +192,9 @@ impl Config {
         c.audit_hmac_key = get("AUDIT_HMAC_KEY", "audit.hmac_key").unwrap_or_default();
         c.internal_api_key = get("INTERNAL_API_KEY", "internal.api_key").unwrap_or_default();
         c.client_proxy = std::env::var("TRUSTED_PROXY_IP").unwrap_or_default();
-        c.dsn = get("DB_DSN", "db.dsn").ok_or("DB_DSN required")?;
+        c.dsn = get("DB_DSN", "db.dsn")
+            .filter(|dsn| !dsn.trim().is_empty())
+            .ok_or("DB_DSN required")?;
         c.worker_dsn = get("DB_WORKER_DSN", "db.worker_dsn");
         c.direct_dsn = get("DB_DIRECT_DSN", "db.direct_dsn")
             .filter(|s| !s.is_empty())

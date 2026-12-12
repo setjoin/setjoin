@@ -275,7 +275,7 @@ pub(crate) async fn handle(
             let Some(admin) = admin else {
                 return bare(403, "Forbidden", c, id);
             };
-            let raw = crate::inventory::unescape(path.split('/').nth(4).unwrap_or(""));
+            let raw = crate::routes::unescape(path.split('/').nth(4).unwrap_or(""));
             if std::str::from_utf8(&raw).is_err() {
                 return db_error();
             }

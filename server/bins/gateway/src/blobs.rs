@@ -72,7 +72,7 @@ impl<K: KeySource> BlobCommands<K> {
         // Go ServeMux keeps escaped segment boundaries, then PathValue decodes the selected
         // hash. A hash that is not UTF-8 fails Go's ownership query (Postgres rejects the
         // parameter): handler.go:541-544 `internal error` (recorded: invalid-utf8).
-        let Ok(hash) = String::from_utf8(crate::inventory::unescape(raw)) else {
+        let Ok(hash) = String::from_utf8(crate::routes::unescape(raw)) else {
             return text(&req, &ctx, 500, "internal error\n");
         };
         let user_id = authorized.context().user_id();
@@ -227,7 +227,7 @@ impl<K: KeySource> BlobCommands<K> {
             // `matches` excludes these spellings; never reached through the route table.
             return crate::surface::unregistered(&req, ctx.identity.proto);
         }
-        let hash = String::from_utf8(crate::inventory::unescape(hash)).unwrap_or_default();
+        let hash = String::from_utf8(crate::routes::unescape(hash)).unwrap_or_default();
         if hash.len() != 64
             || !hash
                 .bytes()

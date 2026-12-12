@@ -29,7 +29,7 @@ use setjoin_gateway::{
     recovery_worker::S3Store,
     secevents::SecurityEventDelivery,
     tls_rpt::TlsRptReport,
-    ClientIdentity, Intercept, RequestContext, Upstream,
+    ClientIdentity, Intercept, RequestContext,
 };
 use setjoin_pg::{Timeouts, WorkerPool};
 
@@ -261,7 +261,6 @@ async fn gateway_workers_and_agent_confirm_in_process_pg_paths() {
             client_ip: ip,
             proto: "https",
         },
-        upstream: Upstream::disabled(),
     };
     let empty_body = || Empty::<Bytes>::new().map_err(|n| match n {}).boxed();
 

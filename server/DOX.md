@@ -8,47 +8,29 @@ contracts live in [AGENTS.md](AGENTS.md).
 
 ## Rate limits and threat
 
-The front door counts booking writes, admin and auth requests across Rust and Go
-in separate per-IP, epoch-aligned buckets. `BOOKING_WRITE_RATE_LIMIT` defaults to
-5 per 15 minutes, `ADMIN_RATE_LIMIT` to 60 per minute and `AUTH_RATE_LIMIT` to
-20 per 15 minutes, matching `mailserverd`. Route matching uses the Go middleware
-inventory, honors literal `/api` routes and the API mount, and excludes unpinned
-bare paths; unguarded routes override a limited subtree.
-Root pin checks use Go's decoded URL path, so an escaped spelling such as
-`/s%65tup/status` cannot evade the `/setup/status` bucket. Route selection still
-matches escaped segments independently, as Go's ServeMux does. The executable
-enforces these route budgets even when the JMAP pilot is not installed; this covers
-direct auth traffic that no longer passes through Go mailserver. A spent bucket
-uses the recorded Go 429; the gateway kill switch bypasses the limiter.
+The front door shares per-IP, epoch-aligned budgets across local and delegated
+requests. `BOOKING_WRITE_RATE_LIMIT` defaults to 5 per 15 minutes,
+`ADMIN_RATE_LIMIT` to 60 per minute and `AUTH_RATE_LIMIT` to 20 per 15 minutes.
+[Edge registrations](crates/edge-contract/DOX.md) declare the middleware,
+including explicit routes without a limiter that shadow limited subtrees.
+The literal `/api/` mount preserves escaped segment boundaries. Root pin checks
+use decoded paths so `/s%65tup/status` shares the `/setup/status` bucket.
+Unpinned bare paths reach an API redirect or the SPA.
 Additional buckets mirror Go's booking read (60/min), guest meeting read
 (120/min) and write (20/15 min per IP plus decoded meeting slug), setup
 (60/min), recovery upload (2400/min), telemetry (30/min), and link protection
 (60/min). Their `*_RATE_LIMIT` environment overrides use Go's names.
-When `SCIM_ENABLED` is set true, SCIM's registered routes use the separate
-`SCIM_RATE_LIMIT` bucket (120/min by default). Go also permits SCIM to be
-enabled through its config file; that source is not yet mirrored here, so
-disabled or unresolved SCIM requests defer to Go even if inventory says ON.
-The gateway starts its buckets cold and does not write `rate_limit_counters`.
-In the pinned Go build, a disposable-DB probe found that warm-up also starts
-cold: scanning the timestamp column into Go's integer variable fails. Go
-still periodically writes counters, an effect not yet reproduced by Rust.
+When `SCIM_ENABLED` is true, SCIM registrations use the separate
+`SCIM_RATE_LIMIT` bucket (120/min by default). Disabled SCIM requests reach
+the root mux. The gateway starts its buckets cold and does not write
+`rate_limit_counters`.
 
-Scope follows [#258's clarification](https://github.com/setjoin/setjoin/issues/258#issuecomment-6539052545):
-front-door budgets belong here; guest fallback, SCIM file configuration and
-other handler-level limits move with their families. Login/post-auth threat
-decisions move with Identity; no independent threat interceptor wraps Go's
-outer mailserver mux.
-
-The native CSRF and guest gates precede route-specific buckets (#406).
-JWT-bearing requests spend the route budget after guest containment; invalid
-credentials then get the native RequireAuth response. Neither condition hands
-the completed shape back to Go. See [terminal admission](bins/gateway/DOX.md#terminal-shared-admission-406). The executable
-also sends ON Rust-auth entries to Go auth until Identity ports its threat
-interceptor. The forwarding test `unmirrored_threat_pipeline_defers_rust_auth_to_go`
-covers the recorded feed-block, IP-block and allow outcomes. The captured Go
-responses and their reproduction method are in
-`bins/gateway/tests/golden/THREAT_RECORDING.md`; these are forwarding evidence,
-not local Rust threat-policy parity.
+Global CSRF checks precede the core budget. Guest containment runs before the
+route budget, followed by required session checks. A spent bucket returns 429.
+See [terminal admission](bins/gateway/DOX.md#terminal-shared-admission-406).
+The Rust auth authority owns login threat checks. The gateway test
+`proxy::qualified_auth_process_owns_threat_admission` checks delegated feed-block,
+IP-block and allow outcomes against [recorded responses](bins/gateway/tests/golden/THREAT_RECORDING.md).
 
 ## Database verification prerequisites
 
@@ -820,7 +802,7 @@ See `retired-docs:verification/2026-08-10-mail-platform-modernization.md`.
 3. GeoIP DB download (fail-open)
 4. Config atomic pointer + SIGHUP hot-reload goroutine
 5. PgBouncer pool (`DB_DSN`) + database-schema-version guard: refuse to start if `MAX(schema_migrations.version)` is behind the version the binary ships. Expected version is **derived** from the embedded `V<NNN>__*.sql` in `sql/dbschema/` (`dbschema.ExpectedVersion()`) — no constant to bump. The loud error names the pending files + `mailctl schema apply`.
-5a. Worker + owner pools (native-RLS W1b, INERT): `DB_WORKER_DSN` → `setjoin_worker` (BYPASSRLS) pool for cross-tenant carve-outs (the cron worker today), `DB_OWNER_DSN` → `setjoin_owner` pool for partition DDL. Both **default to `DB_DSN`** when unset — and when equal/unset they ALIAS the main pool (no second connection opened, no extra `defer Close`), so connection count is identical to today. Never `SET ROLE` on a shared pool.
+5a. The [boot preflight](crates/boot/DOX.md#wave-19-release-n1-fail-closed-posture-547) requires a separate `DB_WORKER_DSN` for cross-tenant work. Partition DDL uses the optional `DB_OWNER_DSN` and is skipped on runtime units without that credential. Never `SET ROLE` on a shared pool.
 6. Direct connection (`DB_DIRECT_DSN`) — LISTEN/NOTIFY only
 7. MinIO/SeaweedFS client init
 8. Monthly partition creation (`startup.EnsureMonthlyPartitions`, on the owner pool — new partitions are owner-owned; a thin `SELECT create_monthly_partitions(1)` — the catalog-derived reducer is the ONE owner of the month-partitioned table set, shared with the cron 25th task)
@@ -1430,6 +1412,7 @@ The account-slot argument every reducer receives is ALWAYS a **mailbox id** (the
 - Rule templates with visibility control at `/admin/rule-templates` and rule management at `/admin/rules`.
 - [Unsaved transport and DLP policy previews](crates/domains/rules/DOX.md#admin-policy-replay) require live global grants and commit access audit before reading up to 1,000 messages.
 - End-user own-rule CRUD at `/settings/rules*` (`user/user_rules.go`, non-transport, own-mailbox-scoped)
+- **Rule rescue (#767).** Inbound delivery and sweeps record personal rule applications. A qualifying Inbox return or accepted user reply protects the message and sender in replay for the rest of the 168-hour window. See the [SQL contract](../sql/DOX.md#rule-attribution-and-rescue).
 - **Apply rule retroactively (#834).** `POST /settings/rules/{id}/apply` accepts a `90d`, `1y` or `all` window and returns 202 with a sweep handle. `GET /settings/rules/apply/{actionId}` reports progress and the initial message estimate. The WorkQueue consumer evaluates at most 200 messages per transaction and 5,000 per sweep. Organize-only execution suppresses forwarding rules and send-time actions. The scheduled-action dispatcher handles outstanding pre-V321 sweeps. See the [rules contract](crates/domains/rules/DOX.md).
 
 **DNS wizard**
@@ -1604,7 +1587,7 @@ DOX and `docs/guides/WEBMAIL_PERFORMANCE_VERIFICATION.md`.
 
 - All rules from root `AGENTS.md` apply here (DB security, PL/pgSQL conventions, webmail gates).
 - Server-side Rust code, HTTP/protocol handlers, and background workers live under `server/` (see `server/AGENTS.md` and `server/bins/gateway/DOX.md`).
-- When adding a reducer, update `sql/reducers/README.md` and the relevant pgTAP tests. Add a forward migration only for schema or seed changes; reducer-body updates are not migrations.
+- When adding a reducer, update `sql/reducers/README.md` and the relevant pgTAP tests. Ship schema, seed and changed reducer bodies through forward migrations for `mailctl schema apply`.
 - Edge contract drift and route coverage ratchet guards consume `contracts/edge/openapi/edge.v1.yaml` and `server/bins/gateway/route-inventory.json` (`scripts/guards/check-edge-contract-drift.sh`, `scripts/guards/check-edge-contract-ratchet.sh`); gateway route inventory goldens live in `server/bins/gateway/data/route_inventory.golden`.
 - The expected database-schema version is **derived** from the embedded `V<NNN>__*.sql` files in `sql/dbschema/` via `server/crates/schema/` — adding a `V<NNN>__*.sql` bumps it automatically, with no manual constant to increment.
 
@@ -1653,7 +1636,7 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
 
 - `Cargo.toml` — workspace (resolver 2, edition 2021, `rust-version` 1.97.1):
   - `bins/gateway` (Cargo package `setjoin-gateway`, binary `setjoin-server`, #220/#142, [ARCH-027](../docs/adr/ARCH-027-rust-front-door-gateway.md), [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md))
-    — Canonical Rust server front door and protocol/HTTP host (systemd unit `setjoin-gateway.service` unchanged): [contract](bins/gateway/DOX.md). Native route dispatch, auth upstream (`setjoin-auth`), protocols (HTTP/h2c/HTTPS, JMAP, IMAP, SMTP, CalDAV, CardDAV, LDAP, Federation), and background workers (built-in ACME and Go ticket rotation retired in `#560`).
+    — Canonical Rust server front door and protocol/HTTP host (systemd unit `setjoin-gateway.service` unchanged): [contract](bins/gateway/DOX.md). Native route dispatch, auth upstream (`setjoin-auth`), protocols (HTTP/h2c/HTTPS, JMAP, IMAP, SMTP, CalDAV, CardDAV, LDAP, Federation), and background workers including rule attribution cleanup (built-in ACME and Go ticket rotation retired in `#560`).
   - `bins/asrbot` (`setjoin-asrbot`, #356) — Rust `asrbotd`, the Meet captions room bot: [contract](bins/asrbot/DOX.md).
   - `crates/authz` (`setjoin-authz`) — shared `authorize` chain; [contract](crates/authz/DOX.md#shared-authorize-chain-moved-verbatim-from-server-rustagentsmd-385).
   - `crates/contracts` (`setjoin-contracts`) — typed command/authority
@@ -1663,7 +1646,7 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
   - `crates/db` (`setjoin-db`) — pure transaction-lifecycle model
     (`recover(CommitObservation)`). No database driver is linked here.
   - `crates/domains/blobs` (`setjoin-blobs`, #265) — F16 qualified adapters and cleanup worker; read [DOX.md](crates/domains/blobs/DOX.md).
-  - `crates/domains/jmap` (`setjoin-jmap`, #214/#316) — F18 mail and mailbox methods on `setjoin-pg`; [contract](crates/domains/jmap/DOX.md).
+  - `crates/domains/jmap` (`setjoin-jmap`, #214/#316) — F18 mail and mailbox methods including Inbox returns and reply submission on `setjoin-pg`; [contract](crates/domains/jmap/DOX.md).
   - `crates/domains/static` (`setjoin-static`, #271) — F20/F22 public surface and Assist; read [DOX.md](crates/domains/static/DOX.md).
   - `crates/domains/recording` (`setjoin-recording`) — recording publication
     adapter over injected trusted stores; see its [DOX.md](crates/domains/recording/DOX.md).
@@ -1679,7 +1662,7 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
 
 ### Domain, binary, and foundation crate ownership index
 
-- `bins/mailctl` — operator CLI, backups and process oracles: [contract](bins/mailctl/DOX.md) (#352–#355).
+- `bins/mailctl` — operator CLI, backups, migration rehearsals and process oracles: [contract](bins/mailctl/DOX.md) (#352–#355).
 - `crates/push` (`setjoin-push`) — shared push transports; [contract](crates/push/DOX.md) (#354).
 - `crates/schema` (`setjoin-schema`) — embedded canonical SQL catalog; [contract](crates/schema/DOX.md) (#354).
 - `crates/backup` (`setjoin-backup`) — backup formats and transports; [contract](crates/backup/DOX.md) (#355).
@@ -1706,19 +1689,19 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
 - Go list handlers that ignore Rows.Err: see the [iterated-read contract](crates/pg/DOX.md#frozen-go-row-iteration-reads-273).
 - `crates/config-secret` — EK01 codec; [DOX](crates/config-secret/DOX.md).
 - `crates/protocols/ldap` (`setjoin-ldap`, #342) — inbound GAL listener; [contract](crates/protocols/ldap/DOX.md).
-- `crates/protocols/imap` (`setjoin-imap`, #343–#345) — IMAP listener (all commands, shared threat admission #202); [contract](crates/protocols/imap/DOX.md).
+- `crates/protocols/imap` (`setjoin-imap`, #343–#345) — IMAP listener (all commands, Inbox MOVE attribution, shared threat admission #202); [contract](crates/protocols/imap/DOX.md).
 - `crates/domains/compliance` (`setjoin-compliance`, #289) — F04 eDiscovery, retention/audit and slice ownership; [contract](crates/domains/compliance/DOX.md).
 - `crates/domains/mail-security` (`setjoin-mail-security`, #320) — F06 Mail security: nine-slice map, quarantine; [contract](crates/domains/mail-security/DOX.md), per-slice detail in `slices/*.md`.
 - `crates/domains/platform` (`setjoin-platform`, #299) — F08 Platform: seven-slice map, system and features; [contract](crates/domains/platform/DOX.md).
 - `crates/domains/user-settings` (`setjoin-user-settings`, #306) — F19 User mail settings and profile: four-slice map (all ON); [contract](crates/domains/user-settings/DOX.md).
 - `crates/domains/conditional-access` (`setjoin-conditional-access`, #313) — F03 Conditional access: two-slice map, policy model, policies; [contract](crates/domains/conditional-access/DOX.md).
 - `crates/protocols/federation` (`setjoin-federation`, #346) — native socket-activated peer protocol and residue reaper; [contract](crates/protocols/federation/DOX.md).
-- `crates/domains/rules` (`setjoin-rules`, #329) — F09 EdgeContract rule and template routes, scoped reducers, atomic audit/state and retroactive sweep admission and polling. [Contract](crates/domains/rules/DOX.md).
+- `crates/domains/rules` (`setjoin-rules`, #329) — F09 EdgeContract rule and template routes, scoped reducers, atomic audit/state, rule rescue and retroactive sweep admission and polling. [Contract](crates/domains/rules/DOX.md).
 - `crates/protocols/smtp` (`setjoin-smtp`, #348–#351) — native listener, enabled inbound security, mail authentication and outbound delivery; [contract](crates/protocols/smtp/DOX.md).
 - `crates/mime` (`setjoin-mime`, #348) — shared Go-compatible MIME byte parser; [contract](crates/mime/DOX.md).
 - Typed worker error projection: [PG contract](crates/pg/DOX.md#typed-worker-query-failures-348).
 - `bins/auth` (`setjoin-auth`, #112) — standalone identity HTTP process with fail-closed native HTTP IP-rule admission; [contract](bins/auth/DOX.md).
-- `bins/setjoind` (#543) — unified binary (`--subsystems`), `AuthAuthority`, `ListenHub`, strict schema refusal; [contract](bins/setjoind/DOX.md).
+- `bins/setjoind` (#543) — unified binary (`--subsystems`), `AuthAuthority`, `ListenHub`, strict schema refusal and rule rescue integration tests; [contract](bins/setjoind/DOX.md).
 - `crates/domains/identity` (`setjoin-identity`, #112) — F21 login/session/token, MFA and connector slices; [contract](crates/domains/identity/DOX.md).
 - Authentication-time user transactions: [pg contract](crates/pg/DOX.md#authentication-time-user-transactions-112).
 - `crates/tls` (`setjoin-tls`, #413, #559, #560) — slim pure-`rustls` TLS transport, atomic PEM hot-reloading (`ReloadingPem`), and optional HTTP mTLS `PeerCertificate`; [contract](crates/tls/DOX.md).
@@ -1730,7 +1713,7 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
 - `bins/updater` (`setjoin-updater`, #358–#359) — privileged updater/recovery process; [contract](bins/updater/DOX.md), [security divergences](bins/updater/SECURITY.md).
 - `crates/threat` (`setjoin-threat`, #202) — shared auth runtime, protocol admission and fallible HTTP IP-rule lookup; [contract](crates/threat/DOX.md).
 - `crates/http-wire` (`setjoin-http-wire`, #681) — shared HTTP response framing, Problem bodies, Go JSON encoding and bounded request decoding, query handling and HTML escaping. [Contract](crates/http-wire/DOX.md).
-- `crates/boot` (`setjoin-boot`, #415) — pre-listener startup checks; [contract](crates/boot/DOX.md).
+  - `crates/boot` (`setjoin-boot`, #415/#681) — host configuration, private auth paths, pre-listener checks and notification drain. See the [boot contract](crates/boot/DOX.md).
 - Shared mailbox mail-read grants (#419): [authz contract](crates/authz/DOX.md#mailbox-mail-read-grants-419).
 - Mailserver-local F21 self-service (#494): [identity contract](crates/domains/identity/SELF_SERVICE.md).
 - Shared Go UUID identifiers (#455): [contracts](crates/contracts/DOX.md#go-uuid-identifiers-455).
@@ -1741,4 +1724,4 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
 - `SyncWakeupHub` (`bins/gateway/src/jmap/sync_hub.rs`, #552), `chat_changes` (`#553`), IMAP CONDSTORE/QRESYNC (`#554`): [gateway DOX](bins/gateway/DOX.md), [IMAP DOX](crates/protocols/imap/DOX.md).
 - `crates/search` (`setjoin-search`, #556/#557/#558) — foundation two-tier search, pure-MIT `tantivy` + extraction/indexing + PG re-auth/eDiscovery/purge compaction/HA RPC; [contract](crates/search/DOX.md).
 - `crates/edge-contract` (`setjoin-edge-contract`, #561) — native gateway/auth route and middleware registrations plus edge-only plain `serde` DTOs generated from `contracts/edge/openapi/edge.v1.yaml` (zero OpenAPI proc-macros; `scripts/guards/check-openapi-proc-macro-ban.sh` + `scripts/guards/check-edge-contract-drift.sh`); [contract](crates/edge-contract/DOX.md).
-- `crates/domains/agent` (`setjoin-agent`, #719) — Agent Access Door (`ProtocolSurface::Agent`, `/mcp` JSON-RPC/SSE, step-up `AgentGrant` lifecycle, metadata-only `agent_audit_log`); [contract](crates/domains/agent/DOX.md).
+- `crates/domains/agent` (`setjoin-agent`, #719) — Agent Access Door (`ProtocolSurface::Agent`, `/mcp` JSON-RPC/SSE, step-up `AgentGrant` lifecycle, [reply draft confirmation](crates/domains/agent/DOX.md#reply-drafts), metadata-only `agent_audit_log`).

@@ -124,7 +124,7 @@ impl EdgeLimit {
                 let slug = path.split('/').nth(3).unwrap_or_default();
                 let mut key = ip.to_string().into_bytes();
                 key.push(b'|');
-                key.extend(crate::inventory::unescape(slug));
+                key.extend(crate::routes::unescape(slug));
                 self.meet_write.allow_key(&key, now)
             }
             Some(RouteLimit::Setup) => self.setup.allow(ip, now),
@@ -163,7 +163,7 @@ fn scim_route(method: &hyper::Method, path: &str) -> bool {
         group.family == 2
             && pattern.starts_with("/scim/")
             && method_score(registered, method.as_str()).is_some()
-            && crate::inventory::path_score(pattern, path).is_some()
+            && crate::routes::path_score(pattern, path).is_some()
     })
 }
 
@@ -194,7 +194,7 @@ fn route_bucket(method: &hyper::Method, path: &str) -> Option<RouteLimit> {
     // isPinnedPath in Go reads URL.Path (decoded), while ServeMux matches
     // escaped segments. Decode only for the root pin check; select must keep
     // segment boundaries so an escaped slash cannot create a different route.
-    let decoded = crate::inventory::unescape(path);
+    let decoded = crate::routes::unescape(path);
     if pinned.into_iter().any(|prefix| {
         decoded == prefix.as_bytes()
             || decoded

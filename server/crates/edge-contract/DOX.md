@@ -6,6 +6,10 @@ Edge-only plain `serde` DTOs generated from `contracts/edge/openapi/edge.v1.yaml
 
 ## Local contracts
 
+- `route_catalog.rs` groups native registrations by listener, router, mount, target and middleware. Add each method and pattern there, including operations outside OpenAPI. `routes::match_route` resolves the public listener. Direct auth replays use the same resolver with only their own registrations. The public gateway owns shared probes and discovery. Auth's direct reload operation stays private.
+- Split URI segments before decoding percent escapes. A literal `/api/` mounts the API. Dual registrations also accept the root spelling. Concrete operations outrank their structural fallback. Explicit HEAD outranks implicit GET handling, followed by wildcard methods.
+- `match_mux` and `allow_header` use the same router selection. The gateway checks app authentication and entitlement before resolving inner Chat, Drive or Meet errors. Allow values are sorted, include HEAD for GET and omit wildcard methods. A wildcard or an unknown path yields no Allow header.
+- Gateway conformance tests compare the native registrations with the archived listener and middleware fixtures and require a concrete owner for each generated operation. The standalone and unified servers refuse a nonempty `GATEWAY_ROUTE_INVENTORY`.
 - `#![forbid(unsafe_code)]`.
 - Generated DTOs use plain `serde::Serialize` / `serde::Deserialize`. The crate has **zero** OpenAPI proc-macro crates (`utoipa`, `aide`, `poem-openapi`, `schemars`, etc.), enforced by `scripts/guards/check-openapi-proc-macro-ban.sh`.
 - Zero database, SQL, I/O, or credential dependencies; never imports any `crates/domains/*` or `crates/pg` crate.
@@ -18,6 +22,8 @@ Edge-only plain `serde` DTOs generated from `contracts/edge/openapi/edge.v1.yaml
 ## Verification
 
 - `cargo test --locked -p setjoin-edge-contract`
+- `cargo test --locked -p setjoin-gateway --lib inventory::`
 - `bash scripts/guards/check-edge-contract-drift.sh`
+- `bash scripts/guards/check-edge-contract-ratchet.sh`
 - `bash scripts/guards/check-openapi-proc-macro-ban.sh`
 - `python3 scripts/guards/check-rust-family-isolation.py`

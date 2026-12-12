@@ -1223,7 +1223,6 @@ mod tests {
                 client_ip: "127.0.0.1".parse().unwrap(),
                 proto: "https",
             },
-            upstream: crate::Upstream::disabled(),
         };
         let empty = || http_body_util::Empty::<bytes::Bytes>::new().map_err(|n| match n {}).boxed();
 

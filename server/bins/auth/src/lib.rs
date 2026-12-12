@@ -896,8 +896,8 @@ impl AuthServer {
             {
                 Some("POST")
             }
-            "/auth/scim/disable" | "/auth/agent/token" | "/admin/reload"
-                if !self.config.internal_api_key.is_empty() =>
+            _ if !self.config.internal_api_key.is_empty()
+                && setjoin_boot::INTERNAL_ONLY_AUTH_PATHS.contains(&path) =>
             {
                 Some("POST")
             }
@@ -1105,10 +1105,7 @@ impl AuthServer {
             return reply;
         }
         if self.config.internal_api_key.is_empty()
-            && matches!(
-                req.uri().path(),
-                "/admin/reload" | "/auth/scim/disable" | "/auth/agent/token"
-            )
+            && setjoin_boot::INTERNAL_ONLY_AUTH_PATHS.contains(&req.uri().path())
         {
             return Self::mux_reply(&req, None);
         }

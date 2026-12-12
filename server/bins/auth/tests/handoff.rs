@@ -124,6 +124,7 @@ async fn check_unmatched_handoff() -> Result<(), Error> {
                 None,
                 "404 page not found\n",
             ),
+            ("GET", "/auth/agent/token", 404, None, "404 page not found\n"),
             ("HEAD", "/admin/reload", 404, None, ""),
             (
                 "POST",
@@ -207,27 +208,42 @@ async fn check_unmatched_handoff() -> Result<(), Error> {
             .await?
             .with_threat_gate(&db.dsn)
             .await?;
-        let scim_wrong_method = internal_server
-            .handle(
-                Request::get("/auth/scim/disable")
-                    .header("host", "auth.idlogin1.test")
-                    .body(body(""))?,
-            )
-            .await;
-        assert!(
-            seen.try_recv().is_err(),
-            "GET /auth/scim/disable with internal key must not forward to Go"
-        );
-        assert_eq!(scim_wrong_method.status().as_u16(), 405);
-        assert_eq!(
-            scim_wrong_method
-                .headers()
-                .get("allow")
-                .and_then(|v| v.to_str().ok()),
-            Some("POST")
-        );
-        let scim_body = scim_wrong_method.into_body().collect().await?.to_bytes();
-        assert_eq!(&scim_body[..], b"Method Not Allowed\n");
+        for path in ["/auth/scim/disable", "/auth/agent/token", "/admin/reload"] {
+            let reply = internal_server
+                .handle(
+                    Request::get(path)
+                        .header("host", "auth.idlogin1.test")
+                        .body(body(""))?,
+                )
+                .await;
+            assert!(seen.try_recv().is_err(), "GET {path} must stay local");
+            assert_eq!(reply.status().as_u16(), 405, "{path}");
+            assert_eq!(
+                reply.headers().get("allow").and_then(|v| v.to_str().ok()),
+                Some("POST"),
+                "{path}"
+            );
+            let returned = reply.into_body().collect().await?.to_bytes();
+            assert_eq!(&returned[..], b"Method Not Allowed\n", "{path}");
+        }
+        // The dedicated listener checks its configured gate before validating
+        // the request. An empty document cannot issue anything.
+        for (authorization, expected) in [
+            ("Bearer unrelated-fixture", 401),
+            ("Bearer handoff-internal-key", 400),
+        ] {
+            let reply = internal_server
+                .handle(
+                    Request::post("/auth/agent/token")
+                        .header("host", "auth.idlogin1.test")
+                        .header("authorization", authorization)
+                        .header("content-type", "application/json")
+                        .body(body("{}"))?,
+                )
+                .await;
+            assert_eq!(reply.status().as_u16(), expected);
+            assert!(seen.try_recv().is_err());
+        }
         drop(internal_server);
         Ok::<_, Error>(())
     }

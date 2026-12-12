@@ -199,6 +199,12 @@ filters `before`/`after`/`undoStatus`/`emailIds`/`identityIds`/`threadIds` and
 computes `total` over all matching rows before pagination). `cancel` calls
 `message_cancel` with the authenticated mailbox; `set` merges top-level
 `onSuccessUpdateEmail` patches onto matching creation entries and calls
+`jmap_email_submission_set` with the authenticated actor. Email/set preserves
+a local parent id and received timestamp on a reply draft. The owner reply
+counts at submission or deferred release. Approval preserves the original
+parent even when the source draft is later removed. MailboxIds map and patch updates
+and explicit recovery only count a persisted Inbox return. See the
+[rescue contract](../../../../sql/DOX.md#rule-attribution-and-rescue).
 
 Identity/get and Identity/changes are JMAP2 (#316, #261) submission-capability reads,
 not EmailSubmission (#317). Both validate `accountId` (personal gate) and argument

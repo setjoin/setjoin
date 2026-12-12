@@ -62,6 +62,35 @@ Fixture-only `BOOT_DECRYPT` observations open selected known
 secrets after boot; no production path reads these probe flags. Random file
 keys and timestamps are normalized; the secret fixture is restored per case.
 
+## Host configuration
+
+`HostConfig` owns the compiled defaults, optional `SETJOIN_CONFIG` YAML,
+ordered environment overrides and subsystem validation. Gateway exposes the
+same type as `configuration::Settings`. Only explicit settings and their
+documented aliases flow into the startup environment. The host installs
+these before creating the async runtime. Gateway reload validates a fresh
+snapshot without modifying the environment.
+
+Auth retains its own listener, signing and threat settings. It uses explicit
+inputs so an omitted `LISTEN_ADDR` cannot inherit the gateway bind address.
+Direct auth requires TLS off loopback. A co-located auth subsystem uses the
+HTTP listener. Nodes serving without auth need no private signing keys.
+Runtime database pools require separate app and worker credentials.
+
+## Private auth paths
+
+`AuthPath::classify` receives the URI path without its query. It decodes
+percent escapes, processes dot segments, collapses slashes and checks the
+optional API mount and reserved names case-insensitively. Only the original
+URI is dispatched. The public gateway and in-process authority deny
+SCIM disable, agent token minting and auth reload before forwarding.
+Malformed paths cannot reach the auth transport.
+
+Direct auth retains its exact registrations and internal-key check. On
+the gateway, `POST /admin/reload` redirects with status 308 to the privileged
+`/api/admin/reload` operation and preserves the query. See the
+[gateway contract](../../bins/gateway/DOX.md#gateway-configuration-414).
+
 ## Notification intent drain
 
 `notify_drain::NotifyIntentDrain` deletes up to 500 ordered intent rows and emits each channel/payload pair once, in first-seen order, in the same worker-role transaction. Locked rows remain available to another pass. Both schedules immediately redrain a full batch and skip missed ticks.

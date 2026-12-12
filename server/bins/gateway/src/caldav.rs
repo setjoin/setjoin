@@ -69,7 +69,7 @@ impl<K: KeySource + 'static> Intercept for CalDavRoute<K> {
         true
     }
     fn matches(&self, r: &Request<Body>) -> bool {
-        crate::guests_input::go_utf8(&crate::inventory::unescape(r.uri().path()))
+        crate::guests_input::go_utf8(&crate::routes::unescape(r.uri().path()))
             .starts_with("/caldav/")
     }
     fn admits_member(&self, headers: hyper::HeaderMap, scheme: &'static str) -> BoxFuture<bool> {
@@ -378,7 +378,7 @@ async fn calendar_props(
     })
 }
 fn stripped_path(r: &Request<Body>) -> String {
-    let decoded = crate::guests_input::go_utf8(&crate::inventory::unescape(r.uri().path()));
+    let decoded = crate::guests_input::go_utf8(&crate::routes::unescape(r.uri().path()));
     decoded
         .strip_prefix("/caldav")
         .unwrap_or(&decoded)

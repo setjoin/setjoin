@@ -171,12 +171,26 @@ BEGIN
   v_body_text := CASE WHEN p_draft ? 'bodyText'
                       THEN COALESCE(p_draft->>'bodyText', '')
                       ELSE COALESCE(v_msg.body_text, '') END;
-  v_in_reply_to := CASE WHEN p_draft ? 'inReplyTo'
-                        THEN NULLIF(btrim(COALESCE(p_draft->>'inReplyTo', '')), '')
-                        ELSE v_msg.in_reply_to END;
   v_references := CASE WHEN p_draft ? 'references'
                        THEN NULLIF(btrim(COALESCE(p_draft->>'references', '')), '')
                        ELSE v_msg.references_hdr END;
+  -- Omission preserves the exact local key, even when the Message-ID has
+  -- duplicates. Explicit edits use the same mailbox resolver as Email/set
+  -- creation. A clear or unresolved reference must drop the old key too.
+  IF p_draft ? 'inReplyTo' THEN
+    SELECT parent.id, parent.received_at, parent.message_id, parent.thread_id
+      INTO v_msg.reply_parent_id, v_msg.reply_parent_received_at, v_in_reply_to, v_thread_id
+      FROM public.resolve_reply_parent(p_mailbox_id, p_draft->'inReplyTo') parent
+     WHERE parent.id <> v_msg.id;
+    IF NOT (p_draft ? 'references') AND v_in_reply_to IS DISTINCT FROM v_msg.in_reply_to THEN
+      v_references := NULL;
+    END IF;
+    v_thread_id := COALESCE(v_thread_id,
+      public.compute_thread_id(v_msg.message_id, NULL, v_references, p_mailbox_id));
+  ELSE
+    v_in_reply_to := v_msg.in_reply_to;
+    v_thread_id := v_msg.thread_id;
+  END IF;
 
   v_raw_msg := 'Message-ID: ' || v_msg.message_id || E'\r\n';
   IF v_msg.from_name IS NOT NULL AND v_msg.from_name <> '' THEN
@@ -186,6 +200,9 @@ BEGIN
     v_raw_msg := v_raw_msg || 'From: ' || public.email_header_value(v_msg.from_addr) || E'\r\n';
   END IF;
 
+  IF v_in_reply_to IS NOT NULL THEN
+    v_raw_msg := v_raw_msg || 'In-Reply-To: ' || public.email_header_value(v_in_reply_to) || E'\r\n';
+  END IF;
   v_raw_msg := v_raw_msg || 'To: ' || public.email_header_value(COALESCE((
     SELECT string_agg(
       COALESCE(NULLIF(r->>'name', ''), r->>'email') || ' <' || (r->>'email') || '>',
@@ -234,6 +251,9 @@ BEGIN
          body_text      = v_body_text,
          body_html      = NULL,
          in_reply_to    = v_in_reply_to,
+         reply_parent_id = v_msg.reply_parent_id,
+         reply_parent_received_at = v_msg.reply_parent_received_at,
+         thread_id      = v_thread_id,
          references_hdr = v_references,
          raw_ref        = v_raw_msg,
          size_bytes     = v_new_size
@@ -263,7 +283,7 @@ BEGIN
     'status', 'ok',
     'created', FALSE,
     'draftId', v_msg.id::text,
-    'threadId', v_msg.thread_id,
+    'threadId', v_thread_id,
     'mailboxId', p_mailbox_id,
     'subject', v_subject,
     'state', v_new_state::text

@@ -793,7 +793,7 @@ fn parse<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, Error> {
 }
 
 fn decoded(path: &str) -> String {
-    String::from_utf8_lossy(&crate::inventory::unescape(path)).into_owned()
+    String::from_utf8_lossy(&crate::routes::unescape(path)).into_owned()
 }
 
 fn typed(

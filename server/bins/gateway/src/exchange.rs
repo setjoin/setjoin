@@ -39,7 +39,7 @@ fn action(method: &Method, path: &str) -> Option<Action> {
         return Some(Action::CreateProject);
     }
     if *method == Method::POST
-        && crate::inventory::path_score(
+        && crate::routes::path_score(
             "/api/admin/exchange-replacement/projects/{projectId}/runs",
             path,
         )
@@ -48,7 +48,7 @@ fn action(method: &Method, path: &str) -> Option<Action> {
         return Some(Action::CreateRun);
     }
     if *method == Method::POST
-        && crate::inventory::path_score(
+        && crate::routes::path_score(
             "/api/admin/exchange-replacement/runs/{runId}/transition",
             path,
         )
@@ -57,7 +57,7 @@ fn action(method: &Method, path: &str) -> Option<Action> {
         return Some(Action::Transition);
     }
     if *method == Method::POST
-        && crate::inventory::path_score(
+        && crate::routes::path_score(
             "/api/admin/exchange-replacement/runs/{runId}/attestations",
             path,
         )
@@ -66,7 +66,7 @@ fn action(method: &Method, path: &str) -> Option<Action> {
         return Some(Action::Attestation);
     }
     if *method == Method::POST
-        && crate::inventory::path_score(
+        && crate::routes::path_score(
             "/api/admin/exchange-replacement/runs/{runId}/decisions",
             path,
         )
@@ -75,7 +75,7 @@ fn action(method: &Method, path: &str) -> Option<Action> {
         return Some(Action::Decision);
     }
     if *method == Method::POST
-        && crate::inventory::path_score(
+        && crate::routes::path_score(
             "/api/admin/exchange-replacement/runs/{runId}/claims/resolve",
             path,
         )
@@ -84,7 +84,7 @@ fn action(method: &Method, path: &str) -> Option<Action> {
         return Some(Action::Resolve);
     }
     if *method == Method::POST
-        && crate::inventory::path_score(
+        && crate::routes::path_score(
             "/api/admin/exchange-replacement/projects/{projectId}/deletions",
             path,
         )
@@ -93,7 +93,7 @@ fn action(method: &Method, path: &str) -> Option<Action> {
         return Some(Action::Delete);
     }
     if *method == Method::POST
-        && crate::inventory::path_score(
+        && crate::routes::path_score(
             "/api/admin/exchange-replacement/runs/{runId}/publications",
             path,
         )
@@ -102,7 +102,7 @@ fn action(method: &Method, path: &str) -> Option<Action> {
         return Some(Action::Publish);
     }
     if *method == Method::PUT
-        && crate::inventory::path_score("/api/admin/exchange-replacement/runs/{runId}/bundle", path)
+        && crate::routes::path_score("/api/admin/exchange-replacement/runs/{runId}/bundle", path)
             .is_some()
     {
         return Some(Action::Bundle);
@@ -123,7 +123,7 @@ fn action(method: &Method, path: &str) -> Option<Action> {
         ),
     ]
     .into_iter()
-    .find(|(pattern, _)| crate::inventory::path_score(pattern, path).is_some())
+    .find(|(pattern, _)| crate::routes::path_score(pattern, path).is_some())
     .map(|(_, action)| action)
 }
 impl<K: KeySource + 'static> Intercept for ExchangeRoute<K> {
@@ -225,7 +225,7 @@ impl<K: KeySource + 'static> Intercept for ExchangeRoute<K> {
                 .await;
                 return crate::mailboxes::bare(400, "reason_required", &c, &id);
             }
-            let path = crate::guests_input::go_utf8(&crate::inventory::unescape(
+            let path = crate::guests_input::go_utf8(&crate::routes::unescape(
                 r.uri()
                     .path()
                     .strip_prefix("/api")
@@ -701,7 +701,7 @@ async fn bundle(
 ) -> Response<Body> {
     use http_body_util::BodyExt;
     use setjoin_mailboxes::{exchange as db, exchange_artifact as crypto};
-    let path = crate::guests_input::go_utf8(&crate::inventory::unescape(
+    let path = crate::guests_input::go_utf8(&crate::routes::unescape(
         r.uri()
             .path()
             .strip_prefix("/api")
@@ -886,7 +886,7 @@ async fn publish(
     id: &str,
 ) -> Response<Body> {
     use setjoin_mailboxes::{exchange as db, exchange_artifact as crypto};
-    let path = crate::guests_input::go_utf8(&crate::inventory::unescape(
+    let path = crate::guests_input::go_utf8(&crate::routes::unescape(
         r.uri()
             .path()
             .strip_prefix("/api")

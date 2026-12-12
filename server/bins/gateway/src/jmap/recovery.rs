@@ -556,7 +556,7 @@ impl<K: KeySource> JmapCommands<K> {
         };
         let parts = rest
             .split('/')
-            .map(|s| String::from_utf8_lossy(&crate::inventory::unescape(s)).into_owned())
+            .map(|s| String::from_utf8_lossy(&crate::routes::unescape(s)).into_owned())
             .collect::<Vec<_>>();
         let account = parts
             .first()

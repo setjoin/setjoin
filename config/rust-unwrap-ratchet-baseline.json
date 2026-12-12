@@ -156,11 +156,6 @@
       "expect": 1,
       "panic": 0
     },
-    "server/bins/gateway/src/configuration/mod.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
     "server/bins/gateway/src/configuration/runtime.rs": {
       "unwrap": 0,
       "expect": 4,

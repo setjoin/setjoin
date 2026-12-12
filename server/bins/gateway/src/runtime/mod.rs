@@ -98,7 +98,7 @@ pub fn run_legacy_cli() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let sd_notify = SdNotify::from_env_and_scrub();
-    if let Some(error) = crate::inventory::override_error_from_env() {
+    if let Some(error) = crate::routes::override_error_from_env() {
         eprintln!("setjoin-gateway: {error}");
         return ExitCode::FAILURE;
     }
@@ -262,7 +262,7 @@ pub async fn run_with_options(
     if let Some(err) = crate::acme::retirement_error_from_env() {
         return Err(err);
     }
-    if let Some(err) = crate::inventory::override_error_from_env() {
+    if let Some(err) = crate::routes::override_error_from_env() {
         return Err(err.into());
     }
     let mut reload_signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())

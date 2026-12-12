@@ -255,8 +255,8 @@ pub(crate) fn action(method: &Method, path: &str) -> Option<Action> {
     ];
     table
         .iter()
-        .filter(|(ok, pattern, _)| *ok && crate::inventory::path_score(pattern, path).is_some())
-        .max_by_key(|(_, pattern, _)| crate::inventory::path_score(pattern, path))
+        .filter(|(ok, pattern, _)| *ok && crate::routes::path_score(pattern, path).is_some())
+        .max_by_key(|(_, pattern, _)| crate::routes::path_score(pattern, path))
         .map(|(_, _, action)| *action)
 }
 
@@ -273,7 +273,7 @@ fn is_domain(what: Action) -> bool {
 
 /// Go sees the `/api`-stripped request path, decoded.
 fn segment_path(path: &str) -> String {
-    crate::guests_input::go_utf8(&crate::inventory::unescape(
+    crate::guests_input::go_utf8(&crate::routes::unescape(
         path.strip_prefix("/api").unwrap_or(path),
     ))
 }
@@ -282,9 +282,9 @@ fn segment_path(path: &str) -> String {
 /// both spellings match (escaped segments as `ServeMux` does; the mount only with its literal
 /// spelling, as `StripPrefix` requires).
 pub(crate) fn pinned_score(pattern: &str, path: &str) -> bool {
-    crate::inventory::path_score(pattern, path).is_some()
+    crate::routes::path_score(pattern, path).is_some()
         || path.strip_prefix("/api").is_some_and(|rest| {
-            rest.starts_with('/') && crate::inventory::path_score(pattern, rest).is_some()
+            rest.starts_with('/') && crate::routes::path_score(pattern, rest).is_some()
         })
 }
 
@@ -365,7 +365,7 @@ fn gate(what: Action) -> &'static [&'static str] {
 
 /// Go's `r.PathValue` at `index` of the full path, as `strconv.ParseInt(.., 10, 64)`.
 pub(crate) fn path_id(path: &str, index: usize) -> Option<i64> {
-    let text = crate::guests_input::go_utf8(&crate::inventory::unescape(
+    let text = crate::guests_input::go_utf8(&crate::routes::unescape(
         path.split('/').nth(index).unwrap_or(""),
     ));
     let digits = text.strip_prefix(['+', '-']).unwrap_or(&text);
@@ -717,16 +717,16 @@ pub(crate) async fn json_body<T: serde::de::DeserializeOwned>(
 #[cfg(test)]
 mod setup_status_tests {
     use super::*;
-    use crate::inventory::{Inventory, Target, BUNDLED};
+    use setjoin_edge_contract::routes::Target;
 
     #[test]
     fn both_spellings_are_native_and_public() {
-        let inventory = Inventory::parse(BUNDLED).expect("bundled inventory");
+        let table = crate::RouteTable::default();
         for path in ["/setup/status", "/api/setup/status", "/s%65tup/status"] {
             for method in [Method::GET, Method::HEAD] {
-                let route = inventory.find(&method, path).expect("route");
+                let route = table.match_edge(&method, path).expect("route");
                 assert_eq!(
-                    (route.path.as_str(), route.target),
+                    (route.path, route.target),
                     ("/setup/status", Target::LocalRust),
                     "{method} {path}"
                 );

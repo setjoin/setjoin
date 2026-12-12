@@ -62,7 +62,7 @@ pub async fn run_case(kind: &str) -> Result<(), BoxError> {
    rows=owner.query("SELECT id,to_jsonb(m)::text FROM messages m WHERE mailbox_id=$1 AND raw_ref=$2",&[&b.mailbox,&raw_ref]).await?;
    if !rows.is_empty()||(skipped&&attempt>=5){break}tokio::time::sleep(std::time::Duration::from_millis(50)).await;
   }
-  let mut messages=vec![];for row in rows{let mut message:Value=serde_json::from_str(&row.get::<_,String>(1))?;let msg=row.get::<_,i64>(0);
+  let mut messages=vec![];for row in rows{let mut message:Value=super::legacy_message_row(&row.get::<_,String>(1))?;let msg=row.get::<_,i64>(0);
    if message["imap_modseq"]!=expected_modseq{return Err("notification modseq did not advance once".into())} message["imap_modseq"]=json!("<modseq>");
    let message_id=message["message_id"].as_str().ok_or("message id")?.to_string();if !message_id.starts_with(&format!("approval-{id}-{}-",b.user))||!message_id.ends_with("@setjoin"){return Err("unbound notification message ID".into())}
    let text=message["body_text"].as_str().ok_or("text")?.to_string();let html=message["body_html"].as_str().ok_or("html")?.to_string();if message["size_bytes"]!=((text.len()+html.len())as i64){return Err("incorrect notification size".into())}

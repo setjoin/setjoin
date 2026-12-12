@@ -1,10 +1,8 @@
 //! `setjoin-gateway` — the Rust front door (#220, ARCH-027).
 //!
-//! The reviewed [`inventory`] selects local Rust, Rust auth, Go mail or Go
-//! auth. Local adapters live in [`RouteTable`] and may decline a whole
-//! request to Go. The default-ON front door also serves liveness
-//! (`GET`/`HEAD` [`HEALTH_PATH`]) and Go proxy counters ([`metrics::PATH`]).
-//! Its kill switch bypasses all dispatch to Go mailserver.
+//! [`RouteTable`] resolves the compiled Edge registrations before selecting
+//! local adapters or the Rust auth authority. The front door also owns
+//! liveness ([`HEALTH_PATH`]) and compatibility counters ([`metrics::PATH`]).
 //!
 //! Listeners accept HTTP/1.1 and prior-knowledge h2c, plus native TLS 1.2/1.3
 //! on an owned HTTPS descriptor. ALPN selects h2 or HTTP/1.1. Upgrades and
@@ -66,6 +64,7 @@ pub mod f16;
 pub mod forwarded;
 pub mod http_limits;
 pub mod imap_runtime;
+#[cfg(any(test, feature = "recorded-routes"))]
 pub mod inventory;
 pub mod jmap;
 pub mod mdm_notify;
@@ -107,6 +106,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
+use setjoin_edge_contract::routes::{is_auth_path, match_mux, Scope, Target};
 use tokio::net::TcpListener;
 
 pub use forwarded::{ClientIdentity, TrustedProxies};
@@ -126,7 +126,8 @@ pub const PUBLIC_HEALTHZ_PATH: &str = "/healthz";
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct Config {
-    /// Destination for explicit historical recording adapters.
+    /// Historical configuration accepted for fixture validation only.
+    /// Test adapters own their transports and choose their own destinations.
     #[cfg(any(test, feature = "recorded-routes"))]
     pub upstream: Option<Uri>,
     /// How long the auth upstream may take to send response headers before the client
@@ -135,18 +136,13 @@ pub struct Config {
     pub upstream_header_timeout: Duration,
     /// Peers whose forwarded headers are trusted (default: nobody).
     pub trusted_proxies: TrustedProxies,
-    /// Go's per-IP core budget (`CORE_RATE_LIMIT`), shared by Rust and Go.
-    /// The executable configures it whenever the front door is enabled;
-    /// the kill switch bypasses it. Tests may omit or gate the limiter.
+    /// The per-IP core budget shared by local and delegated requests.
     pub edge_limit: Option<jmap::limit::EdgeLimit>,
 }
 
 struct Shared {
-    #[cfg(any(test, feature = "recorded-routes"))]
-    replay_upstream: Upstream,
     rust_auth_upstream: Option<Upstream>,
     auth_authority: Option<Arc<dyn setjoin_authz::auth_authority::AuthAuthority>>,
-    inventory: Arc<inventory::Inventory>,
     go_proxies: Arc<metrics::GoProxies>,
     upstream_header_timeout: Duration,
     trusted: Arc<std::sync::RwLock<TrustedProxies>>,
@@ -167,18 +163,13 @@ impl Gateway {
     pub fn new(config: Config, routes: RouteTable) -> Result<Self, String> {
         setjoin_tls::install_default_provider();
         #[cfg(any(test, feature = "recorded-routes"))]
-        let replay_upstream = match config.upstream {
-            Some(uri) => Upstream::new(uri)?,
-            None => Upstream::disabled(),
+        if let Some(uri) = &config.upstream {
+            Upstream::validate_base(uri)?;
         }
-        .with_header_timeout(config.upstream_header_timeout);
         Ok(Self {
             shared: Arc::new(Shared {
-                #[cfg(any(test, feature = "recorded-routes"))]
-                replay_upstream,
                 rust_auth_upstream: None,
                 auth_authority: None,
-                inventory: inventory::Inventory::native(),
                 go_proxies: Arc::new(metrics::GoProxies::default()),
                 upstream_header_timeout: config.upstream_header_timeout,
                 trusted: Arc::new(std::sync::RwLock::new(config.trusted_proxies)),
@@ -235,12 +226,15 @@ impl Gateway {
         self
     }
 
-    /// Deprecated no-op: Go authserver forwarding has been retired (#359).
-    pub fn with_auth_upstream(self, _uri: Uri) -> Result<Self, String> {
+    /// Older auth recording fixtures still supply a secondary address.
+    /// Validate its shape without installing a forwarding target.
+    #[cfg(any(test, feature = "recorded-routes"))]
+    pub fn with_auth_upstream(self, uri: Uri) -> Result<Self, String> {
+        Upstream::validate_base(&uri)?;
         Ok(self)
     }
 
-    /// Separate Rust identity process; selected only by ON inventory entries.
+    /// Separate Rust identity process for delegated registrations.
     pub fn with_rust_auth_upstream(mut self, uri: Uri) -> Result<Self, String> {
         let shared = Arc::get_mut(&mut self.shared).expect("new gateway is unshared");
         shared.rust_auth_upstream =
@@ -261,19 +255,17 @@ impl Gateway {
 
     /// Install a legacy registration subset for recording and conformance harnesses.
     #[cfg(any(test, feature = "recorded-routes"))]
-    pub fn with_inventory(self, json: &str) -> Result<Self, String> {
-        Ok(self.with_parsed_inventory(inventory::Inventory::parse(json)?))
-    }
-
-    #[cfg(any(test, feature = "recorded-routes"))]
-    fn with_parsed_inventory(mut self, inventory: inventory::Inventory) -> Self {
+    pub fn with_inventory(mut self, json: &str) -> Result<Self, String> {
+        let recorded = inventory::RecordedRoutes::parse(json)?;
         Arc::get_mut(&mut self.shared)
             .expect("new gateway is unshared")
-            .inventory = Arc::new(inventory);
-        self
+            .routes
+            .recorded = Some(Arc::new(recorded));
+        Ok(self)
     }
 
     /// Deprecated no-op: legacy Go proxy-all kill switch has been retired (#359).
+    #[cfg(any(test, feature = "recorded-routes"))]
     pub fn with_enabled(self, _enabled: bool) -> Self {
         self
     }
@@ -525,20 +517,19 @@ async fn handle(
         return search_facade::handle_internal_search_rpc(shared.search_runtime.as_deref(), req)
             .await;
     }
-    let route = shared.inventory.find(req.method(), req.uri().path());
-    let auth_path = unmatched::is_auth_path(req.uri().path());
+    let route = shared.routes.match_edge(req.method(), req.uri().path());
+    let auth_path = is_auth_path(req.uri().path());
     // Direct authserver recordings retain its per-route CSRF ordering/headers.
     // Gateway traffic, including both auth upstreams, has mailserver's outer CSRF.
-    let auth_listener = shared.inventory.auth_only();
-    let auth_target = route.map_or(auth_path, |r| r.target == inventory::Target::RustAuth);
-    let request_context = |identity| RequestContext {
-        identity,
-        #[cfg(any(test, feature = "recorded-routes"))]
-        upstream: shared.replay_upstream.clone(),
-    };
-    let matched = shared.routes.find(&req);
+    let auth_listener = shared.routes.auth_only();
+    let auth_target = route.map_or(auth_path, |r| r.target == Target::RustAuth);
+    // Inspect the original URI before any mount stripping or SPA redirect.
+    let blocked_auth =
+        !auth_listener && setjoin_boot::AuthPath::blocked_on_gateway(req.uri().path(), auth_target);
+    let request_context = |identity| RequestContext { identity };
+    let matched = shared.routes.adapter(&req, route);
     // Go's net/http request-line unescape runs before CSRF and edge rate limiting.
-    if route.is_some_and(|r| r.target == inventory::Target::LocalRust) && matched.is_some() {
+    if route.is_some_and(|r| r.target == Target::LocalRust) && matched.is_some() {
         if let Some(response) = rtc::bad_escape_check(&req) {
             return response;
         }
@@ -574,15 +565,14 @@ async fn handle(
                 csrf_verified = true;
             }
             // Go's net/http request-line unescape and ServeMux canonicalization precede buildRootDispatch's belt.
-            if route.is_some_and(|r| r.target == inventory::Target::LocalRust) && matched.is_some()
-            {
+            if route.is_some_and(|r| r.target == Target::LocalRust) && matched.is_some() {
                 let ctx = request_context(identity.clone());
                 if let Some(response) = rtc::pre_admission_check(&req, &ctx) {
                     return response;
                 }
             }
             // ServeMux canonicalization precedes buildRootDispatch's belt.
-            if shared.routes.catchall && shared.inventory.root_on() {
+            if !blocked_auth && shared.routes.catchall && shared.routes.has_root() {
                 let ctx = request_context(identity.clone());
                 if let Some(response) = catchall::root_redirect(&req, &ctx) {
                     return response;
@@ -592,22 +582,16 @@ async fn handle(
                 .as_ref()
                 .is_some_and(|h| h.skips_outer_guest_belt(&req));
             let path = req.uri().path();
-            let concrete = route.is_some_and(|r| r.path != "/" && r.path != "/api/");
+            let concrete = route.is_some_and(|r| r.scope != Scope::Root);
             let legacy = !matches!(*req.method(), Method::GET | Method::HEAD)
-                && (shared
-                    .inventory
-                    .go_match(req.method(), path, None)
-                    .is_some()
-                    || shared
-                        .inventory
-                        .go_match(req.method(), &format!("{path}/"), None)
-                        .is_some());
+                && (match_mux(req.method().as_str(), path, None).is_some()
+                    || match_mux(req.method().as_str(), &format!("{path}/"), None).is_some());
             // Auth proxy entries and slash-redirect subtree targets are gated too; ordinary SPA GETs and genuinely unclaimed `/auth/*` fallback paths are not.
             if !skip_outer_guest
                 && (path.starts_with("/api/")
                     || (auth_path
                         && (route.is_some()
-                            || unmatched::slash_redirect(&shared.inventory, &req, identity.proto)
+                            || unmatched::slash_redirect(&shared.routes, &req, identity.proto)
                                 .is_some()))
                     || concrete
                     || legacy)
@@ -645,7 +629,7 @@ async fn handle(
             // as Go does. A disabled registration falls through to the root mux
             // (404 without a website, the SPA with one).
             if limit.scim_disabled(req.method(), req.uri().path())
-                && route.is_some_and(|r| r.target == inventory::Target::LocalRust)
+                && route.is_some_and(|r| r.target == Target::LocalRust)
             {
                 if let Some(fallback) = shared.routes.mux_fallback() {
                     return fallback.handle(req, request_context(identity)).await;
@@ -656,11 +640,11 @@ async fn handle(
             // answer 404. A local adapter may prove membership through its
             // verified precheck; unresolved callers remain with Go.
             if limit.has_route_limit(req.method(), req.uri().path())
-                && !route.is_some_and(|r| r.target == inventory::Target::RustAuth)
+                && !route.is_some_and(|r| r.target == Target::RustAuth)
                 && shared.routes.policy_gate.is_none()
                 && may_carry_guest_token(req.headers())
             {
-                let admitted = if route.is_some_and(|r| r.target == inventory::Target::LocalRust) {
+                let admitted = if route.is_some_and(|r| r.target == Target::LocalRust) {
                     match &matched {
                         Some(adapter) => {
                             adapter
@@ -698,19 +682,20 @@ async fn handle(
         }
         csrf_verified = true;
     }
-    if shared.routes.catchall && shared.inventory.root_on() {
+    if blocked_auth {
+        return proxy::status(StatusCode::NOT_FOUND, "404 page not found\n");
+    }
+    if shared.routes.catchall && shared.routes.has_root() {
         let ctx = request_context(identity.clone());
         if let Some(reply) = catchall::root_redirect(&req, &ctx) {
             return reply;
         }
     }
-    // #357/#378: an `/auth/*` spelling no inventory row claims is answered by frozen
-    // Go's pinned-API root mux (slash redirect, else SPA/404), never by Go auth. This
-    // runs after CSRF, both budgets and admission, exactly as Go's root dispatch does.
-    if route.is_none() && auth_path && shared.inventory.root_on() {
+    // #357/#378: unmatched auth paths get a trailing slash redirect or a
+    // root fallback only after CSRF, budgets and guest admission.
+    if route.is_none() && auth_path && shared.routes.has_root() {
         if let Some(fallback) = shared.routes.mux_fallback() {
-            if let Some(reply) = unmatched::slash_redirect(&shared.inventory, &req, identity.proto)
-            {
+            if let Some(reply) = unmatched::slash_redirect(&shared.routes, &req, identity.proto) {
                 return reply;
             }
             return fallback.handle(req, request_context(identity)).await;
@@ -718,23 +703,17 @@ async fn handle(
     }
     let target = route.map_or(
         if auth_path {
-            inventory::Target::RustAuth
+            Target::RustAuth
         } else {
-            inventory::Target::LocalRust
+            Target::LocalRust
         },
         |r| r.target,
     );
     // Qualified auth routes reach the configured AuthAuthority or setjoin-auth upstream.
     match target {
-        inventory::Target::RustAuth => {
-            if route.is_some_and(|r| {
-                r.target == inventory::Target::RustAuth
-                    && inventory::Inventory::is_pinned_and_mounted(r)
-            }) {
+        Target::RustAuth => {
+            if route.is_some_and(|r| r.target == Target::RustAuth && r.mount.dual()) {
                 strip_api_prefix(&mut req);
-            }
-            if !auth_listener && is_internal_only_auth_path(req.uri().path()) {
-                return proxy::status(StatusCode::NOT_FOUND, "404 page not found\n");
             }
             if let Some(authority) = &shared.auth_authority {
                 let meta = setjoin_authz::auth_authority::AuthRequestMeta {
@@ -757,8 +736,7 @@ async fn handle(
                     }
                     Err(_) => proxy::status(StatusCode::BAD_GATEWAY, "auth authority error\n"),
                 };
-                if !auth_listener && route.is_some_and(inventory::Inventory::is_pinned_and_mounted)
-                {
+                if !auth_listener && route.is_some_and(|r| r.mount.dual()) {
                     jmap::reply::security_headers(response.headers_mut(), identity.proto);
                     response
                         .headers_mut()
@@ -770,9 +748,7 @@ async fn handle(
             return match &shared.rust_auth_upstream {
                 Some(upstream) => {
                     let mut response = upstream.forward(req, &identity).await;
-                    if !auth_listener
-                        && route.is_some_and(inventory::Inventory::is_pinned_and_mounted)
-                    {
+                    if !auth_listener && route.is_some_and(|r| r.mount.dual()) {
                         jmap::reply::security_headers(response.headers_mut(), identity.proto);
                         response
                             .headers_mut()
@@ -787,20 +763,11 @@ async fn handle(
                 ),
             };
         }
-        inventory::Target::LocalRust => {}
+        Target::LocalRust => {}
     }
-    // The wildcard subtree rows (F22 `/` and `/api/`; F12 `/chat/`, F14 `/drive/`, F13
-    // `/meet` and `/meet/`) belong to the catch-all alone: a request only they claim (a bare
-    // SPA path, or a route rolled back to Go whose inventory row keeps its registration
-    // path) must not reach a concrete adapter that merely matches it (#421, #472).
-    let adapter = if route.is_some_and(inventory::Inventory::is_subtree_row) {
-        shared.routes.find_catchall(&req)
-    } else {
-        matched
-    };
-    let check_protected = crate::http_gate::protected(&req)
-        && route.is_some_and(|r| r.path != "/" && r.path != "/api/");
-    match adapter {
+    let check_protected =
+        crate::http_gate::protected(&req) && route.is_some_and(|r| r.scope != Scope::Root);
+    match matched {
         Some(route) => {
             // RequireAuth + 9-stage PolicyGate admission in a single pass.
             let needs_session = route.requires_session(&req);
@@ -855,49 +822,6 @@ fn strip_api_prefix(req: &mut Request<Body>) {
     {
         *req.uri_mut() = stripped;
     }
-}
-
-fn is_internal_only_auth_path(raw: &str) -> bool {
-    let mut decoded = Vec::with_capacity(raw.len());
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = |b: u8| match b {
-                b'0'..=b'9' => Some(b - b'0'),
-                b'a'..=b'f' => Some(b - b'a' + 10),
-                b'A'..=b'F' => Some(b - b'A' + 10),
-                _ => None,
-            };
-            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                decoded.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        decoded.push(bytes[i]);
-        i += 1;
-    }
-    let decoded = String::from_utf8_lossy(&decoded);
-    let mut collapsed = String::with_capacity(decoded.len());
-    let mut prev_slash = false;
-    for ch in decoded.chars() {
-        if ch == '/' {
-            if !prev_slash {
-                collapsed.push('/');
-            }
-            prev_slash = true;
-        } else {
-            collapsed.push(ch);
-            prev_slash = false;
-        }
-    }
-    while collapsed.len() > 1 && collapsed.ends_with('/') {
-        collapsed.pop();
-    }
-    collapsed.eq_ignore_ascii_case("/auth/scim/disable")
-        || collapsed.eq_ignore_ascii_case("/auth/agent/token")
-        || collapsed.eq_ignore_ascii_case("/admin/reload")
 }
 
 fn csrf_denial(req: &Request<Body>, identity: &ClientIdentity) -> Option<Response<Body>> {
@@ -963,7 +887,6 @@ pub mod admin_sod;
 pub mod blob_retention;
 pub mod health_alerts;
 pub mod platform;
-mod switch_observer;
 mod platform_airgap;
 mod platform_deploy;
 mod platform_input;
@@ -974,6 +897,7 @@ pub mod platform_terms;
 pub mod platform_updates;
 mod platform_upgrades;
 pub mod platform_webhooks;
+mod switch_observer;
 pub mod webhook;
 
 pub mod booking_mail;

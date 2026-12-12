@@ -60,7 +60,7 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
         true
     }
     fn matches(&self, r: &Request<Body>) -> bool {
-        crate::guests_input::go_utf8(&crate::inventory::unescape(r.uri().path()))
+        crate::guests_input::go_utf8(&crate::routes::unescape(r.uri().path()))
             .starts_with("/carddav/")
     }
     fn admits_member(&self, headers: hyper::HeaderMap, scheme: &'static str) -> BoxFuture<bool> {
@@ -356,7 +356,7 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
 }
 
 fn path(r: &Request<Body>) -> (String, Vec<String>) {
-    let decoded = crate::guests_input::go_utf8(&crate::inventory::unescape(r.uri().path()));
+    let decoded = crate::guests_input::go_utf8(&crate::routes::unescape(r.uri().path()));
     let raw = decoded.strip_prefix("/carddav").unwrap_or(&decoded);
     let mut parts = vec![];
     for part in raw.split('/') {
@@ -413,7 +413,7 @@ fn body_error(status: u16, r: &Request<Body>, c: &RequestContext, id: String) ->
     if status == 413 {
         p.kind = "https://setjoin.com/errors/too-large";
     }
-    let decoded = crate::guests_input::go_utf8(&crate::inventory::unescape(r.uri().path()));
+    let decoded = crate::guests_input::go_utf8(&crate::routes::unescape(r.uri().path()));
     let instance = decoded.strip_prefix("/carddav").unwrap_or(&decoded);
     p.instance = instance;
     let mut response = reply(
@@ -461,7 +461,7 @@ pub struct Unregistered {
 }
 impl Intercept for Unregistered {
     fn matches(&self, r: &Request<Body>) -> bool {
-        crate::guests_input::go_utf8(&crate::inventory::unescape(r.uri().path()))
+        crate::guests_input::go_utf8(&crate::routes::unescape(r.uri().path()))
             .starts_with("/carddav/")
     }
     fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {

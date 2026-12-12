@@ -9,7 +9,7 @@ pub(super) fn matches(r: &Request<Body>) -> bool {
             "/api/drive/export/{token}",
         ]
         .iter()
-        .any(|p| crate::inventory::path_score(p, r.uri().path()).is_some())
+        .any(|p| crate::routes::path_score(p, r.uri().path()).is_some())
 }
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn serve(
@@ -23,13 +23,13 @@ pub(super) async fn serve(
     id: String,
 ) -> Response<Body> {
     let consuming =
-        crate::inventory::path_score("/api/drive/export/{token}", r.uri().path()).is_some();
+        crate::routes::path_score("/api/drive/export/{token}", r.uri().path()).is_some();
     let Some(store) = store else {
         return problem(503, "storage unavailable", None, &c, id);
     };
     let version = if consuming {
         use sha2::Digest;
-        let token = go_utf8(&crate::inventory::unescape(
+        let token = go_utf8(&crate::routes::unescape(
             r.uri().path().rsplit('/').next().unwrap_or(""),
         ));
         let hash = format!("{:x}", sha2::Sha256::digest(token.as_bytes()));
@@ -48,7 +48,7 @@ pub(super) async fn serve(
             outcome => return super::b::command_response(outcome, 200, path, &c, id),
         }
     } else {
-        let raw = go_utf8(&crate::inventory::unescape(
+        let raw = go_utf8(&crate::routes::unescape(
             r.uri().path().split('/').nth(4).unwrap_or(""),
         ));
         match raw.parse::<i64>() {

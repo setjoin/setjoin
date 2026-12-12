@@ -40,7 +40,7 @@ pub(super) fn target(method: &Method, path: &str) -> Option<(Route, String)> {
     }
     Some((
         route,
-        String::from_utf8_lossy(&crate::inventory::unescape(id)).into_owned(),
+        String::from_utf8_lossy(&crate::routes::unescape(id)).into_owned(),
     ))
 }
 

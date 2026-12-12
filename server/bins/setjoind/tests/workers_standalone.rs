@@ -26,6 +26,25 @@ fn workers_standalone_binds_no_listeners_and_drains_cleanly() {
         let account = setjoin_conformance::fixture::account(&owner, "retro-workers-only")
             .await
             .expect("seed mailbox and messages");
+        // Expiry must run even without traffic in this mailbox. A prior
+        // setjoind test may have already registered a future schedule.
+        owner
+            .execute(
+                "INSERT INTO public.rule_applications
+                (mailbox_id, message_id, received_at, rule_id, applied_at)
+             VALUES ($1, 1, now() - interval '10 days', 1, now() - interval '8 days')",
+                &[&account.mailbox],
+            )
+            .await
+            .expect("seed expired attribution");
+        owner
+            .execute(
+                "UPDATE public.worker_schedules SET next_due_at=clock_timestamp()
+             WHERE task_name='prune-rule-applications'",
+                &[],
+            )
+            .await
+            .expect("make attribution cleanup due");
         let (sweep, estimate) = {
             let row = owner
                 .query_one(
@@ -71,11 +90,14 @@ fn workers_standalone_binds_no_listeners_and_drains_cleanly() {
             loop {
                 poll.tick().await;
                 let row = owner.query_one(
-                    "SELECT status, processed, total_estimate FROM public.rules_retro_sweeps WHERE id=$1::text::uuid",
+                    "SELECT status, processed, total_estimate,
+                        NOT EXISTS (SELECT 1 FROM public.rule_applications
+                                    WHERE mailbox_id=s.mailbox_id AND applied_at <= now()-interval '168 hours')
+                       FROM public.rules_retro_sweeps s WHERE id=$1::text::uuid",
                     &[&sweep],
                 ).await.expect("poll worker-only sweep");
                 let status = row.get::<_, String>(0);
-                if matches!(status.as_str(), "done" | "failed") {
+                if matches!(status.as_str(), "done" | "failed") && row.get::<_, bool>(3) {
                     break (status, row.get::<_, i64>(1), row.get::<_, i64>(2));
                 }
             }
@@ -103,7 +125,7 @@ fn workers_standalone_binds_no_listeners_and_drains_cleanly() {
             .expect("clean worker-only fixture");
     });
     assert_eq!(
-        progress.expect("workers-only node processes the queued sweep without a wakeup"),
+        progress.expect("workers-only node processes the queued sweep and expires idle attribution without a wakeup"),
         ("done".into(), estimate, estimate)
     );
 }

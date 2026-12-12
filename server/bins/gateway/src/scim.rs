@@ -101,15 +101,15 @@ fn action(method: &Method, path: &str) -> Option<Action> {
     ];
     table
         .iter()
-        .filter(|(ok, pattern, _)| *ok && crate::inventory::path_score(pattern, path).is_some())
-        .max_by_key(|(_, pattern, _)| crate::inventory::path_score(pattern, path))
+        .filter(|(ok, pattern, _)| *ok && crate::routes::path_score(pattern, path).is_some())
+        .max_by_key(|(_, pattern, _)| crate::routes::path_score(pattern, path))
         .map(|(_, _, action)| *action)
 }
 
 /// `r.PathValue("id")`: the unescaped fourth segment.
 fn path_id(path: &str) -> String {
     let segment = path.split('/').nth(4).unwrap_or("");
-    crate::guests_input::go_utf8(&crate::inventory::unescape(segment))
+    crate::guests_input::go_utf8(&crate::routes::unescape(segment))
 }
 
 impl<K: KeySource + 'static> Intercept for ScimRoute<K> {

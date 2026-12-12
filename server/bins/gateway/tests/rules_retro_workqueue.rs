@@ -96,7 +96,27 @@ async fn two_workers_fence_chunks_reclaim_and_replay() -> Result<(), BoxError> {
 
         let final_chunk = claim(&one).await?;
         expire_last_attempt(&owner, &final_chunk).await?;
+        let expired_status: String = owner
+            .query_one(
+                EXECUTE,
+                &[&final_chunk.id, &i64::from(final_chunk.claim_generation), &one.ctx().node_id],
+            )
+            .await?
+            .get(0);
+        assert_eq!(expired_status, "lease_lost");
+        assert_eq!(progress(&owner, &sweep).await?, ("processing".into(), 400, 407));
+
+        // Model two snapshots without a wall-clock race. The reclaimer sees
+        // the expired attempt while the executor holds a live, locked lease.
         let running = executor.transaction().await?;
+        let prepared = running
+            .execute(
+                "UPDATE public.work_items SET lease_expires_at = clock_timestamp() + interval '60 seconds'
+                   WHERE id=$1 AND claim_generation=$2 AND locked_by=$3 AND status='leased'",
+                &[&final_chunk.id, &final_chunk.claim_generation, &one.ctx().node_id],
+            )
+            .await?;
+        assert_eq!(prepared, 1);
         running.batch_execute("SET LOCAL ROLE setjoin_worker").await?;
         let status: String = running
             .query_one(
@@ -106,7 +126,8 @@ async fn two_workers_fence_chunks_reclaim_and_replay() -> Result<(), BoxError> {
             .await?
             .get(0);
         assert_eq!(status, "done");
-        two.ctx().work_queue.reclaim_expired(100).await?;
+        let reclaimed = two.ctx().work_queue.reclaim_expired(100).await?;
+        assert_eq!((reclaimed.reclaimed, reclaimed.dead_lettered), (0, 0));
         assert_eq!(progress(&owner, &sweep).await?, ("processing".into(), 400, 407));
         running.commit().await?;
         assert_eq!(progress(&owner, &sweep).await?, ("done".into(), 407, 407));

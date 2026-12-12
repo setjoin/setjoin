@@ -23,6 +23,8 @@ mod edge_contract_conformance;
 mod graceful_shutdown;
 #[path = "listen_hub_multiplex.rs"]
 mod listen_hub_multiplex;
+#[path = "rule_rescue.rs"]
+mod rule_rescue;
 #[path = "schema_refusal.rs"]
 mod schema_refusal;
 #[path = "shims.rs"]
