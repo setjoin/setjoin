@@ -1413,6 +1413,7 @@ The account-slot argument every reducer receives is ALWAYS a **mailbox id** (the
 - [Unsaved transport and DLP policy previews](crates/domains/rules/DOX.md#admin-policy-replay) require live global grants and commit access audit before reading up to 1,000 messages.
 - End-user own-rule CRUD at `/settings/rules*` (`user/user_rules.go`, non-transport, own-mailbox-scoped)
 - **Rule rescue (#767).** Inbound delivery and sweeps record personal rule applications. A qualifying Inbox return or accepted user reply protects the message and sender in replay for the rest of the 168-hour window. See the [SQL contract](../sql/DOX.md#rule-attribution-and-rescue).
+- **Preview a personal rule (#766).** `POST /api/settings/rules/replay` checks the admitted owner's primary mailbox in a read-only transaction. See [preview and protection](crates/domains/rules/DOX.md#personal-rule-preview).
 - **Apply rule retroactively (#834).** `POST /settings/rules/{id}/apply` accepts a `90d`, `1y` or `all` window and returns 202 with a sweep handle. `GET /settings/rules/apply/{actionId}` reports progress and the initial message estimate. The WorkQueue consumer evaluates at most 200 messages per transaction and 5,000 per sweep. Organize-only execution suppresses forwarding rules and send-time actions. The scheduled-action dispatcher handles outstanding pre-V321 sweeps. See the [rules contract](crates/domains/rules/DOX.md).
 
 **DNS wizard**
@@ -1696,7 +1697,7 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
 - `crates/domains/user-settings` (`setjoin-user-settings`, #306) — F19 User mail settings and profile: four-slice map (all ON); [contract](crates/domains/user-settings/DOX.md).
 - `crates/domains/conditional-access` (`setjoin-conditional-access`, #313) — F03 Conditional access: two-slice map, policy model, policies; [contract](crates/domains/conditional-access/DOX.md).
 - `crates/protocols/federation` (`setjoin-federation`, #346) — native socket-activated peer protocol and residue reaper; [contract](crates/protocols/federation/DOX.md).
-- `crates/domains/rules` (`setjoin-rules`, #329) — F09 EdgeContract rule and template routes, scoped reducers, atomic audit/state, rule rescue and retroactive sweep admission and polling. [Contract](crates/domains/rules/DOX.md).
+- `crates/domains/rules` (`setjoin-rules`, #329) — F09 EdgeContract rule and template routes, scoped reducers, atomic audit/state, rule rescue, personal preview and retroactive sweep admission and polling. [Contract](crates/domains/rules/DOX.md).
 - `crates/protocols/smtp` (`setjoin-smtp`, #348–#351) — native listener, enabled inbound security, mail authentication and outbound delivery; [contract](crates/protocols/smtp/DOX.md).
 - `crates/mime` (`setjoin-mime`, #348) — shared Go-compatible MIME byte parser; [contract](crates/mime/DOX.md).
 - Typed worker error projection: [PG contract](crates/pg/DOX.md#typed-worker-query-failures-348).

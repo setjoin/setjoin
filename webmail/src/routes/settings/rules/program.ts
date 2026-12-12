@@ -1,4 +1,4 @@
-import type { RuleConditionGroup, RuleConditionNode, RuleConditionProgram } from '$lib/api/rules';
+import type { RuleConditionGroup, RuleConditionNode, RuleConditionProgram, RuleReplayResult } from '$lib/api/rules';
 
 export function isException(node: RuleConditionNode): boolean {
 	if (!node || typeof node !== 'object' || !('conditions' in node)
@@ -7,6 +7,24 @@ export function isException(node: RuleConditionNode): boolean {
 	const leaf = node.conditions[0];
 	return !!leaf && typeof leaf === 'object' && 'field' in leaf && leaf.field === 'protected'
 		&& leaf.op === 'is_true' && Object.keys(leaf).length === 2;
+}
+
+// Generated types describe the wire format, but a partial response must
+// never present a guessed match count or become part of the saved program.
+export function validPreview(data: RuleReplayResult): boolean {
+	if (!data) return false;
+	const { totalScanned, matchCount, hurtCount, sampleMatches, hurtMatches, suggestedException } = data;
+	const safeHeaders = (rows: RuleReplayResult['sampleMatches'], total: number) =>
+		Array.isArray(rows) && rows.length <= Math.min(total, 25)
+		&& rows.every(row => row && Number.isSafeInteger(row.messageId) && row.messageId > 0
+			&& typeof row.receivedAt === 'string' && typeof row.fromAddr === 'string' && typeof row.subject === 'string')
+		&& new Set(rows.map(row => row.receivedAt + '/' + row.messageId)).size === rows.length;
+	return [totalScanned, matchCount, hurtCount].every(n => Number.isInteger(n) && n >= 0)
+		&& totalScanned <= 1000 && totalScanned >= matchCount && matchCount >= hurtCount
+		&& safeHeaders(sampleMatches, matchCount) && safeHeaders(hurtMatches, hurtCount)
+		&& hurtMatches.every(row => Array.isArray(row.reasons) && row.reasons.length >= 1 && row.reasons.length <= 4
+			&& row.reasons.every(reason => ['replied', 'marked', 'trusted', 'rescued'].includes(reason)))
+		&& (hurtCount ? !!suggestedException && isException(suggestedException) : suggestedException === null);
 }
 
 export function exceptionOf(program: RuleConditionProgram | null): RuleConditionGroup | null {

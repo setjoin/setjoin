@@ -5,13 +5,14 @@
 	import { Button } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 	import { authGeneration } from '$lib/stores/auth';
-	import { fitsConditions, withException } from './program';
+	import { fitsConditions, validPreview, withException } from './program';
 	import Icon from '$lib/components/Icon.svelte';
 
-	let { candidate, excluded, onexclude, ready = $bindable(false) }: {
+	let { candidate, excluded, onexclude, locked, ready = $bindable(false) }: {
 		candidate: RuleReplayInput | null;
 		ready: boolean;
 		excluded: boolean;
+		locked: boolean;
 		onexclude: (group: RuleConditionGroup | null) => void;
 	} = $props();
 	let result = $state.raw<RuleReplayResult | null>(null);
@@ -33,7 +34,8 @@
 			void replayRule(input, request.signal).then(
 				(data) => {
 					if (request.signal.aborted) return;
-					result = data;
+					if (validPreview(data)) result = data;
+					else failed = true;
 					ready = true;
 				},
 				() => {
@@ -58,7 +60,7 @@
 			{t('rules.preview.incomplete')}
 		{:else if failed}
 			{t('rules.preview.failed')}
-			<Button variant="secondary" onclick={() => retry++}>{t('common.retry')}</Button>
+			<Button variant="secondary" disabled={locked} onclick={() => retry++}>{t('common.retry')}</Button>
 		{:else if result}
 			<p>{t('rules.preview.count', { count: String(result.matchCount), total: String(result.totalScanned) })}</p>
 			{#if result.hurtCount > 0}
@@ -70,7 +72,7 @@
 	</div>
 	{#if excluded || result?.suggestedException}
 		<div>
-			<Button variant="secondary" aria-pressed={excluded} disabled={overLimit}
+			<Button variant="secondary" aria-pressed={excluded} disabled={overLimit || locked}
 				onclick={() => onexclude(excluded ? null : result?.suggestedException ?? null)}>
 				{#if excluded}<Icon name="CheckCircle" size={16} strokeWidth={1.75} />{/if}
 				{t('rules.preview.exclude')}

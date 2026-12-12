@@ -319,7 +319,7 @@
 	}
 
 	async function save() {
-		if (!form || saving || !previewReady) return;
+		if (!form || saving || uncertain || !previewReady) return;
 		if (!form.name.trim()) { error = t('rules.needName'); return; }
 		if (form.actions.length === 0) { error = t('rules.needAction'); return; }
 		const input = toInput(form);
@@ -370,7 +370,7 @@
 	// Keep the original tree intact. An array is an implicit conjunction and
 	// adds no group depth, even when the stored root is already eight levels deep.
 	function reviewException(r: UserRule, group: RuleConditionGroup | null) {
-		if (!r.conditions || saving || applyBusy || (group && !isException(group))) return;
+		if (!r.conditions || saving || uncertain || applyBusy || (group && !isException(group))) return;
 		if (!!exceptionOf(r.conditions) === !!group) {
 			applyDraft = null;
 			return;
@@ -380,13 +380,13 @@
 	}
 
 	async function saveException(r: UserRule) {
-		if (!applyDraft || applyRuleId !== r.id || !previewReady) return;
+		if (!applyDraft || applyRuleId !== r.id || uncertain || !previewReady) return;
 		const conditions = applyDraft;
 		await persist(() => updateRule(r.id, { conditions }), () => showToast(t('rules.updated')));
 	}
 
 	async function runApply(r: UserRule) {
-		if (applyBusy || saving || applyDraft || !previewReady || applyMsg) return;
+		if (applyBusy || saving || uncertain || applyDraft || !previewReady || applyMsg) return;
 		applyRequest = new AbortController();
 		const { signal } = applyRequest;
 		applyBusy = true;
@@ -536,7 +536,7 @@
 				<Switch label={t('rules.enabled')} checked={form.enabled} onchange={(e) => (form!.enabled = e.currentTarget.checked)} />
 				<Checkbox label={t('rules.stopProcessing')} checked={form.stopProcessing} onchange={(e) => (form!.stopProcessing = e.currentTarget.checked)} />
 
-				<RulePreview bind:ready={previewReady} candidate={previewInput(form)} excluded={!!form.exception}
+				<RulePreview bind:ready={previewReady} locked={saving || uncertain} candidate={previewInput(form)} excluded={!!form.exception}
 					onexclude={(group) => { if (form && (!group || isException(group))) form.exception = group; }} />
 
 				<div class="sj-rules-form-footer">
@@ -585,7 +585,7 @@
 						<div class="sj-rules-apply">
 							<span class="sj-rules-apply__title">{t('rules.applyExisting')}</span>
 							{#if conditions && r.actions && canAuthorActions(r) && !applyBusy && !applyMsg}
-								<RulePreview bind:ready={previewReady} candidate={{ conditions, actions: r.actions }}
+								<RulePreview bind:ready={previewReady} locked={saving || uncertain} candidate={{ conditions, actions: r.actions }}
 									excluded={!!exceptionOf(conditions)} onexclude={group => reviewException(r, group)} />
 							{/if}
 							{#if applyDraft}
@@ -609,7 +609,7 @@
 										{saving ? t('rules.saving') : t('rules.save')}
 									</Button>
 								{:else}
-									<Button variant="primary" size="sm" onclick={() => runApply(r)} disabled={applyBusy || !previewReady || !!applyMsg}>
+									<Button variant="primary" size="sm" onclick={() => runApply(r)} disabled={applyBusy || uncertain || !previewReady || !!applyMsg}>
 										{applyBusy ? t('rules.applyRunning') : t('rules.applyRun')}
 									</Button>
 								{/if}

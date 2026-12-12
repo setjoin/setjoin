@@ -808,6 +808,26 @@ Mailbox forwarding runs on new arrivals. A single-rule or all-rule historical sw
 
 ### Policy replay and protection
 
+V324 installs `rule_personal_replay` as a stable invoker query. Bind only the
+authenticated primary mailbox, proposed conditions and actions. The reducer
+checks both actor and mailbox settings against the primary owner and uses
+the same validators and matcher as delivery. The app role runs it inside
+`MailboxTx<ReadOnly>` under a two-second ceiling. Bound the newest sample to
+1,000 messages over 90 days before evaluating conditions. Project body text
+only when a body condition exists. Return at most 25 headers for matches and
+25 for collisions, with each affected message counted once. The query writes
+no mail, rules, audit, trace, notifications or state.
+
+A collision returns a NOT group with the personal-only `protected is_true`
+predicate. It accepts no value. Use the current message, thread, sender and
+rescue signals when evaluating the predicate at delivery and in sweeps. A
+flag set by an earlier rule already applies to subsequent rules. The worker
+batches trusted-address lookup once per chunk of protected conditions.
+`apply_rules` rejects a provided membership bit from the application role.
+See [preview](tests/rule_personal_replay.pg) and
+[delivery and sweep](tests/rule_personal_exclusion.pg) for the app RLS,
+exception, clipping and persistence tests.
+
 V323 installs `admin_transport_replay` and `admin_dlp_replay` for
 `setjoin_worker` only. The caller verifies global authority, commits a
 content-free audit and runs a single statement in a separate read-only
@@ -869,7 +889,7 @@ See [the reducer inventory](reducers/README.md#rule-engine),
 
 V321 adds `rules_retro_sweeps` with forced mailbox RLS and SELECT-only app access.
 The migration embeds the affected rules and WorkQueue reducer definitions and ACLs
-for `mailctl schema apply`. Keep the latest delivery of each source block byte-aligned with its file in `sql/reducers/`. V322 supersedes the evaluator and both sweep handlers. The worker-owned enqueue reducer binds the actor and mailbox GUCs to the mailbox
+for `mailctl schema apply`. Keep the latest delivery of each source block byte-aligned with its file in `sql/reducers/`. V322 supersedes the evaluator and both sweep handlers. V324 replaces the evaluator and queued worker for protected conditions. The worker-owned enqueue reducer binds the actor and mailbox GUCs to the mailbox
 owner. It locks the mailbox, returns any active duplicate, checks the three-sweep
 limit across both stores and records the sweep, mailbox audit, Rule state and first
 work item together. Legacy `rules_retro` scheduled actions remain readable by

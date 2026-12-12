@@ -390,7 +390,7 @@ Same-organization user availability status (`available`, `busy`, `dnd`, `away`, 
 
 ## HURT collision
 
-A candidate Mail Rule or Admin DLP/Transport Rule replay match where a hiding or destructive action (`archive`, `move_to` outside `Inbox`, `delete`→`Trash`, `discard`, `mute_thread`, or DLP `block`/`quarantine`) hits a protected message (replied-to thread, flagged/pinned message, Safe Sender or Personal Contact, or previously rescued message). Surfaced during read-only historical replay with a 1-click narrowing exception rather than blocking deliberate human saves.
+A candidate Mail Rule or Admin DLP/Transport Rule replay match where a hiding or destructive action (`archive`, `move_to` outside `Inbox`, `delete`→`Trash`, `discard`, `mute_thread`, or DLP `block`/`quarantine`) hits a protected message (replied-to thread, flagged/pinned message, Safe Sender or Personal Contact, or a message or sender protected by [[Rule rescue]]). Read-only previews count each collision once, even with overlapping signals. Personal rules offer **Exclude protected** as a one-click exception. A warning still permits an intentional save.
 
 - _Avoid_: treating every historical dry-run match as benign, silently blocking intentional human rule edits.
 

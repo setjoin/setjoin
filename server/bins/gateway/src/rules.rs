@@ -10,7 +10,7 @@ use setjoin_edge_contract::{
     generated::{
         AdminDlpReplayInput, AdminRuleInput, AdminRuleUpdateInput, AdminTransportReplayInput,
         ApplyRetroRequest, ApplyRetroResult, CreateRuleResponse, ForwardingCreate, ForwardingEdit,
-        InstantiatedRuleResponse, RetroWindowInput, RuleInput, RuleTemplateInput,
+        InstantiatedRuleResponse, RetroWindowInput, RuleInput, RuleReplayInput, RuleTemplateInput,
         RuleTemplateUpdateInput, RuleTemplateVisibilityInput, RuleUpdateInput, TemplateBindings,
     },
     routes::{match_score, rule_registrations},
@@ -201,7 +201,10 @@ impl RuleRequest {
     async fn dispatch(&mut self, auth: &Authorized) -> Reply {
         let path = registered_path(&self.r).ok_or_else(|| Error::missing("route not found"))?;
         let work = self.dispatch_path(path, auth);
-        if matches!(path, "/admin/rules/replay" | "/admin/dlp/replay") {
+        if matches!(
+            path,
+            "/settings/rules/replay" | "/admin/rules/replay" | "/admin/dlp/replay"
+        ) {
             return tokio::time::timeout(setjoin_rules::REPLAY_TIMEOUT, work)
                 .await
                 .map_err(|_| Error::unavailable())?;
@@ -213,6 +216,9 @@ impl RuleRequest {
         let client_ip = self.context.identity.client_ip.to_string();
         if path == "/settings/rules/apply/{actionId}" {
             return self.apply_status(auth, &client_ip).await;
+        }
+        if path == "/settings/rules/replay" {
+            return self.preview(auth, &client_ip).await;
         }
         let user = self
             .tx
@@ -231,6 +237,29 @@ impl RuleRequest {
             }
             _ => self.personal(path, auth, &client_ip).await,
         }
+    }
+
+    async fn preview(&mut self, auth: &Authorized, client_ip: &str) -> Reply {
+        use setjoin_authz::principals::PrincipalError;
+
+        let mailbox = self
+            .tx
+            .mint_primary_mailbox_from_authorized(auth, client_ip)
+            .await
+            .map_err(|error| match error {
+                PrincipalError::Unavailable(_) => Error::unavailable(),
+                _ => Error::forbidden("forbidden"),
+            })?;
+        let read = mailbox
+            .require_owner()
+            .and_then(|_| mailbox.require_read())
+            .map_err(|_| Error::forbidden("forbidden"))?;
+        let draft: RuleReplayInput = self.decode_personal().await?;
+        input::validate_programs(Some(&draft.conditions), Some(&draft.actions), true)?;
+        let result = setjoin_rules::replay_personal(&self.tx, &read, &draft)
+            .await
+            .map_err(|error| Error::replay(&error))?;
+        self.json(&result, StatusCode::OK)
     }
 
     async fn personal(&mut self, path: &str, auth: &Authorized, client_ip: &str) -> Reply {

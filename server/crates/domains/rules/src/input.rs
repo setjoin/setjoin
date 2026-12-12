@@ -262,14 +262,19 @@ mod tests {
             let program = serde_json::from_value(node).unwrap();
             validate_programs(Some(&program), None, personal)
         };
-        let exception = json!({"operator":"NOT","conditions":[{"field":"protected","op":"is_true"}]});
+        let exception =
+            json!({"operator":"NOT","conditions":[{"field":"protected","op":"is_true"}]});
         let mut program = vec![json!({"field":"subject","op":"contains","value":"x"}); 18];
         program.push(exception.clone());
         assert!(validate(json!(program), true).is_ok());
         assert!(validate(json!(program), false).is_err());
         program.push(json!({"field":"protected","op":"is_true"}));
         assert!(validate(json!(program), true).is_err());
-        assert!(validate(json!({"field":"protected","op":"is_true","value":false}), true).is_err());
+        assert!(validate(
+            json!({"field":"protected","op":"is_true","value":false}),
+            true
+        )
+        .is_err());
         assert!(validate(json!({"field":"protected","op":"equals","value":"x"}), true).is_err());
     }
 

@@ -69,6 +69,7 @@ impl Session {
 async fn check_unsaved_previews(
     db: &tokio_postgres::Client,
     mailbox: i64,
+    personal: &Session,
     admin: &Session,
     scoped: &Session,
 ) -> Result<(), BoxError> {
@@ -87,6 +88,51 @@ async fn check_unsaved_previews(
         )
         .await?
         .get(0);
+
+    let preview = "/api/settings/rules/replay";
+    let input = json!({
+        "conditions": [{"field":"subject","op":"equals","value":subject}],
+        "actions": [{"type":"archive"}]
+    });
+    let text = input.to_string();
+    let padded = format!("{text}{}", " ".repeat((64 << 10) - text.len()));
+    let answer = personal
+        .send("POST", preview, common::full(padded.clone()))
+        .await?;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert!(!answer.body.to_string().contains(&marker));
+    let result: setjoin_edge_contract::RuleReplayResult = serde_json::from_value(answer.body)?;
+    assert_eq!((result.match_count, result.hurt_count), (1, 1));
+    assert_eq!(result.sample_matches[0].message_id, id);
+    assert_eq!(
+        result.hurt_matches[0].reasons,
+        [setjoin_edge_contract::RuleProtectionReason::Marked]
+    );
+    let narrowed = json!({
+        "conditions": [input["conditions"][0], result.suggested_exception.ok_or("missing exception")?],
+        "actions": input["actions"]
+    });
+    for (session, draft) in [(personal, narrowed), (scoped, input.clone())] {
+        let answer = session.json("POST", preview, draft).await?;
+        assert_eq!(answer.status, StatusCode::OK);
+        assert_eq!(answer.body["matchCount"], 0);
+        assert_eq!(answer.body["hurtCount"], 0);
+    }
+    let frames =
+        [padded, " ".into()].map(|chunk| Ok::<_, BoxError>(Frame::data(Bytes::from(chunk))));
+    let chunked = StreamBody::new(stream::iter(frames)).boxed();
+    personal
+        .send("POST", preview, chunked)
+        .await?
+        .problem(413)?;
+    for (length, status) in [(16 << 10, 200), ((16 << 10) + 1, 400)] {
+        let raw = format!(
+            r#"{{"conditions":[{}],"actions":[]}}"#,
+            " ".repeat(length - 2)
+        );
+        let answer = personal.send("POST", preview, common::full(raw)).await?;
+        assert_eq!(answer.status.as_u16(), status);
+    }
 
     let rules = "/api/admin/rules/replay";
     let transport = json!({
@@ -139,6 +185,7 @@ async fn check_unsaved_previews(
         unchanged, 1,
         "previews must leave the matched message in place"
     );
+    println!("RUST-CONTRACT: POST /settings/rules/replay :: unsaved");
     println!("RUST-CONTRACT: POST /admin/rules/replay :: unsaved");
     println!("RUST-CONTRACT: POST /admin/dlp/replay :: unsaved");
     Ok(())
@@ -385,7 +432,7 @@ pub async fn run() -> Result<(), BoxError> {
             "UPDATE public.admin_role_groups SET permissions=ARRAY['mail.pipeline','mail.security']
              WHERE name IN ($1,$2)", &[&roles[0], &roles[1]],
         ).await?;
-        check_unsaved_previews(&owner, account.mailbox, &admin, &scoped_admin).await?;
+        check_unsaved_previews(&owner, account.mailbox, &personal, &admin, &scoped_admin).await?;
         Ok::<(), BoxError>(())
     }).catch_unwind().await;
 

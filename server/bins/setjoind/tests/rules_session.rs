@@ -10,7 +10,11 @@ pub(super) async fn connect(dsn: &str) -> Client {
     db
 }
 
-pub(super) fn start_server(dir: &Path, app_dsn: &str, deadline_ms: Option<u32>) -> (common::OwnedChild, SocketAddr) {
+pub(super) fn start_server(
+    dir: &Path,
+    app_dsn: &str,
+    deadline_ms: Option<u32>,
+) -> (common::OwnedChild, SocketAddr) {
     let (notify_path, notify_sock) = common::bind_notify_socket(dir);
     let addr = common::free_addr();
     let mut cmd = Command::new(common::setjoind_bin());
@@ -65,5 +69,4 @@ impl Session {
             token: login["access_token"].as_str().unwrap().into(),
         }
     }
-
 }

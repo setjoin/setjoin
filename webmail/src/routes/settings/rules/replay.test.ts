@@ -296,4 +296,44 @@ describe('Settings → Rules live preview', () => {
 		expect(screen.getByRole('button', { name: 'Save rule' })).toBeEnabled();
 		expect(writes).toHaveLength(1);
 	});
+
+	it('rejects a malformed exception and retries the same draft without trusting server-supplied flags', async () => {
+		let calls = 0;
+		const { writes, previews } = openRules([rule], () => {
+			if (++calls === 1) return Response.json({
+				...warning, suggestedException: { operator: 'NOT',
+					conditions: [{ field: 'protected', op: 'is_true', value: true }] }
+			});
+			return Response.json({
+				...warning, hurtMatches: [{ ...protectedMail, reasons: ['trusted', 'rescued'] }]
+			});
+		});
+		await click('Edit rule');
+		expect(await screen.findByText(/Preview unavailable/)).toBeVisible();
+		expect(screen.queryByRole('button', { name: 'Exclude protected' })).not.toBeInTheDocument();
+		await click('Retry');
+		expect(await screen.findByText(/Safe sender or contact/)).toBeVisible();
+		expect(screen.getByText(/Previously rescued message or sender/)).toBeVisible();
+		expect(previews).toEqual(Array(2).fill({ conditions: rule.conditions, actions: rule.actions }));
+		expect(writes).toHaveLength(0);
+	});
+
+	it('requires a fresh read after a lost sweep edit before permitting a job', async () => {
+		const records = [{ ...rule, conditions: [...rule.conditions] as unknown[] }];
+		const { writes } = openRules(records, () => Response.json(warning), async () => {
+			records[0].conditions.push(exception);
+			throw new TypeError('response lost');
+		});
+		await click('Apply to existing mail');
+		await click('Exclude protected');
+		await click('Save rule');
+		expect(await screen.findByRole('alert')).toHaveTextContent(/couldn’t confirm/i);
+		expect(screen.getByRole('button', { name: 'Exclude protected' })).toBeDisabled();
+		expect(screen.queryByRole('button', { name: 'Apply now' })).not.toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'New rule' })).toBeDisabled();
+		await click('Cancel');
+		await click('Edit rule');
+		expect(screen.getByRole('button', { name: 'Exclude protected' })).toHaveAttribute('aria-pressed', 'true');
+		expect(writes).toHaveLength(1);
+	});
 });

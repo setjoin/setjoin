@@ -22,10 +22,10 @@ test.describe('Filter rules @user-parallel', () => {
     const match = `e2e-match-${ts}`;
 
     await page.getByRole('button', { name: 'New rule' }).click();
-    await page.getByLabel('Name').fill(name);
+    await page.getByRole('textbox', { name: 'Name', exact: true }).fill(name);
 
     // Default condition row is Subject / contains — set only its value.
-    await page.getByPlaceholder('Value').fill(match);
+    await page.getByPlaceholder('Value', { exact: true }).fill(match);
     // Default action row is Move to folder — set its parameter.
     await page.getByPlaceholder('Folder or tag name').fill('Trash');
 

@@ -1,5 +1,8 @@
 //! #767. Real login, JMAP writes and committed delivery effects across two tenants.
-use crate::{common, rules_session::{connect, start_server, Session}};
+use crate::{
+    common,
+    rules_session::{connect, start_server, Session},
+};
 use serde_json::{json, Value};
 use setjoin_conformance::fixture::{self, Account};
 use std::time::Duration;

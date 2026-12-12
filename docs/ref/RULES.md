@@ -57,7 +57,7 @@ permits removal.
 
 ## Condition grammar
 
-**Fields** (`v_cond->>'field'`) supported by `eval_condition()`:
+**Fields** (`v_cond->>'field'`) supported by the rule matcher
 
 | Field | Source | Notes |
 |---|---|---|
@@ -67,6 +67,7 @@ permits removal.
 | `spam_score` | `messages.spam_score` | numeric |
 | `size_bytes` | `messages.size_bytes` | numeric |
 | `has_attachments` | `messages.has_attachments` | boolean |
+| `protected` | Current mailbox and message signals | Personal conditions only. Use `is_true` without a value. See [Exclude protected](#preview-a-personal-rule). |
 | `sender_domain` | `split_part(from_addr,'@',2)` | lowercased |
 | `list_id` | `messages.list_id` | normalized RFC 2919 List-ID. Exact comparisons accept a bare token or a labeled header value |
 | `to_or_cc` | `messages.to_addrs` and `messages.cc_addrs` | matches individual visible email addresses case-insensitively. Excludes display names, Bcc and the envelope recipient |
@@ -216,6 +217,46 @@ invoke platform-specific effects (browser notification, sound,
 OS-level mail category colour). Clients MUST NOT attempt server-side
 actions — `move_to`, `flag`, etc. round-trip through JMAP even if they
 appear in `both` rules, so server state remains authoritative.
+
+## Preview a personal rule
+
+In **Settings → Rules**, finish choosing an action while creating or editing a
+rule. The preview shows matches and warns if the action would hide protected
+messages. **Apply to existing mail** previews the saved program before a
+sweep. The preview covers up to 1,000 recent messages from the last 90 days,
+even when the selected sweep window extends further. Archived mail counts
+even if it has no labels.
+
+**Exclude protected** adds a condition that skips replied-to threads,
+flagged or pinned messages, safe senders, personal contacts, and messages
+or senders protected by a [rule rescue](../../CONTEXT.md#rule-rescue).
+It runs the preview again. The exception stays with the rule after saving.
+Delivery and sweeps evaluate the signals at the time each rule runs.
+On the sweep screen, save the change and reopen **Apply to existing mail**
+before starting a job. A warning is advisory. You can still save the original
+rule or request a sweep. If the preview fails, retry it or proceed deliberately.
+
+`POST /api/settings/rules/replay` accepts only `conditions` and `actions`
+and derives the primary mailbox from the authenticated owner. The body limit
+is 64 KiB. Conditions and actions each allow 16 KiB and 20 entries, with at
+most eight group levels. A two-second deadline returns 503 on timeout without
+partial counts. The result includes `totalScanned`, `matchCount`, `hurtCount`,
+`sampleMatches`, `hurtMatches` and `suggestedException`. Each sample list has up
+to 25 headers containing `messageId`, `receivedAt`, `fromAddr` and `subject`.
+Protected headers add a `reasons` array containing any of `replied`, `marked`,
+`trusted` and `rescued`. A HURT collision counts once even when several reasons
+apply. Hiding actions include archive, moves outside Inbox, delete to Trash,
+discard and mute thread.
+
+When a collision occurs, append the following `suggestedException` to the
+top-level conjunction. For a single root group or leaf, use a two-element
+array containing the original root and the exception. This preserves nested
+AND, OR and NOT semantics without increasing existing group depth. The
+exception uses two entries. The server returns `null` when no collision occurs.
+
+```json
+{"operator":"NOT","conditions":[{"field":"protected","op":"is_true"}]}
+```
 
 ## Preview an unsaved policy
 

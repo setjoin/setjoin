@@ -1,6 +1,6 @@
 # Rules and rule templates (F09, #329, #833, #834)
 
-Family 9 has 23 EdgeContract operations mounted at API paths from the compiled
+Family 9 has 24 EdgeContract operations mounted at API paths from the compiled
 route catalog. The gateway decodes generated DTOs and returns RFC 9457 errors.
 Rule and template writes, including retroactive apply, have a 64 KiB streaming body cap. Overflow returns a 413 Problem Details response. Personal programs
 have a separate 16 KiB per-program cap, 20 conditions and 20 actions, and
@@ -30,6 +30,24 @@ OU and scope-set assignments cannot authorize these routes. The rule_config
 reducers recheck the global pipeline grant for transport writes and retain actor containment
 and audit in the write transaction. Admin PUT merges supplied values and a null
 mailbox clears the binding when the effective rule is a transport rule.
+
+## Personal rule preview
+
+`POST /api/settings/rules/replay` admits members through PolicyGate and
+requires the live primary mailbox owner. The strict generated input accepts
+only conditions and actions. Apply the same 64 KiB streaming and personal
+program limits as writes. `replay_personal` uses `MailboxTx<ReadOnly>` and
+`rules.personal_replay` under the app role. Its local statement cap can only
+shorten the existing PostgreSQL deadline. The authenticated dispatcher
+also bounds the complete operation to two seconds. Failure returns a
+Problem Details response without program content or partial results.
+
+The [personal preview contract](../../../../docs/ref/RULES.md#preview-a-personal-rule)
+describes header limits and the protected condition. Use the generated
+`RuleReplayResult` to project the SQL output. No write receipt, rule
+notification or audit mutation is part of the personal preview.
+See [SQL protection](../../../../sql/DOX.md#policy-replay-and-protection)
+and the [two-account HTTP test](../../../bins/setjoind/tests/rule_replay.rs).
 
 ## Admin policy replay
 
