@@ -26,25 +26,7 @@ pub struct Principal {
     pub krb5_principal: String,
 }
 
-/// `strconv.Atoi`/`ParseInt` with the error ignored: syntax errors give 0 and
-/// range errors saturate.
-pub fn atoi(text: &str) -> i64 {
-    let (negative, digits) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text.strip_prefix('+').unwrap_or(text)),
-    };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return 0;
-    }
-    match digits.parse::<i64>() {
-        Ok(n) if negative => -n,
-        Ok(n) => n,
-        Err(_) if negative => i64::MIN,
-        Err(_) => i64::MAX,
-    }
-}
-
-/// Go `r.URL.Query().Get(name)`: pairs with `;` or bad escapes are dropped.
+/// Read from the gateway-validated request target.
 pub fn query(uri: &hyper::Uri, name: &str) -> Option<String> {
     setjoin_http_wire::query::query_param(uri.query(), name)
 }

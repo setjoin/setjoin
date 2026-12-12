@@ -75,3 +75,10 @@ case!(sync_cursor_missing, "sync", "cursor-missing");
 case!(sync_cursor_overflow, "sync", "cursor-overflow");
 case!(sync_cursor_noncanonical, "sync", "cursor-noncanonical");
 case!(sync_cursor_unknown_field, "sync", "cursor-unknown-field");
+
+case!(health_log_unavailable, "health", "log-unavailable");
+case!(
+    health_conflicts_unavailable,
+    "health",
+    "conflicts-unavailable"
+);

@@ -7,7 +7,7 @@ use super::{log_warn_ldap as log_warn, query_rw};
 use serde_json::{json, Value};
 use setjoin_directory_sync::ldap::client::{normalize_dn, ClientError, LdapUser};
 use setjoin_directory_sync::ldap::{
-    build_sync_filter, canonical_address, go_duration, new_uuid, SyncResult,
+    build_sync_filter, canonical_address, format_duration, new_uuid, SyncResult,
 };
 use setjoin_pg::{Type, WorkerPool};
 use sha2::{Digest, Sha256};
@@ -649,10 +649,16 @@ impl Connector for LdapConnector<'_> {
         if committed.is_empty() {
             return Ok(String::new());
         }
-        match serde_json::from_str::<Value>(committed) {
-            Ok(v) => Ok(v["modifyTimestamp"].as_str().unwrap_or("").to_owned()),
-            Err(e) => Err(format!("decode LDAP committed cursor: {e}")),
+        // A typed map requires a JSON object. Treat an explicit empty
+        // stamp from a completed empty batch as an unbounded search.
+        let mut fields: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(committed).map_err(|_| "invalid LDAP cursor object")?;
+        if fields.len() != 1 {
+            return Err("expected a single LDAP cursor field".into());
         }
+        fields
+            .remove("modifyTimestamp")
+            .ok_or_else(|| "missing LDAP modifyTimestamp".into())
     }
     fn encode_cursor(&self, state: &str) -> String {
         stamp_cursor(state)
@@ -751,7 +757,7 @@ pub async fn sync_with<C: Connector>(
         .map_err(|e| format!("acquire {label} identity source lease: {e}"))?;
     if !acquired {
         result.skipped = 1;
-        result.duration = go_duration(started.elapsed());
+        result.duration = format_duration(started.elapsed());
         return Ok(result);
     }
     let outcome = run(connector, db, &source, instance, started, &mut result).await;
@@ -835,7 +841,7 @@ async fn run<C: Connector>(
         result.checked = count as i64;
         result.updated = finish.applied;
         result.skipped = finish.quarantined;
-        result.duration = go_duration(started.elapsed());
+        result.duration = format_duration(started.elapsed());
         return Ok(());
     }
 
@@ -886,7 +892,7 @@ async fn run<C: Connector>(
             result.disabled += disables as i64;
         }
     }
-    result.duration = go_duration(started.elapsed());
+    result.duration = format_duration(started.elapsed());
     Ok(())
 }
 

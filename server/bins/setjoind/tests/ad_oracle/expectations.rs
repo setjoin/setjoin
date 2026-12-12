@@ -1,4 +1,5 @@
 //! Check the actual API, the LDAPS operations and database effects independently.
+use super::directory;
 use super::{admin, scenarios, BoxError, Scenario, Seeded};
 use serde_json::{json, Value};
 use setjoin_conformance::check;
@@ -9,10 +10,12 @@ pub(super) fn response(
     s: &Scenario,
     r: admin::Reply,
 ) -> Result<(), BoxError> {
+    if route == "health" && !s.revoked {
+        return directory::health(case, r);
+    }
     let status = s.expect;
     if status >= 400 {
         let detail = match (route, case, status) {
-            ("health", "invalid", 400) => "invalid URL encoding",
             (_, _, 403) => "Forbidden",
             (_, _, 503) => "AD sync not configured",
             ("config", "put-bad-json" | "put-null" | "put-trailing", 400) => "invalid JSON",
@@ -30,18 +33,6 @@ pub(super) fn response(
     match route {
         "config" => r.empty(204),
         "test" => r.expect(200, &json!({"checked":10})),
-        "health" => {
-            let expected = match case {
-                "success" | "error" => {
-                    json!({"checked":5,"created":1,"disabled":3,"errors":i32::from(case=="error"),"lastSync":"2026-10-01T10:00:00Z","pendingConflicts":i32::from(case=="success"),"skipped":4,"status":if case=="success" {"healthy"} else {"error"},"updated":2})
-                }
-                "disabled" | "invalid" => {
-                    json!({"checked":0,"created":0,"disabled":0,"errors":0,"lastSync":null,"pendingConflicts":0,"skipped":0,"status":"unknown","updated":0})
-                }
-                _ => return Err("missing AD health contract".into()),
-            };
-            r.expect(200, &expected)
-        }
         "sync" => {
             let (checked, updated, disabled, skipped) = match case {
                 "success" => (8, 6, 2, 2),
@@ -52,17 +43,7 @@ pub(super) fn response(
                 "srv" => (4, 4, 0, 0),
                 _ => return Err("missing AD sync result".into()),
             };
-            let body = r.json()?;
-            let elapsed = body["duration"].as_str().ok_or("missing cycle duration")?;
-            let number = ["ns", "µs", "ms", "s"]
-                .iter()
-                .find_map(|suffix| elapsed.strip_suffix(suffix))
-                .ok_or("missing cycle unit")?
-                .parse::<f64>()?;
-            if !number.is_finite() || number < 0.0 {
-                return Err("invalid cycle duration".into());
-            }
-            r.expect(200,&json!({"checked":checked,"created":0,"disabled":disabled,"duration":elapsed,"errors":0,"skipped":skipped,"updated":updated}))
+            directory::sync_reply(r, [checked, 0, updated, disabled, skipped, 0])
         }
         _ => Err("AD route missing".into()),
     }
@@ -202,47 +183,6 @@ fn quarantine(subject: &str, reason: &str) -> Value {
     json!({"object_key":subject,"occurrences":1,"reason":reason})
 }
 
-fn sorted(rows: &mut Value) -> Result<(), BoxError> {
-    rows.as_array_mut()
-        .ok_or("expected rows")?
-        .sort_by_cached_key(Value::to_string);
-    Ok(())
-}
-
-async fn audits(window: &admin::Window<'_>, ids: &[u8], seed: &Seeded) -> Result<(), BoxError> {
-    let mut expected = Vec::new();
-    for &n in ids {
-        let email = format!("{}@{}", subject(n)?.0, seed.domain);
-        let row=window.db.query_one("SELECT u.id,m.id FROM users u JOIN mailboxes m ON m.user_id=u.id AND m.domain_id=u.domain_id AND m.email=u.email WHERE u.domain_id=$1 AND u.email=$2",&[&seed.domain_id,&email]).await?;
-        let user: i64 = row.get(0);
-        let mailbox: i64 = row.get(1);
-        let mut event = json!({"action":"account_provision","user_id":null,"target_id":user,"target_type":"user","ip":null,"notes":"ad","before_state":null,"after_state":{"email":email,"guest":false,"sync_source":"ad","domain_id":seed.domain_id,"mailbox_id":mailbox}});
-        if n == 4 || n == 8 {
-            let after = &window
-                .audits
-                .get(expected.len())
-                .ok_or("missing disable audit")?["after_state"];
-            let start = window.timestamp(&after["not_before"]).await?;
-            let end = after["expires_at"]
-                .as_str()
-                .ok_or("missing revocation expiry")?;
-            if !window
-                .db
-                .query_one("SELECT $1::text::timestamptz > clock_timestamp()", &[&end])
-                .await?
-                .get::<_, bool>(0)
-            {
-                return Err("invalid session revocation expiry".into());
-            }
-            event["action"] = json!("revoke_user_sessions");
-            event["notes"] = Value::Null;
-            event["after_state"] = json!({"user_id":user,"scope":"all","jti":null,"family_id":null,"not_before":start,"expires_at":end});
-        }
-        expected.push(event);
-    }
-    window.verify(&expected, &[])
-}
-
 async fn sync_effects(
     w: &admin::Window<'_>,
     case: &str,
@@ -302,16 +242,14 @@ async fn sync_effects(
     if let Some(usn) = cursor {
         expected["source"] = json!([{"state":"active","generation":1,"cursor":{"usn":usn}}]);
         let log = expected["sync_log"].as_array_mut().ok_or("no sync log")?;
-        let id = actual["sync_log"][log.len()]["details"]["batchId"]
-            .as_str()
-            .ok_or("missing batch ID")?;
-        let batch=w.db.query_one("SELECT encode(b.remote_cursor_digest,'hex') FROM identity_source_batches b JOIN identity_sources s ON s.id=b.source_id WHERE s.source_key='legacy:ad' AND b.batch_id=$1::text::uuid AND b.state='completed' AND b.entry_count=$2 AND b.applied_count=$2 AND b.remote_cursor=s.committed_cursor AND b.remote_cursor_digest=s.committed_cursor_digest", &[&id,&i32::try_from(applied.len())?]).await?;
-        let digest: String = batch.get(0);
-        log.push(json!({"checked":applied.len(),"created":applied.len(),"updated":0,"disabled":0,"error":null,"skipped":0,"source":"ad","details":{"batchId":id,"cursorDigest":digest,"quarantined":0}}));
+        directory::batch_log(w, "ad", log, actual, applied.len()).await?;
     }
-    audits(w, provisions, seed).await
+    let mutations = provisions
+        .iter()
+        .map(|&id| Ok((subject(id)?.0, matches!(id, 4 | 8))))
+        .collect::<Result<Vec<_>, BoxError>>()?;
+    directory::audits(w, "ad", &seed.domain, seed.domain_id, &mutations).await
 }
-
 pub(super) async fn effects(
     route: &str,
     case: &str,
@@ -336,21 +274,18 @@ pub(super) async fn effects(
         }
         w.verify(&[], &[])?;
     }
-    let expected_receipts = if route == "config" && (s.expect == 204 || case == "put-srv-failure") {
-        1
-    } else {
-        0
-    };
-    let count:i64=w.db.query_one("SELECT count(*) FROM rust_operation_receipts WHERE family='F02' AND command='ad_config_set' AND committed_at>=$1::text::timestamptz",&[&w.started]).await?.get(0);
-    if count != expected_receipts {
-        return Err(format!("expected {expected_receipts} AD config receipts, got {count}").into());
-    }
+    directory::receipt(
+        w,
+        "ad_config_set",
+        route == "config" && (s.expect == 204 || case == "put-srv-failure"),
+    )
+    .await?;
     if expected["config"].take() != actual["config"].take() {
         return Err("AD configuration mismatch".into());
     }
     for k in ["users", "links", "quarantine", "inbox"] {
-        sorted(&mut expected[k])?;
-        sorted(&mut actual[k])?;
+        directory::sorted(&mut expected[k])?;
+        directory::sorted(&mut actual[k])?;
     }
     for k in [
         "users",

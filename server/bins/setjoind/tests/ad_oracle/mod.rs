@@ -1,5 +1,7 @@
 //! Test gateway dispatch and worker cycles against real PostgreSQL roles and
 //! a loopback LDAPS directory. Each invocation has its own observation window.
+#[path = "../common/directory.rs"]
+mod directory;
 mod expectations;
 use crate::common::admin_cases as admin;
 mod scenarios;
@@ -71,37 +73,6 @@ async fn rows(
         .collect()
 }
 
-// Compare configuration in memory. Never include a stored value in a failure.
-async fn config_rows(
-    c: &tokio_postgres::Client,
-    codec: &setjoin_config_secret::ConfigSecretCodec,
-) -> Result<Value, BoxError> {
-    let mut config = serde_json::Map::new();
-    for row in c
-        .query(
-            "SELECT key,value::text,encrypted FROM system_config WHERE starts_with(key,'ad_sync_')",
-            &[],
-        )
-        .await?
-    {
-        let (name, raw, sealed): (String, String, bool) = (row.get(0), row.get(1), row.get(2));
-        if sealed != (name == "ad_sync_password_enc") {
-            return Err("unexpected AD sealing flag".into());
-        }
-        let encoded = if sealed {
-            codec
-                .decrypt(&name, raw.as_bytes())
-                .map_err(|_| "stored AD value did not open")?
-        } else {
-            raw.into_bytes()
-        };
-        config.insert(
-            name,
-            serde_json::from_slice(&encoded).map_err(|_| "invalid AD config JSON")?,
-        );
-    }
-    Ok(Value::Object(config))
-}
 async fn snapshot(
     c: &tokio_postgres::Client,
     codec: &setjoin_config_secret::ConfigSecretCodec,
@@ -134,7 +105,7 @@ async fn snapshot(
             WHERE s.source_key='legacy:ad' ORDER BY 1", &[]).await?,
         "inbox": rows(c, "SELECT jsonb_build_object('object_key',i.object_key,'state',i.state)::text \
             FROM identity_source_inbox i JOIN identity_sources s ON s.id=i.source_id WHERE s.source_key='legacy:ad' ORDER BY 1", &[]).await?,
-        "config": config_rows(c, codec).await?,
+        "config": directory::config_rows("ad",c, codec).await?,
     }))
 }
 
@@ -202,11 +173,15 @@ async fn seed_users(
 }
 
 async fn run_inner(route: &str, case: &str, worker: bool) -> Result<(), BoxError> {
-    let ca = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/conformance/directory-sync/ldap-fixture/ca.pem")
-        .canonicalize()?;
-    let _ca = TestCa::set(&ca);
-    let s = scenarios::scenario(route, case);
+    let _ca = directory::peer_ca()?;
+    let s = scenarios::scenario(
+        route,
+        if matches!(case, "log-unavailable" | "conflicts-unavailable") {
+            "success"
+        } else {
+            case
+        },
+    );
     let Some(db) = Db::for_case("ad-runtime") else {
         return Ok(());
     };
@@ -437,7 +412,9 @@ async fn run_inner(route: &str, case: &str, worker: bool) -> Result<(), BoxError
                 task.await?;
             } else {
                 let token = admin_token(a.user);
-                let response = common::send(
+                let response = directory::send(
+                    &owner,
+                    case,
                     address,
                     Request::builder()
                         .method(s.method)
@@ -451,7 +428,7 @@ async fn run_inner(route: &str, case: &str, worker: bool) -> Result<(), BoxError
                 )
                 .await;
 
-                expectations::response(route, case, &s, admin::Reply::read(response).await?)?;
+                expectations::response(route, case, &s, response?)?;
             }
             let window = window.collect().await?;
             let after = snapshot(&owner, &codec, a.domain, log_after).await?;
@@ -586,24 +563,4 @@ async fn cleanup(
 async fn reset_source(owner: &tokio_postgres::Client) -> Result<(), BoxError> {
     owner.batch_execute("UPDATE identity_sources SET state='paused', committed_cursor=NULL, committed_cursor_digest=NULL, pending_cursor=NULL, pending_cursor_digest=NULL, last_success_at=NULL, last_failure_at=NULL, last_error_code=NULL WHERE source_key='legacy:ad';").await?;
     Ok(())
-}
-
-// The TLS library reads the fixture trust path from the process environment.
-// The serial guard outlives this scope, including errors during setup.
-struct TestCa(Option<std::ffi::OsString>);
-impl TestCa {
-    fn set(path: &std::path::Path) -> Self {
-        let prior = Self(std::env::var_os("SSL_CERT_FILE"));
-        std::env::set_var("SSL_CERT_FILE", path);
-        prior
-    }
-}
-impl Drop for TestCa {
-    fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            std::env::set_var("SSL_CERT_FILE", path);
-        } else {
-            std::env::remove_var("SSL_CERT_FILE");
-        }
-    }
 }

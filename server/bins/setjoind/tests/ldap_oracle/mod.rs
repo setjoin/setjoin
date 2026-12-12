@@ -1,46 +1,20 @@
-//! #380 frozen-Go oracle for the LDAP runtime routes and the `ldap-sync` worker.
-//! Record mode runs the covered Go binary behind the front door against an
-//! in-process fake LDAP directory; replay serves the same requests from Rust
-//! with no Go upstream. Observations carry the HTTP wire, the committed rows
-//! and the LDAP operations the directory saw.
+//! Exercise the real LDAP runtime through the gateway and scheduled loop.
+#[path = "../common/directory.rs"]
+pub(super) mod directory;
+mod expectations;
+use crate::common::admin_cases as admin;
 mod scenarios;
 
 use crate::common::{self, BoxError};
-use hyper::{Request, Response};
+use hyper::Request;
 use scenarios::{Reach, Scenario, Seed};
 use serde_json::{json, Value};
 use setjoin_admin_adapters::directory_sync::DirectorySyncRoute;
-use setjoin_conformance::ldap_fake::{FakeLdap, Transport, CA_PEM};
-use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
+use setjoin_conformance::ldap_fake::{FakeLdap, Transport};
+use setjoin_conformance::{fixture, harness::Db};
+use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
-
-pub use scenarios::CASES;
-
-struct Probe {
-    inner: DirectorySyncRoute<setjoin_http_adapters::jmap::jwks::Jwks>,
-    changed_status: bool,
-}
-impl Intercept for Probe {
-    fn matches(&self, r: &Request<Body>) -> bool {
-        self.inner.matches(r)
-    }
-    fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
-        self.inner.admits_member(h, s)
-    }
-    fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let future = self.inner.handle(r, c);
-        let changed = self.changed_status;
-        Box::pin(async move {
-            let mut response = future.await;
-            if changed {
-                *response.status_mut() = hyper::StatusCode::IM_A_TEAPOT;
-            }
-            response
-        })
-    }
-}
 
 fn admin_token(user: i64) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -70,18 +44,18 @@ fn codec(deployment: &str) -> Result<Arc<setjoin_config_secret::ConfigSecretCode
     )?))
 }
 
-/// Cases share fixed global state (the Go source row, config keys), so they run one at a time.
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Cases share fixed global state (the shared source row, config keys), so they run one at a time.
+pub(super) static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub async fn run(route: &str, case: &str, mutant: Option<&str>) -> Result<(), BoxError> {
+pub async fn run(route: &str, case: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    run_inner(route, case, mutant, false).await
+    run_inner(route, case, false).await
 }
 
-/// Replay one sync case through the Rust worker loop instead of the route.
+/// Run a sync case through the Rust worker loop instead of the route.
 pub async fn run_worker(route: &str, case: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    run_inner(route, case, None, true).await
+    run_inner(route, case, true).await
 }
 
 async fn rows(
@@ -94,31 +68,6 @@ async fn rows(
         .iter()
         .map(|r| serde_json::from_str(&r.get::<_, String>(0)).map_err(Into::into))
         .collect()
-}
-
-/// Rows of this case's domain, with every id replaced by a stable name.
-/// Config rows; sealed values show the plaintext they open to, so a row that
-/// is merely flagged encrypted but holds the wrong secret differs from Go's.
-async fn config_rows(
-    c: &tokio_postgres::Client,
-    codec: &setjoin_config_secret::ConfigSecretCodec,
-) -> Result<Vec<Value>, BoxError> {
-    let mut out = vec![];
-    for row in c.query("SELECT key, value::text, encrypted FROM system_config WHERE key LIKE 'ldap_sync_%' ORDER BY key", &[]).await? {
-        let (key, raw, encrypted): (String, String, bool) = (row.get(0), row.get(1), row.get(2));
-        let value = if encrypted {
-            match codec.decrypt(&key, raw.as_bytes()) {
-                Ok(plain) => format!("<sealed:{}>", String::from_utf8_lossy(&plain)),
-                Err(_) => "<undecryptable>".to_owned(),
-            }
-        } else if key == "ldap_sync_last_absence_sweep" {
-            "<timestamp>".to_owned()
-        } else {
-            raw
-        };
-        out.push(json!({"key": key, "value": value, "encrypted": encrypted}));
-    }
-    Ok(out)
 }
 
 async fn snapshot(
@@ -152,8 +101,8 @@ async fn snapshot(
             'occurrences',occurrences)::text FROM identity_source_quarantines q JOIN identity_sources s ON s.id=q.source_id \
             WHERE s.source_key='legacy:ldap' ORDER BY 1", &[]).await?,
         "inbox": rows(c, "SELECT jsonb_build_object('object_key',i.object_key,'state',i.state)::text \
-            FROM identity_source_inbox i JOIN identity_sources s ON s.id=i.source_id WHERE s.source_key='legacy:ldap' ORDER BY 1", &[]).await.unwrap_or_default(),
-        "config": config_rows(c, codec).await?,
+            FROM identity_source_inbox i JOIN identity_sources s ON s.id=i.source_id WHERE s.source_key='legacy:ldap' ORDER BY 1", &[]).await?,
+        "config": directory::config_rows("ldap",c,codec).await?,
     }))
 }
 
@@ -210,23 +159,27 @@ async fn seed_users(
     Ok(())
 }
 
-async fn run_inner(
-    route: &str,
-    case: &str,
-    mutant: Option<&str>,
-    worker: bool,
-) -> Result<(), BoxError> {
-    std::env::set_var(
-        "SSL_CERT_FILE",
-        std::env::temp_dir().join("setjoin-ldap-oracle-ca.pem"),
-    );
-    std::fs::write(
-        std::env::temp_dir().join("setjoin-ldap-oracle-ca.pem"),
-        CA_PEM,
-    )?;
-    let status_mutant = mutant == Some("changed-status");
-    let s = scenarios::scenario(route, case);
-    let Some(db) = Db::for_case("ldap-oracle") else {
+async fn run_inner(route: &str, case: &str, worker: bool) -> Result<(), BoxError> {
+    let _ca = directory::peer_ca()?;
+    let cursor = match case {
+        "cursor-array" => Some(r#"["20260101000003Z"]"#),
+        "cursor-null" => Some(r#"{"modifyTimestamp":null}"#),
+        "cursor-case" => Some(r#"{"modifytimestamp":"20260101000003Z"}"#),
+        "cursor-number" => Some(r#"{"modifyTimestamp":3}"#),
+        "cursor-extra" => Some(r#"{"modifyTimestamp":"20260101000003Z","x":1}"#),
+        "cursor-missing" => Some(r#"{}"#),
+
+        _ => None,
+    };
+    let scenario = if cursor.is_some() {
+        "cursor"
+    } else if matches!(case, "log-unavailable" | "conflicts-unavailable") {
+        "success"
+    } else {
+        case
+    };
+    let s = scenarios::scenario(route, scenario);
+    let Some(db) = Db::for_case("ldap-runtime") else {
         return Ok(());
     };
     let owner = db.connect().await?;
@@ -283,13 +236,13 @@ async fn run_inner(
     let codec = codec(&deployment)?;
     let saved_config = owner
         .query(
-            "SELECT key,value::text,encrypted,description FROM system_config WHERE key LIKE 'ldap_sync_%'",
+            "SELECT key,value::text,encrypted,description FROM system_config WHERE starts_with(key,'ldap_sync_')",
             &[],
         )
         .await?;
     owner
         .execute(
-            "DELETE FROM system_config WHERE key LIKE 'ldap_sync_%'",
+            "DELETE FROM system_config WHERE starts_with(key,'ldap_sync_')",
             &[],
         )
         .await?;
@@ -360,7 +313,7 @@ async fn run_inner(
             .execute("INSERT INTO system_config(key,value,encrypted) VALUES('ldap_sync_password_enc',$1::text::jsonb,true) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value", &[&sealed])
             .await?;
     }
-    // Baseline of the seeded schema: the Go source row paused with no cursors, identity v2 writes off.
+    // Baseline of the seeded schema: the source row paused with no cursors, identity v2 writes off.
     let baseline = common::identity_baseline_save(&owner).await?;
     reset_source(&owner).await?;
     if s.activate_source {
@@ -371,15 +324,11 @@ async fn run_inner(
             )
             .await?;
     }
-    seed_users(&owner, &s, &seeded).await?;
-    // Planted faults are real database objects (a private trigger), dropped on every path.
-    let fault = mutant.filter(|m| *m != "changed-status");
-    match fault {
-        Some("drop-conflicts") => owner.batch_execute("CREATE FUNCTION public.ldap5_fault() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RETURN NULL; END $f$; CREATE TRIGGER ldap5_fault BEFORE INSERT ON sync_conflicts FOR EACH ROW EXECUTE FUNCTION public.ldap5_fault();").await?,
-        Some("touch-users") => owner.batch_execute("CREATE FUNCTION public.ldap5_fault() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN NEW.job_title := COALESCE(NEW.job_title,'') || '!'; RETURN NEW; END $f$; CREATE TRIGGER ldap5_fault BEFORE UPDATE ON users FOR EACH ROW EXECUTE FUNCTION public.ldap5_fault();").await?,
-        Some("skip-disable") => owner.batch_execute("CREATE FUNCTION public.ldap5_fault() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN IF NEW.enabled IS FALSE THEN NEW.enabled := TRUE; END IF; RETURN NEW; END $f$; CREATE TRIGGER ldap5_fault BEFORE UPDATE ON users FOR EACH ROW EXECUTE FUNCTION public.ldap5_fault();").await?,
-        _ => {}
+
+    if let Some(value) = cursor {
+        owner.execute("UPDATE identity_sources SET committed_cursor=$1::text::jsonb, committed_cursor_digest=digest($1::text,'sha256') WHERE source_key='legacy:ldap'", &[&value]).await?;
     }
+    seed_users(&owner, &s, &seeded).await?;
     let log_after: i64 = owner
         .query_one("SELECT COALESCE(max(id),0) FROM identity_sync_log", &[])
         .await?
@@ -398,33 +347,27 @@ async fn run_inner(
         .map(|r| r.get::<_, String>(0))
         .collect::<Vec<_>>();
     let result = async {
-        let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
-        let ca = "SSL_CERT_FILE=/src/server/tests/conformance/directory-sync/ldap-fixture/ca.pem";
-        std::env::set_var("GOFREE_ORACLE_EXTRA_ENV", ca);
-        let go = common::go_oracle::start_named(&db, s3, None, "gofree-dirsync5-ldap").await?;
-        let recording = go.is_some();
-        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4)
             .map_err(|e| e.0)?
             .with_audit_keys(KEY.repeat(32), String::new());
-        let worker_exec = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
+        let worker_exec = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4)
             .map_err(|e| e.0)?
             .with_audit_keys(KEY.repeat(32), String::new());
-        let runtime = Arc::new(setjoin_worker_adapters::directory_sync_workers::LdapRuntime::with_codec(
-            setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?,
-            Some(codec.clone()),
-        ));
-        let adapter = Probe {
-            inner: DirectorySyncRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker_exec)),
-                exec,
-                worker: Some(worker_exec),
-                keys: Arc::new(common::recovery_keys()),
-                issuer: "mailserver".into(),
-                ldap: Some(runtime.clone()),
-                ad: None,
-            },
-            changed_status: status_mutant,
+        let runtime = Arc::new(
+            setjoin_worker_adapters::directory_sync_workers::LdapRuntime::with_codec(
+                setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?,
+                Some(codec.clone()),
+            ),
+        );
+        let adapter = DirectorySyncRoute {
+            tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker_exec)),
+            exec,
+            worker: Some(worker_exec),
+            keys: Arc::new(common::recovery_keys()),
+            issuer: "mailserver".into(),
+            ldap: Some(runtime.clone()),
+            ad: None,
         };
-
         let gateway = Gateway::new(
             Config {
                 trusted_proxies: TrustedProxies::parse("")?,
@@ -437,119 +380,81 @@ async fn run_inner(
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
         let uri = format!("/api{}", s.path);
-        if s.repeat {
-            let first = common::send(address, Request::builder().method(s.method).uri(uri.clone()).header("host", "mail.test").header("origin", "http://mail.test").header("content-type", "application/json").header("x-request-id", "gofree-dirsync5-oracle").header("authorization", format!("Bearer {}", admin_token(a.user))).body(common::full(body.clone()))?).await;
-            let status = first.status().as_u16();
-            let data = common::body_bytes(first).await;
-            if recording && status != s.expect {
-                return Err(format!("initial {route}/{case}: {status} {data:?}").into());
+
+        for turn in 0..=u8::from(s.repeat) {
+            let case = if s.repeat && turn == 0 && route == "sync" {
+                "success"
+            } else {
+                case
+            };
+            let before = snapshot(&owner, &codec, a.domain, log_after).await?;
+            fake.clear_log();
+
+            let window = admin::Window::open(&db, &owner).await?;
+            if worker {
+                // Observe an entire worker cycle before requesting shutdown.
+                let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+                let looped = runtime.clone();
+                let task = tokio::spawn(async move {
+                    looped
+                        .run_until(async move {
+                            let _ = stopped.await;
+                        })
+                        .await
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while runtime.cycles.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    if std::time::Instant::now() > deadline {
+                        return Err("worker did not finish a cycle".into());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                let _ = stop.send(());
+                task.await?;
+            } else {
+                let token = admin_token(a.user);
+                let response = directory::send(
+                    &owner,
+                    case,
+                    address,
+                    Request::builder()
+                        .method(s.method)
+                        .uri(uri.clone())
+                        .header("host", "mail.test")
+                        .header("origin", "http://mail.test")
+                        .header("content-type", "application/json")
+                        .header("x-request-id", admin::REQUEST)
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(common::full(body.clone()))?,
+                )
+                .await;
+
+                expectations::response(route, case, &s, &domain, response?)?;
             }
+            let window = window.collect().await?;
+            let after = snapshot(&owner, &codec, a.domain, log_after).await?;
+            expectations::directory(route, case, &fake.log())?;
+            let ctx = expectations::Case {
+                route,
+                case,
+                seed: &seeded,
+                body: &body,
+                scenario: &s,
+            };
+            ctx.effects(before, after, &window).await?;
         }
-        let before = snapshot(&owner, &codec, a.domain, log_after).await?;
-        fake.clear_log();
-        let (status, headers, raw);
-        if worker {
-            // Rust worker loop: one cycle on the seeded state, then shutdown.
-            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-            let looped = runtime.clone();
-            let task = tokio::spawn(async move { looped.run_until(async move { let _ = stopped.await; }).await });
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            while runtime.cycles.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-                if std::time::Instant::now() > deadline { return Err("worker did not finish a cycle".into()); }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-            let _ = stop.send(());
-            task.await?;
-            (status, headers, raw) = (0u16, serde_json::Map::new(), String::new());
-        } else {
-            let token = admin_token(a.user);
-            let response = common::send(address, Request::builder().method(s.method).uri(uri).header("host", "mail.test").header("origin", "http://mail.test").header("content-type", "application/json").header("x-request-id", "gofree-dirsync5-oracle").header("authorization", format!("Bearer {token}")).body(common::full(body.clone()))?).await;
-            status = response.status().as_u16();
-            let mut h = serde_json::Map::new();
-            for name in response.headers().keys() {
-                h.insert(name.to_string(), json!(response.headers().get_all(name).iter().map(|v| v.to_str().unwrap().to_owned()).collect::<Vec<_>>()));
-            }
-            headers = h;
-            raw = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-        }
-        let after = snapshot(&owner, &codec, a.domain, log_after).await?;
-        let mut audit: Vec<Value> = owner.query("SELECT to_jsonb(a)::text FROM admin_audit_log a WHERE id>$1 ORDER BY id", &[&audit_start]).await?.iter().map(|r| serde_json::from_str(&r.get::<_, String>(0))).collect::<Result<_, _>>()?;
-        for row in &mut audit {
-            if let Some(map) = row.as_object_mut() {
-                for key in ["id", "checksum", "prev_checksum", "occurred_at", "created_at", "at"] { if map.contains_key(key) { map.insert(key.into(), json!("<masked>")); } }
-                for key in ["user_id", "actor_id"] { if map.get(key).and_then(Value::as_i64) == Some(a.user) { map.insert(key.into(), json!("<admin>")); } }
-            }
-            fixup(row, &domain);
-        }
-        if recording && !worker && status != s.expect {
-            return Err(format!("Go {route}/{case}: expected {}, got {status}: {raw}", s.expect).into());
-        }
-        let mut text = raw.replace(&domain, "host-a.test").replace(&port.to_string(), "<port>");
-        // Durations and timestamps differ per run.
-        let mut value: Option<Value> = serde_json::from_str(&text).ok();
-        if let Some(v) = value.as_mut() {
-            if v.get("duration").is_some() { v["duration"] = json!("<duration>"); }
-            if let Some(t) = v.get_mut("lastSync") { if !t.is_null() && !t.as_str().is_some_and(|x| x.starts_with("2026-10-01")) { *t = json!("<timestamp>"); } }
-            text = v.to_string();
-        }
-        let mut headers = headers;
-        if let Some(date) = headers.get_mut("date") { *date = json!(["<timestamp>"]); }
-        if let Some(length) = headers.get_mut("content-length") {
-            if length[0] != raw.len().to_string() { return Err("bad wire length".into()); }
-            *length = json!([text.len().to_string()]);
-        }
-        let fix = |v: &mut Value| fixup(v, &domain);
-        let (mut before, mut after) = (before, after);
-        fix(&mut before);
-        fix(&mut after);
-        let ops: Vec<String> = fake.log().iter().map(|l| l.replace(&domain, "host-a.test")).collect();
-        let effects = json!([{"table":"ldap","before":before,"after":after,"directory":ops}]);
-        let mut request = json!({"method":s.method,"path":s.path.split('?').next().unwrap(),"external_path":format!("/api{}",s.path.split('?').next().unwrap())});
-        if let Some(q) = s.path.split_once('?') { request["query"] = json!(q.1); }
-        if !body.is_empty() { request["body"] = json!(body.replace(&port.to_string(), "<port>")); }
-        let observation = json!({"request":request,"response":{"status":status,"headers":headers,"body":text},"effects":effects,"audit":audit,"notify":[]});
-        if !recording && !worker {
-            let metrics = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
+        if !worker {
+            let metrics = common::send(
+                address,
+                Request::get("/_gateway/metrics").body(common::full(""))?,
+            )
+            .await;
             let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
             if !setjoin_conformance::active_metrics(&metrics) {
                 return Err(format!("invalid host metrics {metrics}").into());
             }
         }
         server.abort();
-        let name = format!("ldap-{route}-{case}");
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/directory-sync/goldens");
-        std::fs::create_dir_all(&dir)?;
-        let file = dir.join(format!("{name}.json"));
-        let row_file = dir.join(format!("{name}-row-effects.json"));
-        let route_name = format!("{} {}", s.method, s.path.split('?').next().unwrap());
-        if recording {
-            let source = std::env::var("GOFREE_GO_SOURCE")?;
-            record(&file, &json!({"format":1,"route":route_name,"case":case,"go_source":source,"observation":observation}))?;
-            record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{case}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
-        } else if worker {
-            let expected = common::golden_doc(&row_file, "effects", &observation["effects"]);
-            golden::compare(&expected["effects"], &observation["effects"])?;
-            eprintln!("GOLDEN-REPLAY: ldap-sync worker :: {route}-{case}");
-        } else {
-            let expected = common::golden_doc(&file, "observation", &observation);
-            let expected_rows = common::golden_doc(&row_file, "effects", &observation["effects"]);
-            let compared = golden::compare(&expected["observation"], &observation);
-            if status_mutant {
-                let error = compared.expect_err("planted status mutant survived");
-                if !error.contains("/response/status") { return Err(format!("mutant failed outside response status: {error}").into()); }
-                eprintln!("MUTANT-REJECTED: {route_name} :: changed-status");
-                return Ok(());
-            }
-            if let Some(name) = fault {
-                let rows = compared.and_then(|_| golden::compare(&expected_rows["effects"], &observation["effects"]));
-                rows.expect_err("planted database fault survived");
-                eprintln!("MUTANT-REJECTED: {route_name} :: {name}");
-                return Ok(());
-            }
-            compared?;
-            golden::compare(&expected_rows["effects"], &observation["effects"])?;
-            eprintln!("GOLDEN-REPLAY: {route_name} :: {case}");
-        }
         Ok::<_, BoxError>(())
     }
     .await;
@@ -568,54 +473,6 @@ async fn run_inner(
     .await?;
     result
 }
-
-fn timestamp_like(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() > 18
-        && b[..4].iter().all(u8::is_ascii_digit)
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && (b[10] == b'T' || b[10] == b' ')
-        && b[13] == b':'
-        && (s.ends_with('Z') || s.ends_with("+00:00"))
-}
-
-/// Deterministic names for run-specific values inside a snapshot.
-fn fixup(v: &mut Value, domain: &str) {
-    match v {
-        Value::String(s) => {
-            *s = s.replace(domain, "host-a.test");
-            let inner = s.trim_matches('"');
-            if inner.len() >= 4
-                && inner.chars().all(|c| c.is_ascii_digit())
-                && inner
-                    .parse::<u32>()
-                    .is_ok_and(|n| (1024..65536).contains(&n))
-            {
-                *s = s.replace(inner, "<port>");
-            }
-            if timestamp_like(s) && !s.starts_with("2026-10-01") {
-                *s = "<timestamp>".into();
-            }
-        }
-        Value::Array(xs) => xs.iter_mut().for_each(|x| fixup(x, domain)),
-        Value::Object(map) => {
-            for (k, x) in map.iter_mut() {
-                if k == "duration_ms" {
-                    *x = json!("<ms>");
-                } else if k == "batchId" {
-                    *x = json!("<uuid>");
-                } else if (k.ends_with("_id") || k == "id") && x.is_number() {
-                    *x = json!("<id>");
-                } else {
-                    fixup(x, domain);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn cleanup(
     owner: &tokio_postgres::Client,
@@ -644,7 +501,6 @@ async fn cleanup(
         .map(|r| r.get(0))
         .collect();
     owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; DELETE FROM mailbox_audit_log WHERE mailbox_id=ANY('{{{}}}'); COMMIT;", mailboxes.iter().map(i64::to_string).collect::<Vec<_>>().join(","))).await?;
-    owner.batch_execute("DROP TRIGGER IF EXISTS ldap5_fault ON sync_conflicts; DROP TRIGGER IF EXISTS ldap5_fault ON users; DROP FUNCTION IF EXISTS public.ldap5_fault();").await?;
     owner
         .execute("DELETE FROM sync_conflicts WHERE user_id=ANY($1)", &[&ids])
         .await?;
@@ -658,7 +514,7 @@ async fn cleanup(
         )
         .await?;
     owner.execute("DELETE FROM identity_sync_log WHERE source='ldap' AND sync_at < '2026-10-02' AND sync_at >= '2026-10-01'", &[]).await?;
-    // Identity rows this case's runs created: children of its links, then of the Go source row.
+    // Identity rows this case's runs created: children of its links, then of the source row.
     let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
     owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DO $c$ DECLARE r record; BEGIN \
         FOR r IN SELECT k.conrelid::regclass AS t, a.attname AS c FROM pg_constraint k \
@@ -681,7 +537,7 @@ async fn cleanup(
     owner.execute("DELETE FROM rust_operation_receipts WHERE family='F02' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
     owner
         .execute(
-            "DELETE FROM system_config WHERE key LIKE 'ldap_sync_%'",
+            "DELETE FROM system_config WHERE starts_with(key,'ldap_sync_')",
             &[],
         )
         .await?;
@@ -703,17 +559,6 @@ async fn cleanup(
         .execute("DELETE FROM domains WHERE id=$1", &[&a.domain])
         .await?;
     Ok(())
-}
-
-/// Verification mode compares immutable Go observations instead of rewriting them.
-fn record(path: &std::path::Path, value: &Value) -> Result<(), BoxError> {
-    if std::env::var_os("GOFREE_VERIFY_GO").is_some() {
-        let expected: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        golden::compare(&expected, value)?;
-        Ok(())
-    } else {
-        golden::record(path, value).map_err(Into::into)
-    }
 }
 
 async fn reset_source(owner: &tokio_postgres::Client) -> Result<(), BoxError> {

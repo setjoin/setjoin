@@ -16,7 +16,7 @@ All 31 F02 inventory entries belong to exactly one of four slices.
 - **`ad-runtime` (#381, 4 routes, ON):** `PUT /admin/ad/config`, `POST /admin/ad/test-connection`,
   `POST /admin/ad/sync`, `GET /admin/ad/health` and the `ad-sync` worker, moved together
   (see AD runtime below). The gateway resolves YAML/environment enablement at
-  startup (#414); disabled handlers remain native, with Go's auth/config replies.
+  startup (#414). Disabled handlers still apply the route permissions.
 - **`ldap-runtime` (#284/#380, 7 routes, ON):** all `/admin/ldap/*` routes
   (`GET|PUT config`, `GET sync-log`, `POST test-connection`, `GET preview`, `POST sync`,
   `GET health`) and the `ldap-sync` worker, moved together (see LDAP runtime below).
@@ -46,7 +46,7 @@ unchanged after reach and old-principal reads; its user-row lock, live permissio
 audit and `admin:alert` notify commit in the reducer. Unknown commit outcomes answer 503
 with `X-Operation-ID`.
 
-## Post-Go fixes & preserved contracts
+## Response contracts
 
 Config values: encrypted rows or `*_enc` keys show `[ENCRYPTED]`, JSON strings are
 unwrapped, `null` becomes an empty string and other JSON keeps its jsonb text. Config
@@ -56,18 +56,17 @@ orders by `detected_at DESC, id DESC` (#159). Sync-log `limit` requires `1..=200
 supplied and `field-policy` `user_id` requires a positive `i64`; invalid or overflowing
 values answer 400 (#159).
 
-## Divergences
+## Failure handling and checks
 
-Reviewed divergences live in `tests/conformance/directory-sync/divergences.json`
-(`#376` field-policy reach, `#157` error surfacing + `set_by`/`resolved_by`/audit, `#159`
-escaped config LIKE + conflict order + strict query parsing, `#186` catalog boot isolation
-+ failure timestamps). Two additional limits are not oracle-visible: Rust bounds JSON
-bodies at 8 MiB (`400 invalid JSON` beyond it), and a lost commit acknowledgement answers
-503 with `X-Operation-ID` under the foundation receipt rule.
+Configuration writes accept a single object up to 1 MiB. Other directory write
+bodies are bounded at 8 MiB. A lost commit acknowledgement returns 503 with
+`X-Operation-ID`. Sync health distinguishes a missing log entry from failure to
+load or decode the log or pending conflicts. A failed read returns 500 and
+discards partial data. With no configured worker the status is `unknown`.
 
-## Oracle
-
-Cases and mutants: [CASES.md](../../../tests/conformance/directory-sync/CASES.md).
+Use `suite_admin` with the `directory_sync::` and `scim::` filters for administrative
+routes, scoped access, paging, audit, notification and receipt checks. See the
+LDAP and AD sections below for the network and scheduled worker tests.
 
 ## SCIM (#375)
 
@@ -96,7 +95,7 @@ with `INTERNAL_API_KEY`, default URL `http://localhost:8443`) are spawned after 
 response, as Go's goroutines; both are best effort. Rust calls the `deliver` reducer with
 Go's arguments and the same idempotency sentinel.
 
-Post-parity fixes (#172, pinned in `tests/conformance/scim/divergences.json`):
+The SCIM implementation includes the corrections in #172.
 empty list pages always marshal `"Resources":[]`; invalid or foreign `syncToken`
 values return `400 invalidValue`; invalid boolean/integer filter values and
 `co`/`sw` on `active`/`id` return `400 invalidFilter`; `replace` with `"value":null`
@@ -109,24 +108,25 @@ Remaining limits: a body over 1 MiB is `413` only when the first JSON value is
 incomplete at the cap (`Connection: close`); duplicate JSON keys that differ only
 by case apply in sorted key order.
 
-Oracle: [CASES.md](../../../tests/conformance/scim/CASES.md).
+Run the SCIM cases with an isolated database and the lane database wrapper.
 
 ## LDAP runtime (#380)
 
-Module `src/ldap/`: `client` (ldap3 0.12.1, centralized `setjoin-tls` `aws-lc-rs` client config with `X25519MLKEM768` and `TLS_PQC=0` support, platform roots so `SSL_CERT_FILE`
-works as in Go; `ldaps` or `STARTTLS`, never a bind on plain text, empty password refused
-client-side like go-ldap), `filter` (go-ldap v3.4.14 `CompileFilter` grammar, re-emitted as
-canonical hex-escaped RFC 4515 so ldap3 builds Go's BER), `engine` (legacy email path, dry
-run, preview), `normalized` (identity-source inbox path, used whenever
-`ldap_sync_subject_attribute` is set, as Go's `SetIdentitySource`), `runtime` (config
-reload and the periodic loop), `admin` (route bodies). Every effect is one fixed statement
-or reducer call on the worker connection; `ApplyUserUpdate` applies its columns in a fixed
-order (Go ranges a map) and `provision_account` is called with only the arguments Go
-sets (the rest are the function defaults, which equal Go's explicit NULL/false).
+The LDAP client uses ldap3 and the shared `setjoin-tls` configuration with platform
+roots and `SSL_CERT_FILE`. Require LDAPS or STARTTLS before binding and reject empty
+passwords. Filters use RFC 4515 escaping. The worker performs dry runs, previews
+and legacy email-based sync. Setting `ldap_sync_subject_attribute` selects the
+identity-source inbox and immutable subjects. A stored checkpoint must be an
+object with just one string field, `modifyTimestamp`. Validate it before searching.
+Worker writes use fixed statements or reducers. `apply_user_update` writes columns
+in deterministic order and `provision_account` supplies account defaults.
 
-State: no cached worker. `LdapRuntime::reload` is Go's `ReloadConfig` run on demand
-(per request and per tick), so a config write that Go still handles is seen at once; a
-failing reload means "no worker" (503 not configured), as in Go. `PUT config` validates `ldap_sync_enabled`, `ldap_sync_tls`, `ldap_sync_user_filter`, and
+`LdapRuntime::reload` reads current settings on each request and tick. A missing
+configuration yields 503 for operations that require a running worker. A preview
+defaults to 25 rows. An explicit limit must be a positive i64 or the request
+returns 400 without a directory search.
+
+`PUT config` validates `ldap_sync_enabled`, `ldap_sync_tls`, `ldap_sync_user_filter`, and
 `ldap_sync_subject_attribute` up front (400 with zero rows persisted, #179), seals `*_enc`
 keys with `setjoin-config-secret` (the `[ENCRYPTED]` echo preserves the stored secret, an
 absent one is `500 failed to save LDAP config`), upserts all keys in one receipted
@@ -139,23 +139,15 @@ classified distinctly (`ConnClass::Search`) from network errors (#179).
 Process-local state is derived from the
 database, so routes work with or without the Rust worker; run routes and worker together.
 
-Parity limits, all deliberate and not oracle-visible: `canonical_address` uses mailparse
-where Go uses `net/mail`; ldap3's own filter parser re-reads the canonical filter (an
-attribute name outside ldap3's grammar fails at search time where Go would send it);
-non-UTF-8 attribute values are not carried; dead legacy-path anchor code in `upsert_user`
-was removed (#179; a subject attribute always selects the normalized path).
-Go's config-change hook also launched an extra coalesced `SyncNow`; Rust relies on a single
-coalesced `Notify` wakeup (#179). Post-parity fixes (#179) are SHA-256-pinned in
-`tests/conformance/directory-sync/divergences.json`.
+Address normalization uses mailparse. LDAP attributes must decode as UTF-8.
+The client parses the canonical filter again at search time. The worker coalesces
+configuration changes into a single wakeup.
 
-Oracle: `cargo test -p setjoind --test ldap_runtime -- --test-threads=1`
-(cases `tests/ldap_oracle/scenarios.rs`; goldens `goldens/ldap-<route>-<case>.json`,
-recorded against the in-process fake directory `tests/conformance/src/ldap_fake.rs`, whose
-test CA is `tests/conformance/directory-sync/ldap-fixture/ca.pem`, throwaway test key only).
-Record with `GOFREE_RECORD_GO_BINARY`, `GOFREE_GO_SOURCE` and
-`GOFREE_ORACLE_EXTRA_ENV=SSL_CERT_FILE=/src/server/tests/conformance/directory-sync/ldap-fixture/ca.pem`
-(the harness sets it). The `worker_replays_*` tests run the Rust loop one cycle against the
-same seeded state and compare rows with the route golden.
+Run `cargo test -p setjoind --test ldap_runtime -- --test-threads=1` with an
+isolated database. The tests use a loopback peer and the test CA under
+`tests/conformance/directory-sync/ldap-fixture/`. Each HTTP request and worker
+cycle has independent assertions for directory operations, configuration,
+accounts, audit events, cursors and database effects.
 
 ## AD runtime (#381)
 
@@ -209,10 +201,7 @@ identity one signals the `Notify` the catalog runtime waits on (see Catalog runt
 `identity-metrics` is computed on every `/metrics` scrape by the
 static surface, so it has no task.
 
-Parity limits, not oracle-visible: SRV targets are ordered by priority then weight (Go
-shuffles within a priority); discovery is retried on every request and tick (Go resolves
-once per reload); Go's startup failure of discovery leaves no worker until the next config
-write, Rust retries.
+Order SRV targets by priority and weight. Retry discovery on each request and tick.
 
 Run `cargo test -p setjoind --test suite_serial_platform -- ad_runtime:: --test-threads=1`
 with an isolated PostgreSQL database and permission to bind `127.0.0.1:636`.
@@ -224,24 +213,22 @@ Use the lane database wrapper to isolate the shared AD source and configuration.
 ## Gateway configuration (#414)
 
 The executable resolves `SETJOIN_CONFIG` before building AD/LDAP/SCIM adapters.
-SCIM registration and AD enablement are boot-bound as in Go; handlers still
-exist with AD disabled. On-demand LDAP clients use saved `ldap_sync_*` values:
-Go's ReloadConfig clears a startup YAML worker when no stored rows exist, so
-Rust does not invent a YAML fallback. Config reload does not restart directory
-workers. Shared-effect worker transfer guards remain unchanged.
+SCIM registration and AD enablement are boot settings. AD handlers stay registered when disabled. On-demand LDAP clients read stored `ldap_sync_*` settings. Config reload leaves running workers in place.
 
 ## Security fix: field policy read needs reach (#510, #376)
 
-Owner-approved security fix 2026-11-05 (divergence record:
-`tests/conformance/directory-sync/divergences.json`). `GET /admin/ad/field-policy` answers
-403 `target user not within your administrative scope` unless `admin_can_reach(actor,
-user)`; the SELECT repeats the predicate. The AD conflict list, resolve-one and resolve-all use the permission-aware reach (`admin_can_reach_perm` over
-`identity.write`/Auth-console permissions) instead of the domain of the MIN grant. `SetFieldPolicy` already repeated it in its statement; `#157` subsequently fixed its silent 204 on write error and added `set_by`/`resolved_by` and core audit rows. Test: `bins/setjoind/tests/secfix4.rs`; mutant
-`fieldpolicy-get-foreign`.
+The AD field policy checks scope on both the route and the SQL operation.
+An out-of-scope user gets 403. Conflict listing and resolution use
+`admin_can_reach_perm`. #157 surfaces write errors and records `set_by`,
+`resolved_by` and core audit rows. See `bins/setjoind/tests/secfix4.rs`.
 
-Security (#390, owner-approved 2026-11-05): SCIM group member writes (`scim_apply_group_members`, `scim_remove_group_members`) run on the worker credential (`ScimRoute::member_pool`); on the request pool they failed under the RLS-bound role. Goldens `groups-*-rls-members` re-baselined; mutant `scim-members-request-pool`.
+SCIM group member writes use the worker connection for `scim_apply_group_members`
+and `scim_remove_group_members` (#390, owner-approved 2026-11-05).
 
-## Security fix: field policy uses the route permission (#529, owner-approved 2026-11-06)
-`GET /admin/ad/field-policy` reaches the target through `admin_can_reach_perm` over the Auth-console read list, `PUT` over `identity.write` (`reach_perm`, and the same function inside `field_policy_{upsert,delete}.sql`), not any grant. Mutant `fieldpolicy-any-grant`; test `field_policy_reach_uses_the_route_permission`.
+## Field policy route permissions (#529, owner-approved 2026-11-06)
+
+`GET /admin/ad/field-policy` checks the Auth console read permissions and `PUT`
+requires `identity.write`. The reducers `field_policy_upsert` and `field_policy_delete`
+repeat the check. See `field_policy_reach_uses_the_route_permission`.
 
 Catalog runtime (#400): [CATALOG.md](CATALOG.md).

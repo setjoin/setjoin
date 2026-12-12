@@ -485,7 +485,17 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                     let loaded = rt.reload().await.unwrap_or(None);
                     let enabled = loaded.as_ref().is_some_and(|l| l.enabled);
                     if what == Action::LdapHealth {
-                        return reply(ldap_admin::health(&factory, &admin, loaded.is_some()).await);
+                        return match ldap_admin::health_for(
+                            &factory,
+                            &admin,
+                            loaded.is_some(),
+                            "ldap",
+                        )
+                        .await
+                        {
+                            Ok(body) => reply(body),
+                            Err(_) => db_error("database error"),
+                        };
                     }
                     if what == Action::LdapSync && !enabled {
                         return fail(503, "LDAP sync not enabled", &c, &id);
@@ -507,10 +517,13 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                             }
                         },
                         Action::LdapPreview => {
-                            let limit = input::query(r.uri(), "limit")
-                                .map(|v| input::atoi(&v))
-                                .filter(|n| *n > 0)
-                                .unwrap_or(25);
+                            let limit = match input::query(r.uri(), "limit") {
+                                None => 25,
+                                Some(value) => match value.parse::<i64>() {
+                                    Ok(n) if n > 0 => n,
+                                    _ => return fail(400, "invalid limit", &c, &id),
+                                },
+                            };
                             match loaded.worker.preview(limit).await {
                                 Ok((total, rows)) => reply(ldap_admin::preview_json(total, &rows)),
                                 Err(error) => {
@@ -596,9 +609,17 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                     };
                     let loaded = rt.reload().await.unwrap_or(None);
                     if what == Action::AdHealth {
-                        return reply(
-                            ldap_admin::health_for(&factory, &admin, loaded.is_some(), "ad").await,
-                        );
+                        return match ldap_admin::health_for(
+                            &factory,
+                            &admin,
+                            loaded.is_some(),
+                            "ad",
+                        )
+                        .await
+                        {
+                            Ok(body) => reply(body),
+                            Err(_) => db_error("database error"),
+                        };
                     }
                     let Some(loaded) = loaded else {
                         return fail(503, "AD sync not configured", &c, &id);
