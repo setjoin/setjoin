@@ -39,3 +39,13 @@ use the [wire encoder](../http-wire/DOX.md).
 ## Shared timestamp formats
 
 `go_time::parse_rfc3339` preserves the original offset and parsing diagnostics used by gateway clients. `format_rfc3339_nano` formats the stored offset and trims trailing fractional zeros. Booking and JMAP use `parse_rfc3339_jiff` for strict RFC 3339 fields and a representable Jiff offset.
+
+## JSON documents (#760)
+
+Enable the `json` feature for transport-independent JSON validation.
+`json::parse_json` checks the whole document before DTO decoding, including
+ignored fields, duplicate decoded property names at any depth and UTF-8.
+Use `json::Object<T>` when positional arrays would be ambiguous.
+A transport that distinguishes trailing bytes may deserialize `json::Document`
+and call the decoder's `end()` before reading the DTO. Each transport owns
+its byte limit and error mapping.

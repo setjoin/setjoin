@@ -7,6 +7,8 @@ pub mod command;
 pub mod content;
 pub mod error;
 pub mod ids;
+#[cfg(feature = "json")]
+pub mod json;
 pub mod mutants;
 pub mod recording;
 

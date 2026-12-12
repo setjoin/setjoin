@@ -25,7 +25,8 @@ escapes. Only HTML rendering uses the HTML and template escapers.
 `read_json_body` combines those errors for handlers with one refusal.
 `read_json_object` and `Object<T>` require named fields. Use `Vec<Object<T>>`
 for lists of objects so a positional array cannot stand in for a row.
-Both read through the document end and fail on transport errors. `parse_json`
+Both read through the document end and fail on transport errors.
+HTTP re-exports the [shared decoder](../contracts/DOX.md#json-documents-760). `parse_json`
 and `json_text` reject malformed UTF-8, unpaired surrogate escapes, repeated
 decoded keys and trailing values anywhere in the document. `Fields` keeps
 the order and raw values of an object. Match property names exactly. Optional

@@ -10,6 +10,7 @@ default = ["wire"]
 multipart = ["wire", "dep:multer"]
 artifact = ["wire", "dep:tokio"]
 wire = [
+  "dep:setjoin-contracts",
   "dep:bytes",
   "dep:futures-util",
   "dep:http-body-util",
@@ -21,6 +22,7 @@ wire = [
 ]
 
 [dependencies]
+setjoin-contracts = { path = "../contracts", features = ["json"], optional = true }
 setjoin-edge-contract = { path = "../edge-contract" }
 tokio = { version = "=1.54.1", features = ["rt", "sync", "macros"], optional = true }
 multer = { version = "=3.1.0", optional = true }
