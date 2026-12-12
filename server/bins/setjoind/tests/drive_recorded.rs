@@ -212,6 +212,7 @@ async fn run_inner(
         let oracle_db=Db{dsn:worker_dsn.clone(),direct:db.direct.clone(),app:db.app.clone(),worker:db.worker.clone()};
         let oracle=common::go_oracle::start_named(&oracle_db,endpoint,None,"gofree-drive1").await?;
         let recording=oracle.is_some();
+        if case=="partial-rows"&&!recording{status_expected=500;}
         if let Some(armed)=partial_armed.as_ref(){armed.store(true,std::sync::atomic::Ordering::SeqCst);}
         if case.starts_with("query-fault-")||case=="audit-fault"{let schema=mutant_schema.as_ref().unwrap();c.batch_execute(&format!("UPDATE {schema}.control SET armed=true")).await?;}
         if let Some(table)=case.strip_prefix("parse-fault-"){let schema=mutant_schema.as_ref().unwrap();let column=match table{"mailbox_delegates"|"calendar_acls"=>"permission","sharing_defaults"=>"level","admin_audit_log"=>"occurred_at",_=>return Err("unknown parse fault".into())};let relation=format!("public.{table}");let columns:String=c.query_one("SELECT string_agg(quote_ident(attname),',' ORDER BY attnum) FROM pg_attribute WHERE attrelid=$1::text::regclass AND attnum>0 AND NOT attisdropped AND attname<>$2",&[&relation,&column]).await?.get(0);c.batch_execute(&format!("DROP VIEW {schema}.{table}; CREATE VIEW {schema}.{table} AS SELECT {columns} FROM public.{table}")).await?;}
@@ -270,7 +271,10 @@ async fn run_inner(
         if status!=status_expected{return Err(format!("HTTP status expected {status_expected}, got {status}: {}",String::from_utf8_lossy(&bytes)).into());}
         ids.extend(default_ids(&c,&a,&b).await?);
         let mut body:Value=if bytes.is_empty(){Value::Null}else{serde_json::from_slice(&bytes)?};
-        if case=="partial-rows"&&body["calendarGrants"].as_array().ok_or("partial rows")?.len()!=1{return Err(format!("partial row fault did not discriminate: {body}").into())}
+        if let Some(armed)=partial_armed.as_ref(){
+            if armed.load(std::sync::atomic::Ordering::SeqCst){return Err("did not deliver a row and a late error".into())}
+            if recording&&body["calendarGrants"].as_array().ok_or("partial rows")?.len()!=1{return Err(format!("partial row fault did not discriminate: {body}").into())}
+        }
         if route=="audit"&&status==200{for(i,row)in body.as_array_mut().ok_or("audit array")?.iter_mut().enumerate(){let audit_id=row["id"].as_i64().ok_or("audit id")?;let action:String=c.query_one("SELECT action FROM admin_audit_log WHERE id=$1",&[&audit_id]).await?.get(0);if row["action"]!=action{return Err("audit id/action mismatch".into())}row["occurredAt"].as_str().ok_or("audit timestamp")?.parse::<jiff::Timestamp>()?;row["id"]=json!(format!("<audit-{}>",i+1));row["occurredAt"]="<time>".into();}}
         if case!="invalid"{normalize_request_path(&mut body,&actual_path,canonical);}
         normalize_defaults(&mut body,&ids,&a,&b);normalize(&mut body,"",&a,&b);
@@ -297,7 +301,17 @@ async fn run_inner(
             if route!="overview"{setjoin_conformance::golden::record(&path.with_file_name(format!("{route}-{case_name}-row-effects.json")),&json!({"format":1,"route":format!("{method} {canonical}"),"case":format!("{route}-{case_name}-row-effects"),"go_source":std::env::var("GOFREE_GO_SOURCE")?,"effects":[observation["effects"],observation["audit"],observation["notify"]]}))?;}
             setjoin_conformance::golden::record(&path,&json!({"format":1,"route":format!("{method} {canonical}"),"case":format!("{route}-{case_name}"),"go_source":std::env::var("GOFREE_GO_SOURCE")?,"normalization":["fixture identities","generated timestamps; audit checksum verified"],"observation":observation}))?;
         } else {
-            let mut expected:Value=serde_json::from_slice(&std::fs::read(&path)?)?;legacy_grant(&mut expected);legacy_notify(&mut expected);setjoin_conformance::golden::compare(&expected["observation"],&observation)?;
+            let mut expected:Value=serde_json::from_slice(&std::fs::read(&path)?)?;legacy_grant(&mut expected);legacy_notify(&mut expected);
+            if case=="partial-rows"{
+                // ARCH-041 requires the entire read to succeed, including COMMIT.
+                let response=&mut expected["observation"]["response"];
+                assert_eq!(response["status"],200);
+                assert_eq!(response["body"]["calendarGrants"].as_array().ok_or("missing legacy partial row")?.len(),1);
+                response["status"]=500.into();
+                response["headers"]["content-type"]="application/problem+json".into();
+                response["body"]=json!({"type":"about:blank","title":"Internal Server Error","status":500,"detail":"database error","instance":""});
+            }
+            setjoin_conformance::golden::compare(&expected["observation"],&observation)?;
             if route!="overview"{let mut rows:Value=serde_json::from_slice(&std::fs::read(path.with_file_name(format!("{route}-{case_name}-row-effects.json")))?)?;legacy_grant(&mut rows);legacy_notify(&mut rows);setjoin_conformance::golden::compare(&rows["effects"],&json!([observation["effects"],observation["audit"],observation["notify"]]))?;}
             println!("GOLDEN-REPLAY: {method} {canonical} :: {route}-{case_name}");
         }

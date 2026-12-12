@@ -20,7 +20,14 @@ grep -Fq 'SETJOIN_TEST_ENV_DIR:-/tmp/setjoin-test' "$CLEANUP" || {
 }
 
 sandbox="$(mktemp -d)"
-trap 'rm -rf "$sandbox"' EXIT
+cleanup_test() {
+  if [[ -n "${fake_pid:-}" ]]; then
+    kill "$fake_pid" 2>/dev/null || true
+    wait "$fake_pid" 2>/dev/null || true
+  fi
+  rm -rf "$sandbox"
+}
+trap cleanup_test EXIT
 env_dir="$sandbox/env"
 
 run_cleanup() {
@@ -96,14 +103,9 @@ rm -rf "$env_dir" "$sandbox/outside-pids"
 
 # ── Arm 4: well-formed .pids drives the kill path; owned dir is removed ──
 mkdir -p "$env_dir"
-cat >"$env_dir/mailserverd" <<'EOF'
-#!/bin/sh
-sleep 300
-EOF
-chmod 0755 "$env_dir/mailserverd"
-"$env_dir/mailserverd" &
+(exec -a "$env_dir/setjoin-stack" bash -c 'while :; do sleep 0.2; done' start-test-stack.sh) &
 fake_pid=$!
-printf 'GW_PID=%s\n' "$fake_pid" >"$env_dir/.pids"
+printf 'STACK_PID=%s\n' "$fake_pid" >"$env_dir/.pids"
 chmod 0644 "$env_dir/.pids"
 out="$(run_cleanup 2>&1)" || {
   echo "E_SEC_CLEANUP valid .pids made cleanup fail: $out" >&2
@@ -113,7 +115,7 @@ if kill -0 "$fake_pid" 2>/dev/null; then
   echo 'E_SEC_CLEANUP recorded PID was not killed on the happy path' >&2
   exit 1
 fi
-grep -q "Killed GW_PID ($fake_pid)" <<<"$out" || {
+grep -q "Killed STACK_PID ($fake_pid)" <<<"$out" || {
   echo "E_SEC_CLEANUP happy-path kill not reported: $out" >&2
   exit 1
 }
@@ -126,8 +128,9 @@ grep -q "Removed $env_dir" <<<"$out" || {
   exit 1
 }
 wait "$fake_pid" 2>/dev/null || true
+fake_pid=""
 
-# ── Arm 5: absent state takes the confined kill-by-name fallback harmlessly ──
+# ── Arm 5: absent state leaves unrelated processes alone ──
 out="$(run_cleanup 2>&1)" || {
   echo "E_SEC_CLEANUP fallback path failed: $out" >&2
   exit 1

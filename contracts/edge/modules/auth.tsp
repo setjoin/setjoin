@@ -372,9 +372,37 @@ model ImpersonateUserResponse {
 
 // ── Interface ────────────────────────────────────────────────────────────
 
+model OidcCompletionForm {
+  @doc("Pending authorization request ID, up to 256 UTF-8 bytes.")
+  id: string;
+  @doc("Token from the confirmation form, bound to this request and browser session.")
+  csrf: string;
+}
+
+model OidcCompletionRedirect {
+  @statusCode statusCode: 302;
+  @header("Location") location: string;
+}
+
 @tag("Auth")
 @route("/auth")
 interface AuthApi {
+  @doc("Submit the signed-in user's confirmation and continue at the authorization callback. The encoded form is limited to 8192 bytes.")
+  @post
+  @route("/oidc/op/complete")
+  completeOidcAuthorization(
+    @header("content-type") contentType: "application/x-www-form-urlencoded",
+    @body form: OidcCompletionForm,
+  ):
+    | OidcCompletionRedirect
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundTextResponse
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
   @doc("Return the currently authenticated user profile and session metadata.")
   @get
   @route("/me")

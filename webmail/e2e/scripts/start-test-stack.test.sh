@@ -39,11 +39,45 @@ SCRIPT="$ROOT/webmail/e2e/scripts/start-test-stack.sh"
 sandbox="$(mktemp -d)"
 trap 'rm -rf "$sandbox"' EXIT
 
+# Exercise both the combined stack and the separate auth node used in flip tests.
+run_host_fixture() (
+  set -euo pipefail
+  local selection=$1
+  local GATEWAY_BIN="$sandbox/setjoind" INSTANCE_DIR="$sandbox"
+  local APP_DSN=app WORKER_DSN=worker ENC_KEY=dummy INTERNAL_KEY=test
+  local AUTH_PORT=12345 GATEWAY_PORT=12346 S3_PORT=12347
+  local SMTP_INBOUND_PORT=12348 SMTP_SUBMISSION_PORT=12349 IMAP_PORT=12350
+  local GATEWAY_WEBSITE_DIR="$sandbox/site" CONTROL_SOCKET="$sandbox/control.sock"
+  local GATEWAY_LIVEKIT_API_KEY= GATEWAY_LIVEKIT_API_SECRET= GATEWAY_LIVEKIT_URL=
+  export DB_OWNER_DSN=owner DB_DIRECT_OWNER_DSN=owner PGPASSWORD=owner
+  export JWT_SECRET=ambient SM2_PRIVATE_KEY_FILE=ambient
+  cat > "$GATEWAY_BIN" <<'HOST'
+#!/usr/bin/env bash
+set -eu
+[[ "$#" == 1 && "$1" = "--subsystems=$EXPECTED_SELECTION" ]]
+[[ "$DB_DSN" = app && "$DB_DIRECT_DSN" = app && "$DB_WORKER_DSN" = worker ]]
+[[ -z "${DB_OWNER_DSN-}${DB_DIRECT_OWNER_DSN-}${PGPASSWORD-}" ]]
+case "$EXPECTED_SELECTION" in
+  auth|all) [[ -n "$JWT_SECRET" && "$JWT_SECRET" != ambient && "$JWT_SIGNING_ALG" = ES256 ]] ;;
+  *) [[ -z "${JWT_SECRET-}${SM2_PRIVATE_KEY_FILE-}" && "$AUTHSERVER_URL" = http://127.0.0.1:12345 ]] ;;
+esac
+if [[ "$EXPECTED_SELECTION" != auth ]]; then
+  [[ "$GATEWAY_LISTEN" = 127.0.0.1:12346 && "$WEBSITE_DIR" = */site ]]
+fi
+HOST
+  chmod +x "$GATEWAY_BIN"
+  export EXPECTED_SELECTION="$selection"
+  source <(sed -n '/^run_host() {/,/^}/p' "$SCRIPT")
+  run_host "$selection"
+)
+for mode in all auth http,protocols,workers; do
+  run_host_fixture "$mode"
+done
+
 run_stack_env() {
   env TMPDIR="$sandbox" \
     E2E_DB_NAME="mailserver_e2e" \
     E2E_GATEWAY_PORT="18808" \
-    E2E_AUTH_PORT="18443" \
     E2E_S3_PORT="19000" \
     E2E_SMTP_INBOUND_PORT="11025" \
     E2E_SMTP_SUBMISSION_PORT="11587" \
@@ -68,7 +102,7 @@ assert_refused() {
     echo 'E_SEC_E2EINSTANCE hostile INSTANCE_DIR contents were disturbed' >&2
     exit 1
   }
-  [[ ! -e "$sandbox/setjoin-e2e-mailserver_e2e-18808/gateway" ]] || {
+  [[ ! -e "$sandbox/setjoin-e2e-mailserver_e2e-18808/setjoind" ]] || {
     echo 'E_SEC_E2EINSTANCE binary was written into hostile INSTANCE_DIR' >&2
     exit 1
   }

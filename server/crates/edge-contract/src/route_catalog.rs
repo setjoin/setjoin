@@ -1,6 +1,97 @@
 //! Native gateway and auth registrations grouped by their shared ownership and admission.
 
-use crate::routes::{App, Middleware, Mount, RouteGroup, RouteLimit, Scope, Target};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    LocalRust,
+    RustAuth,
+}
+
+/// Per-route budgets selected by a native HTTP registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteLimit {
+    BookingWrite,
+    Admin,
+    Auth,
+    BookingRead,
+    MeetGuestRead,
+    MeetGuestWrite,
+    Setup,
+    Recovery,
+    Telemetry,
+    LinkProtect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Middleware {
+    pub session: bool,
+    pub limiter: Option<RouteLimit>,
+}
+
+/// External path exposure. Dual registrations accept root and literal /api spellings.
+/// Their primary spelling breaks ties with independently registered literal paths.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mount {
+    Root,
+    Api,
+    DualRoot,
+    DualApi,
+}
+
+impl Mount {
+    pub fn dual(self) -> bool {
+        matches!(self, Self::DualRoot | Self::DualApi)
+    }
+    pub fn api_primary(self) -> bool {
+        matches!(self, Self::Api | Self::DualApi)
+    }
+}
+
+/// App routers run their own method checks after authentication and entitlement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum App {
+    Chat,
+    Drive,
+    Meet,
+}
+
+/// The listener or router that owns a registration. The public gateway can
+/// delegate to auth, but direct auth operations never enter its route set.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Scope {
+    Auth,
+    DirectAuth,
+    Outer,
+    /// Standalone native handlers added outside the recorded outer mux.
+    Endpoint,
+    Nested(App),
+    Root,
+    App(App),
+}
+
+impl Scope {
+    pub fn gateway(self) -> bool {
+        !matches!(self, Self::Auth | Self::DirectAuth)
+    }
+
+    pub fn outer(self) -> bool {
+        matches!(self, Self::Outer | Self::Root | Self::App(_))
+    }
+
+    pub fn fallback(self) -> bool {
+        matches!(self, Self::Root | Self::App(_))
+    }
+}
+
+/// Registrations sharing an owner and middleware. Missing middleware inherits the
+/// surrounding mux; explicit middleware with no limiter shadows a limited subtree.
+pub struct RouteGroup {
+    pub scope: Scope,
+    pub family: usize,
+    pub target: Target,
+    pub mount: Mount,
+    pub middleware: Option<Middleware>,
+    pub registrations: &'static [(&'static str, &'static str)],
+}
 
 pub static ROUTE_GROUPS: &[RouteGroup] = &[
     RouteGroup {

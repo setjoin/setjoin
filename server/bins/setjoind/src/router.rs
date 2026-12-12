@@ -1,7 +1,5 @@
 //! Own HTTP transports and ordered dispatch. Concrete handlers live in the adapter crates.
 
-#[cfg(any(test, feature = "recorded-routes"))]
-use crate::inventory;
 use crate::{http_limits, unmatched, RouteTable};
 use setjoin_http_adapters::{
     catchall, configuration, forwarded, http_gate, jmap, metrics, problem, proxy, rtc,
@@ -60,6 +58,25 @@ pub struct Gateway {
 }
 
 impl Gateway {
+    /// Exercise the direct auth listener, including its private reload route.
+    #[cfg(any(test, feature = "route-tests"))]
+    pub fn with_auth_routes(self) -> Self {
+        self.with_edge_routes(|route| !route.scope.gateway())
+    }
+
+    /// Select a subset from the actual registration table in a host fixture.
+    #[cfg(any(test, feature = "route-tests"))]
+    pub fn with_edge_routes(
+        mut self,
+        include: impl Fn(setjoin_edge_contract::routes::EdgeRoute<'static>) -> bool,
+    ) -> Self {
+        let routes = &mut Arc::get_mut(&mut self.shared)
+            .expect("new gateway is unshared")
+            .routes;
+        *routes = std::mem::take(routes).with_edge_routes(include);
+        self
+    }
+
     pub fn new(config: Config, routes: RouteTable) -> Result<Self, String> {
         setjoin_tls::install_default_provider();
         Ok(Self {
@@ -138,17 +155,6 @@ impl Gateway {
             .expect("new gateway is unshared")
             .auth_authority = Some(authority);
         self
-    }
-
-    /// Install a legacy registration subset for recording and conformance harnesses.
-    #[cfg(any(test, feature = "recorded-routes"))]
-    pub fn with_inventory(mut self, json: &str) -> Result<Self, String> {
-        let recorded = inventory::RecordedRoutes::parse(json)?;
-        Arc::get_mut(&mut self.shared)
-            .expect("new gateway is unshared")
-            .routes
-            .recorded = Some(Arc::new(recorded));
-        Ok(self)
     }
 
     /// Serves until the process ends.

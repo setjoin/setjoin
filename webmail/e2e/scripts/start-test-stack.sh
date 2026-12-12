@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # e2e/scripts/start-test-stack.sh
 # Starts all services needed for E2E testing: a fresh mailserver_e2e DB, a
-# SeaweedFS S3 backend, setjoin-auth, and setjoin-server serving
+# SeaweedFS S3 backend and setjoind serving
 # a freshly built SPA. Set E2E_SKIP_WEBMAIL_BUILD=1 only when the caller has
 # already produced and verified e2e/../build in the same run.
 set -e
@@ -41,8 +41,7 @@ source "$ROOT/scripts/ci/e2e-test-db-guard.sh"
 e2e_validate_test_db || exit $?
 INSTANCE_DIR="${TMPDIR:-/tmp}/setjoin-e2e-${DB_NAME}-${GATEWAY_PORT}"
 CONTROL_SOCKET="${E2E_CONTROL_SOCKET:-$INSTANCE_DIR/control.sock}"
-AUTH_BIN="${INSTANCE_DIR}/setjoin-auth"
-GATEWAY_BIN="${INSTANCE_DIR}/setjoin-server"
+GATEWAY_BIN="${INSTANCE_DIR}/setjoind"
 MAILCTL_BIN="${INSTANCE_DIR}/mailctl"
 UPDATER_BIN="${INSTANCE_DIR}/setjoin-updater"
 LIVEKIT_CONTAINER="setjoin-e2e-livekit-${GATEWAY_PORT}"
@@ -101,7 +100,10 @@ if [ "$LIVEKIT_MODE" = "1" ]; then
     docker stop "$LIVEKIT_CONTAINER" >/dev/null 2>&1 || true
 fi
 
-PORTS=("$GATEWAY_PORT" "$AUTH_PORT" "$S3_PORT" "$S3_MASTER_PORT" "$S3_VOLUME_PORT" "$S3_FILER_PORT" "$SMTP_INBOUND_PORT" "$SMTP_SUBMISSION_PORT" "$IMAP_PORT")
+PORTS=("$GATEWAY_PORT" "$S3_PORT" "$S3_MASTER_PORT" "$S3_VOLUME_PORT" "$S3_FILER_PORT" "$SMTP_INBOUND_PORT" "$SMTP_SUBMISSION_PORT" "$IMAP_PORT")
+if [ -n "$FLIP_DIR" ]; then
+    PORTS+=("$AUTH_PORT")
+fi
 if [ "$LIVEKIT_MODE" = "1" ]; then
     PORTS+=("$LIVEKIT_PORT" "$LIVEKIT_TCP_PORT")
 fi
@@ -113,7 +115,7 @@ for port in "${PORTS[@]}"; do
         # anything else on the port is a real conflict we must not silently clobber.
         cmd=$(ps -o command= -p "$holder" 2>/dev/null || true)
         case "$cmd" in
-            "$GATEWAY_BIN"*|"$AUTH_BIN"*|*weed\ server\ -dir=/tmp/e2e-weed.*) kill -9 "$holder" 2>/dev/null || true ;;
+            "$GATEWAY_BIN --subsystems="*|*weed\ server\ -dir=/tmp/e2e-weed.*) kill -9 "$holder" 2>/dev/null || true ;;
             *) echo "ERROR: port :$port held by a non-e2e process (pid $holder: $cmd) — free it or stop that process"; exit 1 ;;
         esac
         sleep 0.5
@@ -153,7 +155,6 @@ fi
 # credentialed DSN stays a shell/env variable for the servers below, where env
 # is not argv.
 DB_PSQL_URL="postgres://${PGUSER}@${PGHOST}:${PGPORT}/${DB_NAME}?sslmode=disable"
-DB_DSN="postgres://${PGUSER}:${PGPASSWORD}@${PGHOST}:${PGPORT}/${DB_NAME}?sslmode=disable"
 # RUNTIME identities (native-RLS, permanent since the 2026-07-03 flip): the
 # gateway/authserver connect as the NON-OWNER app role so FORCE'd policies are
 # live in every test run — the production credential shape. provision-roles.sql
@@ -161,7 +162,6 @@ DB_DSN="postgres://${PGUSER}:${PGPASSWORD}@${PGHOST}:${PGPORT}/${DB_NAME}?sslmod
 # passwords (production operators set real secrets per the deploy runbook).
 APP_DSN="postgres://setjoin_app:e2e-app@${PGHOST}:${PGPORT}/${DB_NAME}?sslmode=disable"
 WORKER_DSN="postgres://setjoin_worker:e2e-worker@${PGHOST}:${PGPORT}/${DB_NAME}?sslmode=disable"
-OWNER_DSN="$DB_DSN"   # dev cluster: mail owns the tables (owner identity)
 # A fixed key so authserver + gateway share encryption-at-rest within a run.
 # authserver requires EXACTLY 32 chars; gateway requires >=32 — so use exactly 32.
 # Scope containment (R-SECRET-SCOPE-CONTAINMENT): the disposable stack adopts
@@ -322,13 +322,12 @@ if [ "$RUST_PROFILE" = "release" ]; then
     CARGO_PROFILE_ARGS+=(--release)
 fi
 if [ "${E2E_SKIP_RUST_BUILD:-0}" = "1" ] && \
-   [ -x "$RUST_BIN_DIR/setjoin-auth" ] && \
-   [ -x "$RUST_BIN_DIR/setjoin-server" ] && \
+   [ -x "$RUST_BIN_DIR/setjoind" ] && \
    [ -x "$RUST_BIN_DIR/mailctl" ] && \
    { [ "${E2E_MANAGED_OFFICE:-0}" != "1" ] || [ -x "$RUST_BIN_DIR/setjoin-updater" ]; }; then
     echo "[e2e] Using prebuilt Rust binaries from $RUST_BIN_DIR"
 else
-    RUST_PKGS=(-p setjoin-auth -p setjoind -p setjoin-mailctl)
+    RUST_PKGS=(-p setjoind -p setjoin-mailctl)
     if [ "${E2E_MANAGED_OFFICE:-0}" = "1" ]; then
         command -v docker >/dev/null 2>&1 || { echo "ERROR: E2E_MANAGED_OFFICE=1 requires Docker"; exit 1; }
         RUST_PKGS+=(-p setjoin-updater)
@@ -336,8 +335,7 @@ else
     echo "[e2e] Building Rust binaries (${RUST_PROFILE})..."
     (cd "$ROOT/server" && cargo build --locked "${CARGO_PROFILE_ARGS[@]}" "${RUST_PKGS[@]}")
 fi
-install -m 0755 "$RUST_BIN_DIR/setjoin-auth" "$AUTH_BIN"
-install -m 0755 "$RUST_BIN_DIR/setjoin-server" "$GATEWAY_BIN"
+install -m 0755 "$RUST_BIN_DIR/setjoind" "$GATEWAY_BIN"
 install -m 0755 "$RUST_BIN_DIR/mailctl" "$MAILCTL_BIN"
 echo "[e2e] mailctl: $MAILCTL_BIN (point specs at it via MAILCTL_BIN)"
 if [ "${E2E_MANAGED_OFFICE:-0}" = "1" ]; then
@@ -346,67 +344,78 @@ if [ "${E2E_MANAGED_OFFICE:-0}" = "1" ]; then
     echo "[e2e] updater: $UPDATER_BIN (point specs at it via SETJOIN_UPDATER_BIN)"
 fi
 
-# ── Start setjoin-auth ──
-echo "[e2e] Starting setjoin-auth on :${AUTH_PORT}..."
-DB_DSN="$APP_DSN" \
-DB_WORKER_DSN="$WORKER_DSN" \
-JWT_SECRET="test-e2e-secret-key-at-least-32-chars!!" \
-DB_ENCRYPTION_KEY="$ENC_KEY" \
-AUDIT_HMAC_KEY="e2e-audit-hmac-key-32-bytes-fixed" \
-HOSTNAME="localhost" \
-LISTEN_ADDR="127.0.0.1:${AUTH_PORT}" \
-TRUSTED_PROXY_IP="127.0.0.1" \
-THREAT_RATE_LIMIT_PER_MIN="${THREAT_RATE_LIMIT_PER_MIN:-100000}" \
-THREAT_CAPTCHA_THRESHOLD="${THREAT_CAPTCHA_THRESHOLD:-100000}" \
-THREAT_TARPIT_THRESHOLD="${THREAT_TARPIT_THRESHOLD:-100000}" \
-"$AUTH_BIN" &
-AUTH_PID=$!
-echo "[e2e] setjoin-auth PID: $AUTH_PID"
+# Normal browser coverage runs in one host. The retained-web-root rehearsal
+# keeps an independent auth node alive while replacing only the HTTP process.
+INTERNAL_KEY="$(openssl rand -hex 32)"
+HOST_SUBSYSTEMS=all
+run_host() {
+    local selection=$1
+    unset DB_OWNER_DSN DB_DIRECT_OWNER_DSN PGPASSWORD POSTGRES_PASSWORD E2E_PGPASSWORD
+    unset JWT_SECRET SM2_PRIVATE_KEY_FILE AUTHSERVER_URL AUTHSERVER_JWKS_URL
+    export DB_DSN="$APP_DSN" DB_DIRECT_DSN="$APP_DSN" DB_WORKER_DSN="$WORKER_DSN"
+    export DB_ENCRYPTION_KEY="$ENC_KEY" HOSTNAME=localhost INTERNAL_API_KEY="$INTERNAL_KEY"
+    export CONFIG_PATH="$INSTANCE_DIR/$selection.env" WORM_MODE=""
+    export TRUSTED_PROXY_IP=127.0.0.1
+    export AUDIT_HMAC_KEY="e2e-audit-hmac-key-32-bytes-fixed"
+    export THREAT_RATE_LIMIT_PER_MIN="${THREAT_RATE_LIMIT_PER_MIN:-100000}"
+    export THREAT_CAPTCHA_THRESHOLD="${THREAT_CAPTCHA_THRESHOLD:-100000}"
+    export THREAT_TARPIT_THRESHOLD="${THREAT_TARPIT_THRESHOLD:-100000}"
+    case "$selection" in
+        auth|all)
+            export JWT_SIGNING_ALG=ES256
+            export JWT_SECRET="test-e2e-secret-key-at-least-32-chars!!"
+            ;;
+        http,protocols,workers)
+            export AUTHSERVER_URL="http://127.0.0.1:${AUTH_PORT}"
+            export AUTHSERVER_JWKS_URL="${AUTHSERVER_URL}/.well-known/jwks.json"
+            ;;
+        *) return 2 ;;
+    esac
+    if [ "$selection" = auth ]; then
+        export LISTEN_ADDR="127.0.0.1:${AUTH_PORT}"
+    else
+        export S3_ENDPOINT="127.0.0.1:${S3_PORT}"
+        export S3_ACCESS_KEY="${E2E_S3_ACCESS_KEY:-any}"
+        export S3_SECRET_KEY="${E2E_S3_SECRET_KEY:-anysecret}"
+        export S3_BUCKET="mailblobs"
+        export S3_SECURE="false"
+        export SETJOIN_CONTROL_SOCKET="$CONTROL_SOCKET"
+        export GATEWAY_LISTEN="127.0.0.1:${GATEWAY_PORT}"
+        export GATEWAY_TRUSTED_PROXIES="127.0.0.1"
+        export LISTEN_ADDR=":${GATEWAY_PORT}"
+        export SMTP_INBOUND_ADDR="127.0.0.1:${SMTP_INBOUND_PORT}"
+        export SMTP_SUBMISSION_ADDR="127.0.0.1:${SMTP_SUBMISSION_PORT}"
+        export IMAP_ADDR="127.0.0.1:${IMAP_PORT}"
+        export CORE_RATE_LIMIT="${CORE_RATE_LIMIT:-100000}"
+        export AUTH_RATE_LIMIT="${AUTH_RATE_LIMIT:-100000}"
+        export ADMIN_RATE_LIMIT="${ADMIN_RATE_LIMIT:-100000}"
+        export BOOKING_READ_RATE_LIMIT="${BOOKING_READ_RATE_LIMIT:-100000}"
+        export BOOKING_WRITE_RATE_LIMIT="${BOOKING_WRITE_RATE_LIMIT:-100000}"
+        export WEBSITE_DIR="$GATEWAY_WEBSITE_DIR"
+        export LIVEKIT_API_KEY="$GATEWAY_LIVEKIT_API_KEY"
+        export LIVEKIT_API_SECRET="$GATEWAY_LIVEKIT_API_SECRET"
+        export LIVEKIT_URL="$GATEWAY_LIVEKIT_URL"
+    fi
+    exec "$GATEWAY_BIN" "--subsystems=$selection"
+}
 
-# ── Start setjoin-server ──
-# One launch site so the initial boot and a rehearsal flip share the exact same
-# environment (identical DSNs, keys, and ports; only the web root may change).
+prepare_config() {
+    (umask 077; printf '%s\n' 'HOSTNAME=localhost' > "$INSTANCE_DIR/$1.env")
+}
+
+if [ -n "$FLIP_DIR" ]; then
+    HOST_SUBSYSTEMS=http,protocols,workers
+    prepare_config auth
+    run_host auth &
+    AUTH_PID=$!
+    echo "[e2e] setjoind auth PID: $AUTH_PID"
+fi
+prepare_config "$HOST_SUBSYSTEMS"
+
 launch_gateway() {
-    S3_ENDPOINT="127.0.0.1:${S3_PORT}" \
-    S3_ACCESS_KEY="${E2E_S3_ACCESS_KEY:-any}" \
-    S3_SECRET_KEY="${E2E_S3_SECRET_KEY:-anysecret}" \
-    S3_BUCKET="mailblobs" \
-    S3_SECURE="false" \
-    DB_DSN="$APP_DSN" \
-    DB_DIRECT_DSN="$APP_DSN" \
-    DB_WORKER_DSN="$WORKER_DSN" \
-    DB_OWNER_DSN="$OWNER_DSN" \
-    SETJOIN_CONTROL_SOCKET="$CONTROL_SOCKET" \
-    JWT_SECRET="test-e2e-secret-key-at-least-32-chars!!" \
-    DB_ENCRYPTION_KEY="$ENC_KEY" \
-    AUDIT_HMAC_KEY="e2e-audit-hmac-key-32-bytes-fixed" \
-    HOSTNAME="localhost" \
-    GATEWAY_ENABLED="true" \
-    GATEWAY_LISTEN="127.0.0.1:${GATEWAY_PORT}" \
-    GATEWAY_RUST_AUTH_UPSTREAM="http://127.0.0.1:${AUTH_PORT}" \
-    GATEWAY_TRUSTED_PROXIES="127.0.0.1" \
-    LISTEN_ADDR=":${GATEWAY_PORT}" \
-    SMTP_INBOUND_ADDR="127.0.0.1:${SMTP_INBOUND_PORT}" \
-    SMTP_SUBMISSION_ADDR="127.0.0.1:${SMTP_SUBMISSION_PORT}" \
-    IMAP_ADDR="127.0.0.1:${IMAP_PORT}" \
-    AUTHSERVER_URL="http://127.0.0.1:${AUTH_PORT}" \
-    AUTHSERVER_JWKS_URL="http://127.0.0.1:${AUTH_PORT}/.well-known/jwks.json" \
-    CORE_RATE_LIMIT="${CORE_RATE_LIMIT:-100000}" \
-    AUTH_RATE_LIMIT="${AUTH_RATE_LIMIT:-100000}" \
-    ADMIN_RATE_LIMIT="${ADMIN_RATE_LIMIT:-100000}" \
-    BOOKING_READ_RATE_LIMIT="${BOOKING_READ_RATE_LIMIT:-100000}" \
-    BOOKING_WRITE_RATE_LIMIT="${BOOKING_WRITE_RATE_LIMIT:-100000}" \
-    THREAT_RATE_LIMIT_PER_MIN="${THREAT_RATE_LIMIT_PER_MIN:-100000}" \
-    THREAT_CAPTCHA_THRESHOLD="${THREAT_CAPTCHA_THRESHOLD:-100000}" \
-    THREAT_TARPIT_THRESHOLD="${THREAT_TARPIT_THRESHOLD:-100000}" \
-    CONFIG_PATH="${TMPDIR:-/tmp}/e2e-config-$$.env" \
-    WEBSITE_DIR="$GATEWAY_WEBSITE_DIR" \
-    LIVEKIT_API_KEY="$GATEWAY_LIVEKIT_API_KEY" \
-    LIVEKIT_API_SECRET="$GATEWAY_LIVEKIT_API_SECRET" \
-    LIVEKIT_URL="$GATEWAY_LIVEKIT_URL" \
-    "$GATEWAY_BIN" &
+    run_host "$HOST_SUBSYSTEMS" &
     GW_PID=$!
-    echo "[e2e] setjoin-server PID: $GW_PID (web root: $GATEWAY_WEBSITE_DIR)"
+    echo "[e2e] setjoind PID: $GW_PID (web root: $GATEWAY_WEBSITE_DIR)"
 }
 
 echo "[e2e] Starting gateway on :${GATEWAY_PORT}..."
@@ -417,13 +426,14 @@ launch_gateway
 echo "[e2e] Waiting for services to be ready..."
 ready=0
 for i in $(seq 1 60); do
-    if curl -fsS "http://localhost:${AUTH_PORT}/health" >/dev/null 2>&1 && \
+    if { [ -z "$AUTH_PID" ] || curl -fsS "http://127.0.0.1:${AUTH_PORT}/ready" >/dev/null 2>&1; } && \
+       curl -fsS "http://127.0.0.1:${GATEWAY_PORT}/.well-known/jwks.json" >/dev/null 2>&1 && \
        curl -fsS "http://localhost:${GATEWAY_PORT}/health" >/dev/null 2>&1; then
         echo "[e2e] All services ready after ${i}s"
         ready=1
         break
     fi
-    if ! kill -0 "$AUTH_PID" 2>/dev/null || ! kill -0 "$GW_PID" 2>/dev/null; then
+    if { [ -n "$AUTH_PID" ] && ! kill -0 "$AUTH_PID" 2>/dev/null; } || ! kill -0 "$GW_PID" 2>/dev/null; then
         echo "ERROR: an E2E service exited before readiness" >&2
         exit 1
     fi

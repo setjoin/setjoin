@@ -74,7 +74,7 @@ Historical front-door and per-family qualification details below document how ea
 The host's `RouteTable` resolves ownership, mounts and methods through the
 [compiled Edge registrations](../../crates/edge-contract/DOX.md). Ordered local
 adapters retain their PolicyGate, session and credential requirements. The final
-catchall owns SPA and subtree fallbacks. The `recorded-routes` feature restricts
+catchall owns SPA and subtree fallbacks. The `route-tests` feature restricts
 fixtures to conformance tests. Explicit transport adapters own their clients.
 `RequestContext` carries the resolved client identity alone. The direct Rust auth proxy
 supports streamed bodies, upgrades and server-sent events. It replaces
@@ -319,7 +319,7 @@ verified factory and implementations of the public database operations.
   pinned in `tests/conformance/drain/divergences.json`) and `tests/dmarc_report_startup.rs`.
 
 Verification after integration changes: replay `rtc_recorded`, `rtc_dispatch`,
-`meet_worker_recorded`, `meet_worker_startup`, then `inventory_guard` serially
+`meet_worker_recorded`, `meet_worker_startup`, then `route_ownership` serially
 with `REQUIRE_DB=1` and `--test-threads=1`. Reload the assigned disposable database
 from this worktree before each target; clear `GOFREE_RECORD_GO_BINARY` so replay
 cannot overwrite the frozen-Go goldens. `rtc_dispatch` needs loopback port 7880;
@@ -481,7 +481,7 @@ Built-in ACME (`crates/acme`, `setjoin-acme.socket`, `acme-renewal` worker, HTTP
 - **Setup control socket (`../../crates/http-adapters/src/setup_control.rs` and `setjoin_platform::setup_control`):** `RUST_WORKERS_ON=setup-control` serves the local setup/restore Unix socket (`setup_control_recorded.rs`). Contract: [Platform DOX](../../crates/domains/platform/DOX.md#slice-acme-control-305).
 
 JMAP1 (#315): `Email/changes` is served by `../../crates/domains/jmap/src/http/changes.rs` with no feature
-toggle (`authorize_request`; the inventory entry is the switch). Order as Go:
+toggle. The request checks run in order, starting with the
 account (own mailbox; a mailbox with no delegate grant is `accountNotFound`,
 delegated accounts forward), malformed `sinceState` (`cannotCalculateChanges`),
 reducer. Goldens: `email-changes*` in `tests/conformance/jmap/goldens`.
@@ -880,10 +880,10 @@ registered in `tests/conformance/authz-deny/divergences.json`.
 
 ## Gateway configuration (#414)
 
-`inventory_guard::platform_slice_ownership_is_exhaustive_and_disjoint` pins
-`POST /admin/reload` as F08's sole ON `configuration` entry. The ON `admin-switches` slice owns
-`GET /admin/switches` and `PUT /admin/switches/{key}`. The standalone gateway validates
-an HTTP route-inventory override before starting workers or probing sidecars.
+The `route_ownership` suite checks that `POST /admin/reload` resolves to the
+platform adapter and that `GET /admin/switches` and `PUT /admin/switches/{key}`
+resolve to the platform endpoints. The host rejects retired configuration
+overrides before starting workers or probing sidecars.
 
 `src/configuration` exposes [boot's HostConfig](../../crates/boot/DOX.md#host-configuration)
 as `Settings`. The loader applies frozen Go's defaults,

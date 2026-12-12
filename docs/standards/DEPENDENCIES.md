@@ -8,7 +8,7 @@
 
 | Layer | Technology | Current | Latest (checked) | Upgrade Policy |
 |---|---|---|---|---|
-| Rust runtime | Rust | MSRV 1.97.1 (`server/`), CI 1.99+ | 1.99+ | `rustup` stable; canonical server (`setjoin-server`, `setjoin-auth`, `mailctl`, `asrbotd`, `setjoin-updater`) and client native crates. Go runtime and server modules were deleted in `#142` ([ARCH-031](../adr/ARCH-031-go-is-deleted.md)). |
+| Rust runtime | Rust | MSRV 1.97.1 (`server/`), CI 1.99+ | 1.99+ | `rustup` stable; canonical server (`setjoind`, `mailctl`, `asrbotd`, `setjoin-updater`) and client native crates. Go runtime and server modules were deleted in `#142` ([ARCH-031](../adr/ARCH-031-go-is-deleted.md)). |
 | Node runtime | Node.js | 26.6.0 local; CI uses major 26 | 26.6.0 | Development and release CI stay on the current project baseline. |
 | PostgreSQL | server compatibility target | 18.x (18.4 current) | 18.4 | Stay on latest 18.x patch. Major PG upgrades require extension audit. The 信创 CI lane intentionally also exercises PostgreSQL 17. |
 | Connection pool | PgBouncer | 1.25.2 compatibility target | 1.25.2 | Host/package deployment; patch-level updates are accepted after release-note review. |
@@ -37,7 +37,7 @@ The schema requires three extensions created in `sql/dbschema/V001__baseline.sql
 
 ## Rust Server Workspace (`server/`)
 
-All server binaries (`setjoin-server`, `setjoin-auth`, `mailctl`, `asrbotd`, `setjoin-updater`) and domain/protocol crates are locked in `server/Cargo.lock` and governed by `server/deny.toml`, `server/license-exception-reasons.toml`, `scripts/guards/check-rust-family-isolation.py`, and `scripts/guards/check-rust-license-exceptions.py`. Server-side Go modules (`mailserver`, `authserver`, `shared`, `mailctl`, `asrbot`, `tools/setjoin-release`) were deleted in `#142` ([ARCH-031](../adr/ARCH-031-go-is-deleted.md)).
+All server binaries (`setjoind`, `mailctl`, `asrbotd`, `setjoin-updater`) and domain/protocol crates are locked in `server/Cargo.lock` and governed by `server/deny.toml`, `server/license-exception-reasons.toml`, `scripts/guards/check-rust-family-isolation.py`, and `scripts/guards/check-rust-license-exceptions.py`. Server-side Go modules (`mailserver`, `authserver`, `shared`, `mailctl`, `asrbot`, `tools/setjoin-release`) were deleted in `#142` ([ARCH-031](../adr/ARCH-031-go-is-deleted.md)).
 
 **Verification commands:**
 ```bash

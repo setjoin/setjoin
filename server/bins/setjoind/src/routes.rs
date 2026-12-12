@@ -5,49 +5,70 @@ use setjoin_edge_contract::routes::{match_route, EdgeRoute, Target};
 use setjoin_http_adapters::{Body, Intercept};
 use std::sync::Arc;
 
-/// Both executables refuse obsolete operator configuration before loading services.
+/// Reject a stale operator override before opening listeners or loading services.
 pub fn override_error_from_env() -> Option<&'static str> {
     std::env::var_os("GATEWAY_ROUTE_INVENTORY")
         .is_some_and(|value| !value.is_empty())
         .then_some("GATEWAY_ROUTE_INVENTORY is retired; unset it to use native HTTP routes")
 }
 
+/// A harness can narrow the compiled catalog. It cannot change a route's
+/// listener, scope, mount, method or handler.
+#[cfg(any(test, feature = "route-tests"))]
+struct EdgeSelection {
+    items: Box<[EdgeRoute<'static>]>,
+    auth: bool,
+    root: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct RouteTable {
-    #[cfg(any(test, feature = "recorded-routes"))]
-    pub(crate) recorded: Option<Arc<crate::inventory::RecordedRoutes>>,
+    #[cfg(any(test, feature = "route-tests"))]
+    selection: Option<Arc<EdgeSelection>>,
     routes: Vec<Arc<dyn Intercept>>,
     pub(crate) policy_gate: Option<Arc<dyn crate::http_gate::HttpPolicyGate>>,
     pub(crate) catchall: bool,
 }
 
 impl RouteTable {
+    #[cfg(any(test, feature = "route-tests"))]
+    pub fn with_edge_routes(mut self, include: impl Fn(EdgeRoute<'static>) -> bool) -> Self {
+        use setjoin_edge_contract::routes::{edge_routes, Scope};
+        let items: Box<[_]> = edge_routes().filter(|route| include(*route)).collect();
+        let auth = !items.is_empty() && items.iter().all(|r| !r.scope.gateway());
+        let root = items
+            .iter()
+            .any(|r| r.scope == Scope::Root && r.path == "/" && r.method == "*");
+        self.selection = Some(Arc::new(EdgeSelection { items, auth, root }));
+        self
+    }
+
     /// Select the owner before consulting ordered adapter predicates.
     pub fn match_edge(&self, method: &Method, path: &str) -> Option<EdgeRoute<'_>> {
-        #[cfg(any(test, feature = "recorded-routes"))]
-        if let Some(recorded) = &self.recorded {
+        #[cfg(any(test, feature = "route-tests"))]
+        if let Some(selection) = &self.selection {
             return setjoin_edge_contract::routes::resolve(
-                recorded.registrations(),
+                selection.items.iter().copied(),
                 method.as_str(),
                 path,
-                recorded.auth_only(),
+                selection.auth,
             );
         }
         match_route(method.as_str(), path)
     }
 
     pub(crate) fn auth_only(&self) -> bool {
-        #[cfg(any(test, feature = "recorded-routes"))]
-        if let Some(recorded) = &self.recorded {
-            return recorded.auth_only();
+        #[cfg(any(test, feature = "route-tests"))]
+        if let Some(selection) = &self.selection {
+            return selection.auth;
         }
         false
     }
 
     pub(crate) fn has_root(&self) -> bool {
-        #[cfg(any(test, feature = "recorded-routes"))]
-        if let Some(recorded) = &self.recorded {
-            return recorded.has_root();
+        #[cfg(any(test, feature = "route-tests"))]
+        if let Some(selection) = &self.selection {
+            return selection.root;
         }
         true
     }
@@ -57,12 +78,6 @@ impl RouteTable {
             route.shutdown();
         }
     }
-    /// Historical constructor used by the recording harness.
-    #[cfg(any(test, feature = "recorded-routes"))]
-    pub fn proxy_all() -> Self {
-        Self::default()
-    }
-
     pub fn with_policy_gate(mut self, gate: impl crate::http_gate::HttpPolicyGate) -> Self {
         self.policy_gate = Some(Arc::new(gate));
         self
@@ -144,3 +159,46 @@ mod setup_status_tests {
         assert_eq!(action(&Method::POST, "/api/setup/status"), None);
     }
 }
+
+#[cfg(test)]
+mod listener_tests {
+    use super::*;
+    use setjoin_edge_contract::routes::Scope;
+
+    #[test]
+    fn direct_auth_exposes_only_its_own_listener() {
+        let auth = RouteTable::default().with_edge_routes(|route| !route.scope.gateway());
+        let reload = auth.match_edge(&Method::POST, "/admin/reload").unwrap();
+        assert_eq!(reload.scope, Scope::DirectAuth);
+        assert!(auth.match_edge(&Method::GET, "/api/setup/status").is_none());
+        assert!(auth.auth_only());
+        assert!(!auth.has_root());
+        let host = RouteTable::default();
+        assert_ne!(
+            host.match_edge(&Method::POST, "/api/admin/reload")
+                .unwrap()
+                .scope,
+            Scope::DirectAuth
+        );
+        assert!(host.has_root());
+        assert!(!host.auth_only());
+    }
+
+    #[test]
+    fn selecting_a_registration_keeps_both_mounts_but_no_fallback() {
+        let setup = RouteTable::default().with_edge_routes(|route| route.path == "/setup/status");
+        for path in ["/setup/status", "/api/setup/status", "/s%65tup/status"] {
+            assert_eq!(
+                setup.match_edge(&Method::HEAD, path).unwrap().path,
+                "/setup/status"
+            );
+            assert!(setup.match_edge(&Method::DELETE, path).is_none());
+        }
+        assert!(setup.match_edge(&Method::GET, "/admin/reload").is_none());
+        assert!(!setup.has_root());
+        assert!(!setup.auth_only());
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -3,100 +3,10 @@
 
 use setjoin_http_wire::query::unescape_percent;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Target {
-    LocalRust,
-    RustAuth,
-}
-
-/// Per-route budgets selected by a native HTTP registration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RouteLimit {
-    BookingWrite,
-    Admin,
-    Auth,
-    BookingRead,
-    MeetGuestRead,
-    MeetGuestWrite,
-    Setup,
-    Recovery,
-    Telemetry,
-    LinkProtect,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Middleware {
-    pub session: bool,
-    pub limiter: Option<RouteLimit>,
-}
-
-/// External path exposure. Dual registrations accept root and literal /api spellings.
-/// Their primary spelling breaks ties with independently registered literal paths.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Mount {
-    Root,
-    Api,
-    DualRoot,
-    DualApi,
-}
-
-impl Mount {
-    pub fn dual(self) -> bool {
-        matches!(self, Self::DualRoot | Self::DualApi)
-    }
-    pub fn api_primary(self) -> bool {
-        matches!(self, Self::Api | Self::DualApi)
-    }
-}
-
-/// App routers run their own method checks after authentication and entitlement.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum App {
-    Chat,
-    Drive,
-    Meet,
-}
-
-/// The listener or router that owns a registration. The public gateway can
-/// delegate to auth, but direct auth operations never enter its route set.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Scope {
-    Auth,
-    DirectAuth,
-    Outer,
-    /// Standalone native handlers added outside the recorded outer mux.
-    Endpoint,
-    Nested(App),
-    Root,
-    App(App),
-}
-
-impl Scope {
-    pub fn gateway(self) -> bool {
-        !matches!(self, Self::Auth | Self::DirectAuth)
-    }
-
-    pub fn outer(self) -> bool {
-        matches!(self, Self::Outer | Self::Root | Self::App(_))
-    }
-
-    pub fn fallback(self) -> bool {
-        matches!(self, Self::Root | Self::App(_))
-    }
-}
-
-/// Registrations sharing an owner and middleware. Missing middleware inherits the
-/// surrounding mux; explicit middleware with no limiter shadows a limited subtree.
-pub struct RouteGroup {
-    pub scope: Scope,
-    pub family: usize,
-    pub target: Target,
-    pub mount: Mount,
-    pub middleware: Option<Middleware>,
-    pub registrations: &'static [(&'static str, &'static str)],
-}
-
-pub use crate::route_catalog::{registrations, rule_registrations, ROUTE_GROUPS};
+pub use crate::route_catalog::{
+    registrations, rule_registrations, App, Middleware, Mount, RouteGroup, RouteLimit, Scope,
+    Target, ROUTE_GROUPS,
+};
 
 /// A borrowed registration. Pattern strings remain in the compiled catalog.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -174,7 +84,43 @@ pub fn allow_header(path: &str, app: Option<App>) -> Option<String> {
     (!methods.is_empty()).then(|| methods.into_iter().collect::<Vec<_>>().join(", "))
 }
 
-/// The recording harness supplies a subset of the same registration metadata.
+/// Split the literal mount once per request, before any segment decoding.
+/// Admission and dispatch must see the same spelling, including a root
+/// registration whose own pattern starts with `/api/`.
+#[derive(Clone, Copy)]
+pub struct RequestPath<'a> {
+    raw: &'a str,
+    api: Option<&'a str>,
+}
+
+impl<'a> RequestPath<'a> {
+    pub fn new(raw: &'a str) -> Self {
+        Self {
+            raw,
+            api: raw
+                .strip_prefix("/api")
+                .filter(|rest| rest.starts_with('/')),
+        }
+    }
+
+    /// Return the path to match and whether that match used the API mount.
+    pub fn candidate(self, mount: Mount, scope: Scope, pattern: &str) -> Option<(&'a str, bool)> {
+        match mount {
+            Mount::Root
+                if self.api.is_none() && scope != Scope::Root && pattern.starts_with("/api/") =>
+            {
+                None
+            }
+            Mount::Root => Some((self.raw, false)),
+            Mount::Api => Some((self.api?, true)),
+            Mount::DualApi | Mount::DualRoot => {
+                Some((self.api.unwrap_or(self.raw), self.api.is_some()))
+            }
+        }
+    }
+}
+
+/// Listener fixtures narrow the same compiled registration table as the host.
 pub fn resolve<'a>(
     routes: impl Iterator<Item = EdgeRoute<'a>>,
     method: &str,
@@ -182,10 +128,7 @@ pub fn resolve<'a>(
     auth_only: bool,
 ) -> Option<EdgeRoute<'a>> {
     let auth_path = is_auth_path(path);
-    // The mount itself must be literal. Only its downstream segments are decoded.
-    let stripped = path
-        .strip_prefix("/api")
-        .filter(|rest| rest.starts_with('/'));
+    let request = RequestPath::new(path);
     routes
         .filter_map(|route| {
             if (auth_path && route.family != 21)
@@ -195,19 +138,7 @@ pub fn resolve<'a>(
                 return None;
             }
             let method = method_score(route.method, method)?;
-            let (rest, mounted) = match route.mount {
-                Mount::Api => (stripped?, true),
-                Mount::DualApi | Mount::DualRoot => (stripped.unwrap_or(path), stripped.is_some()),
-                Mount::Root => {
-                    if stripped.is_none()
-                        && route.path.starts_with("/api/")
-                        && route.scope != Scope::Root
-                    {
-                        return None;
-                    }
-                    (path, false)
-                }
-            };
+            let (rest, mounted) = request.candidate(route.mount, route.scope, route.path)?;
             let mut score = path_score(route.path, rest).or_else(|| {
                 if route.mount.dual() && route.path.ends_with('/') && !rest.ends_with('/') {
                     path_score(route.path, &format!("{rest}/"))

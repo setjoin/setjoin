@@ -153,7 +153,7 @@ Ticket #257 shares one-statement scoped execution and receipt lookup in `setjoin
   The two retired sender write endpoints return 409 for well-formed requests.
   Their archived refusal and row snapshots cover that response. Rust also
   exercises foreign input, malformed input and repeats against both tenants.
-  The route inventory can bind a Rust-native endpoint directly to its contract
+  The native suite can bind an endpoint directly to its contract
   test. `PUT /admin/offline/enabled` uses this binding to measure its HTTP 410
   retirement response and require the test receipt in the same lane.
 - Coverage builds each distinct test binary once, then measures entries
@@ -1563,7 +1563,7 @@ DOX and `docs/guides/WEBMAIL_PERFORMANCE_VERIFICATION.md`.
 - All rules from root `AGENTS.md` apply here (DB security, PL/pgSQL conventions, webmail gates).
 - Server-side Rust code, HTTP/protocol handlers, and background workers live under `server/` (see `server/AGENTS.md` and `server/bins/setjoind/DOX.md`).
 - When adding a reducer, update `sql/reducers/README.md` and the relevant pgTAP tests. Ship schema, seed and changed reducer bodies through forward migrations for `mailctl schema apply`.
-- Edge contract drift and route coverage ratchet guards consume `contracts/edge/openapi/edge.v1.yaml` and `server/bins/setjoind/route-inventory.json` (`scripts/guards/check-edge-contract-drift.sh`, `scripts/guards/check-edge-contract-ratchet.sh`); gateway route inventory goldens live in `server/bins/setjoind/data/route_inventory.golden`.
+- Edge drift and coverage guards use `contracts/edge/openapi/edge.v1.yaml` and compile `server/crates/edge-contract/src/route_catalog.rs`. Run `scripts/guards/check-edge-contract-drift.sh` and `scripts/guards/check-edge-contract-ratchet.sh` after changes to registrations, mounts or middleware.
 - The expected database-schema version is **derived** from the embedded `V<NNN>__*.sql` files in `sql/dbschema/` via `server/crates/schema/` — adding a `V<NNN>__*.sql` bumps it automatically, with no manual constant to increment.
 
 ---

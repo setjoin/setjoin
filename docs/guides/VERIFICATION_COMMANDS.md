@@ -21,7 +21,7 @@ configuration error is an evidence failure, not a clean result.
 
 ## Build and verification
 
-- Build: `bash scripts/ci/build.sh` (builds Rust binaries `setjoin-server`, `setjoin-auth`, `mailctl`, `asrbotd`, `setjoin-updater` and webmail)
+- Build: `bash scripts/ci/build.sh` (builds Rust binaries `setjoind`, `mailctl`, `asrbotd`, `setjoin-updater` and webmail)
 - Test: `bash scripts/test.sh` (runs Rust server tests, pgTAP, and webmail Vitest)
 - Lint: `bash scripts/ci/lint.sh`
 - Webmail (inside `webmail/`): `npm run check`, `npm run lint`, `npm run lint:css`, `npm run test:performance`, `npm run test` (use `npx vitest run --maxWorkers=2 --reporter=dot` on Windows hosts to prevent parallel cold-import starvation and 300 KB log truncation)
@@ -32,7 +32,7 @@ configuration error is an evidence failure, not a clean result.
 - Complete verification matrix: `bash scripts/verify-all.sh list`; `all` runs deterministic local lanes and `extended` adds an explicitly bounded live browser origin.
 - Browser lanes route through `scripts/ci/playwright-supported.sh`: supported hosts run locally, unsupported Linux fails closed unless an explicit loopback endpoint reaches a separate supported browser host; the exact-version container is diagnostic because it still shares the host kernel.
 - Fresh test DB: `bash scripts/load-test-schema.sh`
-- Server archive staging (no publishing): `scripts/deploy/package-server-release.sh` (stages Rust `setjoin-server`, `setjoin-auth`, `mailctl`, `asrbotd`, `setjoin-updater` and webmail); contract test `python3 scripts/deploy/test-package-server-release.py`
+- Server archive staging (no publishing): `scripts/deploy/package-server-release.sh` (stages Rust `setjoind`, `mailctl`, `asrbotd`, `setjoin-updater` and webmail); contract test `python3 scripts/deploy/test-package-server-release.py`
 - Toolchain-upgrade smoke: `bash scripts/deploy/post-upgrade-smoke.sh`
 - Three-stack deployment rehearsal: `RUN_PREFIX=<unique> bash scripts/deploy/unified-deployment-readiness.sh provision`; use `resume-provision` only for its guarded pre-install retry path.
 - Portable rewind after successful A/B provisioning and updater rehearsal: `RUN_PREFIX=<same> REWIND_ATTEMPT=<new> bash scripts/deploy/transactional-upgrade-rehearsal.sh rewind`.
@@ -49,13 +49,9 @@ configuration error is an evidence failure, not a clean result.
   required check; pull requests run only `pr-precheck.yml`, whose `aggregate` gates its `light` quick check and its `integration` job (selected `tests/*.rs` targets on the lane Postgres; selection self-test `python3 scripts/ci/precheck-integration.py selftest`); a push to `main` only refreshes caches, and a nightly 02:30 UTC run is the full-lane backstop), or locally `LANE_PG_PORT=<port> PGPASSWORD=<pw> bash scripts/ci/server-rust-parallel-lane.sh`
   (runs nextest with serial groups for docker/fixed-port/`/dev/shm` binaries; on a dev host `LANE_MODE=serial` is the serial fallback).
 - Upgrade contract guard: `bash scripts/guards/check-upgrade-contracts.sh`
-- HTTP socket activation on a root/systemd host: `python3 scripts/deploy/test-gateway-systemd.py <built-setjoin-server>`
-  (temporary `gofree-t13-*` units; checks capability-empty execution and queued
-  connections during restart; public TLS/installer handover is not covered).
-- Installer front door (#264 / #142): `bash deploy/scripts/test-install-front-door.sh [<built-setjoin-server>]`
-  (unchanged unit name `setjoin-gateway.service` executing `setjoin-server`, Rust `*.prev` rollback; with a binary it runs the rendered config, and as
-  root on systemd the rendered socket+service under `gofree-t13-*` names —
-  `REQUIRE_SYSTEMD=1` makes that arm mandatory).
+- For socket activation, run `python3 scripts/deploy/test-gateway-systemd.py <built-setjoind>` and `python3 scripts/deploy/test-tls-front-systemd.py <built-setjoind>` on a disposable root/systemd host. They check listener ownership and queued HTTP and HTTPS requests during restarts.
+- For the installer front door, run `bash deploy/scripts/test-install-front-door.sh [<built-setjoind>]`. Supply the binary to exercise the rendered configuration. Set `REQUIRE_SYSTEMD=1` to require the guest test.
+- For local launch and cleanup behavior, run `bash scripts/dev/dev.test.sh`, `bash scripts/ci/cleanup-test-env.test.sh`, and `bash webmail/e2e/scripts/start-test-stack.test.sh`.
 - Future-code test evidence: `docs/standards/AI_ASSISTED_TESTING.md`
 
 The canonical core lane retains Rust/nextest results, verbose pgTAP/TAP, Vitest JSON, and

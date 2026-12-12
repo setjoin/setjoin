@@ -30,29 +30,11 @@ if not uniq_files and not (root / "server").exists():
     print(f"missing server/ under {root}", file=sys.stderr)
     sys.exit(2)
 
-# Pre-existing sites (keyed by (component, rel_under_src) so gateway->setjoind rename keeps continuity).
-RATCHET_MAX = {
-    ("gateway", "drive.rs"): 3,
-    ("setjoind", "drive.rs"): 3,
-    ("gateway", "runtime/workers.rs"): 1,
-    ("setjoind", "runtime/workers.rs"): 1,
-    ("gateway", "supervisor/legacy.rs"): 1,
-    ("setjoind", "supervisor/legacy.rs"): 1,
-    ("backup", "worker.rs"): 2,
-}
-
 swallow_re = re.compile(r"\blet\s+_\s*=\s*[^;\n]*\.commit\s*\(\s*\)\s*\.await\s*;")
-counts = {}
-locations = {}
+locations = []
 
 for path in uniq_files:
     rel = path.relative_to(root).as_posix()
-    # Extract (component_dir, rel_under_src)
-    parts = rel.split("/src/", 1)
-    comp = parts[0].split("/")[-1]
-    sub = parts[1] if len(parts) == 2 else rel
-    key = (comp, sub)
-
     text = path.read_text(encoding="utf-8", errors="replace")
     depth = 0
     in_cfg_test = False
@@ -71,30 +53,21 @@ for path in uniq_files:
         if stripped.startswith("//"):
             continue
         if swallow_re.search(raw):
-            counts[key] = counts.get(key, 0) + 1
-            locations.setdefault(key, []).append(f"{rel}:{lineno}")
+            locations.append(f"{rel}:{lineno}")
 
-errors = []
-for key, count in sorted(counts.items()):
-    allowed = RATCHET_MAX.get(key, 0)
-    if count > allowed:
-        locs = ", ".join(locations[key])
-        errors.append(f"{key[0]}/{key[1]}: found {count} swallowed `.commit().await` (allowed <= {allowed}) at [{locs}]")
-
-if errors:
-    for e in errors:
-        print(f"FAIL: {e}", file=sys.stderr)
+if locations:
+    for site in locations:
+        print(f"FAIL: swallowed commit result at {site}", file=sys.stderr)
     sys.exit(1)
 
-total = sum(counts.values())
-print(f"no-swallowed-commit guard: PASS (legacy={total}/7, {len(uniq_files)} file(s) scanned)")
+print(f"no-swallowed-commit guard: PASS ({len(uniq_files)} files scanned)")
 PY
 }
 
 if [ "${1:-}" = "--self-test" ]; then
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
-  mkdir -p "$tmp/pos/server/bins/setjoind/src" "$tmp/neg/server/bins/setjoind/src"
+  mkdir -p "$tmp/pos/server/bins/setjoind/src" "$tmp/neg/server/bins/setjoind/src/runtime"
   cat >"$tmp/pos/server/bins/setjoind/src/good.rs" <<'EOF'
 //! Example doc: let _ = tx.commit().await;
 pub async fn ok(tx: Tx) -> Result<(), E> {
@@ -106,7 +79,7 @@ mod tests {
     async fn test_ok(tx: Tx) { let _ = tx.commit().await; }
 }
 EOF
-  cat >"$tmp/neg/server/bins/setjoind/src/bad.rs" <<'EOF'
+  cat >"$tmp/neg/server/bins/setjoind/src/runtime/workers.rs" <<'EOF'
 pub async fn bad(tx: Tx) {
     let _ = tx.commit().await;
 }

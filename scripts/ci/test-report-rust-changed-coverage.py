@@ -589,14 +589,14 @@ class RustChangedCoverageTests(unittest.TestCase):
                 "@@ -1,0 +1,2 @@\n"
                 "+pub struct GeneratedDto { pub a: i32 }\n"
                 "+pub struct GeneratedDto2 { pub b: i32 }\n"
-                "diff --git a/server/bins/setjoind/src/shim_exec.rs b/server/bins/setjoind/src/shim_exec.rs\n"
-                "--- a/server/bins/setjoind/src/shim_exec.rs\n"
-                "+++ b/server/bins/setjoind/src/shim_exec.rs\n"
+                "diff --git a/server/bins/setjoind/src/router.rs b/server/bins/setjoind/src/router.rs\n"
+                "--- a/server/bins/setjoind/src/router.rs\n"
+                "+++ b/server/bins/setjoind/src/router.rs\n"
                 "@@ -1,0 +1,1 @@\n"
-                "+fn shim() {}\n"
-                "diff --git a/server/bins/setjoind/src/bin/setjoin-server-shim.rs b/server/bins/setjoind/src/bin/setjoin-server-shim.rs\n"
-                "--- a/server/bins/setjoind/src/bin/setjoin-server-shim.rs\n"
-                "+++ b/server/bins/setjoind/src/bin/setjoin-server-shim.rs\n"
+                "+fn dispatch() {}\n"
+                "diff --git a/server/bins/setjoind/src/main.rs b/server/bins/setjoind/src/main.rs\n"
+                "--- a/server/bins/setjoind/src/main.rs\n"
+                "+++ b/server/bins/setjoind/src/main.rs\n"
                 "@@ -1,0 +1,1 @@\n"
                 "+fn main() {}\n"
                 "diff --git a/server/crates/authz/tests/suite_misc.rs b/server/crates/authz/tests/suite_misc.rs\n"
@@ -632,6 +632,20 @@ class RustChangedCoverageTests(unittest.TestCase):
                                 ],
                             ),
                             llvm_file(
+                                str(tmp / "server/bins/setjoind/src/router.rs"),
+                                [
+                                    [1, 1, 1, True, True, False],
+                                    [1, 28, 0, False, False, False],
+                                ],
+                            ),
+                            llvm_file(
+                                str(tmp / "server/bins/setjoind/src/main.rs"),
+                                [
+                                    [1, 1, 1, True, True, False],
+                                    [1, 28, 0, False, False, False],
+                                ],
+                            ),
+                            llvm_file(
                                 str(tmp / "server/crates/mime/src/lib.rs"),
                                 [
                                     [1, 1, 1, True, True, False],
@@ -662,9 +676,9 @@ class RustChangedCoverageTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             doc = json.loads(out.read_text())
             self.assertEqual(doc["status"], "pass")
-            self.assertEqual(doc["executableLines"], 1)
-            self.assertEqual(doc["coveredLines"], 1)
-            self.assertEqual(len(doc["excludedFiles"]), 5)
+            self.assertEqual(doc["executableLines"], 3)
+            self.assertEqual(doc["coveredLines"], 3)
+            self.assertEqual(len(doc["excludedFiles"]), 3)
 
     def test_singular_test_suffix_module_mechanically_excluded(self):
         with tempfile.TemporaryDirectory(prefix="rust-cov-s4-test-suffix-") as d:

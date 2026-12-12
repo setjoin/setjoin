@@ -5,7 +5,7 @@ bottom; each step names the exact command and the expected output.
 
 > **Architecture in one line:** business logic lives in PL/pgSQL reducers
 > (`sql/reducers/`, `sql/auth/reducers/`); the canonical Rust
-> server (`server/`: `setjoin-server`, `setjoin-auth`, `mailctl`, `asrbotd`,
+> server (`server/`: `setjoind`, `mailctl`, `asrbotd`,
 > `setjoin-updater`) translates protocols and orchestrates requests (Go deleted in
 > `#142`, [`ARCH-031`](docs/adr/ARCH-031-go-is-deleted.md)).
 > Read [`AGENTS.md`](AGENTS.md) (project rules + the per-area doc index) and
@@ -17,7 +17,7 @@ Versions match `server/Cargo.toml` and the build scripts — install at least th
 
 | Tool         | Version | Why                                              |
 |--------------|---------|--------------------------------------------------|
-| Rust (`cargo` + `rustfmt` + `clippy` + `llvm-tools`) | 1.97.1+ (CI: 1.99+) | canonical server binaries (`setjoin-server`, `setjoin-auth`, `mailctl`, `asrbotd`, `setjoin-updater`) and client native crates |
+| Rust (`cargo` + `rustfmt` + `clippy` + `llvm-tools`) | 1.97.1+ (CI: 1.99+) | canonical server binaries (`setjoind`, `mailctl`, `asrbotd`, `setjoin-updater`) and client native crates |
 | Node + npm   | 20+     | webmail (Svelte 5 / Vite 8)                       |
 | PostgreSQL   | 18+     | server **and** `psql` client; all data + logic   |
 | pg_prove     | any     | pgTAP runner (`cpan TAP::Parser::SourceHandler::pgTAP`) |
@@ -142,7 +142,11 @@ bash scripts/ci/lint.sh             # Rust + web type/ESLint/Stylelint checks
 bash scripts/ci/quality.sh fast     # all authored-language change-time checks
 bash scripts/ci/quality.sh full     # fast + Clippy/platform-owned checks
 bash scripts/dev/e2e.sh [imap|smtp|ldap]   # protocol end-to-end tests
-bash scripts/ci/setup-test-env.sh         # run the live dev server (needs weed)
+# Use a dedicated, disposable local PostgreSQL cluster with the E2E marker.
+# This resets mailserver_test and provisions cluster-wide test roles.
+bash scripts/ci/setup-test-env.sh --keep-running  # needs weed and Webmail dependencies
+# Open http://127.0.0.1:8443/setup. Read the token from the printed local path.
+bash scripts/ci/cleanup-test-env.sh
 ```
 
 ## Focused architecture checks
@@ -204,7 +208,7 @@ npm test           # Vitest
 |-----------------|--------------------------------|
 | Project rules + index | [`AGENTS.md`](AGENTS.md)  |
 | Domain glossary | [`CONTEXT.md`](CONTEXT.md)      |
-| Rust server (`setjoin-server`, `setjoin-auth`, `mailctl`, `asrbotd`, `setjoin-updater`) | [`server/AGENTS.md`](server/AGENTS.md) |
+| Rust server (`setjoind`, `mailctl`, `asrbotd`, `setjoin-updater`) | [`server/AGENTS.md`](server/AGENTS.md) |
 | SQL schema, reducers & pgTAP | [`sql/AGENTS.md`](sql/AGENTS.md) |
 | Webmail SvelteKit SPA | [`webmail/AGENTS.md`](webmail/AGENTS.md) |
 | Deployment templates & scripts | [`deploy/AGENTS.md`](deploy/AGENTS.md) |

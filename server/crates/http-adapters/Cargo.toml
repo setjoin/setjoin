@@ -6,9 +6,6 @@ rust-version.workspace = true
 publish.workspace = true
 autotests = false
 
-[features]
-recorded-routes = []
-
 [dependencies]
 async_zip = { version = "=0.0.19", default-features = false, features = ["tokio", "deflate"] }
 base64 = "=0.22.1"

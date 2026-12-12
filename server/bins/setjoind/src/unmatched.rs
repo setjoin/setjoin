@@ -120,27 +120,21 @@ mod tests {
         }
     }
 
-    /// Every method x every bundled row: a redirect fires only for the bare spelling of
+    /// Across all methods and native registrations, a redirect fires only for the bare spelling of
     /// a gateway/auth F21 `/auth/.../` subtree row, and always points at that row.
     #[test]
     fn a_redirect_fires_only_for_f21_auth_subtree_rows() {
         let table = RouteTable::default();
-        let doc: serde_json::Value = serde_json::from_str(crate::inventory::BUNDLED).unwrap();
-        let rows = doc["routes"].as_array().unwrap();
+        use setjoin_edge_contract::routes::edge_routes;
+
         let subtree = |path: &str| {
-            rows.iter().any(|r| {
-                matches!(r["listener"].as_str(), Some("gateway" | "auth"))
-                    && r["family"] == "F21"
-                    && r["path"] == path
-                    && path.starts_with("/auth/")
-                    && path.ends_with('/')
-            })
+            path.starts_with("/auth/")
+                && path.ends_with('/')
+                && edge_routes().any(|r| r.family == 21 && r.path == path)
         };
-        for row in rows {
-            let Some(path) = row["path"].as_str() else {
-                continue;
-            };
-            if path.contains('{') || !matches!(row["listener"].as_str(), Some("gateway" | "auth")) {
+        for row in edge_routes() {
+            let path = row.path;
+            if path.contains('{') {
                 continue;
             }
             let bare = if path.len() > 1 {

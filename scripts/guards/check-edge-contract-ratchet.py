@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Monotonic CI coverage ratchet for Setjoin HTTP EdgeContract (#561).
 
-Reads `server/bins/setjoind/route-inventory.json`, filters to contractable
+Compiles the native EdgeContract route groups and filters to contractable
 non-JMAP / non-DAV / non-internal / non-SPA-catchall HTTP routes, and enforces:
   1. No new contractable route may be added without an OpenAPI 3.1 entry in
      `contracts/edge/openapi/edge.v1.yaml` (legacy uncovered set is a hard ceiling).
@@ -12,7 +12,7 @@ non-JMAP / non-DAV / non-internal / non-SPA-catchall HTTP routes, and enforces:
      not raw `fetch`/`httpRequest`/`typedFetch`, and the webmail-bound count may
      never regress below `webmail_bound_routes_floor`.
   4. All contracted OpenAPI operations are transparently accounted for as either
-     inventory-backed covered routes or explicit gateway-level liveness routes
+     registration-backed covered routes or explicit gateway-level liveness routes
      (`GET /healthz`, `GET /_gateway/healthz`).
   5. When `--diff-base <git-ref>` is provided, fails closed on invalid refs,
      rejects any added/modified contractable route lacking an EdgeContract entry,
@@ -30,6 +30,8 @@ import re
 import subprocess
 import sys
 from typing import Any
+
+from edge_routes import CATALOG, load_routes
 
 EXCLUDED_LISTENERS = frozenset({"control", "asrbot", "fedharness", "acme"})
 EXCLUDED_PROTOCOL_PREFIXES = ("/jmap", "/dav", "/caldav", "/carddav", "/.well-known", "/mcp")
@@ -94,12 +96,12 @@ def canonical_route_key(entry: dict[str, Any]) -> str:
     return f"{method} {normalize_path(str(entry.get('path', '')))}"
 
 
-def extract_contractable_inventory(
-    inventory_data: dict[str, Any],
+def extract_contractable_routes(
+    entries: list[dict[str, str]],
 ) -> dict[str, list[dict[str, Any]]]:
     routes: dict[str, list[dict[str, Any]]] = {}
-    for entry in inventory_data.get("routes", []):
-        if not isinstance(entry, dict) or not is_contractable_route(entry):
+    for entry in entries:
+        if not is_contractable_route(entry):
             continue
         key = canonical_route_key(entry)
         routes.setdefault(key, []).append(entry)
@@ -186,13 +188,13 @@ def scan_webmail_bindings(
     return bound, legacy_regressions
 
 
-def verify_git_ref(repo_root: pathlib.Path, diff_base: str) -> None:
+def verify_git_ref(repo_root: pathlib.Path, diff_base: str) -> str:
     try:
-        subprocess.check_output(
-            ["git", "-C", str(repo_root), "rev-parse", "--verify", f"{diff_base}^{{commit}}"],
+        return subprocess.check_output(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--end-of-options", f"{diff_base}^{{commit}}"],
             stderr=subprocess.DEVNULL,
             text=True,
-        )
+        ).strip()
     except subprocess.CalledProcessError as exc:
         raise ValueError(f"cannot resolve --diff-base '{diff_base}' to a git commit") from exc
 
@@ -210,41 +212,27 @@ def git_show_optional(repo_root: pathlib.Path, diff_base: str, rel_path: str) ->
     )
 
 
-def diff_inventory_against_git(
-    repo_root: pathlib.Path,
-    inventory_rel: str,
-    current_data: dict[str, Any],
-    diff_base: str,
+def changed_routes(
+    base: list[dict[str, str]], current: list[dict[str, str]]
 ) -> set[str]:
-    raw = git_show_optional(repo_root, diff_base, inventory_rel)
-    if raw is None and inventory_rel == "server/bins/setjoind/route-inventory.json":
-        # A PR can move the file and change a contract in the same diff.
-        raw = git_show_optional(repo_root, diff_base, "server/bins/gateway/route-inventory.json")
-    if raw is None:
-        return set(extract_contractable_inventory(current_data))
-    base_data = json.loads(raw)
-    base_map = extract_contractable_inventory(base_data)
-    curr_map = extract_contractable_inventory(current_data)
-
-    touched: set[str] = set()
-    for key, curr_entries in curr_map.items():
-        if key not in base_map:
-            touched.add(key)
-        else:
-            base_norm = json.dumps(base_map[key], sort_keys=True)
-            curr_norm = json.dumps(curr_entries, sort_keys=True)
-            if base_norm != curr_norm:
-                touched.add(key)
-    return touched
+    # Before Scope, outer/listener carried the public dispatch distinction.
+    # Compare the other group fields too, including mount, owner and budgets.
+    if base[0]["scope"] == "-":
+        current = [dict(row, scope="-") for row in current]
+    previous = extract_contractable_routes(base)
+    return {
+        key for key, rows in extract_contractable_routes(current).items()
+        if previous.get(key) != rows
+    }
 
 
 def main() -> int:
     repo_root = pathlib.Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--inventory",
+        "--catalog",
         type=pathlib.Path,
-        default=repo_root / "server" / "bins" / "setjoind" / "route-inventory.json",
+        default=repo_root / CATALOG,
     )
     parser.add_argument(
         "--openapi",
@@ -276,8 +264,15 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    inventory_data = json.loads(args.inventory.read_text(encoding="utf-8"))
-    contractable = extract_contractable_inventory(inventory_data)
+    try:
+        entries = load_routes(repo_root, catalog=args.catalog)
+        if args.diff_base:
+            commit = verify_git_ref(repo_root, args.diff_base)
+            base = load_routes(repo_root, commit=commit)
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        print(f"EDGE-CONTRACT-RATCHET-FAIL: {exc}", file=sys.stderr)
+        return 1
+    contractable = extract_contractable_routes(entries)
     contractable_keys = set(contractable.keys())
 
     openapi_doc = load_yaml_via_breaking(repo_root, args.openapi)
@@ -318,7 +313,7 @@ def main() -> int:
         args.ratchet.parent.mkdir(parents=True, exist_ok=True)
         args.ratchet.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         print(
-            f"Wrote {args.ratchet}: {len(covered)}/{len(contractable_keys)} inventory covered "
+            f"Wrote {args.ratchet}: {len(covered)}/{len(contractable_keys)} registrations covered "
             f"(+{len(gateway_liveness)} gateway liveness = {len(openapi_ops)} contracted ops), "
             f"{len(webmail_bound)} webmail-bound, {len(uncovered)} legacy uncovered"
         )
@@ -345,7 +340,7 @@ def main() -> int:
         errors.append(f"previously contracted gateway liveness route dropped: {route}")
     for route in unaccounted_openapi:
         errors.append(
-            f"OpenAPI operation not present in route-inventory.json or gateway liveness allowlist: {route}"
+            f"OpenAPI operation not present in native registrations or gateway liveness allowlist: {route}"
         )
 
     for route in sorted(set(uncovered) - legacy_ceiling):
@@ -358,17 +353,7 @@ def main() -> int:
     errors.extend(legacy_regressions)
 
     if args.diff_base:
-        try:
-            verify_git_ref(repo_root, args.diff_base)
-        except ValueError as exc:
-            print(f"EDGE-CONTRACT-RATCHET-FAIL: {exc}", file=sys.stderr)
-            return 1
-
-        try:
-            inv_rel = args.inventory.resolve().relative_to(repo_root.resolve()).as_posix()
-        except ValueError:
-            inv_rel = "server/bins/setjoind/route-inventory.json"
-        touched = diff_inventory_against_git(repo_root, inv_rel, inventory_data, args.diff_base)
+        touched = changed_routes(base, entries)
         for route in sorted(touched - openapi_ops):
             errors.append(
                 f"route added/modified since {args.diff_base} lacks EdgeContract entry: {route}"
@@ -379,7 +364,7 @@ def main() -> int:
             ratchet_rel = args.ratchet.resolve().relative_to(repo_root.resolve()).as_posix()
         except ValueError:
             ratchet_rel = "config/edge-contract-ratchet.json"
-        base_ratchet_raw = git_show_optional(repo_root, args.diff_base, ratchet_rel)
+        base_ratchet_raw = git_show_optional(repo_root, commit, ratchet_rel)
         if base_ratchet_raw is not None:
             base_ratchet = json.loads(base_ratchet_raw)
             base_floor = int(base_ratchet.get("covered_routes_floor", 0))

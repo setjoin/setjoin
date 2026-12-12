@@ -40,8 +40,6 @@ pub mod activation;
 pub mod cert_monitor;
 pub mod http_limits;
 pub mod imap_runtime;
-#[cfg(any(test, feature = "recorded-routes"))]
-pub mod inventory;
 pub mod oidc_namespace;
 pub mod routes;
 pub mod runtime;
