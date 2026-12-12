@@ -1,46 +1,70 @@
-//! #455 signed offline-update HTTP parity.
+//! Public offline files, appcast and authenticated uploads.
 use crate::common;
 use crate::platform_oracle;
 #[tokio::test]
-async fn appcast_matches_frozen_go()->Result<(),common::BoxError>{
-    for case in ["success","scoped","invalid"] {eprintln!("ORACLE-CASE airgap-feed {case}");platform_oracle::updates::run("airgap-feed",case,None).await?;}
+async fn appcast_http_contract() -> Result<(), common::BoxError> {
+    for case in ["success", "scoped", "invalid"] {
+        platform_oracle::updates::run("airgap-feed", case, None).await?;
+    }
     Ok(())
 }
 #[tokio::test]
-async fn appcast_status_mutant_is_rejected()->Result<(),common::BoxError>{
-    platform_oracle::updates::run("airgap-feed","success-status-mutant",None).await
+async fn appcast_rejects_invalid_url() -> Result<(), common::BoxError> {
+    platform_oracle::updates::run("airgap-feed", "invalid-encoding", None).await
 }
 
 #[tokio::test]
-async fn appcast_head_keeps_frozen_go_length()->Result<(),common::BoxError>{
-    platform_oracle::updates::run("airgap-feed","head",None).await
+async fn appcast_head_has_method_error_length() -> Result<(), common::BoxError> {
+    platform_oracle::updates::run("airgap-feed", "head", None).await
 }
 #[tokio::test]
-async fn file_matches_frozen_go()->Result<(),common::BoxError>{
-    for case in ["success","scoped","invalid","range","bad-range","not-modified","head","expired","tampered"] {
-        eprintln!("ORACLE-CASE airgap-file {case}");
-        platform_oracle::updates::run("airgap-file",case,None).await?;
-    }Ok(())
+async fn file_http_contract() -> Result<(), common::BoxError> {
+    for case in [
+        "success",
+        "scoped",
+        "invalid",
+        "range",
+        "bad-range",
+        "not-modified",
+        "head",
+        "expired",
+        "tampered",
+    ] {
+        platform_oracle::updates::run("airgap-file", case, None).await?;
+    }
+    Ok(())
 }
 #[tokio::test]
-async fn file_status_mutant_is_rejected()->Result<(),common::BoxError>{
-    platform_oracle::updates::run("airgap-file","success-status-mutant",None).await
+async fn file_rejects_invalid_url() -> Result<(), common::BoxError> {
+    platform_oracle::updates::run("airgap-file", "invalid-encoding", None).await
 }
 
 #[tokio::test]
-async fn upload_matches_frozen_go()->Result<(),common::BoxError>{
-    for case in ["success","scoped","invalid","repeat","rollback","missing-slug","traversal","bad-metadata","bad-signature","hash-mismatch","no-roots","denied"] {
-        eprintln!("ORACLE-CASE airgap-upload {case}");platform_oracle::updates::run("airgap-upload",case,None).await?;
-    }Ok(())
+async fn upload_http_contract() -> Result<(), common::BoxError> {
+    for case in [
+        "success",
+        "scoped",
+        "invalid",
+        "repeat",
+        "rollback",
+        "missing-slug",
+        "traversal",
+        "bad-metadata",
+        "bad-signature",
+        "hash-mismatch",
+        "no-roots",
+        "denied",
+    ] {
+        platform_oracle::updates::run("airgap-upload", case, None).await?;
+    }
+    Ok(())
 }
 #[tokio::test]
-async fn upload_status_mutant_is_rejected()->Result<(),common::BoxError>{
-    platform_oracle::updates::run("airgap-upload","success-status-mutant",None).await
+async fn upload_rejects_invalid_url() -> Result<(), common::BoxError> {
+    platform_oracle::updates::run("airgap-upload", "invalid-encoding", None).await
 }
 
-// #542: the scoped upload replays against the reviewed security expectation
-// (platform/divergences.json); mutant upgrade-scoped-grant-airgap-upload.
 #[tokio::test]
-async fn upload_scoped()->Result<(),common::BoxError>{
-    platform_oracle::updates::run("airgap-upload","scoped",None).await
+async fn upload_scoped() -> Result<(), common::BoxError> {
+    platform_oracle::updates::run("airgap-upload", "scoped", None).await
 }

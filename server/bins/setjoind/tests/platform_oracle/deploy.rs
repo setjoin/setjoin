@@ -1,5 +1,5 @@
 //! Real SSH protocol peer: authenticate the fixture key, capture commands, never execute.
-use crate::common::{self, BoxError};
+use crate::common::BoxError;
 use russh::{
     keys::{Algorithm, PrivateKey, PublicKey},
     server::{self, Server as _, VerifiedPublicKey},
@@ -174,12 +174,6 @@ impl Peer {
     pub fn command_count(&self) -> usize {
         self.commands.lock().unwrap().len()
     }
-    pub fn environment(&self) -> Vec<(&'static str, String)> {
-        vec![
-            ("DEPLOY_HOST_KEY", self.host_key.clone()),
-            ("DEPLOY_SEAWEEDFS_SHA256", "a".repeat(64)),
-        ]
-    }
     pub fn body(&self, body: &str) -> Result<String, BoxError> {
         let mut out = body.replace(
             "\"{{ssh-inline-key}}\"",
@@ -190,72 +184,241 @@ impl Peer {
         }
         Ok(out)
     }
-    pub fn names(&self, text: &str) -> String {
-        let mut out = text.replace(&self.host_key, "ssh-ed25519 <pinned-host-key>");
-        for (i, address) in self.addresses.iter().enumerate() {
-            out = out.replace(address, &format!("<node-{}>", i + 1));
-        }
-        out
-    }
-    pub fn observation(&self) -> Result<Value, BoxError> {
+    /// Only the in-process peer receives this data. Failure diagnostics report
+    /// the operation and node, never the original command or its substitutions.
+    pub(super) fn check_trace(&self, completed: usize, first_only: bool) -> Result<(), BoxError> {
         let commands = self.commands.lock().unwrap();
-        let pattern = regex::Regex::new("health_check_password\\s*=\\s*'([0-9a-f]{32})'")?;
-        let passwords = commands
-            .iter()
-            .filter_map(|(_, cmd)| pattern.captures(cmd).map(|m| m[1].to_owned()))
-            .collect::<Vec<_>>();
-        if passwords
-            .chunks(3)
-            .any(|run| run.iter().any(|value| Some(value) != run.first()))
-        {
-            return Err("pgpool did not use one shared generated password".into());
-        }
-        Ok(json!(commands
-            .iter()
-            .map(|(node, command)| {
-                let mut cmd = self.names(command);
-                for password in &passwords {
-                    cmd = cmd.replace(password, "<verified-pgpool-password>");
+        let mut trace = commands.iter();
+        let mut previous = None;
+        let pass = regex::Regex::new(r"health_check_password\s*=\s*'([0-9a-f]{32})'")?;
+        for _ in 0..completed {
+            for node in 0..3 {
+                expect(&mut trace, node, "echo ok && hostname")?;
+            }
+            let mut install = None;
+            for node in 0..3 {
+                let cmd = command(&mut trace, node)?;
+                if install.is_some_and(|prior| prior != cmd) {
+                    return Err("package installers disagree".into());
                 }
-                json!({"node":node+1,"command":cmd})
-            })
-            .collect::<Vec<_>>()))
-    }
-    pub fn assert_public(&self, text: &str) -> Result<(), BoxError> {
-        if text.contains("-----BEGIN") || text.contains("gofree-plat2b-node-password") {
-            return Err("wizard status exposed node credential material".into());
+                install = Some(cmd);
+                check_install(cmd)?;
+            }
+            let primary = self.addresses[0].parse::<std::net::SocketAddr>()?.ip();
+            for standby in [1, 2] {
+                for cmd in [
+                    "systemctl stop postgresql".to_owned(),
+                    "rm -rf /var/lib/postgresql/18/main".into(),
+                    format!("pg_basebackup -h {primary} -D /var/lib/postgresql/18/main -U replicator -P -X stream"),
+                    "touch /var/lib/postgresql/18/main/standby.signal".into(),
+                    format!("echo 'primary_conninfo = host={primary} port=5432 user=replicator' >> /var/lib/postgresql/18/main/postgresql.auto.conf"),
+                    "systemctl start postgresql".into()
+                ] { expect(&mut trace,standby,&cmd)?; }
+            }
+            let mut shared = None;
+            for node in 0..3 {
+                let cmd = command(&mut trace, node)?;
+                let password = pass
+                    .captures(cmd)
+                    .and_then(|m| m.get(1))
+                    .ok_or("missing generated Pgpool password")?
+                    .as_str();
+                if shared.is_some_and(|value| value != password) || previous == Some(password) {
+                    return Err("Pgpool password must be shared only within a run".into());
+                }
+                shared = Some(password);
+                self.pgpool(node, password, cmd)?;
+            }
+            previous = shared;
+            for node in 0..3 {
+                self.seaweed(node, command(&mut trace, node)?)?;
+            }
+            let master = &self.addresses[0];
+            for cmd in [
+                format!("weed shell -master={master}:9333 volume.configure.replication 001"),
+                format!("weed shell -master={master}:9333 volume.balance"),
+                format!("curl -s http://{master}:9333/cluster/status"),
+            ] {
+                expect(&mut trace, 0, &cmd)?;
+            }
+            for node in 0..3 {
+                expect(&mut trace,node,"systemctl start postgresql && systemctl start pgpool2 && systemctl start seaweedfs-master")?;
+            }
+            for node in 0..3 {
+                let query = if node == 0 {
+                    "SELECT usename, application_name, state, sync_state, sync_priority FROM pg_stat_replication;"
+                } else {
+                    "SELECT pg_is_in_recovery();"
+                };
+                expect(
+                    &mut trace,
+                    node,
+                    &format!("psql -U mail -d mailserver -c \"{query}\""),
+                )?;
+            }
+        }
+        if first_only {
+            expect(&mut trace, 0, "echo ok && hostname")?;
+        }
+        if trace.next().is_some() {
+            return Err("unexpected additional SSH request".into());
         }
         Ok(())
     }
-    pub async fn state_wire(
-        &self,
-        address: std::net::SocketAddr,
-        bearer: &str,
-    ) -> Result<String, BoxError> {
-        let response = common::send(
-            address,
-            hyper::Request::get("/api/admin/deploy/status")
-                .header("host", "mail.test")
-                .header("authorization", format!("Bearer {bearer}"))
-                .body(common::full(""))?,
-        )
-        .await;
-        if response.status() != 200 {
-            return Err("status probe was refused".into());
+
+    fn pgpool(&self, node: usize, password: &str, cmd: &str) -> Result<(), BoxError> {
+        let mut lines = cmd;
+        take(
+            &mut lines,
+            "set -e\ninstall -d -o root -g root -m 0755 /etc/pgpool2\n",
+        )?;
+        let failover = here(&mut lines, "/etc/pgpool2/failover.sh", "ENDOFFAILOVER")?;
+        if failover
+            != include_str!("../../../../crates/domains/platform/src/deploy/assets/failover.sh")
+        {
+            return Err("incorrect failover content".into());
         }
-        let raw = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-        self.assert_public(&raw)?;
-        Ok(raw)
+        take(
+            &mut lines,
+            "chown root:root /etc/pgpool2/failover.sh\nchmod 0700 /etc/pgpool2/failover.sh\n",
+        )?;
+        let known = here(&mut lines, "/etc/pgpool2/known_hosts", "ENDOFKNOWNHOSTS")?;
+        let pins = self
+            .addresses
+            .iter()
+            .map(|a| format!("{a} {}", self.host_key.trim()))
+            .collect::<Vec<_>>();
+        if known != pins.join("\n") {
+            return Err("incorrect peer inventory".into());
+        }
+        take(
+            &mut lines,
+            "chown root:root /etc/pgpool2/known_hosts\nchmod 0644 /etc/pgpool2/known_hosts\n",
+        )?;
+        let config = here(&mut lines, "/etc/pgpool2/pgpool.conf", "ENDOFCONFIG")?;
+        let mut template =
+            include_str!("../../../../crates/domains/platform/src/deploy/assets/pgpool.conf")
+                .replace("{{.MyHost}}", &self.addresses[node])
+                .replace("{{.PgpoolPass}}", password);
+        let mut peer = 1;
+        for (index, host) in self.addresses.iter().enumerate() {
+            template = template.replace(&format!("{{{{.Node{}}}}}", index + 1), host);
+            if index != node {
+                template = template.replace(&format!("{{{{.Peer{peer}}}}}"), host);
+                peer += 1;
+            }
+        }
+        if config != template {
+            return Err("Pgpool configuration mismatch".into());
+        }
+        take(
+            &mut lines,
+            "chown root:postgres /etc/pgpool2/pgpool.conf\nchmod 0640 /etc/pgpool2/pgpool.conf\n",
+        )?;
+        if lines != "systemctl restart pgpool2 2>/dev/null || systemctl restart pgpool 2>/dev/null"
+        {
+            return Err("unexpected Pgpool activation".into());
+        }
+        Ok(())
     }
-    pub async fn state(
-        &self,
-        address: std::net::SocketAddr,
-        bearer: &str,
-    ) -> Result<Value, BoxError> {
-        Ok(serde_json::from_str(
-            &self.state_wire(address, bearer).await?,
-        )?)
+
+    fn seaweed(&self, node: usize, cmd: &str) -> Result<(), BoxError> {
+        let mut lines = cmd;
+        take(
+            &mut lines,
+            "set -e\ninstall -d -o root -g mail -m 0750 /etc/mail\n",
+        )?;
+        let config = here(&mut lines, "/etc/mail/seaweedfs-s3.json", "ENDOFS3CONFIG")?;
+        let expected = json!({"identities":[{
+            "name":"admin","credentials":[{"accessKey":"test-access","secretKey":"test-secret"}],
+            "actions":["Admin","Read","Write","List","Tagging"]
+        }]});
+        if setjoin_http_wire::input::parse_json::<Value>(config.as_bytes()).ok() != Some(expected) {
+            return Err("unexpected loopback storage identity".into());
+        }
+        take(
+            &mut lines,
+            "chown root:mail /etc/mail/seaweedfs-s3.json\nchmod 0640 /etc/mail/seaweedfs-s3.json\n",
+        )?;
+        let unit = here(
+            &mut lines,
+            "/etc/systemd/system/seaweedfs.service",
+            "ENDOFUNIT",
+        )?;
+        let peers = self
+            .addresses
+            .iter()
+            .map(|n| format!("{n}:9333"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let expected =
+            include_str!("../../../../crates/domains/platform/src/deploy/assets/seaweedfs.service")
+                .replacen("%s", "/data/seaweedfs", 1)
+                .replacen("%s", &format!("  -master.peers={peers} \\\n"), 1)
+                .replacen("%d", "9000", 1)
+                .replacen("%d", "100", 1)
+                .replacen("%s", &format!("rack1-{}", self.addresses[node]), 1);
+        if unit!=expected || lines!="systemctl daemon-reload\nsystemctl enable seaweedfs\nsystemctl restart seaweedfs"{
+            return Err("storage unit or activation order mismatch".into());
+        }
+        Ok(())
     }
+}
+
+type Commands<'a> = std::slice::Iter<'a, (usize, String)>;
+
+fn command<'a>(trace: &mut Commands<'a>, node: usize) -> Result<&'a str, BoxError> {
+    let (recipient, cmd) = trace
+        .next()
+        .ok_or_else(|| format!("missing SSH request on node {node}"))?;
+    if node != *recipient {
+        return Err(format!("expected SSH request on {node}, got {recipient}").into());
+    }
+    Ok(cmd)
+}
+
+fn expect(trace: &mut Commands<'_>, node: usize, cmd: &str) -> Result<(), BoxError> {
+    if command(trace, node)? != cmd {
+        return Err(format!("unexpected SSH request on node {node}").into());
+    }
+    Ok(())
+}
+
+fn take(input: &mut &str, prefix: &str) -> Result<(), BoxError> {
+    *input = input
+        .strip_prefix(prefix)
+        .ok_or("incorrect deployment file operation")?;
+    Ok(())
+}
+
+fn here<'a>(input: &mut &'a str, file: &str, end: &str) -> Result<&'a str, BoxError> {
+    take(input, &format!("cat > {file} << '{end}'\n"))?;
+    let (data, rest) = input
+        .split_once(&format!("\n{end}\n"))
+        .ok_or("unterminated file contents")?;
+    *input = rest;
+    Ok(data)
+}
+
+fn check_install(cmd: &str) -> Result<(), BoxError> {
+    let digest = "a".repeat(64);
+    let prelude =
+        "apt-get update && apt-get install -y postgresql-18 pgpool2 && weedTmp=$(mktemp -d)";
+    let archive =
+        "https://github.com/seaweedfs/seaweedfs/releases/download/v3.80/linux_amd64.tar.gz";
+    let mut rest = cmd;
+    take(&mut rest, prelude)?;
+    take(
+        &mut rest,
+        " && trap 'rm -rf \"$weedTmp\"' EXIT && curl -fsSL -o $weedTmp/linux_amd64.tar.gz ",
+    )?;
+    take(&mut rest, archive)?;
+    take(&mut rest," && if command -v sha256sum >/dev/null 2>&1; then weedGot=$(sha256sum $weedTmp/linux_amd64.tar.gz | cut -d' ' -f1); else weedGot=$(shasum -a 256 $weedTmp/linux_amd64.tar.gz | cut -d' ' -f1); fi")?;
+    take(&mut rest,&format!(" && if [ \"$weedGot\" != \"{digest}\" ]; then echo \"seaweedfs v3.80 checksum mismatch: expected {digest}, got $weedGot — refusing to install\" >&2; exit 1; fi"))?;
+    if rest!=" && tar -xzf $weedTmp/linux_amd64.tar.gz -C \"$weedTmp\" weed && install -m 0755 \"$weedTmp/weed\" /usr/local/bin/weed"{
+        return Err("unexpected storage package extraction".into());
+    }
+    Ok(())
 }
 impl Drop for Peer {
     fn drop(&mut self) {
