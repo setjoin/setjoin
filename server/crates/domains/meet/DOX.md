@@ -1,9 +1,10 @@
 # Meet and RTC (F13, #285–#288)
 
-One family crate (`setjoin-meet`); only foundation dependencies. Frozen Go is the
-oracle (ARCH-029/030). LiveKit, Egress, Valkey and the ASR bot are peripherals:
-never authority stores, and recorded only against fake endpoints. HTTP lives in
-gateway `src/meet.rs`; external paths are mounted at `/api`.
+`setjoin-meet` owns HTTP in `src/http/`, the SFU signal proxy in `src/rtc.rs`,
+LiveKit and Egress in `src/livekit.rs` and reconciliation in `src/worker.rs`.
+The gateway injects the verified member and its `TxFactory`. Public lobby
+and webhook routes have a narrow `PublicMeetExecutor`. External services
+hold no authoritative state. Tests use loopback fakes and the frozen Go corpus.
 
 ## Disjoint inventory slices (all 51 F13 registrations)
 
@@ -38,7 +39,7 @@ Body decoding mirrors `httputil.DecodeJSON`: one JSON value, 1 MiB cap, every fa
 including the cap is 400 `invalid JSON` (case-insensitive keys, last duplicate wins,
 null leaves a zero value, timestamps strict RFC 3339).
 
-Tests: `setjoin-gateway --test meet_recorded` (HTTP, committed rows, audits and
+Tests: `setjoin-gateway --test suite_meet` (HTTP, committed rows, audits and
 notifications against Go recordings in `tests/conformance/meet`), `--test meet_dispatch`
 (executable mount, global and inventory kill switches).
 
@@ -58,12 +59,12 @@ and mailbox-less user proof (#188).
 Recording: set `GOFREE_RECORD_GO_BINARY` and `GOFREE_GO_SOURCE`; the Go oracle gets
 `LIVEKIT_*` through `go_oracle::start_named_with_env`. Cases and branch map:
 [CASES](../../../tests/conformance/meet/CASES.md), [COVERAGE](../../../tests/conformance/meet/COVERAGE.md).
-No accepted divergences. No workers move; Go's meet worker keeps running.
+No accepted divergences.
 
 ## Sub-router-a (#286)
 
-The twelve `sub-router-a` routes default ON (kill switches unchanged). Gateway
-`src/meet_livekit.rs` holds the peripherals: HS256 join tokens (the sole grant
+The twelve `sub-router-a` routes default ON. The LiveKit adapter in
+`src/livekit.rs` handles HS256 join tokens (the sole grant
 builder; `u:` identities capped at 60 s, `canUpdateOwnMetadata` pinned false),
 JSON twirp calls to RoomService/Egress (`CreateRoom`, `RemoveParticipant`,
 `DeleteRoom`, `StopEgress`) and webhook verification. A peripheral call only
@@ -87,7 +88,7 @@ JSON/protojson body including duplicate fields (400, #176), unknown events and n
 (200). `DeleteRoom` signs with room-scoped `roomAdmin` instead of `roomCreate` (#176). Egress info is projected to the fields the reducer reads (status, error,
 file size/duration), omitting protojson defaults.
 
-Tests: `--test meet_a_recorded` (frozen-Go goldens with fake LiveKit/Egress: every
+Tests: `--test suite_meet`, module `meet_a_recorded` (frozen-Go goldens with fake LiveKit/Egress: every
 SFU call is part of the observation; changed-status, silent-SFU and no-tenant-filter
 mutants; COMMIT-loss for kick), `--test meet_a_dispatch` (executable, both kill
 switches). Accepted gap, not golden-observable: protojson validates every field of
@@ -98,8 +99,7 @@ malformed sibling field is 200, Go answers 401).
 
 The seventeen `sub-router-b` routes default ON: recording and captions start/stop,
 the eleven presentation routes (prepare to revoke plus the checkpoint read) and annotation commit/read.
-Gateway `src/meet_b.rs` holds them (a child module of `meet.rs`); the crate only adds
-reducer calls (no new reducer). Flag gates run before the path parses: recording
+`src/http/b.rs` invokes the existing reducers. Flag gates run before the path parses: recording
 `feature.meet_recording` + `feature.drive`, captions `feature.meet_captions`, new-intent
 presentation verbs and annotation commit `feature.meet_document_presentation` +
 `feature.drive` (all default OFF, a miss is a plain 404). Drain routes (recording
@@ -120,7 +120,7 @@ versioned `t:"presentation"` frame, omitted when Go's encoder would refuse it (1
 bytes, page range, annotation reference shape). The checkpoint read keeps Go's
 per-process 5/s burst-2 budget (429 with a 1-30 s `Retry-After`).
 
-Tests: `--test meet_b_recorded` (frozen-Go goldens with fake LiveKit/Egress and a fake
+Tests: `--test suite_meet`, module `meet_b_recorded` (frozen-Go goldens with fake LiveKit/Egress and a fake
 ASR bot; changed-status, silent-peripheral and no-tenant-filter mutants; COMMIT-loss for
 the four start/stop reducers and prepare), `--test meet_b_dispatch` (executable, both
 kill switches). Recorded Go facts: host/cohost bypass the generation fence on degrade,
@@ -131,12 +131,10 @@ recover, end and presenter; a non-participant sees `404` (anti-oracle), a plain 
 
 Seven of the fifteen `sub-router-c` entries default ON: the four local-capture POSTs
 (`local/lease`, `{rid}/heartbeat|stop|register`), the semantic `package` and `replay`
-reads and `GET /admin/meet/recordings`. The four asrbot-listener routes belong to the
-separate asrbot binary (#356, upstream `go-asrbot`, never promoted here) and the four
-catch-alls (`/meet`, `/meet/`, `/rtc`, `/rtc/`) stay OFF like every other family's
-catch-all: Go's mux answers anything unmatched, and `/rtc` is the SFU signal proxy.
+reads and `GET /admin/meet/recordings`. The four asrbot-listener routes belong to the separate
+asrbot binary. The gateway owns catchalls and the Meet crate owns RTC.
 
-Gateway `src/meet_c.rs` (a child of `meet.rs`). Local capture: all four are new intent
+`src/http/c.rs` implements this slice. Local capture: all four are new intent
 behind `feature.meet_local_recording` (OFF is a plain 404 before the path parses); the
 two reads are never flag-gated. Lease, heartbeat and stop are one receipted reducer call
 each (`meeting_local_capture_lease_*`, family `F13`); register validates the descriptor
@@ -148,13 +146,12 @@ and hands the reducer the received bytes. Descriptor refusals are the 403
 
 Registry: it sits behind adminLimit and `drive.view` only (no `feature.meet`, entitlement
 or LiveKit gate). A denial writes the `console.denied` audit row and answers the bare 403;
-otherwise the worker credential (`MeetRoute::with_worker`, `DB_WORKER_DSN`, defaulting to
-the request executor) reads at most 200 rows newest first (BYPASSRLS: the admin sees every
-tenant by design), and `meet_recordings_list` is audited best effort after the read (a
+the authenticated admin read uses `TxFactory` with a `drive.view` proof and the host’s
+dedicated worker credential. It reads at most 200 rows newest first across tenants, and `meet_recordings_list` is audited best effort after the read (a
 failed audit never changes the 200). Timestamps are UTC `Z` (frozen Go formats in its
 process zone; every deployment runs UTC). Query pairs follow `url.Values.Get`.
 
-Tests: `--test meet_c_recorded` (frozen-Go goldens, changed-status mutants for all seven
+Tests: `--test suite_meet`, module `meet_c_recorded` (frozen-Go goldens, changed-status mutants for all seven
 routes, no-tenant-filter shadow-schema mutants for the six user routes, a no-audit mutant
 for the registry, COMMIT-loss for the four reducers), `--test meet_c_dispatch`
 (executable, both kill switches). Go quirks mirrored: a plain member's lease is 404 (row
@@ -186,3 +183,26 @@ An entitlement read failure denies, and audit failure remains best effort.
 - All 54 SQL statements live as static `SqlContract` constants in `src/sql.rs` and are exported via `setjoin_meet::SQL_CONTRACTS` (zero raw SQL literals or `format!` SQL outside `src/sql.rs`).
 - Authenticated reads and mutators accept `factory: &TxFactory` + `user: &UserPrincipal` (`run_user_read_contract`, `run_user_write_contract_pipelined`, `run_user_effect_write`); public feature-flag lookups use `run_public_read_contract` (`SqlScope::AuthPreScope`); the cross-tenant admin recordings registry (`GET /admin/meet/recordings`) uses `AdminPermissionProof` (`drive.view`) via `run_admin_read_contract` (`SqlScope::AdminRead`).
 - Unauthenticated `SECURITY DEFINER` lobby/webhook reducers (`PUBLIC_CREATE`, `PUBLIC_POLL`, `PARTICIPANT_EVENT`, `RECORDING_EVENT`) are cataloged in `src/sql.rs` (`SqlScope::WorkerBypass`) and executed from gateway `src/meet.rs` with `setjoin_meet::decode_text0`.
+
+## Supervised reconciliation and RTC (#683)
+
+Explicit `RUST_WORKERS_ON=meet-reconcile` enables the 60-second reconciliation
+loop. The host resolves S3 at startup and `WorkerSupervisor` supplies the
+verified worker credential and shutdown signal. `MeetWorkerStore` exposes
+typed queries and transitions. `MeetObjectStore` exposes only recording
+operations. Neither interface grants a general database handle.
+
+Recording, staging and semantic cleanup continue when meeting creation is
+disabled. Lookup failure leaves a vanished egress pending. Only confirmed
+absence permits a missing-object failure. Ingest verifies exact ranges up
+to 4 MiB before promotion. A short or oversized read retains staging for
+retry. Failed eviction of an ended room is retried while the room is live.
+
+The host applies its guest gate before the SFU proxy. The domain retains
+request path handling, forwarding headers, transport gzip and bidirectional
+upgrades. Either end closing terminates the tunnel.
+
+Run `cargo test --locked -p setjoin-meet` for injected reconciliation, signed
+webhooks and adapter tests. The gateway checks `suite_meet`, the four Meet
+dispatch binaries, `suite_serial_rtc` and `suite_misc` worker cases on
+disposable PG17 databases.

@@ -2,10 +2,12 @@
 //! presentation routes and the two annotation routes. The reducers own every
 //! decision; LiveKit Egress and the ASR bot are peripherals that only follow a
 //! committed reducer fact, and a failure is reported, never allowed to undo it.
-use super::{meet_problem, Authed, Kind};
-use crate::chat_channels::{bool_field, number_field, optional_field, text_field};
-use crate::{Body, Response};
+use super::{
+    bool_field, meet_problem, number_field, optional_field, random_16, text_field, Authed, Body,
+    Fields, Kind,
+};
 use hyper::Request;
+use hyper::Response;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -151,7 +153,7 @@ impl Authed<'_> {
     /// feature.meet_document_presentation and feature.drive must both be ON.
     async fn presentation_on(&self) -> Result<(), Response<Body>> {
         for key in ["feature.meet_document_presentation", "feature.drive"] {
-            match setjoin_meet::flag(self.factory, key, false).await {
+            match crate::flag(self.factory, key, false).await {
                 Ok(true) => {}
                 Ok(false) => return Err(self.flag_off_reply()),
                 Err(_) => return Err(self.plain(500, "internal error")),
@@ -162,7 +164,7 @@ impl Authed<'_> {
 
     async fn gate(&self, keys: &[&str]) -> Result<(), Response<Body>> {
         for key in keys {
-            match setjoin_meet::flag(self.factory, key, false).await {
+            match crate::flag(self.factory, key, false).await {
                 Ok(true) => {}
                 Ok(false) => return Err(self.flag_off_reply()),
                 Err(_) => return Err(self.plain(500, "internal error")),
@@ -172,11 +174,17 @@ impl Authed<'_> {
     }
 
     fn unconfigured(&self, detail: &str) -> Response<Body> {
-        super::unconfigured_with(detail, self.path, self.c, self.id.clone(), self.language)
+        super::unconfigured_with(
+            detail,
+            self.path,
+            self.scheme,
+            self.id.clone(),
+            self.language,
+        )
     }
 
     fn operation(&self) -> Result<[u8; 16], Response<Body>> {
-        crate::jmap::random().ok_or_else(|| self.problem(500, "request failed"))
+        random_16().ok_or_else(|| self.problem(500, "request failed"))
     }
 
     fn id_of(&self, text: &str, what: &str) -> Result<i64, Response<Body>> {
@@ -184,7 +192,7 @@ impl Authed<'_> {
             .map_err(|_| self.problem(400, &format!("invalid {what} id")))
     }
 
-    pub(super) async fn run_b(
+    pub(crate) async fn run_b(
         &self,
         kind: Kind,
         meeting: &str,
@@ -214,24 +222,17 @@ impl Authed<'_> {
                         self.unconfigured("recording is not configured (egress runtime missing)")
                     );
                 }
-                let recording = self.commit(
-                    setjoin_meet::recording_start(factory, user, id, self.operation()?).await,
-                )?;
+                let recording = self
+                    .commit(crate::recording_start(factory, user, id, self.operation()?).await)?;
                 let failed = async |reason: &str| {
                     // Best effort, exactly as Go's bindFailed: a failure is only logged.
                     if let Ok(op) = self.operation() {
-                        let _ = setjoin_meet::recording_bind(
-                            factory,
-                            user,
-                            recording,
-                            None,
-                            Some(reason),
-                            op,
-                        )
-                        .await;
+                        let _ =
+                            crate::recording_bind(factory, user, recording, None, Some(reason), op)
+                                .await;
                     }
                 };
-                let room = match setjoin_meet::room_name(factory, user, id).await {
+                let room = match crate::room_name(factory, user, id).await {
                     Ok(room) => room,
                     Err(_) => {
                         failed("internal: room lookup failed").await;
@@ -242,7 +243,7 @@ impl Authed<'_> {
                 match livekit.start_room_composite(&room, &key).await {
                     Ok(egress) => {
                         self.commit(
-                            setjoin_meet::recording_bind(
+                            crate::recording_bind(
                                 factory,
                                 user,
                                 recording,
@@ -255,11 +256,11 @@ impl Authed<'_> {
                         Ok(super::json_reply(
                             201,
                             format!("{{\"recordingId\":{recording}}}\n"),
-                            self.c,
+                            self.scheme,
                             self.id.clone(),
                         ))
                     }
-                    Err(crate::meet_livekit::PeripheralError::Busy) => {
+                    Err(crate::livekit::PeripheralError::Busy) => {
                         failed("egress_busy").await;
                         Err(meet_problem(
                             503,
@@ -267,7 +268,7 @@ impl Authed<'_> {
                             "egress-busy",
                             "egressBusy",
                             self.path,
-                            self.c,
+                            self.scheme,
                             self.id.clone(),
                             self.language,
                         ))
@@ -285,9 +286,8 @@ impl Authed<'_> {
                         self.unconfigured("recording is not configured (egress runtime missing)")
                     );
                 }
-                let raw = self.commit(
-                    setjoin_meet::recording_stop(factory, user, id, self.operation()?).await,
-                )?;
+                let raw =
+                    self.commit(crate::recording_stop(factory, user, id, self.operation()?).await)?;
                 #[derive(Deserialize, Default)]
                 #[serde(default)]
                 struct Stop {
@@ -304,7 +304,7 @@ impl Authed<'_> {
                         ));
                     }
                 }
-                Ok(super::empty_reply(204, self.c, self.id.clone()))
+                Ok(super::empty_reply(204, self.scheme, self.id.clone()))
             }
             Kind::CapStart => {
                 self.gate(&["feature.meet_captions"]).await?;
@@ -315,14 +315,14 @@ impl Authed<'_> {
                     );
                 }
                 let spec = self.commit(
-                    setjoin_meet::captions_set(factory, user, id, true, self.operation()?).await,
+                    crate::captions_set(factory, user, id, true, self.operation()?).await,
                 )?;
                 let Some(spec) = spec else {
-                    return Ok(super::empty_reply(204, self.c, self.id.clone()));
+                    return Ok(super::empty_reply(204, self.scheme, self.id.clone()));
                 };
                 let rollback = async || {
                     if let Ok(op) = self.operation() {
-                        let _ = setjoin_meet::captions_set(factory, user, id, false, op).await;
+                        let _ = crate::captions_set(factory, user, id, false, op).await;
                     }
                 };
                 let spec = match self.grant(&spec) {
@@ -337,17 +337,17 @@ impl Authed<'_> {
                     }
                 };
                 match livekit.captions_start(&spec.room, &token).await {
-                    Ok(()) => Ok(super::empty_reply(204, self.c, self.id.clone())),
+                    Ok(()) => Ok(super::empty_reply(204, self.scheme, self.id.clone())),
                     Err(error) => {
                         rollback().await;
-                        if error == crate::meet_livekit::PeripheralError::Busy {
+                        if error == crate::livekit::PeripheralError::Busy {
                             Err(meet_problem(
                                 503,
                                 "caption capacity is in use; try again shortly",
                                 "captions-busy",
                                 "captionsBusy",
                                 self.path,
-                                self.c,
+                                self.scheme,
                                 self.id.clone(),
                                 self.language,
                             ))
@@ -360,12 +360,12 @@ impl Authed<'_> {
             Kind::CapStop => {
                 let id = self.id_of(meeting, "meeting")?;
                 self.commit(
-                    setjoin_meet::captions_set(factory, user, id, false, self.operation()?).await,
+                    crate::captions_set(factory, user, id, false, self.operation()?).await,
                 )?;
                 if !livekit.captions_configured() {
-                    return Ok(super::empty_reply(204, self.c, self.id.clone()));
+                    return Ok(super::empty_reply(204, self.scheme, self.id.clone()));
                 }
-                let Ok(room) = setjoin_meet::room_name(factory, user, id).await else {
+                let Ok(room) = crate::room_name(factory, user, id).await else {
                     return Err(self.plain(500, "internal error"));
                 };
                 if livekit.captions_stop(&room).await.is_err() {
@@ -374,7 +374,7 @@ impl Authed<'_> {
                         "stopping, but the captions stop call failed; will be retried",
                     ));
                 }
-                Ok(super::empty_reply(204, self.c, self.id.clone()))
+                Ok(super::empty_reply(204, self.scheme, self.id.clone()))
             }
             Kind::Prepare => {
                 self.presentation_on().await?;
@@ -385,7 +385,7 @@ impl Authed<'_> {
                 let version = number_field(&fields, "VERSIONID").map_err(invalid)?;
                 let digest = text_field(&fields, "MANIFESTDIGEST").map_err(invalid)?;
                 let created = self.commit(
-                    setjoin_meet::presentation_prepare(
+                    crate::presentation_prepare(
                         factory,
                         user,
                         id,
@@ -401,7 +401,7 @@ impl Authed<'_> {
                     format!(
                         "{{\"checkpointSeq\":0,\"presentationId\":{created},\"status\":\"PREPARING\"}}\n"
                     ),
-                    self.c,
+                    self.scheme,
                     self.id.clone(),
                 ))
             }
@@ -416,31 +416,28 @@ impl Authed<'_> {
                             "checkpoint-refresh-throttled",
                             "checkpointRefreshThrottled",
                             self.path,
-                            self.c,
+                            self.scheme,
                             self.id.clone(),
                             self.language,
                         );
                         reply.headers_mut().insert(
                             "retry-after",
-                            ((wait.as_secs_f64() + 0.999) as i64)
-                                .to_string()
-                                .parse()
-                                .expect("numeric header"),
+                            hyper::header::HeaderValue::from((wait.as_secs_f64() + 0.999) as i64),
                         );
                         return Err(reply);
                     }
                 }
                 let out = if kind == Kind::Checkpoint {
-                    setjoin_meet::presentation_checkpoint(factory, user, id, pid).await
+                    crate::presentation_checkpoint(factory, user, id, pid).await
                 } else {
-                    setjoin_meet::presentation_annotation_read(factory, user, id, pid).await
+                    crate::presentation_annotation_read(factory, user, id, pid).await
                 };
                 match out {
                     Ok(raw) => Ok(self.json(200, &raw)),
                     Err(e) => Err(super::failure(
                         &e,
                         self.path,
-                        self.c,
+                        self.scheme,
                         self.id.clone(),
                         self.language,
                     )),
@@ -474,8 +471,7 @@ impl Authed<'_> {
                 let digest =
                     optional_field::<String>(&fields, "MANIFESTDIGEST").map_err(invalid)?;
                 (
-                    setjoin_meet::presentation_ready(factory, user, id, pid, digest.as_deref(), op)
-                        .await,
+                    crate::presentation_ready(factory, user, id, pid, digest.as_deref(), op).await,
                     "ready",
                     |_| None,
                 )
@@ -483,7 +479,7 @@ impl Authed<'_> {
             Kind::PresStart => {
                 let gen = optional_field::<i64>(&fields, "PRESENTERGENERATION").map_err(invalid)?;
                 (
-                    setjoin_meet::presentation_start(factory, user, id, pid, gen, op).await,
+                    crate::presentation_start(factory, user, id, pid, gen, op).await,
                     "start",
                     |_| None,
                 )
@@ -506,10 +502,7 @@ impl Authed<'_> {
                     -1
                 };
                 (
-                    setjoin_meet::presentation_page(
-                        factory, user, id, pid, gen, seq, safe_page, op,
-                    )
-                    .await,
+                    crate::presentation_page(factory, user, id, pid, gen, seq, safe_page, op).await,
                     "page.changed",
                     |f| Some(format!("{{\"pageIndex\":{}}}", f.page)),
                 )
@@ -519,7 +512,7 @@ impl Authed<'_> {
                 let takeover = bool_field(&fields, "TAKEOVER").map_err(invalid)?;
                 let gen = optional_field::<i64>(&fields, "PRESENTERGENERATION").map_err(invalid)?;
                 (
-                    setjoin_meet::presentation_presenter(
+                    crate::presentation_presenter(
                         factory, user, id, pid, target, takeover, gen, op,
                     )
                     .await,
@@ -538,7 +531,7 @@ impl Authed<'_> {
                 let gen = optional_field::<i64>(&fields, "PRESENTERGENERATION").map_err(invalid)?;
                 let seq = optional_field::<i64>(&fields, "CHECKPOINTSEQ").map_err(invalid)?;
                 (
-                    setjoin_meet::presentation_source(
+                    crate::presentation_source(
                         factory, user, id, pid, node, version, &digest, gen, seq, op,
                     )
                     .await,
@@ -555,16 +548,8 @@ impl Authed<'_> {
                 let gen = optional_field::<i64>(&fields, "PRESENTERGENERATION").map_err(invalid)?;
                 let reason = optional_field::<String>(&fields, "REASON").map_err(invalid)?;
                 (
-                    setjoin_meet::presentation_degrade(
-                        factory,
-                        user,
-                        id,
-                        pid,
-                        gen,
-                        reason.as_deref(),
-                        op,
-                    )
-                    .await,
+                    crate::presentation_degrade(factory, user, id, pid, gen, reason.as_deref(), op)
+                        .await,
                     "fallback.changed",
                     |_| None,
                 )
@@ -572,7 +557,7 @@ impl Authed<'_> {
             Kind::Recover => {
                 let gen = optional_field::<i64>(&fields, "PRESENTERGENERATION").map_err(invalid)?;
                 (
-                    setjoin_meet::presentation_recover(factory, user, id, pid, gen, op).await,
+                    crate::presentation_recover(factory, user, id, pid, gen, op).await,
                     "fallback.changed",
                     |_| None,
                 )
@@ -580,7 +565,7 @@ impl Authed<'_> {
             Kind::PresEnd => {
                 let gen = optional_field::<i64>(&fields, "PRESENTERGENERATION").map_err(invalid)?;
                 (
-                    setjoin_meet::presentation_end(factory, user, id, pid, gen, op).await,
+                    crate::presentation_end(factory, user, id, pid, gen, op).await,
                     "end",
                     |_| None,
                 )
@@ -588,15 +573,7 @@ impl Authed<'_> {
             Kind::Revoke => {
                 let reason = optional_field::<String>(&fields, "REASON").map_err(invalid)?;
                 (
-                    setjoin_meet::presentation_revoke(
-                        factory,
-                        user,
-                        id,
-                        pid,
-                        reason.as_deref(),
-                        op,
-                    )
-                    .await,
+                    crate::presentation_revoke(factory, user, id, pid, reason.as_deref(), op).await,
                     "end",
                     |_| None,
                 )
@@ -637,7 +614,7 @@ impl Authed<'_> {
         &self,
         id: i64,
         pid: i64,
-        fields: &crate::chat::Fields,
+        fields: &Fields,
         op: [u8; 16],
     ) -> Result<Response<Body>, Response<Body>> {
         let invalid = |()| self.problem(400, "invalid JSON");
@@ -659,14 +636,14 @@ impl Authed<'_> {
                     "annotation-not-admitted",
                     "annotation-not-admitted",
                     self.path,
-                    self.c,
+                    self.scheme,
                     self.id.clone(),
                     self.language,
                 ));
             }
         }
         let raw = self.commit(
-            setjoin_meet::presentation_annotation(
+            crate::presentation_annotation(
                 self.factory,
                 self.user,
                 id,

@@ -1644,7 +1644,7 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
     credentials.
   - `crates/db` (`setjoin-db`) — pure transaction-lifecycle model
     (`recover(CommitObservation)`). No database driver is linked here.
-  - `crates/domains/blobs` (`setjoin-blobs`, #265) — F16 qualified adapters and cleanup worker; read [DOX.md](crates/domains/blobs/DOX.md).
+  - `crates/domains/blobs` (`setjoin-blobs`, #265) — F16 HTTP, S3, recovery, retention and supervised cleanup; read [DOX.md](crates/domains/blobs/DOX.md).
   - `crates/domains/jmap` (`setjoin-jmap`, #214/#316) — F18 mail and mailbox methods on `setjoin-pg`; [contract](crates/domains/jmap/DOX.md).
   - `crates/domains/static` (`setjoin-static`, #271) — F20/F22 public surface and Assist; read [DOX.md](crates/domains/static/DOX.md).
   - `crates/domains/recording` (`setjoin-recording`) — recording publication
@@ -1682,7 +1682,7 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
 - `crates/domains/drive` (`setjoin-drive`, #273) — F14 slices; [contract](crates/domains/drive/DOX.md).
 - `crates/domains/admin-identity` (`setjoin-admin-identity`, #277) — F01 six-slice map, users+roles slices; [contract](crates/domains/admin-identity/DOX.md).
 - `crates/domains/directory-sync` (`setjoin-directory-sync`, #283) — F02 AD+LDAP+SCIM; [contract](crates/domains/directory-sync/DOX.md).
-- `crates/domains/meet` (`setjoin-meet`, #285) — F13 slices; [contract](crates/domains/meet/DOX.md).
+- `crates/domains/meet` (`setjoin-meet`, #285) — F13 HTTP, RTC, LiveKit and supervised reconciliation. [Contract](crates/domains/meet/DOX.md).
 - `crates/domains/mailboxes` (`setjoin-mailboxes`, #292) — F05 slices (#293 migration); [contract](crates/domains/mailboxes/DOX.md).
 - `crates/domains/devices` (`setjoin-devices`, #310–#312) — F07 MDM/MAM/offline; [contract](crates/domains/devices/DOX.md).
 - Go list handlers that ignore Rows.Err: see the [iterated-read contract](crates/pg/DOX.md#frozen-go-row-iteration-reads-273).
@@ -1711,7 +1711,7 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
 - `bins/release` (`setjoin-release`, #357) — CI-only release publisher; [contract](crates/release/DOX.md).
 - `bins/updater` (`setjoin-updater`, #358–#359) — privileged updater/recovery process; [contract](bins/updater/DOX.md), [security divergences](bins/updater/SECURITY.md).
 - `crates/threat` (`setjoin-threat`, #202) — shared auth runtime, protocol admission and fallible HTTP IP-rule lookup; [contract](crates/threat/DOX.md).
-- `crates/http-wire` (`setjoin-http-wire`, #681) — shared HTTP response framing, Problem bodies, Go JSON encoding and bounded request decoding, query handling and HTML escaping. [Contract](crates/http-wire/DOX.md).
+- `crates/http-wire` (`setjoin-http-wire`, #681) — shared HTTP response framing, Problem bodies, Go JSON encoding and bounded request decoding, query handling, conditional requests, byte ranges and HTML escaping. [Contract](crates/http-wire/DOX.md).
   - `crates/boot` (`setjoin-boot`, #415/#681) — host configuration, private auth paths, pre-listener checks and notification drain. See the [boot contract](crates/boot/DOX.md).
 - Shared mailbox mail-read grants (#419): [authz contract](crates/authz/DOX.md#mailbox-mail-read-grants-419).
 - Mailserver-local F21 self-service (#494): [identity contract](crates/domains/identity/SELF_SERVICE.md).

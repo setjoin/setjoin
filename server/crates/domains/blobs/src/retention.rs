@@ -7,7 +7,7 @@
 //! on `"blob.worm_arm"` happens BEFORE `store.promote`, and retries/DLQ live
 //! exclusively in PostgreSQL `work_items` / `work_dead_letters`.
 
-use crate::recovery_worker::{ObjectStore, RetentionError};
+use crate::store::{ObjectStore, RetentionError};
 use serde::{Deserialize, Serialize};
 
 /// Go's `DefaultWORMRetentionDays` (7 years).
@@ -98,25 +98,23 @@ pub fn config() -> Config {
 }
 
 /// Add `days` to `now`, saturating cleanly at `Timestamp::MIN` / `Timestamp::MAX` without panicking.
-pub(crate) fn add_days_clamped(now: jiff::Timestamp, days: i64) -> jiff::Timestamp {
+pub fn add_days_clamped(now: jiff::Timestamp, days: i64) -> jiff::Timestamp {
     days.checked_mul(86_400)
         .and_then(|secs| now.checked_add(jiff::SignedDuration::from_secs(secs)).ok())
-        .unwrap_or_else(|| {
-            if days < 0 {
-                jiff::Timestamp::MIN
-            } else {
-                jiff::Timestamp::MAX
-            }
+        .unwrap_or(if days < 0 {
+            jiff::Timestamp::MIN
+        } else {
+            jiff::Timestamp::MAX
         })
 }
 
 /// `time.Now().AddDate(0, 0, days)` rendered as `encoding/xml` renders a `time.Time`.
 pub fn retain_until(now: jiff::Timestamp, days: i64) -> String {
-    crate::admin_job_workers::go_rfc3339_nano(add_days_clamped(now, days))
+    add_days_clamped(now, days).to_string()
 }
 
 /// Apply WORM retention using an explicit pre-computed `retain_until` timestamp.
-pub async fn apply_until<S: ObjectStore>(
+pub async fn apply_until<S: ObjectStore + ?Sized>(
     store: &S,
     mode: &str,
     key: &str,

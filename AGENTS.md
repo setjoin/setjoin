@@ -51,7 +51,7 @@ Read [execution and cleanup](docs/guides/TASK_EXECUTION_AND_CLEANUP.md) before b
 
 ## Child DOX Index
 
-- `server/AGENTS.md` — canonical Rust server workspace (`setjoind`, `setjoin-server`, `setjoin-auth`, `mailctl`, `asrbotd`, `setjoin-updater`) covering shared boot configuration, [Edge routing](server/crates/edge-contract/DOX.md), protocols, authz, domain crates, workers, licence policy and conformance gates.
+- `server/AGENTS.md` — canonical Rust server workspace (`setjoind`, `setjoin-server`, `setjoin-auth`, `mailctl`, `asrbotd`, `setjoin-updater`) covering shared boot configuration, [Edge routing](server/crates/edge-contract/DOX.md), protocols, authz, domain HTTP handlers and adapters, supervised workers, licence policy and conformance gates.
 - `sql/AGENTS.md` — canonical PostgreSQL schema/migrations, PL/pgSQL reducers, RLS, and pgTAP tests (child: `sql/auth/AGENTS.md`).
 - `webmail/AGENTS.md` — SvelteKit webmail SPA, UI primitives, and Playwright E2E suite.
 - `deploy/AGENTS.md` — systemd unit/socket templates, installer/upgrader scripts, lifecycle controller, and monitoring assets.
