@@ -1,17 +1,12 @@
-//! The SMTP listener swap (#501): Rust serves inbound SMTP (`smtp`, :25),
-//! the implicit-TLS inbound variant (`smtps`) and submission (`submission`,
-//! :587) on sockets systemd holds, and frozen Go's listeners are off. There is no
-//! TCP proxy and no runtime switch back to Go.
+//! SMTP accepts systemd sockets named smtp (25), smtps (implicit TLS) and submission (587).
 //!
-//! Startup refuses (the gateway does not run) rather than serve wrongly:
-//! - Go's copy must be off: `GO_LISTENERS_OFF` lists `smtp` for the inbound and
-//!   implicit-TLS sockets and `submission` for the MSA socket.
+//! Startup checks the following requirements before a listener can accept connections.
 //! - Submission needs the shared threat gate (#420) and the webhook dispatcher;
 //!   there is no allow-all gate to pass instead.
 //! - `smtps` needs a certificate pair; submission needs one unless it listens on
 //!   loopback (Go's `config.Validate`). Plain `smtp` has no STARTTLS, as in Go.
 //!
-//! Settings (the dedicated smtp.env, no owner DSNs): `DB_DSN`, `DB_WORKER_DSN`
+//! Settings include `DB_DSN`, `DB_WORKER_DSN`
 //! (cross-tenant delivery/send runs on the worker credential, like Go's
 //! `workerPool`), `DB_DIRECT_DSN`, the certificate pair `SMTP_TLS_CERT_FILE` /
 //! `SMTP_TLS_KEY_FILE` (fallback `TLS_CERT_FILE`/`TLS_KEY_FILE`),
@@ -242,8 +237,8 @@ fn certificate_pair(
     }
 }
 
-/// Which `GO_LISTENERS_OFF` names the activated sockets require.
-pub fn required_off(inbound: bool, implicit: bool, submission: bool) -> Vec<&'static str> {
+/// Which transports need the shared security policy for these listeners.
+pub fn active_protocols(inbound: bool, implicit: bool, submission: bool) -> Vec<&'static str> {
     let mut names = Vec::new();
     if inbound || implicit {
         names.push("smtp");
@@ -617,9 +612,7 @@ impl SmtpRuntime {
     }
 }
 
-/// An SMTP configuration problem (certificates, S3, DNS, gate) never takes the
-/// HTTPS front door down: it is logged and SMTP simply is not started. The
-/// activated sockets stay with systemd and the Go listeners remain off.
+/// Log optional SMTP failures while systemd retains the sockets.
 pub fn start_or_log(result: Result<Option<SmtpRuntime>, String>) -> Option<SmtpRuntime> {
     match result {
         Ok(runtime) => runtime,
@@ -705,11 +698,14 @@ mod tests {
 
     #[test]
     fn required_names_follow_the_activated_sockets() {
-        assert_eq!(required_off(true, false, false), vec!["smtp"]);
-        assert_eq!(required_off(false, true, false), vec!["smtp"]);
-        assert_eq!(required_off(false, false, true), vec!["submission"]);
-        assert_eq!(required_off(true, true, true), vec!["smtp", "submission"]);
-        assert!(required_off(false, false, false).is_empty());
+        assert_eq!(active_protocols(true, false, false), vec!["smtp"]);
+        assert_eq!(active_protocols(false, true, false), vec!["smtp"]);
+        assert_eq!(active_protocols(false, false, true), vec!["submission"]);
+        assert_eq!(
+            active_protocols(true, true, true),
+            vec!["smtp", "submission"]
+        );
+        assert!(active_protocols(false, false, false).is_empty());
     }
 
     #[tokio::test]

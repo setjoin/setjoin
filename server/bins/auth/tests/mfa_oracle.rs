@@ -6,8 +6,8 @@ use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
 use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoind::{Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Gateway, RouteTable};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -119,44 +119,28 @@ async fn auth_server(server: Arc<AuthServer>, mutant: bool) -> Server {
     }
 }
 async fn gateway(auth: std::net::SocketAddr, record: Option<String>) -> Server {
-    let mut inventory: Value = serde_json::from_str(setjoind::inventory::BUNDLED).unwrap();
-    inventory["routes"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|r| r["listener"] == "auth" || r["path"] == "/auth/totp/");
-    for r in inventory["routes"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .filter(|_| record.is_some())
-    {
-        r["state"] = json!(if record.is_some() { "OFF" } else { "ON" });
-        r["upstream"] = json!(if record.is_some() {
-            "go-auth"
-        } else {
-            "rust-auth"
-        });
-    }
+    assert!(
+        record.is_none(),
+        "auth fixtures exercise the compiled routes"
+    );
     let gw = Gateway::new(
         setjoind::Config {
-            upstream: record.as_ref().map(|u| u.parse().unwrap()),
             upstream_header_timeout: std::time::Duration::from_secs(30),
             trusted_proxies: TrustedProxies::parse("").unwrap(),
-            edge_limit: Some(setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
-                setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
-            )),
+            edge_limit: Some(
+                setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
+                    setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
+                ),
+            ),
         },
-        RouteTable::proxy_all(),
+        RouteTable::default(),
     )
-    .unwrap()
-    .with_inventory(&inventory.to_string())
     .unwrap();
-    let gw = if let Some(url) = record {
-        gw.with_auth_upstream(url.parse().unwrap()).unwrap()
-    } else {
-        gw.with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
-            .unwrap()
-    };
+    let gw =
+        gw.with_edge_routes(|route| !route.scope.gateway() || matches!(route.path, "/auth/totp/"));
+    let gw = gw
+        .with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
+        .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel();
@@ -488,7 +472,7 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
   if mutant {let err=golden::compare(&expected,&actual).err().ok_or("mutant survived")?;assert!(err.contains("/observation/response/status"));}
   else {golden::compare(&expected,&actual)?;let expected_rows=if protected&&!bug {common::security_expectation(&rowfile)}else{serde_json::from_str::<Value>(&std::fs::read_to_string(rowfile)?)?};golden::compare(&expected_rows,&effects)?;}
   println!("{}: {} :: {}",if mutant{"MUTANT-REJECTED"}else{"GOLDEN-REPLAY"},actual["route"].as_str().unwrap(),if mutant{"status".to_owned()}else{format!("{route}-{kind}")});
-  if record.is_none() {let(_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(metrics.contains("setjoin_gateway_proxied_to_go_total 0"));}
+  if record.is_none() {let(_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(setjoin_conformance::active_metrics(&metrics));}
   Ok::<(),Err>(())
  }.await;
     if bug {
@@ -964,9 +948,8 @@ async fn challenge(
     use sha2::{Digest, Sha256};
     let v: Value = serde_json::from_str(raw)?;
     let token = v["mfa_token"].as_str().ok_or("missing challenge")?;
-    let proof =
-        setjoin_identity::session::Session::verify(token, Some(keys), None, "mailserver")
-            .ok_or("invalid challenge signature")?;
+    let proof = setjoin_identity::session::Session::verify(token, Some(keys), None, "mailserver")
+        .ok_or("invalid challenge signature")?;
     assert_eq!(proof.user(), a.user);
     assert_eq!(proof.text("typ"), "mfa_pending");
     assert_eq!(proof.text("jti").len(), 32);

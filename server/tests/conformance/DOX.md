@@ -60,7 +60,7 @@ Exclusive DB ownership (#431): `Db::for_case` (and `harness::ensure_exclusive_db
 
 F18 JMAP recording and replay: [JMAP oracle](jmap/README.md) (#315). Recording
 uses a proxy-only route table; retired pilot flags do not select Go. Native
-replay installs the adapter with its Go upstream unset.
+replay installs the adapter on the native host.
 
 F18 live WebSocket and F12 presence transfer (#318), ON with live handshake/frame, lifetime, guest isolation, proxy-zero and route-mutant qualification: [push oracle](jmap/push/README.md).
 
@@ -116,8 +116,8 @@ F16 conditional/range HTTP observations and HEAD qualification (#419): [Blobs ca
 
 F16 WORM PUT producer/cleanup retry oracle (#419): [family handoff contract](../../crates/domains/blobs/DOX.md#worm-retry-handoff-qualification-419).
 
-F12 original presence floors replay natively with Go unset and zero proxy counters
-in `gateway/tests/chat_deferred_recorded.rs` (#418); live registry cases remain
+F12 original presence floors run natively with live metrics
+in `bins/setjoind/tests/chat_deferred_recorded.rs` (#418). Registry cases remain
 in `jmap_push_recorded` and `jmap_sse_recorded`.
 
 F12 URL-send HTTP effects and detached fetch/image/receipt replays (#418):

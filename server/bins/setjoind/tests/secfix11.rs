@@ -9,10 +9,10 @@ use crate::platform_oracle;
 use common::BoxError;
 use hyper::Request;
 use serde_json::{json, Value};
-use setjoin_conformance::{fixture, harness::Db};
 use setjoin_admin_adapters::platform_updates::PlatformUpdatesRoute;
-use setjoind::{Config, Gateway, RouteTable};
+use setjoin_conformance::{fixture, harness::Db};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 use std::{net::SocketAddr, sync::Arc};
 use tokio_postgres::Client;
 
@@ -114,24 +114,15 @@ async fn serve(
                     })
                     .transpose()?,
             );
-    let mut inventory: Value = serde_json::from_str(include_str!("../route-inventory.json"))?;
-    for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-        if r["family"] == "F08" && r["slice"] == "updates-deploy" {
-            r["state"] = json!("ON");
-            r["upstream"] = json!("local-rust");
-            r["oracle_commands"] = json!([""]);
-        }
-    }
+
     let gateway = Gateway::new(
         Config {
-            upstream: None,
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
         },
-        RouteTable::proxy_all().with(adapter),
-    )?
-    .with_inventory(&inventory.to_string())?;
+        RouteTable::default().with(adapter),
+    )?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     tokio::spawn(gateway.serve(listener));

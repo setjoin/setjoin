@@ -80,10 +80,8 @@ flags. Claims lease for 30 seconds with SKIP LOCKED; batches stop at 100.
 Authenticated LiveKit protobuf removal preserves Go's room-admin-only grant,
 retry horizon, success/absence cadence, exponential failure cap and 60-attempt
 dead-letter. Disable/reinvite perform a bounded five-second postcommit drain;
-reinvite drains before token-bearing mail. Named transfer is
-`RUST_WORKERS_ON=guest-lifecycle` plus `GO_WORKERS_OFF=guest-lifecycle` (startup
-refuses shared effects without the Go-off declaration); request
-adapters retain immediate drain independently of the scheduled-worker switch.
+reinvite drains before token-bearing mail. `RUST_WORKERS_ON=guest-lifecycle`
+selects scheduled work. Request adapters retain their immediate drain.
 Shutdown cancels and joins the worker. Six frozen one-tick Go recordings cover
 expiry with admission OFF and SFU success/absence/failure/horizon/dead-letter.
 

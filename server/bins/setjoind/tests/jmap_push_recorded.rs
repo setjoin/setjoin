@@ -10,8 +10,8 @@ use hyper::Response;
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_http_adapters::jmap::{push::WebSocketRoute, JmapCommands};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 use std::{sync::Arc, time::Duration};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
@@ -406,7 +406,7 @@ async fn run_with_mutant(case: &str, mutant: bool) -> Result<(), BoxError> {
         let oracle = common::go_oracle::start_named(&db, unused, None, "gofree-jmap4").await?;
         let recording = oracle.is_some();
         if recording && mutant{return Err("cannot record mutant".into())}
-        let routes = if recording { RouteTable::proxy_all() } else {
+        let routes = if recording { RouteTable::default() } else {
             let denylist = common::loaded_denylist(&db).await?;
             let commands = Arc::new({ let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?; let __tx_worker = Some(common::patient_worker(db.worker_dsn(), 4)?); JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
                 services: None,
@@ -419,21 +419,16 @@ async fn run_with_mutant(case: &str, mutant: bool) -> Result<(), BoxError> {
             let ws = WebSocketRoute::new(commands.clone(), db.direct.clone());
             let registry = ws.registry.clone();
             let presence=setjoin_http_adapters::jmap::presence::PresenceRoute::new(commands,registry);
-            if mutant && case=="controls" {RouteTable::proxy_all().with(StatusMutant(ws)).with(presence)}
-            else if mutant {RouteTable::proxy_all().with(ws).with(StatusMutant(presence))}
-            else{RouteTable::proxy_all().with(ws).with(presence)}
+            if mutant && case=="controls" {RouteTable::default().with(StatusMutant(ws)).with(presence)}
+            else if mutant {RouteTable::default().with(ws).with(StatusMutant(presence))}
+            else{RouteTable::default().with(ws).with(presence)}
         };
-        let inventory: Value = serde_json::from_str(include_str!("../route-inventory.json"))?;
-        if !recording {
-            for route in inventory["routes"].as_array().unwrap() {
-                if matches!(route["path"].as_str(),Some("/jmap/ws"|"/chat/presence")) && (route["state"]!="ON" || route["upstream"]!="local-rust") {return Err("bundled push/presence route is not ON".into())}
-            }
-        }
+        crate::common::assert_native_route(18, "GET", "/jmap/ws");
+        crate::common::assert_native_route(12, "GET", "/chat/presence");
         let gateway = Gateway::new(Config {
-            upstream: oracle.as_ref().map(|o| format!("http://{}",o.address).parse().unwrap()),
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: Duration::from_secs(30), edge_limit: None,
-        }, routes)?.with_inventory(&inventory.to_string())?;
+        }, routes)?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
@@ -661,7 +656,7 @@ async fn run_with_mutant(case: &str, mutant: bool) -> Result<(), BoxError> {
             if !recording {
                 let response=common::send(address,hyper::Request::builder().uri(format!("http://{address}/_gateway/metrics")).body(common::full(""))?).await;
                 let metrics=String::from_utf8(common::body_bytes(response).await.to_vec())?;
-                if !metrics.contains("setjoin_gateway_proxied_to_go_total 0\n"){return Err(format!("native route used Go: {metrics}").into())}
+                if !setjoin_conformance::active_metrics(&metrics){return Err(format!("invalid host metrics {metrics}").into())}
             }
             Ok::<_,BoxError>(())
         }.await;

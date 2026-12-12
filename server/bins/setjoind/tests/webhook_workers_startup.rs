@@ -1,15 +1,13 @@
-//! #302: the executable takes `webhook-retry` and `webhook-publications` only once Go's
-//! copy is switched off, and then works with the worker credential alone (the request DSN
-//! is unreachable). The process's guarded client refuses the loopback receiver, so a
-//! settled row proves wiring, credential and guard together without a network peer.
+//! Worker startup, readiness and shutdown for webhook-workers.
 use crate::common;
 use crate::common::boot::CommandBootExt;
 use common::BoxError;
 use setjoin_conformance::harness::Db;
 use std::process::{Command, Stdio};
 
-fn gateway(db: &Db, rust_on: &str, go_off: &str) -> std::io::Result<crate::common::boot::Child> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+fn gateway(db: &Db, rust_on: &str) -> std::io::Result<crate::common::boot::Child> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=workers");
     command
         .env_clear()
         .stdout(Stdio::null())
@@ -18,10 +16,9 @@ fn gateway(db: &Db, rust_on: &str, go_off: &str) -> std::io::Result<crate::commo
         ("GATEWAY_LISTEN", "127.0.0.1:0"),
         ("DB_DSN", db.app_dsn()),
         ("DB_WORKER_DSN", db.worker_dsn()),
-        ("DB_DIRECT_DSN", db.dsn.as_str()),
+        ("DB_DIRECT_DSN", db.direct.as_str()),
         ("JWT_SECRET", "gofree-startup-master-32-bytes-ok"),
         ("RUST_WORKERS_ON", rust_on),
-        ("GO_WORKERS_OFF", go_off),
     ] {
         command.env(k, v);
     }
@@ -32,22 +29,22 @@ fn stop(child: &mut crate::common::boot::Child) {
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
     }
-    let _ = child.wait();
+    assert!(child.wait().expect("setjoind shutdown").success());
 }
 
 #[tokio::test]
-async fn starts_without_go_off() -> Result<(), BoxError> {
+async fn starts_with_explicit_selection() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("webhook-workers-startup") else {
         return Ok(());
     };
     for name in ["webhook-retry", "webhook-publications"] {
-        let mut child = gateway(&db, name, "")?;
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let mut child = gateway(&db, name)?;
+        child.expect_ready().await?;
         let running = child.try_wait()?.is_none();
         stop(&mut child);
-        assert!(running, "{name} must start without GO_WORKERS_OFF");
+        assert!(running, "{name} must start");
     }
-    println!("GOLDEN-REPLAY: worker webhook :: starts-without-go-off");
+    println!("GOLDEN-REPLAY: worker webhook :: starts-with-explicit-selection");
     Ok(())
 }
 
@@ -89,11 +86,8 @@ async fn both_workers_run_on_the_worker_credential() -> Result<(), BoxError> {
             &[&subject.user],
         )
         .await?;
-    let mut child = gateway(
-        &db,
-        "webhook-retry,webhook-publications",
-        "webhook-retry,webhook-publications",
-    )?;
+    let mut child = gateway(&db, " webhook-retry,webhook-publications ")?;
+    child.expect_ready().await?;
     let mut settled = false;
     for _ in 0..100 {
         let done: i64 = owner

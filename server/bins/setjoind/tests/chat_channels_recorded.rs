@@ -4,8 +4,8 @@ use common::BoxError;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 
 /// Per-file serial guard (#368). Every case flips the global
 /// `feature.chat`, `feature.chat_compliance`, `feature.federation` and
@@ -1532,9 +1532,8 @@ async fn run_inner(route: &str, case: &str, mutant: bool, no_notify: bool) -> Re
         let exec = loaded_host_exec(&app_dsn)?.with_audit_keys("22".repeat(32), String::new());
         let tx_factory = common::tx_factory(&exec, None);
         let adapter=setjoin_http_adapters::chat_channels::ChannelRoute{ unfurl:if matches!(case,"url_cached"|"url_claim"|"foreign_url"|"url_invalid_type"|"url_malformed"|"url_raw_query"|"url_repeat"|"url_budget") || case.starts_with("commit-") {Some(std::sync::Arc::new(setjoin_http_adapters::chat_unfurl::Unfurl::production(tx_factory.clone(),std::sync::Arc::new(setjoin_worker_adapters::recovery_worker::S3Store::new(&format!("http://{fake}"),"mailblobs","test-access","test-secret")?))))}else{None},federation_typing:None,federation_local_domain:if case=="no_domain"{String::new()}else{"gofree-chat2.test".into()},exec,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into(),tx_factory};
-        let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},if recording{RouteTable::proxy_all()}else if mutant{RouteTable::proxy_all().with(ChangedStatus(adapter))}else{RouteTable::proxy_all().with(adapter)})?;
-        let inventory:Value=serde_json::from_str(include_str!("../route-inventory.json"))?;
-        let gateway=if recording{gateway}else{gateway.with_inventory(&inventory.to_string())?};
+        let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},if recording{RouteTable::default()}else if mutant{RouteTable::default().with(ChangedStatus(adapter))}else{RouteTable::default().with(adapter)})?;
+        assert!(!recording, "host fixtures use only native routes");
         let listen=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address=listen.local_addr()?;
         let server=tokio::spawn(gateway.serve(listen));
@@ -1578,7 +1577,7 @@ async fn run_inner(route: &str, case: &str, mutant: bool, no_notify: bool) -> Re
         if !recording {
             let response=common::send(address,Request::builder().uri("/_gateway/metrics").body(common::full(""))?).await;
             let metrics=String::from_utf8(common::body_bytes(response).await.to_vec())?;
-            if !metrics.lines().any(|l|l==format!("setjoin_gateway_proxied_to_go_total {}",0))||!metrics.lines().any(|l|l==format!("setjoin_gateway_proxied_to_go_by_family_total{{family=\"F12\"}} {}",0)){return Err(format!("unexpected Chat proxy accounting: {metrics}").into());}
+            if !setjoin_conformance::active_metrics(&metrics){return Err(format!("invalid host metrics {metrics}").into());}
         }
         server.abort();let _=server.await;
         if case.starts_with("commit-"){
@@ -2060,7 +2059,9 @@ fn normalize(value: &mut Value, ids: &[(i64, String)]) {
 struct ChangedStatus<K: setjoin_authz::token::KeySource + 'static>(
     setjoin_http_adapters::chat_channels::ChannelRoute<K>,
 );
-impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept for ChangedStatus<K> {
+impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept
+    for ChangedStatus<K>
+{
     fn matches(&self, r: &Request<setjoin_http_adapters::Body>) -> bool {
         setjoin_http_adapters::Intercept::matches(&self.0, r)
     }
@@ -2542,7 +2543,7 @@ fn record_resource(line: &str) -> Result<(), BoxError> {
 }
 
 #[tokio::test]
-async fn all_channel_routes_roll_back_intact() -> Result<(), BoxError> {
+async fn all_channel_routes_are_local() -> Result<(), BoxError> {
     use http_body_util::BodyExt;
     if std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some() {
         return Err("rollback invariants never record".into());
@@ -2555,21 +2556,25 @@ async fn all_channel_routes_roll_back_intact() -> Result<(), BoxError> {
     let result=async{
   let hits=std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));let seen=hits.clone();
   let endpoint=common::fake_upstream(move |request|{let seen=seen.clone();async move{seen.fetch_add(1,std::sync::atomic::Ordering::SeqCst);let method=request.method().to_string();let uri=request.uri().to_string();let trace=request.headers().get("x-chat2-trace").unwrap().to_str().unwrap().to_owned();let bytes=request.into_body().collect().await.unwrap().to_bytes();Response::builder().status(418).header("x-chat2-go","yes").body(common::full(json!({"method":method,"uri":uri,"body":String::from_utf8_lossy(&bytes),"trace":trace}).to_string())).unwrap()}}).await;
-  for global in [false,true]{
-   let mut inventory:Value=serde_json::from_str(include_str!("../route-inventory.json"))?;let routes=inventory["routes"].as_array().unwrap().iter().filter(|r|r["family"]=="F12"&&r["slice"]=="sub-router-a").cloned().collect::<Vec<_>>();assert_eq!(routes.len(),27);
-   if !global{for row in inventory["routes"].as_array_mut().unwrap(){if row["family"]=="F12"&&row["slice"]=="sub-router-a"{row["state"]="OFF".into();row["upstream"]="go-mail".into();}}}
-   let adapter={ let __tx_app = loaded_host_exec(db.app.as_deref().unwrap_or(&db.dsn))?; setjoin_http_adapters::chat_channels::ChannelRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>), unfurl:None,federation_typing:None,exec: __tx_app,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into(),federation_local_domain:"gofree-chat2.test".into()} };
-   let gateway=Gateway::new(Config{upstream:Some(format!("http://{endpoint}").parse()?),trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(adapter))?;
-   if !global{assert!(gateway.with_inventory(&inventory.to_string()).is_err(),"OFF/go-mail F12 sub-router-a inventory must be rejected");assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst),0);continue;}
-   let gateway=gateway.with_inventory(&inventory.to_string())?.with_enabled(false);
-   let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let task=tokio::spawn(gateway.serve(listener));
+  for valid in [false, true] {
+        let routes = crate::common::chat_routes(true);
+        assert_eq!(routes.len(), 27);
+        let adapter={ let __tx_app = loaded_host_exec(db.app.as_deref().unwrap_or(&db.dsn))?; setjoin_http_adapters::chat_channels::ChannelRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>), unfurl:None,federation_typing:None,exec: __tx_app,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into(),federation_local_domain:"gofree-chat2.test".into()} };
+   let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::default().with(adapter))?;
+   if !valid {
+            assert!(gateway.with_rust_auth_upstream(format!("http://{endpoint}/chat/channels").parse()?).is_err());
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst),0);
+            continue;
+        }
+        let gateway = gateway.with_rust_auth_upstream(format!("http://{endpoint}").parse()?)?;
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let task=tokio::spawn(gateway.serve(listener));
    let check=async{
     for route in &routes{
-     let method=route["method"].as_str().unwrap();let path=format!("/api{}?rollback=on&x=%2F",route["path"].as_str().unwrap().replace("{id}","991").replace("{userId}","992"));let body=r#"{"opaque":"unchanged","actorId":0}"#;
+     let method=route.method;let path=format!("/api{}?rollback=on&x=%2F",route.path.replace("{id}","991").replace("{userId}","992"));let body=r#"{"opaque":"unchanged","actorId":0}"#;
      let response=common::send(address,Request::builder().method(method).uri(&path).header("host","mail.test").header("origin","http://mail.test").header("authorization",format!("Bearer {}",token(account.user))).header("content-type","application/json").header("x-chat2-trace","preserved").body(common::full(body))?).await;
      assert_ne!(response.status(),418,"native {method} {path} reached Go");assert!(!response.headers().contains_key("x-chat2-go"));
     }
-    let response=common::send(address,Request::builder().uri("/_gateway/metrics").body(common::full(""))?).await;let metrics=String::from_utf8(common::body_bytes(response).await.to_vec())?;assert!(metrics.lines().any(|line|line=="setjoin_gateway_proxied_to_go_total 0"),"{metrics}");assert!(metrics.lines().any(|line|line=="setjoin_gateway_proxied_to_go_by_family_total{family=\"F12\"} 0"),"{metrics}");
+    let response=common::send(address,Request::builder().uri("/_gateway/metrics").body(common::full(""))?).await;let metrics=String::from_utf8(common::body_bytes(response).await.to_vec())?;assert!(setjoin_conformance::active_metrics(&metrics),"{metrics}");assert!(setjoin_conformance::active_metrics(&metrics),"{metrics}");
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst),0);
     Ok::<_,BoxError>(())
    }.await;task.abort();let _=task.await;check?;

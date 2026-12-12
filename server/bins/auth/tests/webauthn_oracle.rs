@@ -6,8 +6,8 @@ use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
 use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoind::{Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Gateway, RouteTable};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -68,37 +68,29 @@ async fn auth_server(server: Arc<AuthServer>, mutant: bool) -> Server {
     }
 }
 async fn gateway(auth: std::net::SocketAddr, record: Option<String>) -> Server {
-    let mut inventory: Value = serde_json::from_str(setjoind::inventory::BUNDLED).unwrap();
-    inventory["routes"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|r| r["listener"] == "auth" || r["path"] == "/auth/webauthn/");
-    if record.is_some() {
-        for r in inventory["routes"].as_array_mut().unwrap().iter_mut() {
-            r["state"] = json!("OFF");
-            r["upstream"] = json!("go-auth");
-        }
-    }
+    assert!(
+        record.is_none(),
+        "auth fixtures exercise the compiled routes"
+    );
     let gw = Gateway::new(
         setjoind::Config {
-            upstream: record.as_ref().map(|u| u.parse().unwrap()),
             upstream_header_timeout: std::time::Duration::from_secs(30),
             trusted_proxies: TrustedProxies::parse("").unwrap(),
-            edge_limit: Some(setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
-                setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
-            )),
+            edge_limit: Some(
+                setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
+                    setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
+                ),
+            ),
         },
-        RouteTable::proxy_all(),
+        RouteTable::default(),
     )
-    .unwrap()
-    .with_inventory(&inventory.to_string())
     .unwrap();
-    let gw = if let Some(url) = record {
-        gw.with_auth_upstream(url.parse().unwrap()).unwrap()
-    } else {
-        gw.with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
-            .unwrap()
-    };
+    let gw = gw.with_edge_routes(|route| {
+        !route.scope.gateway() || matches!(route.path, "/auth/webauthn/")
+    });
+    let gw = gw
+        .with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
+        .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel();
@@ -550,7 +542,7 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
         else {golden::compare(&expected,&actual)?;let mut expected_rows:Value=if protected&&!bug{common::expected(&rowfile,true,&rowdoc)}else{serde_json::from_str(&std::fs::read_to_string(rowfile)?)?};normalize_checksums(&mut expected_rows);
             project_webauthn_user_rows(&mut expected_rows["effects"][0])?;
             golden::compare(&expected_rows,&rowdoc)?;if route=="subtree"{println!("GOLDEN-REPLAY: * /auth/webauthn/ :: {route}-{kind}");}else{println!("GOLDEN-REPLAY: {method} {registered} :: {route}-{kind}");}}
-        if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(metrics.contains("setjoin_gateway_proxied_to_go_total 0"));}
+        if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(setjoin_conformance::active_metrics(&metrics));}
         Ok::<(),Err>(())
     }.await;
     if bug {

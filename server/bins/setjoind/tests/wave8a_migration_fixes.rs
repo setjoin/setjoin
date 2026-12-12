@@ -15,14 +15,17 @@ use crate::common::{self, BoxError};
 use crate::fake_imap::{folder, message, FakeImap};
 use hyper::Request;
 use serde_json::{json, Value};
-use setjoin_conformance::{fixture, harness::Db};
-use setjoin_admin_adapters::{migration::{MigrationRoute, Runner}, migration_runner::{
+use setjoin_admin_adapters::{
+    migration::{MigrationRoute, Runner},
+    migration_runner::{
         Change, Config as RunnerConfig, Dialer, ItemKind, Orchestrator, SourceItem,
-    }};
-use setjoin_worker_adapters::recovery_worker::ObjectStore;
-use setjoind::{Config, Gateway, RouteTable};
+    },
+};
+use setjoin_conformance::{fixture, harness::Db};
 use setjoin_http_adapters::TrustedProxies;
 use setjoin_pg::AppPool;
+use setjoin_worker_adapters::recovery_worker::ObjectStore;
+use setjoind::{Config, Gateway, RouteTable};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -98,7 +101,10 @@ fn make_dialer(target: std::net::SocketAddr) -> Dialer {
                 let s = tokio::net::TcpStream::connect(target)
                     .await
                     .map_err(|e| format!("dial tcp {target}: {e}"))?;
-                Ok(Box::new(s) as Box<dyn setjoin_admin_adapters::migration_runner::imap::Io>)
+                Ok(Box::new(s)
+                    as Box<
+                        dyn setjoin_admin_adapters::migration_runner::imap::Io,
+                    >)
             })
         },
     )
@@ -320,12 +326,11 @@ async fn pause_exits_cleanly_and_allows_resume_cancel_and_terminal_retry_returns
         } };
         let gw = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(route),
+            RouteTable::default().with(route),
         )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
@@ -583,12 +588,11 @@ async fn multi_target_bulk_start_creates_concurrent_target_owned_jobs() -> Resul
         } };
         let gw = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(route),
+            RouteTable::default().with(route),
         )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
@@ -1078,12 +1082,11 @@ async fn immediate_back_to_back_pause_and_resume_completes_without_stranding(
         } };
         let gw = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(route),
+            RouteTable::default().with(route),
         )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;

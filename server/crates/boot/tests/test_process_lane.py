@@ -26,6 +26,19 @@ class ProcessLane(unittest.TestCase):
             with self.assertRaises(ValueError):
                 resolve(["startup"], {**targets, "suite_other": suite})
 
+    def test_receipt_binds_normal_setjoind_artifact(self):
+        host = {"reason": "compiler-artifact", "target": {"name": "setjoind", "kind": ["bin"]},
+                "profile": {"test": False}, "executable": "path/to/setjoind"}
+        select_host = lane["host_artifact"]
+        self.assertEqual(select_host(host), Path("path/to/setjoind"))
+        for change in [
+            {"reason": "compiler-message"}, {"executable": None},
+            {"target": {"name": "setjoind", "kind": ["lib"]}},
+            {"target": {"name": "helper", "kind": ["bin"]}},
+            {"profile": {"test": True}},
+        ]:
+            self.assertIsNone(select_host({**host, **change}))
+
     def test_module_selection_is_exact_and_nonempty(self):
         all_cases = ["ad_startup::bind", "startup::bind", "startup::errors::close", "startup_delay"]
         self.assertEqual(select("startup", "suite_misc", all_cases), all_cases[1:3])

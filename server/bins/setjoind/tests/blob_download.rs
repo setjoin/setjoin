@@ -3,7 +3,10 @@ use crate::common;
 
 use hyper::{Request, Response};
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_http_adapters::{blobs::{BlobCommands, BlobRoute}, Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
+use setjoin_http_adapters::{
+    blobs::{BlobCommands, BlobRoute},
+    Body, BoxFuture, Intercept, RequestContext, TrustedProxies,
+};
 use setjoin_worker_adapters::recovery_worker::S3Store;
 use setjoind::{Config, Gateway, RouteTable};
 use sha2::{Digest, Sha256};
@@ -226,28 +229,15 @@ async fn run_case(case: Case, status_mutant: bool) -> Result<(), common::BoxErro
             issuer: "mailserver".into(),
             store,
         } }));
-        let mut inventory: serde_json::Value =
-            serde_json::from_str(include_str!("../route-inventory.json"))?;
-        let route = inventory["routes"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|r| {
-                r["family"] == "F16" && r["method"] == "GET" && r["path"] == "/blobs/{sha256}"
-            })
-            .unwrap();
-        route["state"] = "ON".into();
-        route["upstream"] = "local-rust".into();
+        crate::common::assert_native_route(16, "GET", "/blobs/{sha256}");
         let gateway = Gateway::new(
             Config {
-                upstream: oracle.as_ref().map(|oracle| format!("http://{}",oracle.address).parse()).transpose()?,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            if recording { RouteTable::proxy_all() } else if status_mutant { RouteTable::proxy_all().with(ChangedStatus(adapter)) } else { RouteTable::proxy_all().with(adapter) },
-        )?
-        .with_inventory(&inventory.to_string())?;
+            if recording { RouteTable::default() } else if status_mutant { RouteTable::default().with(ChangedStatus(adapter)) } else { RouteTable::default().with(adapter) },
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));

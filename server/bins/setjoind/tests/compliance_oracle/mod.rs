@@ -172,9 +172,8 @@ pub async fn run_with(action: &str, label: &str, mutant: &str) -> Result<(), Box
             2,
         );
         let adapter=ComplianceRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),store:Some(Arc::new(setjoin_worker_adapters::recovery_worker::S3Store::new(&format!("http://{s3}"),"mailblobs","test-access","test-secret")?)),worm:None,exec,worker,jobs,keys:Arc::new(common::recovery_keys()),issuer:"mailserver".into()};
-        let mut inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().unwrap() {if r["family"]=="F04" && r["slice"]=="ediscovery" { if recording {r["state"]=json!("OFF");r["upstream"]=json!("go-mail");}else{assert_eq!(r["state"],"ON");assert_eq!(r["upstream"],"local-rust");}r["oracle_commands"]=json!([""]); }}
-        let gateway=Gateway::new(Config{upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(mutants::Status{inner:adapter,change:mutant=="status"}))?.with_inventory(&inventory.to_string())?;
+        crate::common::assert_admin_routes(4, &["/admin/ediscovery"], 12);
+        let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::default().with(mutants::Status{inner:adapter,change:mutant=="status"}))?;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let addr=listener.local_addr()?;
         let server=tokio::spawn(gateway.serve(listener));
         if action=="create" {owner.query_one("SELECT setval('ediscovery_cases_id_seq',970100,true)",&[]).await?;}
@@ -304,7 +303,7 @@ pub async fn run_with(action: &str, label: &str, mutant: &str) -> Result<(), Box
         if !recording {
             let metrics=common::send(addr,Request::get("/_gateway/metrics").body(common::full(""))?).await;
             let metrics=String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !metrics.lines().any(|l|l=="setjoin_gateway_proxied_to_go_by_family_total{family=\"F04\"} 0") {return Err(format!("native F04 request forwarded: {metrics}").into());}
+            if !setjoin_conformance::active_metrics(&metrics) {return Err(format!("invalid host metrics {metrics}").into());}
         }
         server.abort();
         if let Some(task)=commit_wire {
@@ -617,24 +616,16 @@ pub async fn forwarding() -> Result<(), BoxError> {
             keys: Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),
         } };
-        let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().unwrap() {
-            if r["family"] == "F04" && r["slice"] == "ediscovery" {
-                r["state"] = json!("ON");
-                r["upstream"] = json!("local-rust");
-                r["oracle_commands"] = json!([""]);
-            }
-        }
+
         let gateway = Gateway::new(
             Config {
-                upstream: Some(format!("http://{upstream}").parse()?),
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(adapter),
-        )?
-        .with_inventory(&inventory.to_string())?;
+            RouteTable::default().with(adapter),
+        )?;
+        let gateway = crate::common::with_auth_probe(gateway, Some(upstream));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let _server = AbortOnDrop(tokio::spawn(gateway.serve(listener)));
@@ -868,11 +859,9 @@ pub async fn forwarding() -> Result<(), BoxError> {
         let metrics =
             common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
         let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-        if !metrics
-            .lines()
-            .any(|l| l == "setjoin_gateway_proxied_to_go_by_family_total{family=\"F04\"} 0")
+        if !setjoin_conformance::active_metrics(&metrics)
         {
-            return Err(format!("expected zero F04 proxies, got:\n{metrics}").into());
+            return Err(format!("invalid host metrics {metrics}").into());
         }
         Ok::<_, BoxError>(())
     })
@@ -938,7 +927,7 @@ pub async fn kill_switch() -> Result<(), BoxError> {
     let db = Db::for_case("compl1-kill").ok_or("DB required")?;
     let owner = db.connect().await?;
     let before = snapshot(&owner, None).await?;
-    for global in [true, false] {
+    for valid in [true, false] {
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let capture = calls.clone();
         let upstream = common::fake_upstream(move |r| {
@@ -956,7 +945,8 @@ pub async fn kill_switch() -> Result<(), BoxError> {
         let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 1)
             .map_err(|e| e.0)?;
         let adapter = {
-            let __tx_worker = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 1).map_err(|e| e.0)?;
+            let __tx_worker =
+                setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 1).map_err(|e| e.0)?;
             ComplianceRoute {
                 tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
                 exec,
@@ -971,43 +961,28 @@ pub async fn kill_switch() -> Result<(), BoxError> {
                 issuer: "mailserver".into(),
             }
         };
-        let mut inventory: Value =
-            serde_json::from_str(include_str!("../../route-inventory.json"))?;
-        let mut routes = Vec::new();
-        for r in inventory["routes"].as_array_mut().unwrap() {
-            if r["family"] == "F04" && r["slice"] == "ediscovery" {
-                routes.push((
-                    r["method"].as_str().unwrap().to_owned(),
-                    r["path"].as_str().unwrap().replace("{id}", "970001"),
-                ));
-                if !global {
-                    r["state"] = json!("OFF");
-                    r["upstream"] = json!("go-mail");
-                }
-            }
-        }
+        let routes = crate::common::admin_routes(4, &["/admin/ediscovery"])
+            .into_iter()
+            .map(|r| (r.method.to_owned(), r.path.replace("{id}", "970001")))
+            .collect::<Vec<_>>();
         assert_eq!(routes.len(), 12);
         let gateway = Gateway::new(
             Config {
-                upstream: Some(format!("http://{upstream}").parse()?),
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(adapter),
+            RouteTable::default().with(adapter),
         )?;
-        if !global {
-            assert!(
-                gateway.with_inventory(&inventory.to_string()).is_err(),
-                "OFF/go-mail F04 ediscovery inventory must be rejected"
-            );
+        if !valid {
+            assert!(gateway
+                .with_rust_auth_upstream(format!("http://{upstream}/admin").parse()?)
+                .is_err());
             assert!(calls.lock().unwrap().is_empty());
             assert_eq!(before, snapshot(&owner, None).await?);
             continue;
         }
-        let gateway = gateway
-            .with_inventory(&inventory.to_string())?
-            .with_enabled(false);
+        let gateway = gateway.with_rust_auth_upstream(format!("http://{upstream}").parse()?)?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
@@ -1032,14 +1007,8 @@ pub async fn kill_switch() -> Result<(), BoxError> {
         let status = metrics.status().as_u16();
         let text = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
         assert_eq!(status, 200);
-        assert!(
-            text.contains("setjoin_gateway_proxied_to_go_total 0\n"),
-            "{text}"
-        );
-        assert!(
-            text.contains("setjoin_gateway_proxied_to_go_by_family_total{family=\"F04\"} 0\n"),
-            "{text}"
-        );
+        assert!(setjoin_conformance::active_metrics(&text), "{text}");
+        assert!(setjoin_conformance::active_metrics(&text), "{text}");
         assert!(calls.lock().unwrap().is_empty());
         assert_eq!(before, snapshot(&owner, None).await?);
         server.abort();

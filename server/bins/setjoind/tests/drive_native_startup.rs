@@ -3,7 +3,8 @@ use crate::common::boot::CommandBootExt;
 #[test]
 fn weak_native_signing_secret_is_rejected_before_listening() {
     use std::os::unix::process::CommandExt;
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_setjoind"))
+        .arg("--subsystems=http")
         .arg0("gofree-idlogin3-weak-drive-key")
         .env_clear()
         .env("GATEWAY_LISTEN", "127.0.0.1:0")
@@ -23,13 +24,14 @@ fn weak_native_signing_secret_is_rejected_before_listening() {
             "AUTHSERVER_JWKS_URL",
             "http://127.0.0.1:1/.well-known/jwks.json",
         )
-        .env("JWT_SECRET", "weak")
+        .env("AUTHSERVER_URL", "http://127.0.0.1:1")
+        .env("DRIVE_NATIVE_TOKEN_SECRET", "weak")
         .output_boot()
         .unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
-        stderr.contains("JWT_SECRET must be at least 32 characters"),
+        stderr.contains("DRIVE_NATIVE_TOKEN_SECRET must be at least 32 characters"),
         "{stderr}"
     );
 }

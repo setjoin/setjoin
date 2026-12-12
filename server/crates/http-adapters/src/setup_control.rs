@@ -1,8 +1,7 @@
 //! The unix setup control socket (#305): `POST /setup/preflight` and `POST /setup/restore`,
 //! gated by the one-time `X-Setup-Token`, exactly as frozen Go's `startSetupControlSocket`.
 //! The socket is born 0700 (umask) and chmod 0600, its directory is held to 0750, and the public
-//! mux never registers these routes. Rust starts it only with `RUST_WORKERS_ON=setup-control`
-//! plus `GO_WORKERS_OFF=setup-control`.
+//! mux never registers these routes. Rust starts it only with `RUST_WORKERS_ON=setup-control`.
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{body::Incoming, Request, Response};

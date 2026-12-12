@@ -24,7 +24,7 @@ fn table(exec: setjoin_pg::AppPool, website: Website) -> RouteTable {
         CatchallRoute::new().with_auth(exec.clone(), keys.clone(), "mailserver".into());
     catchall.website = website;
     // #365 claims `* /auth/admin/` (including bare `/auth/admin`) as `Target::LocalRust`.
-    RouteTable::proxy_all()
+    RouteTable::default()
         .with(AuthAdminRoute::new(exec, keys, "mailserver".into()))
         .with_catchall(catchall)
 }
@@ -149,9 +149,8 @@ async fn serve(gateway: Gateway) -> Result<SocketAddr, BoxError> {
     Ok(addr)
 }
 
-fn config(upstream: SocketAddr, edge: Option<EdgeLimit>) -> Result<Config, BoxError> {
+fn config(edge: Option<EdgeLimit>) -> Result<Config, BoxError> {
     Ok(Config {
-        upstream: Some(format!("http://{upstream}").parse()?),
         trusted_proxies: TrustedProxies::parse("")?,
         upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
         edge_limit: edge,
@@ -160,13 +159,13 @@ fn config(upstream: SocketAddr, edge: Option<EdgeLimit>) -> Result<Config, BoxEr
 
 /// Finding 1 (post-#359): adapter-less local rows fail closed natively with 404, zero Go hits.
 #[tokio::test]
-async fn adapter_less_local_rows_keep_todays_go_fallback() -> Result<(), BoxError> {
+async fn adapter_less_local_rows_return_native_not_found() -> Result<(), BoxError> {
     let hits = Arc::new(AtomicUsize::new(0));
     let upstream = common::fake_upstream(counting(hits.clone(), "go")).await;
     let gw = common::gateway(
         upstream,
         "",
-        RouteTable::proxy_all().with_catchall(CatchallRoute::new()),
+        RouteTable::default().with_catchall(CatchallRoute::new()),
     )
     .await;
     for uri in ["/link-protect?token=x", "/rtc", "/rtc/rtc/validate"] {
@@ -184,33 +183,35 @@ async fn adapter_less_local_rows_keep_todays_go_fallback() -> Result<(), BoxErro
 }
 
 #[tokio::test]
-async fn unmatched_auth_paths_never_reach_either_go_upstream() -> Result<(), BoxError> {
+async fn unmatched_auth_paths_never_reach_either_remote_endpoint() -> Result<(), BoxError> {
     let mail_hits = Arc::new(AtomicUsize::new(0));
     let auth_hits = Arc::new(AtomicUsize::new(0));
-    let mail = common::fake_upstream(counting(mail_hits.clone(), "go mail")).await;
+    let mail = common::fake_upstream(counting(mail_hits.clone(), "alternate")).await;
     let auth = common::fake_upstream(counting(auth_hits.clone(), "go auth")).await;
-    let gateway = Gateway::new(
-        config(mail, None)?,
-        RouteTable::proxy_all().with_catchall(CatchallRoute::new()),
-    )?
-    .with_rust_auth_upstream(format!("http://{auth}").parse()?)?;
-    let addr = serve(gateway).await?;
-    for (method, uri, status) in [
-        ("GET", "/auth/unknown", 404),
-        ("POST", "/auth/login%2Fx", 404),
-        ("POST", "/auth/totp", 307),
-        ("GET", "/auth/%74otp", 307),
-    ] {
-        let response = common::send(
-            addr,
-            Request::builder()
-                .method(method)
-                .uri(uri)
-                .header("host", "mail.test")
-                .body(common::full(""))?,
-        )
-        .await;
-        assert_eq!(response.status().as_u16(), status, "{method} {uri}");
+    for auth in [auth, mail] {
+        let gateway = Gateway::new(
+            config(None)?,
+            RouteTable::default().with_catchall(CatchallRoute::new()),
+        )?
+        .with_rust_auth_upstream(format!("http://{auth}").parse()?)?;
+        let addr = serve(gateway).await?;
+        for (method, uri, status) in [
+            ("GET", "/auth/unknown", 404),
+            ("POST", "/auth/login%2Fx", 404),
+            ("POST", "/auth/totp", 307),
+            ("GET", "/auth/%74otp", 307),
+        ] {
+            let response = common::send(
+                addr,
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("host", "mail.test")
+                    .body(common::full(""))?,
+            )
+            .await;
+            assert_eq!(response.status().as_u16(), status, "{method} {uri}");
+        }
     }
     assert_eq!(mail_hits.load(Ordering::SeqCst), 0);
     assert_eq!(auth_hits.load(Ordering::SeqCst), 0);
@@ -248,24 +249,41 @@ async fn gated(
             Arc::new(common::recovery_keys()),
             "mailserver",
         )
-        .with_guest_allowlist(Arc::new(setjoin_http_adapters::http_gate::GatewayGuestAllowlist)),
+        .with_guest_allowlist(Arc::new(
+            setjoin_http_adapters::http_gate::GatewayGuestAllowlist,
+        )),
     );
-    let routes = RouteTable::proxy_all()
+    let routes = RouteTable::default()
         .with_policy_gate(setjoin_http_adapters::http_gate::PolicyGateHttpAdapter::new(gate))
         .with_catchall(CatchallRoute::new());
-    serve(Gateway::new(
-        config(
-            upstream,
-            Some(EdgeLimit::for_front_door(Limiter::new(limit, 60))),
-        )?,
-        routes,
-    )?)
+    serve(
+        Gateway::new(
+            config(Some(EdgeLimit::for_front_door(Limiter::new(limit, 60))))?,
+            routes,
+        )?
+        .with_rust_auth_upstream(format!("http://{upstream}").parse()?)?,
+    )
     .await
 }
 
 async fn gates(db: &setjoin_conformance::harness::Db, user: i64) -> Result<(), BoxError> {
     let hits = Arc::new(AtomicUsize::new(0));
-    let upstream = common::fake_upstream(counting(hits.clone(), "go")).await;
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let requests = observed.clone();
+    let unexpected = hits.clone();
+    let upstream = common::fake_upstream(move |req| {
+        let requests = requests.clone();
+        let unexpected = unexpected.clone();
+        async move {
+            let path = req.uri().to_string();
+            if req.method() != "GET" || path != "/auth/totp/..%2F" {
+                unexpected.fetch_add(1, Ordering::SeqCst);
+            }
+            requests.lock().unwrap().push(path);
+            Response::new(common::full("identity response"))
+        }
+    })
+    .await;
     let addr = gated(db, upstream, 600).await?;
     let send = |method: &'static str, uri: &'static str, headers: Vec<(&'static str, String)>| async move {
         let mut request = Request::builder()
@@ -305,6 +323,7 @@ async fn gates(db: &setjoin_conformance::harness::Db, user: i64) -> Result<(), B
     .await;
     assert_eq!(response.status().as_u16(), 401);
     assert!(response.headers().get("location").is_none());
+    assert!(observed.lock().unwrap().is_empty());
     // Open-redirect negatives: Location is the row plus the raw query, or on-site.
     let response = send("GET", "/auth/totp?//evil.example", vec![]).await;
     assert_eq!(response.status().as_u16(), 307);
@@ -326,7 +345,9 @@ async fn gates(db: &setjoin_conformance::harness::Db, user: i64) -> Result<(), B
         }
     }
     assert_eq!(hits.load(Ordering::SeqCst), 0);
-    // Spent budget: Go's 429 before the redirect.
+    // Only the concrete auth subtree can reach the identity listener.
+    assert_eq!(*observed.lock().unwrap(), ["/auth/totp/..%2F"]);
+    // Spent budget returns 429 before the redirect.
     let spent = gated(db, upstream, 0).await?;
     let response = common::send(
         spent,
@@ -337,6 +358,7 @@ async fn gates(db: &setjoin_conformance::harness::Db, user: i64) -> Result<(), B
     .await;
     assert_eq!(response.status().as_u16(), 429);
     assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_eq!(*observed.lock().unwrap(), ["/auth/totp/..%2F"]);
     Ok(())
 }
 
@@ -355,36 +377,21 @@ impl Intercept for AdminProbe {
     }
 }
 
-async fn belt(hits: Arc<AtomicUsize>, rolled_back: bool) -> Result<SocketAddr, BoxError> {
+async fn belt(hits: Arc<AtomicUsize>, invalid_base: bool) -> Result<SocketAddr, BoxError> {
     let upstream = common::fake_upstream(counting(hits, "go")).await;
     let gateway = Gateway::new(
-        config(upstream, Some(common::edge(600)))?,
-        RouteTable::proxy_all()
+        config(Some(common::edge(600)))?,
+        RouteTable::default()
             .with(AdminProbe)
             .with_catchall(CatchallRoute::new()),
     )?;
-    let gateway = if rolled_back {
-        let mut inventory: serde_json::Value =
-            serde_json::from_str(setjoind::inventory::BUNDLED)?;
-        let mut flipped = 0;
-        for row in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if row["listener"] == "gateway"
-                && row["method"] == "GET"
-                && row["path"] == "/admin/departments"
-            {
-                row["state"] = "OFF".into();
-                row["upstream"] = "go-mail".into();
-                flipped += 1;
-            }
-        }
-        assert_eq!(
-            flipped, 1,
-            "GET /admin/departments is one ON local-rust row"
-        );
-        gateway.with_inventory(&inventory.to_string())?
+    common::assert_native_route(1, "GET", "/admin/departments");
+    let suffix = if invalid_base {
+        "/admin/departments"
     } else {
-        gateway
+        ""
     };
+    let gateway = gateway.with_rust_auth_upstream(format!("http://{upstream}{suffix}").parse()?)?;
     serve(gateway).await
 }
 
@@ -438,13 +445,13 @@ async fn belt_admitted_member_and_tokenless_requests_pass() -> Result<(), BoxErr
     Ok(())
 }
 
-/// Post-#359: an OFF/go-mail inventory row is rejected at startup, zero Go hits.
+/// A remote auth base cannot include an operation path.
 #[tokio::test]
-async fn belt_go_mail_row_fails_closed_without_go() -> Result<(), BoxError> {
+async fn delegate_base_cannot_replace_a_local_route() -> Result<(), BoxError> {
     let hits = Arc::new(AtomicUsize::new(0));
     assert!(
         belt(hits.clone(), true).await.is_err(),
-        "OFF/go-mail inventory row must be rejected"
+        "remote auth base must not contain a route path"
     );
     assert_eq!(hits.load(Ordering::SeqCst), 0);
     Ok(())

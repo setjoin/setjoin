@@ -3,11 +3,11 @@ use crate::{common, drain_oracle};
 use common::BoxError;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
-use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_admin_adapters::mail_security::MailSecurityRoute;
+use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_pg::{AppPool, WorkerPool};
+use setjoind::{Config, Gateway, RouteTable};
 use std::{
     path::PathBuf,
     sync::Arc,
@@ -109,10 +109,9 @@ pub async fn status(case: &str) -> Result<(), BoxError> {
         let recording = std::env::var_os("GOFREE_RECORD_DIVFIX").is_some();
         let upstream_addr = setjoin_conformance::ports::address();
         let gateway = Gateway::new(Config {
-            upstream: recording.then(|| format!("http://{upstream_addr}").parse().unwrap()),
             trusted_proxies: TrustedProxies::default(),
             upstream_header_timeout: Duration::from_secs(30), edge_limit: None,
-        }, if recording { RouteTable::proxy_all() } else { RouteTable::proxy_all().with(Transport { route, leaf }) })?;
+        }, if recording { RouteTable::default() } else { RouteTable::default().with(Transport { route, leaf }) })?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -245,7 +244,7 @@ async fn tls_peer_status_with_roots(configured: bool, empty_roots: bool) -> Resu
         let exec = AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).map_err(|e| e.0)?;
         let worker = WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?;
         let route = MailSecurityRoute::new(exec, worker, Arc::new(common::recovery_keys()), "mailserver".into());
-        let gateway = Gateway::new(Config { upstream: None, trusted_proxies: TrustedProxies::default(), upstream_header_timeout: Duration::from_secs(30), edge_limit: None }, RouteTable::proxy_all().with(route))?;
+        let gateway = Gateway::new(Config { trusted_proxies: TrustedProxies::default(), upstream_header_timeout: Duration::from_secs(30), edge_limit: None }, RouteTable::default().with(route))?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let (stop, stopped) = tokio::sync::oneshot::channel();

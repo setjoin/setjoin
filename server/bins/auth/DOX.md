@@ -1,15 +1,15 @@
-# Standalone setjoin-auth (#331)
+# Identity HTTP library (#331, #759)
 
-The standalone auth process runs the [boot notification drain](../../crates/boot/DOX.md#notification-intent-drain) with its immediate first poll and cancellation-aware worker transaction.
+Run `setjoind --subsystems=auth` for a dedicated listener. It runs the [boot notification drain](../../crates/boot/DOX.md#notification-intent-drain) with an immediate first poll and cancellation-aware worker transaction. A combined host serves public identity paths on the shared HTTP listener.
 
-Thin HTTP process over the F21 `setjoin-identity` crate and shared authz key
+HTTP handlers use the F21 `setjoin-identity` crate and shared authz key
 custody. `Config::from_env` reads operator settings through the
 [boot configuration loader](../../crates/boot/DOX.md#host-configuration).
 DB_DSN is the request pool; no worker/direct credentials are substituted.
 The separate DB_WORKER_DSN (YAML db.worker_dsn) backs cross-tenant
 revocation reconciliation and the Threat Gate's bounded worker pools
 (`WorkerPools::from_dsns`, `check` = 8 / `record` = 2); startup refuses to
-boot if the worker credential lacks lockout/spray privileges (`bins/auth/src/main.rs`). Startup
+boot if the worker credential lacks lockout/spray privileges. Startup
 checks the embedded schema version and loads the existing encrypted signing key
 snapshot. JWT_SIGNING_ALG selects ES256 (default for `standard` and for `hybrid`
 without an SM2 key) or SM2 (default for `smx` and `hybrid` with an SM2 key);
@@ -25,12 +25,9 @@ HTTP/1.1 and HTTP/2; plaintext is loopback-only. LISTEN_ADDR then explicit YAML
 listen.addr then AUTHSERVER_URL then 127.0.0.1:8443 determine the listener.
 SIGINT/SIGTERM drain owned connections with Go's 30-second bound.
 
-The front door selects `rust-auth` for qualified entries using
-GATEWAY_RUST_AUTH_UPSTREAM. AUTHSERVER_GO_UPSTREAM is only for shapes not yet
-ported: device trust/conditional access (#351/#405; HTTP threat admission #349a/#349b,
-device proof #350, and DPoP admission/token binding #352 are native), or federation (#339–#341).
-Forwarding happens before any effect and preserves the whole request/body. An
-unset upstream fails closed. Completed shapes have no return-to-Go flag.
+A combined host routes identity requests in-process through `AuthAuthority`.
+A split HTTP node uses `AUTHSERVER_URL` and public verification keys. The
+[host](../setjoind/DOX.md) rejects private auth paths on public listeners.
 
 Go login accepts unknown fields, folded field names, null scalar values and one
 JSON value followed by trailing bytes; typed mismatches fail. Credential proof
@@ -41,8 +38,10 @@ and JWKS endpoints are public; their cross-tenant corpus cases prove that caller
 identity does not alter public data. Problem bodies use the shared
 [HTTP wire encoder](../../crates/http-wire/DOX.md). CSRF uses its distinct frozen middleware map projection.
 
-Tests: `cargo test -p setjoin-auth --test suite_misc -- http_recorded:: startup:: --test-threads=1`, strict
-DB env and one test thread. Key format/interchangeability tests live in authz.
+Run `cargo test -p setjoin-auth --test suite_misc -- http_recorded:: --test-threads=1`
+for handler replay. Run `cargo test -p setjoind --test auth_process -- --test-threads=1`
+for actual startup, readiness, refusal and SIGHUP behavior with strict disposable
+database credentials. Key format and interchangeability tests live in authz.
 The F21 frozen-Go HTTP corpus and recorder are in `tests/conformance/identity-login`.
 Direct-auth login recordings/replays use only auth-listener inventory rows (#516),
 so the gateway's outer CSRF layer cannot preempt authserver's route middleware.
@@ -66,8 +65,8 @@ Duplicate JSON map fields merge as in Go (null resets); an empty later
 `dpop_jwk` map cannot erase an earlier key during native #352 binding.
 
 #333 token-slice wire recordings start in `tests/conformance/identity-token`;
-`token_oracle` replays the real front door with Go upstreams unset and checks
-zero Go-hop counters. Public discovery preserves the request Host, map key
+`token_oracle` exercises the front door and checks the observed identity requests.
+Public discovery preserves the request Host, map key
 order, HTML escaping and no-store headers. Its planted status mutant is
 served on the HTTP wire before comparison.
 
@@ -92,7 +91,7 @@ Go authserver's signature/access/revocation guard and native DPoP admission (#35
 guest gates.
 On the gateway listener (#363), `PINNED_AND_MOUNTED` serves both `/terms/*` and `/api/terms/*`
 (stripping `/api` before forwarding to `rust-auth`), so gateway outer CSRF, `authLimit`,
-and guest admission run before dispatch to `setjoin-auth`. The supervisor passes its request and
+and guest admission run before identity dispatch. The supervisor passes its request and
 worker pools and shared listener to `AuthServer::load_shared_with_hub`. The policy runtime
 subscribes to revocations, device and Conditional Access changes, and group membership updates.
 Pre-authentication reads in `ca.rs` and `saml.rs` use the worker pool through
@@ -185,10 +184,8 @@ replays the real Go direct-TLS/malformed-host login decoder recordings in
 Established-session admission mirrors Go's positive-match revocation cache: a
 startup worker-credential snapshot, then independent 30-second reconciliation.
 A failed reconcile retains the prior snapshot. The owned task is aborted when
-the server drops. It has no shared effects and runs in both processes during
-transfer; it is not switched off through GO_WORKERS_OFF. Go does not subscribe
-this auth-process mirror to NOTIFY, so immediate repeated logout remains 204
-until reconciliation; the recorded repeat pins that behavior.
+the server drops. The mirror is process-local. The recorded repeat pins a 204
+response for immediate repeated logout before reconciliation.
 
 Forgot-password reset mounting snapshots feature.forgot_password at startup, as
 in Go. It uses bounded JSON, CSRF and the named threat interception boundary.
@@ -394,19 +391,15 @@ authoritative removal against the frozen Go behavior.
 
 ## Auth background process ownership (#420)
 
-Main initializes the shared threat/GeoIP/configuration runtime after schema
-verification and binding the original auth address. This excludes authserverd
-from that listener during the #331 whole-binary process swap. Shared effects
-require `RUST_WORKERS_ON=auth-runtime` plus `GO_WORKERS_OFF=auth-runtime`, the
-explicit retirement attestation for the entire Go auth process (Go has no
-per-task auth launcher switch). Missing attestation refuses startup. Library
-`AuthServer::load` never starts feed or retention, so HTTP fixture servers do not
-make network calls or compete for global tasks.
+`setjoind` initializes the shared threat, GeoIP and configuration runtime after
+schema verification. Select `RUST_WORKERS_ON=auth-runtime` to run shared effects.
+`AuthServer::load` leaves feed and retention work to the host so HTTP fixtures
+do not make network calls or compete for global tasks.
 
-The task runs feed at boot/30 minutes and independent rotated/OIDC GC at one
-minute. Process-local feature/CA listeners and 30-second session cache run on
-both sides until Go is deleted. Request, worker and direct credentials remain
-separate; GeoIP opens only the auth process's explicitly configured MMDB.
+The task runs the feed at boot and every 30 minutes. Independent rotated-key
+and OIDC cleanup runs each minute. Each host keeps its own feature and CA
+listeners and 30-second session cache. Request, worker and direct credentials
+remain separate. GeoIP opens only an explicitly configured MMDB.
 SIGHUP is armed before DB startup, retains the previous key on failed validation,
 and reports rearmed versus restart-required settings. Signing material stays
 unchanged. Every owned task is aborted on process shutdown/error.
@@ -420,7 +413,7 @@ Verification: shared `setjoin-threat --test tasks`, auth `startup`, `config`,
 Directory connector slice A (#337, extended in #301): `PUT /auth/password` is ON as
 `connectors-a`; admission, CSRF, the existing password reducer and Unknown-COMMIT handling
 are shared with #332. When `AD_SYNC_ENABLED=true` (YAML `ad.sync_enabled`, default `false`),
-`AuthServer::load_inner` (covering both standalone `setjoin-auth` and unified `setjoind` via
+`AuthServer::load_inner` (covering both direct and combined auth through
 `load_shared`) attaches `setjoin_directory_sync::ad::AdWriteback` using the worker DB,
 `AD_SYNC_*` env/YAML fallback (`ad.sync_*`), and `EK01` `ConfigSecretCodec` (reloading
 `ad_sync_%` from `system_config` on demand). After local commit, `PUT /auth/password` queries
@@ -501,7 +494,7 @@ SAML profile above.
 
 SSO revocation (#394, following #359): auth starts the SAML and OIDC RP
 `config_changed` listeners for their loaded registries before serving requests,
-independent of `RUST_WORKERS_ON` and `GO_WORKERS_OFF`. These process-local caches
+independent of `RUST_WORKERS_ON`. These process-local caches
 subscribe over DB_DIRECT_DSN, reload on change and reconcile after reconnect.
 A failed subscription, detected disconnect, or reload error clears cached trust
 until a fully successful reload. Both registries use the cache lock to serialize

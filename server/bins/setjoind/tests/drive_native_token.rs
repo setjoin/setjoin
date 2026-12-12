@@ -106,9 +106,9 @@ impl NativeFixture {
     fn routes(&self, mutant: bool) -> RouteTable {
         let route = self.token_route(None);
         let routes = if mutant {
-            RouteTable::proxy_all().with(StatusMutant(route))
+            RouteTable::default().with(StatusMutant(route))
         } else {
-            RouteTable::proxy_all().with(route)
+            RouteTable::default().with(route)
         };
         routes.with(setjoin_http_adapters::drive::core::CoreRoute {
             tx_factory: common::tx_factory(&self.exec, Some(&self.worker)),
@@ -122,31 +122,20 @@ impl NativeFixture {
 }
 
 async fn start(upstream: Option<std::net::SocketAddr>, routes: RouteTable) -> Server {
-    let mut inv: Value = serde_json::from_str(setjoind::inventory::BUNDLED).unwrap();
-    for r in inv["routes"].as_array_mut().unwrap() {
-        if r["path"] == "/drive/native-token" || (upstream.is_some() && r["family"] == "F14") {
-            r["state"] = json!(if upstream.is_some() { "OFF" } else { "ON" });
-            r["upstream"] = json!(if upstream.is_some() {
-                "go-mail"
-            } else {
-                "local-rust"
-            });
-        }
-    }
     let gateway = Gateway::new(
         setjoind::Config {
-            upstream: upstream.map(|a| format!("http://{a}").parse().unwrap()),
             trusted_proxies: TrustedProxies::parse("").unwrap(),
             upstream_header_timeout: std::time::Duration::from_secs(30),
-            edge_limit: Some(setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
-                setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
-            )),
+            edge_limit: Some(
+                setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
+                    setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
+                ),
+            ),
         },
         routes,
     )
-    .unwrap()
-    .with_inventory(&inv.to_string())
     .unwrap();
+    let gateway = crate::common::with_auth_probe(gateway, upstream);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -447,7 +436,7 @@ async fn run(kind: &str, mutant: bool) -> Result<(), BoxError> {
   let file=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/conformance/identity-token/goldens/drive-native-{kind}.json"));
   if go.is_some()&&!file.exists(){golden::record(&file,&doc)?;}
   let expected:Value=if kind=="actor"{common::security_expected(file.parent().unwrap().parent().unwrap(),&file,&doc)}else{serde_json::from_str(&std::fs::read_to_string(file)?)?};if mutant{let error=golden::compare(&expected,&doc).err().ok_or("status mutant survived")?;if !error.contains("/observation/response/status"){return Err(format!("wrong mutant rejection: {error}").into());}println!("MUTANT-REJECTED: POST /drive/native-token :: status");}else{golden::compare(&expected,&doc)?;}
-  if go.is_none(){let response=common::send(server.addr,Request::builder().uri("/_gateway/metrics").body(common::full(""))?).await;let text=String::from_utf8(common::body_bytes(response).await.to_vec())?;if !text.contains("setjoin_gateway_proxied_to_go_total 0"){return Err("native replay used Go".into());}}
+  if go.is_none(){let response=common::send(server.addr,Request::builder().uri("/_gateway/metrics").body(common::full(""))?).await;let text=String::from_utf8(common::body_bytes(response).await.to_vec())?;if !setjoin_conformance::active_metrics(&text){return Err("invalid host metrics".into());}}
   println!("GOLDEN-REPLAY: POST /drive/native-token :: drive-native-{kind}");Ok::<(),BoxError>(())
  }.await;
     server.close().await;
@@ -662,16 +651,18 @@ mod basic_tests {
     async fn start_native(upstream: Option<std::net::SocketAddr>, routes: RouteTable) -> Server {
         let gateway = Gateway::new(
             setjoind::Config {
-                upstream: upstream.map(|a| format!("http://{a}").parse().unwrap()),
                 trusted_proxies: TrustedProxies::parse("").unwrap(),
                 upstream_header_timeout: std::time::Duration::from_secs(30),
-                edge_limit: Some(setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
-                    setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
-                )),
+                edge_limit: Some(
+                    setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
+                        setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
+                    ),
+                ),
             },
             routes,
         )
         .unwrap();
+        let gateway = crate::common::with_auth_probe(gateway, upstream);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -770,14 +761,10 @@ mod basic_tests {
             )),
         );
         let native_fixture = NativeFixture::new(&db, keys, &secret).await?;
-        let res = std::panic::AssertUnwindSafe(f(
-            c.clone(),
-            native_fixture,
-            a.clone(),
-            email.clone(),
-        ))
-        .catch_unwind()
-        .await;
+        let res =
+            std::panic::AssertUnwindSafe(f(c.clone(), native_fixture, a.clone(), email.clone()))
+                .catch_unwind()
+                .await;
         for (key, saved) in [
             ("feature.disable_basic_auth", saved_basic),
             ("feature.drive", saved_drive),
@@ -832,7 +819,7 @@ mod basic_tests {
             assert!(threat.intercepts.lock().unwrap().is_empty());
             assert!(threat.records.lock().unwrap().is_empty());
 
-            let server = start_native(None, RouteTable::proxy_all().with(route)).await;
+            let server = start_native(None, RouteTable::default().with(route)).await;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs() as i64;
@@ -868,7 +855,7 @@ mod basic_tests {
                 .await
                 .to_vec(),
             )?;
-            assert!(metrics.lines().any(|l| l == "setjoin_gateway_proxied_to_go_total 0"));
+            assert!(setjoin_conformance::active_metrics(&metrics));
             server.close().await;
             Ok(())
         })
@@ -893,7 +880,7 @@ mod basic_tests {
 
             let threat = MockThreat::new(ThreatAction::Allow, std::time::Duration::ZERO);
             let route = native_fixture.token_route(Some(threat.clone()));
-            let server = start_native(None, RouteTable::proxy_all().with(route)).await;
+            let server = start_native(None, RouteTable::default().with(route)).await;
 
             // Account password refused
             let (status, www, _) = send_auth(server.addr, Some(&basic_header(&email, pw))).await?;
@@ -968,7 +955,7 @@ mod basic_tests {
             .await?;
             native_fixture.chain.reload(&native_fixture.exec).await?;
             let no_threat = native_fixture.token_route(None);
-            let server = start_native(None, RouteTable::proxy_all().with(no_threat)).await;
+            let server = start_native(None, RouteTable::default().with(no_threat)).await;
             let (status, _, _) =
                 send_auth(server.addr, Some(&basic_header(&email, app_token))).await?;
             assert_eq!(status, 503);
@@ -995,7 +982,7 @@ mod basic_tests {
             ] {
                 let threat = MockThreat::new(action, delay);
                 let route = native_fixture.token_route(Some(threat.clone()));
-                let server = start_native(None, RouteTable::proxy_all().with(route)).await;
+                let server = start_native(None, RouteTable::default().with(route)).await;
                 let started = std::time::Instant::now();
                 let (status, www, _) =
                     send_auth(server.addr, Some(&basic_header(&email, app_token))).await?;
@@ -1032,7 +1019,7 @@ mod basic_tests {
             .await;
             let threat = MockThreat::new(ThreatAction::Allow, std::time::Duration::ZERO);
             let route = native_fixture.token_route(Some(threat.clone()));
-            let server = start_native(Some(go), RouteTable::proxy_all().with(route)).await;
+            let server = start_native(Some(go), RouteTable::default().with(route)).await;
             let (status, www, _) = send_auth(server.addr, Some("Negotiate YII=")).await?;
             assert_eq!(status, 401);
             assert_eq!(

@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 autotests = false
+autobins = false
 
 [features]
 default = ["in-process-authority"]

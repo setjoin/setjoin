@@ -1,14 +1,13 @@
-//! #408: the executable takes `notify-intent-drain` only once Go's copy is
-//! switched off, and with `feature.notify_decouple` ON the events a LISTEN
-//! client (the transport under Go's WebSocket/SSE hub) sees come from Rust.
+//! Worker startup, readiness and shutdown for notify-drain.
 use crate::common;
 use crate::common::boot::CommandBootExt;
 use common::BoxError;
 use setjoin_conformance::harness::Db;
 use std::process::{Command, Stdio};
 
-fn gateway(db: &Db, rust_on: &str, go_off: &str) -> std::io::Result<crate::common::boot::Child> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+fn gateway(db: &Db, rust_on: &str) -> std::io::Result<crate::common::boot::Child> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=workers");
     command
         .env_clear()
         .stdout(Stdio::null())
@@ -19,9 +18,8 @@ fn gateway(db: &Db, rust_on: &str, go_off: &str) -> std::io::Result<crate::commo
         // Use the restricted app role so boot cannot borrow worker authority.
         ("DB_DSN", db.app_dsn()),
         ("DB_WORKER_DSN", db.worker_dsn()),
-        ("DB_DIRECT_DSN", db.dsn.as_str()),
+        ("DB_DIRECT_DSN", db.direct.as_str()),
         ("RUST_WORKERS_ON", rust_on),
-        ("GO_WORKERS_OFF", go_off),
     ] {
         command.env(k, v);
     }
@@ -32,28 +30,25 @@ fn stop(child: &mut crate::common::boot::Child) {
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
     }
-    let _ = child.wait();
+    assert!(child.wait().expect("setjoind shutdown").success());
 }
 
 #[tokio::test]
-async fn starts_without_go_off() -> Result<(), BoxError> {
+async fn starts_with_explicit_selection() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("notify-drain-startup") else {
         return Ok(());
     };
-    let mut child = gateway(&db, "notify-intent-drain", "")?;
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let mut child = gateway(&db, "notify-intent-drain")?;
+    child.expect_ready().await?;
     let running = child.try_wait()?.is_none();
     stop(&mut child);
-    assert!(
-        running,
-        "notify-intent-drain must start without GO_WORKERS_OFF"
-    );
-    println!("GOLDEN-REPLAY: worker notify-intent-drain :: starts-without-go-off");
+    assert!(running, "notify-intent-drain must start");
+    println!("GOLDEN-REPLAY: worker notify-intent-drain :: starts-with-explicit-selection");
     Ok(())
 }
 
-/// A LISTEN client sees a decoupled event only because the Rust worker drained
-/// the intent; with Rust not enabled the intent stays queued.
+/// Queue before launch. Both default and explicit worker selection must deliver
+/// the committed event exactly once, including during graceful shutdown.
 #[tokio::test]
 async fn decoupled_event_reaches_listeners_through_rust() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("notify-drain-startup") else {
@@ -61,45 +56,33 @@ async fn decoupled_event_reaches_listeners_through_rust() -> Result<(), BoxError
     };
     let owner = db.connect().await?;
     let channel = "gofree-drain-startup";
-    owner.batch_execute("DELETE FROM notify_intents").await?;
-    let mut listener = db.listen(channel).await?;
-    // Go's copy off but Rust not enabled: nothing drains.
-    let mut idle = gateway(&db, "", "notify-intent-drain")?;
+    let count = "SELECT count(*) FROM notify_intents WHERE channel=$1";
     owner
-        .query("SELECT app_notify($1,'decoupled-1')", &[&channel])
+        .execute("DELETE FROM notify_intents WHERE channel=$1", &[&channel])
         .await?;
-    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-    let queued: i64 = owner
-        .query_one(
-            "SELECT count(*) FROM notify_intents WHERE channel=$1",
-            &[&channel],
-        )
-        .await?
-        .get(0);
-    stop(&mut idle);
-    let mut child = gateway(&db, "notify-intent-drain", "notify-intent-drain")?;
-    let mut seen = Vec::new();
-    for _ in 0..60 {
-        seen = listener.drain_raw(&owner).await?;
-        if !seen.is_empty() {
-            break;
+    let mut listener = db.listen(channel).await?;
+    for (selection, payload) in [("", "default"), ("notify-intent-drain", "explicit")] {
+        owner
+            .query("SELECT app_notify($1,$2)", &[&channel, &payload])
+            .await?;
+        let queued: i64 = owner.query_one(count, &[&channel]).await?.get(0);
+        assert_eq!(queued, 1, "{payload} intent missing before startup");
+        assert!(listener.drain_raw(&owner).await?.is_empty());
+        let mut child = gateway(&db, selection)?;
+        child.expect_ready().await?;
+        let mut seen = Vec::new();
+        for _ in 0..60 {
+            seen = listener.drain_raw(&owner).await?;
+            if !seen.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        stop(&mut child);
+        seen.extend(listener.drain_raw(&owner).await?);
+        let left: i64 = owner.query_one(count, &[&channel]).await?.get(0);
+        assert_eq!(seen, [payload]);
+        assert_eq!(left, 0);
     }
-    stop(&mut child);
-    let left: i64 = owner
-        .query_one(
-            "SELECT count(*) FROM notify_intents WHERE channel=$1",
-            &[&channel],
-        )
-        .await?
-        .get(0);
-    owner.batch_execute("DELETE FROM notify_intents").await?;
-    assert_eq!(
-        queued, 1,
-        "without RUST_WORKERS_ON the intent must stay queued"
-    );
-    assert_eq!(seen, vec!["decoupled-1".to_string()]);
-    assert_eq!(left, 0);
     Ok(())
 }

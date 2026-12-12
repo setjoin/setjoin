@@ -205,10 +205,12 @@ async fn status_policy_oid() -> Result<(), common::BoxError> {
 #[tokio::test]
 async fn config_put_secret_without_codec_fails_closed_500() -> Result<(), common::BoxError> {
     use hyper::Request;
+    use setjoin_admin_adapters::{
+        admin_identity_v2::SourceSecrets, mail_security::MailSecurityRoute,
+    };
     use setjoin_conformance::{fixture, harness::Db};
-    use setjoin_admin_adapters::{admin_identity_v2::SourceSecrets, mail_security::MailSecurityRoute};
-    use setjoind::{Config, Gateway, RouteTable};
     use setjoin_http_adapters::TrustedProxies;
+    use setjoind::{Config, Gateway, RouteTable};
     use std::sync::Arc;
 
     let Some(db) = Db::for_case("mailsec-tls-no-codec") else {
@@ -246,12 +248,11 @@ async fn config_put_secret_without_codec_fails_closed_500() -> Result<(), common
     .with_secrets(SourceSecrets::new(|_| None));
     let gateway = Gateway::new(
         Config {
-            upstream: None,
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
         },
-        RouteTable::proxy_all().with(route),
+        RouteTable::default().with(route),
     )?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
@@ -304,10 +305,10 @@ async fn config_put_secret_without_codec_fails_closed_500() -> Result<(), common
 async fn import_cert_audit_rollback_returns_500_and_enforces_0600_mode(
 ) -> Result<(), common::BoxError> {
     use hyper::Request;
-    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_admin_adapters::mail_security::MailSecurityRoute;
-    use setjoind::{Config, Gateway, RouteTable};
+    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_http_adapters::TrustedProxies;
+    use setjoind::{Config, Gateway, RouteTable};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
@@ -361,12 +362,11 @@ async fn import_cert_audit_rollback_returns_500_and_enforces_0600_mode(
     .with_import_dir(Some(dir.display().to_string()));
     let gateway = Gateway::new(
         Config {
-            upstream: None,
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
         },
-        RouteTable::proxy_all().with(route),
+        RouteTable::default().with(route),
     )?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
@@ -435,11 +435,11 @@ async fn outbound_tls_policy_pqc_toggle_roundtrip_validation_and_preserve(
 ) -> Result<(), common::BoxError> {
     use http_body_util::BodyExt;
     use hyper::Request;
-    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_admin_adapters::mail_security::MailSecurityRoute;
-    use setjoind::{Config, Gateway, RouteTable};
+    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_http_adapters::TrustedProxies;
     use setjoin_pg::AppPool;
+    use setjoind::{Config, Gateway, RouteTable};
     use std::sync::Arc;
 
     let Some(db) = Db::for_case("mailsec-tls-pqc-toggle") else {
@@ -491,12 +491,11 @@ async fn outbound_tls_policy_pqc_toggle_roundtrip_validation_and_preserve(
     );
     let gateway = Gateway::new(
         Config {
-            upstream: None,
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
         },
-        RouteTable::proxy_all().with(route),
+        RouteTable::default().with(route),
     )?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;

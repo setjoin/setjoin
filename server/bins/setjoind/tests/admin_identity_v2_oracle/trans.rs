@@ -1393,11 +1393,8 @@ async fn case_inner(c: &Ctx<'_>, domain: &str, users: &mut Vec<i64>) -> Result<(
         )
         .await;
         let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-        if !metrics
-            .lines()
-            .any(|l| l == "setjoin_gateway_proxied_to_go_by_family_total{family=\"F01\"} 0")
-        {
-            return Err(format!("F01 replay forwarded to Go: {metrics}").into());
+        if !setjoin_conformance::active_metrics(&metrics) {
+            return Err(format!("invalid host metrics {metrics}").into());
         }
     }
     let name = format!("{}-{}", c.action, c.label);

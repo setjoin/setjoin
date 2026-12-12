@@ -246,7 +246,13 @@ pub async fn run_for_subsystems(
     let live_digest: String = reg_row.get(1);
     let unknown_rows: i64 = reg_row.get(2);
     let compiled_digest = compiled_registry_digest();
-    verify_registry_state(&reg_mode, &live_digest, unknown_rows, &compiled_digest, strict_schema)?;
+    verify_registry_state(
+        &reg_mode,
+        &live_digest,
+        unknown_rows,
+        &compiled_digest,
+        strict_schema,
+    )?;
 
     let flags = db.run_public_read_pipelined("SELECT ft.key, ft.enabled, s.mode FROM feature_toggle_registry_state s LEFT JOIN feature_toggles ft ON true WHERE s.singleton ORDER BY ft.key", &[]).await
         .map_err(|error| refuse_detail(1,"toggle init failed", &error.message))?;
@@ -273,7 +279,7 @@ pub async fn run_for_subsystems(
             .iter()
             .any(|row| row.get::<_, Option<String>>(0).as_deref() == Some(key))
         {
-            return Err(refuse(1, "security toggle seed check failed"));
+            return Err(refuse_detail(1, "security toggle seed check failed", key));
         }
     }
     if subsystems.auth || subsystems.workers {
@@ -294,11 +300,7 @@ pub async fn run_for_subsystems(
 fn compiled_registry_digest() -> String {
     let payload = setjoin_schema::feature_registry::registry_digest_payload();
     let digest = ring::digest::digest(&ring::digest::SHA256, payload.as_bytes());
-    digest
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn verify_registry_state(

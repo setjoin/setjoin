@@ -6,8 +6,8 @@ batches. This is a cross-tenant transport on `WorkerPool`, with subjects and
 raw references derived only from trusted queue rows. No request credential,
 request-selected mailbox, `SET ROLE`, SQL transaction emulation or second writer.
 Go's worker has no singleton lock or atomic claim; preserve its selection and
-separate autocommit statements. The gateway requires both
-`RUST_WORKERS_ON=outbound-mail` and `GO_WORKERS_OFF=outbound-mail` before starting.
+separate autocommit statements. The host starts the outbound task with
+`RUST_WORKERS_ON=outbound-mail`.
 
 Each recipient resolves MX records and tries them in order. Successful sessions
 remain open, keyed by MX host, and start reuse with RSET. A failed reuse falls

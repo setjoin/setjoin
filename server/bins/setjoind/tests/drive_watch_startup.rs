@@ -1,12 +1,13 @@
-//! #276: the executable only takes `drive-watch` once Go's copy is switched off.
-use crate::common::boot::CommandBootExt;
+//! Worker startup, readiness and shutdown for drive-watch.
 use crate::common;
+use crate::common::boot::CommandBootExt;
 use common::BoxError;
 use setjoin_conformance::harness::Db;
 use std::process::{Command, Stdio};
 
-fn gateway(db: &Db, go_off: bool) -> std::io::Result<crate::common::boot::Child> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+fn gateway(db: &Db, padded: bool) -> std::io::Result<crate::common::boot::Child> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=workers");
     command
         .env_clear()
         .stdout(Stdio::null())
@@ -14,31 +15,36 @@ fn gateway(db: &Db, go_off: bool) -> std::io::Result<crate::common::boot::Child>
     let app = db.app_dsn();
     let direct = format!(
         "{}{}application_name=gofree-drive4-startup",
-        app,
-        if app.contains('?') { "&" } else { "?" }
+        db.direct,
+        if db.direct.contains('?') { "&" } else { "?" }
     );
     for (k, v) in [
         ("GATEWAY_LISTEN", "127.0.0.1:0"),
         ("DB_DSN", app),
         ("DB_DIRECT_DSN", direct.as_str()),
         ("DB_WORKER_DSN", db.worker_dsn()),
-        ("RUST_WORKERS_ON", "drive-watch"),
+        (
+            "RUST_WORKERS_ON",
+            if padded {
+                "  drive-watch  "
+            } else {
+                "drive-watch"
+            },
+        ),
     ] {
         command.env(k, v);
-    }
-    if go_off {
-        command.env("GO_WORKERS_OFF", "drive-watch");
     }
     command.spawn_boot()
 }
 
 #[tokio::test]
-async fn listens_without_go_off() -> Result<(), BoxError> {
+async fn listens_with_explicit_selection() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("drive-watch-startup") else {
         return Ok(());
     };
     let c = db.connect().await?;
     let mut child = gateway(&db, false)?;
+    child.expect_ready().await?;
     let mut listening = false;
     for _ in 0..100 {
         if child.try_wait()?.is_some() {
@@ -53,21 +59,24 @@ async fn listens_without_go_off() -> Result<(), BoxError> {
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
     }
-    let _ = tokio::task::spawn_blocking(move || child.wait()).await?;
+    assert!(tokio::task::spawn_blocking(move || child.wait())
+        .await??
+        .success());
     if !listening {
-        return Err("drive-watch did not LISTEN without GO_WORKERS_OFF".into());
+        return Err("drive-watch did not LISTEN".into());
     }
-    println!("GOLDEN-REPLAY: worker drive-watch :: listens-without-go-off");
+    println!("GOLDEN-REPLAY: worker drive-watch :: listens-with-explicit-selection");
     Ok(())
 }
 
 #[tokio::test]
-async fn listens_once_go_is_off() -> Result<(), BoxError> {
+async fn listens_with_padded_selection() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("drive-watch-startup") else {
         return Ok(());
     };
     let c = db.connect().await?;
     let mut child = gateway(&db, true)?;
+    child.expect_ready().await?;
     let mut listening = false;
     for _ in 0..100 {
         if child.try_wait()?.is_some() {
@@ -82,7 +91,9 @@ async fn listens_once_go_is_off() -> Result<(), BoxError> {
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
     }
-    let _ = tokio::task::spawn_blocking(move || child.wait()).await?;
+    assert!(tokio::task::spawn_blocking(move || child.wait())
+        .await??
+        .success());
     if !listening {
         return Err("drive-watch did not LISTEN".into());
     }

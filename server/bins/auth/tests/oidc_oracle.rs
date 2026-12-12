@@ -116,7 +116,7 @@ async fn public(route: &str, kind: &str, mutant: bool) -> Result<(), Err> {
     })();
     let (_, _, metrics) = request(gw.addr, "GET", "/_gateway/metrics", String::new(), &[]).await?;
     if record.is_none() {
-        assert!(metrics.contains("setjoin_gateway_proxied_to_go_total 0"));
+        assert!(setjoin_conformance::active_metrics(&metrics));
     }
     gw.close().await;
     server.close().await;
@@ -515,15 +515,41 @@ token_case!(token_malformed_form, "malformed-form");
 token_case!(token_invalid_basic, "invalid-basic");
 
 #[test]
-fn recorded_go_tokens_verify_with_the_unchanged_op_key(){
- use base64::{Engine,engine::general_purpose::URL_SAFE_NO_PAD as B64};use sha2::{Digest,Sha256};
- let fixture:Value=serde_json::from_slice(&std::fs::read(corpus().join("interop-go-tokens.json")).unwrap()).unwrap();assert_eq!(fixture["go_source"],SOURCE);
- let key=setjoin_identity::oidc::SigningKey::load(corpus().join("op-private.pem").to_str().unwrap(),corpus().join("op-public.pem").to_str().unwrap()).unwrap();
- let access=fixture["access"].as_str().unwrap();let id=fixture["id"].as_str().unwrap();let ac=key.verify(access).unwrap();let ic=key.verify(id).unwrap();
- for c in [&ac,&ic]{assert_eq!(c["iss"],fixture["issuer"]);assert_eq!(c["aud"],json!([grants::CLIENT]));assert!(c["sub"].as_str().unwrap().parse::<i64>().unwrap()>0);assert!((299..=301).contains(&(c["exp"].as_i64().unwrap()-c["iat"].as_i64().unwrap())));}
- assert_eq!(ic["sub"],ac["sub"]);assert_eq!(ic["at_hash"],B64.encode(&Sha256::digest(access.as_bytes())[..16]));
- let keys=common::fixture_keyset();
- assert!(setjoin_identity::session::Session::verify(access,Some(&keys),None,"mailserver").is_none());assert!(setjoin_identity::session::Session::verify(id,Some(&keys),None,"mailserver").is_none());
+fn recorded_go_tokens_verify_with_the_unchanged_op_key() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+    use sha2::{Digest, Sha256};
+    let fixture: Value =
+        serde_json::from_slice(&std::fs::read(corpus().join("interop-go-tokens.json")).unwrap())
+            .unwrap();
+    assert_eq!(fixture["go_source"], SOURCE);
+    let key = setjoin_identity::oidc::SigningKey::load(
+        corpus().join("op-private.pem").to_str().unwrap(),
+        corpus().join("op-public.pem").to_str().unwrap(),
+    )
+    .unwrap();
+    let access = fixture["access"].as_str().unwrap();
+    let id = fixture["id"].as_str().unwrap();
+    let ac = key.verify(access).unwrap();
+    let ic = key.verify(id).unwrap();
+    for c in [&ac, &ic] {
+        assert_eq!(c["iss"], fixture["issuer"]);
+        assert_eq!(c["aud"], json!([grants::CLIENT]));
+        assert!(c["sub"].as_str().unwrap().parse::<i64>().unwrap() > 0);
+        assert!((299..=301).contains(&(c["exp"].as_i64().unwrap() - c["iat"].as_i64().unwrap())));
+    }
+    assert_eq!(ic["sub"], ac["sub"]);
+    assert_eq!(
+        ic["at_hash"],
+        B64.encode(&Sha256::digest(access.as_bytes())[..16])
+    );
+    let keys = common::fixture_keyset();
+    assert!(
+        setjoin_identity::session::Session::verify(access, Some(&keys), None, "mailserver")
+            .is_none()
+    );
+    assert!(
+        setjoin_identity::session::Session::verify(id, Some(&keys), None, "mailserver").is_none()
+    );
 }
 
 #[tokio::test]

@@ -8,11 +8,14 @@ use super::{admin_token, mask_uuids, masked, record};
 use crate::common::{self, BoxError};
 use hyper::{Request, Response};
 use serde_json::{json, Value};
-use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_admin_adapters::auth_admin::AuthAdminRoute;
-use setjoin_http_adapters::{catchall::CatchallRoute, jmap::jwks::Jwks, Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
-use setjoind::{Config, Gateway, RouteTable};
+use setjoin_conformance::{fixture, golden, harness::Db};
+use setjoin_http_adapters::{
+    catchall::CatchallRoute, jmap::jwks::Jwks, Body, BoxFuture, Intercept, RequestContext,
+    TrustedProxies,
+};
 use setjoin_pg::AppPool;
+use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
 
 struct Case {
@@ -251,15 +254,7 @@ pub async fn run(label: &str, mutant: bool) -> Result<(), BoxError> {
             inner: AuthAdminRoute::new(exec.clone(), Arc::new(common::recovery_keys()), "mailserver".into()),
             changed_status: mutant,
         };
-        let mut inventory: Value =
-            serde_json::from_str(setjoind::inventory::BUNDLED)?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["listener"] == "gateway" && r["path"] == "/auth/admin/" {
-                r["state"] = json!(if recording { "OFF" } else { "ON" });
-                r["upstream"] = json!(if recording { "go-mail" } else { "local-rust" });
-                r["oracle_commands"] = json!([""]);
-            }
-        }
+
         let edge_limit = (!recording && case.burst.is_some()).then(|| {
             setjoin_http_adapters::jmap::limit::EdgeLimit::new(
                 setjoin_http_adapters::jmap::limit::Limiter::new(100_000, 60),
@@ -267,7 +262,7 @@ pub async fn run(label: &str, mutant: bool) -> Result<(), BoxError> {
         });
         let denylist = common::loaded_denylist(&db).await?;
         let table = if recording {
-            RouteTable::proxy_all()
+            RouteTable::default()
         } else {
             let gate = Arc::new(
                 setjoin_authz::policy_gate::PolicyGate::new(
@@ -278,24 +273,19 @@ pub async fn run(label: &str, mutant: bool) -> Result<(), BoxError> {
                 .with_denylist(denylist)
                 .with_guest_allowlist(Arc::new(setjoin_http_adapters::http_gate::GatewayGuestAllowlist)),
             );
-            RouteTable::proxy_all()
+            RouteTable::default()
                 .with(adapter)
                 .with_policy_gate(setjoin_http_adapters::http_gate::PolicyGateHttpAdapter::new(gate))
                 .with_catchall(CatchallRoute::new())
         };
         let gateway = Gateway::new(
             Config {
-                upstream: go
-                    .as_ref()
-                    .map(|g| format!("http://{}", g.address).parse())
-                    .transpose()?,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit,
             },
             table,
-        )?
-        .with_inventory(&inventory.to_string())?;
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
@@ -390,14 +380,7 @@ pub async fn run(label: &str, mutant: bool) -> Result<(), BoxError> {
             )
             .await;
             let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            for line in [
-                "setjoin_gateway_proxied_to_go_by_family_total{family=\"F21\"} 0",
-                "setjoin_gateway_proxied_to_go_total 0",
-            ] {
-                if !metrics.lines().any(|l| l == line) {
-                    return Err(format!("replay forwarded to Go ({line}): {metrics}").into());
-                }
-            }
+            assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
         }
         server.abort();
 
@@ -494,12 +477,6 @@ pub async fn verify_routing_and_guest() -> Result<(), BoxError> {
         }
     })
     .await;
-    let go_upstream = common::fake_upstream(|_| async {
-        let mut resp = Response::new(common::full("unexpected go hit"));
-        *resp.status_mut() = hyper::StatusCode::INTERNAL_SERVER_ERROR;
-        resp
-    })
-    .await;
 
     let result = async {
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
@@ -511,7 +488,7 @@ pub async fn verify_routing_and_guest() -> Result<(), BoxError> {
             )
             .with_guest_allowlist(Arc::new(setjoin_http_adapters::http_gate::GatewayGuestAllowlist)),
         );
-        let table = RouteTable::proxy_all()
+        let table = RouteTable::default()
             .with(AuthAdminRoute::new(
                 exec.clone(),
                 Arc::new(common::recovery_keys()),
@@ -521,7 +498,6 @@ pub async fn verify_routing_and_guest() -> Result<(), BoxError> {
             .with_catchall(CatchallRoute::new());
         let gateway = Gateway::new(
             Config {
-                upstream: Some(format!("http://{go_upstream}").parse()?),
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
@@ -587,7 +563,7 @@ pub async fn verify_routing_and_guest() -> Result<(), BoxError> {
         )
         .await;
         let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-        assert!(metrics.contains("setjoin_gateway_proxied_to_go_total 0"));
+        assert!(setjoin_conformance::active_metrics(&metrics));
         server.abort();
         Ok::<_, BoxError>(())
     }

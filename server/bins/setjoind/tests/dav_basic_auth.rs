@@ -9,10 +9,17 @@ use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_config_secret::{seal_column, CryptoProfile};
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_http_adapters::{caldav::CalDavRoute, carddav::CardDavRoute, dav_auth::{DavBasicAuth, ThreatBridge}, drive_native::NativeTokenRoute, http_gate::{GatewayGuestAllowlist, PolicyGateHttpAdapter}, Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
-use setjoind::{Config, Gateway, RouteTable};
+use setjoin_http_adapters::{
+    caldav::CalDavRoute,
+    carddav::CardDavRoute,
+    dav_auth::{DavBasicAuth, ThreatBridge},
+    drive_native::NativeTokenRoute,
+    http_gate::{GatewayGuestAllowlist, PolicyGateHttpAdapter},
+    Body, BoxFuture, Intercept, RequestContext, TrustedProxies,
+};
 use setjoin_pg::AppPool;
 use setjoin_threat::{ConnectionMeta, ThreatAction, ThreatGate};
+use setjoind::{Config, Gateway, RouteTable};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::sync::{
@@ -228,7 +235,7 @@ async fn spawn_gateway_with_runtime(
         .with_basic_auth(basic)
         .with_policy_gate(gate.clone());
 
-    let routes = RouteTable::proxy_all()
+    let routes = RouteTable::default()
         .with(caldav)
         .with(carddav)
         .with(drive)
@@ -237,13 +244,13 @@ async fn spawn_gateway_with_runtime(
 
     let gateway = Gateway::new(
         Config {
-            upstream: upstream.map(|a| format!("http://{a}").parse().unwrap()),
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: std::time::Duration::from_secs(30),
             edge_limit: None,
         },
         routes,
     )?;
+    let gateway = crate::common::with_auth_probe(gateway, upstream);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -664,12 +671,11 @@ async fn dav_and_drive_native_basic_auth_runtime_gates() -> Result<(), BoxError>
         .await;
         let caldav_gw = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: std::time::Duration::from_secs(30),
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(caldav_route),
+            RouteTable::default().with(caldav_route),
         )?;
         let caldav_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let caldav_addr = caldav_listener.local_addr()?;
@@ -690,12 +696,11 @@ async fn dav_and_drive_native_basic_auth_runtime_gates() -> Result<(), BoxError>
         );
         let carddav_gw = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: std::time::Duration::from_secs(30),
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(carddav_route),
+            RouteTable::default().with(carddav_route),
         )?;
         let carddav_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let carddav_addr = carddav_listener.local_addr()?;

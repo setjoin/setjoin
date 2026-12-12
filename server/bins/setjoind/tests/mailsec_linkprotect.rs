@@ -10,7 +10,10 @@ use hmac::{Hmac, Mac};
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_http_adapters::{link_protect::{FixedDns, LinkProtectRoute, Scanners, TokenKeys, SAFE_BROWSING_ENDPOINT}, Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
+use setjoin_http_adapters::{
+    link_protect::{FixedDns, LinkProtectRoute, Scanners, TokenKeys, SAFE_BROWSING_ENDPOINT},
+    Body, BoxFuture, Intercept, RequestContext, TrustedProxies,
+};
 use setjoind::{Config, Gateway, RouteTable};
 use sha2::Sha256;
 use std::net::UdpSocket;
@@ -299,25 +302,15 @@ async fn run(label: &str) -> Result<(), BoxError> {
             scanners: Scanners { safe_browsing_key: String::new(), safe_browsing_endpoint: SAFE_BROWSING_ENDPOINT.into(), dns: Arc::new(FixedDns(dns)) },
         };
         let adapter = Probe { inner: route, changed_status: mutant };
-        let mut inventory: Value = serde_json::from_str(include_str!("../route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["family"] == "F06" && r["path"] == "/link-protect" {
-                r["state"] = json!(if recording { "OFF" } else { "ON" });
-                r["upstream"] = json!(if recording { "go-mail" } else { "local-rust" });
-                r["oracle_commands"] = json!([""]);
-                r["oracle_mutators"] = json!([""]);
-            }
-        }
+
         let gateway = Gateway::new(
             Config {
-                upstream: go.as_ref().map(|g| format!("http://{}", g.address).parse()).transpose()?,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(adapter),
-        )?
-        .with_inventory(&inventory.to_string())?;
+            RouteTable::default().with(adapter),
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
@@ -355,8 +348,8 @@ async fn run(label: &str) -> Result<(), BoxError> {
         if !recording {
             let metrics = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
             let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !metrics.lines().any(|l| l == "setjoin_gateway_proxied_to_go_by_family_total{family=\"F06\"} 0") {
-                return Err(format!("F06 replay forwarded to Go: {metrics}").into());
+            if !setjoin_conformance::active_metrics(&metrics) {
+                return Err(format!("invalid host metrics {metrics}").into());
             }
         }
         server.abort();

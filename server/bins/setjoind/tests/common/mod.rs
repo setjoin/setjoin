@@ -31,8 +31,8 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 use tokio::net::TcpListener;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -55,7 +55,9 @@ pub async fn loaded_denylist(
     db: &setjoin_conformance::harness::Db,
 ) -> Result<Arc<setjoin_authz::session_denylist::SessionDenylist>, BoxError> {
     let worker_db = setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2)?;
-    let denylist = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(worker_db));
+    let denylist = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(
+        worker_db,
+    ));
     denylist.refresh_once().await?;
     Ok(denylist)
 }
@@ -68,10 +70,13 @@ pub fn dav_policy_gate<K: setjoin_authz::token::KeySource + 'static>(
     basic: &setjoin_http_adapters::dav_auth::DavBasicAuth,
     denylist: Arc<setjoin_authz::session_denylist::SessionDenylist>,
 ) -> Arc<setjoin_authz::policy_gate::PolicyGate<K>> {
-    let mut gate = setjoin_authz::policy_gate::PolicyGate::from_tx_factory(tx.clone(), keys, issuer)
-        .with_password_cache(basic.password_cache.clone())
-        .with_guest_allowlist(Arc::new(setjoin_http_adapters::http_gate::GatewayGuestAllowlist))
-        .with_denylist(denylist);
+    let mut gate =
+        setjoin_authz::policy_gate::PolicyGate::from_tx_factory(tx.clone(), keys, issuer)
+            .with_password_cache(basic.password_cache.clone())
+            .with_guest_allowlist(Arc::new(
+                setjoin_http_adapters::http_gate::GatewayGuestAllowlist,
+            ))
+            .with_denylist(denylist);
     if let Some(chain) = &basic.chain {
         gate = gate.with_auth_chain(chain.clone());
     }
@@ -79,7 +84,9 @@ pub fn dav_policy_gate<K: setjoin_authz::token::KeySource + 'static>(
         gate = gate.with_kerberos(kerberos.clone());
     }
     if let Some(threat) = &basic.threat {
-        gate = gate.with_threat(Arc::new(setjoin_http_adapters::dav_auth::ThreatBridge(threat.clone())));
+        gate = gate.with_threat(Arc::new(setjoin_http_adapters::dav_auth::ThreatBridge(
+            threat.clone(),
+        )));
     }
     Arc::new(gate)
 }
@@ -242,7 +249,7 @@ where
     addr
 }
 
-/// Starts the real gateway in front of `upstream`.
+/// Start the real gateway with a remote auth endpoint. Local handlers own all other clients.
 pub async fn gateway(upstream: SocketAddr, trusted: &str, routes: RouteTable) -> SocketAddr {
     gateway_with(
         upstream,
@@ -261,12 +268,11 @@ pub async fn gateway_with(
     header_timeout: std::time::Duration,
 ) -> SocketAddr {
     let config = Config {
-        upstream: Some(format!("http://{upstream}").parse().unwrap()),
         trusted_proxies: TrustedProxies::parse(trusted).unwrap(),
         upstream_header_timeout: header_timeout,
         edge_limit: None,
     };
-    start(config, routes).await
+    start(config, routes, upstream).await
 }
 
 /// [`gateway`] with the front-door core budget a Rust route installs.
@@ -276,16 +282,25 @@ pub async fn gateway_limited(
     limit: setjoin_http_adapters::jmap::limit::EdgeLimit,
 ) -> SocketAddr {
     let config = Config {
-        upstream: Some(format!("http://{upstream}").parse().unwrap()),
         trusted_proxies: TrustedProxies::parse("").unwrap(),
         upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
         edge_limit: Some(limit),
     };
-    start(config, routes).await
+    start(config, routes, upstream).await
 }
 
-async fn start(config: Config, routes: RouteTable) -> SocketAddr {
-    let gateway = Gateway::new(config, routes).unwrap();
+/// Attach a real remote-auth probe so a misplaced dispatch is observable.
+pub fn with_auth_probe(gateway: Gateway, auth: Option<SocketAddr>) -> Gateway {
+    match auth {
+        Some(addr) => gateway
+            .with_rust_auth_upstream(format!("http://{addr}").parse().unwrap())
+            .unwrap(),
+        None => gateway,
+    }
+}
+
+async fn start(config: Config, routes: RouteTable, auth: SocketAddr) -> SocketAddr {
+    let gateway = with_auth_probe(Gateway::new(config, routes).unwrap(), Some(auth));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(gateway.serve(listener));
@@ -545,4 +560,68 @@ pub fn tx_factory_with<W: AsWorkerExec>(
     worker: &W,
 ) -> setjoin_authz::principals::TxFactory {
     tx_factory(app, worker.as_worker_exec())
+}
+
+/// Confirm the exact registered methods on a group of native admin paths.
+/// Exercise the same immutable EdgeContract table used to dispatch requests.
+pub fn assert_admin_routes(family: usize, paths: &[&str], expected: usize) {
+    let routes = admin_routes(family, paths);
+    assert_eq!(routes.len(), expected, "{paths:?}");
+}
+
+pub fn admin_routes(
+    family: usize,
+    paths: &[&str],
+) -> Vec<setjoin_edge_contract::routes::EdgeRoute<'static>> {
+    use setjoin_edge_contract::routes::{edge_routes, Target};
+    let mut seen = std::collections::BTreeSet::new();
+    edge_routes()
+        .filter(|r| {
+            r.scope.gateway()
+                && paths.iter().any(|base| {
+                    r.path == *base
+                        || r.path
+                            .strip_prefix(*base)
+                            .is_some_and(|tail| tail.starts_with('/'))
+                })
+        })
+        .inspect(|route| {
+            assert_eq!(route.family, family, "{route:?}");
+            assert_eq!(route.target, Target::LocalRust, "{route:?}");
+            assert!(
+                seen.insert((route.method, route.path)),
+                "duplicate {route:?}"
+            );
+        })
+        .collect()
+}
+
+/// Channel/conversation operations and the other chat operations have
+/// independent adapters and negative dispatch tests.
+pub fn chat_routes(channels: bool) -> Vec<setjoin_edge_contract::routes::EdgeRoute<'static>> {
+    use setjoin_edge_contract::routes::{edge_routes, App, Scope, Target};
+    edge_routes()
+        .filter(|r| {
+            let is_channel = r.path.starts_with("/chat/channels")
+                || matches!(
+                    r.path,
+                    "/chat/conversations" | "/chat/dm" | "/chat/dm/federated"
+                );
+            r.family == 12 && r.scope == Scope::Nested(App::Chat) && is_channel == channels
+        })
+        .inspect(|route| assert_eq!(route.target, Target::LocalRust))
+        .collect()
+}
+
+/// Confirm the method and owner at the actual compiled dispatch boundary.
+pub fn assert_native_route(family: usize, method: &str, path: &str) {
+    use setjoin_edge_contract::routes::{edge_routes, Target};
+    let mut matching =
+        edge_routes().filter(|r| r.scope.gateway() && r.method == method && r.path == path);
+    let registered = matching
+        .next()
+        .unwrap_or_else(|| panic!("missing {method} {path}"));
+    assert_eq!(registered.family, family, "{registered:?}");
+    assert_eq!(registered.target, Target::LocalRust, "{registered:?}");
+    assert!(matching.next().is_none(), "duplicate {method} {path}");
 }

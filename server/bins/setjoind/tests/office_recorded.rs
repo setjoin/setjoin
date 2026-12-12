@@ -8,8 +8,8 @@ use futures_util::FutureExt;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 use std::sync::{Arc, Mutex};
 macro_rules! case {
     ($name:ident,$route:literal,$case:literal) => {
@@ -130,9 +130,9 @@ async fn run(route: &str, case: &str, mutation: Option<&str>) -> Result<(), comm
  let command_dsn=if mutation==Some("tenant"){let(dsn,schema)=office_fixture::mutant_dsn(&c,&db,"tenant").await?;owned_schema=Some(schema);dsn}else{db.app.as_deref().unwrap_or(&db.dsn).to_owned()};
  let adapter=setjoin_http_adapters::office::OfficeRoute::new(setjoin_pg::AppPool::from_dsn(&command_dsn,4).map_err(|e|e.0)?,Some(Arc::new(setjoin_worker_adapters::recovery_worker::S3Store::new(&format!("http://{s3}"),"mailblobs","test-access","test-secret")?)));
  let adapter=if let Some(provider)=&provider{adapter.with_proof(setjoin_http_adapters::office_provider::ProofVerifier::with_address(office_provider::address(provider)?))}else{adapter};
- let table=if recording{RouteTable::proxy_all()}else if mutation==Some("status"){RouteTable::proxy_all().with(ChangedStatus(adapter))}else{RouteTable::proxy_all().with(adapter)};
- let mut inventory:Value=serde_json::from_str(setjoind::inventory::BUNDLED)?;for r in inventory["routes"].as_array_mut().unwrap(){if r["family"]=="F15"{r["state"]="ON".into();r["upstream"]="local-rust".into();}}
- let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},table)?.with_inventory(&inventory.to_string())?;
+ let table=if recording{RouteTable::default()}else if mutation==Some("status"){RouteTable::default().with(ChangedStatus(adapter))}else{RouteTable::default().with(adapter)};
+
+ let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},table)?;
  let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let task=tokio::spawn(gateway.serve(listener));
  let(mut method,pattern)=match route{"get"=>("GET","/office/wopi/files/{id}/contents"),"lock"=>("POST","/office/wopi/files/{id}"),"put"=>("POST","/office/wopi/files/{id}/contents"),_=>("GET","/office/wopi/files/{id}")};
  if case=="head"{method="HEAD";}

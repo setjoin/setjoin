@@ -158,8 +158,7 @@ mail-work events carry Go's five-key payload (numbers as float64), the outbox ev
 as CloudEvent id and source `urn:setjoin:mailwork`; lifecycle events carry the outbox id,
 `mailserver/lifecycle`, the row's RFC 3339 nano time and the jsonb data as raw text.
 Without a dispatcher both fail as in Go (nil dispatcher).
-Executable transfer: `RUST_WORKERS_ON=mail-work,mailbox-lifecycle` requires the same
-names in `GO_WORKERS_OFF` (exact, case-sensitive, comma/whitespace trimmed). Each is
+`RUST_WORKERS_ON=mail-work,mailbox-lifecycle` selects both workers. Each is
 an independent task: immediate drain, then every 5 s, interrupting in-flight work
 on shutdown. Both use `DB_WORKER_DSN` (fallback `DB_DSN`) and the deployment audit
 keys, never a pooled role switch. Lifecycle takes `LIVEKIT_URL`, `LIVEKIT_API_KEY`
@@ -167,8 +166,7 @@ and `LIVEKIT_API_SECRET`; missing media records Go's retryable failure.
 
 Subscribed deployments no longer stay on Go: delivery is the shared dispatcher's
 (`tests/mail_workers_recorded.rs::mail_workers_webhook_delivery_tick`, Go-recorded fake
-receiver). To return a worker to Go, omit its Rust name and restore Go's name on restart.
-`GATEWAY_ENABLED` controls HTTP dispatch and does not stop workers.
+receiver). Omit a worker's name to leave that worker inactive on restart.
 `tests/mail_workers_startup.rs` verifies credentials, immediate/recurring effects,
 delivery of subscribed events through the executable, disabled queues and cancellation through a media
 horizon. No HTTP entry belongs to this slice; F05 closure still depends on the

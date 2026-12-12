@@ -4,22 +4,18 @@ use crate::common;
 use crate::common::boot::CommandBootExt;
 use http_body_util::BodyExt;
 use hyper::{Request, Response};
-use serde_json::{json, Value};
+use serde_json::Value;
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_http_adapters::{jmap::{push::WebSocketRoute, sse::EventSourceRoute, JmapCommands}, TrustedProxies};
+use setjoin_http_adapters::{
+    jmap::{push::WebSocketRoute, sse::EventSourceRoute, JmapCommands},
+    TrustedProxies,
+};
 use setjoind::{Config, Gateway, RouteTable};
 use std::{sync::Arc, time::Duration};
 
-fn inventory() -> Result<String, BoxError> {
-    let d: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;
-    if !d["routes"].as_array().unwrap().iter().any(|r| {
-        r["path"] == "/jmap/eventsource" && r["state"] == "ON" && r["upstream"] == "local-rust"
-    }) {
-        return Err("bundled SSE route is not ON".into());
-    }
-    Ok(d.to_string())
-}
-async fn service(db: &Db) -> Result<WebSocketRoute<setjoin_http_adapters::jmap::jwks::Jwks>, BoxError> {
+async fn service(
+    db: &Db,
+) -> Result<WebSocketRoute<setjoin_http_adapters::jmap::jwks::Jwks>, BoxError> {
     let denylist = common::loaded_denylist(db).await?;
     let commands = Arc::new({
         let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
@@ -69,19 +65,18 @@ pub async fn eviction() -> Result<(), BoxError> {
         let mut ws = service(&db).await?;
         ws.max_clients = 2;
         let registry = ws.registry.clone();
-        let routes = RouteTable::proxy_all()
+        let routes = RouteTable::default()
             .with(EventSourceRoute::new(&ws))
             .with(ws);
+        crate::common::assert_native_route(18, "GET", "/jmap/eventsource");
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: Duration::from_secs(10),
                 edge_limit: None,
             },
             routes,
-        )?
-        .with_inventory(&inventory()?)?;
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
@@ -194,17 +189,17 @@ pub async fn legacy() -> Result<(), BoxError> {
         })
         .await;
         let ws = service(&db).await?;
-        let routes = RouteTable::proxy_all().with(EventSourceRoute::new(&ws));
+        let routes = RouteTable::default().with(EventSourceRoute::new(&ws));
+        crate::common::assert_native_route(18, "GET", "/jmap/eventsource");
         let gateway = Gateway::new(
             Config {
-                upstream: Some(format!("http://{upstream}").parse()?),
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: Duration::from_secs(10),
                 edge_limit: None,
             },
             routes,
-        )?
-        .with_inventory(&inventory()?)?;
+        )?;
+        let gateway = crate::common::with_auth_probe(gateway, Some(upstream));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
@@ -263,8 +258,8 @@ pub async fn legacy() -> Result<(), BoxError> {
             )
             .await;
             let metrics = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-            if !metrics.contains("setjoin_gateway_proxied_to_go_total 0\n") {
-                return Err(format!("legacy profile reached Go: {metrics}").into());
+            if !setjoin_conformance::active_metrics(&metrics) {
+                return Err(format!("invalid host metrics {metrics}").into());
             }
             Ok::<_, BoxError>(())
         }
@@ -328,8 +323,9 @@ pub async fn executable() -> Result<(), BoxError> {
   if let Ok(path)=std::env::var("GOFREE_RESOURCE_LEDGER") {
    use std::io::Write;writeln!(std::fs::OpenOptions::new().append(true).open(path)?,"Planned process gofree-jmap5-executable, assigned DB only, Go upstream unset, listener {address}")?;
   }
-  let mut command=Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
-  command.arg0("gofree-jmap5-executable").env_clear().env("GATEWAY_LISTEN",address.to_string()).env("GATEWAY_AUTH_UPSTREAM","http://127.0.0.1:1").env("DB_DSN", db.app_dsn()).env("DB_WORKER_DSN", db.worker_dsn()).env("DB_DIRECT_DSN",&db.direct).env("DB_ENCRYPTION_KEY","22".repeat(32)).env("AUTHSERVER_JWKS_URL",format!("http://{jwks}/.well-known/jwks.json")).env("GATEWAY_DB_POOL","4").env("SETJOIN_AUTHZ_PRECHECK_TIMEOUT_MS","15000").env("SETJOIN_PG_DEADLINE_MS","30000").stdout(Stdio::null()).stderr(Stdio::piped());
+  let mut command=Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=http");
+  command.arg0("gofree-jmap5-executable").env_clear().env("GATEWAY_LISTEN",address.to_string()).env("AUTHSERVER_URL","http://127.0.0.1:1").env("DB_DSN", db.app_dsn()).env("DB_WORKER_DSN", db.worker_dsn()).env("DB_DIRECT_DSN",&db.direct).env("DB_ENCRYPTION_KEY","22".repeat(32)).env("AUTHSERVER_JWKS_URL",format!("http://{jwks}/.well-known/jwks.json")).env("GATEWAY_DB_POOL","4").env("SETJOIN_AUTHZ_PRECHECK_TIMEOUT_MS","15000").env("SETJOIN_PG_DEADLINE_MS","30000").stdout(Stdio::null()).stderr(Stdio::piped());
   let mut process=Process(command.spawn_boot()?);
   if let Ok(path)=std::env::var("GOFREE_RESOURCE_LEDGER") {
    use std::io::Write;writeln!(std::fs::OpenOptions::new().append(true).open(path)?,"Started gofree-jmap5-executable PID {}",process.0.id())?;
@@ -345,7 +341,7 @@ pub async fn executable() -> Result<(), BoxError> {
   let expected:Value=serde_json::from_str(include_str!("../../../../tests/conformance/jmap/sse/initial-state.json"))?;
   if status!=200||body!=expected["observation"]["response"]["body"]{return Err(format!("executable did not serve SSE natively: {status} {body}").into())}
   let metrics=common::send(address,Request::builder().uri(format!("http://{address}/_gateway/metrics")).body(common::full(""))?).await;
-  if !String::from_utf8(common::body_bytes(metrics).await.to_vec())?.contains("setjoin_gateway_proxied_to_go_total 0\n"){return Err("executable SSE counted a Go proxy".into())}
+  if !setjoin_conformance::active_metrics(&String::from_utf8(common::body_bytes(metrics).await.to_vec())?){return Err("invalid host metrics".into())}
   drop(process);Ok::<_,BoxError>(())
  }.await;
     fixture::remove(&owner, &a).await?;

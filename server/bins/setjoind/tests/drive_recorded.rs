@@ -6,8 +6,8 @@ use futures_util::FutureExt;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 
 #[tokio::test]
 async fn overview_success() -> Result<(), BoxError> {
@@ -220,9 +220,9 @@ async fn run_inner(
         let mut listener=db.listen(&format!("calendar:{}",a.mailbox)).await?;
         let mut foreign_listener=db.listen(&format!("calendar:{}",b.mailbox)).await?;
         let adapter={ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),1).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new()); let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&worker_dsn,1).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new()); setjoin_http_adapters::drive::DriveRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker: __tx_worker,store:None,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into()} };
-        let routes=if recording{RouteTable::proxy_all()}else if mutant{RouteTable::proxy_all().with(ChangedStatus(adapter))}else{RouteTable::proxy_all().with(adapter)};
-        let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?;
-        let gateway=if recording{gateway}else{let mut inventory:Value=serde_json::from_str(setjoind::inventory::BUNDLED)?;for row in inventory["routes"].as_array_mut().unwrap(){if row["family"]=="F14"&&row["slice"]=="golden-routes"{row["state"]="ON".into();row["upstream"]="local-rust".into();}}gateway.with_inventory(&inventory.to_string())?};
+        let routes=if recording{RouteTable::default()}else if mutant{RouteTable::default().with(ChangedStatus(adapter))}else{RouteTable::default().with(adapter)};
+        let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?;
+        assert!(!recording, "Drive fixtures use only native routes");
         let l=tokio::net::TcpListener::bind("127.0.0.1:0").await?; let addr=l.local_addr()?; let server=tokio::spawn(gateway.serve(l));
         let mut wire_body=if route=="create_default"{json!({"ownerScope":"org","ownerRef":a.domain,"audience":"everyone","audienceRef":a.domain,"level":"read"}).to_string()}else if route=="grant"{json!({"granteeEmail":b.email,"permission":"read"}).to_string()}else if route=="set_default"{json!({"audience":"everyone","level":"read"}).to_string()}else{String::new()};
         if case=="foreign"&&route=="grant"{wire_body=json!({"granteeEmail":a.email,"permission":"read","mailboxId":a.mailbox,"userId":a.user}).to_string();}
@@ -264,7 +264,7 @@ async fn run_inner(
         let bytes=common::body_bytes(response).await;
         if !recording{
             let metrics=common::send(addr,Request::builder().uri("/_gateway/metrics").body(common::full(""))?).await;let metrics=String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !metrics.contains("setjoin_gateway_proxied_to_go_total 0")||!metrics.contains("setjoin_gateway_proxied_to_go_by_family_total{family=\"F14\"} 0"){return Err(format!("native Go proxy counters: {metrics}").into())}
+            if !setjoin_conformance::active_metrics(&metrics){return Err(format!("invalid host metrics {metrics}").into())}
         }
         server.abort(); let _=server.await;
         if status!=status_expected{return Err(format!("HTTP status expected {status_expected}, got {status}: {}",String::from_utf8_lossy(&bytes)).into());}
@@ -777,7 +777,9 @@ async fn delete_default_repeat() -> Result<(), BoxError> {
 struct ChangedStatus<K: setjoin_authz::token::KeySource + 'static>(
     setjoin_http_adapters::drive::DriveRoute<K>,
 );
-impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept for ChangedStatus<K> {
+impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept
+    for ChangedStatus<K>
+{
     fn matches(&self, r: &Request<setjoin_http_adapters::Body>) -> bool {
         self.0.matches(r)
     }

@@ -15,18 +15,6 @@ path = "src/lib.rs"
 name = "setjoind"
 path = "src/main.rs"
 
-[[bin]]
-name = "setjoin-server-shim"
-path = "src/bin/setjoin-server-shim.rs"
-
-[[bin]]
-name = "setjoin-auth-shim"
-path = "src/bin/setjoin-auth-shim.rs"
-
-[[bin]]
-name = "setjoin-server"
-path = "src/bin/setjoin-server.rs"
-
 [features]
 # Historical route subsets are only available to the conformance test harnesses.
 recorded-routes = ["setjoin-http-adapters/recorded-routes"]
@@ -141,6 +129,7 @@ setjoin-user-settings = { path = "../../crates/domains/user-settings" }
 setjoind = { path = ".", features = ["recorded-routes"] }
 sha1 = "=0.10.7"
 sha2 = "=0.10.9"
+sm2 = { version = "=0.14.0", default-features = false, features = ["pkcs8", "pem", "std"] }
 sm4 = { version = "=0.5.1", default-features = false, features = ["zeroize"] }
 ssh-key = { version = "=0.7.0-rc.11", default-features = false, features = ["rsa"] }
 tempfile = "=3.27.0"
@@ -157,6 +146,10 @@ path = "tests/admin_identity_v2.rs"
 [[test]]
 name = "admin_job_workers_recorded"
 path = "tests/admin_job_workers_recorded.rs"
+
+[[test]]
+name = "auth_process"
+path = "tests/auth_process.rs"
 
 [[test]]
 name = "backup_worker"

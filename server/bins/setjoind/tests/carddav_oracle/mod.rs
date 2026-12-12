@@ -2,8 +2,8 @@ use crate::common::{self, BoxError};
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
 pub mod accounting;
 mod faults;
@@ -214,11 +214,10 @@ pub async fn run(route: &str, label: &str, mutant: Option<&'static str>) -> Resu
         let target=wire.as_ref().map(|w|w.dsn.as_str()).or_else(||commit_wire.as_ref().map(|(dsn,_)|dsn.as_str())).unwrap_or(app);
         let exec = common::patient_exec(target, if cut.is_some(){1}else{4})?;
         let inner = fixture_route(&db, exec, Arc::new(common::recovery_keys()), Default::default()).await?;
-        let table=RouteTable::proxy_all().with(Probe{inner,mutant}).with_catchall(setjoin_http_adapters::catchall::CatchallRoute::new());
-        let table=if recording {RouteTable::proxy_all()}else{table};
-        let mut inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;
-        for row in inventory["routes"].as_array_mut().ok_or("routes")? {if row["path"]=="/carddav/" {row["state"]=json!(if recording {"OFF"}else{"ON"});row["upstream"]=json!(if recording {"go-mail"}else{"local-rust"});}}
-        let gateway=Gateway::new(Config{upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},table)?.with_inventory(&inventory.to_string())?;
+        let table=RouteTable::default().with(Probe{inner,mutant}).with_catchall(setjoin_http_adapters::catchall::CatchallRoute::new());
+        let table=if recording {RouteTable::default()}else{table};
+
+        let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},table)?;
         let listener = setjoin_conformance::ports::listener().await;let address=listener.local_addr()?;
         drop(listener);
         let executable=if !recording && (route=="client-executable" || label=="bridge-disabled") {Some(session::executable(address,app).await?)}else{None};
@@ -272,7 +271,7 @@ pub async fn run(route: &str, label: &str, mutant: Option<&'static str>) -> Resu
         if matches!(mutant,Some("no-notify"|"double-bump")) && (status!=201 || after["contacts"].as_array().is_none_or(|r|r.len()!=1)){return Err("effect mutant never published a contact".into());}
         if !recording {
             let metrics=common::send(address,Request::get("/_gateway/metrics").body(common::full(""))?).await;let metrics=String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !metrics.lines().any(|l|l=="setjoin_gateway_proxied_to_go_total 0"){return Err(format!("unexpected Go proxy: {metrics}").into());}
+            if !setjoin_conformance::active_metrics(&metrics){return Err(format!("invalid host metrics {metrics}").into());}
         }
         if let Some(server)=server {server.abort();let _=server.await;}
         let da:String=owner.query_one("SELECT name FROM domains WHERE id=$1",&[&a.domain]).await?.get(0);

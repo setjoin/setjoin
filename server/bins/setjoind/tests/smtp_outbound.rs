@@ -1,5 +1,4 @@
-//! Named worker handover checked through the actual gateway process.
-use crate::common;
+//! Named outbound worker selection on the unified host.
 use crate::common::boot::Child;
 use crate::common::boot::CommandBootExt;
 use std::os::unix::process::CommandExt;
@@ -15,9 +14,10 @@ impl Drop for Process {
     }
 }
 #[test]
-fn outbound_worker_starts_without_go_workers_off_guard() {
+fn outbound_worker_requires_database_before_ready() {
     let mut child = Process(
-        Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
+        Command::new(env!("CARGO_BIN_EXE_setjoind"))
+            .arg("--subsystems=workers")
             .arg0("gofree-smtp4-gateway-guard")
             .env_clear()
             .env("GATEWAY_LISTEN", "127.0.0.1:0")
@@ -47,9 +47,10 @@ fn outbound_worker_starts_without_go_workers_off_guard() {
     let _ = child.0.wait();
     let mut stderr = String::new();
     std::io::Read::read_to_string(child.0.stderr.as_mut().unwrap(), &mut stderr).unwrap();
+    assert_eq!(status.and_then(|s| s.code()), Some(1), "{stderr}");
     assert!(
-        !stderr.contains("GO_WORKERS_OFF=outbound-mail"),
-        "unexpected GO_WORKERS_OFF refusal after #359 cutover: {stderr}"
+        stderr.contains("invalid DB_WORKER_DSN for outbound-mail"),
+        "{stderr}"
     );
 }
 
@@ -163,14 +164,14 @@ async fn all_transport_security_features_start_the_real_worker_on_its_worker_cre
         assert_eq!(denied.code().map(|c| c.code()), Some("42501"));
         let addr = setjoin_conformance::ports::address();
         let mut process = Process(
-            Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
+            Command::new(env!("CARGO_BIN_EXE_setjoind")).arg("--subsystems=workers")
                 .arg0("gofree-smtp4-gateway-worker")
                 .env_clear()
                 .env("GATEWAY_LISTEN", addr.to_string())
                 .env("RUST_WORKERS_ON", "outbound-mail")
                 .env("DB_DSN", &request_dsn)
-                .env("DB_WORKER_DSN", &db.dsn)
-                .env("DB_DIRECT_DSN", &db.dsn)
+                .env("DB_WORKER_DSN", db.worker_dsn())
+                .env("DB_DIRECT_DSN", &db.direct)
                 .env("S3_ENDPOINT", "http://127.0.0.1:1")
                 .env("S3_BUCKET", "mail")
                 .stdout(Stdio::null())

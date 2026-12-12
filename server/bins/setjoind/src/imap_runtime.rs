@@ -1,16 +1,12 @@
-//! The IMAP listener swap (#345): Rust serves IMAP on sockets systemd holds
-//! (`FileDescriptorName=imap` for port 143 with STARTTLS, `imaps` for 993
-//! implicit TLS), and frozen Go's listeners are off. There is no TCP proxy.
+//! IMAP accepts systemd sockets named imap (143 with STARTTLS) and imaps (993 with TLS).
 //!
-//! Startup refuses (the gateway does not run) rather than serve wrongly:
-//! - Go's copy must be off: `GO_LISTENERS_OFF` lists `imap` (two processes would
-//!   otherwise contend for one port, or Go would keep serving it).
+//! Startup checks the following requirements before a listener can accept connections.
 //! - The shared threat gate (#420) must be wired: an `Unwired` policy is refused,
 //!   and no allow-all gate exists to pass instead.
 //! - `imaps` needs a certificate pair; a plain `imap` socket needs one too unless
 //!   it is a loopback listener (Go's `config.Validate`).
 //!
-//! Settings (gateway.env): `DB_DSN`, `IMAP_DB_POOL` (default 16),
+//! Settings include `DB_DSN`, `IMAP_DB_POOL` (default 16),
 //! `IMAP_MAX_CONNS` (500) and `IMAP_PER_USER_MAX_CONNS` (10) per listener as in
 //! Go's `imap.max_conns`/`imap.per_user_max_conns`, and the certificate pair
 //! `IMAP_TLS_CERT_FILE`/`IMAP_TLS_KEY_FILE` (fallback `TLS_CERT_FILE`/`TLS_KEY_FILE`).
@@ -381,7 +377,7 @@ pub async fn security(
 }
 
 /// Load the shared process-wide threat gate and its direct-DSN policy/toggle
-/// watchers without checking `GO_LISTENERS_OFF` (#355a).
+/// watchers before admitting a listener (#355a).
 pub async fn load_security(
     settings: &crate::configuration::Settings,
     label: &str,

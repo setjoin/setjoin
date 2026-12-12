@@ -20,8 +20,8 @@ use setjoin_conformance::harness::Db;
 use setjoin_http_adapters::jmap::jwks::{jwk, Jwks};
 use setjoin_http_adapters::jmap::limit::{EdgeLimit, Limiter};
 use setjoin_http_adapters::jmap::{JmapCommands, JmapRoute, JmapServices};
-use setjoind::RouteTable;
 use setjoin_pg::AppPool;
+use setjoind::RouteTable;
 use tokio::sync::Mutex;
 use tokio_postgres::types::Type;
 use tokio_postgres::Client;
@@ -152,13 +152,15 @@ async fn env(db: &Db) -> Env {
             "mailserver",
         )
         .with_denylist(denylist)
-        .with_guest_allowlist(Arc::new(setjoin_http_adapters::http_gate::GatewayGuestAllowlist)),
+        .with_guest_allowlist(Arc::new(
+            setjoin_http_adapters::http_gate::GatewayGuestAllowlist,
+        )),
     );
     gate.engine().initialize().await;
     let ws = setjoin_http_adapters::jmap::push::WebSocketRoute::new(commands, db.direct.clone())
         .with_policy_gate(gate.clone())
         .without_sync_hub();
-    let routes = RouteTable::proxy_all()
+    let routes = RouteTable::default()
         .with(route)
         .with(ws)
         .with_policy_gate(setjoin_http_adapters::http_gate::PolicyGateHttpAdapter::new(gate));
@@ -1513,7 +1515,7 @@ wave1_case!(wave2a_email_recovery_receipt_end_to_end, |e| {
             .unwrap()
     })
     .await;
-    let gw = common::gateway(unused_upstream, "", RouteTable::proxy_all().with(route)).await;
+    let gw = common::gateway(unused_upstream, "", RouteTable::default().with(route)).await;
 
     let call_receipt = |args: Value| {
         let token = token.clone();
@@ -1704,9 +1706,10 @@ wave1_case!(wave2a_email_recovery_receipt_end_to_end, |e| {
         issued_at: claims["issuedAt"].as_str().unwrap(),
         key_id: claims["keyId"].as_str().unwrap(),
     };
-    let canonical =
-        setjoin_http_adapters::jmap::reply::go_compact(&serde_json::to_string(&wire_claims).unwrap())
-            .unwrap();
+    let canonical = setjoin_http_adapters::jmap::reply::go_compact(
+        &serde_json::to_string(&wire_claims).unwrap(),
+    )
+    .unwrap();
     let sig_bytes = URL_SAFE_NO_PAD
         .decode(item["receipt"]["signature"].as_str().unwrap())
         .unwrap();
@@ -1912,7 +1915,7 @@ wave1_case!(wave2b_smime_attachments_and_decrypt_on_read, |e| {
     let gw_no_store = common::gateway(
         unused_upstream_1,
         "",
-        RouteTable::proxy_all().with(route_no_store),
+        RouteTable::default().with(route_no_store),
     )
     .await;
 
@@ -1975,7 +1978,7 @@ wave1_case!(wave2b_smime_attachments_and_decrypt_on_read, |e| {
             .unwrap()
     })
     .await;
-    let gw = common::gateway(unused_upstream_2, "", RouteTable::proxy_all().with(route)).await;
+    let gw = common::gateway(unused_upstream_2, "", RouteTable::default().with(route)).await;
 
     // Resolve emails of fixture users a and b.
     let email_a: String = e

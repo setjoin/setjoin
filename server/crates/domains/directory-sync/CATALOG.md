@@ -25,8 +25,8 @@ window. The decoder is `admin_identity::idv2_source::decode_runtime` passed in b
 attribute `objectGUID` or base64 `msDS-ConsistencyGuid`, user filter); the LDAP source uses
 `LdapClient::new` with the same validations as `NewClientWithTransport`.
 
-Worker: `RUST_WORKERS_ON=identity-source-runtime` requires `GO_WORKERS_OFF=identity-source-runtime`
-(startup refuses otherwise) and runs on `DB_WORKER_DSN` falling back to `DB_DSN`; every effect is a
+`RUST_WORKERS_ON=identity-source-runtime` activates the catalog worker on
+`DB_WORKER_DSN`. Each effect is a
 reducer call (lease, batch, apply, finish). `catalog::probe` is the dry-run probe of #369.
 
 Parity limits: cycles are cancelled by dropping the future (Go cancels a context; the durable open

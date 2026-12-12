@@ -47,11 +47,11 @@ and `REQUIRE_DB=1`. Replay requires Python 3 and psql; Go is never replayed.
 The 58 recorded cases cover per-stage faults, database effects, report mail,
 credential tags, authenticated secret upgrades, repeated boots and GeoIP input
 authority. `tests/process-lane.py --output OWNED_DIRECTORY [--resume]` builds
-and serially runs 53 process checks with five disposable DSNs. Cargo metadata
+and serially runs the process checks in `tests/process-targets.json` with five disposable DSNs. Cargo metadata
 identifies the standalone targets and consolidated suites. Each label runs
 exactly its own listed cases. Use repeated `--only LABEL` flags for a subset.
 Resume requires a complete pass for that exact selection. The
-receipts bind the executable, runtime fixtures, runner, test arguments,
+receipts bind both the `setjoind` host and the test executable, runtime fixtures, runner, test arguments,
 toolchain and database. Output is uncaptured so skip markers remain visible.
 No ignored/zero-test/DB-SKIP/GOLDEN-SKIP result counts as passing evidence.
 

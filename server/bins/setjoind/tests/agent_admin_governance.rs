@@ -354,7 +354,6 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
         .env("MEET_EGRESS_ENABLED", "true")
         .env("DB_DSN", &app_dsn)
         .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_OWNER_DSN", &owner_dsn)
         .env("DB_DIRECT_DSN", &app_dsn)
         .env("CONFIG_PATH", &cfg_path)
         .env("NOTIFY_SOCKET", &notify_path)
@@ -1227,8 +1226,16 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
     assert_eq!(mcp_disabled.status(), 403);
 
     // Concurrent changes must present the exact stored transition in commit order.
-    let first = update(&org_admin_jwt, "feature.agent_access", json!({"enabled":true}));
-    let second = update(&org_admin_jwt, "feature.agent_access", json!({"enabled":false}));
+    let first = update(
+        &org_admin_jwt,
+        "feature.agent_access",
+        json!({"enabled":true}),
+    );
+    let second = update(
+        &org_admin_jwt,
+        "feature.agent_access",
+        json!({"enabled":false}),
+    );
     let start: i64 = owner
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await
@@ -1295,10 +1302,13 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
     .unwrap();
     assert_eq!(restore.status(), 204);
     drop(proc);
-    owner.batch_execute(
-        "DELETE FROM switch_sidecar_observations WHERE name IN ('LiveKit','Egress','FunASR');
+    owner
+        .batch_execute(
+            "DELETE FROM switch_sidecar_observations WHERE name IN ('LiveKit','Egress','FunASR');
          INSERT INTO switch_sidecar_observations SELECT * FROM switch_samples_before",
-    ).await.unwrap();
+        )
+        .await
+        .unwrap();
     media_task.abort();
     // Restore baseline audit_policy and agent_org_policies so sibling suite_misc tests
     // sharing TEST_DB_DSN see pristine defaults.

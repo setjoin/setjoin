@@ -704,12 +704,11 @@ async fn verify_rust_journal_inner(
             denylist: Some(denylist),
         }
     });
-    let routes = RouteTable::proxy_all()
+    let routes = RouteTable::default()
         .with(JmapRoute::new(commands.clone()))
         .with(WebSocketRoute::new(commands, db.direct.clone()));
     let gateway = Gateway::new(
         Config {
-            upstream: None,
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: Duration::from_secs(30),
             edge_limit: None,
@@ -743,11 +742,9 @@ async fn verify_rust_journal_inner(
             return Err(format!("{}: expected 200, got {status}: {body}", case.name).into());
         }
         let (_, _, metrics) = http(address, "GET", "/_gateway/metrics", None, "").await?;
-        if !metrics
-            .lines()
-            .any(|line| line == "setjoin_gateway_proxied_to_go_total 0")
+        if !setjoin_conformance::active_metrics(&metrics)
         {
-            return Err(format!("{}: a native route used Go", case.name).into());
+            return Err(format!("invalid host metrics {}", case.name).into());
         }
         let after = journal_snapshot(owner, fx.a.mailbox, datatypes).await?;
         for ((dt, b_seq, b_cnt), (_, a_seq, a_cnt)) in before.iter().zip(after.iter()) {
@@ -852,7 +849,7 @@ async fn observe(
     let go = common::go_oracle::start_named(db, unused, None, "gofree-jmapfam").await?;
     let recording = go.is_some();
     let routes = if recording {
-        RouteTable::proxy_all()
+        RouteTable::default()
     } else {
         let mut services = JmapServices::new(
             common::patient_worker(&db.dsn, 4)?,
@@ -885,19 +882,14 @@ async fn observe(
             }
         });
         let table = if mutation == Mutation::Status {
-            RouteTable::proxy_all().with(StatusMutant(JmapRoute::new(commands.clone())))
+            RouteTable::default().with(StatusMutant(JmapRoute::new(commands.clone())))
         } else {
-            RouteTable::proxy_all().with(JmapRoute::new(commands.clone()))
+            RouteTable::default().with(JmapRoute::new(commands.clone()))
         };
         table.with(WebSocketRoute::new(commands, db.direct.clone()))
     };
-    let upstream = match &go {
-        Some(oracle) => Some(format!("http://{}", oracle.address).parse()?),
-        None => None,
-    };
     let gateway = Gateway::new(
         Config {
-            upstream,
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: Duration::from_secs(30),
             edge_limit: None,
@@ -1019,11 +1011,8 @@ async fn observe_on(
     }
     if !recording {
         let (_, _, metrics) = http(address, "GET", "/_gateway/metrics", None, "").await?;
-        if !metrics
-            .lines()
-            .any(|line| line == "setjoin_gateway_proxied_to_go_total 0")
-        {
-            return Err(format!("{}: a native route used Go", case.name).into());
+        if !setjoin_conformance::active_metrics(&metrics) {
+            return Err(format!("invalid host metrics {}", case.name).into());
         }
     }
 

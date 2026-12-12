@@ -3,8 +3,7 @@ use crate::common;
 use common::BoxError;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
-use setjoind::{Config, Gateway, RouteTable};
-use setjoin_http_adapters::TrustedProxies;
+use setjoin_edge_contract::routes::{edge_routes, Target};
 use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -24,50 +23,31 @@ fn ledger(text: &str) {
 }
 struct Process {
     child: Child,
-    dir: PathBuf,
 }
 impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.child.kill();
         self.child.wait().expect("reap owned gateway");
-        std::fs::remove_dir_all(&self.dir).expect("remove owned gateway link");
     }
 }
 fn start(
     address: std::net::SocketAddr,
     auth: std::net::SocketAddr,
-    upstream: Option<std::net::SocketAddr>,
-    enabled: bool,
+    valid_proxies: bool,
     website: Option<&std::path::Path>,
     config: bool,
 ) -> Process {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "gofree-catchall-startup-{}-{unique}",
-        std::process::id()
-    ));
-    ledger(&format!(
-        "Planned startup process; owned link directory {}",
-        dir.display()
-    ));
-    std::fs::create_dir(&dir).unwrap();
-    let binary = dir.join("gofree-catchall-gateway");
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_setjoin-server"), &binary).unwrap();
-    let mut command = Command::new(binary);
+    ledger("Planned setjoind HTTP listener for catchall tests");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=http");
     command
         .env_clear()
         .env("GATEWAY_LISTEN", address.to_string())
-        .env("GATEWAY_AUTH_UPSTREAM", format!("http://{auth}"))
-        .env("GATEWAY_ENABLED", enabled.to_string())
+        .env("AUTHSERVER_URL", format!("http://{auth}"))
+        .envs((!valid_proxies).then_some(("GATEWAY_TRUSTED_PROXIES", "127.0.0.1/33")))
         .env("CORE_RATE_LIMIT", "10000")
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    if let Some(upstream) = upstream {
-        command.env("GATEWAY_UPSTREAM", format!("http://{upstream}"));
-    }
     if let Some(website) = website {
         command.env("WEBSITE_DIR", website);
     }
@@ -79,7 +59,7 @@ fn start(
         "Started owned gofree-catchall-gateway pid {}",
         child.id()
     ));
-    Process { child, dir }
+    Process { child }
 }
 async fn reserve() -> std::net::SocketAddr {
     setjoin_conformance::ports::address()
@@ -94,7 +74,9 @@ async fn ready(process: &mut Process, address: std::net::SocketAddr) {
             process.child.try_wait().unwrap().is_none(),
             "gateway exited before listening"
         );
-        if tokio::net::TcpStream::connect(address).await.is_ok() && listens_here(process.child.id(), address) {
+        if tokio::net::TcpStream::connect(address).await.is_ok()
+            && listens_here(process.child.id(), address)
+        {
             return;
         }
         assert!(tokio::time::Instant::now() < end, "gateway did not start");
@@ -102,8 +84,8 @@ async fn ready(process: &mut Process, address: std::net::SocketAddr) {
     }
 }
 #[tokio::test]
-async fn executable_answers_all_six_catchalls_without_go_and_global_rollback_preserves_requests(
-) -> Result<(), BoxError> {
+async fn executable_answers_all_six_catchalls_and_refuses_invalid_proxies() -> Result<(), BoxError>
+{
     let go = common::fake_upstream(|r| async move {
         use http_body_util::BodyExt;
         let method = r.method().to_string();
@@ -120,7 +102,7 @@ async fn executable_answers_all_six_catchalls_without_go_and_global_rollback_pre
     .await;
     {
         let address = reserve().await;
-        let mut process = start(address, go, None, true, None, false);
+        let mut process = start(address, go, true, None, false);
         ready(&mut process, address).await;
         for (method, path, status) in [
             ("GET", "/catchall-unknown", 404),
@@ -148,16 +130,10 @@ async fn executable_answers_all_six_catchalls_without_go_and_global_rollback_pre
         )
         .await;
         let metrics = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-        assert!(
-            metrics
-                .lines()
-                .any(|s| s == "setjoin_gateway_proxied_to_go_total 0"),
-            "{metrics}"
-        );
+        assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
     }
-    // #359 cutover: GATEWAY_ENABLED=false is rejected at startup.
     let address = reserve().await;
-    let mut disabled = start(address, go, Some(go), false, None, false);
+    let mut disabled = start(address, go, false, None, false);
     let end = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     let exited = loop {
         if let Some(status) = disabled.child.try_wait()? {
@@ -168,51 +144,27 @@ async fn executable_answers_all_six_catchalls_without_go_and_global_rollback_pre
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     };
+    assert_eq!(exited.and_then(|s| s.code()), Some(1));
+    let mut message = String::new();
+    std::io::Read::read_to_string(disabled.child.stderr.as_mut().unwrap(), &mut message)?;
     assert!(
-        exited.is_some_and(|s| !s.success()),
-        "GATEWAY_ENABLED=false must be rejected"
+        message.contains("invalid trusted proxy prefix"),
+        "{message}"
     );
     Ok(())
 }
-#[tokio::test]
-async fn inventory_rollback_to_go_is_rejected_for_every_fallback() -> Result<(), BoxError> {
-    let go = common::fake_upstream(|r| async move {
-        Response::builder()
-            .status(207)
-            .body(common::full(format!("{} {}", r.method(), r.uri())))
-            .unwrap()
-    })
-    .await;
-    for logical in ["/", "/api/", "/chat/", "/drive/", "/meet/", "/meet"] {
-        let mut inventory: Value = serde_json::from_str(setjoind::inventory::BUNDLED)?;
-        let row = inventory["routes"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|r| r["listener"] == "gateway" && r["method"] == "*" && r["path"] == logical)
-            .unwrap();
-        row["state"] = json!("OFF");
-        row["upstream"] = json!("go-mail");
-        let err = Gateway::new(
-            Config {
-                upstream: Some(format!("http://{go}").parse()?),
-                upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
-                trusted_proxies: TrustedProxies::parse("")?,
-                edge_limit: None,
-            },
-            RouteTable::proxy_all().with_catchall(setjoin_http_adapters::catchall::CatchallRoute::new()),
-        )?
-        .with_inventory(&inventory.to_string())
-        .err()
-        .expect("OFF/go-mail fallback row must be rejected");
-        assert!(
-            err.to_string().contains("invalid inventory upstream/state")
-                || err.to_string().contains("go-mail")
-                || err.to_string().contains("OFF"),
-            "{logical}: unexpected error: {err}"
+#[test]
+fn all_fallbacks_are_local_in_the_compiled_edge_contract() {
+    for path in ["/", "/api/", "/chat/", "/drive/", "/meet/", "/meet"] {
+        let mut routes =
+            edge_routes().filter(|r| r.scope.gateway() && r.method == "*" && r.path == path);
+        assert_eq!(
+            routes.next().map(|r| r.target),
+            Some(Target::LocalRust),
+            "{path}"
         );
+        assert!(routes.all(|r| r.target == Target::LocalRust), "{path}");
     }
-    Ok(())
 }
 #[tokio::test]
 async fn executable_serves_a_valid_build_and_refuses_invalid_artifacts() -> Result<(), BoxError> {
@@ -226,7 +178,7 @@ async fn executable_serves_a_valid_build_and_refuses_invalid_artifacts() -> Resu
     let website = assets::website("startup-valid")?;
     let address = reserve().await;
     {
-        let mut process = start(address, go, None, true, Some(&website.0), false);
+        let mut process = start(address, go, true, Some(&website.0), false);
         ready(&mut process, address).await;
         let response =
             common::send(address, Request::get("/style.css").body(common::full(""))?).await;
@@ -269,7 +221,7 @@ async fn executable_serves_a_valid_build_and_refuses_invalid_artifacts() -> Resu
             }
         }
         let address = reserve().await;
-        let mut process = start(address, go, None, true, Some(&website.0), false);
+        let mut process = start(address, go, true, Some(&website.0), false);
         let end = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             if let Some(status) = process.child.try_wait()? {
@@ -293,14 +245,17 @@ async fn executable_serves_a_valid_build_and_refuses_invalid_artifacts() -> Resu
 #[tokio::test]
 async fn executable_refuses_unreadable_operator_config() -> Result<(), BoxError> {
     let address = reserve().await;
-    let mut process = start(address, address, None, true, None, true);
+    let mut process = start(address, address, true, None, true);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         if let Some(status) = process.child.try_wait()? {
             assert!(!status.success());
             break;
         }
-        assert!(tokio::time::Instant::now() < deadline, "unreadable config did not refuse startup");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "unreadable config did not refuse startup"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert!(tokio::net::TcpStream::connect(address).await.is_err());

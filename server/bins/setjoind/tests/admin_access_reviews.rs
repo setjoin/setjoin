@@ -112,8 +112,8 @@ fault!(close_reach_bypass_fault, "close", "scoped", "reach-bypass");
 async fn wave2b_174_counts_deleted_user_role_and_deterministic_order(
 ) -> Result<(), common::BoxError> {
     use hyper::Request;
-    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_admin_adapters::admin_access_reviews::AdminAccessReviewsRoute;
+    use setjoin_conformance::{fixture, harness::Db};
     use setjoind::RouteTable;
     use std::sync::Arc;
 
@@ -185,7 +185,7 @@ async fn wave2b_174_counts_deleted_user_role_and_deterministic_order(
         let gw = common::gateway(
             upstream,
             "",
-            RouteTable::proxy_all().with(AdminAccessReviewsRoute {
+            RouteTable::default().with(AdminAccessReviewsRoute {
                 tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
                 exec,
 

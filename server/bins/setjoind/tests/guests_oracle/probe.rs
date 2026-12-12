@@ -1,7 +1,7 @@
 //! Deliberate adapter fault at the real HTTP boundary, never a rewritten observation.
 use hyper::{Request, Response};
-use setjoin_authz::token::KeySource;
 use setjoin_admin_adapters::guests::GuestsRoute;
+use setjoin_authz::token::KeySource;
 use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext};
 pub struct Probe<K: KeySource + 'static> {
     pub inner: GuestsRoute<K>,
@@ -33,10 +33,15 @@ impl<K: KeySource + 'static> Intercept for Probe<K> {
                 )
                 .await
                 else {
-                    let client = fallback
-                        .map(crate::common::replay_client)
-                        .unwrap_or_else(setjoin_http_adapters::Upstream::disabled);
-                    return client.forward(r, &c.identity).await;
+                    if let Some(addr) = fallback {
+                        return crate::common::replay_client(addr)
+                            .forward(r, &c.identity)
+                            .await;
+                    }
+                    return Response::builder()
+                        .status(hyper::StatusCode::BAD_GATEWAY)
+                        .body(crate::common::full("bad gateway\n"))
+                        .expect("test response");
                 };
                 let user = auth.context().user_id();
                 let source = setjoin_guests::sql::GUEST_LIST.sql;
@@ -92,11 +97,8 @@ pub async fn no_go(address: std::net::SocketAddr) -> Result<(), crate::common::B
     )
     .await;
     let body = String::from_utf8(crate::common::body_bytes(response).await.to_vec())?;
-    if !body
-        .lines()
-        .any(|line| line == "setjoin_gateway_proxied_to_go_by_family_total{family=\"F11\"} 0")
-    {
-        return Err(format!("F11 replay forwarded to Go: {body}").into());
+    if !setjoin_conformance::active_metrics(&body) {
+        return Err(format!("invalid host metrics {body}").into());
     }
     Ok(())
 }

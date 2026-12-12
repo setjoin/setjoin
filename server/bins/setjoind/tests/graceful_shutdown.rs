@@ -17,7 +17,6 @@ use common::{TEST_DB_ENC_KEY, TEST_JWT_SECRET as JWT_SECRET};
 
 #[tokio::test]
 async fn unified_graceful_shutdown_emits_stopping_stops_accepting_and_drains_cleanly() {
-    let owner_dsn = common::test_db_dsn();
     let app_dsn = common::app_db_dsn();
     let worker_dsn = common::worker_db_dsn();
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -30,7 +29,6 @@ async fn unified_graceful_shutdown_emits_stopping_stops_accepting_and_drains_cle
         .arg("--subsystems=all")
         .env("DB_DSN", &app_dsn)
         .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_OWNER_DSN", &owner_dsn)
         .env("DB_DIRECT_DSN", &app_dsn)
         .env("CONFIG_PATH", &cfg_path)
         .env("NOTIFY_SOCKET", &notify_path)

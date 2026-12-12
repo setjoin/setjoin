@@ -1,6 +1,6 @@
-//! Executable F13 golden registration, both rollback switches and proxy metrics.
-use crate::common::boot::Child;
+//! Exercise the compiled routes and fail closed on invalid listener settings.
 use crate::common::boot::CommandBootExt;
+use crate::common::boot::{Child, HttpStartup};
 mod common;
 #[path = "common/meet_fixture.rs"]
 mod meet_fixture;
@@ -22,25 +22,25 @@ use std::{
 
 #[tokio::test]
 async fn executable_serves_all_seven_golden_routes_without_go() -> Result<(), BoxError> {
-    run(false, false, true, false).await
+    run(HttpStartup::Native, true, false).await
 }
 #[tokio::test]
-async fn executable_global_kill_preserves_all_seven_requests() -> Result<(), BoxError> {
-    run(true, false, true, false).await
+async fn invalid_connection_capacity_refuses_startup() -> Result<(), BoxError> {
+    run(HttpStartup::BadCapacity, true, false).await
 }
 #[tokio::test]
-async fn executable_inventory_rollback_preserves_all_seven_requests() -> Result<(), BoxError> {
-    run(false, true, true, false).await
+async fn invalid_proxy_configuration_refuses_startup() -> Result<(), BoxError> {
+    run(HttpStartup::BadProxy, true, false).await
 }
 /// Go's third gate leg: LiveKit not provisioned answers 503 before any reducer.
 #[tokio::test]
 async fn executable_without_livekit_answers_service_unavailable() -> Result<(), BoxError> {
-    run(false, false, false, false).await
+    run(HttpStartup::Native, false, false).await
 }
 /// Go's RequireApp denial and audit are native with Go absent (#406).
 #[tokio::test]
 async fn executable_denies_entitlement_without_go() -> Result<(), BoxError> {
-    run(false, false, true, true).await
+    run(HttpStartup::Native, true, true).await
 }
 
 struct Owned(Child);
@@ -70,7 +70,7 @@ impl Drop for Owned {
 /// Every case shares the `meet1-executable` DB case and the global `feature.meet` toggle.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn run(kill: bool, rollback: bool, livekit: bool, denied: bool) -> Result<(), BoxError> {
+async fn run(startup: HttpStartup, livekit: bool, denied: bool) -> Result<(), BoxError> {
     use std::os::unix::process::CommandExt;
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("meet1-executable") else {
@@ -134,15 +134,16 @@ async fn run(kill: bool, rollback: bool, livekit: bool, denied: bool) -> Result<
             .join("../../../test-results/gofree-meet1");
         std::fs::create_dir_all(&dir)?;
         let log = std::fs::File::create(dir.join(format!(
-            "gofree-meet1-exec-{}-{kill}-{rollback}-{livekit}-{denied}.log",
+            "gofree-meet1-exec-{}-{startup:?}-{livekit}-{denied}.log",
             a.user
         )))?;
-        let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=http");
         command.arg0("gofree-meet1-gateway").env_clear();
         for (key, value) in [
             ("GATEWAY_LISTEN", address.to_string()),
-            ("GATEWAY_ENABLED", (!kill).to_string()),
-            ("GATEWAY_AUTH_UPSTREAM", format!("http://{jwks}")),
+
+            ("AUTHSERVER_URL", format!("http://{go}")),
             ("DB_DSN", db.app_dsn().to_owned()),
             ("DB_WORKER_DSN", db.worker_dsn().to_owned()),
             ("DB_DIRECT_DSN", db.direct.clone()),
@@ -162,21 +163,8 @@ async fn run(kill: bool, rollback: bool, livekit: bool, denied: bool) -> Result<
                 command.env(key, value);
             }
         }
-        if kill || rollback {
-            command.env("GATEWAY_UPSTREAM", format!("http://{go}"));
-        }
-        let rollback_file = dir.join(format!("gofree-meet1-rollback-{}.json", a.user));
-        if rollback {
-            let mut inventory: Value = serde_json::from_str(setjoind::inventory::BUNDLED)?;
-            for row in inventory["routes"].as_array_mut().unwrap() {
-                if row["family"] == "F13" && row["slice"] == "golden-routes" {
-                    row["state"] = "OFF".into();
-                    row["upstream"] = "go-mail".into();
-                }
-            }
-            std::fs::write(&rollback_file, inventory.to_string())?;
-            command.env("GATEWAY_ROUTE_INVENTORY", &rollback_file);
-        }
+        let invalid = startup.configure(&mut command);
+
         if let Ok(path) = std::env::var("LLVM_PROFILE_FILE") {
             command.env("LLVM_PROFILE_FILE", path);
         }
@@ -184,37 +172,22 @@ async fn run(kill: bool, rollback: bool, livekit: bool, denied: bool) -> Result<
         let mut child = Owned(
             command
                 .stdout(Stdio::from(log.try_clone()?))
-                .stderr(Stdio::from(log))
+                .stderr(if invalid.is_some() { Stdio::piped() } else { Stdio::from(log) })
                 .spawn_boot()?,
         );
         ledger(&format!("Started gofree-meet1-gateway PID {}", child.0.id()))?;
-        if kill || rollback {
-            let mut exited = None;
-            let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-            while tokio::time::Instant::now() < exit_deadline {
-                if let Some(status) = child.0.try_wait()? {
-                    exited = Some(status);
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            if !exited.is_some_and(|s| !s.success()) {
-                return Err(format!(
-                    "gateway kill={kill} rollback={rollback} should have been rejected: {exited:?}"
-                )
-                .into());
-            }
+        if let Some(diagnostic) = invalid {
+            child.0.expect_refusal(diagnostic).await?;
             let pid = child.0.id();
             drop(child);
             ledger(&format!("Stopped/reaped gofree-meet1-gateway PID {pid}"))?;
-            if rollback && rollback_file.exists() {
-                std::fs::remove_file(&rollback_file)?;
-            }
+
             if hits.load(Ordering::SeqCst) != 0 {
-                return Err("unexpected Go request count".into());
+                return Err("unexpected auth forwarding".into());
             }
             return Ok::<_, BoxError>(());
         }
+        child.0.expect_ready().await?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
             if let Some(status) = child.0.try_wait()? {
@@ -250,11 +223,11 @@ async fn run(kill: bool, rollback: bool, livekit: bool, denied: bool) -> Result<
                 (uri, status, common::body_bytes(response).await)
             }
         };
-        let forwarding = kill || rollback;
+
         // Create first: native replies carry the id and slug later routes use.
         let (uri, status, bytes) =
             call(0, "POST", "/api/meet".into(), json!({"title":"Executable"}).to_string()).await;
-        let (meeting, slug) = if forwarding || !livekit || denied {
+        let (meeting, slug) = if !livekit || denied {
             (424242, "executable-slug".to_owned())
         } else {
             let created: Value = serde_json::from_slice(&bytes)?;
@@ -263,7 +236,7 @@ async fn run(kill: bool, rollback: bool, livekit: bool, denied: bool) -> Result<
                 created["slug"].as_str().ok_or("created slug")?.to_owned(),
             )
         };
-        if !forwarding && livekit && !denied {
+        if livekit && !denied {
             c.execute(
                 "INSERT INTO meeting_participants(meeting_id,user_id,identity,role) VALUES($1,$2,'u:'||$2::bigint::text,'member')",
                 &[&meeting, &b.user],
@@ -285,16 +258,8 @@ async fn run(kill: bool, rollback: bool, livekit: bool, denied: bool) -> Result<
             let (uri, status, bytes) = call(index + 1, method, path, body.clone()).await;
             seen.push((uri, status, bytes, method, body, expect));
         }
-        for (index, (uri, status, bytes, method, body, expect)) in seen.iter().enumerate() {
-            if forwarding {
-                if *status != 218 {
-                    return Err(format!("rollback {uri}: {status}").into());
-                }
-                let echoed: Value = serde_json::from_slice(bytes)?;
-                if echoed != json!({"method":method,"uri":uri,"body":body,"probe":index.to_string()}) {
-                    return Err(format!("changed rollback request: {echoed}").into());
-                }
-            } else if denied {
+        for (uri, status, bytes, _, _, expect) in &seen {
+            if denied {
                 let problem:Value=serde_json::from_slice(bytes)?;
                 if *status!=403 || problem["detail"]!="Access to this application is not permitted for your account." {
                     return Err(format!("entitlement {uri}: {status} {problem}").into());
@@ -308,24 +273,12 @@ async fn run(kill: bool, rollback: bool, livekit: bool, denied: bool) -> Result<
                 return Err(format!("native {uri}: {status} {}", String::from_utf8_lossy(bytes)).into());
             }
         }
-        if !kill {
-            let response = common::send(
-                address,
-                Request::builder().uri("/_gateway/metrics").body(common::full(""))?,
-            )
-            .await;
-            let text = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-            let n = if rollback { 7 } else { 0 };
-            if !text.contains(&format!("setjoin_gateway_proxied_to_go_total {n}\n"))
-                || !text.contains(&format!(
-                    "setjoin_gateway_proxied_to_go_by_family_total{{family=\"F13\"}} {n}\n"
-                ))
-            {
-                return Err(format!("proxy counters: {text}").into());
-            }
-        }
-        if hits.load(Ordering::SeqCst) != if forwarding { 7 } else { 0 } {
-            return Err("unexpected Go request count".into());
+        let response = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
+        assert_eq!(response.status(), 200);
+        let metrics = String::from_utf8(common::body_bytes(response).await.to_vec())?;
+        assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
+        if hits.load(Ordering::SeqCst) != 0 {
+            return Err("unexpected auth forwarding".into());
         }
         let (rows, locked): (i64, bool) = {
             let r = c
@@ -336,7 +289,7 @@ async fn run(kill: bool, rollback: bool, livekit: bool, denied: bool) -> Result<
                 .await?;
             (r.get(0), r.get(1))
         };
-        if (rows, locked) != if forwarding || !livekit || denied { (0, false) } else { (1, true) } {
+        if (rows, locked) != if !livekit || denied { (0, false) } else { (1, true) } {
             return Err(format!("meetings written unexpectedly: {rows} {locked}").into());
         }
         let pid = child.0.id();

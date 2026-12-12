@@ -45,7 +45,10 @@ async fn unsealed_plaintext_rp_secret_fails_closed_without_db_reseal() {
         let (_, exact_before) = snapshot(&c, master).await?;
         let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2)?;
         let registry = setjoin_identity::rp::Registry::load(
-            setjoin_pg::AuthDb::from_pools(exec, setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2)?),
+            setjoin_pg::AuthDb::from_pools(
+                exec,
+                setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2)?,
+            ),
             master,
             std::sync::Arc::new(setjoin_identity::rp::SafeHttp::new()?),
         )
@@ -109,101 +112,4 @@ async fn snapshot(
         out.push(json!({"key":key,"value":value,"encrypted":encrypted}));
     }
     Ok((out, exact))
-}
-
-struct Process(Option<std::process::Child>);
-impl Drop for Process {
-    fn drop(&mut self) {
-        if let Some(child) = &mut self.0 {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-#[tokio::test]
-async fn disabled_rp_warns_about_bad_secret_and_keeps_serving() {
-    use std::os::unix::process::CommandExt;
-    use std::process::Stdio;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let db = Db::for_case("IDFED2-secret-startup").expect("assigned DB required");
-    let c = db.connect().await.unwrap();
-    c.query_one(
-        "SELECT pg_advisory_lock(hashtextextended('gofree-idlogin1-oracle',0))",
-        &[],
-    )
-    .await
-    .unwrap();
-    cleanup(&c).await.unwrap();
-    seed(
-        &c,
-        KEYS[1],
-        json!({"client_secret":42,"enabled":false}),
-        false,
-    )
-    .await
-    .unwrap();
-    let fixture: Value = serde_json::from_str(include_str!(
-        "../../../tests/conformance/identity-login/keys.json"
-    ))
-    .unwrap();
-    let addr = setjoin_conformance::ports::address();
-    let mut child = Process(Some(
-        std::process::Command::new(env!("CARGO_BIN_EXE_setjoin-auth"))
-            .arg0("gofree-idfed2-disabled-rp-startup")
-            .env_remove("SETJOIN_CONFIG")
-            .env_remove("RUST_WORKERS_ON")
-            .env_remove("GO_WORKERS_OFF")
-            .env_remove("DB_ENCRYPTION_KEY")
-            .env_remove("AUDIT_HMAC_KEY")
-            .env("DB_DSN", db.app_dsn())
-            .env("DB_DIRECT_DSN", db.app_dsn())
-            .env("DB_WORKER_DSN", db.worker_dsn())
-            .env("JWT_SECRET", fixture["secret"].as_str().unwrap())
-            .env("OIDC_ENABLED", "false")
-            .env("OIDC_PROVIDER_ENABLED", "false")
-            .env("CRYPTO_ALGORITHM_PROFILE", "standard")
-            .env("LISTEN_ADDR", addr.to_string())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    ));
-    let result = async {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-        loop {
-            if child.0.as_mut().unwrap().try_wait()?.is_some() {
-                return Err("auth stopped instead of retaining the healthy provider subset".into());
-            }
-            if let Ok(mut stream) = tokio::net::TcpStream::connect(addr).await {
-                stream
-                    .write_all(
-                        b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                    )
-                    .await?;
-                let mut reply = String::new();
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    stream.read_to_string(&mut reply),
-                )
-                .await??;
-                if reply.starts_with("HTTP/1.1 200") {
-                    return Ok::<(), Err>(());
-                }
-                return Err(format!("health unavailable after reseal warning: {reply}").into());
-            }
-            if tokio::time::Instant::now() > deadline {
-                return Err("auth did not listen after reseal warning".into());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    }
-    .await;
-    let _ = child.0.as_mut().unwrap().kill();
-    let output = child.0.take().unwrap().wait_with_output().unwrap();
-    cleanup(&c).await.unwrap();
-    assert!(
-        result.is_ok(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
 }

@@ -11,8 +11,8 @@ use hickory_resolver::proto::{
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 use std::{
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
@@ -303,7 +303,7 @@ async fn observe(db: &Db, name: &str, record: bool) -> Result<(), BoxError> {
         None
     };
     let table = if record {
-        RouteTable::proxy_all()
+        RouteTable::default()
     } else {
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 2)?;
         use hickory_resolver::{
@@ -326,7 +326,7 @@ async fn observe(db: &Db, name: &str, record: bool) -> Result<(), BoxError> {
             PEER.parse::<SocketAddr>()?,
             &peer.ca,
         )?;
-        RouteTable::proxy_all().with(setjoin_http_adapters::surface::SurfaceRoute {
+        RouteTable::default().with(setjoin_http_adapters::surface::SurfaceRoute {
             tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::WorkerPool>),
             discovery: Some(Arc::new(discovery)),
             exec,
@@ -340,10 +340,6 @@ async fn observe(db: &Db, name: &str, record: bool) -> Result<(), BoxError> {
     };
     let gateway = Gateway::new(
         Config {
-            upstream: oracle
-                .as_ref()
-                .map(|g| format!("http://{}", g.address).parse())
-                .transpose()?,
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
@@ -420,11 +416,8 @@ async fn observe(db: &Db, name: &str, record: bool) -> Result<(), BoxError> {
     } else {
         let expected: Value = serde_json::from_slice(&std::fs::read(path)?)?;
         golden::compare(&expected["observation"], &observation)?;
-        if !metrics
-            .lines()
-            .any(|l| l == "setjoin_gateway_proxied_to_go_total 0")
-        {
-            return Err(format!("discovery forwarded: {metrics}").into());
+        if !setjoin_conformance::active_metrics(&metrics) {
+            return Err(format!("invalid host metrics {metrics}").into());
         }
         println!("GOLDEN-REPLAY: GET /api/discover :: {name}");
     }

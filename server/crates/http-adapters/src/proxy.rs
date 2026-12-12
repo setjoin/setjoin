@@ -39,7 +39,7 @@ pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(120);
 /// Handle to the configured upstream. Clones share the connection pool.
 #[derive(Clone)]
 pub struct Upstream {
-    base: Option<Uri>,
+    base: Uri,
     client: Client<HttpConnector, Body>,
     header_timeout: Duration,
 }
@@ -48,10 +48,10 @@ impl Upstream {
     /// `base` must be an absolute `http://host:port` URI with no path.
     pub fn new(base: Uri) -> Result<Self, String> {
         Self::validate_base(&base)?;
-        Ok(Self::with_base(Some(base)))
+        Ok(Self::with_base(base))
     }
 
-    pub fn validate_base(base: &Uri) -> Result<(), String> {
+    fn validate_base(base: &Uri) -> Result<(), String> {
         if base.scheme_str() != Some("http") || base.authority().is_none() {
             return Err(format!("upstream must be http://host:port, got {base}"));
         }
@@ -63,13 +63,7 @@ impl Upstream {
         Ok(())
     }
 
-    /// An offline recording has no destination and returns 502 on forwarding.
-    #[cfg(any(test, feature = "recorded-routes"))]
-    pub fn disabled() -> Self {
-        Self::with_base(None)
-    }
-
-    fn with_base(base: Option<Uri>) -> Self {
+    fn with_base(base: Uri) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(Some(Duration::from_secs(10)));
         connector.set_nodelay(true);
@@ -93,9 +87,7 @@ impl Upstream {
     /// Forwards `req` to the configured upstream and returns its response (502 if
     /// unreachable). Never partially answers a request itself.
     pub async fn forward(&self, mut req: Request<Body>, id: &ClientIdentity) -> Response<Body> {
-        let Some(base) = &self.base else {
-            return status(StatusCode::BAD_GATEWAY, "bad gateway\n");
-        };
+        let base = &self.base;
         let upgrade = upgrade_protocol(req.headers());
         let client_upgrade = upgrade.as_ref().map(|_| hyper::upgrade::on(&mut req));
 

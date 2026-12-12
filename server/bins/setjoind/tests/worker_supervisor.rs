@@ -20,8 +20,9 @@ use std::time::{Duration, Instant};
 
 use jiff::{SignedDuration, Timestamp};
 use setjoin_conformance::harness::Db;
-use setjoin_worker_adapters::admin_job_workers::{BulkRoleJobs, EapJobs};
 use setjoin_http_adapters::blob_retention::{self, WormArmPayload, WORK_KIND_WORM_ARM};
+use setjoin_pg::WorkerPool;
+use setjoin_worker_adapters::admin_job_workers::{BulkRoleJobs, EapJobs};
 use setjoin_worker_adapters::recovery_worker::{ObjectRetentionInfo, ObjectStore, RetentionError};
 use setjoin_worker_adapters::supervisor::legacy::{
     enqueue_bulk_role_apply, enqueue_eap_apply, LegacyJobDrainConsumer,
@@ -31,7 +32,6 @@ use setjoin_worker_adapters::supervisor::schedule::{
 };
 use setjoin_worker_adapters::supervisor::worm::WormArmConsumer;
 use setjoin_worker_adapters::supervisor::{SupervisorConfig, WorkerSupervisor};
-use setjoin_pg::WorkerPool;
 use setjoin_workqueue::{ClaimSpec, ScheduleCredential, ScheduleSpec, WorkQueue, WorkRequest};
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -1992,7 +1992,8 @@ async fn gateway_ignores_schedule_leases_off_and_uses_schedule_runner(
         )
         .await?;
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_setjoind"))
+        .arg("--subsystems=workers")
         .env_clear()
         .env("GATEWAY_LISTEN", "127.0.0.1:0")
         .env("DB_DSN", db.app_dsn())

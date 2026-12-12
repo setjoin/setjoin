@@ -8,8 +8,8 @@ use http_body_util::BodyExt;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 /// A CPU-starved shared host can exceed the adapter's default 1 s pool wait / 2 s
 /// statement deadline, which forwards the request to Go and masquerades as a parity
 /// failure (#421, as #368). Only the deadlines are widened; every assertion is unchanged.
@@ -1240,10 +1240,11 @@ async fn run(route: &str, case: &str, mutant: bool) -> Result<(), BoxError> {
         let mut adapter={ let __tx_app = patient_exec(&command_dsn,if case.starts_with("commit-"){1}else{2})?; let __tx_worker = common::patient_worker(&worker_dsn,2)?; setjoin_http_adapters::drive::core::CoreRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker: __tx_worker,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into(),store:Some(std::sync::Arc::new(setjoin_worker_adapters::recovery_worker::S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?))} };
         let forwarded=std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
         let fallback=if case=="missing-store-state"{adapter.store=None;let observed=forwarded.clone();Some(common::fake_upstream(move|mut r|{let observed=observed.clone();async move{let method=r.method().to_string();let uri=r.uri().to_string();let body=r.body_mut().collect().await.unwrap().to_bytes();observed.lock().unwrap().push(json!({"method":method,"uri":uri,"body":String::from_utf8_lossy(&body)}));Response::builder().status(502).body(common::full("{\"forwarded\":true}")).unwrap()}}).await)}else{None};
-        let table=if recording {RouteTable::proxy_all()}else{RouteTable::proxy_all().with(StatusMutant {inner:adapter,enabled:mutant})};
-        let config=Config{upstream:fallback.map(|a|format!("http://{a}").parse()).transpose()?.or(oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?),trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None};
+        let table=if recording {RouteTable::default()}else{RouteTable::default().with(StatusMutant {inner:adapter,enabled:mutant})};
+        let config=Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None};
         let gateway=Gateway::new(config,table)?;
-        let gateway=if recording{gateway}else{let mut inventory:Value=serde_json::from_str(setjoind::inventory::BUNDLED)?;for row in inventory["routes"].as_array_mut().unwrap(){if row["family"]=="F14"&&row["slice"]=="sub-router-a"{row["state"]="ON".into();row["upstream"]="local-rust".into();}}gateway.with_inventory(&inventory.to_string())?};
+        let gateway = crate::common::with_auth_probe(gateway, fallback);
+        assert!(!recording, "Drive fixtures use only native routes");
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;
         let task=tokio::spawn(gateway.serve(listener));
         let (method,mut path,mut body)=match route {"list_spaces"=>("GET","/api/drive/spaces".to_owned(),String::new()),"create_space"=>("POST","/api/drive/spaces".to_owned(),json!({"name":"Created project"}).to_string()),"patch_space"=>("PATCH",format!("/api/drive/spaces/{space}"),json!({"classification":"secure"}).to_string()),"list_members"=>("GET",format!("/api/drive/spaces/{space}/members"),String::new()),"grant_member"=>("POST",format!("/api/drive/spaces/{space}/members"),json!({"userId":b.user,"role":"viewer"}).to_string()),"revoke_member"=>("DELETE",format!("/api/drive/spaces/{space}/members/{}",b.user),String::new()),"tree"=>("GET",format!("/api/drive/spaces/{space}/tree"),String::new()),"nodes_meta"=>("GET",format!("/api/drive/nodes?ids={node}"),String::new()),"changes"=>("GET",format!("/api/drive/changes?space={space}&since=0"),String::new()),"access_invalidations"=>("GET",format!("/api/drive/access-invalidations?space={space}"),String::new()),"visibility_snapshot"=>("GET",format!("/api/drive/visibility-snapshot?space={space}"),String::new()),"create_node"=>("POST","/api/drive/nodes".into(),json!({"spaceId":space,"kind":"file","name":"Created file.txt","contentType":"text/plain"}).to_string()),"patch_node"=>("PATCH",format!("/api/drive/nodes/{node}"),json!({"newName":"Renamed docs","newParentId":destination}).to_string()),"trash_node"=>("POST",format!("/api/drive/nodes/{node}/trash"),String::new()),"restore_node"=>("POST",format!("/api/drive/nodes/{node}/restore"),String::new()),"destroy_node"=>("DELETE",format!("/api/drive/nodes/{node}"),String::new()),"head_chunk"=>("HEAD",format!("/api/drive/chunks/{chunk_sha}?space={space}"),String::new()),"put_chunk"=>("PUT",format!("/api/drive/chunks/{chunk_sha}?space={space}"),String::from_utf8(CHUNK.to_vec())?),"preview"=>("GET",format!("/api/drive/versions/{version}/preview"),String::new()),_=>unreachable!()};
@@ -1322,7 +1323,7 @@ async fn run(route: &str, case: &str, mutant: bool) -> Result<(), BoxError> {
         let mut response=send_request().await;
         let first=if case=="repeat-state"{let status=response.status().as_u16();let hs=headers(response.headers());let bytes=common::body_bytes(response).await;let body=response_body(&bytes,&hs)?;let effects=snapshot(&c,a.user,b.user,true).await?;let notify=notifications.drain(&c).await?.iter().map(|s|serde_json::from_str::<Value>(s)).collect::<Result<Vec<_>,_>>()?;let first=json!({"response":{"status":status,"headers":hs,"body":body},"audit":effects["audit"],"effects":effects,"notify":notify,"io":io.lock().unwrap().clone()});response=send_request().await;Some(first)}else{None};
         let status=response.status().as_u16();let headers=headers(response.headers());let bytes=common::body_bytes(response).await;
-        if !recording{let metrics=common::send(address,Request::builder().uri("/_gateway/metrics").body(common::full(""))?).await;let metrics=String::from_utf8(common::body_bytes(metrics).await.to_vec())?;if !metrics.contains("setjoin_gateway_proxied_to_go_total 0\n")||!metrics.contains("setjoin_gateway_proxied_to_go_by_family_total{family=\"F14\"} 0\n"){return Err(format!("native proxy counters: {metrics}").into())}}
+        if !recording{let metrics=common::send(address,Request::builder().uri("/_gateway/metrics").body(common::full(""))?).await;let metrics=String::from_utf8(common::body_bytes(metrics).await.to_vec())?;if !setjoin_conformance::active_metrics(&metrics){return Err(format!("invalid host metrics {metrics}").into())}}
         task.abort();let _=task.await;
         if case=="success"&&status!=if matches!(route,"create_space"|"create_node"|"put_chunk"){201}else if matches!(route,"patch_space"|"revoke_member"|"patch_node"|"trash_node"|"restore_node"|"destroy_node"){204}else{200} {return Err(format!("{route}/{case}: HTTP {status}: {}",String::from_utf8_lossy(&bytes)).into());}
         let mut body:Value=if bytes.is_empty(){Value::Null}else if headers["content-type"]=="application/pdf"{use base64::Engine;json!({"base64":base64::engine::general_purpose::STANDARD.encode(&bytes)})}else{serde_json::from_slice(&bytes)?};
@@ -1995,23 +1996,15 @@ async fn drive_core_bounded_paging_http_routes() -> Result<(), BoxError> {
             issuer: "mailserver".into(),
             store: None,
         };
-        let mut inventory: Value = serde_json::from_str(setjoind::inventory::BUNDLED)?;
-        for row in inventory["routes"].as_array_mut().unwrap() {
-            if row["family"] == "F14" && row["slice"] == "sub-router-a" {
-                row["state"] = "ON".into();
-                row["upstream"] = "local-rust".into();
-            }
-        }
+
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(adapter),
-        )?
-        .with_inventory(&inventory.to_string())?;
+            RouteTable::default().with(adapter),
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let srv = tokio::spawn(gateway.serve(listener));

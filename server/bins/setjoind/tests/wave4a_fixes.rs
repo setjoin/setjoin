@@ -6,12 +6,18 @@
 use crate::common::{self, BoxError};
 use hyper::Request;
 use serde_json::{json, Value};
+use setjoin_admin_adapters::{
+    migration::{MigrationRoute, Runner},
+    migration_runner::{Config as RunnerConfig, Dialer, Orchestrator},
+};
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_http_adapters::{calendar::{CalendarRoute, SubscriptionKick}, TrustedProxies};
-use setjoin_admin_adapters::{migration::{MigrationRoute, Runner}, migration_runner::{Config as RunnerConfig, Dialer, Orchestrator}};
+use setjoin_http_adapters::{
+    calendar::{CalendarRoute, SubscriptionKick},
+    TrustedProxies,
+};
+use setjoin_pg::AppPool;
 use setjoin_worker_adapters::recovery_worker::S3Store;
 use setjoind::{Config, Gateway, RouteTable};
-use setjoin_pg::AppPool;
 use std::sync::Arc;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -136,12 +142,11 @@ async fn booking_omitted_answers_stores_empty_object() -> Result<(), BoxError> {
         };
         let gw = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(route),
+            RouteTable::default().with(route),
         )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
@@ -320,12 +325,11 @@ async fn migration_delete_stops_running_job_and_imap_source_decrypts() -> Result
         };
         let gw = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(route),
+            RouteTable::default().with(route),
         )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;

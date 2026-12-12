@@ -192,8 +192,8 @@ this foundation. `crates/http-adapters::forwarded` re-exports it, preserving its
 rightmost-hop semantics/tests. setjoin-auth uses the same parser, with Go's
 TRUSTED_PROXY_IP exact socket-peer trust for auth-event/sign-in IPs; request
 headers cannot supply a peer. Its cookie forwarding trust remains Go's separate
-AUTH_TRUST_PROXY / AUTH_TRUSTED_PROXY_CIDRS + loopback rule. Deferred requests
-replace X-Forwarded-For with the resolved address before the additional Go hop.
+AUTH_TRUST_PROXY / AUTH_TRUSTED_PROXY_CIDRS and the loopback rule. Delegated
+requests replace X-Forwarded-For with the resolved address.
 
 ## Authserver first-party verification (#333)
 
@@ -263,8 +263,7 @@ publishes atomically. A dedicated `DB_DIRECT_DSN` listener subscribes before eac
 refresh and refreshes after reconnect to repair missed changes. Socket loss
 retains the last snapshot as Go does; a failed query removes password and
 Kerberos authority. The gateway starts this process-local task by default with
-request/direct DSNs, joins it on shutdown, and keeps Go's copy running until Go
-deletion. No DB writes, singleton or GO_WORKERS_OFF handover applies. Native
+request and direct DSNs and joins it on shutdown. This cache is process-local. Native
 DAV and Drive routes consume the cache (`#355a` Basic app-passwords, `#355b`
 Kerberos/SPNEGO via `kerberos::GssapiVerifier` dynamic `libgssapi` MIT krb5 FFI,
 `gss_acquire_cred_from` with `FILE:` keytab store, `desired_mechs = {SPNEGO, KRB5}`,

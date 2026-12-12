@@ -6,11 +6,14 @@ use hyper::{Method, Request, Response};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_http_adapters::{blobs::{BlobCommands, BlobRoute}, TrustedProxies};
-use setjoin_worker_adapters::{recovery_worker::S3Store, supervisor::worm::WormArmConsumer};
-use setjoind::{Config, Gateway, RouteTable};
+use setjoin_http_adapters::{
+    blobs::{BlobCommands, BlobRoute},
+    TrustedProxies,
+};
 use setjoin_pg::WorkerPool;
+use setjoin_worker_adapters::{recovery_worker::S3Store, supervisor::worm::WormArmConsumer};
 use setjoin_workqueue::WorkQueue;
+use setjoind::{Config, Gateway, RouteTable};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -165,14 +168,14 @@ async fn run_case(skip_ticks: bool) -> Result<(), common::BoxError> {
             let put:Value=serde_json::from_slice(&std::fs::read(&output)?)?;std::fs::remove_file(output)?;put
         }else{
             let route=BlobRoute(Arc::new({ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?; BlobCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker_exec: __tx_worker,keys:common::recovery_keys(),issuer:"mailserver".into(),store:store.clone()} }));
-            let gateway=Gateway::new(Config{upstream:None,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(route))?;
+            let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::default().with(route))?;
             let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let task=tokio::spawn(gateway.serve(listener));
             let response=common::send(address,Request::put(format!("/api/blobs/{hash}")).header("host","mail.test").header("origin","http://mail.test").header("content-type","text/plain").header("authorization",format!("Bearer {}",common::recovery_token(account.user))).body(common::full(PAYLOAD))?).await;
             let status=response.status().as_u16();let body=String::from_utf8(common::body_bytes(response).await.to_vec())?;
             let metrics=common::send(address,Request::get("/_gateway/metrics").body(common::full(""))?).await;
             let metrics=String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
             task.abort();let _=task.await;
-            if !metrics.lines().any(|v|v=="setjoin_gateway_proxied_to_go_total 0"){return Err(format!("WORM PUT forwarded: {metrics}").into());}
+            if !setjoin_conformance::active_metrics(&metrics){return Err(format!("invalid host metrics {metrics}").into());}
             if !skip_ticks{for _ in 0..4{let _ = worm_consumer.drain_once(&work_queue, "worm-recorded", Some(std::time::Duration::ZERO)).await?;}}
             json!({"status":status,"body":body})
         };

@@ -11,8 +11,8 @@ use http_body_util::BodyExt;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 use std::{collections::BTreeMap, time::Duration};
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -143,7 +143,7 @@ async fn run_inner(case: &str, mutant: bool) -> Result<(), BoxError> {
         let go_env=if case.starts_with("prod-"){vec![("HTTP_MODE","proxy".to_owned())]}else{vec![]};
         let oracle = common::go_oracle::start_named_with_env(&db,unused,"gofree-jmap5",&go_env).await?;
         let recording = oracle.is_some();
-        let routes = if recording { RouteTable::proxy_all() } else {
+        let routes = if recording { RouteTable::default() } else {
             let denylist = common::loaded_denylist(&db).await?;
             let commands = std::sync::Arc::new({ let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn),4)?; setjoin_http_adapters::jmap::JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>), services: None,
                 exec: __tx_app, worker:None,
@@ -158,16 +158,14 @@ async fn run_inner(case: &str, mutant: bool) -> Result<(), BoxError> {
             if case=="write-deadline" {
                 sse=sse.with_stream_write_deadline(Some(Duration::from_secs(120)));
             }
-            let table=if mutant{RouteTable::proxy_all().with(StatusMutant(std::sync::Arc::new(sse)))}else{RouteTable::proxy_all().with(sse)};
+            let table=if mutant{RouteTable::default().with(StatusMutant(std::sync::Arc::new(sse)))}else{RouteTable::default().with(sse)};
             table.with(ws).with(presence)
         };
-        let inventory:Value=serde_json::from_str(include_str!("../route-inventory.json"))?;
-        if !recording && !inventory["routes"].as_array().unwrap().iter().any(|r|r["path"]=="/jmap/eventsource"&&r["state"]=="ON"&&r["upstream"]=="local-rust"){return Err("bundled SSE route is not ON".into())}
+        crate::common::assert_native_route(18, "GET", "/jmap/eventsource");
         let gateway = Gateway::new(Config {
-            upstream: oracle.as_ref().map(|o| format!("http://{}",o.address).parse().unwrap()),
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: Duration::from_secs(30), edge_limit: None,
-        }, routes)?.with_inventory(&inventory.to_string())?;
+        }, routes)?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
@@ -306,7 +304,7 @@ async fn run_inner(case: &str, mutant: bool) -> Result<(), BoxError> {
             if !recording {
                 let response=common::send(address,Request::builder().uri(format!("http://{address}/_gateway/metrics")).body(common::full(""))?).await;
                 let metrics=String::from_utf8(common::body_bytes(response).await.to_vec())?;
-                if !metrics.contains("setjoin_gateway_proxied_to_go_total 0\n"){return Err(format!("native SSE used Go: {metrics}").into())}
+                if !setjoin_conformance::active_metrics(&metrics){return Err(format!("invalid host metrics {metrics}").into())}
             }
             let mut observation=json!({"request":{"method":"GET","path":"/jmap/eventsource"},"response":{"status":status,"headers":headers,"body":body},"effects":{},"audit":[],"notify":[]});
             if !terminal.is_null(){observation["response"]["closed"]=terminal;}
@@ -512,20 +510,19 @@ async fn sse_idle_without_ping_receives_keepalive_and_closes_on_revocation() -> 
                 denylist: Some(denylist),
             }
         });
-        let ws = setjoin_http_adapters::jmap::push::WebSocketRoute::new(commands, db.direct.clone());
+        let ws =
+            setjoin_http_adapters::jmap::push::WebSocketRoute::new(commands, db.direct.clone());
         let sse = setjoin_http_adapters::jmap::sse::EventSourceRoute::new(&ws)
             .with_keepalive_interval(Some(Duration::from_millis(50)));
-        let inventory: Value = serde_json::from_str(include_str!("../route-inventory.json"))?;
+        crate::common::assert_native_route(18, "GET", "/jmap/eventsource");
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: Duration::from_secs(30),
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(sse),
-        )?
-        .with_inventory(&inventory.to_string())?;
+            RouteTable::default().with(sse),
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
@@ -625,17 +622,15 @@ async fn sse_idle_keepalive_survives_past_120s_and_revalidates_within_jitter_bou
         // Production defaults: 30s server keepalive, per-write 120s timeout (NO whole-stream
         // 120s cutoff), and jittered [240s, 360s] periodic re-validation (#390).
         let sse = setjoin_http_adapters::jmap::sse::EventSourceRoute::new(&ws);
-        let inventory: Value = serde_json::from_str(include_str!("../route-inventory.json"))?;
+        crate::common::assert_native_route(18, "GET", "/jmap/eventsource");
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: Duration::from_secs(30),
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(sse),
-        )?
-        .with_inventory(&inventory.to_string())?;
+            RouteTable::default().with(sse),
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
@@ -801,16 +796,16 @@ async fn sse_huge_ping_does_not_overflow_or_abort_and_delivers_controls() -> Res
                 denylist: Some(denylist),
             }
         });
-        let ws = setjoin_http_adapters::jmap::push::WebSocketRoute::new(commands, db.direct.clone());
+        let ws =
+            setjoin_http_adapters::jmap::push::WebSocketRoute::new(commands, db.direct.clone());
         let sse = setjoin_http_adapters::jmap::sse::EventSourceRoute::new(&ws);
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: Duration::from_secs(30),
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(sse),
+            RouteTable::default().with(sse),
         )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;

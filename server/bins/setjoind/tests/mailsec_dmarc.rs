@@ -61,10 +61,10 @@ case!(auth_log_status_mutant, "auth-log", "success-status-mutant");
 async fn live_counts_todays_active_record_dmarc_result_window() -> Result<(), common::BoxError> {
     use hyper::Request;
     use serde_json::{json, Value};
-    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_admin_adapters::mail_security::MailSecurityRoute;
-    use setjoind::{Config, Gateway, RouteTable};
+    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_http_adapters::TrustedProxies;
+    use setjoind::{Config, Gateway, RouteTable};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -129,12 +129,11 @@ async fn live_counts_todays_active_record_dmarc_result_window() -> Result<(), co
         );
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: Duration::from_secs(30),
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(route),
+            RouteTable::default().with(route),
         )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;

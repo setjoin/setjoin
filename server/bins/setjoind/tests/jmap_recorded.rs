@@ -699,16 +699,14 @@ async fn execute_case(
     }));
     let routes = if recording.is_some() {
         // Recording: every request goes to frozen Go, none is served by Rust.
-        RouteTable::proxy_all()
+        RouteTable::default()
     } else if matches!(mutation, Mutation::WrongStatus) {
-        RouteTable::proxy_all().with(WrongStatus(route_handler))
+        RouteTable::default().with(WrongStatus(route_handler))
     } else {
-        RouteTable::proxy_all().with(route_handler)
+        RouteTable::default().with(route_handler)
     };
-    let upstream = recording.as_deref().map(str::parse).transpose()?;
     let gateway = Gateway::new(
         Config {
-            upstream,
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,

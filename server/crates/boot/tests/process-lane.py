@@ -62,6 +62,15 @@ def resolve_targets(labels, targets):
     return resolved
 
 
+def host_artifact(item):
+    target = item.get("target", {})
+    if (item.get("reason") == "compiler-artifact" and item.get("executable")
+            and target.get("kind") == ["bin"] and target.get("name") == "setjoind"
+            and item.get("profile", {}).get("test") is False):
+        return Path(item["executable"])
+    return None
+
+
 def test_cases(binary, env):
     listing = subprocess.check_output(
         [str(binary), "--list", "--format", "terse"], cwd=ROOT, env=env, text=True,
@@ -110,6 +119,7 @@ def main():
         command += ["--test", target]
     command += ["--no-run", "--message-format=json"]
     artifacts = {}
+    hosts = set()
     with (args.output / "build.log").open("w") as log:
         proc = subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=log, text=True)
         for line in proc.stdout:
@@ -118,9 +128,14 @@ def main():
                 item = json.loads(line)
             except ValueError:
                 continue
+            if host := host_artifact(item):
+                hosts.add(host)
             if item.get("reason") == "compiler-artifact" and item.get("executable") and item.get("profile", {}).get("test"):
                 artifacts[item["target"]["name"]] = Path(item["executable"])
         assert proc.wait() == 0, f"build failed: {args.output / 'build.log'}"
+    if len(hosts) != 1:
+        raise ValueError(f"expected one normal setjoind executable, got {hosts}")
+    host_digest = digest(hosts.pop())
     data = runtime_digest()
     toolchain = subprocess.check_output(["rustc", "--version"], text=True).strip()
     binaries = set(resolved.values())
@@ -135,7 +150,11 @@ def main():
         binary = artifacts[owner]
         selected = select_cases(target, owner, listings[owner])
         test_args = ["--test-threads=1", "--nocapture", "--exact", *selected]
-        inputs = {"target": owner, "executable_sha256": digests[owner], "runtime_data_sha256": data, "database": coords, "toolchain": toolchain, "test_args": test_args, "runner_sha256": runner}
+        inputs = {
+            "target": owner, "executable_sha256": digests[owner], "host_sha256": host_digest,
+            "runtime_data_sha256": data, "database": coords, "toolchain": toolchain,
+            "test_args": test_args, "runner_sha256": runner,
+        }
         # JSON roundtrip makes tuples/lists identical when checking prior receipts.
         inputs = json.loads(json.dumps(inputs))
         prior = receipts.get(target, {})

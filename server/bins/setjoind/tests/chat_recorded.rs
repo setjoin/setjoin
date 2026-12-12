@@ -5,8 +5,8 @@ use http_body_util::BodyExt;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 
 /// Per-file serial guard (#362). Every case snapshots the global
 /// `admin_audit_log` window (`id > max(id)` before the request) and its
@@ -390,39 +390,39 @@ async fn classification_commit_knobs_before() -> Result<(), BoxError> {
 }
 
 #[tokio::test]
-async fn hold_kill_switch() -> Result<(), BoxError> {
+async fn hold_stays_local_with_remote_auth() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    run("hold", "kill-switch", false).await
+    run("hold", "remote-auth", false).await
 }
 
 #[tokio::test]
-async fn retention_kill_switch() -> Result<(), BoxError> {
+async fn retention_stays_local_with_remote_auth() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    run("retention", "kill-switch", false).await
+    run("retention", "remote-auth", false).await
 }
 
 #[tokio::test]
-async fn classification_kill_switch() -> Result<(), BoxError> {
+async fn classification_stays_local_with_remote_auth() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    run("classification", "kill-switch", false).await
+    run("classification", "remote-auth", false).await
 }
 
 #[tokio::test]
-async fn list_kill_switch() -> Result<(), BoxError> {
+async fn list_stays_local_with_remote_auth() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    run("list", "kill-switch", false).await
+    run("list", "remote-auth", false).await
 }
 
 #[tokio::test]
-async fn audit_kill_switch() -> Result<(), BoxError> {
+async fn audit_stays_local_with_remote_auth() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    run("audit", "kill-switch", false).await
+    run("audit", "remote-auth", false).await
 }
 
 #[tokio::test]
-async fn verify_kill_switch() -> Result<(), BoxError> {
+async fn verify_stays_local_with_remote_auth() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    run("verify", "kill-switch", false).await
+    run("verify", "remote-auth", false).await
 }
 
 #[tokio::test]
@@ -501,8 +501,7 @@ async fn hold_encoded_id() -> Result<(), BoxError> {
 }
 
 #[tokio::test]
-async fn inventory_kill_switches_preserve_all_six_requests_and_f12_counters() -> Result<(), BoxError>
-{
+async fn invalid_auth_base_is_rejected_for_all_six_routes() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     for route in [
         "hold",
@@ -512,7 +511,7 @@ async fn inventory_kill_switches_preserve_all_six_requests_and_f12_counters() ->
         "audit",
         "verify",
     ] {
-        run(route, "inventory-kill-switch", false).await?;
+        run(route, "invalid-auth-base", false).await?;
     }
     Ok(())
 }
@@ -742,11 +741,11 @@ async fn run_inner(
             owner.batch_execute(&format!("BEGIN; CREATE SCHEMA {schema}; GRANT USAGE ON SCHEMA {schema} TO PUBLIC; {ddl} COMMIT;")).await?;
             worker_dsn=format!("{}?options=-csearch_path%3D{schema}%2Cpublic",db.dsn);mutant_schema=Some(schema);
         }
-        let rollback=matches!(case,"kill-switch"|"inventory-kill-switch");
+        let probing=matches!(case,"remote-auth"|"invalid-auth-base");
         let go_hits=std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed_hits=go_hits.clone();
         let endpoint=common::fake_upstream(move |request|{let observed_hits=observed_hits.clone();async move {
-            if !rollback{return Response::new(common::full("unused"))}
+            if !probing{return Response::new(common::full("unused"))}
             observed_hits.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
             let method=request.method().to_string();let uri=request.uri().to_string();let body=request.into_body().collect().await.unwrap().to_bytes();
             Response::builder().status(418).header("x-gofree-chat1-go","yes").body(common::full(json!({"method":method,"uri":uri,"body":String::from_utf8_lossy(&body)}).to_string())).unwrap()
@@ -756,23 +755,19 @@ async fn run_inner(
         let recording=oracle.is_some();
         let mut listener=db.listen(&format!("chat:{}",foreign.user)).await?;
         let before:i64=owner.query_one("SELECT coalesce(max(id),0) FROM admin_audit_log",&[]).await?.get(0);
-        let gateway=Gateway::new(Config{upstream:if rollback{Some(format!("http://{endpoint}").parse()?)}else{oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?},trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},if recording {RouteTable::proxy_all()}else{
+        let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},if recording {RouteTable::default()}else{
             let adapter={ let __tx_app = loaded_host_exec(&app_dsn)?.with_audit_keys("22".repeat(32),String::new()); let __tx_worker = loaded_host_worker(&worker_dsn)?.with_audit_keys("22".repeat(32),String::new()); setjoin_http_adapters::chat::ChatRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker: __tx_worker,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into()} };
-            if mutant{RouteTable::proxy_all().with(ChangedStatus(adapter))}else{RouteTable::proxy_all().with(adapter)}
-        })?.with_enabled(case!="kill-switch");
-        if case=="inventory-kill-switch" {
-            let mut inventory:Value=serde_json::from_str(include_str!("../route-inventory.json"))?;
-            for r in inventory["routes"].as_array_mut().unwrap() {
-                if r["family"]=="F12" && r["slice"]=="golden-routes" {r["state"]="OFF".into();r["upstream"]="go-mail".into();}
-            }
-            if gateway.with_inventory(&inventory.to_string()).is_ok() {
-                return Err("OFF/go-mail F12 golden-routes inventory should have been rejected".into());
-            }
-            if go_hits.load(std::sync::atomic::Ordering::SeqCst)!=0 {return Err("rejected inventory reached Go".into());}
+            if mutant{RouteTable::default().with(ChangedStatus(adapter))}else{RouteTable::default().with(adapter)}
+        })?;
+        if case=="invalid-auth-base" {
+            crate::common::assert_admin_routes(12, &["/admin/chat-channels"], 6);
+            assert!(gateway.with_rust_auth_upstream(format!("http://{endpoint}/admin").parse()?).is_err());
+            if go_hits.load(std::sync::atomic::Ordering::SeqCst)!=0 {return Err("rejected auth base reached Go".into());}
             let audits:i64=owner.query_one("SELECT count(*) FROM admin_audit_log WHERE id>$1",&[&before]).await?.get(0);
-            if audits!=0{return Err("rejected inventory ran native auditing".into());}
+            if audits!=0{return Err("rejected auth base ran native auditing".into());}
             return Ok(());
         }
+        let gateway = gateway.with_rust_auth_upstream(format!("http://{endpoint}").parse()?)?;
         let listen=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address=listen.local_addr()?;
         let server=tokio::spawn(gateway.serve(listen));
@@ -796,12 +791,12 @@ async fn run_inner(
         if !recording {
             let response=common::send(address,Request::builder().uri("/_gateway/metrics").body(common::full(""))?).await;
             let metrics=String::from_utf8(common::body_bytes(response).await.to_vec())?;
-            if !metrics.lines().any(|l|l=="setjoin_gateway_proxied_to_go_total 0")||!metrics.lines().any(|l|l=="setjoin_gateway_proxied_to_go_by_family_total{family=\"F12\"} 0"){return Err(format!("native Chat forwarded to Go: {metrics}").into());}
+            if !setjoin_conformance::active_metrics(&metrics){return Err(format!("invalid host metrics {metrics}").into());}
         }
         server.abort(); let _=server.await;
-        if case=="kill-switch" {
+        if case=="remote-auth" {
             if status==418||headers.contains_key("x-gofree-chat1-go")||status!=expected_status(route,"success")||go_hits.load(std::sync::atomic::Ordering::SeqCst)!=0{
-                return Err(format!("legacy with_enabled(false) did not stay native on {route}: status={status} body={}",String::from_utf8_lossy(&bytes)).into());
+                return Err(format!("configured remote auth did not stay native on {route}: status={status} body={}",String::from_utf8_lossy(&bytes)).into());
             }
             return Ok(());
         }
@@ -1079,7 +1074,9 @@ fn normalize_csv(body: &mut Value, channel: i64, user: i64) -> Result<(), BoxErr
 struct ChangedStatus<K: setjoin_authz::token::KeySource + 'static>(
     setjoin_http_adapters::chat::ChatRoute<K>,
 );
-impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept for ChangedStatus<K> {
+impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept
+    for ChangedStatus<K>
+{
     fn matches(&self, r: &hyper::Request<setjoin_http_adapters::Body>) -> bool {
         setjoin_http_adapters::Intercept::matches(&self.0, r)
     }

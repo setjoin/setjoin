@@ -58,14 +58,12 @@ async fn schema_mismatch_behind_and_ahead_refuses_before_bind() {
             let http_addr = common::free_addr();
             let scoped_app_dsn = dsn_with_search_path(&app_dsn, schema);
             let scoped_worker_dsn = dsn_with_search_path(&worker_dsn, schema);
-            let scoped_owner_dsn = dsn_with_search_path(&owner_dsn, schema);
 
             let mut cmd = Command::new(common::setjoind_bin());
             cmd.env_clear()
                 .arg("--subsystems=all")
                 .env("DB_DSN", &scoped_app_dsn)
                 .env("DB_WORKER_DSN", &scoped_worker_dsn)
-                .env("DB_OWNER_DSN", &scoped_owner_dsn)
                 .env("DB_DIRECT_DSN", &scoped_app_dsn)
                 .env("CONFIG_PATH", &cfg_path)
                 .env("NOTIFY_SOCKET", &notify_path)

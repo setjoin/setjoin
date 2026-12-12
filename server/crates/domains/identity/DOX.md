@@ -330,7 +330,7 @@ calls `rust_identity_recovery_budget` under the shared account row lock: begin
 and verify share thirty attempts per fixed fifteen-minute window. Refusal does
 not extend the window; only its first occurrence writes the independent audit.
 The request pool never acquires worker-only accessor privileges. These are
-request effects, with no new background worker or GO_WORKERS_OFF entry.
+request effects and require no new background worker.
 
 `recovery::ResetProof` is constructed only after committed factor acceptance;
 its claims retain the request's credential email and the existing five-minute

@@ -50,7 +50,7 @@ pub enum EnforcementMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PostureContext {
-    /// Tenant-facing runtime (`setjoin-server` / `setjoin-auth` `DB_DSN`).
+    /// Tenant-facing runtime (setjoind `DB_DSN`).
     RuntimeApp,
     /// Operator / updater connection (`DB_OWNER_DSN` / `DB_DIRECT_OWNER_DSN`).
     OperatorOwner,

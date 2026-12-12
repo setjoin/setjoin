@@ -1,9 +1,8 @@
 //! Native HTTPS policy client: real TLS peer, status, compression and body bounds.
-use crate::common;
 use crate::common::boot::Child;
 use crate::common::boot::CommandBootExt;
-use setjoin_worker_adapters::smtp_outbound::HttpPolicyFetch;
 use setjoin_smtp::outbound::PolicyFetch;
+use setjoin_worker_adapters::smtp_outbound::HttpPolicyFetch;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -143,16 +142,16 @@ async fn production_worker_rejects_a_missing_authoritative_feature_registry() {
         .unwrap();
     let result = std::panic::AssertUnwindSafe(async {
         let mut child = Owned(
-            Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
+            Command::new(env!("CARGO_BIN_EXE_setjoind"))
+                .arg("--subsystems=workers")
                 .arg0("gofree-smtp4-missing-feature-registry")
                 .env_clear()
                 .env("GATEWAY_LISTEN", "127.0.0.1:0")
-                .env("GATEWAY_AUTH_UPSTREAM", "http://127.0.0.1:1")
+                .env("AUTHSERVER_URL", "http://127.0.0.1:1")
                 .env("RUST_WORKERS_ON", "outbound-mail")
-                .env("GO_WORKERS_OFF", "outbound-mail")
                 .env("DB_DSN", db.app_dsn())
                 .env("DB_WORKER_DSN", db.worker_dsn())
-                .env("DB_DIRECT_DSN", db.app_dsn())
+                .env("DB_DIRECT_DSN", &db.direct)
                 .env("S3_ENDPOINT", "http://127.0.0.1:1")
                 .env("S3_BUCKET", "mail")
                 .stdout(Stdio::null())
@@ -166,7 +165,7 @@ async fn production_worker_rejects_a_missing_authoritative_feature_registry() {
                 assert_eq!(
                     status.code(),
                     Some(1),
-                    "#226: setjoin-server exits non-zero on toggle init failure"
+                    "#226: setjoind exits non-zero on toggle init failure"
                 );
                 let mut stderr = String::new();
                 std::io::Read::read_to_string(child.0.stderr.as_mut().unwrap(), &mut stderr)

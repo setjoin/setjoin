@@ -1,5 +1,5 @@
 //! #357: `jwt.secret` from the `SETJOIN_CONFIG` YAML verifies link-protect tokens in the
-//! executable gateway, no click reaches Go, and the secret never appears in its logs.
+//! combined host. Requests are served locally and the secret never appears in its logs.
 //! The click names mailbox -1 (D-357e-1) and an unparsable URL, so the answer (the warn
 //! page) needs neither DNS nor an audit row.
 use crate::common;
@@ -38,29 +38,17 @@ async fn yaml_jwt_secret_verifies_clicks_natively_and_is_never_logged() -> Resul
     std::fs::write(&yaml, format!("jwt:\n  secret: {SECRET}\n"))?;
     let log_path = dir.join("gateway.log");
     let log = std::fs::File::create(&log_path)?;
-    let jwks = common::fake_upstream(|_| async {
-        hyper::Response::builder()
-            .header("content-type", "application/json")
-            .body(common::full(
-                include_bytes!("../../../tests/conformance/jmap/test-jwks.json").as_slice(),
-            ))
-            .unwrap()
-    })
-    .await;
     let address = setjoin_conformance::ports::address();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=http,auth");
     command.env_clear();
     for (key, value) in [
         ("GATEWAY_LISTEN", address.to_string()),
-        ("GATEWAY_AUTH_UPSTREAM", format!("http://{jwks}")),
+        ("JWT_SIGNING_ALG", "ES256".into()),
         ("DB_DSN", db.app_dsn().to_owned()),
         ("DB_WORKER_DSN", db.worker_dsn().to_owned()),
         ("DB_DIRECT_DSN", db.direct.clone()),
         ("DB_ENCRYPTION_KEY", "22".repeat(32)),
-        (
-            "AUTHSERVER_JWKS_URL",
-            format!("http://{jwks}/.well-known/jwks.json"),
-        ),
         ("CORE_RATE_LIMIT", "100000".into()),
         ("IMAP_ADDR", "127.0.0.1:0".into()),
         ("SMTP_SUBMISSION_ADDR", "127.0.0.1:0".into()),
@@ -116,12 +104,7 @@ async fn yaml_jwt_secret_verifies_clicks_natively_and_is_never_logged() -> Resul
     )
     .await;
     let metrics = String::from_utf8(common::body_bytes_unchecked(metrics).await.to_vec())?;
-    assert!(
-        metrics
-            .lines()
-            .any(|l| l == "setjoin_gateway_proxied_to_go_total 0"),
-        "{metrics}"
-    );
+    assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
     drop(child);
     let logged = std::fs::read_to_string(&log_path)?;
     assert!(

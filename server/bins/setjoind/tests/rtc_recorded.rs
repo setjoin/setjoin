@@ -595,7 +595,7 @@ async fn run(case: &'static str, mutant: Mutant) -> Result<(), BoxError> {
         )
         .await?;
         let routes = if oracle.is_some() {
-            RouteTable::proxy_all()
+            RouteTable::default()
         } else {
             let exec = patient(db.app.as_deref().unwrap_or(&db.dsn))?;
             let route = RtcRoute::new(
@@ -605,14 +605,10 @@ async fn run(case: &'static str, mutant: Mutant) -> Result<(), BoxError> {
                 true,
                 sfu_addr,
             );
-            RouteTable::proxy_all().with(Mutated(route, mutant))
+            RouteTable::default().with(Mutated(route, mutant))
         };
         let gateway = Gateway::new(
             Config {
-                upstream: oracle
-                    .as_ref()
-                    .map(|o| format!("http://{}", o.address).parse())
-                    .transpose()?,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,

@@ -7,11 +7,11 @@ use super::{masked, pin_load_values, record, SERIAL};
 use crate::common::{self, BoxError};
 use hyper::{Request, Response};
 use serde_json::{json, Value};
-use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_admin_adapters::platform_terms::PlatformTermsRoute;
+use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_pg::AppPool;
+use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
 
 struct Probe {
@@ -643,14 +643,7 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
                 .with_worker(setjoin_pg::WorkerPool::from_dsn_with(&db.dsn, 4, setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient }).map_err(|e| e.0)?),
             changed_status: mutant,
         };
-        let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["family"] == "F08" && r["slice"] == "terms-remaining" {
-                r["state"] = json!(if recording { "OFF" } else { "ON" });
-                r["upstream"] = json!(if recording { "go-mail" } else { "local-rust" });
-                r["oracle_commands"] = json!([""]);
-            }
-        }
+
         // A rate-limit replay needs the front door's route budgets (Go's defaults); recording
         // leaves every budget to Go.
         let edge_limit = (!recording && burst(action, label).is_some()).then(|| {
@@ -658,7 +651,7 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
                 setjoin_http_adapters::jmap::limit::Limiter::new(100_000, 60),
             )
         });
-        let table = RouteTable::proxy_all().with(adapter);
+        let table = RouteTable::default().with(adapter);
         let table = if !recording && native_mux(action) {
             table.with_catchall(setjoin_http_adapters::catchall::CatchallRoute::new())
         } else {
@@ -666,14 +659,12 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
         };
         let gateway = Gateway::new(
             Config {
-                upstream: go.as_ref().map(|g| format!("http://{}", g.address).parse()).transpose()?,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit,
             },
             table,
-        )?
-        .with_inventory(&inventory.to_string())?;
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
@@ -815,16 +806,7 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
         if !recording {
             let metrics = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
             let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            let mut zero = vec!["setjoin_gateway_proxied_to_go_by_family_total{family=\"F08\"} 0"];
-            if native_mux(action) {
-                // Nothing on these root-pinned surfaces may reach Go, in any family.
-                zero.push("setjoin_gateway_proxied_to_go_total 0");
-            }
-            for line in zero {
-                if !metrics.lines().any(|l| l == line) {
-                    return Err(format!("replay forwarded to Go ({line}): {metrics}").into());
-                }
-            }
+            assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
         }
         server.abort();
         let stem = if action.starts_with(group(action)) { format!("{action}-{label}") } else { format!("{}-{action}-{label}", group(action)) };

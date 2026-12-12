@@ -1,16 +1,13 @@
-//! Executable `/rtc` registration (#410). The signal proxy uses the configured LiveKit
-//! address, defaulting to `127.0.0.1:7880`. Without LiveKit, the root mux answers.
-//! The legacy global kill switch and inventory rollback must fail at startup.
+//! Exercise the compiled routes and fail closed on invalid listener settings.
 use crate::common;
-use crate::common::boot::Child;
 use crate::common::boot::CommandBootExt;
+use crate::common::boot::{Child, HttpStartup};
 #[path = "common/meet_fixture.rs"]
 mod meet_fixture;
 use common::BoxError;
 use futures_util::FutureExt;
 use hyper::{Request, Response};
 use meet_fixture::ledger;
-use serde_json::Value;
 use setjoin_conformance::harness::Db;
 use std::{
     process::{Command, Stdio},
@@ -26,8 +23,8 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Native,
-    Kill,
-    Rollback,
+    BadCapacity,
+    BadProxy,
     Unconfigured,
     ForeignCredential,
     ActiveGuest,
@@ -58,12 +55,12 @@ async fn executable_proxies_rtc_without_go() -> Result<(), BoxError> {
     run(Mode::Native).await
 }
 #[tokio::test]
-async fn executable_global_kill_returns_rtc_to_go() -> Result<(), BoxError> {
-    run(Mode::Kill).await
+async fn invalid_connection_capacity_refuses_startup() -> Result<(), BoxError> {
+    run(Mode::BadCapacity).await
 }
 #[tokio::test]
-async fn executable_inventory_rollback_returns_rtc_to_go() -> Result<(), BoxError> {
-    run(Mode::Rollback).await
+async fn invalid_proxy_configuration_refuses_startup() -> Result<(), BoxError> {
+    run(Mode::BadProxy).await
 }
 #[tokio::test]
 async fn executable_without_livekit_answers_the_root_mux_natively() -> Result<(), BoxError> {
@@ -103,7 +100,9 @@ async fn executable_proxies_rtc_to_configured_livekit_url_port() -> Result<(), B
             tokio::spawn(async move {
                 let svc = hyper::service::service_fn(move |req| {
                     std::future::ready(Ok::<_, std::convert::Infallible>(sfu_response(
-                        req, &seen, "custom-sfu",
+                        req,
+                        &seen,
+                        "custom-sfu",
                     )))
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
@@ -124,12 +123,12 @@ async fn executable_proxies_rtc_to_configured_livekit_url_port() -> Result<(), B
     let reserved = setjoin_conformance::ports::listener().await;
     let address = reserved.local_addr()?;
     drop(reserved);
-    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=http");
     command.arg0("gofree-meet5-gateway-custom-rtc").env_clear();
     for (key, value) in [
         ("GATEWAY_LISTEN", address.to_string()),
-        ("GATEWAY_ENABLED", "true".into()),
-        ("GATEWAY_AUTH_UPSTREAM", format!("http://{jwks}")),
+        ("AUTHSERVER_URL", format!("http://{jwks}")),
         ("DB_DSN", db.app_dsn().to_owned()),
         ("DB_WORKER_DSN", db.worker_dsn().to_owned()),
         ("DB_DIRECT_DSN", db.direct.clone()),
@@ -505,13 +504,13 @@ async fn standalone_rtc_route_enforces_guest_belt_natively() -> Result<(), BoxEr
         );
         let gateway = Gateway::new(
             Config {
-                upstream: Some(format!("http://{go}").parse()?),
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(rtc),
+            RouteTable::default().with(rtc),
         )?;
+        let gateway = crate::common::with_auth_probe(gateway, Some(go));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let _server = AbortOnDrop(tokio::spawn(gateway.serve(listener)));
@@ -571,12 +570,11 @@ async fn standalone_rtc_route_enforces_guest_belt_natively() -> Result<(), BoxEr
         .map_err(|e| e.0)?;
         let broken_gateway = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(RtcRoute::new(
+            RouteTable::default().with(RtcRoute::new(
                 broken_exec,
                 Arc::new(common::recovery_keys()),
                 "mailserver".into(),
@@ -651,7 +649,11 @@ async fn run(mode: Mode) -> Result<(), BoxError> {
     let Some(db) = Db::for_case("meet5-rtc-executable") else {
         return Ok(());
     };
-    let to_go = matches!(mode, Mode::Kill | Mode::Rollback);
+    let startup = match mode {
+        Mode::BadCapacity => HttpStartup::BadCapacity,
+        Mode::BadProxy => HttpStartup::BadProxy,
+        _ => HttpStartup::Native,
+    };
     let owner = if matches!(mode, Mode::ActiveGuest | Mode::Unconfigured) {
         Some(db.connect().await?)
     } else {
@@ -726,12 +728,13 @@ async fn run(mode: Mode) -> Result<(), BoxError> {
         std::fs::create_dir_all(&dir)?;
         let tag = format!("{}", std::process::id());
         let log = std::fs::File::create(dir.join(format!("gofree-meet5-rtc-exec-{tag}.log")))?;
-        let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=http");
         command.arg0("gofree-meet5-gateway").env_clear();
         for (key, value) in [
             ("GATEWAY_LISTEN", address.to_string()),
-            ("GATEWAY_ENABLED", (mode != Mode::Kill).to_string()),
-            ("GATEWAY_AUTH_UPSTREAM", format!("http://{jwks}")),
+
+            ("AUTHSERVER_URL", format!("http://{go}")),
             ("DB_DSN", db.app_dsn().to_owned()),
             ("DB_WORKER_DSN", db.worker_dsn().to_owned()),
             ("DB_DIRECT_DSN", db.direct.clone()),
@@ -769,27 +772,15 @@ async fn run(mode: Mode) -> Result<(), BoxError> {
                 .env("LIVEKIT_API_SECRET", "meet5-secret-meet5-secret-meet5-secret")
                 .env("LIVEKIT_URL", "ws://127.0.0.1:7880");
         }
-        if to_go {
-            command.env("GATEWAY_UPSTREAM", format!("http://{go}"));
+for path in ["/rtc", "/rtc/"] {
+            let route = setjoin_edge_contract::routes::edge_routes()
+                .find(|r| r.method == "*" && r.path == path && r.scope.gateway())
+                .expect("registered RTC path");
+            assert_eq!(route.target, setjoin_edge_contract::routes::Target::LocalRust);
+            assert_eq!(route.family, 13);
         }
-        let rollback_file = dir.join(format!("gofree-meet5-rollback-{tag}.json"));
-        if mode == Mode::Rollback {
-            let mut inventory: Value = serde_json::from_str(setjoind::inventory::BUNDLED)?;
-            let mut flipped = 0;
-            for row in inventory["routes"].as_array_mut().unwrap() {
-                if row["family"] == "F13"
-                    && row["state"] == "ON"
-                    && row["path"].as_str().is_some_and(|p| p == "/rtc" || p == "/rtc/")
-                {
-                    row["state"] = "OFF".into();
-                    row["upstream"] = "go-mail".into();
-                    flipped += 1;
-                }
-            }
-            assert_eq!(flipped, 2, "both /rtc rows are ON in the bundled inventory");
-            std::fs::write(&rollback_file, inventory.to_string())?;
-            command.env("GATEWAY_ROUTE_INVENTORY", &rollback_file);
-        }
+        let invalid = startup.configure(&mut command);
+
         if let Ok(path) = std::env::var("LLVM_PROFILE_FILE") {
             command.env("LLVM_PROFILE_FILE", path);
         }
@@ -797,35 +788,25 @@ async fn run(mode: Mode) -> Result<(), BoxError> {
         let mut child = Owned(
             command
                 .stdout(Stdio::from(log.try_clone()?))
-                .stderr(Stdio::from(log))
+                .stderr(if invalid.is_some() { Stdio::piped() } else { Stdio::from(log) })
                 .spawn_boot()?,
         );
         ledger(&format!("Started gofree-meet5-gateway PID {}", child.0.id()))?;
-        if to_go {
-            let mut exited = None;
-            for _ in 0..500 {
-                if let Some(status) = child.0.try_wait()? {
-                    exited = Some(status);
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        if let Some(diagnostic) = invalid {
+            child.0.expect_refusal(diagnostic).await?;
             let pid = child.0.id();
             drop(child);
             sfu.abort();
             let _ = sfu.await;
-            if mode == Mode::Rollback && rollback_file.exists() {
-                std::fs::remove_file(&rollback_file)?;
-            }
+
             ledger(&format!("Stopped/reaped gofree-meet5-gateway PID {pid}; fake SFU closed"))?;
-            if !exited.is_some_and(|s| !s.success()) {
-                return Err(format!("gateway rollback/kill should have been rejected: {exited:?}").into());
-            }
+
             if go_hits.load(Ordering::SeqCst) != 0 || sfu_requests.load(Ordering::SeqCst) != 0 {
-                return Err("unexpected Go or SFU request count".into());
+                return Err("unexpected auth or SFU request count".into());
             }
             return Ok::<_, BoxError>(());
         }
+        child.0.expect_ready().await?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
             if let Some(status) = child.0.try_wait()? {
@@ -893,28 +874,16 @@ async fn run(mode: Mode) -> Result<(), BoxError> {
                 ("GET", "/api/rtc/rtc/validate?access_token=good", vec![], 200, Some("success")),
                 ("GET", "/api/%72tc/rtc/validate?access_token=good", vec![], 200, Some("success")),
             ],
-            Mode::Kill | Mode::Rollback => vec![
-                ("GET", "/rtc/rtc/validate?access_token=good", vec![], 218, Some("from go")),
-                ("GET", "/rtc", vec![], 218, Some("from go")),
-                ("GET", "/api/rtc/rtc/validate?access_token=good", vec![], 218, Some("from go")),
-                ("GET", "/api/%72tc/rtc/validate?access_token=good", vec![], 218, Some("from go")),
-            ],
+            Mode::BadCapacity | Mode::BadProxy => unreachable!("refusal cases exited before probing"),
         };
         let (count, expected_sfu) = run_probes(address, &probes).await?;
-        if mode != Mode::Kill {
-            let metrics = common::send(
-                address,
-                Request::builder().uri("/_gateway/metrics").body(common::full(""))?,
-            )
-            .await;
-            let text = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            let n = if to_go { count } else { 0 };
-            if !text.contains(&format!("setjoin_gateway_proxied_to_go_total {n}\n")) {
-                return Err(format!("proxy counters: {text}").into());
-            }
-        }
-        if go_hits.load(Ordering::SeqCst) != if to_go { count } else { 0 } {
-            return Err("unexpected Go request count".into());
+        assert_eq!(count, probes.len());
+        let response = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
+        assert_eq!(response.status(), 200);
+        let metrics = String::from_utf8(common::body_bytes(response).await.to_vec())?;
+        assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
+        if go_hits.load(Ordering::SeqCst) != 0 {
+            return Err("unexpected auth forwarding".into());
         }
         let expected_sfu = if mode == Mode::Unconfigured { 0 } else { expected_sfu };
         if sfu_hits.load(Ordering::SeqCst) != expected_sfu {

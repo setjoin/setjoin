@@ -10,12 +10,6 @@
 
 use jiff::Timestamp;
 use setjoin_conformance::db_gate::{resolve as resolve_db_gate, DbGate};
-use setjoin_worker_adapters::blob_gc::{BlobGcWorker, GcMode};
-use setjoin_worker_adapters::recovery_worker::ObjectStore;
-use setjoin_worker_adapters::supervisor::search_worker::{
-    ObjectStoreByteReader, SearchEdiscoveryConsumer, SearchExtractConsumer, SearchIndexConsumer,
-    SearchPurgeConsumer, WorkerPoolSearchDb,
-};
 use setjoin_pg::WorkerPool;
 use setjoin_search::{
     enqueue_outbox, extract_bytes, CandidateQuery, ContentExtractionService, ContentExtractor,
@@ -23,6 +17,12 @@ use setjoin_search::{
     ScopeHint, SearchConfig, SearchEngine, SearchError, SearchExtractPayload,
     SearchIndexBatchPayload, SearchIndexPipeline, SearchVisibility, SnapshotFreshnessFence,
     TantivySearchEngine, WORK_KIND_SEARCH_EXTRACT, WORK_KIND_SEARCH_INDEX_BATCH,
+};
+use setjoin_worker_adapters::blob_gc::{BlobGcWorker, GcMode};
+use setjoin_worker_adapters::recovery_worker::ObjectStore;
+use setjoin_worker_adapters::supervisor::search_worker::{
+    ObjectStoreByteReader, SearchEdiscoveryConsumer, SearchExtractConsumer, SearchIndexConsumer,
+    SearchPurgeConsumer, WorkerPoolSearchDb,
 };
 use setjoin_workqueue::{WorkQueue, WorkRequest};
 use sha2::{Digest, Sha256};
@@ -921,8 +921,10 @@ async fn wave33_purge_consumer_ediscovery_consumer_and_ha_rpc_gateway_e2e() {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| swap_dsn_user(&dsn, "setjoin_app"));
     let app_pool = setjoin_pg::AppPool::from_dsn(&app_dsn, 4).expect("facade app pool");
-    let facade =
-        setjoin_http_adapters::search_facade::GatewaySearchFacade::new(Arc::clone(&runtime), app_pool);
+    let facade = setjoin_http_adapters::search_facade::GatewaySearchFacade::new(
+        Arc::clone(&runtime),
+        app_pool,
+    );
 
     // Seed Mail location tag + snooze tag and verify inMailbox + snooze exclusion + exact JMAP JSON shape!
     let inbox_tag: i64 = owner_client
@@ -1193,12 +1195,11 @@ async fn wave33_purge_consumer_ediscovery_consumer_and_ha_rpc_gateway_e2e() {
     let base_url = format!("http://{addr}");
     let gateway = setjoind::Gateway::new(
         setjoind::Config {
-            upstream: None,
             upstream_header_timeout: std::time::Duration::from_secs(5),
             trusted_proxies: setjoin_http_adapters::TrustedProxies::default(),
             edge_limit: None,
         },
-        setjoind::RouteTable::proxy_all(),
+        setjoind::RouteTable::default(),
     )
     .expect("gateway")
     .with_search_runtime(Arc::clone(&runtime));

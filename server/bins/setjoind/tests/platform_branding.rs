@@ -70,8 +70,8 @@ case!(set_status_mutant, "branding-set", "success-status-mutant");
 #[tokio::test]
 async fn bare_name_and_logo_persist_and_errors_propagate() -> Result<(), common::BoxError> {
     use hyper::Request;
-    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_admin_adapters::platform_terms::PlatformTermsRoute;
+    use setjoin_conformance::{fixture, harness::Db};
     use setjoind::RouteTable;
     use std::sync::Arc;
 
@@ -137,7 +137,7 @@ async fn bare_name_and_logo_persist_and_errors_propagate() -> Result<(), common:
                 .unwrap()
         })
         .await;
-        let gw = common::gateway(upstream, "", RouteTable::proxy_all().with(route)).await;
+        let gw = common::gateway(upstream, "", RouteTable::default().with(route)).await;
         let token = platform_oracle::admin_token(admin.user);
 
         let boundary = "b243";

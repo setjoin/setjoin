@@ -3,7 +3,7 @@ use crate::common;
 use crate::common::boot::CommandBootExt;
 use common::BoxError;
 use setjoin_conformance::harness::Db;
-use setjoin_worker_adapters::workers::go_cron_task_is_off;
+use setjoin_worker_adapters::workers::go_task_spec;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -12,25 +12,26 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const TASK: &str = "chat-purge-expired";
 
 #[test]
-fn go_off_matching_is_exact_per_task_or_whole_scheduler() {
-    assert!(go_cron_task_is_off("cron:chat-purge-expired", TASK));
-    assert!(go_cron_task_is_off(
-        "drive-watch, cron:chat-purge-expired ",
-        TASK
-    ));
-    assert!(go_cron_task_is_off("cron", TASK));
-    assert!(!go_cron_task_is_off("cron:chat-chain-anchor", TASK));
-    assert!(!go_cron_task_is_off("chat-purge-expired", TASK));
-    assert!(!go_cron_task_is_off("cron:chat-purge", TASK));
-    assert!(!go_cron_task_is_off("", TASK));
+fn cron_specs_require_exact_task_names() {
+    assert_eq!(go_task_spec(TASK), Some(("50 2 * * *".to_owned(), 300)));
+    assert_eq!(
+        go_task_spec("chat-chain-anchor"),
+        Some(("40 2 * * *".to_owned(), 120))
+    );
+    for unknown in [
+        "cron",
+        "cron:chat-purge-expired",
+        "chat-purge",
+        "chat-purge-expired ",
+        "",
+    ] {
+        assert!(go_task_spec(unknown).is_none(), "{unknown}");
+    }
 }
 
-fn gateway(
-    db: &Db,
-    rust_on: &str,
-    go_off: Option<&str>,
-) -> std::io::Result<crate::common::boot::Child> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+fn gateway(db: &Db, rust_on: &str) -> std::io::Result<crate::common::boot::Child> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=workers");
     command
         .env_clear()
         .stdout(Stdio::null())
@@ -49,14 +50,11 @@ fn gateway(
     ] {
         command.env(k, v);
     }
-    if let Some(go_off) = go_off {
-        command.env("GO_WORKERS_OFF", go_off);
-    }
     command.spawn_boot()
 }
 
-async fn refused(db: &Db, rust_on: &str, go_off: Option<&str>, want: &str) -> Result<(), BoxError> {
-    let child = gateway(db, rust_on, go_off)?;
+async fn refused(db: &Db, rust_on: &str, want: &str) -> Result<(), BoxError> {
+    let child = gateway(db, rust_on)?;
     let out = tokio::task::spawn_blocking(move || child.wait_with_output()).await??;
     let err = String::from_utf8_lossy(&out.stderr);
     if out.status.success() || !err.contains(want) {
@@ -75,12 +73,18 @@ async fn executable_refuses_unported_cron_tasks() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("cron-handover-startup-refusals") else {
         return Ok(());
     };
-    refused(&db, "cron:no-such-task", None, "no Rust implementation").await?;
+    for name in [
+        "cron:no-such-task",
+        "cron:chat-purge",
+        "cron:chat-purge-expired-other",
+    ] {
+        refused(&db, name, "no Rust implementation").await?;
+    }
     Ok(())
 }
 
 #[tokio::test]
-async fn executable_holds_only_the_per_task_locks_once_go_is_off() -> Result<(), BoxError> {
+async fn executable_registers_selected_tasks_and_releases_locks() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("cron-handover-startup-lock") else {
         return Ok(());
@@ -93,11 +97,7 @@ async fn executable_holds_only_the_per_task_locks_once_go_is_off() -> Result<(),
         &[],
     )
     .await?;
-    let mut child = gateway(
-        &db,
-        "cron:chat-chain-anchor,cron:chat-purge-expired",
-        Some("cron:chat-chain-anchor,cron:chat-purge-expired"),
-    )?;
+    let mut child = gateway(&db, " cron:chat-chain-anchor, cron:chat-purge-expired ")?;
     // Drain stderr during startup so a full pipe cannot stall the gateway.
     let mut stderr_pipe = child.stderr.take().expect("gateway stderr is piped");
     let stderr = tokio::task::spawn_blocking(move || {
@@ -105,6 +105,7 @@ async fn executable_holds_only_the_per_task_locks_once_go_is_off() -> Result<(),
         stderr_pipe.read_to_end(&mut bytes)?;
         Ok::<_, std::io::Error>(bytes)
     });
+    child.expect_ready().await?;
     let mut held = false;
     let mut anchor_held = false;
     for _ in 0..100 {
@@ -155,6 +156,7 @@ async fn executable_holds_only_the_per_task_locks_once_go_is_off() -> Result<(),
         }
     }
     let status = tokio::task::spawn_blocking(move || child.wait()).await??;
+    assert!(status.success());
     let stderr = stderr.await??;
     let stderr = String::from_utf8_lossy(&stderr);
     assert!(

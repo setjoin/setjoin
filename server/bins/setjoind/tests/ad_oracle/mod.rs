@@ -9,13 +9,13 @@ use crate::common::{self, BoxError};
 use hyper::{Request, Response};
 use scenarios::{Discovery, Reach, Scenario, Seed};
 use serde_json::{json, Value};
+use setjoin_admin_adapters::directory_sync::DirectorySyncRoute;
 use setjoin_conformance::dns_fake::FakeDns;
 use setjoin_conformance::ldap_fake::{FakeLdap, Transport, CA_PEM};
 use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_directory_sync::ad::NameServerResolver;
-use setjoin_worker_adapters::directory_sync_workers::AdRuntime;
-use setjoin_admin_adapters::directory_sync::DirectorySyncRoute;
 use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
+use setjoin_worker_adapters::directory_sync_workers::AdRuntime;
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
 
@@ -440,24 +440,15 @@ async fn run_inner(
             },
             changed_status: status_mutant,
         };
-        let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["family"] == "F02" && r["slice"] == "ad-runtime" {
-                r["state"] = json!(if recording { "OFF" } else { "ON" });
-                r["upstream"] = json!(if recording { "go-mail" } else { "local-rust" });
-                r["oracle_commands"] = json!([""]);
-            }
-        }
+
         let gateway = Gateway::new(
             Config {
-                upstream: go.as_ref().map(|g| format!("http://{}", g.address).parse()).transpose()?,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(adapter),
-        )?
-        .with_inventory(&inventory.to_string())?;
+            RouteTable::default().with(adapter),
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
@@ -544,8 +535,8 @@ async fn run_inner(
         if !recording && !worker {
             let metrics = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
             let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !metrics.lines().any(|l| l == "setjoin_gateway_proxied_to_go_by_family_total{family=\"F02\"} 0") {
-                return Err(format!("F02 replay forwarded to Go: {metrics}").into());
+            if !setjoin_conformance::active_metrics(&metrics) {
+                return Err(format!("invalid host metrics {metrics}").into());
             }
         }
         server.abort();

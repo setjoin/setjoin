@@ -6,8 +6,8 @@ use crate::office_provider;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 macro_rules! case {
     ($name:ident,$route:literal,$case:literal) => {
         #[tokio::test]
@@ -84,9 +84,9 @@ async fn run(route: &str, case: &str, mutation: Option<&str>) -> Result<(), comm
  let exec=setjoin_pg::AppPool::from_dsn(&command_dsn,4).map_err(|e|e.0)?;
  let worker=setjoin_pg::WorkerPool::from_dsn(&command_dsn,4).map_err(|e|e.0)?;
  let adapter=setjoin_http_adapters::office::OfficeAdminRoute{tx_factory:common::tx_factory(&exec,Some(&worker)),exec,worker,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into(),provider_client:provider.as_ref().map(office_provider::client).transpose()?};
- let table=if recording{RouteTable::proxy_all()}else if mutation==Some("status"){RouteTable::proxy_all().with(ChangedStatus(adapter))}else{RouteTable::proxy_all().with(adapter)};
- let mut inventory:Value=serde_json::from_str(setjoind::inventory::BUNDLED)?;for r in inventory["routes"].as_array_mut().unwrap(){if r["family"]=="F15"{r["state"]="ON".into();r["upstream"]="local-rust".into();}}
- let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},table)?.with_inventory(&inventory.to_string())?;
+ let table=if recording{RouteTable::default()}else if mutation==Some("status"){RouteTable::default().with(ChangedStatus(adapter))}else{RouteTable::default().with(adapter)};
+
+ let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},table)?;
  let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let task=tokio::spawn(gateway.serve(listener));
  let(method,pattern,mut body)=match route{
  "configure"=>("PUT","/admin/office/providers/{providerId}",json!({"expectedGeneration":2,"profile":"existing-provider","entitlementState":"valid","buildId":"test-1","config":{"editorUrl":"https://editor.test/browser","proofDiscoveryUrl":"https://editor.test/hosting/discovery","wopiPublicBaseUrl":"https://mail.test"}}).to_string()),
@@ -188,7 +188,9 @@ fn normalize_provider(value: &mut Value, origin: &str, hash: &str) {
 struct ChangedStatus<K: setjoin_authz::token::KeySource + 'static>(
     setjoin_http_adapters::office::OfficeAdminRoute<K>,
 );
-impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept for ChangedStatus<K> {
+impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept
+    for ChangedStatus<K>
+{
     fn matches(&self, r: &Request<setjoin_http_adapters::Body>) -> bool {
         self.0.matches(r)
     }

@@ -1,7 +1,7 @@
 //! Bundled F05 mailboxes-slice admission and both operator rollback switches through the executable.
-use crate::common::boot::CommandBootExt;
-use crate::common::boot::Child;
 use crate::common;
+use crate::common::boot::Child;
+use crate::common::boot::CommandBootExt;
 use common::{body_bytes, full, send, BoxError};
 use hyper::{Request, Response};
 use setjoin_conformance::{fixture, harness::Db};
@@ -21,7 +21,8 @@ impl Drop for Process {
     }
 }
 #[tokio::test]
-async fn bundled_mailboxes_are_native_and_both_kill_switches_forward() -> Result<(), BoxError> {
+async fn bundled_mailboxes_are_native_and_invalid_http_settings_are_refused() -> Result<(), BoxError>
+{
     let Some(db) = Db::for_case("mailboxes-executable") else {
         return Ok(());
     };
@@ -92,7 +93,7 @@ async fn bundled_mailboxes_are_native_and_both_kill_switches_forward() -> Result
             ("PUT", "/api/admin/mailboxes/1", "{}", 403),
             ("PUT", "/api/admin/mailboxes/1/folders/1", "{}", 403),
         ];
-        for mode in ["native", "all-go", "routes-off"] {
+        for mode in ["native", "invalid-capacity", "invalid-proxy"] {
             let socket = setjoin_conformance::ports::listener().await;
             let address = socket.local_addr()?;
             drop(socket);
@@ -104,56 +105,44 @@ async fn bundled_mailboxes_are_native_and_both_kill_switches_forward() -> Result
                 )?;
             }
             let mut process = Process(
-                Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
+                Command::new(env!("CARGO_BIN_EXE_setjoind"))
+                    .arg("--subsystems=http")
                     .arg0(format!("gofree-mbox1-gateway-{mode}"))
                     .env_clear()
                     .env("GATEWAY_LISTEN", address.to_string())
-                    .env("GATEWAY_UPSTREAM", format!("http://{go}"))
-                    .env("GATEWAY_AUTH_UPSTREAM", format!("http://{go}"))
-                    .env(
-                        "GATEWAY_ENABLED",
-                        if mode == "all-go" { "false" } else { "true" },
-                    )
-                    .env(
-                        "GATEWAY_ROUTE_INVENTORY",
-                        if mode == "routes-off" {
-                            "retired.json"
-                        } else {
-                            ""
-                        },
+                    .env("AUTHSERVER_URL", format!("http://{go}"))
+                    .envs((mode == "invalid-capacity").then_some(("GATEWAY_MAX_CONNECTIONS", "0")))
+                    .envs(
+                        (mode == "invalid-proxy")
+                            .then_some(("GATEWAY_TRUSTED_PROXIES", "127.0.0.1/33")),
                     )
                     .env("DB_DSN", db.app_dsn())
                     .env("DB_WORKER_DSN", db.worker_dsn())
-                    .env("DB_DIRECT_DSN", &db.dsn)
+                    .env("DB_DIRECT_DSN", &db.direct)
                     .env("DB_ENCRYPTION_KEY", "22".repeat(32))
                     .env("JWT_SECRET", "blobs1-test-jwt-secret-for-recording")
                     .env(
                         "AUTHSERVER_JWKS_URL",
                         format!("http://{keys}/.well-known/jwks.json"),
                     )
-                    .env("GO_WORKERS_OFF", "")
                     .env("RUST_WORKERS_ON", "")
                     .env("CORE_RATE_LIMIT", "100000")
                     .env("ADMIN_RATE_LIMIT", "100000")
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
+                    .stderr(Stdio::piped())
                     .spawn_boot()?,
             );
-            if mode != "native" {
-                let mut exited = None;
-                for _ in 0..500 {
-                    if let Some(status) = process.0.try_wait()? {
-                        exited = Some(status);
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-                if !exited.is_some_and(|s| !s.success()) {
-                    return Err(format!("gateway {mode} should have been rejected: {exited:?}").into());
-                }
-                drop(process);
+            if matches!(mode, "invalid-capacity" | "invalid-proxy") {
+                let diagnostic = if mode == "invalid-capacity" {
+                    "GATEWAY_MAX_CONNECTIONS"
+                } else {
+                    "invalid trusted proxy prefix"
+                };
+                process.0.expect_refusal(diagnostic).await?;
+                assert_eq!(go_count.load(Ordering::SeqCst), 0);
                 continue;
             }
+            process.0.expect_ready().await?;
             let mut ready = false;
             for _ in 0..6000 {
                 if tokio::net::TcpStream::connect(address).await.is_ok() {
@@ -188,8 +177,8 @@ async fn bundled_mailboxes_are_native_and_both_kill_switches_forward() -> Result
                 let status = response.status().as_u16();
                 let marker = response.headers().contains_key("x-gofree-mbox1-go");
                 let bytes = body_bytes(response).await;
-                let expected = if mode == "native" { native_status } else { 218 };
-                if status != expected || marker != (mode != "native") {
+                let expected = native_status;
+                if status != expected || marker {
                     return Err(format!(
                         "{mode}: {method} {path}: {status}, expected {expected}: {bytes:?}"
                     )
@@ -197,29 +186,11 @@ async fn bundled_mailboxes_are_native_and_both_kill_switches_forward() -> Result
                 }
             }
             let forwarded = go_count.load(Ordering::SeqCst) - before;
-            if forwarded != if mode == "native" { 0 } else { 17 } {
-                return Err(format!("wrong Go forwarding count in {mode}: {forwarded}").into());
-            }
-            if mode == "native" {
-                let response =
-                    send(address, Request::get("/_gateway/metrics").body(full(""))?).await;
-                let metrics = String::from_utf8(body_bytes(response).await.to_vec())?;
-                if !metrics
-                    .contains("setjoin_gateway_proxied_to_go_by_family_total{family=\"F05\"} 0")
-                {
-                    return Err(metrics.into());
-                }
-            }
-            if mode == "routes-off" {
-                let response =
-                    send(address, Request::get("/_gateway/metrics").body(full(""))?).await;
-                let body = String::from_utf8(body_bytes(response).await.to_vec())?;
-                if !body
-                    .contains("setjoin_gateway_proxied_to_go_by_family_total{family=\"F05\"} 17")
-                {
-                    return Err(format!("rollback counter: {body}").into());
-                }
-            }
+            assert_eq!(forwarded, 0, "unexpected auth forwarding in {mode}");
+            let response = send(address, Request::get("/_gateway/metrics").body(full(""))?).await;
+            assert_eq!(response.status(), 200);
+            let metrics = String::from_utf8(body_bytes(response).await.to_vec())?;
+            assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
             unsafe {
                 libc::kill(process.0.id() as i32, libc::SIGTERM);
             }

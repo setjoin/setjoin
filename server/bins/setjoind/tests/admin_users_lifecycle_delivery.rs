@@ -8,10 +8,10 @@ use crate::common;
 use common::{body_bytes, full, send, BoxError};
 use hyper::{Request, Response};
 use serde_json::json;
-use setjoin_conformance::{fixture, harness::Db};
 use setjoin_admin_adapters::admin_users_lifecycle::AdminUsersLifecycleRoute;
-use setjoind::{Config, Gateway, RouteTable};
+use setjoin_conformance::{fixture, harness::Db};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 use std::sync::{Arc, Mutex};
 
 const ROLE: i64 = 950101;
@@ -197,25 +197,16 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
             }
         })
         .await;
-        let mut inventory: serde_json::Value =
-            serde_json::from_str(include_str!("../route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["family"] == "F01" && r["slice"] == "user-lifecycle" {
-                r["state"] = json!("ON");
-                r["upstream"] = json!("local-rust");
-                r["oracle_commands"] = json!([""]);
-            }
-        }
+
         let gateway = Gateway::new(
             Config {
-                upstream: Some(format!("http://{go}").parse()?),
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(route),
-        )?
-        .with_inventory(&inventory.to_string())?;
+            RouteTable::default().with(route),
+        )?;
+        let gateway = crate::common::with_auth_probe(gateway, Some(go));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
@@ -314,7 +305,10 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
         .execute("DELETE FROM webhook_deliveries WHERE subscription_id IN (SELECT id FROM webhook_subscriptions WHERE url LIKE $1)", &[&format!("http://{hook}/%")])
         .await?;
     owner
-        .execute("DELETE FROM webhook_subscriptions WHERE url LIKE $1", &[&format!("http://{hook}/%")])
+        .execute(
+            "DELETE FROM webhook_subscriptions WHERE url LIKE $1",
+            &[&format!("http://{hook}/%")],
+        )
         .await?;
     owner
         .execute("DELETE FROM webhook_publications WHERE subject_user_id IN ($1,$2) OR subject_user_id IN (SELECT id FROM users WHERE email LIKE 'admin6-dlv-new@%')", &[&a.user, &peer.user])

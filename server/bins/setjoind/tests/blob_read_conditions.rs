@@ -3,7 +3,10 @@ use crate::common;
 use hyper::{Method, Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_http_adapters::{blobs::{BlobCommands, BlobRoute}, TrustedProxies};
+use setjoin_http_adapters::{
+    blobs::{BlobCommands, BlobRoute},
+    TrustedProxies,
+};
 use setjoin_worker_adapters::recovery_worker::S3Store;
 use setjoind::{Config, Gateway, RouteTable};
 use sha2::{Digest, Sha256};
@@ -244,8 +247,8 @@ async fn run_case(case: &Case, mutant: bool) -> Result<(), common::BoxError> {
             worker_exec: __tx_worker,keys:common::recovery_keys(),issuer:"mailserver".into(),
             store:Arc::new(S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?),
         } }));
-        let routes=if recording{RouteTable::proxy_all()}else if mutant{RouteTable::proxy_all().with(IgnoreCondition(adapter))}else{RouteTable::proxy_all().with(adapter)};
-        let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?;
+        let routes=if recording{RouteTable::default()}else if mutant{RouteTable::default().with(IgnoreCondition(adapter))}else{RouteTable::default().with(adapter)};
+        let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address=listener.local_addr()?;
         let task=tokio::spawn(gateway.serve(listener));
@@ -266,7 +269,7 @@ async fn run_case(case: &Case, mutant: bool) -> Result<(), common::BoxError> {
         if !recording{
             let metrics=common::send(address,Request::get("/_gateway/metrics").body(common::full(""))?).await;
             let metrics=String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !metrics.lines().any(|s|s=="setjoin_gateway_proxied_to_go_total 0"){task.abort();let _=task.await;return Err(format!("blob read forwarded: {metrics}").into());}
+            if !setjoin_conformance::active_metrics(&metrics){task.abort();let _=task.await;return Err(format!("blob read forwarded: {metrics}").into());}
         }
         task.abort();let _=task.await;
         let mut request=json!({"method":"GET","path":"/blobs/{sha256}","external_path":"/api/blobs/{sha256}","headers":case.headers.iter().copied().collect::<std::collections::BTreeMap<_,_>>()});
@@ -537,12 +540,11 @@ async fn cold_small_blob_honors_if_none_match_and_if_modified_since() -> Result<
             }));
             let gateway = Gateway::new(
                 Config {
-                    upstream: None,
                     trusted_proxies: TrustedProxies::parse("")?,
                     upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                     edge_limit: None,
                 },
-                RouteTable::proxy_all().with(adapter),
+                RouteTable::default().with(adapter),
             )?;
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let address = listener.local_addr()?;

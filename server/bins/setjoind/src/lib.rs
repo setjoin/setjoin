@@ -9,7 +9,7 @@
 //!
 //! [`RouteTable`] resolves the compiled Edge registrations before selecting
 //! local adapters or the Rust auth authority. The front door also owns
-//! liveness ([`HEALTH_PATH`]) and compatibility counters ([`setjoin_http_adapters::metrics::PATH`]).
+//! liveness ([`HEALTH_PATH`]) and operational metrics ([`setjoin_http_adapters::metrics::PATH`]).
 //!
 //! Listeners accept HTTP/1.1 and prior-knowledge h2c, plus native TLS 1.2/1.3
 //! on an owned HTTPS descriptor. ALPN selects h2 or HTTP/1.1. Upgrades and
@@ -38,33 +38,31 @@ pub use router::{Config, Gateway, HEALTH_PATH, PUBLIC_HEALTHZ_PATH};
 pub use routes::RouteTable;
 pub mod activation;
 pub mod cert_monitor;
-pub mod oidc_namespace;
 pub mod http_limits;
 pub mod imap_runtime;
 #[cfg(any(test, feature = "recorded-routes"))]
 pub mod inventory;
+pub mod oidc_namespace;
 pub mod routes;
 pub mod runtime;
 pub mod smtp_runtime;
 pub mod tls_runtime;
 mod unmatched;
 
-use std::ffi::OsStr;
-use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use setjoin_auth::{AuthServer, InProcessAuthAuthority};
-use setjoin_authz::auth_authority::{AuthAuthority, RemoteAuthAuthority};
-use setjoin_authz::profile_jwt::ProfileKeys;
-use setjoin_boot::Subsystems;
 use crate::activation::{Activated, SdNotify};
 use crate::configuration::{Runtime as ConfigRuntime, Settings};
 use crate::runtime::{
     run_with_options, shutdown_signal, spawn_listen_hub, DeferredTask, RuntimeOptions,
     DEFAULT_DRAIN_TIMEOUT,
 };
+use setjoin_auth::{AuthServer, InProcessAuthAuthority};
+use setjoin_authz::auth_authority::{AuthAuthority, RemoteAuthAuthority};
+use setjoin_authz::profile_jwt::ProfileKeys;
+use setjoin_boot::Subsystems;
 use setjoin_pg::{AdminWorkerPool, AppPool, ListenHub};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -79,8 +77,7 @@ pub enum CliAction {
     Run(Subsystems),
 }
 
-/// Resolve CLI arguments, `SETJOIND_SUBSYSTEMS` env fallback, and `argv[0]`
-/// basename fallback.
+/// Resolve CLI arguments, then SETJOIND_SUBSYSTEMS, then all subsystems.
 ///
 /// Fails closed on:
 /// - duplicate or conflicting `--subsystems` flags,
@@ -91,12 +88,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut iter = args.into_iter();
-    let argv0 = iter
-        .next()
-        .map(|s| s.as_ref().to_owned())
-        .unwrap_or_else(|| "setjoind".into());
-
+    let mut iter = args.into_iter().skip(1);
     let mut flag_subsystems: Option<Subsystems> = None;
     let mut saw_version = false;
 
@@ -104,6 +96,9 @@ where
         let arg = arg.as_ref();
         match arg {
             "--version" | "-V" => {
+                if saw_version {
+                    return Err("duplicate version flag is not allowed".into());
+                }
                 saw_version = true;
             }
             "--subsystems" => {
@@ -146,42 +141,54 @@ where
         }
     }
 
-    Ok(CliAction::Run(default_subsystems_for_argv0(&argv0)))
+    Ok(CliAction::Run(Subsystems::ALL))
 }
 
-/// Default subsystem selection derived from `argv[0]` basename.
-///
-/// - `setjoin-server` / `setjoind` -> `http,protocols,workers` (no `auth`)
-/// - `setjoin-auth` -> `auth` only
-/// - `setjoind` (or any other name) -> `all`
-pub fn default_subsystems_for_argv0(argv0: &str) -> Subsystems {
-    let base = Path::new(argv0)
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or(argv0);
-    match base {
-        "setjoin-server" | "setjoin-gateway" => Subsystems {
-            http: true,
-            auth: false,
-            protocols: true,
-            workers: true,
-        },
-        "setjoin-auth" => Subsystems {
-            http: false,
-            auth: true,
-            protocols: false,
-            workers: false,
-        },
-        _ => Subsystems::ALL,
+/// Socket-activated storage consumers must see the operator's explicit
+/// retention choice. Defaults cannot establish that the unit got its environment.
+fn validate_activated_storage(
+    environment: &[(String, String)],
+    settings: &Settings,
+) -> Result<(), String> {
+    let explicit_worm_env = environment
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("WORM_MODE") || k.eq_ignore_ascii_case("WORM__MODE"));
+    let explicit_storage_env = environment.iter().any(|(k, v)| {
+        !v.is_empty()
+            && ([
+                "S3_ENDPOINT",
+                "S3__ENDPOINT",
+                "S3_BUCKET",
+                "S3__BUCKET",
+                "S3_ACCESS_KEY",
+                "S3_SECRET_KEY",
+            ]
+            .iter()
+            .any(|name| k.eq_ignore_ascii_case(name))
+                || matches!(
+                    k.as_str(),
+                    "MINIO_ENDPOINT" | "MINIO_BUCKET" | "MINIO_ACCESS_KEY" | "MINIO_SECRET_KEY"
+                ))
+    });
+    if !explicit_worm_env {
+        return Err("socket activation requires explicit WORM_MODE (empty when disabled) in the setjoind service environment".into());
     }
+    if crate::compliance::WormConfig::from_settings(settings).mode_enabled && !explicit_storage_env
+    {
+        return Err("WORM_MODE requires explicit S3_*/MINIO_* storage settings in the setjoind service environment".into());
+    }
+    Ok(())
 }
 
 /// Main process entry point called by `bins/setjoind/src/main.rs`.
 pub fn run_cli() -> ExitCode {
     setjoin_tls::install_default_provider();
-    let args: Vec<String> = std::env::args().collect();
-    let env_subsystems = std::env::var("SETJOIND_SUBSYSTEMS").ok();
-    let subsystems = match parse_cli(&args, env_subsystems.as_deref()) {
+    // A Unix executable name need not be UTF-8. Non-UTF-8 arguments cannot
+    // match any valid selector and still produce the usual usage diagnostic.
+    let args = std::env::args_os().map(|arg| arg.to_string_lossy().into_owned());
+    let env_subsystems =
+        std::env::var_os("SETJOIND_SUBSYSTEMS").map(|value| value.to_string_lossy().into_owned());
+    let subsystems = match parse_cli(args, env_subsystems.as_deref()) {
         Ok(CliAction::Version) => {
             println!("setjoind {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
@@ -228,16 +235,13 @@ pub fn run_cli() -> ExitCode {
             eprintln!("setjoind: {error}");
             return ExitCode::FAILURE;
         }
-    }
-    settings.install_startup_environment();
-
-    let configuration = match ConfigRuntime::new_ordered(environment, settings) {
-        Ok(configuration) => Arc::new(configuration),
-        Err(error) => {
+    } else if subsystems.auth {
+        if let Err(error) = settings.validate_credentials(true) {
             eprintln!("setjoind: {error}");
             return ExitCode::FAILURE;
         }
-    };
+    }
+    settings.install_startup_environment();
 
     // Atomically capture + FD_CLOEXEC all inherited systemd descriptors BEFORE
     // building the Tokio runtime or running boot/schema checks, so FD 3+ is
@@ -255,6 +259,24 @@ pub fn run_cli() -> ExitCode {
         eprintln!("setjoind: {err}");
         return ExitCode::FAILURE;
     }
+
+    if captured.is_active()
+        && (subsystems.http || subsystems.protocols || subsystems.workers)
+        && std::env::var("DB_DSN").is_ok_and(|dsn| !dsn.is_empty())
+    {
+        if let Err(error) = validate_activated_storage(&environment, &settings) {
+            eprintln!("setjoind: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let configuration = match ConfigRuntime::new_ordered(environment, settings) {
+        Ok(configuration) => Arc::new(configuration),
+        Err(error) => {
+            eprintln!("setjoind: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -307,16 +329,15 @@ pub fn run_cli() -> ExitCode {
 /// Never reads `JWT_SECRET` or `SM2_PRIVATE_KEY_FILE`: only public JWKS,
 /// optional `DRIVE_NATIVE_TOKEN_SECRET`, and optional public-only
 /// `SM2_PUBLIC_KEY_FILE` (`ProfileKeys::from_sm2_public_pem`).
-fn build_remote_auth_authority() -> Result<Option<Arc<dyn AuthAuthority>>, String> {
+fn build_remote_auth_authority(
+    settings: &Settings,
+) -> Result<Option<Arc<dyn AuthAuthority>>, String> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    let base_url = env("GATEWAY_RUST_AUTH_UPSTREAM")
-        .or_else(|| env("AUTHSERVER_URL"))
-        .or_else(|| env("GATEWAY_AUTH_UPSTREAM"));
-    let Some(base_url) = base_url else {
+    let Some(base_url) = env("AUTHSERVER_URL") else {
         return Ok(None);
     };
     let jwks_url = env("AUTHSERVER_JWKS_URL");
-    let internal_key = env("INTERNAL_API_KEY").unwrap_or_default();
+    let internal_key = settings.string("internal.api_key");
     let profile = env("CRYPTO_ALGORITHM_PROFILE").unwrap_or_default();
     let floor = if profile == "smx" { 16 } else { 32 };
     let drive_secret = env("DRIVE_NATIVE_TOKEN_SECRET").unwrap_or_default();
@@ -369,10 +390,7 @@ async fn init_in_process_auth(
     boot_posture: Arc<setjoin_boot::BootPosture>,
 ) -> Result<InProcessAuthBundle, String> {
     let config = setjoin_auth::Config::from_host(settings, unified_with_http)?;
-    let shared_runtime = setjoin_threat::admit_runtime(
-        &std::env::var("RUST_WORKERS_ON").unwrap_or_default(),
-        &std::env::var("GO_WORKERS_OFF").unwrap_or_default(),
-    )?;
+
     let app_pool =
         AppPool::from_dsn(&config.dsn, 25).map_err(|e| format!("open auth request pool: {e}"))?;
     let worker_dsn = config
@@ -417,7 +435,7 @@ async fn init_in_process_auth(
         .map_err(|e| format!("auth threat watchers init failed: {e}"))?
     };
 
-    let auth_runtime = if shared_runtime {
+    let auth_runtime = if runtime::workers::listed("RUST_WORKERS_ON", "auth-runtime") {
         let tasks =
             setjoin_threat::RuntimeTasks::new(config.worker_dsn.as_deref().unwrap_or_default())
                 .map_err(|e| e.to_string())?;
@@ -517,9 +535,16 @@ pub async fn run_subsystems(
         .map_err(|e| format!("listen hub init failed: {e}"))?
         .unzip();
     if let Some(hub) = &listen_hub {
-        tokio::select! {
+        let first_connection = tokio::select! {
             _ = shutdown.cancelled() => return Ok(()),
-            _ = tokio::time::timeout(Duration::from_secs(5), hub.wait_connected()) => {}
+            result = tokio::time::timeout(Duration::from_secs(5), hub.wait_connected()) => result,
+        };
+        // IMAP must have a live policy and revocation feed before admitting
+        // sessions. The same hub handles later reconnects.
+        if (activated.imap.is_some() || activated.imaps.is_some())
+            && !matches!(first_connection, Ok(Ok(())))
+        {
+            return Err("IMAP requires a live DB_DIRECT_DSN for policy notifications".into());
         }
     }
 
@@ -571,7 +596,7 @@ pub async fn run_subsystems(
             let stop = shutdown.clone();
             let worker = crate::notify_drain::NotifyIntentDrain::new(db);
             active.spawn(async move {
-                worker.run_until(stop.cancelled_owned()).await;
+                worker.run_standalone_auth(stop.cancelled_owned()).await;
             });
         }
         let serve_stop = shutdown.clone();
@@ -648,7 +673,7 @@ pub async fn run_subsystems(
             (Some(bundle), Some(authority), Some(gate), auth_listener)
         } else {
             let remote = if subsystems.http || subsystems.protocols {
-                build_remote_auth_authority()?
+                build_remote_auth_authority(&configuration.startup_settings())?
             } else {
                 None
             };
@@ -822,7 +847,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_env_and_argv0_fallbacks() {
+    fn cli_env_and_default_selection() {
         assert_eq!(
             parse_cli(["setjoind"], Some("workers")).unwrap(),
             CliAction::Run(Subsystems {
@@ -833,34 +858,7 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_cli(["/usr/local/bin/setjoin-server"], None).unwrap(),
-            CliAction::Run(Subsystems {
-                http: true,
-                auth: false,
-                protocols: true,
-                workers: true,
-            })
-        );
-        assert_eq!(
-            parse_cli(["/usr/local/bin/setjoin-gateway"], None).unwrap(),
-            CliAction::Run(Subsystems {
-                http: true,
-                auth: false,
-                protocols: true,
-                workers: true,
-            })
-        );
-        assert_eq!(
-            parse_cli(["/usr/local/bin/setjoin-auth"], None).unwrap(),
-            CliAction::Run(Subsystems {
-                http: false,
-                auth: true,
-                protocols: false,
-                workers: false,
-            })
-        );
-        assert_eq!(
-            parse_cli(["/usr/local/bin/setjoind"], None).unwrap(),
+            parse_cli(["custom-host"], None).unwrap(),
             CliAction::Run(Subsystems::ALL)
         );
         // CLI flag overrides env var.
@@ -892,8 +890,28 @@ mod tests {
     }
 }
 
-use setjoin_http_adapters::{Body, BoxError, BoxFuture, Intercept, RequestContext, TrustedProxies, acme, assist, blob_retention, caldav, calendar, carddav, catchall, chat, chat_b, chat_channels, chat_compliance, chat_unfurl, compliance, configuration, contacts, dav_auth, drive, drive_native, exchange, exchange_deletion, f15, f16, federation_typing, http_gate, jmap, link_protect, mailboxes, meet, meet_livekit, proxy, retention_audit, rtc, search_facade, setup_control, subscription_sync, surface};
+use setjoin_http_adapters::{
+    acme, assist, blob_retention, caldav, calendar, carddav, catchall, chat, chat_b, chat_channels,
+    chat_compliance, chat_unfurl, compliance, configuration, contacts, dav_auth, drive,
+    drive_native, exchange, exchange_deletion, f15, f16, federation_typing, http_gate, jmap,
+    link_protect, mailboxes, meet, meet_livekit, proxy, retention_audit, rtc, search_facade,
+    setup_control, subscription_sync, surface, Body, BoxError, BoxFuture, Intercept,
+    RequestContext, TrustedProxies,
+};
 
-use setjoin_admin_adapters::{admin_access_reviews, admin_agent, admin_identity, admin_identity_v2, admin_identity_v2_upgrade, admin_org_policies, admin_scope_sets, admin_sod, admin_users_lifecycle, agent, approvals, auth_admin, conditional_access, devices, directory_sync, guests, identity_self_service, mail_security, mail_security_tls, mail_security_trace, mailbox_io, migration, migration_runner, offline, platform, platform_jobs, platform_storage, platform_terms, platform_updates, platform_webhooks, rules, scim, smime_trust, user_settings};
+use setjoin_admin_adapters::{
+    admin_access_reviews, admin_agent, admin_identity, admin_identity_v2,
+    admin_identity_v2_upgrade, admin_org_policies, admin_scope_sets, admin_sod,
+    admin_users_lifecycle, agent, approvals, auth_admin, conditional_access, devices,
+    directory_sync, guests, identity_self_service, mail_security, mail_security_tls,
+    mail_security_trace, mailbox_io, migration, migration_runner, offline, platform, platform_jobs,
+    platform_storage, platform_terms, platform_updates, platform_webhooks, rules, scim,
+    smime_trust, user_settings,
+};
 
-use setjoin_worker_adapters::{admin_job_workers, blob_cleanup, booking_worker, cron_catalog, directory_sync_workers, dmarc_report, drive_workers, guest_worker, health_alerts, mail_workers, mdm_notify, meet_worker, notify_drain, push_drain, recovery_worker, secevents, smtp_events, smtp_outbound, spam_trainer, supervisor, switch_observer, tls_rpt, user_risk_worker, webhook};
+use setjoin_worker_adapters::{
+    admin_job_workers, blob_cleanup, booking_worker, cron_catalog, directory_sync_workers,
+    dmarc_report, drive_workers, guest_worker, health_alerts, mail_workers, mdm_notify,
+    meet_worker, notify_drain, push_drain, recovery_worker, secevents, smtp_events, smtp_outbound,
+    spam_trainer, supervisor, switch_observer, tls_rpt, user_risk_worker, webhook,
+};

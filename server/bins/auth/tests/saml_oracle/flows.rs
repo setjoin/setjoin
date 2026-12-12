@@ -13,9 +13,6 @@ pub fn fixture() -> Value {
     ))
     .unwrap()
 }
-pub fn metadata(binding: &str) -> String {
-    format!("<EntityDescriptor xmlns=\"urn:oasis:names:tc:SAML:2.0:metadata\" entityID=\"https://idp.idfed3.test\"><IDPSSODescriptor protocolSupportEnumeration=\"urn:oasis:names:tc:SAML:2.0:protocol\"><SingleSignOnService Binding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-{binding}\" Location=\"https://idp.idfed3.test/sso\"/></IDPSSODescriptor></EntityDescriptor>")
-}
 pub fn config() -> Result<Config, Err> {
     let path = corpus();
     let fields = vec![
@@ -101,17 +98,7 @@ impl Env {
             ));
             c.execute("INSERT INTO feature_toggles(key,enabled) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET enabled=excluded.enabled",&[&key,&value]).await?;
         }
-        c.execute(
-            "DELETE FROM saml_sp_registrations WHERE id IN (34101,34102)",
-            &[],
-        )
-        .await?;
-        c.execute("INSERT INTO saml_sp_registrations(id,idp_entity_id,idp_metadata_url,idp_sso_url,idp_cert_enc,sp_entity_id,sp_acs_url,group_mappings) VALUES(34101,$1,$2,'',pgp_sym_encrypt('unused-cert',$3),'https://auth.idfed3.test/ignored/path','','[]')",&[&entity,&metadata(binding),&ENC]).await?;
-        c.execute(
-            "SELECT pg_notify('config_changed','{\"key\":\"saml_sp\"}')",
-            &[],
-        )
-        .await?;
+        setjoin_conformance::identity::seed_idp(&c, entity, binding, ENC).await?;
         let mut config = config()?;
         config.direct_dsn = db.direct.clone();
         let native = Arc::new(
@@ -160,7 +147,7 @@ impl Env {
         let metrics = if !self.recording {
             request(self.gw.addr, "GET", "/_gateway/metrics", String::new(), &[])
                 .await
-                .map(|r| r.2.contains("setjoin_gateway_proxied_to_go_total 0"))
+                .map(|r| setjoin_conformance::active_metrics(&r.2))
         } else {
             Ok(true)
         };
@@ -421,7 +408,7 @@ pub async fn login(kind: &str, mutant: bool) -> Result<(), Err> {
         }else{check(&format!("login-{kind}"),&actual,env.recording)?;}
         if !env.recording {
             let r=request(env.gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;
-            if !r.2.contains("setjoin_gateway_proxied_to_go_total 0") {return Err("SAML replay proxied to Go".into());}
+            if !setjoin_conformance::active_metrics(&r.2) {return Err("invalid host metrics".into());}
         }
         Ok(())
     }.await;

@@ -5,8 +5,8 @@ use crate::common::{self, BoxError};
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 fn token(user: i64) -> String {
@@ -179,13 +179,9 @@ pub async fn run(action: &str, label: &str, mutant: &str) -> Result<(), BoxError
         let make=|dsn:&str|setjoin_pg::AppPool::from_dsn(dsn,2).map(|e|e.with_audit_keys("22".repeat(32),if label=="keyed"{"33".repeat(32)}else{String::new()})).map_err(|e|e.0);
         let make_worker=|dsn:&str|setjoin_pg::WorkerPool::from_dsn(dsn,2).map(|e|e.with_audit_keys("22".repeat(32),if label=="keyed"{"33".repeat(32)}else{String::new()})).map_err(|e|e.0);
         let adapter={ let __tx_app = make(&request_dsn)?; let __tx_worker = make_worker(&worker_dsn)?; setjoin_http_adapters::retention_audit::RetentionAuditRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker: __tx_worker,keys:Arc::new(common::recovery_keys()),issuer:"mailserver".into()} };
-        let table=RouteTable::proxy_all().with(mutants::Status{inner:adapter,change:mutant=="status"});
-        let mut inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().unwrap(){if r["family"]=="F04"&&r["slice"]=="retention-audit"{
-         if recording{r["state"]=json!("OFF");r["upstream"]=json!("go-mail");}
-         else if r["state"]!="ON"||r["upstream"]!="local-rust"||r["oracle_commands"]!=json!([""]){return Err(format!("bundled route is not qualified ON: {} {}",r["method"],r["path"]).into());}
-        }}
-        let gateway=Gateway::new(Config{upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},table)?.with_inventory(&inventory.to_string())?;
+        let table=RouteTable::default().with(mutants::Status{inner:adapter,change:mutant=="status"});
+        crate::common::assert_admin_routes(4, &["/admin/audit", "/admin/content-search", "/admin/retention"], 14);
+        let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},table)?;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let addr=listener.local_addr()?;let server=tokio::spawn(gateway.serve(listener));
         let(method,path)=route(action);let mut external=path.replace("{id}",if label=="invalid"{"bad"}else{"960002"});if label=="bad-query"||(label=="invalid"&&matches!(action,"log_get"|"log_prune")){external+="?limit=-1&offset=wat";}let mut body=if action=="search"{r#"{"keywords":"oracle"}"#}else if action=="audit_set"{r#"{"level":"full","reasonRequiredAreas":["roles","audit"],"reason":"Policy <change>","updatedBy":-42}"#}else if action=="log_set"{r#"{"messageTraceDays":7,"mailboxAuditLogDays":null,"authEventDays":-4,"webhookDeliveryDays":30}"#}else if action=="update"{r#"{"name":"Renamed <policy>","description":"","retainDays":60,"action":"archive","isDefault":true}"#}else if action=="create"{r#"{"name":"New <policy>","description":"Evidence","retainDays":14,"createdBy":-42}"#}else{""}.to_owned();
         if action=="audit_list"{external+=match label{"invalid"=>"?user_id=wat","invalid-utf8"=>"?q=%ff","all"=>"","filter"=>"?target_type=message&q=formula","empty"=>"?action=missing","pagination"=>"?limit=1&offset=1",_=>"?action=compl2.seed"};}
@@ -271,7 +267,7 @@ pub async fn run(action: &str, label: &str, mutant: &str) -> Result<(), BoxError
         if matches!(action,"search"|"purge"){for(channel,events)in[("tag:<mailbox-a>",tags_a.drain(&owner).await?),("tag:<mailbox-b>",tags_b.drain(&owner).await?)]{for e in events{let mut payload:Value=serde_json::from_str(&e)?;content_ids(&mut payload,"",&a,&other);notify.push(json!({"channel":channel,"payload":payload}));}}}
         let mut recorded_body=body.clone();if matches!(action,"search"|"purge"){if let Ok(mut parsed)=serde_json::from_str::<Value>(&body){content_ids(&mut parsed,"",&a,&other);recorded_body=parsed.to_string();}}
         let observation=json!({"request":{"method":method,"path":path,"body":recorded_body},"response":{"status":status,"headers":headers,"body":text},"effects":effects,"audit":audit,"notify":notify});
-        if !recording{let metrics=common::send(addr,Request::get("/_gateway/metrics").body(common::full(""))?).await;let metrics=String::from_utf8(common::body_bytes(metrics).await.to_vec())?;if !metrics.lines().any(|l|l=="setjoin_gateway_proxied_to_go_by_family_total{family=\"F04\"} 0"){return Err(format!("native route proxied: {metrics}").into());}}
+        if !recording{let metrics=common::send(addr,Request::get("/_gateway/metrics").body(common::full(""))?).await;let metrics=String::from_utf8(common::body_bytes(metrics).await.to_vec())?;if !setjoin_conformance::active_metrics(&metrics){return Err(format!("invalid host metrics {metrics}").into());}}
         server.abort();let _=server.await;
         if let Some(task)=commit_wire{
          let cut=tokio::time::timeout(std::time::Duration::from_secs(5),task).await???;
@@ -695,12 +691,11 @@ pub async fn retention_policy_create_archive() -> Result<(), BoxError> {
         } };
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(adapter),
+            RouteTable::default().with(adapter),
         )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;

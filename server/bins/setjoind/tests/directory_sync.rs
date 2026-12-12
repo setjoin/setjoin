@@ -133,10 +133,10 @@ mutant!(
 async fn wave3c_dirsync_regressions() -> Result<(), common::BoxError> {
     use hyper::Request;
     use serde_json::{json, Value};
-    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_admin_adapters::directory_sync::DirectorySyncRoute;
-    use setjoind::{Config, Gateway, RouteTable};
+    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_http_adapters::TrustedProxies;
+    use setjoind::{Config, Gateway, RouteTable};
     use std::sync::Arc;
 
     let Some(db) = Db::for_case("dirsync-wave3c-regressions") else {
@@ -176,29 +176,15 @@ async fn wave3c_dirsync_regressions() -> Result<(), common::BoxError> {
         ldap: None,
         ad: None,
     };
-    let mut inventory: Value = serde_json::from_str(include_str!("../route-inventory.json"))?;
-    for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-        let ldap_read = r["method"] == "GET"
-            && matches!(
-                r["path"].as_str(),
-                Some("/admin/ldap/config" | "/admin/ldap/sync-log")
-            );
-        if r["family"] == "F02" && (r["slice"] == "ad-admin" || ldap_read) {
-            r["state"] = json!("ON");
-            r["upstream"] = json!("local-rust");
-            r["oracle_commands"] = json!([""]);
-        }
-    }
+
     let gateway = Gateway::new(
         Config {
-            upstream: None,
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
         },
-        RouteTable::proxy_all().with(adapter),
-    )?
-    .with_inventory(&inventory.to_string())?;
+        RouteTable::default().with(adapter),
+    )?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = tokio::spawn(gateway.serve(listener));

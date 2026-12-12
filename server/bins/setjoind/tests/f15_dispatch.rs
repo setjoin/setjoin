@@ -3,8 +3,8 @@ use crate::common;
 use crate::office_fixture;
 use hyper::{Request, Response};
 use setjoin_conformance::harness::Db;
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -14,14 +14,14 @@ async fn every_f15_registration_dispatches_without_go() -> Result<(), common::Bo
     run(false, false).await
 }
 #[tokio::test]
-async fn f15_kill_switch_forwards_the_identical_requests() -> Result<(), common::BoxError> {
+async fn office_routes_never_delegate_to_remote_auth() -> Result<(), common::BoxError> {
     run(true, false).await
 }
 #[tokio::test]
-async fn f15_inventory_rollback_forwards_the_identical_requests() -> Result<(), common::BoxError> {
+async fn invalid_office_auth_base_is_refused() -> Result<(), common::BoxError> {
     run(false, true).await
 }
-async fn run(kill: bool, rollback: bool) -> Result<(), common::BoxError> {
+async fn run(remote_auth: bool, invalid_auth: bool) -> Result<(), common::BoxError> {
     let _serial = office_fixture::SERIAL.lock().await;
     let Some(db) = Db::for_case("f15-dispatch") else {
         return Ok(());
@@ -39,7 +39,7 @@ async fn run(kill: bool, rollback: bool) -> Result<(), common::BoxError> {
                 observed.fetch_add(1, Ordering::SeqCst);
                 Response::builder()
                     .status(202)
-                    .body(common::full("Go rollback"))
+                    .body(common::full("unexpected delegate"))
                     .unwrap()
             }
         })
@@ -55,45 +55,34 @@ async fn run(kill: bool, rollback: bool) -> Result<(), common::BoxError> {
                 exec,
                 keys: Arc::new(common::recovery_keys()),
                 issuer: "mailserver".into(),
-                store: Some(Arc::new(setjoin_worker_adapters::recovery_worker::S3Store::new(
-                    &format!("http://{s3}"),
-                    "mailblobs",
-                    "test-access",
-                    "test-secret",
-                )?)),
+                store: Some(Arc::new(
+                    setjoin_worker_adapters::recovery_worker::S3Store::new(
+                        &format!("http://{s3}"),
+                        "mailblobs",
+                        "test-access",
+                        "test-secret",
+                    )?,
+                )),
             }
         };
-        let table = RouteTable::proxy_all().with(setjoin_http_adapters::f15::F15Route::new(config));
+        let table = RouteTable::default().with(setjoin_http_adapters::f15::F15Route::new(config));
         let gateway = Gateway::new(
             Config {
-                upstream: if kill || rollback {
-                    Some(format!("http://{go}").parse()?)
-                } else {
-                    None
-                },
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
             table,
-        )?
-        .with_enabled(!kill);
-        let gateway = if rollback {
-            let mut inventory: serde_json::Value =
-                serde_json::from_str(setjoind::inventory::BUNDLED)?;
-            for r in inventory["routes"].as_array_mut().unwrap() {
-                if r["family"] == "F15" {
-                    r["state"] = "OFF".into();
-                    r["upstream"] = "go-mail".into();
-                }
-            }
-            if gateway.with_inventory(&inventory.to_string()).is_ok() {
-                return Err("F15 OFF/go-mail inventory should have been rejected".into());
-            }
-            if hits.load(Ordering::SeqCst) != 0 {
-                return Err("wrong Go rollback count".into());
-            }
+        )?;
+        if invalid_auth {
+            assert!(gateway
+                .with_rust_auth_upstream(format!("http://{go}/office").parse()?)
+                .is_err());
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
             return Ok::<_, common::BoxError>(());
+        }
+        let gateway = if remote_auth {
+            gateway.with_rust_auth_upstream(format!("http://{go}").parse()?)?
         } else {
             gateway
         };
@@ -158,12 +147,12 @@ async fn run(kill: bool, rollback: bool) -> Result<(), common::BoxError> {
         )
         .await;
         let text = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-        if !text.contains("setjoin_gateway_proxied_to_go_total 0") {
-            return Err(format!("native family reached Go: {text}").into());
+        if !setjoin_conformance::active_metrics(&text) {
+            return Err(format!("invalid host metrics {text}").into());
         }
         task.abort();
         if hits.load(Ordering::SeqCst) != 0 {
-            return Err("wrong Go rollback count".into());
+            return Err("unexpected auth request".into());
         }
         Ok::<_, common::BoxError>(())
     }

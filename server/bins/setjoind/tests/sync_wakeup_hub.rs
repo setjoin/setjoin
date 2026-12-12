@@ -43,9 +43,9 @@ use setjoin_http_adapters::jmap::{
     sync_hub::{ControlMessage, ScopeDescriptor, ScopeKind, SyncWakeupHub},
     JmapCommands, JmapRoute, JmapServices,
 };
+use setjoin_http_adapters::TrustedProxies;
 use setjoin_worker_adapters::notify_drain::NotifyIntentDrain;
 use setjoind::{Config, Gateway, RouteTable};
-use setjoin_http_adapters::TrustedProxies;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -131,13 +131,12 @@ impl GatewayHarness {
             WebSocketRoute::new(commands.clone(), db.direct.clone()).with_sync_hub(hub.clone());
         let sse = EventSourceRoute::new(&ws).with_sync_hub(hub.clone());
 
-        let routes = RouteTable::proxy_all()
+        let routes = RouteTable::default()
             .with(ws)
             .with(sse)
             .with(JmapRoute::new(commands));
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: Duration::from_secs(30),
                 edge_limit: None,
@@ -1868,10 +1867,9 @@ async fn sync_hub_none_ws_and_sse_fallback_stay_open() -> Result<(), BoxError> {
     // Explicit without_sync_hub() -> sync_hub resolves to None while PushHub stays live (legacy fallback mode).
     let ws = WebSocketRoute::new(commands.clone(), db.direct.clone()).without_sync_hub();
     let sse = EventSourceRoute::new(&ws);
-    let routes = RouteTable::proxy_all().with(ws).with(sse);
+    let routes = RouteTable::default().with(ws).with(sse);
     let gateway = Gateway::new(
         Config {
-            upstream: None,
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: Duration::from_secs(30),
             edge_limit: None,

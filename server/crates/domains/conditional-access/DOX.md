@@ -89,8 +89,8 @@ seam, with condition traces, scope/exclusions, grant combination, AAL and remedi
   `directory_groups` and `user_group_members`; `ca_auth_strength_set` handles JSON null combinations
   and partial updates; `signin`/`why` emit `null` for NULL `source_ip`; `why-lookup` unknown user is
   404 `{"found":false}`; `impact` 22023 is 400 `request failed`.
-- Worker `user-risk` (`crates/worker-adapters/src/user_risk_worker.rs`): `RUST_WORKERS_ON=user-risk` needs
-  `GO_WORKERS_OFF=user-risk`; reads `feature.user_risk` from the DB row each tick. Oracle
+- Select `user-risk` (`crates/worker-adapters/src/user_risk_worker.rs`) with
+  `RUST_WORKERS_ON=user-risk`. It reads `feature.user_risk` from the database each tick. Oracle
   `tests/user_risk_worker.rs` (overlay `tests/conformance/conditional-access/user_risk_tick_test.go.txt`).
 - Oracle `tests/ca_remaining_oracle/mod.rs`, target `ca_remaining`; batch driver `GOFREE_CA2_CASES`
   runs many cases against one Go process.

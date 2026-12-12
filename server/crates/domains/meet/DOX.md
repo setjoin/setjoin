@@ -50,10 +50,9 @@ The seven routes default ON/local-rust. `meet_recorded` replays 43 frozen-Go cas
 (HTTP, committed rows, chat and core audits with independent chain verification,
 `meet:`/`chat:` notifications) plus per-route changed-status mutants, planted SQL
 mutants (no audit on create; no notify, double `change_seq` bump and no tenant filter
-on lock) and both COMMIT-loss cuts. Native replay requires zero total and F13 Go proxy
-counters. `meet_dispatch` runs the real executable: native, global kill, inventory
-rollback (external `/api` mount and F13 counter retained), LiveKit unconfigured and
-entitlement denial with Go absent (#188). Configured HS256/SM2 keys are shared
+on lock) and both COMMIT-loss cuts. `meet_dispatch` runs the real executable
+against native routes and invalid listener settings, unconfigured LiveKit
+and entitlement denial (#188). Public verification keys are shared
 with identity (#112/#114); guest admission uses the shared program/route belt
 and mailbox-less user proof (#188).
 

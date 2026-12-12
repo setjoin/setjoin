@@ -58,10 +58,8 @@ unpaired UTF-16 escapes. Recorded errors include malformed bodies, integer range
 GxP retention floors, federation rejection, query faults and audit rollback.
 Read audit faults remain best effort; CSV chain-summary faults preserve its rows.
 
-The six `golden-routes` entries default ON/local-rust. Ordinary HTTP replay uses
-that bundled inventory with no Go upstream and requires zero total/F12 Go proxy
-counters; global and inventory kill-switch cases forward all six original
-requests. Inventory rollback retains the external mount and F12 proxy counter. The real
+All six `golden-routes` entries are local. HTTP replay exercises the compiled
+registrations and checks the native metrics endpoint. The real
 no-audit, authority-filter and double-bump mutants reject, as do six response
 mutants. Under the #266 orchestrator ruling, the shared adequacy gate reports
 `no-notify` not-applicable: all 66 recorded observations have empty notifications.
@@ -96,11 +94,10 @@ catalog owns scheduling/singleton lifetime for `chat-chain-anchor` (02:40,
 300-second timeout, `chat_purge_run()`). Their reducers enforce the compliance
 toggle. Transfer requires a recorded one-tick effects oracle and explicit
 executable registration; catalog presence alone transfers nothing. The TTL task now has that qualification and an executable runtime key
-`chat-unfurl-reap`, paired with the same Go OFF key. Both cron tasks now have native callbacks
+`chat-unfurl-reap`. Both cron tasks have native callbacks
 (gateway `chat_workers::chain_anchor`, `purge_expired`: exactly Go's one reducer statement)
 qualified by `chat_cron_recorded` and run via `RUST_WORKERS_ON=cron:<task>`
-paired with `GO_WORKERS_OFF=cron:<task>` (per-task locks, #365). Presence
-is process-local state and Go's copy is retained until Go deletion.
+with per-task locks (#365). Presence is process-local.
 
 ## Part B adapters
 
@@ -175,8 +172,8 @@ The 27 `sub-router-a` registrations default ON/local-rust after their recorded
 floors and per-route mutants. Native replay uses that bundled inventory directly.
 Typing remains native with federation enabled (#347); only committed local
 signals reach the detached, user-scoped federation typing producer. URL sends
-remain native with unfurl disabled or enabled (#418). HTTP/effect replays require
-zero Go counters; real fedharness typing covers both TLS roles.
+remain native with unfurl disabled or enabled (#418). Replay covers HTTP and
+durable effects. Real fedharness typing covers both TLS roles.
 
 Typed JSON strings follow Go's replacement rules; send's RawMessage payload and
 attachments retain original bytes/escapes for the SQL JSONB parser. Their raw
@@ -208,9 +205,8 @@ calls `audit_write` with the authenticated actor, trusted peer IP and routine ti
 The reducer owns audit-policy suppression; failure/Unknown never replaces the
 denial or retries the audit. Request bodies and query identity fields grant nothing.
 
-Part B qualification additionally requires zero total/F12 proxy counters, preserves
-both rollback switches on all registrations, and replays the original presence floors natively with Go unset (#418). The
-mount keeps its existing forwarding contract. A private search-path fault function records
+Part B qualification checks the compiled registrations, native metrics and
+original presence behavior (#418). A private search-path fault function records
 the saves query-failure 500 without changing canonical SQL. No accepted divergence.
 
 Presence uses the shared WebSocket/SSE #318/#319 connection registry. Its three

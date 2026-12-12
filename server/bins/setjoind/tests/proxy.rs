@@ -447,6 +447,12 @@ async fn upstream_down_is_bad_gateway_and_health_stays_up() {
     assert_eq!(body_bytes(health).await, "ok\n");
 }
 
+/// The adapter's real HTTP transport must report a failed connection as 502.
+fn unreachable_service() -> Upstream {
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    replay_client(socket.local_addr().unwrap())
+}
+
 /// Only this test adapter owns the fallback transport.
 struct TakeWhenAsked(Upstream);
 
@@ -468,16 +474,15 @@ impl Intercept for TakeWhenAsked {
 }
 
 #[tokio::test]
-async fn unset_go_upstream_serves_claimed_routes_and_fails_closed_on_fallback() {
+async fn unreachable_external_service_only_affects_delegated_requests() {
     let config = setjoind::Config {
-        upstream: None,
         trusted_proxies: setjoin_http_adapters::TrustedProxies::parse("").unwrap(),
         upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
         edge_limit: None,
     };
     let server = setjoind::Gateway::new(
         config,
-        RouteTable::proxy_all().with(TakeWhenAsked(Upstream::disabled())),
+        RouteTable::default().with(TakeWhenAsked(unreachable_service())),
     )
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -649,39 +654,17 @@ async fn booking_write_budget_is_shared_across_rust_and_go_routes() {
     }
 
     let mail = fake_upstream(|_| async { Response::new(full("go")) }).await;
-    let mut inventory: serde_json::Value =
-        serde_json::from_str(include_str!("../route-inventory.json")).unwrap();
-    let original = inventory["routes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|route| {
-            route["listener"] == "gateway"
-                && route["method"] == "POST"
-                && route["path"] == "/public/booking/{slug}/book"
-        })
-        .unwrap();
-    let mut transferred = original.clone();
-    transferred["path"] = "/api/public/booking/{slug}/book".into();
-    transferred["state"] = "ON".into();
-    transferred["upstream"] = "local-rust".into();
-    inventory["routes"]
-        .as_array_mut()
-        .unwrap()
-        .push(transferred);
+    common::assert_native_route(17, "POST", "/public/booking/{slug}/book");
     let gateway = setjoind::Gateway::new(
         setjoind::Config {
-            upstream: Some(format!("http://{mail}").parse().unwrap()),
             trusted_proxies: setjoin_http_adapters::TrustedProxies::parse("").unwrap(),
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: Some(common::edge(600)),
         },
-        RouteTable::proxy_all()
+        RouteTable::default()
             .with(Booking)
             .with(ForwardAll(replay_client(mail))),
     )
-    .unwrap()
-    .with_inventory(&inventory.to_string())
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -747,12 +730,11 @@ async fn admin_routes_share_go_s_sixty_per_minute_budget() {
 
 #[tokio::test]
 async fn auth_budget_is_shared_between_mail_and_direct_auth_upstreams() {
-    enough_window_time(15 * 60).await;
     let mail = fake_upstream(|_| async { Response::new(full("mail")) }).await;
+    enough_window_time(15 * 60).await;
     let auth = fake_upstream(|_| async { Response::new(full("auth")) }).await;
     let gateway = setjoind::Gateway::new(
         setjoind::Config {
-            upstream: Some(format!("http://{mail}").parse().unwrap()),
             trusted_proxies: setjoin_http_adapters::TrustedProxies::parse("").unwrap(),
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: Some(common::edge(600)),
@@ -955,7 +937,6 @@ async fn guest_gate_precedes_route_budget_without_exposing_a_429() {
 #[tokio::test]
 async fn qualified_auth_process_owns_threat_admission() {
     use setjoin_http_adapters::jmap::limit::{EdgeLimit, Limiter};
-    let mail = fake_upstream(|_| async { Response::new(full("mail")) }).await;
     let rust = fake_upstream(|req| async move {
         let reason = match req.headers()["x-forwarded-for"].to_str().unwrap() {
             "198.51.100.72" => "threat_blocked",
@@ -983,30 +964,17 @@ async fn qualified_auth_process_owns_threat_admission() {
             .unwrap()
     })
     .await;
-    let mut inventory: serde_json::Value =
-        serde_json::from_str(include_str!("../route-inventory.json")).unwrap();
-    for route in inventory["routes"].as_array_mut().unwrap() {
-        if route["listener"] == "auth"
-            && route["method"] == "POST"
-            && route["path"] == "/auth/login"
-        {
-            route["state"] = "ON".into();
-            route["upstream"] = "rust-auth".into();
-        }
-    }
+
     let gateway = setjoind::Gateway::new(
         setjoind::Config {
-            upstream: Some(format!("http://{mail}").parse().unwrap()),
             trusted_proxies: setjoin_http_adapters::TrustedProxies::parse("127.0.0.1").unwrap(),
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: Some(EdgeLimit::for_front_door(Limiter::new(600, 60))),
         },
-        RouteTable::proxy_all(),
+        RouteTable::default(),
     )
     .unwrap()
     .with_rust_auth_upstream(format!("http://{rust}").parse().unwrap())
-    .unwrap()
-    .with_inventory(&inventory.to_string())
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1062,29 +1030,17 @@ async fn resolved_disabled_scim_is_not_registered_and_never_proxies() {
             .unwrap()
     })
     .await;
-    let mut inventory: serde_json::Value =
-        serde_json::from_str(include_str!("../route-inventory.json")).unwrap();
-    for route in inventory["routes"].as_array_mut().unwrap() {
-        if route["listener"] == "gateway"
-            && route["method"] == "GET"
-            && route["path"] == "/scim/v2/Users"
-        {
-            route["state"] = "ON".into();
-            route["upstream"] = "local-rust".into();
-        }
-    }
+
     let gateway = setjoind::Gateway::new(
         setjoind::Config {
-            upstream: Some(format!("http://{mail}").parse().unwrap()),
             trusted_proxies: setjoin_http_adapters::TrustedProxies::parse("").unwrap(),
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: Some(common::edge(600)),
         },
-        RouteTable::proxy_all().with(Scim),
+        RouteTable::default().with(Scim),
     )
-    .unwrap()
-    .with_inventory(&inventory.to_string())
     .unwrap();
+    let gateway = common::with_auth_probe(gateway, Some(mail));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(gateway.serve(listener));
@@ -1097,9 +1053,7 @@ async fn resolved_disabled_scim_is_not_registered_and_never_proxies() {
     )
     .await;
     let metrics = String::from_utf8(body_bytes(metrics).await.to_vec()).unwrap();
-    assert!(metrics
-        .lines()
-        .any(|line| line == "setjoin_gateway_proxied_to_go_total 0"));
+    assert!(setjoin_conformance::active_metrics(&metrics));
 }
 
 /// #357: Go's coreLimit answers every over-budget request; with the budget spent
@@ -1107,7 +1061,7 @@ async fn resolved_disabled_scim_is_not_registered_and_never_proxies() {
 #[tokio::test]
 async fn budget_spent_is_go_s_429_without_reaching_go() {
     let upstream = fake_upstream(|_req| async move { Response::new(full("go")) }).await;
-    let gw = common::gateway_limited(upstream, RouteTable::proxy_all(), common::edge(0)).await;
+    let gw = common::gateway_limited(upstream, RouteTable::default(), common::edge(0)).await;
     let t = std::time::Instant::now();
     let resp = send(gw, Request::get("/api/settings").body(full("")).unwrap()).await;
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -1124,18 +1078,16 @@ async fn budget_spent_is_go_s_429_without_reaching_go() {
 
 #[tokio::test]
 async fn ported_auth_requests_reach_rust_auth_upstream_directly() {
-    let mail = fake_upstream(|_| async { Response::new(full("mail")) }).await;
     let rust_auth = fake_upstream(|req| async move {
         Response::new(full(format!("rust auth {} {}", req.method(), req.uri())))
     })
     .await;
     let config = setjoind::Config {
-        upstream: Some(format!("http://{mail}").parse().unwrap()),
         trusted_proxies: setjoin_http_adapters::TrustedProxies::parse("").unwrap(),
         upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
         edge_limit: None,
     };
-    let gateway = setjoind::Gateway::new(config, RouteTable::proxy_all())
+    let gateway = setjoind::Gateway::new(config, RouteTable::default())
         .unwrap()
         .with_rust_auth_upstream(format!("http://{rust_auth}").parse().unwrap())
         .unwrap();
@@ -1163,24 +1115,20 @@ async fn ported_auth_requests_reach_rust_auth_upstream_directly() {
 }
 
 #[tokio::test]
-async fn inventory_dispatches_to_local_and_rust_auth_without_go() {
+async fn compiled_routes_dispatch_to_local_and_rust_auth() {
     let rust_auth =
         fake_upstream(|req| async move { Response::new(full(format!("rust auth {}", req.uri()))) })
             .await;
-    let inventory = include_str!("../route-inventory.json");
     let gateway = setjoind::Gateway::new(
         setjoind::Config {
-            upstream: None,
             trusted_proxies: setjoin_http_adapters::TrustedProxies::parse("").unwrap(),
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
         },
-        RouteTable::proxy_all().with(TakeWhenAsked(Upstream::disabled())),
+        RouteTable::default().with(TakeWhenAsked(unreachable_service())),
     )
     .unwrap()
     .with_rust_auth_upstream(format!("http://{rust_auth}").parse().unwrap())
-    .unwrap()
-    .with_inventory(inventory)
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1221,20 +1169,20 @@ async fn inventory_dispatches_to_local_and_rust_auth_without_go() {
 }
 
 #[tokio::test]
-async fn legacy_with_enabled_false_never_forwards_to_go() {
+async fn health_and_claimed_routes_never_use_the_external_transport() {
     let mail =
         fake_upstream(|_| async { panic!("legacy Go upstream must never be reached") }).await;
     let gateway = setjoind::Gateway::new(
         setjoind::Config {
-            upstream: Some(format!("http://{mail}").parse().unwrap()),
             trusted_proxies: setjoin_http_adapters::TrustedProxies::parse("").unwrap(),
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
         },
-        RouteTable::proxy_all().with(TakeWhenAsked(Upstream::disabled())),
+        RouteTable::default().with(TakeWhenAsked(unreachable_service())),
     )
     .unwrap()
-    .with_enabled(false);
+    .with_rust_auth_upstream(format!("http://{mail}").parse().unwrap())
+    .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(gateway.serve(listener));
@@ -1254,16 +1202,15 @@ async fn legacy_with_enabled_false_never_forwards_to_go() {
 }
 
 #[tokio::test]
-async fn go_proxy_metrics_stay_zero_across_all_families() {
+async fn metrics_expose_active_gauges_without_retired_proxy_counters() {
     let rust_auth = fake_upstream(|_| async { Response::new(full("rust auth")) }).await;
     let gateway = setjoind::Gateway::new(
         setjoind::Config {
-            upstream: None,
             trusted_proxies: setjoin_http_adapters::TrustedProxies::parse("").unwrap(),
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
         },
-        RouteTable::proxy_all().with(TakeWhenAsked(Upstream::disabled())),
+        RouteTable::default().with(TakeWhenAsked(unreachable_service())),
     )
     .unwrap()
     .with_rust_auth_upstream(format!("http://{rust_auth}").parse().unwrap())
@@ -1282,8 +1229,11 @@ async fn go_proxy_metrics_stay_zero_across_all_families() {
         initial.headers()["content-type"],
         "text/plain; version=0.0.4; charset=utf-8"
     );
-    assert!(String::from_utf8_lossy(&body_bytes(initial).await)
-        .contains("setjoin_gateway_proxied_to_go_total 0\n"));
+    let initial_body = body_bytes(initial).await;
+    let initial_text = std::str::from_utf8(&initial_body).unwrap();
+    assert!(initial_text.contains("# TYPE setjoin_worm_arm_dead_letters gauge"));
+    assert!(initial_text.contains("# TYPE setjoin_gateway_jmap_continuity_signer_missing gauge"));
+    assert!(!initial_text.contains("proxied_to_go"));
     for (method, path, take) in [
         ("GET", HEALTH_PATH, "no"),
         ("POST", "/jmap", "yes"),
@@ -1310,23 +1260,25 @@ async fn go_proxy_metrics_stay_zero_across_all_families() {
         }
     }
     let body = String::from_utf8(body_bytes(metrics().await).await.to_vec()).unwrap();
-    for line in [
-        "setjoin_gateway_proxied_to_go_total 0",
-        "setjoin_gateway_proxied_to_go_by_family_total{family=\"F01\"} 0",
-        "setjoin_gateway_proxied_to_go_by_family_total{family=\"F18\"} 0",
-        "setjoin_gateway_proxied_to_go_by_family_total{family=\"F21\"} 0",
-        "setjoin_gateway_proxied_to_go_by_family_total{family=\"F22\"} 0",
-    ] {
-        assert!(
-            body.lines().any(|got| got == line),
-            "missing {line} in {body}"
-        );
-    }
+    assert_eq!(body, initial_text, "traffic must not add retired counters");
     assert_eq!(
         body_bytes(metrics().await).await,
         body,
-        "scrapes must not increment Go counters"
+        "scrapes must be read-only"
     );
+    let head = send(
+        addr,
+        Request::head("/_gateway/metrics").body(full("")).unwrap(),
+    )
+    .await;
+    assert_eq!(head.status(), 200);
+    assert!(body_bytes(head).await.is_empty());
+    let post = send(
+        addr,
+        Request::post("/_gateway/metrics").body(full("")).unwrap(),
+    )
+    .await;
+    assert_eq!(post.status(), 405);
 }
 
 #[tokio::test]
@@ -1338,26 +1290,22 @@ async fn auth_csrf_is_scoped_to_the_listener() {
     let paths = ["/auth/totp/verify", "/auth/webauthn/login/finish"];
     for auth_only in [false, true] {
         for limited in [true, false] {
-            let mut inventory: serde_json::Value =
-                serde_json::from_str(setjoind::inventory::BUNDLED).unwrap();
-            let routes = inventory["routes"].as_array_mut().unwrap();
-            if auth_only {
-                routes.retain(|row| row["listener"] == "auth");
-            }
             let gateway = setjoind::Gateway::new(
                 setjoind::Config {
-                    upstream: None,
                     trusted_proxies: setjoin_http_adapters::TrustedProxies::parse("").unwrap(),
                     upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                     edge_limit: limited.then(|| common::edge(600)),
                 },
-                RouteTable::proxy_all(),
+                RouteTable::default(),
             )
             .unwrap()
             .with_rust_auth_upstream(format!("http://{rust_auth}").parse().unwrap())
-            .unwrap()
-            .with_inventory(&inventory.to_string())
             .unwrap();
+            let gateway = if auth_only {
+                gateway.with_auth_routes()
+            } else {
+                gateway
+            };
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let server = tokio::spawn(gateway.serve(listener));
@@ -1406,7 +1354,6 @@ async fn auth_only_paths_reach_auth_without_overriding_gateway_routes() {
     let rust_auth = fake_upstream(|_| async { Response::new(full("rust auth")) }).await;
     let gateway = setjoind::Gateway::new(
         setjoind::Config {
-            upstream: Some(format!("http://{mail}").parse().unwrap()),
             trusted_proxies: setjoin_http_adapters::TrustedProxies::parse("").unwrap(),
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
@@ -1461,7 +1408,7 @@ async fn escaped_pinned_paths_share_the_same_route_budget() {
 #[tokio::test]
 async fn unmatched_route_without_adapter_returns_native_404_never_go() {
     let upstream = fake_upstream(|_| async { panic!("unmatched route must never reach Go") }).await;
-    let gateway = common::gateway(upstream, "", RouteTable::proxy_all()).await;
+    let gateway = common::gateway(upstream, "", RouteTable::default()).await;
     let response = send(
         gateway,
         Request::post("/api/admin/departments")
@@ -1487,7 +1434,7 @@ async fn unlimited_local_adapters_still_enforce_global_csrf() {
         }
     }
     let upstream = fake_upstream(|_| async { panic!("CSRF denial reached Go") }).await;
-    let gateway = common::gateway(upstream, "", RouteTable::proxy_all().with(Local)).await;
+    let gateway = common::gateway(upstream, "", RouteTable::default().with(Local)).await;
     let response = send(
         gateway,
         Request::post("/api/admin/departments")

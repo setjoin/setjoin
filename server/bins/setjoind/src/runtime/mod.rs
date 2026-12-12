@@ -1,13 +1,8 @@
-//! Reusable server runtime extracted from `bins/setjoind/src/bin/setjoin-server.rs` (#543).
-//!
-//! Both `setjoin-server` (legacy wrapper) and `setjoind` (unified binary with
-//! `--subsystems=all|http,auth,protocols,workers`) execute through
-//! [`run_with_options`], parameterized by [`RuntimeOptions`].
+//! Run the selected setjoind listeners and supervised tasks under one shutdown deadline.
 
 pub mod routes;
 pub mod workers;
 
-use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -76,14 +71,6 @@ pub struct RuntimeOptions {
     /// tears down (#543).
     pub extra_tasks: Vec<DeferredTask>,
     pub boot_posture: Arc<setjoin_boot::BootPosture>,
-    /// Start `NotifyIntentDrain` unconditionally when `subsystems.workers` and
-    /// `DB_DSN` are configured (true in `setjoind`, false in legacy `setjoin-server`
-    /// which gates it on `RUST_WORKERS_ON=notify-intent-drain`).
-    pub always_run_notify_drain: bool,
-    /// Start the durable WorkQueue scheduled-action consumer automatically under
-    /// `subsystems.workers` (false in legacy `setjoin-server` unless opted in via
-    /// `RUST_WORKERS_ON=work-queue`).
-    pub enable_work_queue: bool,
     /// Optional long-lived capability `TxFactory` injected by `setjoind`.
     pub tx_factory: Option<setjoin_authz::principals::TxFactory>,
     /// Optional long-lived `WorkerPool` injected by `setjoind`.
@@ -112,163 +99,8 @@ impl RuntimeOptions {
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             extra_tasks: Vec::new(),
             boot_posture,
-            always_run_notify_drain: subsystems.workers,
-            enable_work_queue: false,
             tx_factory: None,
             worker_pool: None,
-        }
-    }
-
-    /// Legacy `setjoin-server` defaults.
-    pub fn legacy(
-        activated: Activated,
-        sd_notify: SdNotify,
-        boot_posture: Arc<setjoin_boot::BootPosture>,
-    ) -> Self {
-        Self {
-            reload_auth_on_sighup: false,
-            // Wave 2.1 (#548): run NotifyIntentDrain unconditionally in default
-            // setjoin-server so app_notify never strands intents; honor the
-            // legacy idle matrix (RUST_WORKERS_ON="" + GO_WORKERS_OFF=notify-intent-drain).
-            always_run_notify_drain: !(std::env::var("RUST_WORKERS_ON").as_deref() == Ok("")
-                && workers::listed("GO_WORKERS_OFF", crate::notify_drain::NAME)),
-            ..Self::new(
-                Subsystems::ALL,
-                activated,
-                sd_notify,
-                CancellationToken::new(),
-                boot_posture,
-            )
-        }
-    }
-}
-
-/// Legacy `setjoin-server` binary entry point (preserves 100% of existing
-/// `bins/setjoind` startup, validation, and CLI contracts).
-pub fn run_legacy_cli() -> ExitCode {
-    setjoin_tls::install_default_provider();
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
-        println!("setjoin-server {}", env!("CARGO_PKG_VERSION"));
-        return ExitCode::SUCCESS;
-    }
-    let sd_notify = SdNotify::from_env_and_scrub();
-    if let Some(error) = crate::routes::override_error_from_env() {
-        eprintln!("setjoin-gateway: {error}");
-        return ExitCode::FAILURE;
-    }
-    if let Some(err) = crate::acme::retirement_error_from_env() {
-        eprintln!("setjoin-gateway: {err}");
-        return ExitCode::FAILURE;
-    }
-    let environment: Vec<(String, String)> = std::env::vars().collect();
-    let env_get = |k: &str| {
-        environment
-            .iter()
-            .rev()
-            .find(|(name, _)| name == k)
-            .map(|(_, value)| value.as_str())
-    };
-    let explicit_worm_env = environment
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("WORM_MODE") || k.eq_ignore_ascii_case("WORM__MODE"));
-    let explicit_storage_env = environment.iter().any(|(k, v)| {
-        !v.is_empty()
-            && ([
-                "S3_ENDPOINT",
-                "S3__ENDPOINT",
-                "S3_BUCKET",
-                "S3__BUCKET",
-                "S3_ACCESS_KEY",
-                "S3_SECRET_KEY",
-            ]
-            .iter()
-            .any(|name| k.eq_ignore_ascii_case(name))
-                || matches!(
-                    k.as_str(),
-                    "MINIO_ENDPOINT" | "MINIO_BUCKET" | "MINIO_ACCESS_KEY" | "MINIO_SECRET_KEY"
-                ))
-    });
-    let socket_activated = env_get("LISTEN_PID")
-        .is_some_and(|pid| pid == std::process::id().to_string())
-        && env_get("LISTEN_FDS")
-            .and_then(|fds| fds.parse::<usize>().ok())
-            .is_some_and(|n| n > 0);
-    let settings = match crate::configuration::Settings::load_ordered(&environment) {
-        Ok(settings) => settings,
-        Err(error) => {
-            eprintln!("setjoin-gateway: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    if env_get("SETJOIN_CONFIG").is_some_and(|path| !path.is_empty()) {
-        if let Err(error) = settings.validate() {
-            eprintln!("setjoin-gateway: {error}");
-            return ExitCode::FAILURE;
-        }
-    }
-    settings.install_startup_environment();
-    let db_backed = std::env::var("DB_DSN").ok().is_some_and(|s| !s.is_empty());
-    if db_backed && socket_activated {
-        if !explicit_worm_env {
-            eprintln!(
-                "setjoin-gateway: systemd-activated gateway requires explicit WORM_MODE (empty when disabled) in gateway.env; run upgrade.sh refresh-gateway-env before activating"
-            );
-            return ExitCode::FAILURE;
-        }
-        let worm = crate::compliance::WormConfig::from_settings(&settings);
-        if worm.mode_enabled && !explicit_storage_env {
-            eprintln!(
-                "setjoin-gateway: WORM_MODE is enabled in gateway settings, but no S3_*/MINIO_* storage settings were loaded; run upgrade.sh refresh-gateway-env before activating"
-            );
-            return ExitCode::FAILURE;
-        }
-    }
-    let configuration = match crate::configuration::Runtime::new_ordered(environment, settings) {
-        Ok(configuration) => Arc::new(configuration),
-        Err(error) => {
-            eprintln!("setjoin-gateway: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    // Capture + FD_CLOEXEC inherited systemd descriptors BEFORE building the
-    // Tokio runtime so FD 3+ is never Tokio's own epoll/eventfd descriptor.
-    let captured = match crate::activation::capture_from_env() {
-        Ok(captured) => captured,
-        Err(err) => {
-            eprintln!("setjoin-gateway: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("setjoin-gateway: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let boot_posture = match runtime.block_on(setjoin_boot::run()) {
-        Ok(posture) => Arc::new(posture),
-        Err(refusal) => {
-            drop(captured);
-            return ExitCode::from(refusal.exit_code);
-        }
-    };
-    let activated = match runtime.block_on(async { captured.into_activated() }) {
-        Ok(activated) => activated,
-        Err(err) => {
-            eprintln!("setjoin-gateway: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let options = RuntimeOptions::legacy(activated, sd_notify, boot_posture);
-    match runtime.block_on(run_with_options(configuration, options)) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("setjoin-gateway: {err}");
-            ExitCode::FAILURE
         }
     }
 }
@@ -310,26 +142,7 @@ pub async fn run_with_options(
         .await;
 
     let listen = std::env::var("GATEWAY_LISTEN").unwrap_or_else(|_| "127.0.0.1:8090".into());
-    if std::env::var("GATEWAY_UPSTREAM")
-        .ok()
-        .is_some_and(|v| !v.is_empty())
-    {
-        eprintln!(
-            "setjoin-gateway: WARNING: GATEWAY_UPSTREAM is deprecated and ignored (Go mailserver forwarding has been removed)"
-        );
-    }
     let trusted = std::env::var("GATEWAY_TRUSTED_PROXIES").unwrap_or_default();
-    match std::env::var("GATEWAY_ENABLED").as_deref() {
-        Err(_) | Ok("") | Ok("true") | Ok("1") => {}
-        Ok("false") | Ok("0") => {
-            return Err(
-                "GATEWAY_ENABLED=false is no longer supported; legacy Go proxy-all mode has been removed"
-                    .into(),
-            );
-        }
-        _ => return Err("GATEWAY_ENABLED must be true/false or 1/0".into()),
-    }
-
     let activated = options.activated;
     if subsystems.http {
         crate::tls_runtime::guard_activation(
@@ -380,12 +193,10 @@ pub async fn run_with_options(
         None
     };
     let session_worker = if subsystems.workers || subsystems.http || subsystems.protocols {
-        let sw = workers::session_worker()?;
+        let sw = workers::session_worker(subsystems.auth)?;
         if let Some((ref denylist, _)) = sw {
             if let Err(err) = denylist.refresh_once().await {
-                eprintln!(
-                    "setjoin-gateway: initial session denylist load failed (failing closed): {err}"
-                );
+                eprintln!("setjoind: initial session denylist load failed (failing closed): {err}");
             }
         }
         sw
@@ -425,13 +236,13 @@ pub async fn run_with_options(
     } else {
         (None, None)
     };
-    let notify_drain = if subsystems.workers || options.always_run_notify_drain {
-        workers::notify_drain_worker(options.always_run_notify_drain)?
+    let notify_drain = if subsystems.workers {
+        workers::notify_drain_worker()?
     } else {
         None
     };
     let work_queue = if subsystems.workers {
-        workers::work_queue_worker(options.enable_work_queue, options.listen_hub.clone()).await?
+        workers::work_queue_worker(options.listen_hub.clone()).await?
     } else {
         None
     };
@@ -549,7 +360,7 @@ pub async fn run_with_options(
         let health = search_runtime_raw.health();
         if !health.is_healthy() {
             eprintln!(
-                "setjoin-gateway: Tier-2 search enabled but degraded ({health:?}); falling back to Tier-1 PostgreSQL baseline"
+                "setjoind: Tier-2 search enabled but degraded ({health:?}); falling back to Tier-1 PostgreSQL baseline"
             );
         }
     }
@@ -615,7 +426,7 @@ pub async fn run_with_options(
                 Ok(_) => Some(pool),
                 Err(err) => {
                     eprintln!(
-                        "setjoin-gateway: HTTP-only search worker pool failed BYPASSRLS verification ({err:?}); disabling follower leader discovery"
+                        "setjoind: HTTP-only search worker pool failed BYPASSRLS verification ({err:?}); disabling follower leader discovery"
                     );
                     None
                 }
@@ -692,7 +503,7 @@ pub async fn run_with_options(
                                 .and_then(|r| r.try_get(1).ok())
                                 .unwrap_or_else(|| "unknown".to_owned());
                             eprintln!(
-                                "setjoin-gateway: Tier-2 search facade AppPool role '{role}' holds SUPERUSER/BYPASSRLS (configure DB_APP_DSN with a NOBYPASSRLS role); disabling Tier-2 facade and deferring to canonical Tier-1 PG"
+                                "setjoind: Tier-2 search facade AppPool role '{role}' holds SUPERUSER/BYPASSRLS (configure DB_APP_DSN with a NOBYPASSRLS role); disabling Tier-2 facade and deferring to canonical Tier-1 PG"
                             );
                             false
                         } else {
@@ -701,7 +512,7 @@ pub async fn run_with_options(
                     }
                     Err(err) => {
                         eprintln!(
-                            "setjoin-gateway: Tier-2 search facade AppPool posture probe failed ({err:?}); disabling facade"
+                            "setjoind: Tier-2 search facade AppPool posture probe failed ({err:?}); disabling facade"
                         );
                         false
                     }
@@ -805,8 +616,8 @@ pub async fn run_with_options(
     }
 
     let imap_on = subsystems.protocols && (activated.imap.is_some() || activated.imaps.is_some());
-    let smtp_off = if subsystems.protocols {
-        crate::smtp_runtime::required_off(
+    let smtp_protocols = if subsystems.protocols {
+        crate::smtp_runtime::active_protocols(
             activated.smtp.is_some(),
             activated.smtps.is_some(),
             activated.submission.is_some(),
@@ -818,7 +629,7 @@ pub async fn run_with_options(
     if imap_on {
         security_protocols.push("imap");
     }
-    security_protocols.extend(smtp_off);
+    security_protocols.extend(smtp_protocols);
 
     let (threat_gate, _threat_watchers) = if let Some(gate) = options.shared_threat_gate {
         (Some(gate), None)
@@ -961,17 +772,9 @@ pub async fn run_with_options(
         }
 
         let config = Config {
-            #[cfg(any(test, feature = "recorded-routes"))]
-            upstream: None,
             trusted_proxies: TrustedProxies::parse(&trusted)
                 .map_err(|e| format!("GATEWAY_TRUSTED_PROXIES: {e}"))?,
-            upstream_header_timeout: match std::env::var("GATEWAY_UPSTREAM_HEADER_TIMEOUT_SECS") {
-                Ok(v) if !v.is_empty() => Duration::from_secs(
-                    v.parse()
-                        .map_err(|e| format!("GATEWAY_UPSTREAM_HEADER_TIMEOUT_SECS: {e}"))?,
-                ),
-                _ => crate::proxy::DEFAULT_HEADER_TIMEOUT,
-            },
+            upstream_header_timeout: crate::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit,
         };
         let mut http_limits = crate::http_limits::HttpLimits::default();
@@ -990,26 +793,6 @@ pub async fn run_with_options(
         }
         if let Some(authority) = options.auth_authority.clone() {
             gateway = gateway.with_auth_authority(authority);
-        } else {
-            let rust_auth = match std::env::var("GATEWAY_RUST_AUTH_UPSTREAM")
-                .ok()
-                .filter(|v| !v.is_empty())
-            {
-                Some(auth) => Some(("GATEWAY_RUST_AUTH_UPSTREAM", auth)),
-                None => std::env::var("GATEWAY_AUTH_UPSTREAM")
-                    .ok()
-                    .filter(|v| !v.is_empty())
-                    .map(|auth| {
-                        eprintln!(
-                            "setjoin-gateway: WARNING: GATEWAY_AUTH_UPSTREAM is deprecated; using it as GATEWAY_RUST_AUTH_UPSTREAM until gateway.env is refreshed"
-                        );
-                        ("GATEWAY_AUTH_UPSTREAM", auth)
-                    }),
-            };
-            if let Some((var, auth)) = rust_auth {
-                gateway = gateway
-                    .with_rust_auth_upstream(auth.parse().map_err(|e| format!("{var}: {e}"))?)?;
-            }
         }
         gateway_opt = Some(gateway);
     }
@@ -1035,12 +818,14 @@ pub async fn run_with_options(
             .trim()
             .to_owned();
         if token.is_empty() {
-            eprintln!("setjoin-gateway: SETJOIN_SETUP_TOKEN is not configured; setup calls are refused until it is set");
+            eprintln!("setjoind: SETJOIN_SETUP_TOKEN is not configured; setup calls are refused until it is set");
         }
         let primary = match crate::setup_control::primary_from_env(&|n| std::env::var(n).ok()) {
             Ok(store) => Some(store),
             Err(e) => {
-                eprintln!("setjoin-gateway: setup: primary storage driver init failed, restore unavailable: {e}");
+                eprintln!(
+                    "setjoind: setup: primary storage driver init failed, restore unavailable: {e}"
+                );
                 None
             }
         };
@@ -1053,7 +838,7 @@ pub async fn run_with_options(
             token,
         });
         eprintln!(
-            "setjoin-gateway: local setup control socket ready path={}",
+            "setjoind: local setup control socket ready path={}",
             path.display()
         );
         Some((socket, path, control))
@@ -1108,7 +893,7 @@ pub async fn run_with_options(
         let bound = listener
             .local_addr()
             .map_err(|e| format!("listener address: {e}"))?;
-        eprintln!("setjoin-gateway: listening on {bound}");
+        eprintln!("setjoind: listening on {bound}");
         Some(listener)
     } else {
         None
@@ -1646,8 +1431,8 @@ pub async fn run_with_options(
                             break;
                         }
                         match configuration.reload_for(subsystems, configuration_exec.as_ref()).await {
-                            Ok(()) => eprintln!("setjoin-gateway: config reloaded successfully"),
-                            Err(error) => eprintln!("setjoin-gateway: config reload failed, keeping old config: {error}"),
+                            Ok(()) => eprintln!("setjoind: config reloaded successfully"),
+                            Err(error) => eprintln!("setjoind: config reload failed, keeping old config: {error}"),
                         }
                         if let Some(authority) = &reload_authority {
                             match authority.reload().await {
@@ -1771,7 +1556,7 @@ pub async fn run_with_options(
         let tls_drain = async {
             if let Some(workers) = tls_workers {
                 if let Err(err) = workers.shutdown().await {
-                    eprintln!("setjoin-gateway: tls worker shutdown error: {err}");
+                    eprintln!("setjoind: tls worker shutdown error: {err}");
                 }
             }
         };
@@ -1792,7 +1577,7 @@ pub async fn run_with_options(
 
     if coop_result.is_err() {
         eprintln!(
-                "setjoin-gateway: cooperative drain expired after {:?}; aborting remaining tasks within {:?} ceiling",
+                "setjoind: cooperative drain expired after {:?}; aborting remaining tasks within {:?} ceiling",
                 coop_budget, options.drain_timeout
             );
         bg_tasks.abort_all();
@@ -1827,11 +1612,11 @@ pub async fn run_with_options(
     }
 
     if let Some(err) = first_error {
-        eprintln!("setjoin-gateway: shutting down (with error: {err})");
+        eprintln!("setjoind: shutting down (with error: {err})");
         return Err(err);
     }
 
-    eprintln!("setjoin-gateway: shutting down");
+    eprintln!("setjoind: shutting down");
     tls_failure.map_or(Ok(()), Err)
 }
 

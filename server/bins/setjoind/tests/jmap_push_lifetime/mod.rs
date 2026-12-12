@@ -6,7 +6,10 @@ use http_body_util::BodyExt;
 use hyper::Response;
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_http_adapters::{jmap::{push::WebSocketRoute, JmapCommands}, TrustedProxies};
+use setjoin_http_adapters::{
+    jmap::{push::WebSocketRoute, JmapCommands},
+    TrustedProxies,
+};
 use setjoind::{Config, Gateway, RouteTable};
 use std::{sync::Arc, time::Duration};
 use tokio::net::TcpStream;
@@ -138,17 +141,17 @@ pub async fn run(case: &str) -> Result<(), BoxError> {
         let go_env=if case.starts_with("prod-") {vec![("HTTP_MODE","proxy".to_owned())]} else {vec![]};
         let oracle=common::go_oracle::start_named_with_env(&db,unused,"gofree-jmap4",&go_env).await?;
         let recording=oracle.is_some();
-        let routes=if recording {RouteTable::proxy_all()} else {
+        let routes=if recording {RouteTable::default()} else {
             let denylist=common::loaded_denylist(&db).await?;
             let commands=Arc::new({ let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn),4)?; JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>), services: None, worker: None,exec: __tx_app,keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:Some(denylist)} });
             let mut ws=WebSocketRoute::new(commands,db.direct.clone());
             ws.production=case.starts_with("prod-");ws.allowed_host=if ws.production {"mail.test".into()} else {String::new()};
             ws = ws.with_worker(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?);
-            RouteTable::proxy_all().with(ws)
+            RouteTable::default().with(ws)
         };
-        let inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;
-        if !recording && !inventory["routes"].as_array().unwrap().iter().any(|r|r["path"]=="/jmap/ws" && r["state"]=="ON" && r["upstream"]=="local-rust") {return Err("bundled websocket route is not ON".into())}
-        let gateway=Gateway::new(Config {upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse().unwrap()),trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:Duration::from_secs(30),edge_limit:None},routes)?.with_inventory(&inventory.to_string())?;
+        crate::common::assert_native_route(18, "GET", "/jmap/ws");
+        crate::common::assert_native_route(12, "GET", "/chat/presence");
+        let gateway=Gateway::new(Config {trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:Duration::from_secs(30),edge_limit:None},routes)?;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address=listener.local_addr()?;let _server=Server(tokio::spawn(gateway.serve(listener)));
         let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
@@ -261,7 +264,7 @@ pub async fn run(case: &str) -> Result<(), BoxError> {
         if !recording {
             let response=common::send(address,hyper::Request::builder().uri(format!("http://{address}/_gateway/metrics")).body(common::full("")).unwrap()).await;
             let body=String::from_utf8(response.into_body().collect().await?.to_bytes().to_vec())?;
-            if !body.contains("setjoin_gateway_proxied_to_go_total 0\n") {return Err(format!("native socket forwarded to Go: {body}").into())}
+            if !setjoin_conformance::active_metrics(&body) {return Err(format!("invalid host metrics {body}").into())}
         }
         let observation=json!({"request":{"method":"GET","path":"/jmap/ws"},"response":response,"effects":{},"audit":[],"notify":[]});
         let name=format!("lifetime-{case}");let path=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/conformance/jmap/push/{name}.json"));

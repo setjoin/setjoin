@@ -130,8 +130,8 @@ case!(
 #[tokio::test]
 async fn wave2b_175_approval_gated_jit_activation_end_to_end() -> Result<(), common::BoxError> {
     use hyper::Request;
-    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_admin_adapters::admin_sod::AdminSodRoute;
+    use setjoin_conformance::{fixture, harness::Db};
     use setjoind::RouteTable;
     use std::sync::Arc;
 
@@ -211,7 +211,7 @@ async fn wave2b_175_approval_gated_jit_activation_end_to_end() -> Result<(), com
         let gw = common::gateway(
             upstream,
             "",
-            RouteTable::proxy_all().with(AdminSodRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
+            RouteTable::default().with(AdminSodRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
                 exec,
 
                 keys: Arc::new(common::recovery_keys()),

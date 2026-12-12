@@ -18,6 +18,30 @@ use std::{
 static NEXT: AtomicU64 = AtomicU64::new(0);
 const CANDIDATES: &str = "((key LIKE 'ad_sync_%' OR key LIKE 'ldap_sync_%') AND (encrypted OR right(key,4)='_enc')) OR key='assist.api_key'";
 
+/// Startup conditions shared by executable dispatch tests.
+#[derive(Clone, Copy, Debug)]
+pub enum HttpStartup {
+    Native,
+    BadCapacity,
+    BadProxy,
+}
+
+impl HttpStartup {
+    pub fn configure(self, command: &mut Command) -> Option<&'static str> {
+        let (name, value) = match self {
+            Self::Native => return None,
+            Self::BadCapacity => ("GATEWAY_MAX_CONNECTIONS", "0"),
+            Self::BadProxy => ("GATEWAY_TRUSTED_PROXIES", "127.0.0.1/33"),
+        };
+        command.env(name, value);
+        Some(if matches!(self, Self::BadProxy) {
+            "invalid trusted proxy prefix"
+        } else {
+            name
+        })
+    }
+}
+
 pub struct Child {
     inner: Option<std::process::Child>,
     _fixture: Option<Fixture>,
@@ -41,6 +65,71 @@ impl DerefMut for Child {
     }
 }
 impl Child {
+    /// Require the activation readiness datagram, even for workers with no HTTP port.
+    pub async fn expect_ready(&mut self) -> io::Result<()> {
+        let started = std::time::Instant::now();
+        let mut packet = [0; 128];
+        loop {
+            let socket = self
+                ._fixture
+                .as_ref()
+                .and_then(|f| f.notify.as_ref())
+                .ok_or_else(|| io::Error::other("boot test requires its own notify socket"))?;
+            match socket.recv(&mut packet) {
+                Ok(n) if &packet[..n] == b"READY=1" => return Ok(()),
+                Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(e),
+                _ => {}
+            }
+            if let Some(status) = self.try_wait()? {
+                let mut error = String::new();
+                if let Some(mut stderr) = self.stderr.take() {
+                    stderr.read_to_string(&mut error)?;
+                }
+                return Err(io::Error::other(format!(
+                    "setjoind exited before READY ({status}): {error}"
+                )));
+            }
+            if started.elapsed() > Duration::from_secs(30) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "no READY=1 from setjoind",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+
+    /// Require a specific boot error before readiness, with bounded teardown on regression.
+    pub async fn expect_refusal(&mut self, diagnostic: &str) -> io::Result<String> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = self.try_wait()? {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("expected refusal: {diagnostic}"),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let mut error = String::new();
+        self.stderr
+            .take()
+            .expect("stderr must be piped")
+            .read_to_string(&mut error)?;
+        assert_eq!(status.code(), Some(1), "{error}");
+        assert!(error.contains(diagnostic), "missing {diagnostic}: {error}");
+        if let Some(socket) = self._fixture.as_ref().and_then(|f| f.notify.as_ref()) {
+            let mut packet = [0; 128];
+            while let Ok(n) = socket.recv(&mut packet) {
+                assert_ne!(&packet[..n], b"READY=1");
+            }
+        }
+        Ok(error)
+    }
+
     pub fn wait_with_output(mut self) -> io::Result<Output> {
         self.inner.take().unwrap().wait_with_output()
     }
@@ -73,6 +162,7 @@ impl CommandBootExt for Command {
 }
 struct Fixture {
     dir: PathBuf,
+    notify: Option<std::os::unix::net::UnixDatagram>,
     dsn: String,
     snapshot: String,
     health_before: Option<i64>,
@@ -127,6 +217,7 @@ impl Fixture {
         std::fs::create_dir(&dir)?;
         let mut fixture = Self {
             dir,
+            notify: None,
             dsn,
             snapshot: String::new(),
             health_before: None,
@@ -143,6 +234,13 @@ impl Fixture {
             .parse()
             .map_err(io::Error::other)?,
         );
+        if !specified(command, "NOTIFY_SOCKET") {
+            let path = fixture.dir.join("notify");
+            let socket = std::os::unix::net::UnixDatagram::bind(&path)?;
+            socket.set_nonblocking(true)?;
+            fixture.notify = Some(socket);
+            command.env("NOTIFY_SOCKET", path);
+        }
         if !has(command, "CONFIG_PATH") {
             let path = fixture.dir.join("config.env");
             std::fs::OpenOptions::new()
@@ -153,14 +251,10 @@ impl Fixture {
                 .write_all(b"owned executable test configuration\n")?;
             command.env("CONFIG_PATH", path);
         }
-        if !specified(command, "DB_OWNER_DSN") {
-            command.env("DB_OWNER_DSN", &fixture.dsn);
-        }
+        command.env_remove("DB_OWNER_DSN");
         if !specified(command, "DB_WORKER_DSN") {
             let worker_dsn = std::env::var("DB_WORKER_DSN")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| fixture.dsn.clone());
+                .map_err(|_| io::Error::other("DB_WORKER_DSN required for server boot fixture"))?;
             command.env("DB_WORKER_DSN", worker_dsn);
         }
         if !specified(command, "DB_ENCRYPTION_KEY") {

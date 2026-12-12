@@ -53,8 +53,7 @@ pub struct Runtime {
     flags: Arc<AtomicBool>,
 }
 impl Runtime {
-    /// No Rust routing switch. Complete static configuration requires systemd's
-    /// `federation` socket and Go's whole service off; absent config stays inert.
+    /// The peer service needs an inherited federation socket and complete static settings.
     pub fn prepare(
         listener: Option<TcpListener>,
         get: &dyn Fn(&str) -> Option<String>,

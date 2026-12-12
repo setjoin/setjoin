@@ -1,7 +1,7 @@
-//! #274 real executable, all 19 registrations, native and rollback paths.
+//! Exercise the compiled routes and fail closed on invalid listener settings.
 use crate::common;
-use crate::common::boot::Child;
 use crate::common::boot::CommandBootExt;
+use crate::common::boot::{Child, HttpStartup};
 use crate::storage_wire;
 use common::BoxError;
 use futures_util::FutureExt;
@@ -22,15 +22,15 @@ const BYTES: &[u8] = b"drive2 chunk";
 const PDF: &[u8] = b"%PDF-1.7\nDrive2 executable\n%%EOF\n";
 #[tokio::test]
 async fn executable_serves_all_nineteen_core_routes_without_go() -> Result<(), BoxError> {
-    run(false, false).await
+    run(HttpStartup::Native).await
 }
 #[tokio::test]
-async fn executable_global_kill_preserves_all_core_requests() -> Result<(), BoxError> {
-    run(true, false).await
+async fn invalid_connection_capacity_refuses_startup() -> Result<(), BoxError> {
+    run(HttpStartup::BadCapacity).await
 }
 #[tokio::test]
-async fn executable_inventory_rollback_preserves_all_core_requests() -> Result<(), BoxError> {
-    run(false, true).await
+async fn invalid_proxy_configuration_refuses_startup() -> Result<(), BoxError> {
+    run(HttpStartup::BadProxy).await
 }
 struct Owned(Child);
 impl Drop for Owned {
@@ -68,7 +68,7 @@ fn token(user: i64) -> String {
         .sign(format!("{h}.{b}").as_bytes());
     format!("{h}.{b}.{}", B.encode(s.to_bytes()))
 }
-async fn run(kill: bool, rollback: bool) -> Result<(), BoxError> {
+async fn run(startup: HttpStartup) -> Result<(), BoxError> {
     use sha2::{Digest, Sha256};
     use std::os::unix::process::CommandExt;
     let _serial = SERIAL.lock().await;
@@ -90,10 +90,7 @@ async fn run(kill: bool, rollback: bool) -> Result<(), BoxError> {
         std::env::var("GOFREE_RESOURCE_PREFIX").unwrap_or_else(|_| "gofree-drive2".into())
     ));
     std::fs::create_dir_all(&directory)?;
-    let inventory_file = directory.join(format!(
-        "gofree-drive2-inventory-{}-{kill}-{rollback}.json",
-        a.user
-    ));
+
     let result=std::panic::AssertUnwindSafe(async{
   c.execute("UPDATE feature_toggles SET enabled=true WHERE key='feature.drive'",&[]).await?;
   let space:i64=c.query_one("SELECT drive_space_create($1,'Executable project','regular')",&[&a.user]).await?.get(0);
@@ -108,7 +105,7 @@ async fn run(kill: bool, rollback: bool) -> Result<(), BoxError> {
   let io=Arc::new(AtomicUsize::new(0));let observed=io.clone();
   let s3=common::fake_upstream(move|r|{let io=observed.clone();async move{
    if r.uri().query()==Some("location="){return Response::new(common::full("<LocationConstraint>us-east-1</LocationConstraint>"))}
-   // Complete server boot precedes dispatch, including rollback dispatch.
+
    // Count only route object operations in the native-only I/O assertion.
    if matches!(r.uri().path(),"/mailblobs"|"/mailblobs/") {
     if r.method()==hyper::Method::HEAD{return Response::new(common::full(""))}
@@ -122,19 +119,20 @@ async fn run(kill: bool, rollback: bool) -> Result<(), BoxError> {
    Response::builder().header("content-type","application/pdf").header("content-length",PDF.len().to_string()).body(common::full(PDF.to_vec())).unwrap()
   }}).await;
   let listener = setjoin_conformance::ports::listener().await;let address=listener.local_addr()?;drop(listener);
-  let log=std::fs::File::create(directory.join(format!("gofree-drive2-executable-{}-{kill}-{rollback}.log",a.user)))?;
-  let mut command=Command::new(env!("CARGO_BIN_EXE_setjoin-server"));command.arg0(format!("{}-gateway",std::env::var("GOFREE_RESOURCE_PREFIX").unwrap_or_else(|_|"gofree-drive2".into()))).env_clear();
-  for(key,value)in[("GATEWAY_LISTEN",address.to_string()),("GATEWAY_ENABLED",(!kill).to_string()),("GATEWAY_AUTH_UPSTREAM",format!("http://{jwks}")),("AUTHSERVER_JWKS_URL",format!("http://{jwks}/.well-known/jwks.json")),("DB_DSN", db.app_dsn().to_owned()),("DB_WORKER_DSN", db.worker_dsn().to_owned()),("DB_DIRECT_DSN",db.direct.clone()),("DB_ENCRYPTION_KEY","22".repeat(32)),("CORE_RATE_LIMIT","100000".into()),("ADMIN_RATE_LIMIT","100000".into()),("S3_ENDPOINT",format!("http://{s3}")),("S3_SECURE","false".into()),("S3_BUCKET","mailblobs".into()),("S3_ACCESS_KEY","test-access".into()),("S3_SECRET_KEY","test-secret".into())]{command.env(key,value);}
-  if kill||rollback{command.env("GATEWAY_UPSTREAM",format!("http://{go}"));}
-  if rollback{let mut inventory:Value=serde_json::from_str(setjoind::inventory::BUNDLED)?;for row in inventory["routes"].as_array_mut().unwrap(){if row["family"]=="F14"&&row["slice"]=="sub-router-a"{row["state"]="OFF".into();row["upstream"]="go-mail".into();}}std::fs::write(&inventory_file,inventory.to_string())?;command.env("GATEWAY_ROUTE_INVENTORY",&inventory_file);}
+  let log=std::fs::File::create(directory.join(format!("gofree-drive2-executable-{}-{startup:?}.log",a.user)))?;
+  let mut command=Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=http");command.arg0(format!("{}-gateway",std::env::var("GOFREE_RESOURCE_PREFIX").unwrap_or_else(|_|"gofree-drive2".into()))).env_clear();
+  for(key,value)in[("GATEWAY_LISTEN",address.to_string()),("AUTHSERVER_URL",format!("http://{go}")),("AUTHSERVER_JWKS_URL",format!("http://{jwks}/.well-known/jwks.json")),("DB_DSN", db.app_dsn().to_owned()),("DB_WORKER_DSN", db.worker_dsn().to_owned()),("DB_DIRECT_DSN",db.direct.clone()),("DB_ENCRYPTION_KEY","22".repeat(32)),("CORE_RATE_LIMIT","100000".into()),("ADMIN_RATE_LIMIT","100000".into()),("S3_ENDPOINT",format!("http://{s3}")),("S3_SECURE","false".into()),("S3_BUCKET","mailblobs".into()),("S3_ACCESS_KEY","test-access".into()),("S3_SECRET_KEY","test-secret".into())]{command.env(key,value);}
+  let invalid = startup.configure(&mut command);
+
   if let Ok(profile)=std::env::var("LLVM_PROFILE_FILE"){command.env("LLVM_PROFILE_FILE",profile);}
   ledger(&format!("Plan gofree-drive2-gateway executable at {address}; own assigned DB only"))?;
-  let mut child=Owned(command.stdout(Stdio::from(log.try_clone()?)).stderr(Stdio::from(log)).spawn_boot()?);ledger(&format!("Started gofree-drive2-gateway PID {} at {:?}",child.0.id(),std::time::SystemTime::now()))?;
-  if kill||rollback{
-   let mut exited=None;for _ in 0..500{if let Some(status)=child.0.try_wait()?{exited=Some(status);break}tokio::time::sleep(Duration::from_millis(10)).await;}
-   if !exited.is_some_and(|s|!s.success()){return Err(format!("gateway kill={kill} rollback={rollback} should have been rejected: {exited:?}").into())}
-   assert_eq!(hits.load(Ordering::SeqCst),0);assert_eq!(io.load(Ordering::SeqCst),0);let pid=child.0.id();drop(child);ledger(&format!("Stopped/reaped gofree-drive2-gateway PID {pid}"))?;return Ok::<_,BoxError>(());
+  let mut child=Owned(command.stdout(Stdio::from(log.try_clone()?)).stderr(if invalid.is_some() { Stdio::piped() } else { Stdio::from(log) }).spawn_boot()?);ledger(&format!("Started gofree-drive2-gateway PID {} at {:?}",child.0.id(),std::time::SystemTime::now()))?;
+  if let Some(diagnostic) = invalid {
+            child.0.expect_refusal(diagnostic).await?;
+            assert_eq!(hits.load(Ordering::SeqCst),0);assert_eq!(io.load(Ordering::SeqCst),0);let pid=child.0.id();drop(child);ledger(&format!("Stopped/reaped gofree-drive2-gateway PID {pid}"))?;return Ok::<_,BoxError>(());
   }
+        child.0.expect_ready().await?;
   let deadline=tokio::time::Instant::now()+Duration::from_secs(60);loop{if let Some(status)=child.0.try_wait()?{return Err(format!("gateway exited: {status}").into())}if tokio::net::TcpStream::connect(address).await.is_ok(){break}if tokio::time::Instant::now()>deadline{return Err("gateway startup timeout".into())}tokio::time::sleep(Duration::from_millis(20)).await;}
   let requests=vec![
    ("GET","/drive/spaces","/api/drive/spaces".to_owned(),String::new(),200),
@@ -158,12 +156,42 @@ async fn run(kill: bool, rollback: bool) -> Result<(), BoxError> {
    ("PUT","/drive/chunks/{sha256}",format!("/api/drive/chunks/{sha}?space={space}"),String::from_utf8(BYTES.to_vec())?,201),
    ("GET","/drive/versions/{id}/preview",format!("/api/drive/versions/{version}/preview"),String::new(),200),
   ];
-  let declared:std::collections::BTreeSet<_>=requests.iter().map(|r|(r.0.to_owned(),r.1.to_owned())).collect();let inventory:Value=serde_json::from_str(setjoind::inventory::BUNDLED)?;let expected=inventory["routes"].as_array().unwrap().iter().filter(|r|r["family"]=="F14"&&r["slice"]=="sub-router-a").map(|r|(r["method"].as_str().unwrap().to_owned(),r["path"].as_str().unwrap().to_owned())).collect();assert_eq!(declared,expected,"executable probes cover exact assigned slice");
+  let declared:std::collections::BTreeSet<_>=requests.iter().map(|r|(r.0.to_owned(),r.1.to_owned())).collect();let expected = [
+        ("DELETE", "/drive/nodes/{id}"),
+        ("DELETE", "/drive/spaces/{id}/members/{userId}"),
+        ("GET", "/drive/access-invalidations"),
+        ("GET", "/drive/changes"),
+        ("GET", "/drive/nodes"),
+        ("GET", "/drive/spaces"),
+        ("GET", "/drive/spaces/{id}/members"),
+        ("GET", "/drive/spaces/{id}/tree"),
+        ("GET", "/drive/versions/{id}/preview"),
+        ("GET", "/drive/visibility-snapshot"),
+        ("HEAD", "/drive/chunks/{sha256}"),
+        ("PATCH", "/drive/nodes/{id}"),
+        ("PATCH", "/drive/spaces/{id}"),
+        ("POST", "/drive/nodes"),
+        ("POST", "/drive/nodes/{id}/restore"),
+        ("POST", "/drive/nodes/{id}/trash"),
+        ("POST", "/drive/spaces"),
+        ("POST", "/drive/spaces/{id}/members"),
+        ("PUT", "/drive/chunks/{sha256}"),
+    ];
+    assert_eq!(declared, expected.iter().map(|(m,path)| (m.to_string(),path.to_string())).collect(), "executable probes cover the core routes");
+    for (method, path) in expected {
+        assert!(setjoin_edge_contract::routes::edge_routes().any(|r|
+            r.path == path && r.method == method && r.family == 14 &&
+            r.scope.gateway() && r.target == setjoin_edge_contract::routes::Target::LocalRust
+        ), "{method} {path}");
+    }
   for(index,(method,_,path,body,status))in requests.iter().enumerate(){let uri=format!("{path}{}probe={index}",if path.contains('?'){"&"}else{"?"});let response=common::send(address,Request::builder().method(*method).uri(&uri).header("host","mail.test").header("origin","http://mail.test").header("authorization",format!("Bearer {}",token(a.user))).header("content-type","application/json").header("x-drive-probe",index.to_string()).body(common::full(body.clone()))?).await;let got=response.status().as_u16();let bytes=common::body_bytes(response).await;
-   if kill||rollback{assert_eq!(got,218,"rollback {uri}");let observed:Value=if *method=="HEAD"{go_requests.lock().unwrap().last().unwrap().clone()}else{serde_json::from_slice(&bytes)?};assert_eq!(observed,json!({"method":method,"uri":uri,"body":body,"probe":index.to_string()}),"rollback preserves request");}else if got!=*status{return Err(format!("native {method} {uri}: {got}: {}",String::from_utf8_lossy(&bytes)).into())}
+   if got!=*status{return Err(format!("native {method} {uri}: {got}: {}",String::from_utf8_lossy(&bytes)).into())}
   }
-  if !kill{let metrics=common::send(address,Request::builder().uri("/_gateway/metrics").body(common::full(""))?).await;let text=String::from_utf8(common::body_bytes(metrics).await.to_vec())?;let count=if rollback{requests.len()}else{0};assert!(text.contains(&format!("setjoin_gateway_proxied_to_go_total {count}\n")),"{text}");assert!(text.contains(&format!("setjoin_gateway_proxied_to_go_by_family_total{{family=\"F14\"}} {count}\n")),"{text}");}
-  assert_eq!(hits.load(Ordering::SeqCst),if kill||rollback{requests.len()}else{0});assert_eq!(io.load(Ordering::SeqCst)>0,!(kill||rollback),"S3 is native-only");let pid=child.0.id();drop(child);ledger(&format!("Stopped/reaped gofree-drive2-gateway PID {pid}"))?;Ok::<_,BoxError>(())
+  let response = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
+        assert_eq!(response.status(), 200);
+        let metrics = String::from_utf8(common::body_bytes(response).await.to_vec())?;
+        assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
+  assert_eq!(hits.load(Ordering::SeqCst),0);assert!(io.load(Ordering::SeqCst)>0,"native storage requests missing");let pid=child.0.id();drop(child);ledger(&format!("Stopped/reaped gofree-drive2-gateway PID {pid}"))?;Ok::<_,BoxError>(())
  }).catch_unwind().await;
     let chunks=c.query("SELECT scope_key,sha256 FROM drive_chunks t WHERE EXISTS(SELECT 1 FROM drive_upload_claims c WHERE c.scope_key=t.scope_key AND c.sha256=t.sha256 AND c.user_id=$1) OR EXISTS(SELECT 1 FROM drive_version_chunks vc JOIN drive_file_versions v ON v.id=vc.version_id JOIN drive_spaces s ON s.id=v.space_id WHERE vc.scope_key=t.scope_key AND vc.chunk_sha256=t.sha256 AND s.owner_user_id=$1)",&[&a.user]).await?;
     c.execute("DELETE FROM drive_nodes WHERE space_id IN(SELECT id FROM drive_spaces WHERE owner_user_id=$1)",&[&a.user]).await?;
@@ -200,9 +228,7 @@ async fn run(kill: bool, rollback: bool) -> Result<(), BoxError> {
     .await?;
     fixture::remove(&c, &a).await?;
     fixture::remove(&c, &b).await?;
-    if inventory_file.exists() {
-        std::fs::remove_file(inventory_file)?;
-    }
+
     match result {
         Ok(r) => r,
         Err(p) => std::panic::resume_unwind(p),

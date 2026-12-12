@@ -14,8 +14,7 @@ content-addressed S3 put, and reuses `mimeutil::ImportFields::parse` (#425) for 
 `imap.rs` is Go's `IMAPConnector` (LOGIN, LIST, EXAMINE, `UID FETCH (RFC822 FLAGS)` pages of 100,
 modified UTF-7, folder tags incl. the i18n table) over a small protocol client; `Dialer` applies
 `ssrf.DialContextWithPrivatePolicy` to every resolved answer (`private_policy::dial_allowed`).
-- Enable: `RUST_WORKERS_ON=migration-runner` requires `GO_WORKERS_OFF=migration-runner` (the
-  operator's attestation that Go's runner serves no start/retry/resume route); without the runner
+- Enable the runner with `RUST_WORKERS_ON=migration-runner`. Without the runner
   start/control/test dependencies fail locally after admission. Startup fails jobs a restart left running
   (`migration_recover_stuck`). Terminal `migration.completed`/`migration.failed` events (from
   `orchestrate` and from recovery) go through the shared webhook dispatcher (#457), as Go's
@@ -96,9 +95,9 @@ ring supplies AES-GCM, HKDF, Ed25519 and randomness; RustCrypto supplies SM4-GCM
 Hybrid uses AES, as Go does. Master key input is the configured ASCII bytes.
 
 Gateway `src/exchange_deletion.rs` runs already-authorized deletion work globally
-on `DB_WORKER_DSN` (fallback `DB_DSN`), including when the feature is off. It starts
-only with both `RUST_WORKERS_ON=exchange-assessment-deletion` and matching
-`GO_WORKERS_OFF`. An immediate sweep, then each minute, handles at most twenty
+on `DB_WORKER_DSN`, including when the feature is off. Select it with
+`RUST_WORKERS_ON=exchange-assessment-deletion`. The first sweep runs immediately.
+Subsequent sweeps run each minute. Each sweep handles at most twenty
 requests in ID order. Deletes occur in artifact ID order; any removal failure
 leaves that request pending and the sweep continues. It signs the exact ordered
 subject and calls existing `exchange_assessment_delete_finalize` once; backup

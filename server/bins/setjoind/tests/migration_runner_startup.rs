@@ -1,8 +1,7 @@
-//! The migration job runner through the executable (#431): the startup guard, the
-//! native provider/control shapes, and the existing global/inventory switches.
+//! Host startup and worker selection for migration runner.
+use crate::common;
 use crate::common::boot::Child;
 use crate::common::boot::CommandBootExt;
-use crate::common;
 use common::{body_bytes, full, send, BoxError};
 use hyper::{Request, Response};
 use setjoin_conformance::{fixture, harness::Db};
@@ -32,22 +31,21 @@ fn gateway(
     keys: std::net::SocketAddr,
     listen: std::net::SocketAddr,
     db: &Db,
-    enabled: bool,
+    valid_capacity: bool,
     rust_on: &str,
-    go_off: &str,
     s3: std::net::SocketAddr,
 ) -> Result<Process, BoxError> {
     Ok(Process(
-        Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
+        Command::new(env!("CARGO_BIN_EXE_setjoind"))
+            .arg("--subsystems=http,workers")
             .arg0("gofree-mbox7-gateway")
             .env_clear()
             .env("GATEWAY_LISTEN", listen.to_string())
-            .env("GATEWAY_UPSTREAM", format!("http://{go}"))
-            .env("GATEWAY_AUTH_UPSTREAM", format!("http://{go}"))
-            .env("GATEWAY_ENABLED", if enabled { "true" } else { "false" })
+            .env("AUTHSERVER_URL", format!("http://{go}"))
+            .envs((!valid_capacity).then_some(("GATEWAY_MAX_CONNECTIONS", "0")))
             .env("DB_DSN", db.app_dsn())
             .env("DB_WORKER_DSN", db.worker_dsn())
-            .env("DB_DIRECT_DSN", &db.dsn)
+            .env("DB_DIRECT_DSN", &db.direct)
             .env("DB_ENCRYPTION_KEY", "22".repeat(32))
             .env("JWT_SECRET", "blobs1-test-jwt-secret-for-recording")
             .env(
@@ -58,7 +56,6 @@ fn gateway(
             .env("S3_ACCESS_KEY", "test-access")
             .env("S3_SECRET_KEY", "test-secret")
             .env("S3_BUCKET", "mailblobs")
-            .env("GO_WORKERS_OFF", go_off)
             .env("RUST_WORKERS_ON", rust_on)
             .env("CORE_RATE_LIMIT", "100000")
             .env("ADMIN_RATE_LIMIT", "100000")
@@ -69,7 +66,7 @@ fn gateway(
 }
 
 #[tokio::test]
-async fn runner_needs_go_off_and_serves_native_provider_shapes() -> Result<(), BoxError> {
+async fn runner_starts_and_serves_native_provider_shapes() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("migration-runner-executable") else {
         return Ok(());
     };
@@ -114,30 +111,10 @@ async fn runner_needs_go_off_and_serves_native_provider_shapes() -> Result<(), B
         let s3 = common::fake_upstream(|_| async { Response::new(full("")) }).await;
         // Reserved ports (below the ephemeral range, one process each): see setjoin_conformance::ports.
         let free = || async { setjoin_conformance::ports::address() };
-        // #359 cutover: GATEWAY_ENABLED=false and OFF/go-mail inventory rows are rejected.
-        let mut refused = gateway(
-            go,
-            keys,
-            free().await,
-            &db,
-            false,
-            "migration-runner",
-            "",
-            s3,
-        )?;
-        let status = tokio::task::spawn_blocking(move || {
-            let status = refused.0.wait();
-            let mut text = String::new();
-            use std::io::Read;
-            if let Some(mut err) = refused.0.stderr.take() {
-                let _ = err.read_to_string(&mut text);
-            }
-            (status, text)
-        })
-        .await?;
-        if status.0?.success() || !status.1.contains("GATEWAY_ENABLED") {
-            return Err(format!("GATEWAY_ENABLED=false was not rejected: {}", status.1).into());
-        }
+        let mut refused = gateway(go, keys, free().await, &db, false, "migration-runner", s3)?;
+        refused.0.expect_refusal("GATEWAY_MAX_CONNECTIONS").await?;
+        assert_eq!(go_count.load(Ordering::SeqCst), 0);
+        drop(refused);
         let runner_routes = [
             ("POST", "/api/admin/migration/start"),
             ("POST", "/api/admin/migration/jobs/1/cancel"),
@@ -149,12 +126,12 @@ async fn runner_needs_go_off_and_serves_native_provider_shapes() -> Result<(), B
         let native_callbacks = [("GET", "/api/admin/migration/m365/callback")];
         for mode in ["native", "runner-off"] {
             let listen = free().await;
-            let (rust_on, go_off) = if mode == "runner-off" {
-                ("", "")
+            let rust_on = if mode == "runner-off" {
+                ""
             } else {
-                ("migration-runner", "")
+                "migration-runner"
             };
-            let mut process = gateway(go, keys, listen, &db, true, rust_on, go_off, s3)?;
+            let mut process = gateway(go, keys, listen, &db, true, rust_on, s3)?;
             let mut ready = false;
             for _ in 0..3000 {
                 // Ready only when this child holds the listening socket: a connect alone also
@@ -203,10 +180,9 @@ async fn runner_needs_go_off_and_serves_native_provider_shapes() -> Result<(), B
             }
             let forwarded = go_count.load(Ordering::SeqCst) - before;
             if forwarded != 0 {
-                return Err(format!(
-                    "wrong Go forwarding count in {mode}: {forwarded}, wanted 0"
-                )
-                .into());
+                return Err(
+                    format!("wrong Go forwarding count in {mode}: {forwarded}, wanted 0").into(),
+                );
             }
             unsafe {
                 libc::kill(process.0.id() as i32, libc::SIGTERM);

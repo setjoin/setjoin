@@ -74,8 +74,8 @@ case!(push_status_mutant, "updates-push", "success-status-mutant");
 #[tokio::test]
 async fn push_enqueues_durable_work_item() -> Result<(), common::BoxError> {
     use hyper::Request;
-    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_admin_adapters::platform_updates::PlatformUpdatesRoute;
+    use setjoin_conformance::{fixture, harness::Db};
     use setjoind::RouteTable;
     use std::sync::Arc;
 
@@ -110,7 +110,7 @@ async fn push_enqueues_durable_work_item() -> Result<(), common::BoxError> {
             .unwrap()
     })
     .await;
-    let gw = common::gateway(upstream, "", RouteTable::proxy_all().with(route)).await;
+    let gw = common::gateway(upstream, "", RouteTable::default().with(route)).await;
     owner
         .batch_execute(
             "DELETE FROM work_items WHERE kind='updates.push_notify'; \

@@ -18,7 +18,7 @@ async fn existing_go_legacy_rsa_key_keeps_working() {
         let session=request(if env.recording{env.gw.addr}else{gw.addr},"GET","/auth/saml/idfed3/login",String::new(),&[("cookie",&format!("token={}",include_str!("../../../tests/conformance/identity-saml/legacy-session.jwt").trim()))]).await;
         let metrics=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await;
         gw.close().await;auth.close().await;let response=response?;let session=session?;
-        if !env.recording&&!metrics?.2.contains("setjoin_gateway_proxied_to_go_total 0"){return Err("legacy replay proxied to Go".into());}
+        if !env.recording&&!setjoin_conformance::active_metrics(&metrics?.2){return Err("invalid host metrics".into());}
         if response.0!=302{return Err(format!("legacy SP key refused: {} {}",response.0,response.2).into());}
         let normalized=flows::normalize_for(response,include_bytes!("../../../tests/conformance/identity-saml/legacy-sp-public.der"),include_bytes!("../../../tests/conformance/identity-saml/legacy-sp-cert.pem"),true)?;
         let actual=json!({"format":1,"go_source":SOURCE,"route":"GET /auth/saml/{idp}/login","case":"legacy-rsa1024","observation":{"request":{"method":"GET","path":"/auth/saml/idfed3/login"},"response":normalized,"effects":[],"audit":[],"notify":[]}});

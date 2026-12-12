@@ -62,10 +62,9 @@ regressions. Recorded query-setup, deferred-row, partial-wire-row and audit
 rollback cases preserve Go's error handling. No accepted divergences.
 
 The executable installs `DriveRoute` with request and explicit worker DSNs.
-All ten registrations are mounted at `/api`; inventory OFF overrides retain
-that mount for rollback. `drive_dispatch` drives every route through the real
-executable with Go unset, then tests global/inventory rollback and exact
-forwarded requests. Normal replay asserts zero total/F14 Go proxy counters.
+All ten registrations mount at `/api`. `drive_dispatch` exercises every route on
+the real host, checks for unexpected delegate requests and verifies startup
+refusal for invalid listener settings.
 
 `drive_recorded` cuts the actual PostgreSQL COMMIT request and acknowledgement.
 Both outcomes return 503/X-Operation-ID; the committed receipt resolves the
@@ -130,9 +129,9 @@ repeated calls, including copy and cleanup. Empty streamed parts retain Go's
 signed-header/zero-length transport shape.
 
 The executable installs `CoreRoute` before the sharing adapter, sharing F15's S3
-client. All nineteen core entries are qualified ON. Inventory rollback retains
-`/api/drive` mounts and F14 attribution; the executable oracle also verifies the
-global kill switch, unchanged forwarded requests and zero native Go counters.
+client. All nineteen core entries keep their `/api/drive` mount and F14
+attribution. The executable oracle verifies native responses, delegate traffic
+and startup refusal for invalid listener settings.
 The catalog binds each route's full-state floors and live changed-status mutant;
 mutators include first/second call snapshots. Qualified metadata projections
 retain the original Go recording SHA-256 and assert identical business data;
@@ -214,11 +213,9 @@ Query/permission faults, post-consume metadata failure and reducer audit
 rollback have separate Go recordings. These scoped handlers check Rows.Err;
 ordinary fail-closed reads are intentional here.
 
-`drive_b_dispatch` drives all 28 transferred registrations through the real
-executable with Go unset. Global/inventory rollback preserves method, mounted
-path and body. The bundled inventory stays ON after oracle qualification;
-normal replay asserts zero total/F14 proxy counters. Native-token remains OFF
-and forwards unchanged pending identity #112. No independent signer is added.
+`drive_b_dispatch` exercises 28 registrations on `setjoind`. The native token
+route calls the identity signer. Its test supplies `DRIVE_NATIVE_TOKEN_SECRET`
+to the split HTTP host and checks the resulting token.
 
 Metadata and manifest reads intentionally use separate statement snapshots
 inside `rust_drive_content_meta` (VOLATILE), matching frozen Go. A concurrent
@@ -258,9 +255,9 @@ verifies. Recording: see the shared notes `drive4-oracle.md`.
 `setjoin_drive::watch::DriveWatch` is the Rust `drive-watch` worker: LISTEN
 `drive`, resolve the change/lock node, fan out to `drive-watch:<uid>` for every
 watcher up the ancestor chain whose ops admit the event and who still holds
-`read_metadata`; process-local 60 s dedupe. Enable with BOTH
-`RUST_WORKERS_ON=drive-watch` and `GO_WORKERS_OFF=drive-watch` (missing Go-off
-refuses startup); it needs `DB_DIRECT_DSN` and uses the worker DSN.
+`read_metadata` and a process-local 60-second deduplication window.
+Select `RUST_WORKERS_ON=drive-watch` with `DB_DIRECT_DSN` for LISTEN
+and `DB_WORKER_DSN` for cross-tenant operations.
 
 ## Mailbox-less guest admission (#188)
 

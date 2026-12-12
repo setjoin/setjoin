@@ -1,4 +1,4 @@
-//! Production composition seam: complete static config + inherited socket + Go off.
+//! Production composition seam: complete static config and inherited socket.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 use setjoin_federation::runtime::{reaper_from_env, Runtime};
 use std::collections::HashMap;
@@ -29,14 +29,14 @@ async fn federation_activation_requires_sole_ownership_and_complete_static_confi
         .unwrap()
         .is_some());
     let mut configured = base.to_vec();
-    configured.push(("GO_WORKERS_OFF", "federation-service"));
+    configured.retain(|(key, _)| *key != "FEDERATION_LOCAL_DOMAIN");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     assert!(Runtime::prepare(Some(listener), &env(&configured))
         .unwrap()
-        .is_some());
+        .is_none());
 }
 #[test]
-fn reaper_requires_both_worker_switches_even_without_a_listener() {
+fn reaper_requires_selection_and_worker_credentials_without_a_listener() {
     assert!(reaper_from_env(&env(&[])).unwrap().is_none());
     let mut pairs = vec![("RUST_WORKERS_ON", "federation-residue-reap")];
     assert!(reaper_from_env(&env(&pairs))
@@ -95,7 +95,6 @@ async fn production_cache_reloads_authoritatively_and_revokes_live_delivery() {
             ("FEDERATION_KEY", key.to_str().unwrap()),
             ("DB_WORKER_DSN", db.worker_dsn()),
             ("DB_DIRECT_DSN", &db.direct),
-            ("GO_WORKERS_OFF", "federation-service"),
         ]),
     )
     .unwrap()
@@ -191,7 +190,6 @@ async fn invalid_leaf_material_leaves_only_federation_inert_like_go() {
             ("FEDERATION_LOCAL_DOMAIN", "zulu.test"),
             ("FEDERATION_CERT", "/no/fed2.crt"),
             ("FEDERATION_KEY", "/no/fed2.key"),
-            ("GO_WORKERS_OFF", "federation-service"),
             ("DB_WORKER_DSN", "postgres://worker@127.0.0.1:9/none"),
             ("DB_DIRECT_DSN", "postgres://nobody@127.0.0.1:9/none")
         ])
@@ -277,7 +275,6 @@ async fn losing_only_notify_connection_preserves_the_last_go_feature_snapshot() 
             ("FEDERATION_KEY", key.to_str().unwrap()),
             ("DB_WORKER_DSN", db.worker_dsn()),
             ("DB_DIRECT_DSN", direct.as_str()),
-            ("GO_WORKERS_OFF", "federation-service"),
         ]),
     )
     .unwrap()

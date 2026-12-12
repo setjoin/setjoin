@@ -15,60 +15,55 @@ impl Drop for Process {
     }
 }
 
-#[test]
-fn executable_rejects_every_nonempty_inventory_override_before_loading_it() {
-    let bundled = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("route-inventory.json");
-    for path in [
-        bundled.as_path(),
-        std::path::Path::new("no-such-inventory.json"),
+#[tokio::test]
+async fn executable_rejects_invalid_http_settings_before_listening() {
+    for (key, value) in [
+        ("GATEWAY_MAX_CONNECTIONS", "0"),
+        ("GATEWAY_ROUTE_INVENTORY", "/unused/retired.json"),
+        ("GATEWAY_ROUTE_INVENTORY", env!("CARGO_MANIFEST_DIR")),
+        ("GATEWAY_TRUSTED_PROXIES", "127.0.0.1/33"),
     ] {
+        let addr = setjoin_conformance::ports::address();
         let mut process = Process(
-            Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
+            Command::new(env!("CARGO_BIN_EXE_setjoind"))
+                .arg("--subsystems=http")
                 .env_clear()
-                .env("GATEWAY_LISTEN", "127.0.0.1:0")
-                .env("GATEWAY_ROUTE_INVENTORY", path)
+                .env("GATEWAY_LISTEN", addr.to_string())
+                .env(key, value)
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn_boot()
                 .unwrap(),
         );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let status = loop {
-            if let Some(status) = process.0.try_wait().unwrap() {
-                break Some(status);
-            }
-            if std::time::Instant::now() >= deadline {
-                break None;
-            }
-            #[allow(
-                clippy::disallowed_methods,
-                reason = "synchronous test harness polling/teardown"
-            )]
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        let diagnostic = if key == "GATEWAY_TRUSTED_PROXIES" {
+            "invalid trusted proxy prefix"
+        } else {
+            key
         };
-        assert!(
-            status.is_some_and(|status| !status.success()),
-            "accepted override {path:?}"
-        );
-        let mut stderr = String::new();
-        std::io::Read::read_to_string(process.0.stderr.as_mut().unwrap(), &mut stderr).unwrap();
-        assert!(
-            stderr.contains("GATEWAY_ROUTE_INVENTORY is retired; unset it"),
-            "{stderr}"
-        );
+        let error = process.0.expect_refusal(diagnostic).await.unwrap();
+        if key == "GATEWAY_ROUTE_INVENTORY" {
+            assert!(error.contains("is retired; unset it"), "{error}");
+        }
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
     }
 }
 
 #[tokio::test]
-async fn executable_serves_native_routes_with_unset_or_empty_override() {
-    for value in [None, Some("")] {
+async fn executable_serves_compiled_routes_with_both_selector_forms() {
+    for (args, empty_override) in [
+        (&["--subsystems=http"][..], false),
+        (&["--subsystems", "http"][..], true),
+    ] {
         let reserved = setjoin_conformance::ports::listener().await;
         let addr = reserved.local_addr().unwrap();
         drop(reserved);
-        let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
-        command.env_clear().env("GATEWAY_LISTEN", addr.to_string());
-        if let Some(value) = value {
-            command.env("GATEWAY_ROUTE_INVENTORY", value);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+        command
+            .args(args)
+            .env_clear()
+            .env("GATEWAY_LISTEN", addr.to_string());
+        if empty_override {
+            command.env("GATEWAY_ROUTE_INVENTORY", "");
         }
         let mut process = Process(
             command
@@ -77,33 +72,20 @@ async fn executable_serves_native_routes_with_unset_or_empty_override() {
                 .spawn_boot()
                 .unwrap(),
         );
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            assert!(
-                process.0.try_wait().unwrap().is_none(),
-                "native gateway exited"
-            );
-            if tokio::net::TcpStream::connect(addr).await.is_ok() {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "gateway never listened"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        process.0.expect_ready().await.unwrap();
         let response = send(
             addr,
             Request::get("/_gateway/healthz").body(full("")).unwrap(),
         )
         .await;
         assert_eq!(response.status(), hyper::StatusCode::OK);
+        assert_eq!(body_bytes(response).await, "ok\n");
     }
 }
 
 #[test]
 fn executable_prints_version_without_configuration() {
-    let output = Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
+    let output = Command::new(env!("CARGO_BIN_EXE_setjoind"))
         .env_clear()
         .arg("--version")
         .output()
@@ -111,51 +93,29 @@ fn executable_prints_version_without_configuration() {
     assert!(output.status.success(), "{:?}", output);
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        format!("setjoin-server {}\n", env!("CARGO_PKG_VERSION"))
+        format!("setjoind {}\n", env!("CARGO_PKG_VERSION"))
     );
 }
 
 #[tokio::test]
-async fn executable_defaults_on_rejects_kill_switch_and_upgrades_legacy_auth_env() {
-    let legacy = fake_upstream(|_| async { Response::new(full("legacy auth")) }).await;
+async fn executable_uses_only_the_configured_auth_authority() {
     let native = fake_upstream(|_| async { Response::new(full("rust auth")) }).await;
-    // GATEWAY_ENABLED=false is rejected with a clear error.
-    let output = Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
-        .env_clear()
-        .env("GATEWAY_LISTEN", "127.0.0.1:0")
-        .env("GATEWAY_ENABLED", "false")
-        .output()
-        .unwrap();
-    assert!(!output.status.success(), "GATEWAY_ENABLED=false started");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("GATEWAY_ENABLED=false is no longer supported"),
-        "{stderr}"
-    );
-    // Unset / true + upgrade-safe legacy GATEWAY_AUTH_UPSTREAM fallback + ignored stale GATEWAY_UPSTREAM.
-    for (flag, rust_auth, legacy_auth, expected) in [
-        (None, Some(native), None, "rust auth"),
-        (Some("true"), Some(native), Some(legacy), "rust auth"),
-        (None, None, Some(legacy), "legacy auth"),
+    for (base_url, expected) in [
+        (Some(native), "rust auth"),
+        (None, "Rust auth upstream unavailable\n"),
     ] {
         let reserved = setjoin_conformance::ports::listener().await;
         let addr = reserved.local_addr().unwrap();
         drop(reserved);
-        let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+        command.arg("--subsystems=http");
         command
             .env_clear()
             .env("GATEWAY_LISTEN", addr.to_string())
-            .env("GATEWAY_UPSTREAM", "http://127.0.0.1:1")
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if let Some(flag) = flag {
-            command.env("GATEWAY_ENABLED", flag);
-        }
-        if let Some(u) = rust_auth {
-            command.env("GATEWAY_RUST_AUTH_UPSTREAM", format!("http://{u}"));
-        }
-        if let Some(u) = legacy_auth {
-            command.env("GATEWAY_AUTH_UPSTREAM", format!("http://{u}"));
+        if let Some(auth) = base_url {
+            command.env("AUTHSERVER_URL", format!("http://{auth}"));
         }
         let mut process = Process(command.spawn_boot().unwrap());
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -181,7 +141,7 @@ async fn executable_defaults_on_rejects_kill_switch_and_upgrades_legacy_auth_env
         assert_eq!(
             body_bytes(response).await,
             expected,
-            "GATEWAY_ENABLED={flag:?}"
+            "AUTHSERVER_URL={base_url:?}"
         );
     }
 }
@@ -192,7 +152,8 @@ async fn executable_enforces_core_budget_without_go_upstreams() {
     let addr = reserved.local_addr().unwrap();
     drop(reserved);
     let mut process = Process(
-        Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
+        Command::new(env!("CARGO_BIN_EXE_setjoind"))
+            .arg("--subsystems=http")
             .env_clear()
             .env("GATEWAY_LISTEN", addr.to_string())
             .env("CORE_RATE_LIMIT", "0")
@@ -229,7 +190,8 @@ async fn executable_honors_route_budget_overrides_on_the_served_paths() {
     let reserved = setjoin_conformance::ports::listener().await;
     let addr = reserved.local_addr().unwrap();
     drop(reserved);
-    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=http");
     command
         .env_clear()
         .env("GATEWAY_LISTEN", addr.to_string())
@@ -299,7 +261,8 @@ async fn scim_rate_budget_only_applies_when_scim_is_enabled() {
         let addr = reserved.local_addr().unwrap();
         drop(reserved);
         let mut process = Process(
-            Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
+            Command::new(env!("CARGO_BIN_EXE_setjoind"))
+                .arg("--subsystems=http")
                 .env_clear()
                 .env("GATEWAY_LISTEN", addr.to_string())
                 .env("SCIM_ENABLED", enabled.to_string())
@@ -348,7 +311,8 @@ async fn executable_starts_the_transferred_worker_using_its_direct_connection() 
     let reserved = setjoin_conformance::ports::listener().await;
     let addr = reserved.local_addr().unwrap();
     drop(reserved);
-    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=http,workers");
     command
         .arg0(format!("{prefix}-gateway"))
         .env_clear()
@@ -356,7 +320,7 @@ async fn executable_starts_the_transferred_worker_using_its_direct_connection() 
         .env("RUST_WORKERS_ON", "session-denylist-refresh")
         // The auth-chain cache also needs a working request pool at startup.
         .env("DB_DSN", &request)
-        .env("DB_WORKER_DSN", &dsn)
+        .env("DB_WORKER_DSN", std::env::var("DB_WORKER_DSN").unwrap())
         .env("DB_DIRECT_DSN", &direct)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
@@ -398,11 +362,11 @@ async fn activated_listener_keeps_connections_queued_across_restart() {
         let mut command = Command::new("bash");
         command
             .env_clear()
-            .env("GATEWAY_RUST_AUTH_UPSTREAM", format!("http://{auth}"))
+            .env("AUTHSERVER_URL", format!("http://{auth}"))
             .arg("-c")
-            .arg("export LISTEN_PID=$$ LISTEN_FDS=1; exec -a gofree-t13-gateway \"$1\"")
+            .arg("export LISTEN_PID=$$ LISTEN_FDS=1; exec -a gofree-t13-gateway \"$1\" --subsystems=http")
             .arg("gofree-t13-launcher")
-            .arg(env!("CARGO_BIN_EXE_setjoin-server"))
+            .arg(env!("CARGO_BIN_EXE_setjoind"))
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         // The child inherits the listener as descriptor 3, as systemd specifies.
@@ -458,9 +422,9 @@ fn activation_rejects_missing_listener_and_multiple_descriptors() {
             .env_clear()
             .env("LISTEN_FDS", count)
             .arg("-c")
-            .arg("export LISTEN_PID=$$; exec -a gofree-t13-gateway \"$1\"")
+            .arg("export LISTEN_PID=$$; exec -a gofree-t13-gateway \"$1\" --subsystems=http")
             .arg("gofree-t13-launcher")
-            .arg(env!("CARGO_BIN_EXE_setjoin-server"))
+            .arg(env!("CARGO_BIN_EXE_setjoind"))
             .output()
             .unwrap();
         assert!(!output.status.success(), "LISTEN_FDS={count}");
@@ -494,11 +458,12 @@ async fn sigterm_drains_an_in_flight_http_response() {
     let addr = reserved.local_addr().unwrap();
     drop(reserved);
     let mut process = Process(
-        Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
+        Command::new(env!("CARGO_BIN_EXE_setjoind"))
+            .arg("--subsystems=http")
             .arg0("gofree-t13-gateway")
             .env_clear()
             .env("GATEWAY_LISTEN", addr.to_string())
-            .env("GATEWAY_RUST_AUTH_UPSTREAM", format!("http://{auth}"))
+            .env("AUTHSERVER_URL", format!("http://{auth}"))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn_boot()
@@ -557,7 +522,8 @@ async fn activation_for_another_pid_does_not_replace_configured_listener() {
     let addr = reserved.local_addr().unwrap();
     drop(reserved);
     let mut process = Process(
-        Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
+        Command::new(env!("CARGO_BIN_EXE_setjoind"))
+            .arg("--subsystems=http")
             .arg0("gofree-t13-gateway")
             .env_clear()
             .env("LISTEN_PID", "0")

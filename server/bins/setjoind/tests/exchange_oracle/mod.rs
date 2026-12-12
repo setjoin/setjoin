@@ -367,15 +367,14 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
  let go=common::go_oracle::start_named_with_env(&db,s3,"gofree-mbox3-http",&go_env).await?;
  let recording=go.is_some();
  if let Some(store)=&storage{store.reset();if kind=="put-denied"{store.reject_put();}}
- let mut inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;
- for row in inventory["routes"].as_array_mut().unwrap(){if row["slice"]=="exchange-replacement"{row["state"]=json!(if recording{"OFF"}else{"ON"});row["upstream"]=json!(if recording{"go-mail"}else{"local-rust"});row["oracle_commands"]=json!([""]);}}
+
  let exec=setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
  let worker=setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
  let adapter=Probe{inner:setjoin_http_adapters::exchange::ExchangeRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),exec,worker,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into(),artifacts:setjoin_http_adapters::exchange::Artifacts {
  signer:Some(std::sync::Arc::new(setjoin_mailboxes::exchange_artifact::ReceiptSigner::from_pkcs8(&[&[0x30,0x2e,0x02,0x01,0x00,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x04,0x22,0x04,0x20][..],&[0x22;32]].concat(),"blobs1-test-continuity")?)),
  store:if storage.is_some(){Some(std::sync::Arc::new(setjoin_worker_adapters::recovery_worker::S3Store::new(&format!("http://{s3}"),"mailblobs","test-access","test-secret")?))}else{None},master:"22".repeat(32),profile:setjoin_mailboxes::exchange_artifact::Profile::parse(&fx.profile),
  }},changed};
- let gateway=Gateway::new(Config{upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(adapter))?.with_inventory(&inventory.to_string())?;
+ let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::default().with(adapter))?;
  let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let server=tokio::spawn(gateway.serve(listener));
  let before=snapshot(&c,&fx,action,&p.body).await?;
  let mut notify_a=db.listen("exchange_assessment").await?;let mut notify_b=db.listen("exchange_assessment_changed").await?;
@@ -414,7 +413,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
     obs["io"]=serde_json::from_str::<Value>(&mask_text(&serde_json::to_string(&io)?,&fx,"artifacts"))?;
  }
  if !p.body.is_empty(){obs["request"]["body"]=json!(mask_text(&p.body,&fx,table));}
- if !recording{let metrics=common::send(address,Request::get("/_gateway/metrics").body(common::full(""))?).await;let metrics=String::from_utf8(common::body_bytes(metrics).await.to_vec())?;if !metrics.contains("setjoin_gateway_proxied_to_go_by_family_total{family=\"F05\"} 0"){return Err(format!("forwarded to Go: {metrics}").into());}}
+ if !recording{let metrics=common::send(address,Request::get("/_gateway/metrics").body(common::full(""))?).await;let metrics=String::from_utf8(common::body_bytes(metrics).await.to_vec())?;if !setjoin_conformance::active_metrics(&metrics){return Err(format!("invalid host metrics {metrics}").into());}}
  server.abort();
  let dir=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/exchange/goldens");std::fs::create_dir_all(&dir)?;
  let name=format!("{action}-{kind}");let path=dir.join(format!("{name}.json"));let row_path=dir.join(format!("{name}-row-effects.json"));let route=format!("{} {}",p.method,p.pattern);

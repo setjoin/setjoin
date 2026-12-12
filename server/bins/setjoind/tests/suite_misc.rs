@@ -140,6 +140,8 @@ mod migration_runner_startup;
 mod migration_startup;
 #[path = "notify_drain_startup.rs"]
 mod notify_drain_startup;
+#[path = "policy_runtime_db.rs"]
+mod policy_runtime_db;
 #[path = "policy_store.rs"]
 mod policy_store;
 #[path = "problem_bytes.rs"]
@@ -230,8 +232,6 @@ mod webhook_workers_startup;
 mod worker_supervisor;
 #[path = "workers.rs"]
 mod workers;
-#[path = "policy_runtime_db.rs"]
-mod policy_runtime_db;
 
 #[path = "w2_cov_workers.rs"]
 mod w2_cov_workers;
@@ -258,6 +258,8 @@ mod colocated_all;
 mod edge_contract_conformance;
 #[path = "graceful_shutdown.rs"]
 mod graceful_shutdown;
+#[path = "host_launch.rs"]
+mod host_launch;
 #[path = "listen_hub_multiplex.rs"]
 mod listen_hub_multiplex;
 #[path = "rule_replay.rs"]
@@ -268,8 +270,6 @@ mod rule_rescue;
 mod rules_session;
 #[path = "schema_refusal.rs"]
 mod schema_refusal;
-#[path = "shims.rs"]
-mod shims;
 #[path = "socket_activation.rs"]
 mod socket_activation;
 #[path = "split_remote_auth.rs"]

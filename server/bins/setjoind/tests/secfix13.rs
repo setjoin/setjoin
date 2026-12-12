@@ -8,8 +8,8 @@ use crate::fake_imap;
 use common::BoxError;
 use hyper::Request;
 use serde_json::{json, Value};
-use setjoin_conformance::{fixture, harness::Db};
 use setjoin_admin_adapters::identity_self_service::{HostResolver, IdentitySelfServiceRoute};
+use setjoin_conformance::{fixture, harness::Db};
 use setjoin_http_adapters::{BoxFuture, TrustedProxies};
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
@@ -114,28 +114,15 @@ impl World {
                 webhook_resolver: resolver,
             }
         };
-        let mut inventory: Value = serde_json::from_str(include_str!("../route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            let mailserver = r["sources"].as_array().is_some_and(|xs| {
-                xs.iter()
-                    .any(|x| x.as_str().is_some_and(|s| s.starts_with("mailserver/")))
-            });
-            if mailserver && r["path"].as_str().unwrap_or("").starts_with("/auth/me/") {
-                r["state"] = json!("ON");
-                r["upstream"] = json!("local-rust");
-                r["oracle_commands"] = json!([""]);
-            }
-        }
+
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(route),
-        )?
-        .with_inventory(&inventory.to_string())?;
+            RouteTable::default().with(route),
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         Ok((address, tokio::spawn(gateway.serve(listener))))

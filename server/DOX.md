@@ -116,11 +116,11 @@ The shared Go recorder and Rust loader are documented in [shared-vectors/README.
   them), DB cases for the reducer per-item error, the operation lookup and a
   blocked security-admission read. The guard counts every `<NAME>-SKIP (reason=` marker
   (`DB-SKIP` line) and fails under `REQUIRE_DB=1` on any skip.
-Ticket #253 permits an unset `GATEWAY_UPSTREAM` for Go-free replay. Locally served requests work; unclaimed or declined requests to Go mailserver return 502 without attempting a connection.
+The [setjoind host](bins/setjoind/DOX.md) serves compiled HTTP registrations. A missing remote identity authority fails delegated requests with 503. Unclaimed routes use the root mux.
 
 The conformance `golden` module (#253) writes new recordings without overwriting, applies declared scalar normalization, and compares all observed fields. Divergences require an explicit reviewed status, a nonempty reviewer and reason, plus an exact route, case, JSON Pointer and before/after value; invalid records fail even when they name another case.
 
-The JMAP pilot uses that module at the gateway HTTP boundary with a fresh per-case fixture in the assigned database. Go recordings capture response, audit, notifications, selected snapshots and complete row effects over the declared mailbox-scoped tables; replay has its Go upstream unset. Go coverage builds select both main and handler packages so Go 1.26.6 emits profiles. [jmap/README.md](tests/conformance/jmap/README.md) documents the recorder, substitutions and reviewer reference.
+The JMAP pilot uses that module at the gateway HTTP boundary with a fresh per-case fixture in the assigned database. Go recordings capture response, audit, notifications, selected snapshots and complete row effects over the declared mailbox-scoped tables; replay runs through the native host. Go coverage builds select both main and handler packages so Go 1.26.6 emits profiles. [jmap/README.md](tests/conformance/jmap/README.md) documents the recorder, substitutions and reviewer reference.
 
 The server Rust guard (#253) rejects libtest ignored cases as well as failing tests and required-database skip markers; its self-test exercises each condition.
 
@@ -218,8 +218,7 @@ restart.
   gateway signals connections to stop keepalives and bounds draining at 30 s,
   matching Go's shutdown deadline. This is a behavioral test, not a recorded
   Go lifecycle oracle; Go's shutdown is inline in the full server process.
-  HTTP shutdown is mandatory in each process and is not a `GO_WORKERS_OFF`
-  worker. Socket activation and listener handover belong to packaging (#248).
+  HTTP shutdown is mandatory in each process. Packaging owns socket activation.
 
 ## Session GUC requirements
 
@@ -254,8 +253,7 @@ seeded users and fake live sessions. The committed
 `bins/setjoind/tests/golden/go-session-refresh.json` records revocation
 decisions, session closures and unchanged database state. Rust replays it via
 `session_refresh_replays_the_frozen_go_worker_oracle`; its listener and
-failure tests use the assigned disposable DB. The Go named-launcher test
-checks `GO_WORKERS_OFF=session-denylist-refresh`.
+failure tests use the assigned disposable DB.
 The Rust protocol-session registry independently retains revocations until
 expiry, including Go's 31-day fallback for old notifications without expiry;
 removing a row from a later denylist snapshot does not resurrect a session.
@@ -280,7 +278,7 @@ replays the one-tick effects against a disposable database. Set
 ordinary Go runs replay the committed golden. The monitor starts immediately and
 checks every 24 hours. Its certificate source must reflect the certificates actually
 served by TLS (including the selected chain and the first usable configured SNI):
-the HTTPS integration in #413 supplies this source and requires the named Go copy off;
+the HTTPS integration in #413 supplies this source.
 see the [gateway HTTPS contract](bins/setjoind/DOX.md#https-runtime-413).
 Shutdown cancels and drains an in-flight health insert; if cancellation
 or connection draining fails, a sent write may have an unknown outcome.
@@ -328,7 +326,7 @@ a durable schedule lease. Schedules and timeouts are `workers::task_spec`
 timeouts; startup guard; credential split; multi-batch receipt drain and
 auto-registration lock-contention skip) and `cron_catalog_recorded` (29 seed-plus-one-tick goldens in
 `tests/conformance/cron/goldens/`: rows, `admin_audit_log` rows and NOTIFY events,
-including Go with `GO_WORKERS_OFF=cron:<task>` doing nothing). Re-record: delete a
+including the archived disabled-task cases). Re-record: delete a
 golden, `GOFREE_RECORD_CRON=<task|all> GOFREE_GO_SOURCE=<sha>` (needs docker, the
 module cache mount and the overlay `tests/conformance/cron/cron_tick_test.go.txt`).
 
@@ -386,36 +384,21 @@ on OFF routes. Coverage validates that every named source has executable mapping
 
 ## Socket activation
 
-The gateway accepts one systemd `Accept=no` TCP listening descriptor at fd 3
-when `LISTEN_PID` matches and `LISTEN_FDS=1`; it validates the descriptor,
-marks it close-on-exec, clears the activation environment, and otherwise binds `GATEWAY_LISTEN` as
-before. Systemd retains the listener across restarts so queued connections
-can be accepted by the next process. Existing accepted connections are not
-preserved when the process exits. The gateway listener is HTTP, not TLS.
-Executable test: `activated_listener_keeps_connections_queued_across_restart`.
+`setjoind` accepts systemd `Accept=no` TCP descriptors beginning at fd 3
+when `LISTEN_PID` matches. The host validates all inherited descriptors, marks
+them close-on-exec and clears the activation environment. Systemd retains the
+listeners across restarts. The next host can accept queued connections while
+the old one drains accepted connections within its shutdown deadline.
 
-With `LISTEN_FDNAMES` the server adopts up to nine active descriptors (#345/#347/#413/#501/#544,
-`activation.rs`): `http` (or systemd's default unit name), `https`, `imap`, `imaps`, `smtp`,
-`smtps`, `submission`, `federation` (see its protocol DOX), and `auth` (in `setjoind`).
-The retired `acme` descriptor is refused fail-closed (`#560`), and unnamed counts above one
-are refused.
+`LISTEN_FDNAMES` identifies up to nine sockets. HTTP uses `http` and `https`,
+the dedicated identity listener uses `auth`, and protocols use `imap`, `imaps`,
+`smtp`, `smtps`, `submission` and `federation`. Only one anonymous HTTP socket
+is accepted. A mismatched subsystem, retired name or malformed descriptor
+fails before readiness. See [host activation](bins/setjoind/DOX.md#contract).
 
-On a root/systemd host, `python3 scripts/deploy/test-gateway-systemd.py <gateway>`
-additionally checks real `Accept=no` socket activation, a default-ON health
-response, and a queued HTTP connection during a service restart. It runs as
-`nobody` with empty effective/permitted/bounding/ambient/inheritable capability
-sets. Its unique `gofree-t13-*` transient units and `/tmp` executable copy are
-removed on exit; no installed Setjoin units are changed. The mandatory portable
-Rust lane continues to use the parent-owned socket executable tests.
-
-The installer runs the front door ON by default as the socket-activated
-`setjoin-gateway.service` unit behind the existing TLS terminator, with Go's
-`HTTP_MODE=proxy` listener as `GATEWAY_UPSTREAM`; the signed updater stages and
-adopts the gateway in the core cohort and `*.prev` rollback covers it (installer
-contract: `deploy/DOX.md`). Go retains public TLS/ACME and protocol listeners
-until their whole-listener transfers (#305, #342, #345, #347, #351) and keeps its
-bind capability while it owns privileged ports. The Rust release format and
-updater are #357–#359.
+`suite_misc` runs `socket_activation`, `host_launch`, `in_process_boot` and
+`cli_and_guards` on parent-owned descriptors. The deployment rehearsal checks
+the actual `setjoind.service` and named sockets. See the [installer contract](../deploy/DOX.md).
 
 ## Parallel full lane (#550)
 
@@ -678,9 +661,8 @@ branch conditions are in the [coverage receipt](tests/conformance/guests/COVERAG
 
 ## Drive sharing and drive-watch (#276)
 
-F14 `sharing-watch` (20 routes) is native by default; `drive-watch` is a shared-effect
-worker (it `pg_notify`s watchers): enable with `RUST_WORKERS_ON=drive-watch` and
-`GO_WORKERS_OFF=drive-watch` together. Contract: [Drive](crates/domains/drive/DOX.md).
+F14 sharing-watch routes are native. Select the shared notification worker
+with `RUST_WORKERS_ON=drive-watch`. See [Drive](crates/domains/drive/DOX.md).
 
 ## JMAP second command (#216)
 
@@ -710,8 +692,8 @@ checker). A new family builds problems through the helper and reads bodies with 
 
 `bulk-role-jobs`, `email-address-policy-jobs`, `identity-operations` and
 `identity-transitions` (`crates/worker-adapters/src/admin_job_workers.rs`) are explicitly named
-shared-effect workers: `RUST_WORKERS_ON=<name>` starts one, and the gateway refuses to
-start unless `GO_WORKERS_OFF` lists that exact name (`tests/admin_job_workers_startup.rs`).
+shared-effect workers. `RUST_WORKERS_ON=<name>` selects each independently.
+`tests/admin_job_workers_startup.rs` covers activation and refusal.
 They run on `DB_WORKER_DSN` with deployment audit keys applied by `WorkerTx`, call the existing reducers and
 statements unchanged (`bulk-role-jobs` leaves the job `'queued'` on PostgreSQL
 SQLSTATE `57014` instead of stamping `'error'`, matching Go's
@@ -797,7 +779,7 @@ See `retired-docs:verification/2026-08-10-mail-platform-modernization.md`.
 
 ### Startup order (mandatory)
 
-> **Post-Go note (`#142` / `ARCH-031`):** Go `cmd/mailserverd/main.go` was deleted. The canonical Rust boot sequence is owned by `server/crates/boot/DOX.md` and `server/bins/setjoind/DOX.md` (binary `setjoin-server`). The numbered invariant list below is preserved as the behavioral startup contract.
+> **Post-Go note (`#142` / `ARCH-031`):** Go `cmd/mailserverd/main.go` was deleted. The canonical Rust boot sequence is owned by `server/crates/boot/DOX.md` and `server/bins/setjoind/DOX.md` (binary `setjoind`). The numbered invariant list below is preserved as the behavioral startup contract.
 
 1. `config.Load()` + encryption key validation
 2. Network mode detection (China/Global/Airgap)
@@ -852,24 +834,14 @@ See `retired-docs:verification/2026-08-10-mail-platform-modernization.md`.
     `gateway stopped cleanly`; the outer 35-second bound is defense in depth,
     not the expected path.
 
-`GO_WORKERS_OFF=name,…` suppresses exact, case-sensitive, whitespace-trimmed
-worker names at startup and notification dispatch; empty/unknown entries are inert.
-Names and original lifecycle policies are pinned in
-`cmd/mailserverd/testdata/worker_launch_inventory.golden` and `worker_semantics.json`.
-All asynchronous gateway workers, notification callbacks and self-starting helpers
-are named. `startWorker` keeps helper startup synchronous (notably the webhook
-first claim and AD/LDAP controllers); the identity runtime preserves its startup
-error path and deferred join. `ad-sync`/`ldap-sync` also suppress background
-config-change syncs so reload cannot restart transferred work. Request-owned
-operations and mandatory shutdown still run. Non-HTTP protocol listeners keep
-their existing whole-listener config/toggle gates (#238).
+`RUST_WORKERS_ON` lists named workers enabled by the host. Worker startup
+validates credentials, selection and required settings before readiness. Local
+configuration caches and mandatory shutdown follow their owning subsystem.
+See [worker ownership](bins/setjoind/DOX.md#http-and-worker-contracts).
 
 Cron's scheduler is `cron`; each task is independently switchable as
 `cron:<AllTasks Name>` (for example `cron:scan-due-reminders`). `user-risk` is a
-separate loop. Disabling a worker transfers its existing residue/drain obligation
-to Rust; with the variable unset all original contexts, retries and joins remain.
-`UPDATE_GOLDEN=1` regenerates the launch inventory from the real main.go after
-reviewing launch changes; fixture overrides remain read-only.
+separate loop. The supervisor settles selected workers before the host exits.
 `bash scripts/check-worker-launch-inventory.sh --self-test` proves new bypasses fail.
 
 `pushjobs.NewWorker` is constructed once and then configured with the worker
@@ -975,7 +947,7 @@ Violating this order causes startup failures (pool not ready, toggles not loaded
 | `sql/dbschema/` | Canonical schema migration files (`V001`–latest; embedded by `server/crates/schema/`) |
 | `server/crates/domains/static/assets/openapi.full.yaml` | Static legacy OpenAPI full spec + `api/` ReDoc assets embedded by `server/crates/domains/static/` |
 | `webmail/` | SvelteKit SPA and Playwright E2E suite |
-| `deploy/` | Systemd unit templates (`setjoin-gateway.service` running `setjoin-server`), `scripts/install.sh`, `scripts/upgrade.sh`, `scripts/setjoin-lifecycle.sh`, monitoring |
+| `deploy/` | Systemd unit templates (`setjoind.service` running `setjoind`), `scripts/install.sh`, `scripts/upgrade.sh`, `scripts/setjoin-lifecycle.sh`, monitoring |
 
 ### Feature toggle gates
 
@@ -1599,7 +1571,7 @@ DOX and `docs/guides/WEBMAIL_PERFORMANCE_VERIFICATION.md`.
 ## 6. Verification
 
 ```bash
-# Build Rust server binaries (setjoin-server, setjoin-auth, mailctl, asrbotd, setjoin-updater)
+# Build Rust server binaries (setjoind, mailctl, asrbotd, setjoin-updater)
 bash scripts/ci/build.sh
 
 # Rust server tests and conformance gates
@@ -1705,7 +1677,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - `crates/protocols/smtp` (`setjoin-smtp`, #348–#351) — native listener, enabled inbound security, mail authentication and outbound delivery; [contract](crates/protocols/smtp/DOX.md).
 - `crates/mime` (`setjoin-mime`, #348) — shared Go-compatible MIME parser and quoted-printable encoder. See [contract](crates/mime/DOX.md).
 - Typed worker error projection: [PG contract](crates/pg/DOX.md#typed-worker-query-failures-348).
-- `bins/auth` (`setjoin-auth`, #112) — standalone identity HTTP process with fail-closed native HTTP IP-rule admission; [contract](bins/auth/DOX.md).
+- `bins/auth` (`setjoin-auth`, #112) — identity HTTP library for dedicated and combined hosts with fail-closed native HTTP IP-rule admission; [contract](bins/auth/DOX.md).
 - `bins/setjoind` (#543, #685) — unified binary (`--subsystems`), `AuthAuthority`, `ListenHub`, strict schema refusal, socket handoff, graceful drain and rule rescue integration tests. See the [contract](bins/setjoind/DOX.md).
 - `crates/domains/identity` (`setjoin-identity`, #112) — F21 login/session/token, MFA and connector slices; [contract](crates/domains/identity/DOX.md).
 - Authentication-time user transactions: [pg contract](crates/pg/DOX.md#authentication-time-user-transactions-112).

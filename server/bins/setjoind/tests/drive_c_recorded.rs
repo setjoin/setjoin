@@ -9,8 +9,8 @@ use futures_util::FutureExt;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture as accounts, harness::Db};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 
 /// A CPU-starved shared host can exceed the adapter's default 1 s pool wait / 2 s
 /// statement deadline, which forwards the request to Go and masquerades as a parity
@@ -1132,7 +1132,9 @@ async fn capture(addr: std::net::SocketAddr, req: &Req, token: &str) -> Result<V
 struct ChangedStatus<K: setjoin_authz::token::KeySource + 'static>(
     setjoin_http_adapters::drive::DriveRoute<K>,
 );
-impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept for ChangedStatus<K> {
+impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept
+    for ChangedStatus<K>
+{
     fn matches(&self, r: &Request<setjoin_http_adapters::Body>) -> bool {
         self.0.matches(r)
     }
@@ -1292,18 +1294,14 @@ async fn execute(
         }
     };
     let routes = if recording {
-        RouteTable::proxy_all()
+        RouteTable::default()
     } else if mutant {
-        RouteTable::proxy_all().with(ChangedStatus(adapter))
+        RouteTable::default().with(ChangedStatus(adapter))
     } else {
-        RouteTable::proxy_all().with(adapter)
+        RouteTable::default().with(adapter)
     };
     let gateway = Gateway::new(
         Config {
-            upstream: oracle
-                .as_ref()
-                .map(|o| format!("http://{}", o.address).parse())
-                .transpose()?,
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
@@ -1358,8 +1356,8 @@ async fn execute(
         )
         .await;
         let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-        if !metrics.contains("setjoin_gateway_proxied_to_go_total 0") {
-            return Err("Rust replay proxied to Go".into());
+        if !setjoin_conformance::active_metrics(&metrics) {
+            return Err("invalid host metrics".into());
         }
     }
     task.abort();

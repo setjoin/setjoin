@@ -13,8 +13,8 @@ use setjoin_conformance::{fixture, harness::Db};
 use setjoin_http_adapters::jmap::{
     jwks::Jwks, presence::PresenceRoute, push::WebSocketRoute, sse::EventSourceRoute, JmapCommands,
 };
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio_tungstenite::{
     tungstenite::{client::IntoClientRequest, Message},
@@ -265,12 +265,9 @@ fn cases(user: i64, pem: &str) -> Result<Vec<(&'static str, Via, String)>, BoxEr
 /// The same profile material `main.rs` installs for a profile.
 fn native_keys(profile: &str, pem: &str) -> Result<Jwks, BoxError> {
     let sm2 = matches!(profile, "smx" | "hybrid").then_some(pem);
-    Ok(
-        common::recovery_keys().with_profile_keys(setjoin_authz::profile_jwt::ProfileKeys::from_pem(
-            sm2,
-            Some(SECRET.as_bytes()),
-        )?),
-    )
+    Ok(common::recovery_keys().with_profile_keys(
+        setjoin_authz::profile_jwt::ProfileKeys::from_pem(sm2, Some(SECRET.as_bytes()))?,
+    ))
 }
 
 async fn native_routes(db: &Db, keys: Jwks) -> Result<RouteTable, BoxError> {
@@ -288,9 +285,9 @@ async fn native_routes(db: &Db, keys: Jwks) -> Result<RouteTable, BoxError> {
         }
     });
     let ws = WebSocketRoute::new(commands, db.direct.clone());
-    let presence = PresenceRoute::new(ws.commands.clone(),ws.registry.clone());
+    let presence = PresenceRoute::new(ws.commands.clone(), ws.registry.clone());
     let sse = EventSourceRoute::new(&ws);
-    Ok(RouteTable::proxy_all().with(sse).with(ws).with(presence))
+    Ok(RouteTable::default().with(sse).with(ws).with(presence))
 }
 
 struct Served(tokio::task::AbortHandle, SocketAddr);
@@ -303,13 +300,13 @@ impl Drop for Served {
 async fn serve(upstream: Option<SocketAddr>, routes: RouteTable) -> Result<Served, BoxError> {
     let gateway = Gateway::new(
         Config {
-            upstream: upstream.map(|a| format!("http://{a}").parse().unwrap()),
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: Duration::from_secs(30),
             edge_limit: None,
         },
         routes,
     )?;
+    let gateway = crate::common::with_auth_probe(gateway, upstream);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = tokio::spawn(gateway.serve(listener));
@@ -434,8 +431,8 @@ async fn assert_zero_proxy(address: SocketAddr) -> Result<(), BoxError> {
     )
     .await;
     let metrics = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-    if !metrics.contains("setjoin_gateway_proxied_to_go_total 0\n") {
-        return Err(format!("native push profile used Go: {metrics}").into());
+    if !setjoin_conformance::active_metrics(&metrics) {
+        return Err(format!("invalid host metrics {metrics}").into());
     }
     Ok(())
 }
@@ -500,10 +497,7 @@ fn check(
             .as_object_mut()
             .unwrap()
             .remove("presence-hs256");
-        observed
-            .as_object_mut()
-            .unwrap()
-            .remove("presence-hs256");
+        observed.as_object_mut().unwrap().remove("presence-hs256");
     }
     setjoin_conformance::golden::compare(&expected["cases"], &observed)?;
     println!("GOLDEN-REPLAY: push legacy profiles :: {profile}");
@@ -588,7 +582,7 @@ async fn legacy_profiles_match_frozen_go() -> Result<(), BoxError> {
                     .await?;
             let recording = oracle.is_some();
             let routes = if recording {
-                RouteTable::proxy_all()
+                RouteTable::default()
             } else {
                 native_routes(&db, native_keys(profile, &pem)?).await?
             };
@@ -606,7 +600,10 @@ async fn legacy_profiles_match_frozen_go() -> Result<(), BoxError> {
             if !recording {
                 let es_tok = common::sign_test_es256(&claims(account.user, json!({})));
                 assert_eq!(websocket(address, &es_tok).await?["status"], 101);
-                assert_eq!(eventsource(address, &es_tok, account.mailbox).await?["status"], 200);
+                assert_eq!(
+                    eventsource(address, &es_tok, account.mailbox).await?["status"],
+                    200
+                );
                 assert_eq!(presence(address, &es_tok).await?["status"], 200);
                 assert_zero_proxy(address).await?;
             }
@@ -721,7 +718,7 @@ async fn legacy_claim_decoding_matches_frozen_go() -> Result<(), BoxError> {
             common::go_oracle::start_named_with_env(&db, s3, "gofree-pushclaims", &go_env).await?;
         let recording = oracle.is_some();
         let routes = if recording {
-            RouteTable::proxy_all()
+            RouteTable::default()
         } else {
             native_routes(&db, native_keys(profile, &pem)?).await?
         };
@@ -926,7 +923,10 @@ async fn replay_rejects_a_gateway_without_legacy_keys() -> Result<(), BoxError> 
         }
         let served = serve(None, native_routes(&db, common::recovery_keys()).await?).await?;
         let pem = identity_keys()["sm2_pem"].as_str().unwrap().to_owned();
-        let token = setjoin_authz::profile_jwt::sign_sm2(&pem, &claims(account.user, json!({})).to_string())?;
+        let token = setjoin_authz::profile_jwt::sign_sm2(
+            &pem,
+            &claims(account.user, json!({})).to_string(),
+        )?;
         let observed = websocket(served.1, &token).await?;
         let hs_token = hs256(SECRET.as_bytes(), KIDS[0], &claims(account.user, json!({})));
         let hs_observed = websocket(served.1, &hs_token).await?;

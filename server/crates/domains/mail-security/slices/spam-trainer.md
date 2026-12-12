@@ -55,9 +55,8 @@ seed/tick cases: complete model blobs, row counters/flags and independently
 verified signed S3 requests, including five save-fence races and 100+1 carryover.
 Record/replay details: [oracle](../../../tests/conformance/spam-trainer/README.md).
 
-`RUST_WORKERS_ON=spam-trainer` starts the 30-second task only with the exact
-`GO_WORKERS_OFF=spam-trainer` token. It writes through `DB_WORKER_DSN` (Go's
-fallback is `DB_DSN`) and requires a separate `DB_DIRECT_DSN` subscription to
+`RUST_WORKERS_ON=spam-trainer` starts the 30-second task. The trainer writes
+through `DB_WORKER_DSN` and requires a separate `DB_DIRECT_DSN` subscription to
 `spam_train`; `/report` and the tag trigger already publish this channel.
 The notification queue holds 1000 events and drops arrivals when full, as Go.
 The direct listener reconnects with bounded backoff; pending events survive

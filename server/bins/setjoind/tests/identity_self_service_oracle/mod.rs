@@ -1071,14 +1071,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
             let active:i64=c.query_one("INSERT INTO migration_jobs(user_id,source_type,target_mailbox_id,status,created_at) VALUES($1,'ics',$2,'pending','2026-10-01T13:00:00Z') RETURNING id",&[&a.user,&a.mailbox]).await?.get(0);
             ids.push((active,"migration-active"));
         }
-        let mut inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["sources"].as_array().is_some_and(|xs|xs.iter().any(|x|x.as_str().is_some_and(|s|s.starts_with("mailserver/")))) && r["path"] .as_str().unwrap_or("").starts_with("/auth/me/") {
-                r["state"]=json!(if recording{"OFF"}else{"ON"});
-                r["upstream"]=json!(if recording{"go-mail"}else{"local-rust"});
-                r["oracle_commands"]=json!([""]);
-            }
-        }
+
         let mut cut_task=None;
         let request_dsn=if let Some(cut)=commit_cut {
             let (dsn,task)=common::commit::commit_cut_proxy(db.app.as_deref().unwrap_or(&db.dsn),cut).await;
@@ -1105,7 +1098,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
                 worker:common::patient_worker(&db.dsn,4)?.with_audit_keys("22".repeat(32),String::new()),
             })
         }else{None};
-        let routes=RouteTable::proxy_all().with(Probe {inner:{ let __tx_app = common::patient_exec(&request_dsn,4)?.with_audit_keys("22".repeat(32),String::new()); let __tx_worker = common::patient_worker(&db.dsn,4)?; setjoin_admin_adapters::identity_self_service::IdentitySelfServiceRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+        let routes=RouteTable::default().with(Probe {inner:{ let __tx_app = common::patient_exec(&request_dsn,4)?.with_audit_keys("22".repeat(32),String::new()); let __tx_worker = common::patient_worker(&db.dsn,4)?; setjoin_admin_adapters::identity_self_service::IdentitySelfServiceRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
             exec: __tx_app,
             worker: __tx_worker,
             keys:std::sync::Arc::new(common::recovery_keys()),
@@ -1116,7 +1109,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
             // sees a fixed public address instead of the host's resolver.
             webhook_resolver:std::sync::Arc::new(PublicFixture),
         } },mutant,mutant_path:path.split('?').next().unwrap_or(&path).to_owned()});
-        let gateway=Gateway::new(Config{upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?.with_inventory(&inventory.to_string())?;
+        let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address=listener.local_addr()?;
         let server=tokio::spawn(gateway.serve(listener));
@@ -1474,7 +1467,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         };
         if !recording {
             let metrics=common::send(address,Request::get("/_gateway/metrics").body(common::full(""))?).await;
-            if !String::from_utf8(common::body_bytes(metrics).await.to_vec())?.lines().any(|l|l=="setjoin_gateway_proxied_to_go_by_family_total{family=\"F21\"} 0") { server.abort(); return Err(format!("native request forwarded to Go: {status} {raw}").into()); }
+            if !setjoin_conformance::active_metrics(&String::from_utf8(common::body_bytes(metrics).await.to_vec())?) { server.abort(); return Err(format!("native request forwarded to Go: {status} {raw}").into()); }
         }
         server.abort(); let _=server.await;
         if native_auth_denial {

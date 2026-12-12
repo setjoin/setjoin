@@ -233,8 +233,8 @@ impl Env {
                 .await?;
         }
         let metrics = metrics?;
-        if !self.recording && !metrics.2.contains("setjoin_gateway_proxied_to_go_total 0") {
-            return Err("native RP contacted Go".into());
+        if !self.recording && !setjoin_conformance::active_metrics(&metrics.2) {
+            return Err("invalid host metrics".into());
         }
         super::observation::regeneration_guard();
         Ok(())

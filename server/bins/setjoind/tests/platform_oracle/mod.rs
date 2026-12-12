@@ -4,18 +4,17 @@
 //! requests from Rust with no Go upstream. Each case builds its own admin persona
 //! (governed role group + assignment), takes `SERIAL` for its whole run (the global
 //! `backup_runs` and admin audit window are shared state) and removes only what it made.
-//! A case table maps `(action, label)` to a request; `route` names the inventory key.
 pub mod airgap;
 pub mod deploy;
 pub mod updates;
 use crate::common::{self, BoxError};
 use hyper::{Request, Response};
 use serde_json::{json, Value};
-use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_admin_adapters::platform::PlatformRoute;
+use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_pg::AppPool;
+use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
 
 pub mod alerts;
@@ -260,7 +259,6 @@ async fn config_snapshot(c: &tokio_postgres::Client) -> Result<Value, BoxError> 
     Ok(json!(rows(c, "SELECT jsonb_build_object('key',key,'value',value,'encrypted',encrypted,'description',description)::text FROM system_config WHERE key LIKE 'plat1.%' OR key = ANY(ARRAY['identity_source','deleted_items_purge_days','spam_purge_days','smtp_retry_max','greylist_duration','max_message_bytes','dkim_selector','vacation_default_subject','password_min_length','password_require_uppercase','password_require_lowercase','password_require_digit','password_require_special','mfa_enforcement_mode','worm_retention_days','worm_mode','worm_legal_hold_enabled','assist.api_key']) ORDER BY key").await?))
 }
 
-/// `(method, inventory pattern, concrete path)` for an action.
 fn route(action: &str) -> (&'static str, &'static str) {
     if let Some(found) = b::route(action) {
         return found;
@@ -497,24 +495,15 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
                 .with_overrides(setjoin_platform::features::Overrides { dnssec: false, ..Default::default() }),
             changed_status: mutant,
         };
-        let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["family"] == "F08" && r["slice"] == "system-features" {
-                r["state"] = json!(if recording { "OFF" } else { "ON" });
-                r["upstream"] = json!(if recording { "go-mail" } else { "local-rust" });
-                r["oracle_commands"] = json!([""]);
-            }
-        }
+
         let gateway = Gateway::new(
             Config {
-                upstream: go.as_ref().map(|g| format!("http://{}", g.address).parse()).transpose()?,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(adapter),
-        )?
-        .with_inventory(&inventory.to_string())?;
+            RouteTable::default().with(adapter),
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
@@ -741,8 +730,8 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         if !recording {
             let metrics = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
             let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !metrics.lines().any(|l| l == "setjoin_gateway_proxied_to_go_by_family_total{family=\"F08\"} 0") {
-                return Err(format!("F08 replay forwarded to Go: {metrics}").into());
+            if !setjoin_conformance::active_metrics(&metrics) {
+                return Err(format!("invalid host metrics {metrics}").into());
             }
         }
         server.abort();
@@ -938,12 +927,15 @@ pub(super) fn normalize_storage_v289_effects(action: &str, effects: &mut Value) 
 
 pub mod jobs_storage;
 
-
 // V312 adds the installed sidecar snapshot to the audited transition. The oracle's
 // original recorded before/after effects specify the SoD values independently.
 fn switch_audit_v312(observation: &mut Value) {
-    let sod_before = observation["effects"][0]["before"][0].get("enabled").cloned();
-    let sod_after = observation["effects"][0]["after"][0].get("enabled").cloned();
+    let sod_before = observation["effects"][0]["before"][0]
+        .get("enabled")
+        .cloned();
+    let sod_after = observation["effects"][0]["after"][0]
+        .get("enabled")
+        .cloned();
     if let Some(rows) = observation["audit"].as_array_mut() {
         for row in rows {
             match row["action"].as_str() {

@@ -1,19 +1,7 @@
 //! Family seed: the immutable Go-recorded synthetic key, independent of test order.
 //! Caller holds the family owner-connection advisory lock for the whole case.
 pub mod dpop;
-pub async fn signing_key(c: &tokio_postgres::Client) {
-    let f: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../tests/conformance/identity-login/keys.json"
-    ))
-    .unwrap();
-    let raw = f["envelope"].as_str().unwrap();
-    let envelope: Vec<u8> = (0..raw.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&raw[i..i + 2], 16).unwrap())
-        .collect();
-    c.execute("DELETE FROM signing_keys", &[]).await.unwrap();
-    c.execute("INSERT INTO signing_keys(kid,alg,public_jwk,private_key_enc,status) VALUES($1,'ES256',$2::text::jsonb,$3,'active')",&[&f["kid"].as_str().unwrap(),&f["jwks"]["keys"][0].to_string(),&envelope]).await.unwrap();
-}
+pub use setjoin_conformance::identity::signing_key;
 
 #[allow(dead_code)]
 pub fn fixture_keyset() -> setjoin_authz::signing_keys::KeySet {

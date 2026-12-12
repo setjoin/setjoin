@@ -25,8 +25,8 @@ use setjoin_conformance::harness::{BoxError, Db};
 use setjoin_http_adapters::jmap::jwks::{jwk, Jwks};
 use setjoin_http_adapters::jmap::{JmapCommands, JmapRoute};
 use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_pg::AppPool;
+use setjoind::{Config, Gateway, RouteTable};
 use tokio::net::TcpListener;
 use tokio_postgres::{types::Type, Client};
 
@@ -957,12 +957,14 @@ async fn execute(
         52428800,
     );
     if let Some(storage) = &storage {
-        services.store = Some(Arc::new(setjoin_worker_adapters::recovery_worker::S3Store::new(
-            &format!("http://{}", storage.addr),
-            "mailblobs",
-            "test-access",
-            "test-secret",
-        )?));
+        services.store = Some(Arc::new(
+            setjoin_worker_adapters::recovery_worker::S3Store::new(
+                &format!("http://{}", storage.addr),
+                "mailblobs",
+                "test-access",
+                "test-secret",
+            )?,
+        ));
     }
     services.attachment_signer = Some(Arc::new(
         setjoin_http_adapters::jmap::transfer::Signer::from_master(
@@ -1004,11 +1006,11 @@ async fn execute(
     }));
     let routes = if recording.is_some() {
         // Recording: every request goes to frozen Go, none is served by Rust.
-        RouteTable::proxy_all()
+        RouteTable::default()
     } else if mutation == Mutation::WrongStatus {
-        RouteTable::proxy_all().with(WrongStatus(handler))
+        RouteTable::default().with(WrongStatus(handler))
     } else {
-        RouteTable::proxy_all().with(handler)
+        RouteTable::default().with(handler)
     };
     let _http_go = if recording.is_some() && spec.http.is_some() {
         let extra = if spec.case == "jmap-upload-over-quota" {
@@ -1068,37 +1070,18 @@ async fn execute(
         .as_ref()
         .map(|go| format!("http://{}", go.address))
         .or(recording);
-    let upstream = recording.as_deref().map(str::parse).transpose()?;
     let gateway = Gateway::new(
         Config {
-            upstream,
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
         },
         routes,
     )?;
-    let gateway = if spec.http.is_some() && recording.is_some() {
-        let mut inventory: Value = serde_json::from_str(setjoind::inventory::BUNDLED)?;
-        for route in inventory["routes"].as_array_mut().ok_or("route table")? {
-            if format!(
-                "{} {}",
-                route["method"].as_str().unwrap_or(""),
-                route["path"].as_str().unwrap_or("")
-            ) == spec.route
-            {
-                route["state"] = json!(if recording.is_some() { "OFF" } else { "ON" });
-                route["upstream"] = json!(if recording.is_some() {
-                    "go-mail"
-                } else {
-                    "local-rust"
-                });
-            }
-        }
-        gateway.with_inventory(&inventory.to_string())?
-    } else {
-        gateway
-    };
+    assert!(
+        spec.http.is_none() || recording.is_none(),
+        "HTTP fixtures use only native routes"
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let server = tokio::spawn(gateway.serve(listener));
@@ -1224,18 +1207,7 @@ async fn execute(
             .await?;
         let bytes = metrics.into_body().collect().await?.to_bytes();
         let metrics = std::str::from_utf8(&bytes)?;
-        let expected = 0;
-        if !metrics
-            .lines()
-            .any(|line| line == format!("setjoin_gateway_proxied_to_go_total {expected}"))
-            || !metrics.lines().any(|line| {
-                line == format!(
-                    "setjoin_gateway_proxied_to_go_by_family_total{{family=\"F18\"}} {expected}"
-                )
-            })
-        {
-            return Err("proxy counter did not match the selected owner".into());
-        }
+        assert!(setjoin_conformance::active_metrics(metrics), "{metrics}");
     }
     let commit_fault = if let Some((cut, mut task)) = commit_proxy {
         let reached =
@@ -1592,11 +1564,7 @@ async fn execute(
             expect_submission_state(None, foreign_rows);
         }
         let mut actual_observation = observed.clone();
-        normalize_wave27_observation(
-            spec,
-            &mut expected_observation,
-            &mut actual_observation,
-        );
+        normalize_wave27_observation(spec, &mut expected_observation, &mut actual_observation);
         golden::compare_reviewed(
             route,
             spec.case,
@@ -2056,7 +2024,8 @@ fn normalize_wave27_observation(spec: &Spec, expected: &mut Value, actual: &mut 
             }
             if let Ok(mut normalized) = serde_json::to_string(&doc) {
                 if swapped_foreign {
-                    normalized = normalized.replace("\"~foreign-mailbox\"", "\"<foreign-mailbox>\"");
+                    normalized =
+                        normalized.replace("\"~foreign-mailbox\"", "\"<foreign-mailbox>\"");
                 }
                 normalized = normalized
                     .replace('&', "\\u0026")

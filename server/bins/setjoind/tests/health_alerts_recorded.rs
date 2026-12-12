@@ -10,8 +10,8 @@ use common::webhook_receiver::{self as hooks, Seen};
 use drain_oracle::{settle, BoxError, GoTick};
 use serde_json::json;
 use setjoin_conformance::harness::Db;
-use setjoin_worker_adapters::health_alerts::HealthAlerts;
 use setjoin_static::health::HealthGate;
+use setjoin_worker_adapters::health_alerts::HealthAlerts;
 
 fn insert(rows: &[(&str, &str)]) -> String {
     let values: Vec<String> = rows
@@ -94,14 +94,13 @@ async fn health_alerts_on_ok_to_error_transitions() -> Result<(), BoxError> {
                         "public" => {
                             // Seed-plus-one-request seam: the public route drives the real
                             // tracker and signed dispatcher with Go absent.
-                            let table = setjoind::RouteTable::proxy_all().with({ let __tx_app = exec.clone(); setjoin_http_adapters::surface::SurfaceRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
+                            let table = setjoind::RouteTable::default().with({ let __tx_app = exec.clone(); setjoin_http_adapters::surface::SurfaceRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
                                 exec: __tx_app, worker: None, keys: std::sync::Arc::new(common::recovery_keys()),
                                 issuer: "mailserver".into(), config: std::sync::Arc::new(setjoin_http_adapters::surface::SurfaceConfig::from_env()),
                                 health: std::sync::Arc::new(HealthGate::new(false).with_alerts(observer.clone())),
                                 fallback: None, discovery: None,
                             } });
-                            let gateway = setjoind::Gateway::new(setjoind::Config {
-                                upstream: None, trusted_proxies: setjoin_http_adapters::TrustedProxies::parse("")?,
+                            let gateway = setjoind::Gateway::new(setjoind::Config { trusted_proxies: setjoin_http_adapters::TrustedProxies::parse("")?,
                                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT, edge_limit: None,
                             }, table)?;
                             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -113,7 +112,7 @@ async fn health_alerts_on_ok_to_error_transitions() -> Result<(), BoxError> {
                             let metrics = common::send(address, hyper::Request::builder().uri("/_gateway/metrics").body(common::full(""))?).await;
                             let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
                             task.abort(); let _ = task.await;
-                            assert!(metrics.lines().any(|line| line == "setjoin_gateway_proxied_to_go_total 0"));
+                            assert!(setjoin_conformance::active_metrics(&metrics));
                         }
                         "admin" => {
                             let role: i64 = owner

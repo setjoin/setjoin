@@ -64,7 +64,6 @@ fn workers_standalone_binds_no_listeners_and_drains_cleanly() {
         .arg("--subsystems=workers")
         .env("DB_DSN", &app_dsn)
         .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_OWNER_DSN", &owner_dsn)
         .env("DB_DIRECT_DSN", &app_dsn)
         .env("NOTIFY_SOCKET", &notify_path)
         .env("DB_ENCRYPTION_KEY", "setjoind-test-db-enc-key-32-bytes!!")
@@ -132,17 +131,18 @@ fn workers_standalone_binds_no_listeners_and_drains_cleanly() {
 
 #[test]
 fn no_database_public_http_ignores_unused_pool_size() {
-    for override_value in [None, Some("")] {
+    for by_flag in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
         let (notify_path, socket) = common::bind_notify_socket(tmp.path());
         let mut cmd = Command::new(common::setjoind_bin());
         cmd.env_clear()
-            .arg("--subsystems=http")
             .env("NOTIFY_SOCKET", notify_path)
             .env("GATEWAY_LISTEN", common::free_addr().to_string())
             .env("GATEWAY_DB_POOL", "unused");
-        if let Some(value) = override_value {
-            cmd.env("GATEWAY_ROUTE_INVENTORY", value);
+        if by_flag {
+            cmd.arg("--subsystems=http");
+        } else {
+            cmd.env("SETJOIND_SUBSYSTEMS", "http");
         }
         let mut proc = common::OwnedChild::spawn(&mut cmd);
         common::wait_notify(&socket, &mut proc, "READY=1", Duration::from_secs(10));

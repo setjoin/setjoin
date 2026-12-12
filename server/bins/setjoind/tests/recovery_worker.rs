@@ -3,8 +3,8 @@ use crate::common::boot::CommandBootExt;
 use http_body_util::BodyExt;
 
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_worker_adapters::recovery_worker::{ObjectStore, RecoveryCleanup};
 use setjoin_pg::WorkerPool;
+use setjoin_worker_adapters::recovery_worker::{ObjectStore, RecoveryCleanup};
 use std::{
     future::Future,
     pin::Pin,
@@ -127,11 +127,11 @@ async fn run_case(executable: bool, protected: bool) {
                 }
             }
         }).await;
-        let mut process = Process(Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
+        let mut process = Process(Command::new(env!("CARGO_BIN_EXE_setjoind")).arg("--subsystems=workers")
             .arg0("gofree-blobs1-recovery-worker")
             .env_clear()
             .env("GATEWAY_LISTEN", "127.0.0.1:0")
-            .env("GATEWAY_AUTH_UPSTREAM", "http://127.0.0.1:1")
+            .env("AUTHSERVER_URL", "http://127.0.0.1:1")
             .env("RUST_WORKERS_ON", "mail-recovery-cleanup")
             .env("AUDIT_HMAC_KEY", if protected { "blobs1-worker-audit-key" } else { "" })
             .env("DB_DSN", db.app_dsn())

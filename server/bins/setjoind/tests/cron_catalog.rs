@@ -3,6 +3,7 @@
 use crate::common;
 use common::BoxError;
 use setjoin_conformance::harness::Db;
+use setjoin_pg::WorkerPool;
 use setjoin_worker_adapters::cron_catalog::{
     credential, drain_rust_operation_receipts_pool, Credential, CATALOG, PRUNE_RECEIPTS_BATCH_SIZE,
     PRUNE_RECEIPTS_BUDGET, PRUNE_RECEIPTS_MAX_BATCHES, PRUNE_RECEIPTS_TASK,
@@ -11,7 +12,6 @@ use setjoin_worker_adapters::supervisor::schedule::{
     catalog_tasks, scheduled_task_for_cron, ScheduleRunner, ScheduleRunnerConfig,
 };
 use setjoin_worker_adapters::workers::go_task_spec;
-use setjoin_pg::WorkerPool;
 use setjoin_workqueue::ScheduleStore;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -76,7 +76,7 @@ fn only_the_two_schema_owner_statements_use_the_owner_credential() {
 }
 
 #[tokio::test]
-async fn every_task_registers_without_go_workers_off() -> Result<(), BoxError> {
+async fn every_selected_task_registers() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("cron-catalog-guard") else {
         return Ok(());

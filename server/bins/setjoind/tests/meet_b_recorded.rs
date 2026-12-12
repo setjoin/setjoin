@@ -16,8 +16,8 @@ use meet_fixture::{
 use peripherals::{decode_tokens, Asr, Fake, ASR_TOKEN, KEY, SECRET};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 
 macro_rules! cases {
     ($($name:ident = $route:literal, $case:literal;)*) => {$(
@@ -1184,16 +1184,12 @@ async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
         // Three back-to-back checkpoints must exhaust the burst however slowly the host runs.
         .with_pinned_checkpoint_throttle();
         let routes = if recording {
-            RouteTable::proxy_all()
+            RouteTable::default()
         } else {
-            RouteTable::proxy_all().with(Wrapped(adapter, mutant == Mutant::Status))
+            RouteTable::default().with(Wrapped(adapter, mutant == Mutant::Status))
         };
         let gateway = Gateway::new(
             Config {
-                upstream: oracle
-                    .as_ref()
-                    .map(|o| format!("http://{}", o.address).parse())
-                    .transpose()?,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
@@ -1244,10 +1240,9 @@ async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
             .await;
             let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
             if !case.starts_with("commit_")
-                && (!metrics.contains("setjoin_gateway_proxied_to_go_total 0")
-                    || !metrics.contains("setjoin_gateway_proxied_to_go_by_family_total{family=\"F13\"} 0"))
+                && (!setjoin_conformance::active_metrics(&metrics))
             {
-                return Err(format!("native Go proxy counters: {metrics}").into());
+                return Err(format!("invalid host metrics {metrics}").into());
             }
         }
         server.abort();

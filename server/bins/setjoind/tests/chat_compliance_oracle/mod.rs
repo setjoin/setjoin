@@ -6,8 +6,8 @@ use crate::common::{self, BoxError};
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub fn route(action: &str) -> (&'static str, &'static str) {
@@ -245,12 +245,11 @@ pub async fn run(action: &str, label: &str, mutant: &str) -> Result<(), BoxError
  }
  let exec=ex(&request_dsn)?;let worker=setjoin_pg::WorkerPool::from_dsn_with(&worker_dsn,1,setjoin_pg::Timeouts{pool_wait:patient,create:patient,statement:patient}).map(|e|e.with_audit_keys("22".repeat(32),String::new())).map_err(|e|e.0)?;
  let _=(&exec,&worker);
- let mut inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;
- for r in inventory["routes"].as_array_mut().unwrap(){if r["family"]=="F04" && r["slice"]=="chat-compliance"{if recording{r["state"]=json!("OFF");r["upstream"]=json!("go-mail");}else{assert_eq!(r["state"],"ON");assert_eq!(r["upstream"],"local-rust");}}}
+ crate::common::assert_admin_routes(4, &["/admin/chat-compliance", "/admin/chat-ediscovery", "/admin/chat-purge", "/admin/chat-retention-policies"], 13);
  let adapter=setjoin_http_adapters::chat_compliance::ChatComplianceRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),store:Some(std::sync::Arc::new(setjoin_worker_adapters::recovery_worker::S3Store::new(&format!("http://{s3}"),"mailblobs","test-access","test-secret")?)),database:setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap(),exec,worker,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into()};
- let routes=RouteTable::proxy_all().with(qualification::Status{inner:adapter,change:mutant=="status"});
+ let routes=RouteTable::default().with(qualification::Status{inner:adapter,change:mutant=="status"});
  // Production adapter; ordinary replay has no Go upstream.
- let gateway=Gateway::new(Config{upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?.with_inventory(&inventory.to_string())?;
+ let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?;
  let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let task=tokio::spawn(gateway.serve(listener));
  let(method,path)=route(action);let mut external=format!("/api{}{}",path.replace("{id}",if matches!(action,"update"|"delete"|"release") && label=="invalid"{"bad"}else if action=="update" && label=="missing"{"962999"}else if action=="release" && label=="missing"{"965999"}else if action=="release"{"965101"}else if action=="read"{"961001"}else{"962001"}),if label=="invalid"{"?limit=wat&offset=-1"}else{""});if matches!(action,"holds"|"read") && label!="invalid"{external.push_str("?caseId=970001");}if action=="delete" && label=="confirm"{external.push_str("?confirm=DESTROY");}if action=="delete" && label=="wrong-confirm"{external.push_str("?confirm=destroy");}if action=="read"{let base="/api/admin/chat-ediscovery/channels/961001/messages";match label{
  "missing-case"=>external=format!("{base}?caseId=99999999"),"missing-channel"=>external="/api/admin/chat-ediscovery/channels/99999999/messages?caseId=970001".into(),"bad-case"=>external=format!("{base}?caseId=bad"),"bad-before"=>external=format!("{base}?caseId=970001&beforeId=bad"),"bad-limit"=>external=format!("{base}?caseId=970001&limit=bad"),"zero-limit"=>external=format!("{base}?caseId=970001&limit=0"),"before"=>external=format!("{base}?caseId=970001&beforeId=966001"),"encoded-id"=>external="/api/admin/chat-ediscovery/channels/%39%36%31%30%30%31/messages?caseId=970001".into(),"encoded-mount"=>external="/%61pi/admin/chat-ediscovery/channels/961001/messages?caseId=970001".into(),_=>{}}}
@@ -296,7 +295,7 @@ let body=if action=="search"{r#"{"caseId":970001,"terms":"oracle","channelIds":[
  let mut observation=json!({"request":{"method":wire_method,"path":path,"body":recorded_body},"response":{"status":status,"headers":headers,"body":body_value},"effects":effects,"audit":audit,"notify":notify});
  if label.starts_with("attachments"){observation["s3"]=json!(s3_calls.lock().unwrap().clone());}
  if !clocks.is_null(){observation["clocks"]=clocks;}if matches!(action,"read"|"export"){observation["request"]["query"]=json!(external.split_once('?').map(|(_,q)|q).unwrap_or(""));}
- if !recording{let metrics=common::send(address,Request::get("/_gateway/metrics").body(common::full(""))?).await;let text=String::from_utf8(common::body_bytes(metrics).await.to_vec())?;if !text.lines().any(|s|s=="setjoin_gateway_proxied_to_go_by_family_total{family=\"F04\"} 0") || !text.lines().any(|s|s=="setjoin_gateway_proxied_to_go_total 0"){task.abort();let _=task.await;return Err(format!("native F04 request forwarded: {text}").into());}}
+ if !recording{let metrics=common::send(address,Request::get("/_gateway/metrics").body(common::full(""))?).await;let text=String::from_utf8(common::body_bytes(metrics).await.to_vec())?;if !setjoin_conformance::active_metrics(&text){task.abort();let _=task.await;return Err(format!("native F04 request forwarded: {text}").into());}}
  task.abort();let _=task.await;
  if let Some(mut wire)=commit_wire {
   let cut=tokio::time::timeout(std::time::Duration::from_secs(5),&mut wire.task).await???;

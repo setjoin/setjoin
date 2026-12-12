@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use setjoin_boot::Subsystems;
 use setjoin_conformance::harness::Db;
-use setjoind::activation::{capture_from_env, SdNotify};
 use setjoin_http_adapters::configuration::{Runtime as ConfigRuntime, Settings};
+use setjoind::activation::{capture_from_env, SdNotify};
 use tokio::net::UnixDatagram;
 use tokio_util::sync::CancellationToken;
 
@@ -57,7 +57,6 @@ async fn run_in_child(case: &'static str) -> bool {
                 .env("AUDIT_HMAC_KEY", "setjoind-inproc-hmac-key-32-bytes!!")
                 .env("INTERNAL_API_KEY", crate::host_fixture::TEST_INTERNAL_KEY)
                 .env("RUST_WORKERS_ON", "")
-                .env("GO_WORKERS_OFF", "")
                 .env_remove("NOTIFY_SOCKET")
                 .output()
                 .expect("spawn in_process_boot child")

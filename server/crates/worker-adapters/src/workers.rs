@@ -1,4 +1,4 @@
-//! Cron task schedule specs and handover helpers shared by the route families.
+//! Cron task schedule specs shared by the route families.
 use std::time::Duration;
 
 enum Schedule {
@@ -60,14 +60,4 @@ pub fn go_task_spec(name: &str) -> Option<(String, u64)> {
             .join(" "),
     };
     Some((text, seconds))
-}
-
-/// Whether `GO_WORKERS_OFF` stops Go's copy of cron task `name`: either its own
-/// `cron:<name>` entry or `cron`, which stops Go's whole scheduler (#259).
-pub fn go_cron_task_is_off(go_workers_off: &str, name: &str) -> bool {
-    let task = format!("cron:{name}");
-    go_workers_off
-        .split(',')
-        .map(str::trim)
-        .any(|entry| entry == "cron" || entry == task)
 }

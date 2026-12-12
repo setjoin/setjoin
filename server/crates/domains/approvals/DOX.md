@@ -84,10 +84,9 @@ switch (HR, Drive access and Guests links render inactive). Session policy does
 not replace this independent capability. Visibility uses the verified approver;
 reducers recheck approver authority and pending status atomically.
 
-`RUST_WORKERS_ON=approval-notify` starts the direct `approval_created` listener;
-configure `GO_WORKERS_OFF=approval-notify` on Go at the same transfer. The Rust
-worker uses `DB_WORKER_DSN` (fallback `DB_DSN`), never the direct listener DSN
-for data. Shutdown closes LISTEN and cancels in-flight work; lost connections
+`RUST_WORKERS_ON=approval-notify` starts the direct `approval_created` listener.
+The worker uses `DB_WORKER_DSN` for delivery and `DB_DIRECT_DSN` only for
+notifications. Shutdown closes LISTEN and cancels in-flight work. Lost connections
 reconnect. `JWT_SECRET`/`HOSTNAME` construct the same signed links as Go. Missing
 secret/base URL skips delivery. Only rbac.jit_activation is skipped by Go's
 consumer switch: other consumers, including HR, receive notification emails.
@@ -104,9 +103,8 @@ changed-status adapters run real requests; family faults shadow only the
 canonical cancellation function in an owned disposable schema (missing audit,
 missing publish, removed requester predicate on the pre-flip owner credential,
 and an erroneous double mailbox bump). Observations are never edited to simulate
-faults. The executable suite checks all twelve registrations with bundled ON,
-`GATEWAY_ENABLED=false`, and a custom inventory demoting F10 to Go. F10 rollback
-keeps `/api` classification and its family proxy counter.
+faults. The executable suite checks all twelve registrations and rejects
+invalid listener settings before readiness.
 
 Parity notes: HR requester fields are ignored and the token's user owns each
 new request, including repeated submissions; policy matching is a worker-owned
