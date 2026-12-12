@@ -135,7 +135,7 @@ impl Call<'_> {
             ("get","invalid")|("update"|"delete","invalid")|("folders","invalid"|"zero")|("folder-create","invalid"|"invalid-mailbox")=>(400,"invalid mailbox id"),
             ("get","zero"|"foreign"|"missing")|("update","missing"|"foreign")|("delete","missing"|"missing-global")|("folders","missing")=>gone,
             ("create","invalid")=>(400,"userId and email required"),
-            ("create","bad-email")=>(400,"invalid email format"),
+            ("create","bad-email"|"leading-comment")=>(400,"invalid email format"),
             ("create","dots")=>(400,"local-part contains consecutive dots"),
             ("create","leading-dot")=>(400,"local-part starts with a dot"),
             ("create","no-dot-domain")=>(400,"domain must contain at least one dot"),
@@ -172,7 +172,8 @@ impl Call<'_> {
             Ok(
                 json!({"id":id,"userId":m["user_id"],"userEmail":m["user_email"],"email":m["email"],
                 "displayName":m["display_name"],"type":"personal","isPrimary":m["is_primary"],"quotaBytes":m["quota_bytes"],
-                "usedBytes":m["used_bytes"],"enabled":m["enabled"],"createdAt":ts.to_string(),"domainName":m["domain_name"]}),
+                "usedBytes":m["used_bytes"],"enabled":m["enabled"],"createdAt":ts.to_string(),"domainName":m["domain_name"],
+                "litigationHold":m["litigation_hold"],"deletedPurgeDays":m["deleted_purge_days"],"spamPurgeDays":m["spam_purge_days"]}),
             )
         };
         if self.action == "list" {
@@ -261,7 +262,10 @@ impl Call<'_> {
         window: &Window,
     ) -> Result<(), BoxError> {
         let body: Value = serde_json::from_str(&self.p.body)?;
-        let email = &body["email"];
+        let email = match self.label {
+            "quoted-display" => &json!(format!("mbox1-new@{}", self.fx.a_domain)),
+            _ => &body["email"],
+        };
         let inserted = row(&after["mailboxes"], "email", email)?;
         let id = fresh_id(inserted, &s["mailboxes"])?;
         reply.json(REQUEST_ID, 201, &json!({"id":id}), &[])?;

@@ -12,7 +12,7 @@ use setjoin_pg::{Row, StatementFailure};
 fn mailbox_json(row: &Row) -> Option<String> {
     let user = row.try_get::<_, Option<i64>>(1).ok()?;
     Some(format!(
-        "{{\"id\":{},\"userId\":{},\"userEmail\":{},\"email\":{},\"displayName\":{},\"type\":{},\"isPrimary\":{},\"quotaBytes\":{},\"usedBytes\":{},\"enabled\":{},\"createdAt\":{},\"domainName\":{}}}",
+        "{{\"id\":{},\"userId\":{},\"userEmail\":{},\"email\":{},\"displayName\":{},\"type\":{},\"isPrimary\":{},\"quotaBytes\":{},\"usedBytes\":{},\"enabled\":{},\"createdAt\":{},\"domainName\":{},\"litigationHold\":{},\"deletedPurgeDays\":{},\"spamPurgeDays\":{}}}",
         row.try_get::<_, i64>(0).ok()?,
         user.map_or("null".to_owned(), |u| u.to_string()),
         s(&row.try_get::<_, String>(2).ok()?),
@@ -25,6 +25,9 @@ fn mailbox_json(row: &Row) -> Option<String> {
         row.try_get::<_, bool>(9).ok()?,
         s(&row.try_get::<_, String>(10).ok()?),
         s(&row.try_get::<_, String>(11).ok()?),
+        row.try_get::<_, bool>(12).ok()?,
+        serde_json::json!(row.try_get::<_, Option<i32>>(13).ok()?),
+        serde_json::json!(row.try_get::<_, Option<i32>>(14).ok()?),
     ))
 }
 

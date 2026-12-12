@@ -674,6 +674,22 @@ and `src/routes/settings/rules/replay.test.ts` to verify the behavior.
 
 ### Admin console (`src/routes/admin/`)
 
+The Users editor sends changed display names through `PUT /api/admin/users/{id}`
+with `users.suspend`. A department change needs `users.create` and a separate
+`POST /api/admin/departments/assign-user` with `userId` and `departmentId`.
+An explicit null clears the assignment. When both change, save the name first.
+Keep a confirmed name if assignment fails, explain the partial save in the
+dialog and retry only outstanding changes. A session change cancels the
+remaining work.
+
+The Mailboxes editor uses the [mailbox administration API](../server/crates/domains/mailboxes/DOX.md#slice-mailboxes-292).
+Creation requires an owner and a mailbox email address. This route creates
+personal mailboxes. Both forms send `displayName`. Editing requires the
+returned `litigationHold`, `deletedPurgeDays` and `spamPurgeDays`. Send both
+purge fields on every update, including a rename, because the server resets
+omitted purge values. An empty field inherits the global setting and zero is
+an explicit value. Only send hold, quota, enabled or name when changed.
+
 System configuration import sends the original export file text to
 `/admin/system/config/import?format=export` after a local syntax check.
 This preserves integers beyond JavaScript's safe range and lets the server

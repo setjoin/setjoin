@@ -238,9 +238,7 @@ async fn strict_body<T: serde::de::DeserializeOwned>(
 pub use setjoin_contracts::ids::parse_uuid;
 const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
 
-pub async fn json_body<T: serde::de::DeserializeOwned>(
-    r: &mut Request<Body>,
-) -> Result<T, ()> {
+pub async fn json_body<T: serde::de::DeserializeOwned>(r: &mut Request<Body>) -> Result<T, ()> {
     crate::admin_identity_input::first(r, 1 << 20).await
 }
 
@@ -311,6 +309,11 @@ fn validate_email_once(email: &str) -> Result<String, &'static str> {
                 return Err("local-part ends with a dot");
             }
         }
+    }
+    // MIME accepts leading comments. Admin mailbox addresses reject them,
+    // including when rechecking a local part that may need its quotes back.
+    if email.trim_ascii_start().starts_with('(') {
+        return Err("invalid email format");
     }
     let address = parse_net_mail_address(email)
         .or_else(|| {
@@ -1400,6 +1403,10 @@ mod tests {
         assert_eq!(
             canonical_email("(c) Jane <user@example.test>"),
             Err("invalid email format")
+        );
+        assert_eq!(
+            canonical_email("\"(c)user\"@example.test"),
+            Ok("\"(c)user\"@example.test".into())
         );
         assert_eq!(
             canonical_email("user@example.test (Jane)"),
