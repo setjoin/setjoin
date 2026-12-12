@@ -23,6 +23,15 @@ echo enabled >"$receipt/setjoind.socket.enabled"
 chmod 0644 "$receipt/config/setjoind-auth.env"
 refuse rollback
 chmod 0600 "$receipt/config/setjoind-auth.env"
+# Retain the receipt when the service manager reports success without applying the change.
+IGNORE_AT='enable setjoind.socket' refuse rollback
+[ -d "$I/.refresh-pending" ]
+IGNORE_AT='start setjoind.service' refuse recover
+[ -d "$I/.refresh-pending" ]
+operator recover
+expect_prior
+refresh
+rm "$S/setjoind.service.enabled"
 operator rollback
 expect_prior
 

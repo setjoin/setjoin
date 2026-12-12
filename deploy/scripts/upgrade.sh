@@ -265,6 +265,10 @@ record_state() {
         [ -f "$CONFIG_DIR/$name" ] && [ ! -L "$CONFIG_DIR/$name" ] || die "invalid $name"
         cp -p "$CONFIG_DIR/$name" "$destination/config/"
     done
+    if [ "${2:-}" = verify ]; then
+        receipt_manifest "$destination" > "$destination/receipt"
+        return
+    fi
     if [ -d "$cache" ]; then
         printf 'path=%s\nexists=1\n' "$cache" > "$destination/tls-cache.meta"
         stat -c $'mode=%a\nowner=%u:%g\ndevino=%d:%i' "$cache" >> "$destination/tls-cache.meta"
@@ -362,23 +366,43 @@ validate_receipt() {
     check_units "$receipt/units"
 }
 
+# Restore service enablement first. Its Also= directives can update linked
+# sockets. Reconcile their individual settings only after the service.
+restore_enablement() {
+    local name="$1" actual wanted=disabled
+    [ -f "$PENDING/units/$name" ] || return 0
+    if [ -f "$PENDING/$name.enabled" ]; then wanted=$(cat "$PENDING/$name.enabled"); fi
+    actual=$(systemctl is-enabled "$name") || [ "$actual" = disabled ] || die "cannot read enablement for $name"
+    [ "$actual" != "$wanted" ] || return 0
+    case "$actual" in
+        enabled) systemctl disable "$name";;
+        enabled-runtime) systemctl disable --runtime "$name";;
+        disabled) ;;
+        *) die "unsupported enablement for $name";;
+    esac
+    case "$wanted" in
+        enabled-runtime) systemctl enable --runtime "$name";;
+        enabled) systemctl enable "$name";;
+        disabled) ;;
+        *) die "invalid recorded enablement for $name";;
+    esac
+}
+
 restore() {
     local name
     validate_receipt "$PENDING"
     close_listeners
     apply_files "$PENDING"
     restore_tls_cache_meta
+    restore_enablement setjoind.service
     for name in "${SETJOIN_SOCKETS[@]}"; do
-        if [ -f "$PENDING/$name.enabled" ]; then
-            if [ "$(cat "$PENDING/$name.enabled")" = enabled-runtime ]; then
-                systemctl enable --runtime "$name"
-            else
-                systemctl enable "$name"
-            fi
-        fi
+        restore_enablement "$name"
         if [ -f "$PENDING/$name.active" ]; then systemctl start "$name"; fi
     done
     if [ -f "$PENDING/setjoind.service.active" ]; then systemctl start setjoind.service; fi
+    mkdir "$scratch/observed"
+    record_state "$scratch/observed" verify
+    cmp -s "$PENDING/receipt" "$scratch/observed/receipt" || die 'restored configuration or activation state differs from receipt'
     mv -T "$PENDING" "$scratch/restored"
     echo 'Restored previous unified configuration.'
 }

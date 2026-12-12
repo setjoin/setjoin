@@ -29,8 +29,9 @@ publishing the candidate environment. Use a staged refresh for changes.
 `127.0.0.1:8090` and must name an explicit loopback address and port. PID 1 passes
 FD `http`. Public HTTP and auth share this listener. Optional sockets target
 `setjoind.service` with `Wants`, `After` and `Also` on the service. A disabled
-address omits that listener. An occupied optional address must leave HTTP
-available. Operators provisioning separate nodes use explicit subsystem
+address omits that listener. Occupied optional protocol addresses leave
+HTTP available. Explicitly selecting native TLS requires a live HTTPS
+descriptor. Operators provisioning separate nodes use explicit subsystem
 selection on the same executable and isolate the auth signing material.
 
 `generated/unit-catalog.sh` defines the fixed launch order and the unit
@@ -169,7 +170,10 @@ After changing configuration, run `./deploy/scripts/upgrade.sh refresh-setjoind-
 from the matching extracted release.
 The command holds the install and executor locks, verifies current layout,
 updater state and schema preflight, and renders the complete generation
-privately. Before changing sockets or projections it records a checksummed
+privately. Install, start, restart and refresh require nonempty Webmail
+metadata from the same build. Reinstall may recreate an absent service and
+socket set after uninstall or interrupted adoption. An orphaned listener
+blocks registration. Before changing sockets or projections it records a checksummed
 receipt in `.refresh-pending` with the resolved release, files, ownership,
 modes and socket activation state. Refuse an active service with inactive
 configured sockets because starting it would pull those listeners back in.
@@ -178,7 +182,9 @@ temporary files. Reload and start the selected listeners and verify HTTP
 health, `/ready`, a nonempty `/.well-known/jwks.json` and native TLS when
 configured. Successful refresh retains `.refresh-previous`. On failure the
 script attempts restoration, keeping the pending receipt if interrupted or
-restoration fails. Use `upgrade.sh recover` to complete restoration and
+restoration fails. Recovery compares the resulting files, service, socket
+activation and enablement with the receipt before retiring it.
+Use `upgrade.sh recover` to complete restoration and
 `upgrade.sh rollback` to undo a completed refresh of the same binary release.
 The source config remains operator-owned. For signed binary recovery use
 `status`, `evidence` and `activate-previous --reason TEXT`.

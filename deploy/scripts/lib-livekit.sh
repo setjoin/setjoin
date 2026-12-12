@@ -988,6 +988,17 @@ _render_setjoind_socket() {
 # or descriptor set requires a refresh with a rollback receipt.
 check_reinstall_listeners() (
   local units="$1" CONFIG_ENV="$2" template="$3" tmp name
+  # Adoption can precede initial registration. Preserving data on uninstall
+  # also leaves current intact. Only a completely absent set may be rebuilt.
+  if [ ! -e "$units/setjoind.service" ] && [ ! -L "$units/setjoind.service" ]; then
+    for name in "${SETJOIN_SOCKETS[@]}"; do
+      if [ -e "$units/$name" ] || [ -L "$units/$name" ]; then
+        echo "listener $name has no matching service registration" >&2
+        return 1
+      fi
+    done
+    return 0
+  fi
   tmp=$(mktemp -d) || return 1
   trap 'rm -rf -- "$tmp"' EXIT
   render_setjoind_unit "$template" "$tmp/setjoind.service" || return 1

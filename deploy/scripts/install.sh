@@ -357,7 +357,7 @@ render_runtime_units() {
   local unit feature template destination renderer directory
   if [ "${1:-}" = migration ]; then
     directory="${SETJOIN_UNIT_DESTINATION[setjoind]}"
-    if [ -f "$directory" ]; then
+    if [ -L "$INSTALL_DIR/current" ] || [ -f "$directory" ]; then
       # Migration precedes prompting. Compare against the existing binding
       # before it can be overwritten by an early render.
       local GATEWAY_LISTEN="${GATEWAY_LISTEN:-$(config_env_value "$CONFIG_ENV" GATEWAY_LISTEN)}"
@@ -462,7 +462,7 @@ if [ -e /etc/systemd/system/setjoind.service ] || [ -e /etc/systemd/system/setjo
   check_setjoind_registration /etc/systemd/system "$INSTALL_DIR/current" || die "invalid setjoind registration"
 fi
 check_no_retired_acme_config "$CONFIG_ENV" || die "retired built-in ACME configuration detected"
-[ -s "$ROOT/webmail/build/index.html" ] || die "build webmail before installing"
+check_setjoind_webmail "$ROOT/webmail/build" || die "build webmail before installing"
 command -v systemctl >/dev/null || die "systemd is required for socket activation"
 exec 9>/run/lock/setjoin-install.lock
 flock -n 9 || die "another install or refresh is running"

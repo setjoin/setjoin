@@ -183,6 +183,9 @@ ln -s releases/test "$FX/opt/current"
 touch "$FX/opt/current/setjoind" "$FX/opt/current/mailctl"
 chmod 0755 "$FX/opt/current/setjoind" "$FX/opt/current/mailctl"
 echo 'webmail' >"$FX/opt/current/webmail/index.html"
+mkdir -p "$FX/opt/current/webmail/_app"
+echo '{"schemaVersion":1,"buildId":"suite","assets":[]}' >"$FX/opt/current/webmail/static-representations.v1.json"
+echo '{"version":"suite"}' >"$FX/opt/current/webmail/_app/version.json"
 INSTALL_DIR="$FX/opt" SETJOINCTL_ALLOW_NON_ROOT=1 FRONT_DOOR_LOG="$tmp/systemctl.log" SYSTEMCTL_BIN="$tmp/bin/systemctl" \
   SYSTEMD_DIR="$FX/units" SETJOIN_UNIT_CATALOG="$ROOT/deploy/generated/unit-catalog.sh" \
   UPDATER_EXECUTION_CONFIG="$tmp/execution.json" \

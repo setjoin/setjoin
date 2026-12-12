@@ -73,6 +73,13 @@ grep -qx 'JWT_LINK_PROTECT_TOKEN_VERSION=3' "$SETJOIND_AUTH_ENV"
 grep -qx 'JWT_LINK_PROTECT_TOKEN_PREVIOUS_SECRET=smtp6-previous-canary' "$SETJOIND_AUTH_ENV"
 # A different binding or socket set requires a staged refresh.
 source "$ROOT/deploy/generated/unit-catalog.sh"
+# Re-registering after uninstall --confirm-preserve-data has no live unit set.
+mkdir "$tmp/removed"
+check_reinstall_listeners "$tmp/removed" "$CONFIG_ENV" "$ROOT/deploy/setjoind.service.template"
+cp "$tmp/setjoin-smtp.socket" "$tmp/removed/"
+if check_reinstall_listeners "$tmp/removed" "$CONFIG_ENV" "$ROOT/deploy/setjoind.service.template"; then exit 1; fi
+cp "$tmp"/*.socket "$tmp/removed/"
+if check_reinstall_listeners "$tmp/removed" "$CONFIG_ENV" "$ROOT/deploy/setjoind.service.template"; then exit 1; fi
 check_reinstall_listeners "$tmp" "$CONFIG_ENV" "$ROOT/deploy/setjoind.service.template"
 if GATEWAY_LISTEN=127.0.0.1:28184 check_reinstall_listeners "$tmp" "$CONFIG_ENV" "$ROOT/deploy/setjoind.service.template"; then exit 1; fi
 # A stale smtp.env holding the master secret is replaced, not merged.

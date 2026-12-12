@@ -29,6 +29,9 @@ ln -s releases/test "$root/current"
 touch "$root/current/setjoind" "$root/current/mailctl"
 chmod 0755 "$root/current/setjoind" "$root/current/mailctl"
 echo 'webmail' > "$root/current/webmail/index.html"
+mkdir -p "$root/current/webmail/_app"
+echo '{"schemaVersion":1,"buildId":"suite","assets":[]}' > "$root/current/webmail/static-representations.v1.json"
+echo '{"version":"suite"}' > "$root/current/webmail/_app/version.json"
 cat > "$tmp/systemd/setjoind.service" <<EOF
 [Unit]
 Requires=setjoind.socket
@@ -93,7 +96,11 @@ for bad in setjoin-auth current/setjoin-server; do
   reject_start "mixed release $bad"
   rm "$root/$bad"
 done
-for file in setjoind mailctl webmail/index.html; do
+echo '{"version":"other"}' > "$root/current/webmail/_app/version.json"
+reject_start 'webmail metadata from a different build'
+echo '{"version":"suite"}' > "$root/current/webmail/_app/version.json"
+site=webmail
+for file in setjoind mailctl "$site/index.html" "$site/_app/version.json" "$site/static-representations.v1.json"; do
   mv "$root/current/$file" "$tmp/hold"
   reject_start "missing $file"
   mv "$tmp/hold" "$root/current/$file"
