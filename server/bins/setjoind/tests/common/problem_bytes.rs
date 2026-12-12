@@ -121,3 +121,20 @@ pub fn check_if_problem(status: u16, content_type: Option<&str>, bytes: &[u8]) {
         check(status, bytes).expect("invalid Problem Details response");
     }
 }
+
+/// Exhausting any front door budget has the same RFC 9457 contract.
+pub async fn rate_limited(response: hyper::Response<hyper::body::Incoming>) {
+    assert_eq!(response.status().as_u16(), 429);
+    setjoin_conformance::check::header(
+        response.headers(),
+        "content-type",
+        Some("application/problem+json"),
+    )
+    .unwrap();
+    let bytes = super::body_bytes(response).await;
+    let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        document,
+        setjoin_conformance::check::problem(429, "", "rate limit exceeded")
+    );
+}

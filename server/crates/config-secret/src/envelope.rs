@@ -1,11 +1,11 @@
-//! EK01 column envelope (frozen Go `shared/cryptokey`): 13-byte header
+//! EK01 column envelope: 13-byte header
 //! (`EK01`, algorithm, key length u32 BE, two zero bytes, nonce length u16 BE),
 //! then the nonce, then ciphertext plus the 16-byte GCM tag.
 //!
 //! The column key is `HKDF-SHA256(secret = master, salt =
 //! "mailserver-db-encryption-v1", info = empty)`, 32 bytes for AES-256-GCM and 16 for
-//! SM4-GCM (the ticket text calls the domain string "info"; Go passes it as the salt).
-//! Error text mirrors Go so callers can compare classes; it never contains key bytes.
+//! SM4-GCM.
+//! Errors omit key and input bytes.
 
 use crate::sm4;
 use ring::{aead, hkdf, rand::SecureRandom};
@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 const MAGIC: &[u8; 4] = b"EK01";
 const HEADER_LEN: usize = 13;
 const HKDF_SALT: &[u8] = b"mailserver-db-encryption-v1";
-/// HKDF-SHA256 cannot expand beyond 255 blocks; Go reports this as an entropy limit.
+/// HKDF-SHA256 cannot expand beyond 255 blocks.
 const HKDF_MAX: usize = 255 * 32;
 
 /// Crypto profile (`CRYPTO_ALGORITHM_PROFILE`). `Hybrid` seals with AES like `Standard`.
@@ -27,7 +27,7 @@ pub enum CryptoProfile {
 }
 
 impl CryptoProfile {
-    /// Like Go's `ParseCryptoProfile`: anything but `smx`/`hybrid` is `standard`.
+    /// Anything but `smx`/`hybrid` is `standard`.
     pub fn parse(raw: &str) -> Self {
         match raw {
             "smx" => Self::Smx,
@@ -53,7 +53,7 @@ impl CryptoProfile {
     }
 }
 
-/// A Go-compatible envelope failure; `Display` is the frozen Go message.
+/// Failure to encode or open an EK01 value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvelopeError(pub(crate) String);
 
@@ -80,66 +80,12 @@ fn derive(master: &[u8], len: usize) -> Option<Zeroizing<Vec<u8>>> {
     if len > HKDF_MAX {
         return None;
     }
-    // Go: hkdf.New(sha256.New, secret, salt = "mailserver-db-encryption-v1", info = nil).
     // The domain string is the HKDF *salt*; the info input is empty.
     let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, HKDF_SALT).extract(master);
     let okm = prk.expand(&[], Len(len)).ok()?;
     let mut out = Zeroizing::new(vec![0u8; len]);
     okm.fill(&mut out).ok()?;
     Some(out)
-}
-
-/// `%q` of the four magic bytes as Go prints them.
-fn quote_bytes(bytes: &[u8]) -> String {
-    let mut out = String::from("\"");
-    let mut rest = bytes;
-    while !rest.is_empty() {
-        match std::str::from_utf8(rest) {
-            Ok(s) => {
-                push_escaped(&mut out, s);
-                break;
-            }
-            Err(e) => {
-                let (good, bad) = rest.split_at(e.valid_up_to());
-                push_escaped(&mut out, std::str::from_utf8(good).unwrap_or(""));
-                let skip = e.error_len().unwrap_or(bad.len());
-                for b in &bad[..skip] {
-                    out.push_str(&format!("\\x{b:02x}"));
-                }
-                rest = &bad[skip..];
-            }
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// Go `strconv.Quote` body for valid UTF-8.
-pub(crate) fn push_escaped(out: &mut String, s: &str) {
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\x07' => out.push_str("\\a"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\x0b' => out.push_str("\\v"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32))
-            }
-            c if c.is_control() => {
-                if (c as u32) < 0x10000 {
-                    out.push_str(&format!("\\u{:04x}", c as u32))
-                } else {
-                    out.push_str(&format!("\\U{:08x}", c as u32))
-                }
-            }
-            c => out.push(c),
-        }
-    }
 }
 
 /// Seal with a fresh random 12-byte nonce.
@@ -195,7 +141,7 @@ pub(crate) fn seal_with_nonce(
     Ok(out)
 }
 
-/// Go `DecryptColumnWithAAD`: the header names the algorithm and key length, and
+/// The header names the algorithm and key length, and
 /// the column key is re-derived from the master secret at that length.
 pub(crate) fn open(envelope: &[u8], master: &[u8], aad: &[u8]) -> Result<Vec<u8>, EnvelopeError> {
     if envelope.len() < HEADER_LEN {
@@ -205,15 +151,12 @@ pub(crate) fn open(envelope: &[u8], master: &[u8], aad: &[u8]) -> Result<Vec<u8>
         ));
     }
     let key_len = u32::from_be_bytes([envelope[5], envelope[6], envelope[7], envelope[8]]) as usize;
-    // Go allocates key_len bytes before HKDF rejects it; refuse oversize first.
+    // Reject oversized inputs before allocation.
     let key = derive(master, key_len).ok_or_else(|| {
         EnvelopeError("cryptokey: key derivation failed: hkdf: entropy limit reached".into())
     })?;
     if &envelope[0..4] != MAGIC {
-        return err(format!(
-            "envelope: bad magic {}",
-            quote_bytes(&envelope[0..4])
-        ));
+        return err("envelope: bad magic");
     }
     if envelope[9] != 0 || envelope[10] != 0 {
         return err("envelope: reserved bytes must be zero");
@@ -229,8 +172,7 @@ pub(crate) fn open(envelope: &[u8], master: &[u8], aad: &[u8]) -> Result<Vec<u8>
             let algorithm = match key.len() {
                 32 => &aead::AES_256_GCM,
                 16 => &aead::AES_128_GCM,
-                // Go also accepts AES-192 here, but only a hand-built envelope has
-                // one: Go's own writer never seals with a 24-byte key. Fail closed.
+                // The column profile does not support AES-192.
                 24 => {
                     return err("envelope: cipher init failed: crypto/aes: unsupported key size 24")
                 }

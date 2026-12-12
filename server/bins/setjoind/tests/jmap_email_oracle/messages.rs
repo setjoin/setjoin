@@ -15,7 +15,7 @@ impl Step<'_> {
             "focus-cross-tenant" | "unsubscribe-cross-tenant" | "unsubscribe-invalid-id" => {
                 reply.problem(status, "message not found")
             }
-            "focus-invalid-body" | "focus-body-quirks" => {
+            "focus-invalid-body" | "focus-body-quirks" | "focus-positional-body" => {
                 reply.problem(status, "invalid request body")
             }
             "focus-invalid-id" | "zip-invalid-id" => reply.problem(status, "invalid message id"),

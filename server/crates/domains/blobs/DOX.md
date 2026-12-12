@@ -101,7 +101,9 @@ streaming if the buffered read fails after `head_object`. The cache has a
 with bounded reads and response-owned cancellation. HEAD emits no body.
 
 Blob reads omit ETag. Cold, cached and streamed reads apply validator
-precedence and ranges using S3 `Last-Modified` metadata (#296). Single, suffix,
+precedence and ranges using S3 `Last-Modified` metadata (#296). The SMTP raw-object reader also accepts
+legacy S3 timestamps with padded days, abbreviated years, one-digit hours and
+fractional seconds. The GMT date and weekday must agree. Single, suffix,
 open and multipart ranges, invalid and disjoint ranges, empty objects, zero
 suffix and excessive aggregate ranges have direct HTTP tests. Multipart
 responses open S3 parts lazily, without buffering the whole representation.

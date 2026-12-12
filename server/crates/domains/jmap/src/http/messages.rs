@@ -2,7 +2,6 @@
 //! download, attachments zip and one-click unsubscribe. Same admission chain as
 //! the mounted undo/recall actions; identity and ownership come only from the
 //! verified token (R1-R3). Whatever this module cannot admit forwards whole.
-use setjoin_http_wire::response::status_problem;
 use super::{reply, JmapCommands};
 use crate::ports::JmapScope;
 use crate::{Body, RequestContext};
@@ -13,6 +12,7 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{ActorId, Digest, MailboxId, OperationId},
 };
+use setjoin_http_wire::response::status_problem;
 use setjoin_pg::{CommandOutcome, Rejection};
 use sha2::{Digest as _, Sha256};
 
@@ -74,8 +74,9 @@ pub(super) fn decode_focus(body: &[u8]) -> Result<bool, ()> {
     struct Focus {
         focused: bool,
     }
-    setjoin_http_wire::input::parse_json::<Focus>(body)
-        .map(|data| data.focused)
+    use setjoin_http_wire::input::{parse_json, Object};
+    parse_json::<Object<Focus>>(body)
+        .map(|Object(data)| data.focused)
         .map_err(|_| ())
 }
 
@@ -596,6 +597,8 @@ mod tests {
             "",
             "  ",
             "[]",
+            "[false]",
+            "[true]",
             "5",
             "\"x\"",
             r#"{"focused":"true"}"#,

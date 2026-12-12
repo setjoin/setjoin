@@ -553,7 +553,7 @@ detect a reconnect even when they missed the intervening offline state.
     `session_revocations` and enforces strict `app.current_user_id` `TO setjoin_app` scoping.
   - `crates/pg/tests/rls_full_matrix.rs` reads `config/table-ownership-manifest.json`, asserts
     `0` pending RLS tables, `0` legacy cross-domain writes, and `open_pols.is_empty()` across all
-    196 scoped tables (68 `mailbox_scoped` + 128 `user_scoped`, including SELECT-only `rule_applications` for the app) with exact 1:1 coverage, refuses
+    197 scoped tables (68 `mailbox_scoped` + 129 `user_scoped`, including app SELECT-only `rule_applications` and SELECT/INSERT-only `blob_dedup_uploads`) with exact 1:1 coverage, refuses
     non-test databases unless explicitly opted in, serializes concurrent runs via
     `pg_advisory_lock`, and proves under live `setjoin_app` (`NOSUPERUSER NOBYPASSRLS`) with
     strictly divergent tenant IDs (`user_id != mailbox_id`): cross-tenant

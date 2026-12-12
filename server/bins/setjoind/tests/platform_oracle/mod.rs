@@ -12,7 +12,7 @@ use crate::common::{self, BoxError};
 use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_admin_adapters::platform::PlatformRoute;
-use setjoin_conformance::{fixture, golden, harness::Db};
+use setjoin_conformance::{fixture, harness::Db};
 use setjoin_http_adapters::TrustedProxies;
 
 use setjoind::{Config, Gateway, RouteTable};
@@ -56,130 +56,6 @@ pub fn admin_token_with(user: i64, key: &[u8; 32], edit: impl FnOnce(&mut Value)
         fields[0],
         URL_SAFE_NO_PAD.encode(signature.to_bytes())
     )
-}
-
-fn timestamp_like(s: &str) -> bool {
-    let b = s.as_bytes();
-    s.len() >= 19
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && (b[10] == b'T' || b[10] == b' ')
-        && b[13] == b':'
-}
-
-fn uuid_at(b: &[u8]) -> bool {
-    b.len() >= 36
-        && b[..36].iter().enumerate().all(|(i, c)| {
-            if matches!(i, 8 | 13 | 18 | 23) {
-                *c == b'-'
-            } else {
-                c.is_ascii_hexdigit()
-            }
-        })
-}
-fn is_uuid(s: &str) -> bool {
-    s.len() == 36 && uuid_at(s.as_bytes())
-}
-/// Every UUID in a rendered text becomes `<uuid>`.
-pub fn mask_uuids(text: &str) -> String {
-    let b = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < b.len() {
-        if uuid_at(&b[i..]) {
-            out.push_str("<uuid>");
-            i += 36;
-        } else {
-            let ch = text[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
-/// Mask run-specific identities (by key) and run-time timestamps.
-fn mask(v: &mut Value, users: &[(i64, &str)]) {
-    match v {
-        Value::Object(map) => {
-            for (k, x) in map.iter_mut() {
-                if let Some(n) = x.as_i64() {
-                    if matches!(
-                        k.as_str(),
-                        "user_id"
-                            | "actor_id"
-                            | "actor"
-                            | "granted_by"
-                            | "updated_by"
-                            | "opened_by"
-                            | "approved_by"
-                            | "closed_by"
-                            | "affected_user_id"
-                            | "uploading_user_id"
-                            | "fork_consented_by"
-                    ) {
-                        if let Some((_, name)) = users.iter().find(|(i, _)| *i == n) {
-                            *x = json!(name);
-                        }
-                    }
-                } else {
-                    mask(x, users);
-                }
-            }
-        }
-        Value::Array(xs) => xs.iter_mut().for_each(|x| mask(x, users)),
-        Value::String(s) => {
-            if timestamp_like(s) && !s.starts_with("2026-10-0") {
-                *s = "<timestamp>".into();
-            } else if is_uuid(s)
-                && !matches!(
-                    s.as_str(),
-                    "aaaaaaaa-0000-4000-8000-000000000001" | "bbbbbbbb-0000-4000-8000-000000000002"
-                )
-            {
-                // Authored recovery-set/proof fixture inputs remain observable;
-                // only generated UUIDs are run-specific normalization targets.
-                *s = "<uuid>".into();
-            }
-        }
-        _ => {}
-    }
-}
-fn masked(
-    mut v: Value,
-    users: &[(i64, &str)],
-    names: &dyn Fn(&str) -> String,
-) -> Result<Value, BoxError> {
-    v = serde_json::from_str(&names(&v.to_string()))?;
-    mask(&mut v, users);
-    Ok(v)
-}
-
-/// Schema-load values that differ on every fresh database: the grant-authority
-/// timestamps, the deployment identity and the AD password row's encrypted flag. Pinned on both sides of a comparison so a
-/// freshly loaded database replays the goldens recorded on an older load.
-fn pin_load_values(body: &str) -> String {
-    // Go flips the AD password row to encrypted once it has run against a database; a
-    // freshly loaded schema carries the seed's `false`.
-    let mut out = body.replace(
-        "\"encrypted\":true,\"key\":\"ad_sync_password_enc\"",
-        "\"encrypted\":false,\"key\":\"ad_sync_password_enc\"",
-    );
-    for (marker, width) in [
-        ("\"authorized_at\":\"", 20usize),
-        ("\"key\":\"identity.deployment_id\",\"value\":\"", 36),
-    ] {
-        let mut from = 0;
-        while let Some(i) = out[from..].find(marker) {
-            let start = from + i + marker.len();
-            if out.len() < start + width || !out.is_char_boundary(start + width) {
-                break;
-            }
-            out.replace_range(start..start + width, &"0".repeat(width));
-            from = start + width;
-        }
-    }
-    out
 }
 
 const SEEDS: &[(i64, &str, &str)] = &[
@@ -640,16 +516,6 @@ pub(super) async fn commands(
         .map(|r| (r.get(0), r.get(1)))
         .collect())
 }
-fn record(path: &std::path::Path, value: &Value) -> Result<(), BoxError> {
-    if std::env::var_os("GOFREE_VERIFY_GO").is_some() {
-        let expected: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        golden::compare(&expected, value)?;
-        Ok(())
-    } else {
-        golden::record(path, value).map_err(Into::into)
-    }
-}
-
 pub mod jobs_storage;
 
 fn request_data(action: &str, label: &str) -> b::Wire {

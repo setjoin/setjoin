@@ -42,8 +42,8 @@ fn ok_feed() -> Vec<u8> {
         "BEGIN:VEVENT\r\nUID:ok-cancelled\r\nSTATUS:cancelled\r\nEND:VEVENT\r\n",
         "BEGIN:VEVENT\r\nUID:ok-untitled\r\nEND:VEVENT\r\n",
     ));
-    // A raw Latin-1 byte and a line feed without a carriage return.
-    let tail = b"BEGIN:VEVENT\nUID:ok-latin1\nSUMMARY:caf\xe9 \xe2\x82\nLOCATION:\xf0\x9f\x98\x80 ok\nEND:VEVENT\n";
+    // Non-ASCII UTF-8 and a line feed without a carriage return.
+    let tail = b"BEGIN:VEVENT\nUID:ok-unicode\nSUMMARY:caf\xc3\xa9 \xe2\x82\xac\nLOCATION:\xf0\x9f\x98\x80 ok\nEND:VEVENT\n";
     feed.truncate(feed.len() - "END:VCALENDAR\r\n".len());
     feed.extend_from_slice(tail);
     feed.extend_from_slice(b"END:VCALENDAR\r\n");
@@ -117,6 +117,13 @@ fn route(path: &str, port: u16) -> Reply {
             wrap("BEGIN:VEVENT\r\nSUMMARY:a\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nSUMMARY:b\r\nEND:VEVENT\r\n"),
         ),
         "/empty" => reply(200, wrap("")),
+        "/invalid-utf8" => {
+            let mut feed = ok_feed();
+            feed.splice(CAL.len()..CAL.len(), b"X-NAME:caf\xe9 \xe2\x82\r\n".iter().copied());
+            reply(200,feed)
+        }
+        "/incomplete-event" => reply(200,wrap("BEGIN:VEVENT\r\nUID:lost\r\n")),
+        "/truncated" => reply(200, format!("{CAL}BEGIN:VEVENT\r\nUID:lost\r\n").into_bytes()),
         "/garbage" => reply(200, b"<html>not a calendar</html>".to_vec()),
         "/nm" => redirect(304, None),
         "/gone" => reply(404, b"gone".to_vec()),
@@ -474,7 +481,7 @@ fn times(event: &Event, start: Option<&str>, end: Option<&str>) {
 fn check_calendar(events: &Events) {
     // Require every distinct UID from the fixture exactly once.
     let feed = ok_feed();
-    let text = String::from_utf8_lossy(&feed);
+    let text = std::str::from_utf8(&feed).unwrap();
     let ids = text
         .lines()
         .filter_map(|line| line.strip_prefix("UID:"))
@@ -493,7 +500,7 @@ fn check_calendar(events: &Events) {
             "todo" => "Todo",
             "journal" => "Journal",
             "dup" => "second",
-            "latin1" => "caf� ��",
+            "unicode" => "café €",
             _ => "Untitled",
         };
         let status = match name {
@@ -505,7 +512,7 @@ fn check_calendar(events: &Events) {
         let location = match name {
             "utc" => "Room 1",
             "lower" => "location:Lower place",
-            "latin1" => "😀 ok",
+            "unicode" => "😀 ok",
             _ => "",
         };
         let zone = match name {
@@ -562,7 +569,7 @@ fn imported(event: &Event, title: &str) {
 fn check_imports(path: &str, events: &Events) {
     match path {
         "/ok" => check_calendar(events),
-        "/garbage" => assert!(events.is_empty(), "empty import removes obsolete events"),
+        "/empty" => assert!(events.is_empty(), "empty import removes obsolete events"),
         "/partial" => {
             assert_eq!(events.len(), 1);
             imported(&events["p-good"], "Good");
@@ -671,6 +678,9 @@ async fn check_sync(
                 seed.validators && scenario != Scenario::Kick,
             ));
             match path {
+                "/invalid-utf8" | "/garbage" | "/truncated" | "/incomplete-event" => {
+                    ("error", Some("no events could be parsed (1 errors)"))
+                }
                 "/allbad" => ("error", Some("no events could be parsed (2 errors)")),
                 "/partial" => ("partial", Some("1 of 2 events synced")),
                 "/nul" | "/bad-etag" => ("error", Some("sync failed — will retry next cycle")),
@@ -691,9 +701,7 @@ async fn check_sync(
                 }
                 "/gone" | "/redir-loopback" | "/redir-private" | "/redir-noloc"
                 | "/redir-scheme" | "/big" => ("error", unreachable),
-                "/ok" | "/update" | "/nm" | "/garbage" | "/no-validators" | "/exact" => {
-                    ("ok", None)
-                }
+                "/ok" | "/update" | "/nm" | "/empty" | "/no-validators" | "/exact" => ("ok", None),
                 _ => panic!("unexpected due feed {path}"),
             }
         };
@@ -748,6 +756,46 @@ async fn subscription_sync_seed_plus_one_tick() -> Result<(), BoxError> {
     let owner = db.connect().await?;
     let (p, log, server) = fixture_server().await?;
     let world = seed_tick(&owner, p).await?;
+    let seeded_at = start(&owner).await?;
+    SubscriptionSync::unguarded_for_tests(WorkerPool::from_dsn(db.worker_dsn(), 2)?)
+        .tick()
+        .await;
+    let result = check_sync(&owner, &world, &log, &seeded_at, Scenario::Tick).await;
+    server.abort();
+    clean(&owner).await?;
+    common::remove_blob_account(&owner, &world.account).await?;
+    result
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subscription_empty_calendar_clears_only_with_a_complete_valid_feed() -> Result<(), BoxError>
+{
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("subscription-sync") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let (p, log, server) = fixture_server().await?;
+    clean(&owner).await?;
+    let account = fixture::account(&owner, "gofree-sync").await?;
+    let mut subs = Vec::new();
+    for (index, path) in ["empty", "invalid-utf8", "truncated", "incomplete-event"]
+        .into_iter()
+        .enumerate()
+    {
+        let sub = seed_sub(
+            &owner,
+            &account,
+            path,
+            &format!("http://localhost:{p}/{path}"),
+            Poll::every_fifteen(Some(100 + index as i32)),
+            false,
+            &[("prior", "Existing")],
+        )
+        .await?;
+        subs.push(sub);
+    }
+    let world = World { account, subs };
     let seeded_at = start(&owner).await?;
     SubscriptionSync::unguarded_for_tests(WorkerPool::from_dsn(db.worker_dsn(), 2)?)
         .tick()

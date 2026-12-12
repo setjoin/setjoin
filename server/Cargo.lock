@@ -5827,8 +5827,9 @@ dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
  "ring",
+ "serde",
  "serde_json",
- "setjoin-conformance",
+ "setjoin-contracts",
  "sm4",
  "zeroize",
 ]

@@ -541,9 +541,13 @@ BEGIN
   END LOOP;
 END $$;
 
--- Restore SELECT-only sweep access after blanket runtime grants.
+-- Restore restricted application access after blanket runtime grants.
 DO $$
 BEGIN
+  IF to_regclass('public.blob_dedup_uploads') IS NOT NULL THEN
+    REVOKE ALL ON TABLE public.blob_dedup_uploads FROM PUBLIC, setjoin_app;
+    GRANT SELECT, INSERT ON public.blob_dedup_uploads TO setjoin_app, setjoin_worker;
+  END IF;
   IF to_regclass('public.rule_applications') IS NOT NULL THEN
     REVOKE ALL ON TABLE public.rule_applications FROM PUBLIC, setjoin_app;
     REVOKE ALL ON SEQUENCE public.rule_applications_id_seq FROM PUBLIC, setjoin_app;

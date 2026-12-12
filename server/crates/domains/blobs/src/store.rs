@@ -2394,9 +2394,8 @@ impl S3Store {
     }
 }
 
-/// MinIO's three Go `time.Parse` layouts for S3 `Last-Modified`: variable/space-padded
-/// day, two/four digit year, optional fractional seconds (`.` or `,`), and literal `GMT`
-/// (with weekday tolerance matching Go `time.Parse`, #320).
+/// Some S3 implementations use a one-digit hour or two-digit year and
+/// fractional seconds. Validate that dialect here, leaving the HTTP parser strict.
 pub fn valid_s3_object_date(value: &str) -> bool {
     let parts: Vec<_> = value.split(' ').filter(|s| !s.is_empty()).collect();
     if parts.len() != 6
@@ -2419,9 +2418,22 @@ pub fn valid_s3_object_date(value: &str) -> bool {
     if parts[3].len() == 2 {
         year += if year >= 69 { 1900 } else { 2000 };
     }
+    let mut time = parts[4];
+    if let Some((whole, fraction)) = time.split_once(['.', ',']) {
+        if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        time = whole;
+    }
+    let Some((hour, rest)) = time.split_once(':') else {
+        return false;
+    };
+    if !(1..=2).contains(&hour.len()) || !hour.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
     let canonical = format!(
-        "{} {day:02} {} {year:04} {} GMT",
-        parts[0], parts[2], parts[4]
+        "{} {day:02} {} {year:04} {hour:0>2}:{rest} GMT",
+        parts[0], parts[2]
     );
     setjoin_mime::parse_http_time(canonical.as_bytes()).is_some()
 }
@@ -3732,8 +3744,8 @@ mod tests {
             "Mon, 02 Nov 2026 00:00:00 GMT",
             "Mon, 2 Nov 2026 00:00:00 GMT",
             "Mon,  2 Nov 2026 00:00:00 GMT",
-            "Tue, 2 Nov 26 0:00:00,123 GMT",
-            "Tue,  2 Nov 26 15:04:05.999999 GMT",
+            "Mon, 2 Nov 26 0:00:00,123 GMT",
+            "Mon,  2 Nov 26 15:04:05.999999 GMT",
             "Fri, 31 Dec 99 23:59:59 GMT",
         ] {
             assert!(super::valid_s3_object_date(ok), "should accept {ok}");
@@ -3744,6 +3756,13 @@ mod tests {
             "Mon, 02 Nov 2026 00:00:00 UTC",
             "Mon, 32 Nov 2026 00:00:00 GMT",
             "Mon, 02 Nov 2026 25:00:00 GMT",
+            "Tue, 2 Nov 26 0:00:00,123 GMT",
+            "Mon, 2 Nov 26 00:00:00. GMT",
+            "Mon, 2 Nov 26 00:00:00,12x GMT",
+            "Mon, 2 Nov 26 00:00:00.1.1 GMT",
+            "Mon, 2 Nov 26 0:0:00.000 GMT",
+            "Mon, 2 Nov 26 +1:00:00.000 GMT",
+            "Mon, 2 Nov 26 25:00:00.999 GMT",
         ] {
             assert!(!super::valid_s3_object_date(bad), "should reject {bad}");
         }
@@ -3783,7 +3802,7 @@ mod tests {
                         } else if path.ends_with("/legacy-date") {
                             Response::builder()
                                 .status(200)
-                                .header("Last-Modified", "Tue, 2 Nov 26 0:00:00,123 GMT")
+                                .header("Last-Modified", "Mon, 2 Nov 26 0:00:00,123 GMT")
                                 .body(Full::new(Bytes::from_static(b"From: a@b.test\r\n\r\nhi")))
                                 .unwrap()
                         } else if path.ends_with("/bad-date") {

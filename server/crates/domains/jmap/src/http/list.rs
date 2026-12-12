@@ -127,7 +127,7 @@ pub fn classify_call(method: &str, raw_args: &str, client_id: &str) -> Option<Li
     })
 }
 
-/// Go's method response object JSON for a served list request.
+/// Result of a single Email/query call.
 pub fn result_json(mailbox: i64, position: i32, page: &EmailListPage) -> String {
     let ids: Vec<String> = page.ids.iter().map(|id| format!("\"{id}\"")).collect();
     format!(
@@ -138,7 +138,7 @@ pub fn result_json(mailbox: i64, position: i32, page: &EmailListPage) -> String 
     )
 }
 
-/// Go's response body for a served list request.
+/// Email/query response with the requested invocation ID and session state.
 pub fn body(
     session_state: &str,
     mailbox: i64,
@@ -299,39 +299,29 @@ mod tests {
         assert!(classify(seen.as_bytes()).is_none());
     }
 
-    /// Review item 6: expected bytes are REAL Go output from mailserverd's
-    /// `emailQuery` on the real stack (rp07 review-fix kit `capture.sh`,
-    /// account 1, Inbox tag 1, Trash tag 4), committed under `tests/golden/`;
-    /// the inputs are the values that capture answered with.
     #[test]
-    fn bodies_equal_captured_go_output() {
-        const S: &str = "71-0-0-69-0-0-0-1793295569";
-        let first = EmailListPage {
-            email_state: 71,
-            total: 69,
-            ids: (11..=60).collect(),
-        };
-        assert_eq!(
-            body(S, 1, 0, "0", &first),
-            include_str!("../../../../../bins/setjoind/tests/golden/go-list-1.json")
-        );
-        let past_end = EmailListPage {
-            email_state: 71,
-            total: 69,
-            ids: vec![],
-        };
-        assert_eq!(
-            body(S, 1, 500, "0", &past_end),
-            include_str!("../../../../../bins/setjoind/tests/golden/go-list-3.json")
-        );
-        let empty_tag = EmailListPage {
-            email_state: 71,
-            total: 0,
-            ids: vec![],
-        };
-        assert_eq!(
-            body(S, 1, 0, "0", &empty_tag),
-            include_str!("../../../../../bins/setjoind/tests/golden/go-list-5.json")
-        );
+    fn query_returns_ordered_string_ids_and_the_requested_position() {
+        use serde_json::{json, Value};
+        for (total, position, ids) in [
+            (69, 0, (11..=60).collect::<Vec<i64>>()),
+            (69, 500, vec![]),
+            (0, 0, vec![]),
+        ] {
+            let expected: Vec<_> = ids.iter().map(ToString::to_string).collect();
+            let page = EmailListPage {
+                email_state: 71,
+                total,
+                ids,
+            };
+            let response = body("session-42", 37, position, "q1", &page);
+            assert!(response.ends_with('\n'));
+            assert_eq!(
+                serde_json::from_str::<Value>(&response).unwrap(),
+                json!({"sessionState":"session-42","methodResponses":[["Email/query",{
+                    "ids":expected,"accountId":"37","state":"71","total":total,
+                    "position":position,"canCalculateChanges":false
+                },"q1"]]})
+            );
+        }
     }
 }

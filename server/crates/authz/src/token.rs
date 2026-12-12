@@ -884,12 +884,9 @@ pub(crate) mod tests {
         assert!(signed_claims(&token, &keys, false).await.is_some());
     }
 
-    /// The frozen-Go `jwtutil` vectors (#262): the signature layer accepts
-    /// exactly the ES256 tokens Go accepts, with Go's claims; every other
-    /// token (Go-invalid, or HS256/SM2 that Rust holds no key for) is not served.
+    /// Verify the independently signed P-256 sample and every payload claim.
     #[tokio::test]
-    async fn go_recorded_jwtutil_vectors_verify_only_their_es256_signatures() {
-        use setjoin_conformance::shared_vectors::load_vectors;
+    async fn es256_accepts_only_its_valid_signature_and_returns_exact_claims() {
         struct Keyed(String, VerifyingKey);
         impl KeySource for Keyed {
             async fn key(&self, kid: &str) -> Option<VerifyingKey> {
@@ -903,43 +900,39 @@ pub(crate) mod tests {
                 .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
                 .collect()
         };
-        let raw = include_bytes!("../../../tests/conformance/shared-vectors/goldens/jwtutil.json");
-        let (mut accepted, mut rejected) = (0, 0);
-        for case in load_vectors(raw, "jwtutil").unwrap() {
-            let input = &case.input;
-            let jwk = json!({"keys": [{
-                "kty": "EC", "crv": "P-256", "kid": "k",
-                "x": URL_SAFE_NO_PAD.encode(hex(&input["es256_public_x"])),
-                "y": URL_SAFE_NO_PAD.encode(hex(&input["es256_public_y"])),
-            }]});
-            let key = crate::jwks::parse(jwk.to_string().as_bytes()).unwrap()["k"];
-            let keys = Keyed(input["es256_kid"].as_str().unwrap().into(), key);
-            let token = input["token"].as_str().unwrap();
-            let alg = token
-                .split('.')
-                .next()
-                .and_then(|h| URL_SAFE_NO_PAD.decode(h).ok())
-                .and_then(|h| serde_json::from_slice::<Value>(&h).ok())
-                .and_then(|h| h["alg"].as_str().map(str::to_owned));
-            let expected =
-                (case.output["valid"] == true && alg.as_deref() == Some("ES256")).then(|| {
-                    serde_json::from_str::<Value>(case.output["claims_json"].as_str().unwrap())
-                        .unwrap()
-                });
-            if alg.as_deref() == Some("ES256") {
-                if expected.is_some() {
-                    accepted += 1;
-                } else {
-                    rejected += 1;
-                }
-            }
-            let got = signed_claims(token, &keys, false).await.map(Value::Object);
-            assert_eq!(got, expected, "{}", case.name);
-        }
-        assert!(
-            accepted > 0 && rejected > 0,
-            "{accepted} accepted, {rejected} rejected"
+
+        let input: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/jwt-signatures.json")).unwrap();
+        let jwk = json!({"keys": [{
+            "kty": "EC", "crv": "P-256", "kid": "k",
+            "x": URL_SAFE_NO_PAD.encode(hex(&input["es256_public_x"])),
+            "y": URL_SAFE_NO_PAD.encode(hex(&input["es256_public_y"])),
+        }]});
+        let key = crate::jwks::parse(jwk.to_string().as_bytes()).unwrap()["k"];
+        let keys = Keyed(input["es256_kid"].as_str().unwrap().into(), key);
+
+        let tokens = input["tokens"].as_object().unwrap();
+        assert_eq!(tokens.len(), 10);
+        let sample = tokens["valid_es256_claims"].as_str().unwrap();
+        let payload = URL_SAFE_NO_PAD
+            .decode(sample.split('.').nth(1).unwrap())
+            .unwrap();
+        let expected: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(expected["iss"], input["issuer"]);
+        assert_eq!(
+            signed_claims(sample, &keys, false).await.map(Value::Object),
+            Some(expected)
         );
+        for (name, wire) in tokens {
+            if name != "valid_es256_claims" {
+                assert!(
+                    signed_claims(wire.as_str().unwrap(), &keys, false)
+                        .await
+                        .is_none(),
+                    "{name}"
+                );
+            }
+        }
     }
 }
 

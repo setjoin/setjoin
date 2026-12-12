@@ -1,7 +1,5 @@
-//! The frozen shared/jwtutil recordings are the oracle, including SM2's raw
-//! SM3 prehash (NOT the usual SM2 ZA-prefixed message signature), plus #758
-//! enforcement: user-session HS256 (`authserver-hmac-1`) is retired while SM2
-//! and Drive-native (`mailserver-drive-native-1` with `scp: "drive"`) stay intact.
+//! SM2 signs the raw SM3 prehash. Drive-native tokens are scoped separately.
+//! Session authentication rejects HS256 under #758.
 use serde_json::Value;
 use setjoin_authz::profile_jwt::ProfileKeys;
 
@@ -21,55 +19,33 @@ fn sign_hmac_with_kid(secret: &[u8], kid: &str, claims_json: &str) -> String {
 }
 
 #[test]
-fn frozen_go_sm2_vectors_verify_and_hs256_user_vectors_are_rejected() {
-    let doc: Value = serde_json::from_str(include_str!(
-        "../../../tests/conformance/shared-vectors/goldens/jwtutil.json"
-    ))
+fn sm2_accepts_its_signed_sample_and_rejects_other_profiles() {
+    let input: Value = serde_json::from_str(include_str!("fixtures/jwt-signatures.json")).unwrap();
+    let mut point = vec![4];
+    point.extend(hex(input["sm2_public_x"].as_str().unwrap()));
+    point.extend(hex(input["sm2_public_y"].as_str().unwrap()));
+    let keys = ProfileKeys::from_sm2_point(
+        Some(&point),
+        Some(input["secret"].as_str().unwrap().as_bytes()),
+    )
     .unwrap();
-    for case in doc["cases"].as_array().unwrap() {
-        let input = &case["input"];
-        let token = input["token"].as_str().unwrap();
-        let header: Value = {
-            use base64::Engine;
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(token.split('.').next().unwrap())
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or(Value::Null)
-        };
-        if header["alg"] == "ES256" {
-            continue;
-        }
-        let mut point = vec![4];
-        point.extend(hex(input["sm2_public_x"].as_str().unwrap()));
-        point.extend(hex(input["sm2_public_y"].as_str().unwrap()));
-        let keys = ProfileKeys::from_sm2_point(
-            Some(&point),
-            Some(input["secret"].as_str().unwrap().as_bytes()),
+
+    let samples = input["tokens"].as_object().unwrap();
+    let verify = |wire: &Value| {
+        keys.validate(
+            wire.as_str().unwrap(),
+            input["issuer"].as_str().unwrap(),
+            input["audience"].as_str().unwrap(),
+            1_800_000_000.0,
+            true,
         )
-        .unwrap();
-        let valid = keys
-            .validate(
-                token,
-                input["issuer"].as_str().unwrap(),
-                input["audience"].as_str().unwrap(),
-                1_800_000_000.0,
-                true,
-            )
-            .is_some();
-        if header["alg"] == "HS256" {
-            assert!(
-                !valid,
-                "HS256 user vector {} must be rejected in #758",
-                case["name"]
-            );
-        } else {
-            assert_eq!(
-                valid,
-                case["output"]["valid"].as_bool().unwrap(),
-                "{}",
-                case["name"]
-            );
+        .is_some()
+    };
+    assert!(verify(&samples["valid_sm2_claims"]));
+    assert_eq!(samples.len(), 10);
+    for (name, token) in samples {
+        if name != "valid_sm2_claims" {
+            assert!(!verify(token), "{name}");
         }
     }
 }
@@ -228,7 +204,7 @@ fn sm2_with_header(pem: &str, header: &str) -> String {
 }
 
 /// SEC1 private key d = 1 (public point = the SM2 generator G, the key the
-/// frozen jwtutil vectors use): a valid SM2 key that is not the fixture's.
+/// interoperability samples use): a valid SM2 key that is not the fixture's.
 fn foreign_sm2_pem() -> String {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let mut der = vec![0x30, 0x25, 0x02, 0x01, 0x01, 0x04, 0x20];
@@ -530,14 +506,16 @@ fn drive_native_secret_isolation_and_empty_rejection() {
 
     // Non-object JSON payload fails closed even with valid signature.
     let non_object = sign_hmac_with_kid(drive_secret, "mailserver-drive-native-1", "[1,2,3]");
-    assert!(keys_after_empty.verify_signature(&non_object, true).is_none());
+    assert!(keys_after_empty
+        .verify_signature(&non_object, true)
+        .is_none());
 }
 
 #[tokio::test]
 async fn authority_and_key_source_profile_verifier_adapters_work() {
     use setjoin_authz::auth_authority::{
-        AgentTokenMintRequest, AgentTokenMintResponse, AuthAuthority, AuthAuthorityError,
-        AuthBody, AuthFuture, AuthKeySource, AuthRequestMeta, DisableOutcome, DisableTarget,
+        AgentTokenMintRequest, AgentTokenMintResponse, AuthAuthority, AuthAuthorityError, AuthBody,
+        AuthFuture, AuthKeySource, AuthRequestMeta, DisableOutcome, DisableTarget,
         DriveTokenRequest, DriveTokenResponse, RemoteAuthAuthority,
     };
     use setjoin_authz::es256::VerifyingKey;

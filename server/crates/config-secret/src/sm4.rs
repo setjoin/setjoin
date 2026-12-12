@@ -1,8 +1,7 @@
 //! SM4-GCM (NIST SP 800-38D, 96-bit nonce, 128-bit tag) over audited RustCrypto
 //! crates: the `sm4` block cipher (GB/T 32907-2016) and `aes-gcm`'s generic
 //! `AesGcm<Cipher, Nonce>` construction (CTR + GHASH, constant-time tag check). No
-//! cipher or GHASH code lives here; the frozen Go (`gmsm`) recordings and the GB/T
-//! block vector below pin the behaviour.
+//! custom cipher or GHASH code lives here. The GB/T block vector covers the primitive.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{aead::consts::U12, AesGcm};
@@ -56,7 +55,7 @@ pub(crate) fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sm4::cipher::{generic_array::GenericArray, BlockEncrypt};
+    use sm4::cipher::{Block, BlockEncrypt};
 
     // GB/T 32907-2016 appendix A.1: key = plaintext = 0123456789abcdeffedcba9876543210.
     #[test]
@@ -66,10 +65,10 @@ mod tests {
             0x32, 0x10,
         ];
         let c = Sm4Block::new_from_slice(&key).unwrap();
-        let mut block = GenericArray::clone_from_slice(&key);
+        let mut block = Block::<Sm4Block>::from(key);
         c.encrypt_block(&mut block);
         assert_eq!(
-            block.as_slice(),
+            block[..],
             [
                 0x68, 0x1e, 0xdf, 0x34, 0xd2, 0x06, 0x96, 0x5e, 0x86, 0xb3, 0xe9, 0x4f, 0x53, 0x6e,
                 0x42, 0x46
@@ -83,8 +82,7 @@ mod tests {
         assert!(Sm4::new(&[0u8; 32]).is_none());
     }
 
-    // The Go-recorded vectors cover byte-exact sealing; here the round trip and tamper
-    // handling, including empty and block-boundary lengths.
+    // Check round trips and tamper handling at empty and block-boundary lengths.
     #[test]
     fn seal_open_round_trip_and_tamper() {
         let c = Sm4::new(&[7u8; 16]).unwrap();

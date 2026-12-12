@@ -1,4 +1,4 @@
-//! Black-box tests: client -> setjoin-gateway -> fake upstream (#220).
+//! Black-box tests: client -> setjoind with a test upstream (#220).
 
 use crate::common;
 
@@ -52,6 +52,20 @@ fn forward_with(client: Upstream) -> RouteTable {
     RouteTable::default()
         .with(adapter.clone())
         .with_catchall(adapter)
+}
+
+async fn assert_csrf_response(response: hyper::Response<hyper::body::Incoming>) {
+    let headers = response.headers();
+    setjoin_conformance::check::header(headers, "content-type", Some("application/problem+json"))
+        .unwrap();
+    let actual: serde_json::Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+    assert_eq!(
+        actual,
+        serde_json::json!({
+            "type":"about:blank", "title":"csrf_failed", "status":403,
+            "detail":"CSRF validation failed", "instance":""
+        })
+    );
 }
 
 #[tokio::test]
@@ -569,14 +583,9 @@ async fn upstream_that_never_answers_is_gateway_timeout_after_the_header_bound()
     );
 }
 
-/// Review item 3: with the Rust route installed the front door holds Go's
-/// one per-IP core budget for every request (Go's `coreLimit` is the
-/// outermost layer of its listener), and once it is spent answers exactly
-/// what Go's limiter answers (REAL Go bytes, `tests/golden/go-rate-limited.json`)
-/// without reaching Go. Requests Rust serves and requests Go serves draw from
-/// the same count, so a client gets one budget, not one per process.
+/// Native and proxied requests consume the same per-IP budget.
 #[tokio::test]
-async fn the_edge_budget_is_one_budget_with_go_s_429() {
+async fn the_edge_budget_is_shared_across_routes() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let hits = Arc::new(AtomicUsize::new(0));
     let counter = hits.clone();
@@ -595,10 +604,7 @@ async fn the_edge_budget_is_one_budget_with_go_s_429() {
     assert_eq!(resp.headers()["cache-control"], "no-store");
     assert_eq!(resp.headers()["content-type"], "application/problem+json");
     assert!(resp.headers().contains_key("x-request-id"));
-    assert_eq!(
-        &body_bytes(resp).await[..],
-        include_bytes!("golden/go-rate-limited.json")
-    );
+    common::problem_bytes::rate_limited(resp).await;
     assert_eq!(
         hits.load(Ordering::SeqCst),
         2,
@@ -689,10 +695,7 @@ async fn booking_write_budget_is_shared_across_rust_and_go_routes() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(
-        &body_bytes(response).await[..],
-        include_bytes!("golden/go-rate-limited.json")
-    );
+    common::problem_bytes::rate_limited(response).await;
 }
 
 #[tokio::test]
@@ -716,10 +719,7 @@ async fn admin_routes_share_go_s_sixty_per_minute_budget() {
     }
     let response = send(gw, Request::get("/api/admin/users").body(full("")).unwrap()).await;
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(
-        &body_bytes(response).await[..],
-        include_bytes!("golden/go-rate-limited.json")
-    );
+    common::problem_bytes::rate_limited(response).await;
     let bare = send(gw, Request::get("/admin/users").body(full("")).unwrap()).await;
     assert_eq!(
         bare.status(),
@@ -763,10 +763,7 @@ async fn auth_budget_is_shared_between_mail_and_direct_auth_upstreams() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(
-        &body_bytes(response).await[..],
-        include_bytes!("golden/go-rate-limited.json")
-    );
+    common::problem_bytes::rate_limited(response).await;
 }
 
 #[tokio::test]
@@ -841,7 +838,7 @@ async fn csrf_rejection_precedes_route_limit_after_core_admission() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert_eq!(body_bytes(response).await, "{\"detail\":\"CSRF validation failed\",\"status\":403,\"title\":\"csrf_failed\",\"type\":\"about:blank\"}\n");
+    assert_csrf_response(response).await;
 }
 
 #[tokio::test]
@@ -885,10 +882,7 @@ async fn route_limit_response_has_go_s_security_headers() {
         "application/problem+json"
     );
     assert_eq!(response.headers()["x-request-id"], "route-limit-test");
-    assert_eq!(
-        &body_bytes(response).await[..],
-        include_bytes!("golden/go-rate-limited.json")
-    );
+    common::problem_bytes::rate_limited(response).await;
 }
 
 #[tokio::test]
@@ -979,18 +973,10 @@ async fn qualified_auth_process_owns_threat_admission() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(gateway.serve(listener));
-    for (ip, reason, golden) in [
-        (
-            "198.51.100.72",
-            Some("threat_blocked"),
-            &include_bytes!("golden/go-threat-blocked.json")[..],
-        ),
-        (
-            "198.51.100.73",
-            Some("ip_blocked"),
-            &include_bytes!("golden/go-ip-blocked.json")[..],
-        ),
-        ("198.51.100.74", None, &b""[..]),
+    for (ip, reason) in [
+        ("198.51.100.72", Some("threat_blocked")),
+        ("198.51.100.73", Some("ip_blocked")),
+        ("198.51.100.74", None),
     ] {
         let response = send(
             addr,
@@ -1004,11 +990,19 @@ async fn qualified_auth_process_owns_threat_admission() {
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
             assert_eq!(response.headers()["x-threat-reason"], reason);
             assert_eq!(response.headers()["content-type"], "application/json");
+            let body: serde_json::Value =
+                serde_json::from_slice(&body_bytes(response).await).unwrap();
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "captcha_prompt":"Access denied by security policy","error":reason
+                })
+            );
         } else {
             assert_eq!(response.status(), StatusCode::NO_CONTENT);
             assert!(!response.headers().contains_key("x-threat-reason"));
+            assert!(body_bytes(response).await.is_empty());
         }
-        assert_eq!(&body_bytes(response).await[..], golden);
     }
 }
 
@@ -1065,10 +1059,7 @@ async fn budget_spent_is_go_s_429_without_reaching_go() {
     let t = std::time::Instant::now();
     let resp = send(gw, Request::get("/api/settings").body(full("")).unwrap()).await;
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(
-        &body_bytes(resp).await[..],
-        include_bytes!("golden/go-rate-limited.json")
-    );
+    common::problem_bytes::rate_limited(resp).await;
     assert!(
         t.elapsed() < std::time::Duration::from_secs(3),
         "{:?}",
@@ -1330,8 +1321,7 @@ async fn auth_csrf_is_scoped_to_the_listener() {
                             "nosniff",
                             "{context}"
                         );
-                        assert_eq!(body_bytes(response).await,
-                            "{\"detail\":\"CSRF validation failed\",\"status\":403,\"title\":\"csrf_failed\",\"type\":\"about:blank\"}\n", "{context}");
+                        assert_csrf_response(response).await;
                     } else {
                         assert_eq!(response.status(), StatusCode::OK, "{context}");
                         assert_eq!(
@@ -1399,10 +1389,7 @@ async fn escaped_pinned_paths_share_the_same_route_budget() {
     }
     let response = send(gw, Request::get("/s%65tup/status").body(full("")).unwrap()).await;
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(
-        &body_bytes(response).await[..],
-        include_bytes!("golden/go-rate-limited.json")
-    );
+    common::problem_bytes::rate_limited(response).await;
 }
 
 #[tokio::test]
@@ -1445,5 +1432,5 @@ async fn unlimited_local_adapters_still_enforce_global_csrf() {
     )
     .await;
     assert_eq!(response.status(), 403);
-    assert_eq!(body_bytes(response).await,"{\"detail\":\"CSRF validation failed\",\"status\":403,\"title\":\"csrf_failed\",\"type\":\"about:blank\"}\n");
+    assert_csrf_response(response).await;
 }

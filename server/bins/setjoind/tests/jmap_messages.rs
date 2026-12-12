@@ -7,6 +7,7 @@ mail_case!(focus_repeat, "focus-repeat");
 mail_case!(focus_body_quirks, "focus-body-quirks");
 mail_case!(focus_cross_tenant, "focus-cross-tenant");
 mail_case!(focus_invalid_id, "focus-invalid-id");
+mail_case!(focus_positional_body, "focus-positional-body");
 mail_case!(focus_invalid_body, "focus-invalid-body");
 mail_case!(download_success, "download-success");
 mail_case!(download_cross_tenant, "download-cross-tenant");

@@ -839,7 +839,7 @@ db_case!(unconfigured_legacy_keys_forward_whole_requests, |e| {
     let gateway = common::gateway(upstream, "", RouteTable::default().with(route)).await;
     // Go-minted, Go-verified tokens, not ES256 signatures with a changed alg.
     let vectors: Value =
-        serde_json::from_str(include_str!("golden/go-unsupported-tokens.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/unsupported-tokens.json")).unwrap();
     let hs = vectors["hs256"].as_str().unwrap();
     let sm2 = vectors["sm2"].as_str().unwrap();
     let body = format!("  {} \n", seen_body(e.a.mailbox, e.a.inbox_only, SEEN));

@@ -1,11 +1,9 @@
-//! Database-backed parity oracles for commands moving to Rust authority
-//! (ARCH-026). Not runtime code: nothing here is linked into a gateway.
+//! Shared integration fixtures for real services and database-backed commands.
 pub mod check;
 pub mod db_gate;
 pub mod dns_fake;
 pub mod email_list;
 pub mod fixture;
-pub mod golden;
 pub mod harness;
 pub mod identity;
 pub mod ldap_fake;
@@ -13,8 +11,6 @@ pub mod mark_read;
 pub mod ports;
 pub mod reducer;
 pub mod reducer_list;
-
-pub mod shared_vectors;
 
 /// Check actual host telemetry and the absence of obsolete forwarding counters.
 /// Route fixtures independently assert response bodies and fake transport hits.

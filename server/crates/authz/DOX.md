@@ -56,9 +56,8 @@ ring's public-point check (on the curve, coordinates below the field prime),
 run through an ephemeral ECDH agreement because ring exposes the check no
 other way. Invalid keys are skipped as before. `token::signed_claims` rejects
 a signature that is not 64 bytes before the key lookup. `ring` rejects `r`
-or `s` outside `[1, n-1]` after the lookup, which is also when golang-jwt runs
-its keyfunc. High-S signatures verify, as in Go's `crypto/ecdsa`. Tests pin this:
-the Go `jwtutil` vectors (`go_recorded_jwtutil_vectors_…`), high-S, malformed
+or `s` outside `[1, n-1]` after the lookup. The tests cover independently signed
+inputs in `tests/fixtures/jwt-signatures.json`, high-S values, malformed
 signatures and off-curve JWKS points. Test signers use p256 0.14 (RustCrypto
 signs, ring verifies).
 
@@ -103,7 +102,7 @@ requires the shared interceptor from #420.
 bcrypt cost 10, Go's `$2a$` version, and the 72-byte generation limit. It runs
 only after verification; nonstandard profile selection belongs to production
 shared protocol admission. The LDAP corpus compares repeated login and committed
-upgrade effects. `tests/password_formats.rs` also replays frozen format vectors.
+upgrade effects. `tests/password_formats.rs` checks both current formats, malformed records and upgrades.
 
 ## Shared protocol password check (#355-0, #542, #393)
 
@@ -184,7 +183,7 @@ the winner. No cutover rotation. Public SPKI hashing derives Go's `es256-` kid.
 Snapshots are startup-loaded like Go. `sign` emits fixed-width JWS r||s, and the
 legacy signing helpers use audited primitives only. No secret implements Debug.
 
-Verification: `tests/legacy_jwt.rs` replays SM2, Drive-native (`mailserver-drive-native-1`), and negative `HS256` rejection vectors; `tests/signing_keys.rs` uses the assigned disposable DB and the fixture keys in `tests/conformance/identity-login/keys.json`. These are
+Verification: `tests/legacy_jwt.rs` tests SM2, Drive-native (`mailserver-drive-native-1`), and negative `HS256` rejection vectors; `tests/signing_keys.rs` uses the assigned disposable DB and the fixture keys in `tests/conformance/identity-login/keys.json`. These are
 synthetic fixture keys, never production material.
 
 `clientip` (#331) is the gateway's trusted-proxy resolver moved verbatim into
@@ -269,26 +268,22 @@ Kerberos/SPNEGO via `kerberos::GssapiVerifier` dynamic `libgssapi` MIT krb5 FFI,
 `actual_mech == KRB5`, `Proof::kerberos`, fail-closed guest & TOTP refusal).
 `chain_worker` replays actual frozen Chain admission through durable
 notifications, missing config, connection termination/reconnect and read failure.
-Password writes (#332): `password::hash` reproduces Go's 72-byte boundary,
-bcrypt 2a/cost10 and SMx/hybrid PBKDF2-HMAC-SM3/100000/salt16/key32 envelope.
-All RNG, KDF and hash operations use existing audited dependencies. The auth
-HTTP credential oracles verify writes through subsequent login, alongside the
-shared frozen-Go stored-format vectors; no crypto implementation is handwritten.
+Password writes (#332) use a 72-byte maximum, bcrypt 2a at cost 10 for standard
+profiles and PBKDF2-HMAC-SM3 with 100,000 rounds, a 16-byte salt and a 32-byte key
+for SMx and hybrid. HTTP tests check subsequent login. `tests/password_formats.rs`
+exercises both supported formats independently, including rehash behavior.
 
 Identity address matching (#332): `address::canonical` returns a sealed
 CanonicalAddress after trim, ASCII fold and a single parsed RFC5322 address
 (display name stripped). It never adds Unicode normalization or IDNA. The
 separate `lower`/`equal_fold` helpers use ICU simple mappings for the Go callers
 that explicitly use strings.ToLower/EqualFold. They must not replace the ASCII
-canonicalizer. Legacy signed-email and Kelvin-sign reset HTTP goldens pin both
-contracts. mailparse was already in the workspace; ICU casemap is aligned with
-the existing ICU2.4 dependency set and must pass the ordinary licence guard.
+canonicalizer. HTTP tests exercise signed email and Kelvin-sign reset inputs.
+ICU casemap follows the workspace licence guard.
 
 #272 fixes portless IPv6 CSRF origin normalization: `csrf::split_host_port`
 strips brackets from both explicit-port `[::1]:443` and portless `[::1]` so
-equivalent default-port IPv6 origins match (`csrf-ipv6.json` keeps the
-immutable frozen-Go recording while `bins/auth/tests/csrf.rs` asserts the fixed
-acceptance).
+equivalent default-port IPv6 origins match. `bins/auth/tests/csrf.rs` checks acceptance.
 
 ## Runtime gates (#405)
 

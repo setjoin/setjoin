@@ -288,72 +288,67 @@ mod tests {
     use super::*;
     use hyper::header::HeaderValue;
 
-    /// Review item 6: the expected bytes are REAL Go output, captured from
-    /// mailserverd's `emailSet` on the real stack (rp07 review-fix kit,
-    /// `capture.sh`: account 1, HS256 token, same request bodies the webmail
-    /// sends) and committed under `tests/golden/`. The inputs are the values
-    /// that capture ran with.
     #[test]
-    fn bodies_equal_captured_go_output() {
-        const S0: &str = "69-0-0-69-0-0-0-1793295569";
-        const S1: &str = "70-0-0-69-0-0-0-1793295569";
+    fn mark_read_acknowledges_exactly_one_item_or_reports_a_method_error() {
+        use serde_json::{json, Value};
+        let expected = |old, updated, failed| {
+            json!({
+                "accountId":"37","oldState":format!("{old}"),"newState":"70",
+                "updated":updated,"notUpdated":failed
+            })
+        };
         let cases = [
             (
-                body(
-                    S0,
-                    1,
-                    11,
-                    "0",
-                    Outcome::Updated {
-                        old_state: 69,
-                        new_state: 70,
-                    },
+                11,
+                Outcome::Updated {
+                    old_state: 69,
+                    new_state: 70,
+                },
+                "Email/set",
+                expected(69, json!({"11":null}), json!({})),
+            ),
+            (
+                11,
+                Outcome::Updated {
+                    old_state: 70,
+                    new_state: 70,
+                },
+                "Email/set",
+                expected(70, json!({"11":null}), json!({})),
+            ),
+            (
+                999_999_999,
+                Outcome::NotFound { state: 70 },
+                "Email/set",
+                expected(70, json!({}), json!({"999999999":{"type":"notFound"}})),
+            ),
+            (
+                13,
+                Outcome::NotUpdated {
+                    state: 70,
+                    set_error: r#"{"type": "invalidArguments", "description": "Update failed"}"#,
+                },
+                "Email/set",
+                expected(
+                    70,
+                    json!({}),
+                    json!({"13":{"type":"invalidArguments","description":"Update failed"}}),
                 ),
-                include_str!("../../../../../bins/setjoind/tests/golden/go-set-updated.json"),
             ),
             (
-                body(
-                    S1,
-                    1,
-                    11,
-                    "0",
-                    Outcome::Updated {
-                        old_state: 70,
-                        new_state: 70,
-                    },
-                ),
-                include_str!("../../../../../bins/setjoind/tests/golden/go-set-unchanged.json"),
-            ),
-            (
-                body(S1, 1, 999_999_999, "0", Outcome::NotFound { state: 70 }),
-                include_str!("../../../../../bins/setjoind/tests/golden/go-set-notfound.json"),
-            ),
-            (
-                // The reducer's notUpdated entry, as PostgreSQL prints the JSONB.
-                body(
-                    S1,
-                    1,
-                    13,
-                    "0",
-                    Outcome::NotUpdated {
-                        state: 70,
-                        set_error: r#"{"type": "invalidArguments", "description": "Update failed"}"#,
-                    },
-                ),
-                include_str!("../../../../../bins/setjoind/tests/golden/go-set-invalid.json"),
-            ),
-            (
-                body(S1, 1, 12, "0", Outcome::Failed),
-                include_str!("../../../../../bins/setjoind/tests/golden/go-set-fail.json"),
+                12,
+                Outcome::Failed,
+                "error",
+                json!({"type":"urn:ietf:params:jmap:error:serverFail","status":500,"detail":"database error"}),
             ),
         ];
-        for (rust, go) in cases {
-            // #263: RFC 8620 Email/set updated is an ID-keyed object {"<id>":null} (or {});
-            // frozen-Go captures on disk stay immutable and recorded array shape.
-            let expected = go
-                .replace(r#""updated":[11]"#, r#""updated":{"11":null}"#)
-                .replace(r#""updated":[]"#, r#""updated":{}"#);
-            assert_eq!(rust, expected);
+        for (message, outcome, method, args) in cases {
+            let response = body("session-42", 37, message, "s1", outcome);
+            assert!(response.ends_with('\n'));
+            assert_eq!(
+                serde_json::from_str::<Value>(&response).unwrap(),
+                json!({"sessionState":"session-42","methodResponses":[[method,args,"s1"]]})
+            );
         }
     }
 

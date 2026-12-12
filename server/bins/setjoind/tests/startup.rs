@@ -182,10 +182,7 @@ async fn executable_enforces_core_budget_without_go_upstreams() {
     }
     let response = send(addr, Request::post("/auth/login").body(full("{}")).unwrap()).await;
     assert_eq!(response.status(), hyper::StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(
-        &body_bytes(response).await[..],
-        include_bytes!("golden/go-rate-limited.json")
-    );
+    common::problem_bytes::rate_limited(response).await;
 }
 
 #[tokio::test]
@@ -250,10 +247,7 @@ async fn executable_honors_route_budget_overrides_on_the_served_paths() {
             hyper::StatusCode::TOO_MANY_REQUESTS,
             "{method} {path}"
         );
-        assert_eq!(
-            &body_bytes(response).await[..],
-            include_bytes!("golden/go-rate-limited.json")
-        );
+        common::problem_bytes::rate_limited(response).await;
     }
 }
 

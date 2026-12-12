@@ -10,8 +10,6 @@ pub mod approval_admin;
 pub mod approvals;
 pub mod boot;
 pub mod commit;
-pub mod go_oracle;
-pub mod golden;
 pub mod mux_oracle;
 pub mod problem_bytes;
 pub mod recovery;
@@ -214,7 +212,7 @@ pub fn full(bytes: impl Into<Bytes>) -> TestBody {
         .boxed()
 }
 
-/// A transport belongs to the recording adapter that requested it.
+/// Each fixture owns its own transport.
 pub fn replay_client(addr: SocketAddr) -> setjoin_http_adapters::Upstream {
     setjoin_http_adapters::Upstream::new(format!("http://{addr}").parse().unwrap()).unwrap()
 }
@@ -350,13 +348,13 @@ pub async fn body_bytes(resp: Response<Incoming>) -> Bytes {
     bytes
 }
 
-/// An edge budget of `limit` per hour. Over budget is always Go's 429 (#357).
+/// A per-hour limit with an HTTP 429 on exhaustion (#357).
 pub fn edge(limit: u64) -> setjoin_http_adapters::jmap::limit::EdgeLimit {
     use setjoin_http_adapters::jmap::limit::{EdgeLimit, Limiter};
     EdgeLimit::new(Limiter::new(limit, 3600))
 }
 
-/// Public fixture key accepted by the covered Go HTTP recorder as well.
+/// Public fixture key for the test issuer.
 pub fn recovery_keys() -> setjoin_http_adapters::jmap::jwks::Jwks {
     use setjoin_http_adapters::jmap::jwks::Jwks;
     let doc = include_bytes!("../../../../tests/conformance/jmap/test-jwks.json");
@@ -408,115 +406,6 @@ pub mod approval_submit;
 
 pub mod approval_notify;
 
-
-/// Owner-approved security fixes (2026-11-05): a frozen-Go baseline replaced by a
-/// reviewed expectation pinned (path, sha256, reason) in the family's divergences.json.
-/// `SECFIX3_WRITE_SECURITY=1` writes the expectation from the actual document for
-/// review against the baseline diff; it is never used in CI, and a run that does so always
-/// fails (the returned document cannot equal any replay).
-#[allow(dead_code)]
-pub fn security_expected(
-    family: &std::path::Path,
-    baseline: &std::path::Path,
-    actual: &serde_json::Value,
-) -> serde_json::Value {
-    use sha2::{Digest, Sha256};
-    if std::env::var_os("SECFIX3_WRITE_SECURITY").is_some() {
-        std::fs::create_dir_all(family.join("security")).unwrap();
-        let text = format!("{}\n", serde_json::to_string_pretty(actual).unwrap());
-        std::fs::write(
-            family.join("security").join(baseline.file_name().unwrap()),
-            text,
-        )
-        .unwrap();
-        // Regenerating must never pass silently: hand back a document no replay can equal, so
-        // the run fails (review the written diff, then rerun without the variable).
-        return serde_json::json!({"REGENERATED": "SECFIX3_WRITE_SECURITY wrote this expectation: review the diff and rerun without it"});
-    }
-    let entries: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(family.join("divergences.json")).unwrap())
-            .unwrap();
-    let relative = baseline.strip_prefix(family).unwrap().to_str().unwrap();
-    let entry = entries
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["baseline"] == relative)
-        .expect("reviewed security divergence");
-    assert_eq!(entry["reviewed"], true);
-    let reason = entry["reason"].as_str().unwrap();
-    assert!(
-        [
-            "2026-11-05",
-            "2026-11-06",
-            "2026-11-07",
-            "2026-11-26",
-            "2026-11-28"
-        ]
-        .iter()
-        .any(|day| {
-            reason.contains(&format!("owner-approved security fix {day}"))
-                || reason.contains(&format!("owner-approved functional fix {day}"))
-                || reason.contains(&format!("owner-approved post-parity fix {day}"))
-        }) || reason.contains("post-Go fix 2026-11-28"),
-        "unreviewed divergence reason: {reason}"
-    );
-    let raw_baseline = std::fs::read(baseline).unwrap();
-    assert_eq!(
-        entry["sha256"],
-        format!("{:x}", Sha256::digest(&raw_baseline))
-    );
-    if let Some(expectation) = entry.get("expectation").and_then(|v| v.as_str()) {
-        return serde_json::from_str(&std::fs::read_to_string(family.join(expectation)).unwrap())
-            .unwrap();
-    }
-    let mut doc: serde_json::Value = serde_json::from_slice(&raw_baseline).unwrap();
-    for r in entry["replace"]
-        .as_array()
-        .expect("divergence must have expectation or replace")
-    {
-        let pointer = r["pointer"].as_str().expect("replace pointer");
-        *doc.pointer_mut(pointer)
-            .unwrap_or_else(|| panic!("{relative}: stale pointer {pointer}")) = r["value"].clone();
-    }
-    doc
-}
-
-/// The document a replay compares with. A baseline pinned in its family's divergences.json
-/// (an owner-approved security fix) is compared against the reviewed expectation under
-/// `security/`; every other golden stays the immutable frozen-Go recording. `key` is
-/// `observation` (response, effects, audit) or `effects` (row-effects file) and `actual`
-/// the value the run produced (written out only with `SECFIX3_WRITE_SECURITY=1`).
-#[allow(dead_code)]
-pub fn is_pinned(baseline: &std::path::Path) -> bool {
-    let family = baseline.parent().unwrap().parent().unwrap();
-    let relative = baseline.strip_prefix(family).unwrap().to_str().unwrap();
-    std::fs::read_to_string(family.join("divergences.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .is_some_and(|entries| {
-            entries
-                .as_array()
-                .is_some_and(|a| a.iter().any(|e| e["baseline"] == relative))
-        })
-}
-
-#[allow(dead_code)]
-pub fn golden_doc(
-    baseline: &std::path::Path,
-    key: &str,
-    actual: &serde_json::Value,
-) -> serde_json::Value {
-    let family = baseline.parent().unwrap().parent().unwrap();
-    let pinned = is_pinned(baseline);
-    if pinned {
-        let stem = baseline.file_stem().unwrap().to_str().unwrap();
-        let mut doc = serde_json::json!({"format": 1, "case": stem});
-        doc[key] = actual.clone();
-        return security_expected(family, baseline, &doc);
-    }
-    serde_json::from_slice(&std::fs::read(baseline).unwrap()).unwrap()
-}
 
 #[allow(dead_code)]
 pub trait AsWorkerExec {

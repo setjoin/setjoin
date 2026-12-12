@@ -403,7 +403,7 @@ wave1_case!(http_transport_errors_and_auth_first_forwarding, |e| {
     // 1. Auth-first: unauthenticated or unsupported JWTs answer native 401 before body parsing,
     // while Basic credentials still forward untouched (#355).
     let vectors: Value =
-        serde_json::from_str(include_str!("golden/go-unsupported-tokens.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/unsupported-tokens.json")).unwrap();
     let hs256 = vectors["hs256"].as_str().unwrap();
     for (label, auth, body) in [
         ("missing auth + bad json", None, "{"),

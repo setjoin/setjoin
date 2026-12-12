@@ -17,6 +17,12 @@ operation-ID generation fails, before starting a command.
 
 ## Contract
 
+A subscription refresh replaces the last imported snapshot only for a complete
+UTF-8 calendar with balanced component boundaries. A valid empty calendar clears
+previous events. Malformed bytes, an HTML response and truncated components
+preserve existing rows and record a failed attempt. See the `subscription_sync`
+gateway target for both scheduled refresh and immediate refresh.
+
 - Authenticated routes act for the verified token's user and primary mailbox only;
   request fields name targets (`id`, calendar ids) and never grant authority.
   Ownership sits in the same statement as every write (R3).
