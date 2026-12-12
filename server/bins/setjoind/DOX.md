@@ -32,6 +32,11 @@ rules, trace, audit and JMAP state around successful and failed previews.
 reply parent over MCP and proves the REST draft endpoint preserves it on an
 unrelated edit and detaches it on explicit clear.
 
+In `agent_pending_action_confirmation_flow_724`, a controllable S3 fixture
+holds each calendar upload while the test checks the committed event and
+the outbound queue. Refusal and failed storage leave the queue empty.
+A stored request and its cancellation each enqueue once for the attendee.
+
 - `cargo test --manifest-path server/Cargo.toml -p setjoind -- --test-threads=1`
 - `cargo test --manifest-path server/Cargo.toml -p setjoind --test shims -- --test-threads=1`
 - `python3 scripts/guards/check-rust-family-isolation.py`

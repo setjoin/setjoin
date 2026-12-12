@@ -15,6 +15,9 @@ use std::process::Command;
 use std::time::Duration;
 use tokio_postgres::NoTls;
 
+#[path = "agent_access/invitations.rs"]
+mod invitations;
+
 const JWT_SECRET: &str = common::TEST_JWT_SECRET;
 
 async fn db_connect(dsn: &str) -> tokio_postgres::Client {
@@ -1424,6 +1427,16 @@ async fn spawn_agent_mock_s3(
     std::net::SocketAddr,
     std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 ) {
+    agent_bucket(objects, None).await
+}
+
+async fn agent_bucket(
+    objects: std::collections::HashMap<String, Vec<u8>>,
+    invitations: Option<tokio::sync::mpsc::UnboundedSender<invitations::Upload>>,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
     use hyper::server::conn::http1;
@@ -1448,11 +1461,13 @@ async fn spawn_agent_mock_s3(
             };
             let map = map.clone();
             let gets = gets_clone.clone();
+            let invitations = invitations.clone();
             tokio::spawn(async move {
                 let io = TokioIo::new(stream);
                 let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
                     let map = map.clone();
                     let gets = gets.clone();
+                    let invitations = invitations.clone();
                     async move {
                         let method = req.method().clone();
                         let path = req.uri().path().to_owned();
@@ -1495,6 +1510,24 @@ async fn spawn_agent_mock_s3(
                                 .unwrap());
                         }
                         if method == hyper::Method::PUT && path.starts_with("/mailblobs/") {
+                            if let (Some(uploads), Some(key)) =
+                                (invitations, path.strip_prefix("/mailblobs/imip/"))
+                            {
+                                let (accept, decision) = tokio::sync::oneshot::channel();
+                                uploads
+                                    .send(invitations::Upload {
+                                        key: format!("imip/{key}"),
+                                        body: body_bytes.clone(),
+                                        accept,
+                                    })
+                                    .expect("invitation observer");
+                                if !decision.await.unwrap_or(false) {
+                                    return Ok(Response::builder()
+                                        .status(403)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap());
+                                }
+                            }
                             map.lock()
                                 .unwrap()
                                 .insert(path.clone(), body_bytes.to_vec());
@@ -3445,7 +3478,8 @@ async fn agent_pending_action_confirmation_flow_724() {
             .unwrap();
     }
 
-    let (s3_addr, _) = spawn_agent_mock_s3(std::collections::HashMap::new()).await;
+    let (uploads, mut invitations) = tokio::sync::mpsc::unbounded_channel();
+    let (s3_addr, _) = agent_bucket(std::collections::HashMap::new(), Some(uploads)).await;
 
     // The same operator policy applies to Alice's Agent token and human confirmation.
     // The committed MMDB resolves the fixture client at 203.0.113.5 to US.
@@ -3825,71 +3859,19 @@ async fn agent_pending_action_confirmation_flow_724() {
         .unwrap();
     let calendar_start: String = calendar_times.get(0);
     let calendar_end: String = calendar_times.get(1);
-    let cal_create_stage = client
-        .post(format!("{base}/api/v1/agent/calendar/events"))
-        .header("authorization", format!("Bearer {alice_act_sja}"))
-        .header("content-type", "application/json")
-        .body(
-            json!({
-                "action": "create",
-                "title": "Team Sync 724",
-                "start": calendar_start,
-                "end": calendar_end,
-                "attendees": [{"email": bob_email, "name": "Bob"}]
-            })
-            .to_string(),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(cal_create_stage.status(), 202);
-    let cal_ticket: Value = cal_create_stage.json().await.unwrap();
-    let cal_action_id = cal_ticket["actionId"].as_str().unwrap();
-
-    let cal_approve: Value = client
-        .post(format!("{base}/api/v1/agent/confirm/{cal_action_id}"))
-        .header("authorization", format!("Bearer {alice_jwt}"))
-        .header("content-type", "application/json")
-        .header("sec-fetch-site", "same-origin")
-        .body(json!({"decision": "approve"}).to_string())
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(cal_approve["status"], "executed");
-    let created_ev_id = cal_approve["resultSummary"]["eventId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
-    let cal_cancel_stage = client
-        .post(format!("{base}/api/v1/agent/calendar/events"))
-        .header("authorization", format!("Bearer {alice_act_sja}"))
-        .header("content-type", "application/json")
-        .body(json!({"action": "cancel", "eventId": created_ev_id}).to_string())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(cal_cancel_stage.status(), 202);
-    let cancel_ticket: Value = cal_cancel_stage.json().await.unwrap();
-    let cancel_approve: Value = client
-        .post(format!(
-            "{base}/api/v1/agent/confirm/{}",
-            cancel_ticket["actionId"].as_str().unwrap()
-        ))
-        .header("authorization", format!("Bearer {alice_jwt}"))
-        .header("content-type", "application/json")
-        .header("sec-fetch-site", "same-origin")
-        .body(json!({"decision": "approve"}).to_string())
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(cancel_approve["status"], "executed");
+    invitations::Flow {
+        client: &client,
+        base: &base,
+        agent: &alice_act_sja,
+        human: &alice_jwt,
+        owner: &owner,
+        mailbox: alice_mb,
+        sender: &alice_email,
+        recipient: &bob_email,
+        uploads: &mut invitations,
+    }
+    .exercise(&calendar_start, &calendar_end)
+    .await;
 
     // 8. 10-pending limit + ScheduleRunner expiry/30d purge retaining audit + grant revoke cascade cancel.
     let mut staged_ids = Vec::new();
