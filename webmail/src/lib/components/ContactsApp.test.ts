@@ -3,7 +3,7 @@ import { render, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import ContactsApp from './ContactsApp.svelte';
 import { uploadBlob } from '$lib/jmap/client';
 import { directoryTree } from '$lib/stores/directory';
-import { galResults, isGAL, findDuplicates, merge, selectedAddressBookId } from '$lib/stores/contacts';
+import { contacts, updateContact, deleteContact, galResults, isGAL, findDuplicates, merge, selectedAddressBookId } from '$lib/stores/contacts';
 import type { ContactCard } from '$lib/types/jmap';
 
 function mockStore<T>(initial: T) {
@@ -116,6 +116,38 @@ describe('ContactsApp', () => {
 		afterEach(() => {
 			vi.unstubAllGlobals();
 			localStorage.removeItem('directoryMode');
+		});
+
+		it.each(['older', { blobId: 'older' }])('keeps a rejected draft open, omits an unchanged photo and closes on retry (%j)', async (avatar) => {
+			contacts.set([{ id: '4', displayName: 'Dara', avatar }]);
+			vi.mocked(updateContact).mockRejectedValueOnce(new Error('Save failed')).mockResolvedValueOnce(undefined);
+			const { getByText, getByRole, findByRole, queryByRole, getByLabelText } = render(ContactsApp);
+			await fireEvent.click(getByText('Dara'));
+			await fireEvent.click(getByRole('button', { name: 'Edit' }));
+			const name = getByLabelText(/Display Name/);
+			await fireEvent.input(name, { target: { value: 'Dara Liu' } });
+			await fireEvent.click(getByRole('button', { name: 'Save' }));
+			const alert = await findByRole('alert');
+			expect(getByRole('dialog')).toContainElement(alert);
+			expect(alert).toHaveTextContent('Save failed');
+			expect(name).toHaveValue('Dara Liu');
+			expect(vi.mocked(updateContact).mock.lastCall?.[1]).not.toHaveProperty('avatar');
+			await fireEvent.click(getByRole('button', { name: 'Save' }));
+			await waitFor(() => expect(queryByRole('dialog')).toBeNull());
+			expect(updateContact).toHaveBeenLastCalledWith('4', expect.objectContaining({ displayName: 'Dara Liu' }));
+			contacts.set([]);
+		});
+
+		it('shows a rejected deletion inside the details dialog', async () => {
+			contacts.set([{ id: '5', displayName: 'Ida' }]);
+			vi.mocked(deleteContact).mockRejectedValueOnce(new Error('Delete failed'));
+			const { getByText, getByRole, findByRole } = render(ContactsApp);
+			await fireEvent.click(getByText('Ida'));
+			await fireEvent.click(getByRole('button', { name: 'Delete' }));
+			const alert = await findByRole('alert');
+			expect(getByRole('dialog')).toContainElement(alert);
+			expect(alert).toHaveTextContent('Delete failed');
+			contacts.set([]);
 		});
 
 		it('previews the selected file locally and releases it when replaced, cancelled or unmounted', async () => {

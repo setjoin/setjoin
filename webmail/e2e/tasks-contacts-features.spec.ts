@@ -1,4 +1,4 @@
-import { test, expect } from './fixtures/test';
+import { test, expect, type APIRequestContext } from './fixtures/test';
 import { fileURLToPath } from 'node:url';
 import { loginAs, psql, reloadAfterServiceWorkerControl } from './helpers';
 
@@ -47,10 +47,9 @@ test.describe('Tasks features smoke @user-parallel', () => {
 test.describe('Contacts features smoke @user-parallel', () => {
   let created: { accountId: string; id: string } | undefined;
 
-  test.afterEach(async ({ request }) => {
+  async function deleteCreatedContact(request: APIRequestContext) {
     if (!created) return;
     const { accountId, id } = created;
-    created = undefined;
     const removed = await request.post('/jmap', {
       data: {
         using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:contacts'],
@@ -62,7 +61,10 @@ test.describe('Contacts features smoke @user-parallel', () => {
     expect(methodResponses[0][0]).toBe('ContactCard/set');
     // Contact creation returns a string id and deletion returns numeric ids.
     expect(methodResponses[0][1].destroyed.map(String)).toEqual([id]);
-  });
+    created = undefined;
+  }
+
+  test.afterEach(async ({ request }) => deleteCreatedContact(request));
 
   // The seed provisions no addressbook for worker users (same arrangement as
   // contacts-vcard-import.spec.ts).
@@ -73,7 +75,7 @@ test.describe('Contacts features smoke @user-parallel', () => {
             AND NOT EXISTS (SELECT 1 FROM addressbooks ab WHERE ab.mailbox_id = m.id)`);
   });
 
-  test('photo: uploading an image renders the avatar preview', async ({ page, workerUser }) => {
+  test('photo: uploading an image renders the avatar preview', async ({ page, request, workerUser }) => {
     await loginAs(page, workerUser.email, workerUser.password);
     // ContactsApp defaults to the Directory tab; "New contact" lives on the
     // personal Contacts tab (same flag contacts-vcard-import.spec.ts sets).
@@ -119,5 +121,39 @@ test.describe('Contacts features smoke @user-parallel', () => {
     await expect(photo).toBeVisible({ timeout: 15000 });
     await expect(photo).toHaveAttribute('src', new URL(upload.url()).pathname);
     await photo.evaluate((img: HTMLImageElement) => img.decode());
+
+    const editor = page.getByRole('dialog', { name: 'Edit contact' });
+    const draft = editor.getByLabel('Display Name');
+    const save = async () => {
+      const ack = page.waitForResponse((res) => res.url().endsWith('/jmap') &&
+        res.request().method() === 'POST' && (res.request().postData() ?? '').includes('ContactCard/set'));
+      await editor.getByRole('button', { name: 'Save', exact: true }).click();
+      const response = await ack;
+      expect(response.status()).toBe(200);
+      const edit = response.request().postDataJSON().methodCalls.find(([method]: [string]) => method === 'ContactCard/set');
+      expect(edit[1].update[id]).not.toHaveProperty('avatar');
+      const { methodResponses } = await response.json();
+      expect(methodResponses[0][0]).toBe('ContactCard/set');
+      return methodResponses[0][1];
+    };
+    const edit = async (current: string, next: string) => {
+      await page.getByText(current, { exact: true }).click();
+      await page.getByRole('dialog').getByRole('button', { name: 'Edit', exact: true }).click();
+      await draft.fill(next);
+    };
+
+    await edit(name, name + ' edited');
+    expect((await save()).updated.map(String)).toEqual([id]);
+    await expect(editor).toBeHidden();
+    await expect(page.getByRole('img', { name: name + ' edited', exact: true })).toHaveAttribute('src', new URL(upload.url()).pathname);
+
+    // Another client removes this card while the draft is open. HTTP still
+    // succeeds, and only the per-item rejection distinguishes this from a save.
+    await edit(name + ' edited', name + ' pending');
+    await deleteCreatedContact(request);
+    expect((await save()).notUpdated[id].type).toBe('notFound');
+    await expect(editor.getByRole('alert')).toContainText('no longer exists');
+    await expect(draft).toHaveValue(name + ' pending');
+    await editor.getByRole('button', { name: 'Cancel' }).click();
   });
 });

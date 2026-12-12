@@ -857,4 +857,11 @@
 		justify-content: center;
 		border-top: 1px solid var(--border-subtle);
 	}
+
+	@media (forced-colors: active) {
+		.sj-msglist__thread-header:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: -2px;
+		}
+	}
 </style>

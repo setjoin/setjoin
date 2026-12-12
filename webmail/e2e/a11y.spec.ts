@@ -365,6 +365,11 @@ test.describe('Accessibility basics (authenticated overlays) @user', () => {
       await expect(page.getByTestId('compose-screen')).toBeVisible();
       await expect(page.locator('.ProseMirror')).toBeVisible();
       await expectAccessible(page, `compose window (${theme})`);
+      await page.emulateMedia({ forcedColors: 'active' });
+      const compose = page.getByTestId('compose-screen');
+      await expectVisibleFocusOutline(page, compose.locator('.cp-input--select'));
+      await expectVisibleFocusOutline(page, compose.locator('.cp-input--subject'));
+      await expectVisibleFocusOutline(page, compose.locator('.cp-reveal-btn').first());
     });
   }
 });

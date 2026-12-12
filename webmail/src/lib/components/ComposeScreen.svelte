@@ -1787,4 +1787,13 @@
 	.dlp-tip { display: flex; align-items: center; gap: 6px; padding: 6px 10px; margin: 4px 0; background: var(--info-bg); color: var(--info-fg); border-radius: var(--radius-md); font-size: var(--text-sm); }
 	.dlp-tip span { flex: 1; min-width: 0; }
 	.dlp-tip--block { background: var(--danger-bg); color: var(--danger-fg); }
+
+	@media (forced-colors: active) {
+		.cp-input:focus-visible,
+		.cp-input--select:focus-visible,
+		.cp-reveal-btn:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: -2px;
+		}
+	}
 </style>

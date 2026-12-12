@@ -1,3 +1,4 @@
+import { expectVisibleFocusOutline } from '../../a11y-helpers';
 import { test, expect } from '../../fixtures/test';
 import { loginAsUser, psql } from '../../helpers';
 
@@ -71,7 +72,11 @@ test.describe('Quoted-text collapse @user', () => {
     // it expands the group inline into its per-message sub-rows (list-only — this
     // does not itself open a ReadingPane). Opening the newest sub-row is what
     // actually navigates into the thread's ReadingPane (auto-expand + mark seen).
-    await page.getByRole('button', { name: new RegExp(subjectBase) }).click();
+    const thread = page.getByRole('button', { name: new RegExp(subjectBase) });
+    await page.emulateMedia({ forcedColors: 'active' });
+    await expectVisibleFocusOutline(page, thread);
+    await page.emulateMedia({ forcedColors: 'none' });
+    await thread.click();
     const newestRow = page.getByRole('button', { name: /message from Partner B/ });
     await expect(newestRow).toBeVisible({ timeout: 10000 });
 

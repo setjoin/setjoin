@@ -1,3 +1,4 @@
+import { expectVisibleFocusOutline } from './a11y-helpers';
 import { expect,test,type Page } from './fixtures/test';
 import { randomUUID } from 'node:crypto';
 import { apiToken,loginAs,loginAsUser,psql,reloadAfterServiceWorkerControl,setFeature } from './helpers';
@@ -82,6 +83,15 @@ test.describe('Drive ACL visual and interaction matrix @user',()=>{
 			localStorage.setItem('sj-theme','light');
 		});
 		page = await reloadAfterServiceWorkerControl(page);
+		await page.emulateMedia({ forcedColors: 'active' });
+		await page.goto('/drive');
+		await page.getByText(spaceName, { exact: true }).click();
+		const folderRow = page.getByRole('treeitem').filter({ hasText: 'Strategy' });
+		await expect(folderRow).toBeVisible();
+		await expectVisibleFocusOutline(page, folderRow);
+		await expectVisibleFocusOutline(page, folderRow.locator('.chevron'));
+		await expectVisibleFocusOutline(page, folderRow.locator('.tree-label'));
+		await page.emulateMedia({ forcedColors: 'none' });
 		await openAccess(page,spaceName,'Strategy',fileName,'Properties and permissions');
 		const drawer=page.getByRole('dialog',{ name:'Properties and permissions' });
 		await expect(drawer).toBeVisible();

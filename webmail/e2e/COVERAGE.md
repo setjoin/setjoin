@@ -105,6 +105,8 @@ the native-app requirement without device cache controls.
 
 `offline-mail.spec.ts` runs browser-negative checks for absence of native controls.
 Its active sync/draft/drain/relock/conflict journey requires
-`SETJOIN_NATIVE_E2E` and a real native bridge. The aggregate verifier permits
-only that file as an unresolved browser skip; client/mobile release evidence
-must close it.
+`SETJOIN_NATIVE_E2E` and a real native bridge. Client and mobile release
+evidence must cover those native cases. A separate Docker run of
+`bash scripts/dev/e2e-office-managed-install.sh` must cover the managed
+Collabora installer. The browser matrix checks the default-off state and
+accepts only the explicitly listed installer continuation as an external gate.

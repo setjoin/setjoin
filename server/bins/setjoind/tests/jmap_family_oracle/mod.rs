@@ -906,6 +906,35 @@ async fn observe(
     result
 }
 
+// The historic ContactCard/set recording had no working reducer. A reviewed
+// difference alone would also accept a return to serverFail. Require a new
+// commit for each batch and the per-item failure on both attempts.
+async fn contact_set_receipts(owner: &Client) -> Result<i64, BoxError> {
+    Ok(owner.query_one(
+        "SELECT count(*) FROM rust_operation_receipts WHERE family='jmap' AND command='contact_card.set'",
+        &[],
+    ).await?.try_get(0)?)
+}
+
+async fn check_missing_book(
+    owner: &Client,
+    mailbox: i64,
+    body: &str,
+    receipts: i64,
+) -> Result<(), BoxError> {
+    let actual: Value = serde_json::from_str(body)?;
+    let expected = json!([["ContactCard/set", {
+        "accountId": mailbox.to_string(), "oldState": "0", "newState": "0",
+        "created": {},
+        "notCreated": {"k1": {"type": "invalidArguments",
+            "description": "no addressbook specified and no default exists"}}
+    }, "c1"]]);
+    if actual["methodResponses"] != expected || contact_set_receipts(owner).await? != receipts {
+        return Err("missing-book contact creation must commit exactly one rejected batch".into());
+    }
+    Ok(())
+}
+
 async fn observe_on(
     db: &Db,
     owner: &Client,
@@ -941,9 +970,21 @@ async fn observe_on(
         listeners.push((channel, listener));
     }
     let request = render(case.request, fx, &prior, &vars)?;
+    let contact_mark = if !recording && case.name == "contact-card-set-repeat" {
+        Some(contact_set_receipts(owner).await?)
+    } else {
+        None
+    };
     let first = exchange(case.transport, address, &token, &mut socket, &request).await?;
+    if let Some(mark) = contact_mark {
+        check_missing_book(owner, fx.a.mailbox, &first.2, mark + 1).await?;
+    }
     let repeat = if case.repeat {
-        Some(exchange(case.transport, address, &token, &mut socket, &request).await?)
+        let next = exchange(case.transport, address, &token, &mut socket, &request).await?;
+        if let Some(mark) = contact_mark {
+            check_missing_book(owner, fx.a.mailbox, &next.2, mark + 2).await?;
+        }
+        Some(next)
     } else {
         None
     };

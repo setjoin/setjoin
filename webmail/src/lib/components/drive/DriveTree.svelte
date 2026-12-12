@@ -211,4 +211,13 @@
 			flex-shrink: 0;
 		}
 	}
+
+	@media (forced-colors: active) {
+		.tree-row:focus-visible,
+		.chevron:focus-visible,
+		.tree-label:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: -2px;
+		}
+	}
 </style>
