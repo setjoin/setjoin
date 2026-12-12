@@ -55,7 +55,13 @@ if [ "${FAIL_AT:-}" = "$*" ] && [ ! -f "$S/once" ]; then
 fi
 case "$1" in
   stop) rm -f "$S/$name.active";;
-  start|restart) touch "$S/$name.active";;
+  start|restart)
+    touch "$S/$name.active"
+    if [ "$name" = setjoind.service ]; then
+      while IFS= read -r socket; do
+        touch "$S/$socket.active"
+      done < <(sed -n 's/^\(Wants\|Requires\)=\(setjoin[^ ]*\.socket\)$/\2/p' "$FX/units/setjoind.service")
+    fi;;
   enable) if [[ "$*" = *--runtime* ]]; then echo enabled-runtime; else echo enabled; fi > "$S/$name.enabled";;
   disable) rm -f "$S/$name.enabled";;
   daemon-reload) ;;

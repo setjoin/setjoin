@@ -23,20 +23,26 @@ optional=(setjoin-funasr setjoin-asr-bot)
 for unit in "${base[@]}" "${optional[@]}"; do
   : > "$tmp/systemd/$unit.service"
 done
+root="$tmp/install"
+mkdir -p "$root/releases/test/webmail"
+ln -s releases/test "$root/current"
+touch "$root/current/setjoind" "$root/current/mailctl"
+chmod 0755 "$root/current/setjoind" "$root/current/mailctl"
+echo 'webmail' > "$root/current/webmail/index.html"
 cat > "$tmp/systemd/setjoind.service" <<EOF
 [Unit]
 Requires=setjoind.socket
-ConditionPathExists=/opt/setjoin/current/setjoind
+ConditionPathExists=$root/current/setjoind
 [Service]
 Type=notify
-ExecStart=/opt/setjoin/current/setjoind --subsystems=all
+ExecStart=$root/current/setjoind --subsystems=all
 EOF
 for fd in http https imap imaps smtp smtps submission federation; do
   socket="setjoin-$fd.socket"
   if [ "$fd" = http ]; then socket=setjoind.socket; fi
   cat > "$tmp/systemd/$socket" <<EOF
 [Unit]
-ConditionPathExists=/opt/setjoin/current/setjoind
+ConditionPathExists=$root/current/setjoind
 [Socket]
 Service=setjoind.service
 FileDescriptorName=$fd
@@ -50,6 +56,7 @@ run_lifecycle() {
   SETJOINCTL_ALLOW_NON_ROOT=1 \
     SETJOINCTL_TEST_LOG="$log" \
     SYSTEMCTL_BIN="$tmp/bin/systemctl" \
+    INSTALL_DIR="$root" \
     SYSTEMD_DIR="$tmp/systemd" \
     SETJOIN_UNIT_CATALOG="$ROOT/deploy/generated/unit-catalog.sh" \
     UPDATER_EXECUTION_CONFIG="$tmp/etc/execution.json" \
@@ -69,6 +76,36 @@ expected_restart=$'stop setjoin-updater\nrestart setjoin-valkey\nrestart setjoin
   echo "unexpected restart order" >&2; cat "$log" >&2; exit 1;
 }
 
+reject_start() {
+  : > "$log"
+  for op in start restart; do
+    if run_lifecycle "$op" >/dev/null 2>&1; then echo "accepted $op for $1" >&2; exit 1; fi
+    test ! -s "$log"
+  done
+}
+mkdir "$root/.refresh-pending"
+reject_start 'pending refresh'
+run_lifecycle stop
+test -s "$log"
+rmdir "$root/.refresh-pending"
+for bad in setjoin-auth current/setjoin-server; do
+  touch "$root/$bad"
+  reject_start "mixed release $bad"
+  rm "$root/$bad"
+done
+for file in setjoind mailctl webmail/index.html; do
+  mv "$root/current/$file" "$tmp/hold"
+  reject_start "missing $file"
+  mv "$tmp/hold" "$root/current/$file"
+done
+mv "$root/current" "$tmp/hold"
+reject_start 'missing current release'
+mv "$tmp/hold" "$root/current"
+mv "$root" "$tmp/wrong-install"
+root="$tmp/wrong-install"
+reject_start 'unrelated registration'
+mv "$root" "$tmp/install"
+root="$tmp/install"
 for conflict in setjoin-auth.service setjoin-gateway.service setjoin.service setjoin-gateway.socket; do
   : > "$log"
   : > "$tmp/systemd/$conflict"

@@ -227,6 +227,18 @@ check_units() {
     check_setjoind_registration "$1" "$RUNTIME_DIR" || die 'invalid setjoind registration'
 }
 
+# Recreate the file list as well as its checksums, so a missing or added
+# activation marker cannot silently change rollback. The TLS cache journal
+# records a newly created inode separately during publication.
+receipt_manifest() (
+    cd "$1"
+    export LC_ALL=C
+    shopt -s nullglob
+    local entries=(release units/* config/* *.active *.enabled)
+    stat -c '%n %a %u:%g' "${entries[@]}"
+    sha256sum "${entries[@]}"
+)
+
 record_state() {
     local destination="$1" name state rc
     mkdir "$destination/units" "$destination/config"
@@ -259,7 +271,16 @@ record_state() {
     else
         printf 'path=%s\nexists=0\n' "$cache" > "$destination/tls-cache.meta"
     fi
-    (cd "$destination" && sha256sum release units/* config/* > receipt)
+    if [ -f "$destination/setjoind.service.active" ]; then
+        # Starting the service activates every Wanted socket, regardless
+        # of enablement. An incomplete active set cannot be restored.
+        for name in "${SETJOIN_SOCKETS[@]}"; do
+            if [ -f "$destination/units/$name" ] && [ ! -f "$destination/$name.active" ]; then
+                die "cannot restore active setjoind with inactive $name. Start the socket or stop the service before refresh."
+            fi
+        done
+    fi
+    receipt_manifest "$destination" > "$destination/receipt"
 }
 
 stage_refresh() {
@@ -325,7 +346,7 @@ apply_files() {
 # lifecycle restarts keep sockets open. Never disable a service with Also= here.
 close_listeners() {
     local name
-    for name in "${SETJOIN_SOCKETS[@]}"; do
+    for name in "${SETJOIN_SOCKETS[@]:1}" setjoind.socket; do
         [ -f "$SYSTEMD_DIR/$name" ] || continue
         systemctl stop "$name"
         systemctl disable "$name"
@@ -337,7 +358,7 @@ validate_receipt() {
     local receipt="$1"
     [ -d "$receipt" ] && [ ! -L "$receipt" ] && [ -f "$receipt/receipt" ] || die 'no complete refresh receipt'
     [ "$(cat "$receipt/release")" = "$(readlink -f "$RUNTIME_DIR")" ] || die 'refresh receipt belongs to another release'
-    (cd "$receipt" && sha256sum -c --quiet receipt)
+    receipt_manifest "$receipt" | cmp -s - "$receipt/receipt" || die 'invalid refresh receipt contents or activation state'
     check_units "$receipt/units"
 }
 

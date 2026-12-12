@@ -281,7 +281,7 @@ ensure_db_credentials_namespace() {
   restore_db_credentials_namespace "$@"
 }
 
-# migrate_privileged_dsn_split CONFIG_ENV CRED_DIR CRED_FILE RERENDER_FN
+# migrate_privileged_dsn_split CONFIG_ENV CRED_DIR CRED_FILE RERENDER_FN RUNTIME_GROUP
 #   One-way, exactly-once migration of the privileged DB tiers out of a
 #   pre-split config.env (DEPLOY-004 WP-1.5):
 #     - credential file exists AND keys still in config.env → partial state:
@@ -314,8 +314,9 @@ migrate_privileged_dsn_split() {
     return 1
   fi
   [ "$have_cfg" = "1" ] || return 0
-  mkdir -p "$cred_dir"
-  chmod 0750 "$cred_dir"
+  mkdir -p "$cred_dir" || return 1
+  chgrp "$5" "$cred_dir" || return 1
+  chmod 0750 "$cred_dir" || return 1
   backup="$cred_dir/config.env.pre-dsn-split.$(date -u +%Y%m%dT%H%M%SZ)"
   ( umask 077; cat "$config_env" > "$backup" )
   chmod 0600 "$backup"
@@ -334,9 +335,11 @@ migrate_privileged_dsn_split() {
   grep -vE '^DB_WORKER_DSN=|^DB_OWNER_DSN=|^DB_DIRECT_OWNER_DSN=' "$config_env" > "$stripped" || true
   cat "$stripped" > "$config_env"
   rm -f "$stripped"
-  # Re-render the units so consumers address the new file immediately (the
-  # systemd step re-renders again with the final prompt state).
-  "$rerender"
+  # A fresh preseed has no installed consumers. Publishing a service
+  # before first adoption would make an interrupted install unrepeatable.
+  if [ -L "$INSTALL_DIR/current" ]; then
+    "$rerender" migration || return 1
+  fi
   if command -v info >/dev/null 2>&1; then
     info "Migrated privileged DB tiers to $cred_file (0600); config.env backed up to $backup."
   fi
@@ -345,13 +348,22 @@ migrate_privileged_dsn_split() {
 
 # render_runtime_units — render every enabled unit from its template through
 # the compiled catalog's typed renderer (arch review #A11 seam). Called by the
-# systemd step on every install AND by migrate_privileged_dsn_split right after
+# systemd step on every install and by an existing release's migration after
 # it strips config.env, so a migrated install never keeps unit files that point
 # consumers at config.env alone. MEET_CAPTIONS_ENABLED may be unset at
 # migration time (the prompts have not run yet) — it defaults to false there;
 # the systemd step always re-renders with the final value.
 render_runtime_units() {
-  local unit feature template destination renderer
+  local unit feature template destination renderer directory
+  if [ "${1:-}" = migration ]; then
+    directory="${SETJOIN_UNIT_DESTINATION[setjoind]}"
+    if [ -f "$directory" ]; then
+      # Migration precedes prompting. Compare against the existing binding
+      # before it can be overwritten by an early render.
+      local GATEWAY_LISTEN="${GATEWAY_LISTEN:-$(config_env_value "$CONFIG_ENV" GATEWAY_LISTEN)}"
+      check_reinstall_listeners "${directory%/*}" "$CONFIG_ENV" "$ROOT/deploy/setjoind.service.template" || return 1
+    fi
+  fi
   for unit in "${SETJOIN_ALL_UNITS[@]}"; do
     feature="${SETJOIN_UNIT_FEATURE[$unit]}"
     if [ "$feature" = "meet" ] && [ "${MEET_ENABLED:-false}" != true ]; then
@@ -414,7 +426,7 @@ prepare_credential_migration() {
     chown "$root_owner:$root_group" "$ancestor" || return 1
     chmod 0755 "$ancestor" || return 1
   fi
-  migrate_privileged_dsn_split "$config_env" "$cred_dir" "$cred_file" "$rerender" || return 1
+  migrate_privileged_dsn_split "$config_env" "$cred_dir" "$cred_file" "$rerender" "$runtime_group" || return 1
 }
 
 # get_env_from FILE KEY — read a value from an arbitrary env file (empty if
@@ -482,6 +494,7 @@ SMTP_ENV="$CONFIG_DIR/smtp.env"
 if [ "$MEET_ENABLED" = true ]; then
   CONTAINER_BIN="$(detect_container_runtime)"
 fi
+getent group setjoin >/dev/null 2>&1 || groupadd -r setjoin
 if ! prepare_credential_migration "$CONFIG_DIR" "$DB_CRED_DIR" "$DB_CRED_FILE" "$CONFIG_ENV" render_runtime_units root root setjoin; then
   die "privileged-credential entry posture/migration failed — refusing to continue (reason above). Restore the real $DB_CRED_DIR (see the .old repair convention printed above) or apply the printed split repair, then re-run."
 fi
@@ -759,8 +772,7 @@ gen_or_keep S3_ACCESS_KEY     "openssl rand -hex 16"
 gen_or_keep S3_SECRET_KEY     "openssl rand -hex 24"
 mkdir -p "$CONFIG_DIR"
 if [ ! -f "$BACKUP_SIGNING_KEY_FILE" ]; then
-  umask 077
-  openssl rand -hex 32 > "$BACKUP_SIGNING_KEY_FILE"
+  ( umask 077; openssl rand -hex 32 > "$BACKUP_SIGNING_KEY_FILE" )
   info "backup signing key: generated"
 else
   info "backup signing key: kept existing"
@@ -779,7 +791,7 @@ if [ -L "$DB_CRED_DIR" ] || [ -L "$DB_CRED_FILE" ]; then
 fi
 [ -n "${RUNTIME_WORKER_DSN:-}" ] || die "RUNTIME_WORKER_DSN missing — refusing to render the privileged DB credential file."
 ( umask 077
-  mkdir -p "$DB_CRED_DIR"
+  install -d -o root -g setjoin -m 0750 "$DB_CRED_DIR"
   cat > "$DB_CRED_FILE" <<ENV
 # setjoin privileged DB credential tier — generated $(date -u +%Y-%m-%dT%H:%M:%SZ) by deploy/scripts/install.sh.
 # Mode 0600 root:root below the root-owned $DB_CRED_DIR — NEVER merged back
@@ -1297,7 +1309,6 @@ chmod 0600 "$UPDATER_OWNER_DSN_FILE" "$UPDATER_EXECUTION_CONFIG" \
 # Create the runtime identity before the first file is assigned to its group.
 # Keep the group explicit: relying on distro-specific user-private-group
 # defaults made clean Ubuntu installs fail at the chown below.
-getent group setjoin >/dev/null 2>&1 || groupadd -r setjoin
 id -u setjoin >/dev/null 2>&1 || useradd -r -g setjoin -s /bin/false -d "$INSTALL_DIR" setjoin
 CONTINUITY_SIGNING_KEY_FILE="${CONTINUITY_SIGNING_KEY_FILE:-$CONFIG_DIR/continuity-signing-key.pem}"
 if [ ! -e "$CONTINUITY_SIGNING_KEY_FILE" ]; then
@@ -1320,7 +1331,10 @@ info "Database ready."
 
 # ── 6. Write config.env + install binaries/webmail ───────────────────────────
 say "Config + install"
-mkdir -p "$INSTALL_DIR" "$DATA_DIR/backups" "$DATA_DIR/updates" \
+# Meet may be disabled. The service must traverse this root even when no
+# sidecar staged a binary here and the caller has a private umask.
+install -d -o root -g root -m 0755 "$INSTALL_DIR"
+mkdir -p "$DATA_DIR/backups" "$DATA_DIR/updates" \
   "$UPDATER_DATA_DIR/journal" "$UPDATER_DATA_DIR/releases" "$OFFICE_APP_STATE_DIR" /usr/libexec
 
 install_rust_updater() {
@@ -1445,6 +1459,12 @@ GATEWAY_HTTPS_LISTEN="${GATEWAY_HTTPS_LISTEN:-$LISTEN_ADDR}"
 _TLS_PRESERVED=$(tls_front_preserve_settings "$CONFIG_ENV") || die "invalid managed TLS setting"
 _INSTALL_UMASK="$(umask)"
 umask 077
+# Render the complete candidate privately. Even a same-release reinstall
+# must not publish a socket shape different from the open descriptors.
+(
+target="$CONFIG_ENV"
+CONFIG_ENV=$(mktemp "$CONFIG_DIR/.install-env.XXXXXXXX")
+trap 'rm -f -- "$CONFIG_ENV"' EXIT
 cat > "$CONFIG_ENV" <<ENV
 # setjoin single-node config — generated $(date -u +%Y-%m-%dT%H:%M:%SZ)
 # Managed by deploy/scripts/install.sh. Secrets are persisted here (mode 0600);
@@ -1513,10 +1533,16 @@ ENV
 chmod 600 "$CONFIG_ENV"
 
 printf '%s\n' "$_TLS_PRESERVED" >> "$CONFIG_ENV"
-unset _TLS_PRESERVED
 configure_tls_front "$CONFIG_ENV" || die "failed to transfer native TLS ownership"
-render_setjoind_auth_env "$SETJOIND_AUTH_ENV" "$CONFIG_ENV" "$DB_CRED_FILE" || die "private settings projection failed"
 configure_smtp_front "$CONFIG_ENV" || die "failed to transfer native SMTP ownership"
+if [ -L "$INSTALL_DIR/current" ]; then
+  check_reinstall_listeners /etc/systemd/system "$CONFIG_ENV" "$ROOT/deploy/setjoind.service.template" || die "listener refresh required"
+fi
+mv -T "$CONFIG_ENV" "$target"
+trap - EXIT
+)
+unset _TLS_PRESERVED
+render_setjoind_auth_env "$SETJOIND_AUTH_ENV" "$CONFIG_ENV" "$DB_CRED_FILE" || die "private settings projection failed"
 render_tls_front_env "$TLS_ENV" "$CONFIG_ENV" || die "failed to render TLS settings"
 chown root:setjoin "$TLS_ENV"
 _tls_cache=$(tls_import_cache_dir "$CONFIG_ENV")
@@ -1576,7 +1602,7 @@ fi
 
 # Secret/config outputs above are explicitly mode-pinned. Restore the caller's
 # umask before creating the immutable runtime namespace: the unprivileged
-# gateway and auth services must be able to traverse its root-owned releases
+# unified service must be able to traverse its root-owned releases
 # directory while remaining unable to mutate it.
 umask "$_INSTALL_UMASK"
 
@@ -1588,7 +1614,7 @@ umask "$_INSTALL_UMASK"
 # the legacy flat cohort (used as adoption input), sidecar binaries, webmail,
 # and mutable data belong to the runtime account. The install namespace is
 # root-owned because the capability-empty updater must atomically replace its
-# fixed current/previous symlinks while the gateway must never be able to do so.
+# fixed current/previous symlinks while setjoind must never be able to do so.
 chown root:root "$INSTALL_DIR"
 chown setjoin:setjoin "$DATA_DIR"
 chown -R setjoin:setjoin "$DATA_DIR"
@@ -1704,7 +1730,7 @@ if command -v systemctl >/dev/null 2>&1; then
     if [ -f "/etc/systemd/system/$_service.service" ]; then systemctl enable "$_service"; fi
   done
   systemctl enable "${SETJOIN_DEFAULT_ENABLE[@]}"
-  /usr/local/sbin/setjoinctl restart
+  INSTALL_DIR="$INSTALL_DIR" /usr/local/sbin/setjoinctl restart
 if [ "$MEET_ENABLED" = true ]; then
   # A mis-keyed/dead SFU must fail the INSTALL, not the first meeting (spike
   # §6.8) — checked before the gateway's own health check further down.

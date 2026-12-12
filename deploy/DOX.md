@@ -16,6 +16,15 @@ The service uses `Type=notify`, no capabilities, a private runtime directory
 for the control socket and persistent search state. `TimeoutStopSec=40` leaves
 room for the concurrent 30-second drain.
 
+On fresh installs and reruns the installer pins the installation root to
+`root:root` mode `0755`. The service account must be able to traverse it even
+when Meet is off. Backup signing keys stay private at mode `0600`, and their
+creation leaves the caller's umask unchanged. Migrating a fresh preseed
+creates the credential directory with its final group and mode. The installer
+publishes units only after the first release exists. A same-release reinstall
+checks the proposed socket files against the installed listeners before
+publishing the candidate environment. Use a staged refresh for changes.
+
 `setjoind.socket` is the required HTTP listener. `GATEWAY_LISTEN` defaults to
 `127.0.0.1:8090` and must name an explicit loopback address and port. PID 1 passes
 FD `http`. Public HTTP and auth share this listener. Optional sockets target
@@ -98,7 +107,9 @@ whole config directory: operator-managed sidecar credentials can require a
 different narrow group and otherwise fail only after the sidecar restarts.
 
 The installer installs `scripts/setjoin-lifecycle.sh` as
-`/usr/local/sbin/setjoinctl`. Start dependencies before the server and the
+`/usr/local/sbin/setjoinctl`. Start and restart require matching units, a complete
+current release and no pending refresh. Stop remains available during
+recovery. Start dependencies before the server and the
 updater last. Restart stops the updater, restarts installed dependencies
 and the server while retaining systemd sockets, then starts the updater.
 Stop and uninstall close the optional sockets and HTTP socket before stopping
@@ -154,12 +165,15 @@ foreign journals. Managed adoption requires trusted roots, signed bytes and
 matching installed evidence. First adoption records a complete self-hashed
 generation. See the [updater contract](../server/bins/updater/DOX.md#installer-handover-and-release-inputs-359).
 
-After changing configuration, run `deploy/scripts/upgrade.sh refresh-setjoind-env`.
+After changing configuration, run `./deploy/scripts/upgrade.sh refresh-setjoind-env`
+from the matching extracted release.
 The command holds the install and executor locks, verifies current layout,
 updater state and schema preflight, and renders the complete generation
 privately. Before changing sockets or projections it records a checksummed
 receipt in `.refresh-pending` with the resolved release, files, ownership,
-modes and socket activation state. File publication uses same-directory
+modes and socket activation state. Refuse an active service with inactive
+configured sockets because starting it would pull those listeners back in.
+Close optional listeners before HTTP. File publication uses same-directory
 temporary files. Reload and start the selected listeners and verify HTTP
 health, `/ready`, a nonempty `/.well-known/jwks.json` and native TLS when
 configured. Successful refresh retains `.refresh-previous`. On failure the
@@ -176,7 +190,9 @@ The installed SMTP pipeline uses `setjoin-smtp.socket` (FD `smtp`, default 25),
 `setjoin-submission.socket` (FD `submission`, default 587). Explicit empty
 addresses disable individual listeners. `render_smtp_env` projects mail,
 threat, TLS and storage settings plus versioned link-protection keys derived
-at render time. Keep the JWT master out of `smtp.env`. Refresh snapshots
+at render time. Keep the JWT master and prior secret in the private
+`setjoind-auth.env` projection. Preserve the same link token version there
+and in the derived SMTP settings across refresh and reinstall. Refresh snapshots
 the named sockets and removes disabled listener files.
 
 ## Native IMAP deployment (#202)

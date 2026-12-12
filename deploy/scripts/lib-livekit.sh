@@ -948,6 +948,7 @@ render_setjoind_auth_env() {
   (
     python3 "$_LIB_LIVEKIT_DIR/yaml-config.py" env-copy "$config" \
       JWT_SECRET JWT_ISSUER JWT_EXPIRY JWT_REFRESH_EXPIRY JWT_SIGNING_ALG \
+      JWT_LINK_PROTECT_TOKEN_VERSION JWT_LINK_PROTECT_TOKEN_PREVIOUS_SECRET \
       JWT_MAIL_ATTACHMENT_SECRET JWT_MAIL_ATTACHMENT_PREVIOUS_SECRET METRICS_TOKEN \
       DRIVE_NATIVE_TOKEN_SECRET INTERNAL_API_KEY SM2_PRIVATE_KEY_FILE SM2_PUBLIC_KEY_FILE \
       SAML_ENABLED SAML_CERT_FILE SAML_KEY_FILE SSO_ALLOW_SUPER_ADMIN_MAPPING JIT_ENABLED \
@@ -982,6 +983,23 @@ _render_setjoind_socket() {
     return 1
   fi
 }
+
+# Ordinary lifecycle restart retains PID 1's listeners. A changed binding
+# or descriptor set requires a refresh with a rollback receipt.
+check_reinstall_listeners() (
+  local units="$1" CONFIG_ENV="$2" template="$3" tmp name
+  tmp=$(mktemp -d) || return 1
+  trap 'rm -rf -- "$tmp"' EXIT
+  render_setjoind_unit "$template" "$tmp/setjoind.service" || return 1
+  for name in "${SETJOIN_SOCKETS[@]}"; do
+    if [ -e "$units/$name" ] || [ -e "$tmp/$name" ]; then
+      cmp -s "$units/$name" "$tmp/$name" || {
+        echo "listener $name changed. Use deploy/scripts/upgrade.sh refresh-setjoind-env before reinstalling." >&2
+        return 1
+      }
+    fi
+  done
+)
 
 render_setjoind_unit() {
   local template="$1" outfile="$2"
@@ -1698,7 +1716,7 @@ _is_empty_preserved_key() {
 # honoring explicit environment assignments without evaluating any value.
 tls_front_preserve_settings() {
   local config="$1" key value rc=0 line="" ordered="" extra_key="" seen=0 existing=""
-  local keys=(SETJOIN_CONFIG INTERNAL_DOMAINS SMTP_FRONT_ENABLED SMTP_INBOUND_ADDR SMTP_INBOUND_TLS_ADDR SMTP_SUBMISSION_ADDR SMTP_INBOUND_TLS_ENFORCE SMTP_INBOUND_MAX_CONNS SMTP_SUBMISSION_MAX_CONNS SMTP_PER_USER_MAX_CONNS SMTP_TLS_CERT_FILE SMTP_TLS_KEY_FILE IMAP_ADDR IMAP_TLS_ADDR IMAP_MAX_CONNS IMAP_PER_USER_MAX_CONNS IMAP_TLS_CERT_FILE IMAP_TLS_KEY_FILE TLS_AUTOCERT_CACHE_DIR TLS_EDGE_PROXY GATEWAY_HTTPS_LISTEN WORM_MODE WORM__MODE WORM_RETENTION_DAYS WORM_LEGAL_HOLD_ENABLED)
+  local keys=(SETJOIN_CONFIG INTERNAL_DOMAINS JWT_LINK_PROTECT_TOKEN_VERSION JWT_LINK_PROTECT_TOKEN_PREVIOUS_SECRET SMTP_FRONT_ENABLED SMTP_INBOUND_ADDR SMTP_INBOUND_TLS_ADDR SMTP_SUBMISSION_ADDR SMTP_INBOUND_TLS_ENFORCE SMTP_INBOUND_MAX_CONNS SMTP_SUBMISSION_MAX_CONNS SMTP_PER_USER_MAX_CONNS SMTP_TLS_CERT_FILE SMTP_TLS_KEY_FILE IMAP_ADDR IMAP_TLS_ADDR IMAP_MAX_CONNS IMAP_PER_USER_MAX_CONNS IMAP_TLS_CERT_FILE IMAP_TLS_KEY_FILE TLS_AUTOCERT_CACHE_DIR TLS_EDGE_PROXY GATEWAY_HTTPS_LISTEN WORM_MODE WORM__MODE WORM_RETENTION_DAYS WORM_LEGAL_HOLD_ENABLED)
   if [ -f "$config" ]; then
     ordered=$(python3 "$_LIB_LIVEKIT_DIR/yaml-config.py" env-order --ci-keys WORM_MODE,WORM__MODE,WORM_RETENTION_DAYS "$config" "${keys[@]}") || return 1
     while IFS= read -r key; do
