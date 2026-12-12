@@ -1965,6 +1965,11 @@ const zh: Record<string, string> = {
   "admin.system.ha_err_key": "请输入 SSH 私钥或密钥路径。",
   "admin.system.ha_submit": "开始部署",
   "admin.system.ha_deploy_failed": "启动高可用部署失败",
+  "admin.system.network.title": "网络设置",
+  "admin.system.network.listen": "监听地址",
+  "admin.system.network.http_mode": "HTTP 端口模式",
+  "admin.system.network.hint": "此处只读显示已保存的设置或服务器默认值。实际监听配置可能不同。如需修改网络设置，请更新服务器配置。",
+  "admin.system.network.failed": "无法加载网络设置。",
 
   // admin.updates.server
   "admin.updates.server.title": "服务器更新",
@@ -2138,6 +2143,7 @@ const zh: Record<string, string> = {
   "settings.migration.running.title": "迁移进行中",
   "settings.migration.complete.title": "迁移完成",
   "settings.migration.m365.checking": "正在检查配置…",
+  "settings.migration.m365.contact_admin": "请联系管理员启动 Microsoft 365 迁移。",
   "settings.migration.m365.configured":
     "您的管理员已配置 Microsoft 365 迁移。请联系他们开始迁移。",
   "settings.migration.m365.not_configured":

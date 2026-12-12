@@ -1,4 +1,4 @@
-import { Page, type APIRequestContext } from '@playwright/test';
+import type { Page, APIRequestContext } from './fixtures/test';
 import { execFileSync } from 'node:child_process';
 
 const BASE = process.env.E2E_SERVER ?? 'http://localhost:8080';

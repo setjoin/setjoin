@@ -3136,7 +3136,12 @@ export async function adminMAMUnsetPerDevicePolicy(
 
 export async function adminMAMListPolicies(): Promise<MAMPolicyListResponse> {
   const res = await adminFetch("/admin/mam/policies");
-  return (await res.json()) as MAMPolicyListResponse;
+  // The two SQL aggregates independently return null for an empty layer.
+  const { global, groups } = (await res.json()) as {
+    global: MAMPolicyItem[] | null;
+    groups: MAMGroupPolicyItem[] | null;
+  };
+  return { global: global ?? [], groups: groups ?? [] };
 }
 
 export async function adminMAMSetGlobalPolicy(

@@ -6,6 +6,7 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import { logger } from '$lib/logger';
 	import { getGlobalSourceConfig, type GlobalIMAPConfig, type GlobalEWSConfig } from '$lib/admin/client';
+	import { adminConsoles } from '$lib/stores/auth';
 	import { parseError } from '$lib/errors';
 	import { httpRequest, typedFetch } from '$lib/http';
 	import { t } from '$lib/i18n';
@@ -32,18 +33,25 @@
 	let ewsPass = $state('');
 
 	// M365 status
-	let m365Configured = $state<boolean | null>(null);
+	let m365Configured = $state<boolean | null | 'unavailable'>(null);
 
-	// Load global defaults when source type changes
+	// The optional global defaults belong to the Mail admin console.
 	$effect(() => {
 		const type = sourceType;
-		loadGlobalDefaults(type);
+		if (!$adminConsoles.includes('mail')) {
+			m365Configured = 'unavailable';
+			return;
+		}
+		let current = true;
+		void loadGlobalDefaults(type, () => current);
+		return () => { current = false; };
 	});
 
-	async function loadGlobalDefaults(type: string) {
+	async function loadGlobalDefaults(type: string, current: () => boolean) {
 		m365Configured = null;
 		try {
 			const config = await getGlobalSourceConfig(type);
+			if (!current()) return;
 			if (!config) {
 				if (type === 'm365') m365Configured = false;
 				return;
@@ -62,7 +70,7 @@
 				m365Configured = true;
 			}
 		} catch {
-			// Admin config is optional; silently ignore
+			if (current() && type === 'm365') m365Configured = 'unavailable';
 		}
 	}
 
@@ -293,7 +301,9 @@
 
 			{#if sourceType === 'm365'}
 				<div class="m365-notice">
-					{#if m365Configured === null}
+					{#if m365Configured === 'unavailable'}
+						<p>{t('settings.migration.m365.contact_admin')}</p>
+					{:else if m365Configured === null}
 						<p>{t('settings.migration.m365.checking')}</p>
 					{:else if m365Configured}
 						<p>{t('settings.migration.m365.configured')}</p>

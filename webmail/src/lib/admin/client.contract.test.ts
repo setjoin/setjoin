@@ -166,6 +166,15 @@ describe('admin REST helper endpoint contracts', () => {
 		if (url.startsWith('/api/admin')) expect(options.cache).toBe('no-store');
 	});
 
+	it('normalizes each empty MAM policy layer without losing policies in the other layer', async () => {
+		const policy = { id: 2, policy_key: 'clipboard', policy_value: 'deny', updated_at: '2026-12-01T00:00:00Z' };
+		const group = { ...policy, group_type: 'department', group_id: 8 };
+		fetchMock.mockResolvedValueOnce(Response.json({ global: null, groups: [group] }));
+		await expect(admin.adminMAMListPolicies()).resolves.toEqual({ global: [], groups: [group] });
+		fetchMock.mockResolvedValueOnce(Response.json({ global: [policy], groups: null }));
+		await expect(admin.adminMAMListPolicies()).resolves.toEqual({ global: [policy], groups: [] });
+	});
+
 	it('adminGetTLSPolicy and adminPutTLSPolicy preserve pqc_enabled and omitted pqc_enabled via edge client', async () => {
 		fetchMock.mockResolvedValueOnce({
 			ok: true,

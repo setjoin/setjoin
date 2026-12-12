@@ -74,13 +74,15 @@
 
 	// Route guard — redirect unauthenticated users, users with zero consoles,
 	// and users navigating to a console they cannot see (S6 layer 1 UX).
+	const selfService = $derived(page.url.pathname === '/admin/my-roles');
+	const canRenderRoute = $derived(selfService || allowedPath(page.url.pathname, $adminConsoles));
 	$effect(() => {
 		if ($authInitializing) return;
 		if (!$authenticated) { goto('/'); return; }
 		// My-roles is self-service (requireAuth only): reachable by any authenticated
 		// user — a dormant-eligible admin with zero live consoles, and the cold-start
 		// case where is_admin isn't true yet. Never bounce it.
-		if (page.url.pathname === '/admin/my-roles') return;
+		if (selfService) return;
 		// Wait for capabilities to resolve before deciding on zero-console redirects:
 		// checkAuth fires loadSessionStore fire-and-forget, so $adminConsoles is briefly
 		// [] right after auth init even for a full admin — without this gate a fresh
@@ -95,7 +97,7 @@
 			goto('/apps');
 			return;
 		}
-		if (!allowedPath(page.url.pathname, $adminConsoles)) {
+		if (!canRenderRoute) {
 			goto(firstConsolePath($adminConsoles));
 		}
 	});
@@ -144,7 +146,7 @@
 		<Spinner size={28} />
 		<p>{t('common.loading')}</p>
 	</div>
-{:else if $adminConsoles.length > 0}
+{:else if $authenticated && $adminConsoles.length > 0 && canRenderRoute}
 	<div class="admin-layout">
 		<!-- ── Mobile hamburger ── -->
 		<button

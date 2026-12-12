@@ -52,10 +52,26 @@ test.describe('limited administrator', () => {
 		const response = await page.request.get('/api/admin/users/1/sign-ins');
 		expect(response.status()).toBe(403);
 
+		// The route guard must redirect before a forbidden console can mount.
+		const restrictedRequests: string[] = [];
+		const restricted = new Set([
+			'/api/admin/users/1/sign-ins',
+			'/api/admin/users/1/sessions',
+			'/api/admin/audit/policy',
+			'/api/admin/auth/methods',
+			'/api/admin/branding',
+		]);
+		page.on('request', (request) => {
+			const path = new URL(request.url()).pathname;
+			if (restricted.has(path)) restrictedRequests.push(path);
+		});
 		await page.goto('/admin/identity?user=1');
 		await expect(page).toHaveURL(/\/admin\/system$/);
 		await expect(page.getByRole('heading', { name: 'System', exact: true })).toBeVisible();
+		await expect(page.getByLabel('Listen address')).toHaveValue(':80');
+		await expect(page.getByRole('heading', { name: 'Branding', exact: true })).toHaveCount(0);
 		await expect(page.getByTestId('admin-signin-activity')).toHaveCount(0);
+		expect(restrictedRequests).toEqual([]);
 	});
 });
 });

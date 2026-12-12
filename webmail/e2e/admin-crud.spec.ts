@@ -5,7 +5,7 @@ import { loginAs, loginAsAdmin } from './helpers';
  * Admin provisioning journey (W3): create a domain → create a user in it →
  * that user can log in and reach /apps. This is the REFERENCE implementation
  * of the e2e contract documented in e2e/AGENTS.md (tag routing, network-ack,
- * dedicated fixtures, psql cleanup).
+ * dedicated fixtures, strict product API cleanup).
  *
  * Includes the sad path that motivated the in-dialog error fix: a server-side
  * create rejection (password policy) must render INSIDE the dialog with
@@ -42,7 +42,7 @@ test.describe('Admin provisioning journey @admin', () => {
     createdDomainId = 0;
   });
 
-  test('create domain → create user (sad path in-dialog) → new user reaches /apps', async ({ page }) => {
+  test('create domain → create user (sad path in-dialog) → new user reaches /apps', async ({ page, allowExpectedErrors }) => {
     await loginAsAdmin(page);
 
     // ── Domain ──
@@ -64,7 +64,15 @@ test.describe('Admin provisioning journey @admin', () => {
     const dialog = page.getByRole('dialog');
     await dialog.getByLabel('Email').fill(USER_EMAIL);
     await dialog.getByLabel('Password').fill('weakpassword1'); // ≥8 chars: passes client, fails server policy
+    allowExpectedErrors({
+      reason: 'The deliberately weak password must be rejected by the user creation endpoint.',
+      http: { method: 'POST', status: 400, url: /\/api\/admin\/users$/ },
+    });
+    const rejected = page.waitForResponse(
+      (r) => new URL(r.url()).pathname === '/api/admin/users' && r.request().method() === 'POST',
+    );
     await dialog.getByRole('button', { name: 'Create', exact: true }).click();
+    expect((await rejected).status()).toBe(400);
     const inDialogAlert = dialog.getByRole('alert');
     await expect(inDialogAlert).toBeVisible({ timeout: 10000 });
     await expect(inDialogAlert).toContainText(/uppercase/i);
@@ -72,11 +80,14 @@ test.describe('Admin provisioning journey @admin', () => {
     // ── Happy path: fix the password in the SAME dialog and create. ──
     await dialog.getByLabel('Password').fill(USER_PASSWORD);
     const userAck = page.waitForResponse(
-      (r) => r.url().includes('/api/admin/users') && r.request().method() === 'POST' && r.status() < 300,
+      (r) => new URL(r.url()).pathname === '/api/admin/users' && r.request().method() === 'POST',
       { timeout: 10000 },
     );
     await dialog.getByRole('button', { name: 'Create', exact: true }).click();
-    createdUserId = ((await (await userAck).json()) as { id: number }).id;
+    const created = await userAck;
+    expect(created.status()).toBe(201);
+    createdUserId = ((await created.json()) as { id: number }).id;
+    expect(createdUserId).toBeGreaterThan(0);
 
     // ── The filter box is wired to the server-side ?q= filter (debounced
     // re-fetch), so the fresh user must be findable regardless of pagination. ──

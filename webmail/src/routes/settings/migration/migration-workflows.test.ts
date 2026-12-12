@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { renderAsUser, resetStores } from '$lib/test-utils';
 
 const admin = vi.hoisted(() => ({ globalConfig: vi.fn() }));
 vi.mock('$lib/admin/client', () => ({ getGlobalSourceConfig: admin.globalConfig }));
@@ -12,6 +13,7 @@ function response(body: unknown, ok = true, text = '') {
 describe('migration settings workflows', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
+		resetStores();
 		admin.globalConfig.mockImplementation(async (type: string) => type === 'imap'
 			? { host: 'imap.default.test', port: 993, tls_mode: 'starttls' }
 			: null);
@@ -19,7 +21,7 @@ describe('migration settings workflows', () => {
 		vi.stubGlobal('clearInterval', vi.fn());
 		vi.stubGlobal('setInterval', vi.fn(() => 17));
 	});
-	afterEach(() => vi.unstubAllGlobals());
+	afterEach(() => { resetStores(); vi.unstubAllGlobals(); });
 
 	it('tests IMAP, uploads optional data, and starts with exact connection settings', async () => {
 		vi.mocked(fetch).mockImplementation(async (input, init) => {
@@ -29,8 +31,8 @@ describe('migration settings workflows', () => {
 			if (url === '/auth/me/migration' && init?.method === 'POST') return response({ id: 42 });
 			return response({ status: 'none' });
 		});
-		render(Page);
-		await fireEvent.input(screen.getByLabelText('IMAP server'), { target: { value: 'imap.default.test' } });
+		await renderAsUser(Page, {}, { isAdmin: true });
+		await vi.waitFor(() => expect(screen.getByLabelText('IMAP server')).toHaveValue('imap.default.test'));
 		await fireEvent.input(screen.getByLabelText('Username / Email'), { target: { value: 'alice@old.test' } });
 		await fireEvent.input(screen.getByLabelText('Password'), { target: { value: 'secret' } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Test connection' }));
@@ -90,12 +92,12 @@ describe('migration settings workflows', () => {
 
 	it('renders both Microsoft 365 configuration outcomes', async () => {
 		admin.globalConfig.mockImplementation(async (type: string) => type === 'm365' ? null : null);
-		const { unmount } = render(Page);
+		const { unmount } = await renderAsUser(Page, {}, { isAdmin: true });
 		await fireEvent.click(screen.getByRole('button', { name: 'Microsoft 365' }));
 		expect(await screen.findByText(/has not been configured yet/i)).toBeInTheDocument();
 		unmount();
 		admin.globalConfig.mockImplementation(async (type: string) => type === 'm365' ? { configured: true } : null);
-		render(Page);
+		await renderAsUser(Page, {}, { isAdmin: true });
 		await fireEvent.click(screen.getByRole('button', { name: 'Microsoft 365' }));
 		expect(await screen.findByText(/administrator has configured Microsoft 365/i)).toBeInTheDocument();
 	});
