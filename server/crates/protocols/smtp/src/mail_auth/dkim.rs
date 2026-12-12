@@ -1,14 +1,12 @@
 //! DKIM verification by `mail-auth` (RFC 6376/8463) over keys fetched through
-//! [`Dns`]. Owner-approved security fix 2026-11-05 (#492, #493): frozen Go
-//! ignored `x=` expiry, hashed the Ed25519 input wrongly, rebuilt the signature
-//! header with a fixed layout and treated `l=0` differently from signing. All
-//! parsing, canonicalization, hashing and signature checks are `mail-auth`'s
-//! (ring backend); nothing cryptographic is implemented here.
+//! [`Dns`]. Reject RSA-SHA1 before key lookup, verify all other signatures
+//! under the strict body-length policy and expose only authenticated domains.
 use super::bridge::{authenticator, TxtCache};
 use super::Dns;
 use mail_auth::{
-    common::verify::VerifySignature, dkim::Canonicalization, AuthenticatedMessage, DkimResult,
-    Error, Parameters,
+    common::{crypto::Algorithm, verify::VerifySignature},
+    dkim::Canonicalization,
+    AuthenticatedMessage, DkimResult, Error, Parameters,
 };
 
 #[derive(Debug, Clone)]
@@ -61,17 +59,15 @@ pub async fn verify(dns: &dyn Dns, raw: &[u8]) -> DkimVerification {
     if message.dkim_headers.is_empty() {
         return DkimVerification::default();
     }
-    if crate::mutants::on("dkim-ignore-expiry") {
-        // Frozen Go never looked at x=.
-        for header in &mut message.dkim_headers {
-            if let Ok(signature) = &mut header.header {
-                signature.x = 0;
-            }
-        }
-    }
     let cache = TxtCache::default();
-    for header in &message.dkim_headers {
+    for header in &mut message.dkim_headers {
         if let Ok(signature) = &header.header {
+            // RFC 8301 §3.1 forbids RSA-SHA1, even if the signature verifies.
+            // Reject only this signature so another one can still authenticate.
+            if signature.a == Algorithm::RsaSha1 {
+                header.header = Err(Error::UnsupportedAlgorithm);
+                continue;
+            }
             cache.fetch_key(dns, &signature.domain_key()).await;
         }
     }

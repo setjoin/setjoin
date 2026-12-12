@@ -2,8 +2,7 @@
 //!
 //! The shared interceptor lives in `setjoin-threat` (#420). Its protocol seam
 //! is re-exported here so existing callers retain the same API. A server must
-//! choose an explicit ThreatPolicy. `Unwired` mirrors Go's nil interceptor for
-//! fixtures; gateway activation requires `Enforced` with the real shared gate.
+//! choose an explicit ThreatPolicy. Activation requires `Enforced` with the real shared gate.
 use futures_util::future::BoxFuture;
 use std::sync::Arc;
 
@@ -12,7 +11,7 @@ pub use setjoin_threat::{ConnectionMeta, ThreatAction, ThreatGate};
 #[derive(Clone)]
 pub enum ThreatPolicy {
     Enforced(Arc<dyn ThreatGate>),
-    /// Go's nil interceptor. Not an allow-all gate: nothing is consulted or recorded.
+    /// Test fixtures only. No gate is consulted and no result is recorded.
     Unwired,
 }
 impl ThreatPolicy {

@@ -1,6 +1,6 @@
 //! #355-0: the shared password check wired through one IMAP `Server`:
-//! warm-cache revocation, the owner-approved TOTP refusal (security
-//! divergence, oracle/divergences.json), the post-verify gates on a cache hit,
+//! warm-cache revocation, TOTP account-password refusal,
+//! the post-verify gates on a cache hit,
 //! and app passwords never cached.
 use crate::common;
 use common::*;
@@ -75,18 +75,18 @@ impl Listener {
 
 async fn setup(
     case: &str,
-) -> Option<(
+) -> (
     setjoin_conformance::harness::Db,
     tokio_postgres::Client,
     serde_json::Value,
-)> {
-    let db = setjoin_conformance::harness::Db::for_case(case)?;
+) {
+    let db = setjoin_conformance::harness::Db::for_case(case).expect("disposable PostgreSQL");
     let owner = db.connect().await.unwrap();
     seed(&owner).await;
     let hashes: serde_json::Value =
         serde_json::from_str(include_str!("../oracle/password-hashes.json")).unwrap();
     reset_fixture(&owner, &hashes).await;
-    Some((db, owner, hashes))
+    (db, owner, hashes)
 }
 
 async fn cleanup(owner: &tokio_postgres::Client) {
@@ -102,9 +102,7 @@ fn ok(reply: &str) -> bool {
 
 #[tokio::test]
 async fn password_change_misses_a_warm_cache() {
-    let Some((db, owner, hashes)) = setup("imap-cache-rotation").await else {
-        return;
-    };
+    let (db, owner, hashes) = setup("imap-cache-rotation").await;
     let l = listener(&db).await;
     assert!(ok(&l.login("alice@imap1.test", PW).await));
     assert_eq!(l.server.cached_passwords(), 1);
@@ -126,15 +124,7 @@ async fn password_change_misses_a_warm_cache() {
 
 #[tokio::test]
 async fn totp_user_account_password_is_refused_even_on_a_warm_cache() {
-    let record: serde_json::Value =
-        serde_json::from_str(include_str!("../oracle/divergences.json")).unwrap();
-    assert_eq!(
-        record["totp-account-password"]["secure_test"],
-        "password_policy::totp_user_account_password_is_refused_even_on_a_warm_cache"
-    );
-    let Some((db, owner, _)) = setup("imap-totp-divergence").await else {
-        return;
-    };
+    let (db, owner, _) = setup("imap-totp-cache").await;
     let l = listener(&db).await;
     assert!(ok(&l.login("alice@imap1.test", PW).await));
     assert_eq!(l.server.cached_passwords(), 1, "cache is warm");
@@ -169,9 +159,7 @@ async fn totp_user_account_password_is_refused_even_on_a_warm_cache() {
 
 #[tokio::test]
 async fn post_verify_gates_hold_on_a_cache_hit() {
-    let Some((db, owner, _)) = setup("imap-cache-gates").await else {
-        return;
-    };
+    let (db, owner, _) = setup("imap-cache-gates").await;
     let l = listener(&db).await;
     assert!(l
         .login("bob@imap1.test", PW)
@@ -210,9 +198,7 @@ async fn post_verify_gates_hold_on_a_cache_hit() {
 
 #[tokio::test]
 async fn app_passwords_are_never_cached_and_expire_at_once() {
-    let Some((db, owner, _)) = setup("imap-cache-app").await else {
-        return;
-    };
+    let (db, owner, _) = setup("imap-cache-app").await;
     let l = listener(&db).await;
     assert!(ok(&l
         .login("alice@imap1.test", "imap1-app-token-valid")

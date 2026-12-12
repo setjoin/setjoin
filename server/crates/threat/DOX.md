@@ -7,20 +7,23 @@ protocols. Request reads use DB_DSN, cross-tenant task access DB_WORKER_DSN
 No SET ROLE. Authserver shared-effect tasks transfer by the whole-binary process
 swap (#331), never two concurrent authorities. Local caches run in both processes.
 
-`RuntimeTasks::cleanup_tick` runs Go's two independent DELETE statements: rotated
-OAuth tokens older than 60 seconds; OIDC access older than five minutes with no
-live refresh and no recent revocation. One statement per original transaction;
-worker context owns cross-user retention. `oracle/seed.sql` + `cleanup-go.json`
-record the survivors through frozen Go's two public task functions.
+`RuntimeTasks::cleanup_tick` prunes rotated OAuth tokens after 60 seconds,
+expired OIDC access after five minutes without live refresh or recent revocation,
+and stale WebAuthn replay entries. Each task uses an independent transaction
+on the worker pool. The tests check exact survivors on repeated cleanup.
 
-Run `cargo test --locked -p setjoin-threat -- --test-threads=1` with the assigned
-strict DB credentials. Go recording uses `gofree_record` and AUTHRT_ORACLE_DIR;
-recorders refuse overwrite. Ordinary replay never invokes Go.
+Run `cargo test --locked -p setjoin-threat -- --test-threads=1` with separate
+fixture, request, direct and worker credentials against a disposable PostgreSQL
+instance. The native tasks suite runs loopback HTTP peers, real notifications,
+reconnection and cancellation. The feed client requests gzip and identifies
+itself as `Setjoin-Threat-Feed/1.0`. Only a full HTTP 200 UTF-8 response with
+valid prefixes replaces the snapshot. Empty, invalid-only and failed downloads
+keep the last good snapshot.
 
 The shared `Gate` exports the existing protocol ThreatGate/ConnectionMeta seam;
 IMAP re-exports it for compatibility. Pipeline order is feed acquisition, IP rule,
 country, lockout, spray, CAPTCHA/tarpit (HTTP only), rate, pre-auth CA, feed reject.
-IP allow continues through later steps as Go does. `record` preserves independent
+An explicit IP allow ends admission before geography, lockout, rate and feed enforcement (#296). `record` preserves independent
 best-effort attempt/sign-in, lockout and scoped device writes; post-auth evaluates
 verified user/groups with the shared policy engine. Protocols skip CAPTCHA. Lockout keys
 and attempt rows bound long names on every protocol (`bounded_name`: at most 255 bytes,
@@ -48,8 +51,7 @@ reported at once, then at most one line per 60 s; counts left after a flood ends
 next suppression at least 60 s after the previous report.
 `attempt` and `record` keep one row per call.
 
-`Watchers` owns independent direct LISTEN connections for `config_changed` (Go's
-feature_toggles listener) and `conditional_access`. Subscribe before reload,
+`Watchers` owns independent direct LISTEN connections for `config_changed` and `conditional_access`. Subscribe before reload,
 notifications are authoritative-reload hints, reconnect waits 1–30 seconds and
 reconciles gaps. Feature subscription/reload is boot-critical; CA setup retries.
 Auth CA reload clears stale break-glass on errors; gateway keeps its own posture.
@@ -58,21 +60,20 @@ share the policy connection. Reconnection invalidates cached memberships.
 
 `AuthDenylist` is the auth process's positive-match snapshot, reconciled at boot
 and every 30 seconds, with failed reads retaining existing rows. No auth-process
-NOTIFY subscription (Go has none); it is independent from gateway sessions.
+NOTIFY subscription; it is independent from gateway sessions.
 
-Boot requires all eight Go SecuritySeededKeys, allowing explicit environment
+Boot requires all eight security keys, allowing explicit environment
 overrides; missing seeded controls refuse startup before serving. Later reloads
-retain Go’s conservative failure posture rather than reapplying the boot tripwire.
+retain conservative failure handling rather than reapplying the boot tripwire.
 The authoritative flag snapshot also requires a registry singleton in observe
-or enforce mode, matching Go’s boot and reconnect validation. Only the fixed
+or enforce mode, both at boot and after reconnect. Only the fixed
 registered threat/CA keys are consumed by this crate.
 
-Admission query budgets: threat-feed and `ip_rules` reads each use Go's
-three-second `queryTimeout`. A feed timeout or error scores no hits (Go parity:
-the feed is optional reputation data and pool exhaustion is caught by ip_rules on
+Admission query budgets: threat-feed and `ip_rules` reads each have a
+three-second budget. A feed timeout or error scores no hits (the feed is optional reputation data and pool exhaustion is caught by ip_rules on
 the same pool); an `ip_rules` timeout or error rejects (`ip_rules_unavailable`,
 #367). Cancelling a query must leave the pool reusable;
-`tasks::ip_rule_lookup_uses_go_three_second_query_budget` exercises that boundary.
+`tasks::ip_rule_lookup_uses_three_second_query_budget` exercises that boundary.
 
 Worker pools (#367): `WorkerPools` holds two bounded `WorkerPool` instances on the required
 `DB_WORKER_DSN` credential. It uses `check` (8) for lockout_check, detect_spray and
@@ -85,19 +86,18 @@ statement per key. `Gate::load` refuses boot when the worker credential lacks
 EXECUTE on the lockout accessors (SQLSTATE 42501); an unreachable DB still boots.
 Deployments must point DB_WORKER_DSN at setjoin_worker. Tests: `tests/gate_pool.rs`.
 
-`oracle/divergences.json` records the owner-requested immediate gateway session
-reconciliation after a LISTEN gap; the auth-process cache keeps Go's independent
-30-second schedule and no notification subscription.
+The gateway reconciles immediately after a LISTEN gap. The auth-process
+cache keeps an independent 30-second schedule and no notification subscription.
 
 HTTP adapters may reuse the exported `fingerprint`/`mask_ip` codecs (#339). Persisted rows use `stored_fingerprint` and `cap_agent` (512-byte user agent cap, divergence `stored-user-agent-capped`); `device_hash` keeps hashing the whole `fingerprint`.
-The OP oracle pins the same anonymous `agent|masked-IP` attempt metadata.
+The OpenID Provider uses the same anonymous `agent|masked-IP` attempt metadata.
 
 `registry` (ProtocolSessionRegistry) and `tracker` (per-user ConnTracker) moved here from
 `setjoin-imap` (#501) so IMAP and SMTP submission share one implementation; IMAP re-exports them.
 
-`ip_rule_blocked` returns `Result<bool, ()>` for auth HTTP ingress: no match or allow is `Ok(false)`, block is `Ok(true)`, and timeout/query/decode failure is `Err(())`. HTTP rejects errors with 403 and `ip_rules_unavailable`, matching the protocol gate's approved fail-closed divergence (#367, #342, #346). See `oracle/divergences.json`.
+`ip_rule_blocked` returns `Result<bool, ()>` for auth HTTP ingress: no match or allow is `Ok(false)`, block is `Ok(true)`, and timeout/query/decode failure is `Err(())`. HTTP rejects errors with 403 and `ip_rules_unavailable`, matching the protocol gate's approved fail-closed divergence (#367, #342, #346).
 
-`decide_with(CaptchaStep)` serves HTTP (#349): `Full` without a captcha token, `Skip` for a verified and claimed token (Go), `TarpitOnly` for a token that fails; `decide(_, true)` stays `Skip` for protocol listeners. HTTP lockout checks the `ip:` key even without a username (#349 divergence).
+`decide_with(CaptchaStep)` serves HTTP (#349): `Full` without a captcha token, `Skip` for a verified and claimed token, `TarpitOnly` for a token that fails; `decide(_, true)` stays `Skip` for protocol listeners. HTTP lockout checks the `ip:` key even without a username (#349 divergence).
 
 `Gate::engine(&self) -> &Engine` exposes the watcher-invalidated `conditional_access` policy engine so `setjoin-auth` can evaluate login/issuance CA policies without a second engine or cache (#351).
 

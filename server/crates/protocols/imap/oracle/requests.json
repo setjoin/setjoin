@@ -186,7 +186,7 @@
   ]
  },
  {
-  "name": "login-argument-quirks",
+  "name": "login-argument-validation",
   "transport": "plain",
   "steps": [
    {
@@ -212,7 +212,7 @@
   ]
  },
  {
-  "name": "tag-and-separator-quirks",
+  "name": "tag-and-separator-validation",
   "transport": "plain",
   "steps": [
    {

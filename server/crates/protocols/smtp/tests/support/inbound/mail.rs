@@ -1,0 +1,386 @@
+//! Real SMTP listener, scripted client and independent database checks.
+use super::*;
+use crate::{auth_dns::FixtureDns, pipeline::Peers};
+use futures_util::FutureExt;
+use setjoin_smtp::mail_auth::{Features, MailAuth};
+
+#[path = "mail_state.rs"]
+mod state;
+use state::State;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Policy {
+    pub status: Reply,
+    pub uploaded: bool,
+    pub score: f64,
+    pub symbols: &'static [&'static str],
+    pub spf: &'static str,
+    pub dkim: &'static str,
+    pub dmarc: &'static str,
+    pub unindexed: bool,
+    pub calendar: imip::Change,
+    pub links: Option<links::Targets>,
+    pub badge: smime::Badge,
+    pub group: Option<Group>,
+    pub scans: usize,
+    pub cape: scanners::Cape,
+    pub quarantine: Option<&'static str>,
+    pub warning: Option<&'static str>,
+    pub batch: Option<bool>,
+    pub arc_key: Option<arc::Key>,
+    pub sealed: bool,
+    pub report_pct: Option<u8>,
+    pub external: bool,
+    pub spoof: bool,
+}
+pub(super) const ACCEPT: Policy = Policy {
+    status: OK,
+    uploaded: true,
+    score: 0.,
+    symbols: &[],
+    spf: "none",
+    dkim: "none",
+    dmarc: "none",
+    unindexed: false,
+    calendar: imip::Change::None,
+    links: None,
+    badge: smime::Badge::None,
+    group: None,
+    scans: 0,
+    cape: scanners::Cape::Disabled,
+    quarantine: None,
+    warning: None,
+    batch: None,
+    arc_key: None,
+    sealed: false,
+    report_pct: None,
+    external: false,
+    spoof: false,
+};
+
+#[derive(Default)]
+pub(super) struct Envelope {
+    sender: String,
+    recipients: Vec<String>,
+}
+
+fn addr_from(line: &str) -> String {
+    line.split_once('<')
+        .unwrap()
+        .1
+        .split_once('>')
+        .unwrap()
+        .0
+        .to_owned()
+}
+
+pub(super) async fn group(input: &str, plans: &[(&str, Policy)], pipeline: bool) {
+    let names = plans.iter().map(|(n, _)| *n).collect::<Vec<_>>();
+    for (case, (_, policy)) in cases(input, &names).iter().zip(plans) {
+        run(case, *policy, pipeline).await;
+    }
+}
+
+pub(super) async fn run(case: &Value, policy: Policy, pipeline: bool) {
+    let _serial = SERIAL.lock().await;
+    let name = case["name"].as_str().unwrap();
+    eprintln!("SMTP delivery {name}");
+    let db = Db::for_case("smtp-delivery").expect("test database");
+    let owner = db.connect().await.unwrap();
+    const AUTH_RESET: &str = include_str!("../../../oracle/auth-cleanup.sql");
+    owner.batch_execute(AUTH_RESET).await.unwrap();
+    owner.batch_execute(CLEANUP).await.unwrap();
+    owner.batch_execute(SEED).await.unwrap();
+    if let Some(sql) = case["setup_sql"].as_str() {
+        owner.batch_execute(sql).await.unwrap();
+    }
+    if let Some(key) = policy.arc_key {
+        arc::install(&owner, key).await;
+    }
+    if let Some(models) = case["train_models"].as_array() {
+        scoring::train(&owner, models).await;
+    }
+    let mut expected = State::seed(&owner, &db).await;
+    let peers = Peers::start(case).await;
+    let blobs = Arc::new(Blobs::default());
+    let audit = pipeline || case["audit"] == true;
+    let mut server = setjoin_smtp::Server::new()
+        .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
+        .with_blob_store(blobs.clone())
+        .with_delivery_features(setjoin_smtp::DeliveryFeatures {
+            audit,
+            ..Default::default()
+        })
+        .with_inbound_config(peers.config.clone());
+    if let Some(flags) = case.get("mail_auth") {
+        let feature = |name: &str| flags[format!("feature.{name}")] == true;
+        server = server.with_mail_auth(MailAuth::new(
+            Features {
+                spf: feature("spf"),
+                dkim: feature("dkim"),
+                dmarc: feature("dmarc"),
+                arc: feature("arc"),
+            },
+            Arc::new(FixtureDns(case["dns"].clone())),
+        ));
+        if pipeline {
+            let flags = flags.clone();
+            server = server.with_flags(Arc::new(move |key: &str| flags[key] == true));
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = watch::channel(false);
+    let server = Arc::new(server);
+    let task = tokio::spawn(server.clone().serve(listener, rx));
+    let result = std::panic::AssertUnwindSafe(async {
+        let mut peer = Peer::connect(addr).await;
+        let mut envelope = Envelope::default();
+        let mut reading = false;
+        let mut deliveries = 0;
+        let mut quit = false;
+        let mut peer_calls = scanners::start(case, policy);
+        let steps = case["steps"].as_array().unwrap();
+        assert_eq!(input(&steps[0]), Vec::<u8>::new());
+        peer.reply(220, "mailserver ESMTP").await;
+        for (index, step) in steps.iter().enumerate().skip(1) {
+            let bytes = input(step);
+            if quit {
+                assert!(
+                    bytes.is_empty() && index == steps.len() - 1,
+                    "unexpected command after QUIT"
+                );
+                continue;
+            }
+            peer.send(&bytes).await;
+            if reading {
+                let Code(code, text) = policy.status else {
+                    unreachable!()
+                };
+                peer.reply(code, text).await;
+                let raw = unstuff(&bytes);
+                let raw = if policy.sealed {
+                    arc::verified(&raw, &blobs)
+                } else {
+                    raw
+                };
+                let warned = policy
+                    .warning
+                    .map(|reason| warnings::warned(&raw, &blobs, reason));
+                let stored = warned.as_deref().unwrap_or(&raw);
+                scanners::observe(&mut peer_calls, policy, stored);
+                let linked = policy
+                    .links
+                    .map(|plan| links::verified(case, stored, &blobs, plan));
+                expected.deliver(
+                    linked.as_deref().unwrap_or(stored),
+                    linked.as_deref().unwrap_or(&raw),
+                    &envelope,
+                    policy,
+                    audit,
+                );
+                envelope = Envelope::default();
+                reading = false;
+                deliveries += 1;
+                continue;
+            }
+            let commands = std::str::from_utf8(&bytes)
+                .unwrap()
+                .strip_suffix("\r\n")
+                .unwrap();
+            for line in commands.split("\r\n") {
+                match line.split_whitespace().next().unwrap() {
+                    "EHLO" => peer.ehlo(None).await,
+                    "MAIL" => {
+                        assert!(envelope.recipients.is_empty());
+                        envelope.sender = addr_from(line);
+                        peer.reply(250, "OK").await;
+                    }
+                    "RCPT" => {
+                        envelope.recipients.push(addr_from(line));
+                        peer.reply(250, "OK").await;
+                    }
+                    "DATA" => {
+                        assert!(!envelope.recipients.is_empty());
+                        peer.reply(354, "Start mail input; end with <CRLF>.<CRLF>")
+                            .await;
+                        reading = true;
+                    }
+                    "NOOP" => {
+                        peer.reply(250, "OK").await;
+                        if step["observe_batch"] == true {
+                            scoring::check_batch(
+                                server.spam_stats(),
+                                policy.batch.unwrap(),
+                                deliveries,
+                                true,
+                            );
+                        }
+                    }
+                    "QUIT" => {
+                        peer.reply(221, "Bye").await;
+                        quit = true;
+                    }
+                    _ => panic!("unplanned client command for {name} step {index}"),
+                }
+            }
+        }
+        assert!(quit && !reading && deliveries > 0);
+        peer.closed().await;
+        expected.check(&owner, &blobs).await;
+        assert_eq!(
+            peers.observed(),
+            json!(peer_calls),
+            "peer requests and full message bytes"
+        );
+        if let Some(loaded) = policy.batch {
+            assert_eq!(
+                steps.iter().filter(|s| s["observe_batch"] == true).count(),
+                deliveries
+            );
+            scoring::check_batch(server.spam_stats(), loaded, deliveries, false);
+        }
+    })
+    .catch_unwind()
+    .await;
+    let stopped = stop.send(true);
+    let joined = task.await;
+    peers.finish().await;
+    if let Some(sql) = case["teardown_sql"].as_str() {
+        owner.batch_execute(sql).await.unwrap();
+    }
+    owner.batch_execute(AUTH_RESET).await.unwrap();
+    owner.batch_execute(CLEANUP).await.unwrap();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+    stopped.unwrap();
+    joined.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn duplicate_delivery_preserves_the_wire_body() {
+    group(
+        include_str!("../../../oracle/delivery-requests.json"),
+        &[("deliver-and-repeat", ACCEPT)],
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn each_delivery_bumps_once_and_notifies_only_its_mailbox() {
+    group(
+        include_str!("../../../oracle/effects-requests.json"),
+        &[("audit-state-notifications", ACCEPT)],
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn recipient_ownership_and_atomic_quota() {
+    let plans = [
+        (
+            "blocked-primary-and-alias",
+            Policy {
+                score: 10.,
+                symbols: &["USER_BLOCKED"],
+                ..ACCEPT
+            },
+        ),
+        (
+            "safe-primary-and-alias",
+            Policy {
+                symbols: &["USER_SAFE"],
+                ..ACCEPT
+            },
+        ),
+        ("rejecting-mailbox-cannot-receive", ACCEPT),
+        ("envelope-recipients-own-delivery-across-domains", ACCEPT),
+        (
+            "partial-quota-failure-rolls-back-all",
+            Policy {
+                status: Code(552, "5.2.2 Mailbox full"),
+                ..ACCEPT
+            },
+        ),
+    ];
+    for (case, (name, policy)) in cases(
+        include_str!("../../../oracle/resolution-requests.json"),
+        &plans.map(|(name, _)| name),
+    )
+    .iter()
+    .zip(plans)
+    {
+        if name == "rejecting-mailbox-cannot-receive" {
+            conversation(
+                case,
+                one(&[
+                    HELLO,
+                    Capabilities,
+                    OK,
+                    Code(550, "No such user here"),
+                    OK,
+                    BYE,
+                    End,
+                ]),
+            )
+            .await;
+        } else {
+            run(case, policy, false).await;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Group {
+    Hold,
+    Fanout,
+}
+
+#[tokio::test]
+async fn group_moderation_holds_or_fans_out_only_allowed_posts() {
+    use scanners::{SCAN, TEMP};
+    const HOLD: Policy = Policy {
+        group: Some(Group::Hold),
+        ..SCAN
+    };
+    const FANOUT: Policy = Policy {
+        group: Some(Group::Fanout),
+        ..SCAN
+    };
+    const DEFER: Policy = Policy {
+        status: TEMP,
+        ..SCAN
+    };
+    const REJECT: Policy = Policy {
+        status: Code(
+            550,
+            "5.7.1 Message rejected: sender not permitted to post to this group",
+        ),
+        ..SCAN
+    };
+    group(
+        include_str!("../../../oracle/security-group-requests.json"),
+        &[
+            ("group-open-hold", HOLD),
+            ("group-closed-internal-hold", HOLD),
+            ("group-closed-external-reject", REJECT),
+            ("group-open-fanout", FANOUT),
+            ("group-closed-internal-fanout", FANOUT),
+            ("group-condemned-hold-defers", DEFER),
+            (
+                "group-condemned-fanout",
+                Policy {
+                    quarantine: Some("Group.Test"),
+                    ..FANOUT
+                },
+            ),
+            ("group-alias-hold", HOLD),
+            ("group-no-moderator-tempfails", DEFER),
+        ],
+        true,
+    )
+    .await;
+}

@@ -12,7 +12,7 @@ use std::{
     path::Path,
     sync::{Arc, Once},
 };
-/// Go's AES-GCM hardware predicate for the three release architectures.
+/// AES-GCM hardware detection for the three release architectures.
 pub fn aes_gcm_hardware() -> bool {
     #[cfg(target_arch = "x86_64")]
     {

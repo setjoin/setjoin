@@ -3,7 +3,6 @@ pub mod db;
 pub mod discover;
 pub mod error;
 pub mod flags;
-pub mod gojson;
 pub mod log;
 pub mod receiver;
 pub mod sender;

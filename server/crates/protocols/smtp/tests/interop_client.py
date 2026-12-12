@@ -1,7 +1,5 @@
 """Real smtplib client in the existing test-smtp container image."""
 
-import base64
-import json
 import smtplib
 import ssl
 import subprocess
@@ -44,15 +42,8 @@ for name, port in [("plain", plain_port), ("tls", tls_port)]:
         )
         assert client.sendmail("sender@remote.test", ["alice@smtp1.test"], wire) == {}
         assert client.noop()[0] == 250
-# A freshly signed message (mail-auth) must pass DKIM even with failing SPF.
-vector = next(
-    v
-    for v in json.loads(Path("/smtp2-dkim.json").read_text())
-    if v["name"] == "rsa-pass"
-)
-wire = base64.b64decode(vector["raw_base64"]).replace(
-    b"<dkim@smtp2.test>", b"<smtp2-interop-dkim@remote.test>"
-)
+# A valid independent signature must pass DKIM even with failing SPF.
+wire = Path("/smtp2-dkim.eml").read_bytes()
 with smtplib.SMTP("127.0.0.1", plain_port, timeout=10) as client:
     assert client.sendmail("sender@dkim.smtp2.test", ["alice@smtp1.test"], wire) == {}
 # Exercise the MTA shipped by test-smtp as well as the independent clients.

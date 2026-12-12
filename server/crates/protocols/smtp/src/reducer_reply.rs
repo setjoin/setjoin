@@ -1,18 +1,19 @@
-//! Frozen Go reducererr.Classify + SMTPReply. Diagnostics remain private.
+//! Classify reducer errors into public SMTP status. Keep diagnostics private.
+use setjoin_contracts::json::{parse_json, Object};
 use setjoin_pg::StatementFailure;
 pub const TEMPORARY: &str = "451 4.3.0 Temporary failure, please try again later\r\n";
+#[derive(serde::Deserialize)]
+struct Hint {
+    #[serde(rename = "type")]
+    kind: String,
+}
 pub fn project(error: &StatementFailure) -> &'static str {
-    let kind = error
+    let hint = error
         .hint
-        .as_deref()
-        .and_then(|h| serde_json::from_str::<serde_json::Value>(h).ok())
-        .and_then(|v| {
-            v.as_object()
-                .and_then(|o| o.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("type")))
-                .and_then(|(_, v)| v.as_str())
-                .map(str::to_owned)
-        });
-    match (error.sqlstate.as_deref(), kind.as_deref()) {
+        .as_ref()
+        .and_then(|text| parse_json::<Object<Hint>>(text.as_bytes()).ok());
+    let kind = hint.as_ref().map(|h| h.0.kind.as_str());
+    match (error.sqlstate.as_deref(), kind) {
         (Some("BZ001"), kind) if kind != Some("over_quota") => return TEMPORARY,
         (Some("BZ081"), Some("bad_outcome")) | (Some("BZ099"), Some("last_global")) => {
             return TEMPORARY
@@ -42,7 +43,7 @@ pub fn project(error: &StatementFailure) -> &'static str {
     }
 }
 
-/// Submission's `classifyReducerReply` adapter: a recognized class keeps its
+/// A recognized submission error class keeps its
 /// reply, but an unrecognized (non-BZ or unmapped) error is the generic
 /// `554 5.3.0 Failed to send message`, never the inbound transient default.
 pub fn submission(error: &StatementFailure) -> String {

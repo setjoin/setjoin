@@ -158,7 +158,7 @@ async fn multi_recipient_data_rolls_back_atomically_on_failure() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
 
@@ -211,7 +211,7 @@ async fn null_reverse_path_proceeds_to_rcpt_and_delivers() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
 
@@ -271,7 +271,7 @@ async fn bare_lf_blank_line_does_not_hide_dot_terminator() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
 
@@ -313,7 +313,7 @@ async fn implicit_tls_hides_starttls_satisfies_enforce_and_starttls_resets_ehlo(
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()))
         .with_tls_files(tls_fixture("server.pem"), tls_fixture("server.p8"))
         .unwrap()
@@ -353,7 +353,7 @@ async fn implicit_tls_hides_starttls_satisfies_enforce_and_starttls_resets_ehlo(
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()))
         .with_starttls_files(tls_fixture("server.pem"), tls_fixture("server.p8"))
         .unwrap();
@@ -439,7 +439,7 @@ async fn expired_rate_window_resets_counter() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
 
@@ -476,7 +476,7 @@ async fn inbound_audit_flag_writes_baseline_delivery_rows() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()))
         .with_delivery_features(setjoin_smtp::DeliveryFeatures {
             audit: true,
@@ -528,7 +528,7 @@ async fn session_monitoring_tracks_state_and_bytes_received() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
 
@@ -623,7 +623,7 @@ async fn direct_mailbox_recipient_applies_sender_lists_and_security_pipeline() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
         .with_mail_auth(MailAuth::new(
             AuthFeatures::default(),
             Arc::new(auth_dns::FixtureDns(json!({}))),
@@ -695,7 +695,7 @@ async fn all_caps_subject_fires_spam_rule() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
         .with_flags(Arc::new(MapFlags(json!({ "feature.spam_scoring": true }))))
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
@@ -765,7 +765,7 @@ async fn contact_graph_and_lf_anti_phish_warning_work() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
         .with_flags(Arc::new(MapFlags(flags)))
         .with_inbound_config(peers.config.clone())
         .with_blob_store(blobs.clone());
@@ -837,7 +837,7 @@ async fn clamav_retries_once_after_remotely_closed_cached_ping() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
         .with_flags(Arc::new(MapFlags(json!({ "feature.clamav": true }))))
         .with_inbound_config(peers.config.clone())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
@@ -908,7 +908,7 @@ async fn sandbox_reject_returns_550_and_non_2xx_view_fails_closed() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
         .with_flags(Arc::new(MapFlags(json!({ "feature.clamav": true }))))
         .with_inbound_config(peers.config.clone())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
@@ -962,7 +962,7 @@ async fn sandbox_reject_returns_550_and_non_2xx_view_fails_closed() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
         .with_flags(Arc::new(MapFlags(json!({ "feature.clamav": true }))))
         .with_inbound_config(peers.config.clone())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
@@ -1015,7 +1015,7 @@ async fn cte_encoded_bodies_are_decoded_on_storage() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
 
@@ -1075,7 +1075,7 @@ async fn imip_request_preserves_organizer_attendees_exdate_and_charset() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
         .with_flags(Arc::new(MapFlags(json!({ "feature.calendar_itip": true }))))
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
@@ -1155,7 +1155,7 @@ async fn imip_request_preserves_organizer_attendees_exdate_and_charset() {
 }
 
 /// #325 items 11, 12, 19: verify S/MIME x-pkcs7 crypto_type, CMS trailing-octet rejection,
-/// and 2nd-SAN iMIP CANCEL by replaying the exact recorded signed fixtures directly.
+/// and 2nd-SAN iMIP CANCEL through the original signed messages.
 #[tokio::test]
 async fn smime_x_pkcs7_trailing_cms_and_second_san_imip() {
     let _serial = SERIAL.lock().await;
@@ -1164,10 +1164,10 @@ async fn smime_x_pkcs7_trailing_cms_and_second_san_imip() {
     };
     let owner = fresh(&db).await;
 
-    async fn run_recorded_case(
+    async fn run_input_case(
         db: &Db,
         owner: &tokio_postgres::Client,
-        corpus_json: &str,
+        input_json: &str,
         case_name: &str,
     ) {
         for sql in [
@@ -1177,7 +1177,7 @@ async fn smime_x_pkcs7_trailing_cms_and_second_san_imip() {
         ] {
             owner.batch_execute(sql).await.unwrap();
         }
-        let cases: Value = serde_json::from_str(corpus_json).unwrap();
+        let cases: Value = serde_json::from_str(input_json).unwrap();
         let case = cases
             .as_array()
             .unwrap()
@@ -1192,7 +1192,7 @@ async fn smime_x_pkcs7_trailing_cms_and_second_san_imip() {
         let addr = listener.local_addr().unwrap();
         let (stop, rx) = watch::channel(false);
         let server = setjoin_smtp::Server::new()
-            .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
+            .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
             .with_mail_auth(MailAuth::new(
                 AuthFeatures::default(),
                 Arc::new(auth_dns::FixtureDns(case["dns"].clone())),
@@ -1219,10 +1219,10 @@ async fn smime_x_pkcs7_trailing_cms_and_second_san_imip() {
     }
 
     // 1. #325 item 11: application/x-pkcs7-signature -> crypto_type = 'smime-signed'.
-    run_recorded_case(
+    run_input_case(
         &db,
         &owner,
-        include_str!("../oracle/security-smime-go.json"),
+        include_str!("../oracle/security-smime-requests.json"),
         "smime-x-protocol",
     )
     .await;
@@ -1240,10 +1240,10 @@ async fn smime_x_pkcs7_trailing_cms_and_second_san_imip() {
     );
 
     // 2. #325 item 12: trailing CMS octet graded invalid & not harvested.
-    run_recorded_case(
+    run_input_case(
         &db,
         &owner,
-        include_str!("../oracle/security-smime-framing-go.json"),
+        include_str!("../oracle/security-smime-framing-requests.json"),
         "smime-cms-trailing-octet-invalid",
     )
     .await;
@@ -1276,10 +1276,10 @@ async fn smime_x_pkcs7_trailing_cms_and_second_san_imip() {
     );
 
     // 3. #325 item 19: 2nd SAN rfc822Name cancels the meeting.
-    run_recorded_case(
+    run_input_case(
         &db,
         &owner,
-        include_str!("../oracle/security-imip-smime-go.json"),
+        include_str!("../oracle/security-imip-smime-requests.json"),
         "smime-cancel-second-san",
     )
     .await;
@@ -1332,7 +1332,7 @@ async fn contact_graph_negative_cache_cannot_be_poisoned_by_benign_probe() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
         .with_flags(Arc::new(MapFlags(flags)))
         .with_inbound_config(peers.config.clone())
         .with_blob_store(blobs.clone());
@@ -1408,7 +1408,7 @@ async fn imip_multipart_base64_cte_before_ct_with_trailing_part() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
         .with_flags(Arc::new(MapFlags(json!({ "feature.calendar_itip": true }))))
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
@@ -1427,7 +1427,15 @@ async fn imip_multipart_base64_cte_before_ct_with_trailing_part() {
         "END:VEVENT\r\n",
         "END:VCALENDAR\r\n"
     );
-    let ics_b64 = base64::engine::general_purpose::STANDARD.encode(ics.as_bytes());
+    let overlong = base64::engine::general_purpose::STANDARD.encode(ics.as_bytes());
+    let ics_b64 = String::from_utf8(
+        overlong
+            .as_bytes()
+            .chunks(76)
+            .collect::<Vec<_>>()
+            .join(&b"\r\n"[..]),
+    )
+    .unwrap();
     let msg = format!(
         concat!(
             "From: org@external.test\r\n",
@@ -1451,6 +1459,26 @@ async fn imip_multipart_base64_cte_before_ct_with_trailing_part() {
         ics_b64
     );
 
+    // Malformed calendar data does not change message acceptance. The
+    // original overlong leaf is stored but cannot create an event.
+    let invalid = msg
+        .replace(&ics_b64, &overlong)
+        .replace("<imip-mp-b64@", "<imip-unwrapped@");
+    let replies = talk(
+        addr,
+        &[
+            (b"EHLO peer.test\r\n".to_vec(), 5),
+            (b"MAIL FROM:<org@external.test>\r\n".to_vec(), 1),
+            (b"RCPT TO:<alice@smtp1.test>\r\n".to_vec(), 1),
+            (b"DATA\r\n".to_vec(), 1),
+            (invalid.into_bytes(), 1),
+            (b"QUIT\r\n".to_vec(), 1),
+        ],
+    )
+    .await;
+    assert!(replies[5].starts_with("250 "));
+    let count:i64=owner.query_one("SELECT count(*) FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id WHERE c.mailbox_id=9348021 AND e.uid='wave6a-mp-b64-uid'",&[]).await.unwrap().get(0);
+    assert_eq!(count, 0);
     let replies = talk(
         addr,
         &[
@@ -1499,7 +1527,7 @@ async fn bare_lf_dot_crlf_smtp_smuggling_is_rejected() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
 

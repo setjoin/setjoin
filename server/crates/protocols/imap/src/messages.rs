@@ -1,6 +1,4 @@
-//! FETCH, SEARCH, STORE and UID (#344): a port of frozen Go's `handleFetch`,
-//! `handleSearch`, `handleStore` and `handleUID` over the selected tag. The wire
-//! contract is Go's bytes, quirks included (see DOX.md "Mirrored Go quirks").
+//! FETCH, SEARCH, STORE and UID commands over the selected tag (#344).
 use crate::session::{query_vanished_uids_in_tx, Session};
 use setjoin_contracts::ids::OperationId;
 use setjoin_pg::{CommandOutcome, MailboxTx, Param, ReadOnly, ReadWrite, StatementFailure, Type};
@@ -10,7 +8,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-/// Bound for the one STORE transaction (Go bounds it only by the pool).
+/// Bound for the one STORE transaction.
 const STORE_DEADLINE: Duration = Duration::from_secs(30);
 const STAR: i64 = -1;
 
@@ -20,43 +18,10 @@ pub(crate) struct Range {
     pub(crate) hi: i64,
 }
 
-/// `parseSeqSet`: commas, ranges and `*`; invalid tokens are dropped; anything
-/// from the first `(` is ignored.
+/// All commands share one sequence-set grammar. Rejecting the entire
+/// selection prevents partial STORE, MOVE or COPY on malformed input.
 pub(crate) fn parse_seq_set(seq: &str) -> Vec<Range> {
-    let seq = match seq.find('(') {
-        Some(i) => seq[..i].trim(),
-        None => seq,
-    };
-    let atom = |s: &str| -> Option<i64> {
-        let s = s.trim();
-        if s == "*" {
-            return Some(STAR);
-        }
-        match s.parse::<i64>() {
-            Ok(n) if n >= 1 => Some(n),
-            _ => None,
-        }
-    };
-    let mut out = Vec::new();
-    for part in seq.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        match part.split_once(':') {
-            None => {
-                if let Some(n) = atom(part) {
-                    out.push(Range { lo: n, hi: n });
-                }
-            }
-            Some((lo, hi)) => {
-                if let (Some(lo), Some(hi)) = (atom(lo), atom(hi)) {
-                    out.push(Range { lo, hi });
-                }
-            }
-        }
-    }
-    out
+    sequence_set(seq).unwrap_or_default()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -393,17 +358,22 @@ fn parse_store_flags(op: &str, flags: &str) -> Result<(Delta, bool), &'static st
         "FLAGS" => d.replace = true,
         _ => return Err("BAD Unknown STORE operator"),
     }
-    for f in flags
-        .trim_matches(|c| c == '(' || c == ')')
-        .split_whitespace()
-    {
+    let flags = match (flags.strip_prefix('('), flags.ends_with(')')) {
+        (Some(inner), true) => inner.strip_suffix(')').unwrap(),
+        (None, false) => flags,
+        _ => return Err("BAD Invalid flag list"),
+    };
+    if flags.contains(['(', ')']) {
+        return Err("BAD Invalid flag list");
+    }
+    for f in flags.split_ascii_whitespace() {
         match f.to_uppercase().as_str() {
             "\\SEEN" => d.seen = true,
             "\\FLAGGED" => d.flagged = true,
             "\\ANSWERED" => d.answered = true,
             "\\DRAFT" => d.draft = true,
             "\\DELETED" => d.deleted = true,
-            _ => {}
+            _ => return Err("BAD Unsupported flag"),
         }
     }
     Ok((d, silent))
@@ -503,40 +473,6 @@ fn decode_addresses(text: &str) -> Vec<String> {
             _ => None,
         })
         .collect()
-}
-
-/// Go's `%q` (strconv.Quote) for the ESEARCH tag.
-fn go_quote(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{7}' => out.push_str("\\a"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{b}' => out.push_str("\\v"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32))
-            }
-            c if c == ' ' || !(c.is_control() || c.is_whitespace() || is_format(c)) => out.push(c),
-            c if (c as u32) < 0x10000 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push_str(&format!("\\U{:08x}", c as u32)),
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// The common Unicode format (Cf) and private-use characters Go does not print.
-fn is_format(c: char) -> bool {
-    matches!(c as u32,
-        0xad | 0x600..=0x605 | 0x61c | 0x6dd | 0x70f | 0x180e | 0x200b..=0x200f
-        | 0x202a..=0x202e | 0x2060..=0x2064 | 0x2066..=0x206f | 0xfeff | 0xfff9..=0xfffb
-        | 0xe000..=0xf8ff | 0xf0000..=0x10ffff)
 }
 
 /// Escape PostgreSQL `ILIKE` metacharacters (`\`, `%`, `_`) so user search
@@ -682,8 +618,8 @@ fn parse_imap_date(raw: &str) -> Option<String> {
     Some(format!("{year:04}-{month:02}-{day:02}"))
 }
 
-/// Strict sequence-set parser for SEARCH `<sequence-set>` / `UID <uid-set>`.
-fn parse_search_seq_set(raw: &str) -> Option<Vec<Range>> {
+/// RFC 9051 sequence-set with positive numbers and the wildcard.
+fn sequence_set(raw: &str) -> Option<Vec<Range>> {
     let raw = raw.trim();
     if raw.is_empty() {
         return None;
@@ -1015,7 +951,7 @@ impl SearchParser {
                     }
                     "UID" => {
                         let raw = self.next_string()?;
-                        let Some(ranges) = parse_search_seq_set(&raw) else {
+                        let Some(ranges) = sequence_set(&raw) else {
                             return Err("BAD Invalid UID set in SEARCH");
                         };
                         let cond = seq_ranges_sql("m.effective_uid", "m.max_uid", &ranges);
@@ -1041,7 +977,7 @@ impl SearchParser {
                         Ok(format!("COALESCE(m.imap_modseq, 1) >= ${n}::bigint"))
                     }
                     _ => {
-                        if let Some(ranges) = parse_search_seq_set(&atom) {
+                        if let Some(ranges) = sequence_set(&atom) {
                             Ok(seq_ranges_sql("m.seq_num", "m.max_seq", &ranges))
                         } else {
                             Err("BAD Unsupported or invalid SEARCH key")
@@ -1137,7 +1073,7 @@ fn format_esearch_response(
     has_modseq: bool,
     max_modseq: Option<i64>,
 ) -> String {
-    let mut response = format!("ESEARCH (TAG {})", go_quote(tag));
+    let mut response = format!("ESEARCH (TAG {})", quote(tag));
     if is_uid {
         response.push_str(" UID");
     }
@@ -2627,7 +2563,7 @@ struct StoreOutcome {
 
 /// One scoped transaction: ordered view, optional RFC 7162 UNCHANGEDSINCE guard,
 /// keyword patch via the reducer, then the `\Deleted` writes with their state
-/// pushes (Go's `handleStore` body + CONDSTORE single-currency MODSEQ).
+/// pushes with CONDSTORE MODSEQ.
 #[allow(clippy::too_many_arguments)]
 async fn store_in_tx(
     tx: &mut MailboxTx<ReadWrite>,
@@ -2873,17 +2809,17 @@ mod tests {
     }
 
     #[test]
-    fn seq_set_matches_go_parse_seq_set() {
+    fn sequence_sets_reject_malformed_members_as_a_unit() {
         assert_eq!(
             parse_seq_set("1,3:5,*"),
             vec![r(1, 1), r(3, 5), r(STAR, STAR)]
         );
-        assert_eq!(parse_seq_set("3(FLAGS)"), vec![r(3, 3)]);
-        assert_eq!(parse_seq_set(" 2 : 4 "), vec![r(2, 4)]);
-        for bad in ["", "abc", "0", "-1", "1:abc", "1:*:3", "1:", ":2"] {
+        for bad in [
+            "", "abc", "0", "-1", "1:abc", "1:*:3", "1:", ":2", "3(FLAGS)", " 2 : 4 ", "+2",
+            "1,x,3", "1,,2",
+        ] {
             assert!(parse_seq_set(bad).is_empty(), "{bad}");
         }
-        assert_eq!(parse_seq_set("+2"), vec![r(2, 2)]);
     }
 
     fn msgs(uids: &[i64]) -> Vec<Msg> {
@@ -2944,11 +2880,9 @@ mod tests {
     }
 
     #[test]
-    fn go_percent_q_escapes_like_strconv_quote() {
-        assert_eq!(go_quote("a1"), "\"a1\"");
-        assert_eq!(go_quote("a\"b\\c"), "\"a\\\"b\\\\c\"");
-        assert_eq!(go_quote("t\u{1}\u{7f}"), "\"t\\x01\\x7f\"");
-        assert_eq!(go_quote("\u{e9}\u{200b}"), "\"\u{e9}\\u200b\"");
+    fn esearch_quotes_use_imap_string_escapes() {
+        assert_eq!(quote("a1"), "\"a1\"");
+        assert_eq!(quote("a\"b\\c"), "\"a\\\"b\\\\c\"");
     }
 
     #[test]

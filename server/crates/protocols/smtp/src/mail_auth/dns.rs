@@ -13,7 +13,7 @@ pub enum DnsError {
     NotFound,
     Temporary,
 }
-/// The same four resolver operations used by frozen Go. TXT chunks are joined
+/// DNS operations used by the mail authentication pipeline. TXT chunks are joined
 /// within a resource record; separate records must remain separate.
 pub trait Dns: Send + Sync {
     fn lookup<'a>(
@@ -47,23 +47,27 @@ impl Dns for SystemDns {
             let lookup = async {
                 let name = format!("{}.", name.trim_end_matches('.'));
                 match kind {
-                    DnsType::Txt => self.resolver.txt_lookup(name).await.map(|v| {
-                        v.answers()
-                            .iter()
-                            .filter_map(|r| {
-                                if let RData::TXT(t) = &r.data {
-                                    Some(setjoin_mime::go_lossy(
-                                        &t.txt_data
-                                            .iter()
-                                            .flat_map(|c| c.iter().copied())
-                                            .collect::<Vec<_>>(),
-                                    ))
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect()
-                    }),
+                    DnsType::Txt => match self.resolver.txt_lookup(name).await {
+                        // Concatenate the character strings in each RR before
+                        // decoding. A code point may span two DNS chunks.
+                        Ok(records) => {
+                            return records
+                                .answers()
+                                .iter()
+                                .filter_map(|rr| {
+                                    if let RData::TXT(txt) = &rr.data {
+                                        Some(
+                                            String::from_utf8(txt.txt_data.concat())
+                                                .map_err(|_| DnsError::Temporary),
+                                        )
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect()
+                        }
+                        Err(error) => Err(error),
+                    },
                     DnsType::Ip => self
                         .resolver
                         .lookup_ip(name)

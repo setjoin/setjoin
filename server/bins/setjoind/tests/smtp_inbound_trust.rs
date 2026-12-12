@@ -1,10 +1,11 @@
 //! Native SMTP consumes the exact cache invalidated by the real config listener.
+#[path = "../../../crates/protocols/smtp/tests/support/inbound_host.rs"]
+mod incoming;
 use futures_util::FutureExt;
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     sync::{oneshot, watch},
 };
 
@@ -15,38 +16,24 @@ impl setjoin_smtp::submission::Flags for Flags {
     }
 }
 async fn deliver(address: std::net::SocketAddr, case: &Value, suffix: &str) {
-    let mut peer = BufReader::new(TcpStream::connect(address).await.unwrap());
-    let name = case["name"].as_str().unwrap();
-    for step in case["steps"].as_array().unwrap() {
-        let send = step["send"]
-            .as_str()
-            .unwrap()
-            .replace(&format!("<{name}@"), &format!("<{name}{suffix}@"));
-        peer.get_mut().write_all(send.as_bytes()).await.unwrap();
-        let mut reply = String::new();
-        for _ in 0..step["lines"].as_u64().unwrap() {
-            let mut line = String::new();
-            assert!(
-                tokio::time::timeout(Duration::from_secs(10), peer.read_line(&mut line))
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    > 0
-            );
-            reply.push_str(&line);
-        }
-        assert_eq!(reply, step["reply"].as_str().unwrap());
-    }
+    let mut client = incoming::Client::begin(address, case, suffix).await;
+    client.deliver().await;
+    client.quit().await;
 }
 #[tokio::test]
 async fn inbound_badges_follow_the_shared_trust_listener_cache() {
     let db = setjoin_conformance::harness::Db::for_case("smtp6-trust").unwrap();
     let owner = db.connect().await.unwrap();
     let corpus: Value = serde_json::from_str(include_str!(
-        "../../../crates/protocols/smtp/oracle/security-smime-go.json"
+        "../../../crates/protocols/smtp/oracle/security-smime-requests.json"
     ))
     .unwrap();
-    let case = &corpus[0];
+    let case = corpus
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "smime-valid-global")
+        .unwrap();
     let cleanup = include_str!("../../../crates/protocols/smtp/oracle/cleanup.sql");
     owner.batch_execute(cleanup).await.unwrap();
     owner
@@ -60,17 +47,19 @@ async fn inbound_badges_follow_the_shared_trust_listener_cache() {
         .await
         .unwrap();
     let cache = Arc::new(setjoin_mail_security::smime::trust::TrustCache::new());
-    let listener = Arc::new(setjoin_admin_adapters::smime_trust::SmimeTrustListener::new(
-        cache.clone(),
-        db.dsn.clone(),
-    ));
+    let listener = Arc::new(
+        setjoin_admin_adapters::smime_trust::SmimeTrustListener::new(
+            cache.clone(),
+            db.direct.clone(),
+        ),
+    );
     let (stop_listener, stopped) = oneshot::channel();
     let task_listener = tokio::spawn(listener.clone().run_until(async {
         let _ = stopped.await;
     }));
     let smtp = Arc::new(
         setjoin_smtp::Server::new()
-            .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
+            .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
             .with_flags(Arc::new(Flags))
             .with_inbound_config(setjoin_smtp::inbound::Config {
                 trust_cache: cache.clone(),

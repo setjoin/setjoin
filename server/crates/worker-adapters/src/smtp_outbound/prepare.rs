@@ -1,7 +1,6 @@
-//! Frozen Go's MIME-aware egress un-rewrite, using the existing token verifier.
-use setjoin_mail_security::http::link_protect::{verify_token, TokenKeys};
-use base64::Engine;
+//! Restore verified link destinations when forwarding mail.
 use regex::{Captures, Regex};
+use setjoin_mail_security::http::link_protect::{verify_token, TokenKeys};
 use setjoin_mime as mime;
 use std::sync::LazyLock;
 
@@ -144,273 +143,78 @@ impl ForwardPreparation {
         output.push_str(&text[previous..]);
         (output, count)
     }
-    fn html(&self, data: &[u8]) -> (Vec<u8>, usize) {
-        let document = scraper::Html::parse_document(&mime::go_lossy(data));
-        let mut output = String::new();
-        let mut count = 0;
-        let mut stack = vec![(document.tree.root(), false)];
-        while let Some((node, closing)) = stack.pop() {
-            match node.value() {
-                scraper::Node::Element(element) => {
-                    let name = element.name();
-                    let void = matches!(
-                        name,
-                        "area"
-                            | "base"
-                            | "br"
-                            | "col"
-                            | "embed"
-                            | "hr"
-                            | "img"
-                            | "input"
-                            | "keygen"
-                            | "link"
-                            | "meta"
-                            | "param"
-                            | "source"
-                            | "track"
-                            | "wbr"
-                    );
-                    if closing {
-                        if !void {
-                            output.push_str("</");
-                            output.push_str(name);
-                            output.push('>');
-                        }
-                        continue;
-                    }
-                    output.push('<');
-                    output.push_str(name);
-                    for (key, value) in &element.attrs {
-                        let attr = key.local.as_ref();
-                        let (value, n) = if attr == "style" {
-                            self.css(value)
-                        } else if attr == "srcset" {
-                            self.srcset(value)
-                        } else if matches!(
-                            attr,
-                            "href"
-                                | "src"
-                                | "action"
-                                | "formaction"
-                                | "poster"
-                                | "data"
-                                | "background"
-                                | "cite"
-                                | "lowsrc"
-                                | "longdesc"
-                                | "codebase"
-                                | "manifest"
-                                | "profile"
-                        ) {
-                            match self.full(value) {
-                                Some(v) => (v, 1),
-                                None => (value.to_string(), 0),
-                            }
-                        } else {
-                            (value.to_string(), 0)
+    fn html(&self, body: &[u8]) -> Result<Option<Vec<u8>>, mime::RewriteError> {
+        let text = std::str::from_utf8(body).map_err(|_| mime::RewriteError::InvalidText)?;
+        if text.contains('\0') {
+            return Err(mime::RewriteError::InvalidText);
+        }
+        let mut document = scraper::Html::parse_document(text);
+        let mut changed = false;
+        for node in document.tree.values_mut() {
+            let scraper::Node::Element(element) = node else {
+                continue;
+            };
+            for (key, value) in &mut element.attrs {
+                let replacement = match key.local.as_ref() {
+                    "style" => self.css(value),
+                    "srcset" => self.srcset(value),
+                    "href" | "src" | "action" | "formaction" | "poster" | "data" | "background"
+                    | "cite" | "lowsrc" | "longdesc" | "codebase" | "manifest" | "profile" => {
+                        let Some(url) = self.full(value) else {
+                            continue;
                         };
-                        count += n;
-                        output.push(' ');
-                        if let Some(prefix) = &key.prefix {
-                            output.push_str(prefix);
-                            output.push(':')
-                        };
-                        output.push_str(attr);
-                        output.push_str("=\"");
-                        output.push_str(&escape(&value));
-                        output.push('"');
+                        (url, 1)
                     }
-                    if void {
-                        output.push_str("/>");
-                        continue;
-                    };
-                    output.push('>');
-                    if matches!(name, "pre" | "listing" | "textarea")
-                        && node
-                            .first_child()
-                            .and_then(|n| n.value().as_text())
-                            .is_some_and(|t| t.starts_with('\n'))
-                    {
-                        output.push('\n')
-                    }
-                    stack.push((node, true));
-                    for child in node.children().rev() {
-                        stack.push((child, false));
-                    }
-                }
-                scraper::Node::Text(text) => {
-                    let parent = node
-                        .parent()
-                        .and_then(|n| n.value().as_element())
-                        .map(|e| e.name())
-                        .unwrap_or_default();
-                    let (text, n) = if parent == "style" {
-                        self.css(text)
-                    } else if raw_text(parent) {
-                        (text.to_string(), 0)
-                    } else {
-                        self.text(text, false)
-                    };
-                    count += n;
-                    if parent == "style" || raw_text(parent) {
-                        output.push_str(&text)
-                    } else {
-                        output.push_str(&escape(&text))
-                    }
-                }
-                scraper::Node::Comment(comment) => {
-                    output.push_str("<!--");
-                    output.push_str(comment);
-                    output.push_str("-->");
-                }
-                scraper::Node::Doctype(doctype) => {
-                    output.push_str("<!DOCTYPE ");
-                    output.push_str(doctype.name());
-                    if !doctype.public_id().is_empty() {
-                        output.push_str(" PUBLIC \"");
-                        output.push_str(doctype.public_id());
-                        output.push('"');
-                        if !doctype.system_id().is_empty() {
-                            output.push_str(" \"");
-                            output.push_str(doctype.system_id());
-                            output.push('"');
-                        }
-                    } else if !doctype.system_id().is_empty() {
-                        output.push_str(" SYSTEM \"");
-                        output.push_str(doctype.system_id());
-                        output.push('"')
-                    };
-                    output.push('>');
-                }
-                _ => {
-                    for child in node.children().rev() {
-                        stack.push((child, false));
-                    }
+                    _ => continue,
+                };
+                if replacement.1 > 0 {
+                    *value = replacement.0.into();
+                    changed = true;
                 }
             }
         }
-        if count == 0 {
-            (data.to_vec(), 0)
-        } else {
-            (output.into_bytes(), count)
-        }
-    }
-    fn decoded(&self, body: &[u8], ct: &str) -> (Vec<u8>, usize) {
-        if ct.contains("text/html") {
-            self.html(body)
-        } else {
-            self.plain(body, false)
-        }
-    }
-    fn leaf(&self, headers: &[u8], body: &[u8], ct: &str) -> Result<Option<Vec<u8>>, String> {
-        if ct.contains("text/calendar")
-            || !(ct.is_empty() || ct.contains("text/plain") || ct.contains("text/html"))
-        {
-            return Ok(None);
-        }
-        let cte = mime::go_lossy(&header(headers, "Content-Transfer-Encoding"))
-            .to_lowercase()
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .to_owned();
-        let decoded = match cte.as_str() {
-            "base64" => {
-                let bytes = body
-                    .iter()
-                    .copied()
-                    .filter(|c| !matches!(c, b' ' | b'\t' | b'\r' | b'\n'))
-                    .collect::<Vec<_>>();
-                base64_engine()
-                    .decode(bytes)
-                    .map_err(|_| "invalid base64 body")?
+        // Literal contexts must never restore markup-looking link text.
+        let edits = document
+            .tree
+            .nodes()
+            .filter_map(|node| {
+                let value = node.value().as_text()?;
+                let parent = node.parent()?.value().as_element()?.name();
+                let (output, n) = match parent {
+                    "style" => self.css(value),
+                    "script" | "iframe" | "noembed" | "noframes" | "noscript" | "xmp"
+                    | "plaintext" => return None,
+                    _ => self.text(value, false),
+                };
+                (n > 0).then_some((node.id(), output))
+            })
+            .collect::<Vec<_>>();
+        for (id, output) in edits {
+            if let Some(mut node) = document.tree.get_mut(id) {
+                if let scraper::Node::Text(value) = node.value() {
+                    value.text = output.into();
+                    changed = true;
+                }
             }
-            "quoted-printable" => {
-                // #325: preserve raw high bytes (0x80..=0xFF) instead of letting
-                // quoted_printable::ParseMode::Robust silently drop them, while still
-                // rejecting malformed `=` escapes (e.g. `=ZZ`) so malformed bodies stay untouched.
-                decode_quoted_printable_strict(body)?
-            }
-            "" | "7bit" | "8bit" | "binary" => body.to_vec(),
-            _ => return Err("unsupported transfer encoding".into()),
-        };
-        if !decoded
-            .windows(b"/link-protect?token=".len())
-            .any(|w| w == b"/link-protect?token=")
-        {
-            return Ok(None);
         }
-        let (output, n) = self.decoded(&decoded, ct);
-        if n == 0 {
-            return Ok(None);
-        }
-        Ok(Some(match cte.as_str() {
-            "base64" => base64_engine()
-                .encode(output)
-                .as_bytes()
-                .chunks(76)
-                .collect::<Vec<_>>()
-                .join(&b"\r\n"[..]),
-            "quoted-printable" => quoted_printable::encode(output),
-            _ => output,
-        }))
+        Ok(changed.then(|| document.html().into_bytes()))
     }
     fn message(&self, raw: &[u8]) -> Result<Vec<u8>, String> {
-        let Some((end, sep)) = header_end(raw).filter(|(end, _)| valid_headers(&raw[..*end]))
-        else {
-            return Ok(self.plain(raw, true).0);
-        };
-        let headers = &raw[..end];
-        let body = &raw[end + sep..];
-        let ct = mime::go_lossy(&header(headers, "Content-Type")).to_lowercase();
-        if ct.is_empty() && mime::trim_space(body).is_empty() {
-            return Ok(self.plain(raw, true).0);
-        }
-        let multipart = if ct.is_empty() {
-            false
-        } else {
-            mime::parse_media_type(ct.as_bytes())
-                .map_err(|_| "invalid Content-Type")?
-                .0
-                .starts_with(b"multipart/")
-        };
-        if multipart {
-            let mut error = None;
-            let mut changed = false;
-            let output = mime::rewrite_parts(ct.as_bytes(), raw, &mut |headers, body| {
-                if error.is_some() {
-                    return None;
-                }
-                let ct =
-                    mime::go_lossy(&mime::extract_header(headers, "Content-Type")).to_lowercase();
-                match self.leaf(headers, body, &ct) {
-                    Ok(Some(bytes)) => {
-                        changed = true;
-                        Some(bytes)
-                    }
-                    Ok(None) => None,
-                    Err(e) => {
-                        error = Some(e);
-                        None
-                    }
-                }
-            })
-            .map_err(|_| "invalid multipart framing")?;
-            if let Some(e) = error {
-                return Err(e);
-            };
-            return Ok(if changed { output } else { raw.to_vec() });
-        }
-        match self.leaf(headers, body, &ct)? {
-            Some(body) => {
-                let (end, sep) =
-                    rebuild_end(raw).ok_or_else(|| "invalid header separator".to_owned())?;
-                let mut output = raw[..end + sep].to_vec();
-                output.extend(body);
-                Ok(output)
+        const MARKER: &[u8] = b"/link-protect?token=";
+        match mime::rewrite_text_parts(raw, &mut |part, bytes| {
+            if !bytes.windows(MARKER.len()).any(|w| w == MARKER) {
+                return Ok(None);
             }
-            None => Ok(raw.to_vec()),
+            match part {
+                mime::TextPart::Plain => {
+                    let (output, n) = self.plain(bytes, false);
+                    Ok((n > 0).then_some(output))
+                }
+                mime::TextPart::Html => self.html(bytes),
+            }
+        }) {
+            Err(mime::RewriteError::Headers) => Ok(self.plain(raw, true).0),
+            result => result.map_err(|e| e.to_string()),
         }
     }
 }
@@ -423,122 +227,11 @@ impl setjoin_smtp::outbound::ForwardTransform for ForwardPreparation {
         }
     }
 }
-fn escape(text: &str) -> String {
-    html_escape::encode_quoted_attribute(text)
-        .replace("&quot;", "&#34;")
-        .replace("&#x27;", "&#39;")
-}
-fn raw_text(name: &str) -> bool {
-    matches!(
-        name,
-        "script" | "iframe" | "noembed" | "noframes" | "noscript" | "xmp" | "plaintext"
-    )
-}
-fn base64_engine() -> base64::engine::general_purpose::GeneralPurpose {
-    base64::engine::general_purpose::GeneralPurpose::new(
-        &base64::alphabet::STANDARD,
-        base64::engine::general_purpose::GeneralPurposeConfig::new()
-            .with_decode_allow_trailing_bits(true),
-    )
-}
-fn header_end(raw: &[u8]) -> Option<(usize, usize)> {
-    let cr = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| (i, 4));
-    let lf = raw.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2));
-    match (cr, lf) {
-        (Some(a), Some(b)) => Some(if a.0 < b.0 { a } else { b }),
-        (a, b) => a.or(b),
-    }
-}
-fn rebuild_end(raw: &[u8]) -> Option<(usize, usize)> {
-    raw.windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| (i, 4))
-        .or_else(|| raw.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2)))
-}
-fn valid_headers(raw: &[u8]) -> bool {
-    let mut previous = false;
-    for line in raw.split(|c| *c == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if matches!(line.first(), Some(b' ' | b'\t')) {
-            if !previous {
-                return false;
-            }
-        } else {
-            let Some(colon) = line.iter().position(|c| *c == b':') else {
-                return false;
-            };
-            if colon == 0 || !line[..colon].iter().all(|c| *c > 32 && *c < 127) {
-                return false;
-            }
-            previous = true
-        };
-        if line.iter().any(|c| (*c < 32 && *c != b'\t') || *c == 127) {
-            return false;
-        }
-    }
-    true
-}
-fn header(raw: &[u8], name: &str) -> Vec<u8> {
-    let unfolded = mime::unfold_headers(raw);
-    for line in unfolded.split(|c| *c == b'\n') {
-        if let Some(colon) = line.iter().position(|c| *c == b':') {
-            if line[..colon].eq_ignore_ascii_case(name.as_bytes()) {
-                return mime::trim_space(&line[colon + 1..]).to_vec();
-            }
-        }
-    }
-    Vec::new()
-}
-
-/// Decode quoted-printable while preserving raw high bytes (`0x80..=0xFF`, #325)
-/// and rejecting malformed `=` escapes (e.g. `=ZZ` or truncated escapes) with
-/// `Err("invalid quoted-printable body")` so malformed bodies are left untouched.
-fn decode_quoted_printable_strict(input: &[u8]) -> Result<Vec<u8>, &'static str> {
-    fn hex_val(b: u8) -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            _ => None,
-        }
-    }
-    let mut out = Vec::with_capacity(input.len());
-    let mut i = 0;
-    while i < input.len() {
-        if input[i] == b'=' {
-            let mut j = i + 1;
-            while j < input.len() && matches!(input[j], b' ' | b'\t') {
-                j += 1;
-            }
-            if j < input.len() && input[j] == b'\n' {
-                i = j + 1;
-                continue;
-            }
-            if j + 1 < input.len() && input[j] == b'\r' && input[j + 1] == b'\n' {
-                i = j + 2;
-                continue;
-            }
-            if i + 2 < input.len() {
-                if let (Some(hi), Some(lo)) = (hex_val(input[i + 1]), hex_val(input[i + 2])) {
-                    out.push((hi << 4) | lo);
-                    i += 3;
-                    continue;
-                }
-            }
-            return Err("invalid quoted-printable body");
-        }
-        out.push(input[i]);
-        i += 1;
-    }
-    Ok(out)
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
     use hmac::{Hmac, Mac};
     use setjoin_smtp::outbound::ForwardTransform;
     use sha2::Sha256;
@@ -586,13 +279,20 @@ mod tests {
                 .as_slice(),
         );
         qp_msg.extend_from_slice(&[0xC3, 0xA9]);
-        qp_msg.extend_from_slice(format!(" {}\r\n", tok.replace('=', "=3D")).as_bytes());
+        let mut overlong = qp_msg.clone();
+        overlong.extend_from_slice(format!(" {}\r\n", tok.replace('=', "=3D")).as_bytes());
+        assert!(
+            prep.apply(&overlong).is_err(),
+            "overlong quoted-printable line"
+        );
+        qp_msg.extend_from_slice(b" =\r\n");
+        qp_msg.extend_from_slice(mime::quoted_printable(&format!("{tok}\r\n")).as_bytes());
         let unwrapped_qp = prep.apply(&qp_msg).unwrap();
         let sep = unwrapped_qp
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
             .unwrap();
-        let decoded = setjoin_mime::decode_quoted_printable_lossless(&unwrapped_qp[sep + 4..]);
+        let decoded = setjoin_mime::decode_quoted_printable(&unwrapped_qp[sep + 4..]).unwrap();
         let decoded_str = String::from_utf8(decoded).unwrap();
         assert!(
             decoded_str.contains("Café https://external.test/img.png"),
@@ -603,11 +303,49 @@ mod tests {
         //    leaves malformed bodies untouched rather than rewriting them.
         let malformed_qp = format!(
             "From: a@test\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nliteral=ZZ {}\r\n",
-            tok.replace('=', "=3D")
+            mime::quoted_printable(&format!("\r\n{tok}"))
         );
         let err = prep
             .apply(malformed_qp.as_bytes())
             .expect_err("malformed QP escape =ZZ must return Err");
         assert_eq!(err, "invalid quoted-printable body");
+    }
+    #[test]
+    fn encoded_forwarding_requires_a_well_formed_transfer_and_valid_html() {
+        let key = b"forward-key";
+        let prep = ForwardPreparation(TokenKeys::from_derived(key, &[], 1));
+        let token = sign_token(key, "https://external.test/a");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(token);
+        let raw = |field: &str, body: &str| {
+            format!("Content-Type: text/plain\r\nContent-Transfer-Encoding: {field}\r\n\r\n{body}")
+        };
+        let valid = String::from_utf8(
+            encoded
+                .as_bytes()
+                .chunks(76)
+                .collect::<Vec<_>>()
+                .join(&b"\r\n"[..]),
+        )
+        .unwrap();
+        let output = prep.apply(raw("base64", &valid).as_bytes()).unwrap();
+        assert_eq!(
+            output,
+            raw(
+                "base64",
+                &base64::engine::general_purpose::STANDARD.encode("https://external.test/a")
+            )
+            .as_bytes()
+        );
+        assert!(prep.apply(raw("base64", &encoded).as_bytes()).is_err());
+        assert!(prep.apply(raw("base64 extra", &valid).as_bytes()).is_err());
+        let mut html = b"Content-Type: text/html\r\n\r\n\xff".to_vec();
+        html.extend_from_slice(
+            format!(
+                "<a href=\"{}\">go</a>",
+                sign_token(key, "https://external.test/b")
+            )
+            .as_bytes(),
+        );
+        assert!(prep.apply(&html).is_err());
     }
 }

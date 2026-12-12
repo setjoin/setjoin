@@ -141,7 +141,7 @@ async fn session_ticket_resumes_with_builtin_rustls_ticketer() {
 }
 
 #[tokio::test]
-async fn tls_handshake_is_bounded_by_go_thirty_second_budget() {
+async fn tls_handshake_has_a_thirty_second_deadline() {
     let files = Files::new("handshake-timeout");
     files.pair("localhost");
     let frontend = files.frontend();
@@ -157,7 +157,10 @@ async fn tls_handshake_is_bounded_by_go_thirty_second_budget() {
     ready.await.unwrap();
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(29)).await;
-    assert!(!server.is_finished(), "handshake ended before Go's budget");
+    assert!(
+        !server.is_finished(),
+        "handshake ended before the configured deadline"
+    );
     tokio::time::advance(Duration::from_secs(1)).await;
     let result = tokio::time::timeout(Duration::from_secs(1), server)
         .await
@@ -167,7 +170,7 @@ async fn tls_handshake_is_bounded_by_go_thirty_second_budget() {
 }
 
 #[test]
-fn go_tls_environment_names_select_the_configured_certificate() {
+fn tls_environment_names_select_the_configured_certificate() {
     let files = Files::new("go-env");
     let certificate = files.pair("localhost");
     let frontend = Frontend::from_env(&|name| match name {
@@ -176,7 +179,7 @@ fn go_tls_environment_names_select_the_configured_certificate() {
         _ => None,
     })
     .unwrap()
-    .expect("Go's TLS_CERT/TLS_KEY must activate the native frontend");
+    .expect("TLS_CERT/TLS_KEY must activate the native frontend");
     assert_eq!(frontend.served_chain(), vec![certificate]);
 }
 

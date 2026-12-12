@@ -1,6 +1,6 @@
 //! Reducer-backed inbound storage after configured mail authentication and ARC.
-//! #526 ports the enabled security pipeline. The baseline corpus retains its
-//! frozen-Go all-disabled configuration alongside the enabled recordings.
+//! Optional filters run before delivery. Group and quarantine decisions commit
+//! with their mailbox mutations through the worker-only reducer.
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 use serde_json::{json, Value};
 use setjoin_mime as mime;
@@ -109,15 +109,16 @@ impl Delivery {
     /// 4. Run post-commit blob re-PUT fence, webhook events, and iMIP.
     pub async fn deliver_all(
         &self,
-        from: &[u8],
+        from: &str,
         helo: &str,
         ip: &str,
         data: &[u8],
     ) -> Result<(), Failure> {
+        let headers = crate::message::Headers::parse(data).ok_or(Failure::InvalidHeaders)?;
         let mut rcpts = self.recipients.iter();
         let mut tasks = FuturesUnordered::new();
         for recipient in rcpts.by_ref().take(8) {
-            tasks.push(self.prepare(from, recipient, helo, ip, data));
+            tasks.push(self.prepare(from, recipient, helo, ip, data, &headers));
         }
         let mut first_err: Option<Failure> = None;
         let mut phish_dropped = false;
@@ -128,19 +129,14 @@ impl Delivery {
                     phish_dropped = true;
                     // #544 (owner-approved security fix 2026-11-05): an
                     // anti-phish rejection is a refusal, never a 250 that
-                    // silently drops the mail (the mutant restores Go's).
-                    if crate::mutants::on("smtp-phish-silent-drop") {
-                        Ok(None)
-                    } else {
-                        Err(Failure::AntiPhishRejected)
-                    }
+                    // silently drops the mail.
+                    Err(Failure::AntiPhishRejected)
                 }
-                Ok(PrepareOutcome::Ready(p)) => Ok(Some(*p)),
+                Ok(PrepareOutcome::Ready(p)) => Ok(*p),
                 Err(error) => Err(error),
             };
             match outcome {
-                Ok(Some(p)) => prepared.push(p),
-                Ok(None) => {}
+                Ok(p) => prepared.push(p),
                 Err(err) => {
                     if first_err.is_none()
                         || matches!(err, Failure::DmarcRejected)
@@ -152,7 +148,7 @@ impl Delivery {
                 }
             }
             if let Some(recipient) = rcpts.next() {
-                tasks.push(self.prepare(from, recipient, helo, ip, data));
+                tasks.push(self.prepare(from, recipient, helo, ip, data, &headers));
             }
         }
         if let Some(err) = first_err {
@@ -204,11 +200,11 @@ impl Delivery {
                 features.external_first_time,
             ),
         ] {
-            if !enabled || guc == WorkerSkipGuc::Fts {
-                if tx.set_skip_guc(guc, !enabled).await.is_err() {
-                    let _ = tx.rollback().await;
-                    return Err(Failure::Other);
-                }
+            if (!enabled || guc == WorkerSkipGuc::Fts)
+                && tx.set_skip_guc(guc, !enabled).await.is_err()
+            {
+                let _ = tx.rollback().await;
+                return Err(Failure::Other);
             }
         }
         struct Committed {
@@ -327,11 +323,12 @@ impl Delivery {
 
     async fn prepare(
         &self,
-        from: &[u8],
+        from: &str,
         to: &str,
         helo: &str,
         ip: &str,
         data: &[u8],
+        headers: &crate::message::Headers,
     ) -> Result<PrepareOutcome, Failure> {
         let db = self
             .db
@@ -342,19 +339,11 @@ impl Delivery {
         } else {
             Default::default()
         };
-        let (sender_name, sender) = mime::parse_from(&mime::extract_header(data, "From"));
-        let sender = mime::go_lossy(&sender);
-        let sender_name = mime::go_lossy(&sender_name);
+        let sender = headers.from.clone();
+        let sender_name = headers.from_name.as_str();
         let dmarc = if let Some(auth) = &self.auth {
-            auth.delivery_dmarc(
-                db,
-                &sender,
-                &mime::go_lossy(&mime::extract_header(data, "Message-Id")),
-                self.spf,
-                &mime::go_lossy(from),
-                &dkim,
-            )
-            .await
+            auth.delivery_dmarc(db, &sender, &headers.message_id, self.spf, from, &dkim)
+                .await
         } else {
             Default::default()
         };
@@ -366,7 +355,7 @@ impl Delivery {
                 db,
                 data,
                 &sender,
-                &mime::go_lossy(from),
+                from,
                 self.spf,
                 dmarc.result,
                 helo,
@@ -384,15 +373,14 @@ impl Delivery {
             now.strftime("%a, %d %b %Y %H:%M:%S %z")
         );
         let mut message = trace.into_bytes();
-        if !from.is_empty() && from != b"<>" {
+        if !from.is_empty() && from != "<>" {
             message.extend_from_slice(b"Return-Path: <");
-            message.extend_from_slice(from);
+            message.extend_from_slice(from.as_bytes());
             message.extend_from_slice(b">\r\n");
         }
         message.extend_from_slice(data);
         let trace_end = message.len() - data.len();
-        let h = |name| mime::go_lossy(&mime::extract_header(&message, name));
-        let mut message_id = h("Message-Id");
+        let mut message_id = headers.message_id.clone();
         if message_id.is_empty() {
             use ring::rand::SecureRandom;
             let mut id = [0u8; 16];
@@ -405,40 +393,32 @@ impl Delivery {
         let resolved_rcpt = resolve_recipient_mailbox(db, to).await;
         let resolved_mailbox_id = resolved_rcpt.map_or(0, |(mb, _)| mb);
         let resolved_user_id = resolved_rcpt.and_then(|(_, u)| u);
-        let smime = if enabled("feature.smime_verify") && !crate::mutants::on("inbound-no-smime") {
+        let smime = if enabled("feature.smime_verify") {
             self.inbound.smime(db, to, &sender, &message, true).await
         } else {
             None
         };
-        let mutate_body = smime.as_ref().is_none_or(|s| s.status != "valid")
-            || crate::mutants::on("inbound-smime-mutate-valid");
+        let mutate_body = smime.as_ref().is_none_or(|s| s.status != "valid");
         let (phish, evidence) = self
             .inbound
             .phish(
                 db,
                 self.flags.as_deref(),
                 resolved_mailbox_id,
-                &sender_name,
+                sender_name,
                 &sender,
             )
             .await;
         if phish == crate::inbound::Verdict::Reject {
             return Ok(PrepareOutcome::PhishDrop);
         }
-        let warned = (mutate_body
-            && phish == crate::inbound::Verdict::Warn
-            && !crate::mutants::on("inbound-no-phish-warning"))
-        .then(|| crate::inbound::inject(data, &evidence));
+        let warned = (mutate_body && phish == crate::inbound::Verdict::Warn)
+            .then(|| crate::inbound::inject(data, &evidence));
         let data = warned.as_deref().unwrap_or(data);
-        // Go preserves envelope bytes until PostgreSQL rejects invalid UTF-8.
-        // JSON-encoded MIME fields instead use Go's replacement-rune behavior.
-        let from = std::str::from_utf8(from).map_err(|_| "invalid SMTP envelope encoding")?;
-        let list_id = h("List-Id");
+        let list_id = &headers.list_id;
         let mut external = false;
         let mut spoof = false;
-        if enabled("feature.external_sender_warn")
-            && !crate::mutants::on("inbound-no-sender-warning")
-        {
+        if enabled("feature.external_sender_warn") {
             external = if let Some((_, domain)) =
                 sender.rsplit_once('@').filter(|(_, d)| !d.is_empty())
             {
@@ -462,7 +442,7 @@ impl Delivery {
         }
         let (mut spam_score, mut spam_symbols) = (0.0f64, Vec::<String>::new());
         let mut rbl = Vec::new();
-        if enabled("feature.rbl") && !crate::mutants::on("inbound-no-rbl") {
+        if enabled("feature.rbl") {
             if let (Some(auth), Ok(ip)) = (&self.auth, ip.parse::<std::net::IpAddr>()) {
                 let reverse = match ip.to_canonical() {
                     std::net::IpAddr::V4(ip) => ip
@@ -499,7 +479,7 @@ impl Delivery {
                 }
             }
         }
-        if enabled("feature.spam_scoring") && !crate::mutants::on("inbound-no-spam-score") {
+        if enabled("feature.spam_scoring") {
             spam_score += rbl.len() as f64 * 2.0;
             spam_symbols.extend(rbl.into_iter().map(|p| format!("RBL_{p}")));
             if mime::extract_header(data, "Message-Id").is_empty() {
@@ -515,8 +495,8 @@ impl Delivery {
                 spam_score += 1.0;
                 spam_symbols.push("HTML_ONLY".into());
             }
-            let raw_subject = mime::go_lossy(&mime::extract_header(data, "Subject"));
-            let subject = mime::go_lossy(&mime::to_lower(raw_subject.as_bytes()));
+            let raw_subject = &headers.subject;
+            let subject = raw_subject.to_ascii_lowercase();
             if [
                 "viagra",
                 "cialis",
@@ -543,7 +523,7 @@ impl Delivery {
                 spam_symbols.push("ALL_CAPS".into());
             }
         }
-        if enabled("feature.spam_ml_detectors") && !crate::mutants::on("inbound-no-ml-detectors") {
+        if enabled("feature.spam_ml_detectors") {
             let (score, symbols) = crate::inbound::scoring::detectors(
                 data,
                 from,
@@ -555,7 +535,7 @@ impl Delivery {
             spam_score += score;
             spam_symbols.extend(symbols);
         }
-        let mut condemned = if enabled("feature.clamav") && !crate::mutants::on("inbound-no-av") {
+        let mut condemned = if enabled("feature.clamav") {
             if let Some(clamd) = &self.inbound.clamav {
                 clamd
                     .scan(data)
@@ -567,10 +547,7 @@ impl Delivery {
         } else {
             Vec::new()
         };
-        if condemned.is_empty()
-            && crate::inbound::risky(data)
-            && !crate::mutants::on("inbound-no-sandbox")
-        {
+        if condemned.is_empty() && crate::inbound::risky(data) {
             if let (Some(cape), Some((_, domain))) = (&self.inbound.sandbox, to.rsplit_once('@')) {
                 let rows = crate::worker_query(
                     db,
@@ -596,10 +573,7 @@ impl Delivery {
             }
         }
         let mut linked = None;
-        if (mutate_body || crate::mutants::on("inbound-link-ignore-signature"))
-            && enabled("feature.link_protect_rewrite")
-            && !crate::mutants::on("inbound-no-link")
-        {
+        if mutate_body && enabled("feature.link_protect_rewrite") {
             if let Some(links) = self
                 .inbound
                 .config
@@ -614,18 +588,12 @@ impl Delivery {
                     resolved_mailbox_id,
                 ) {
                     Ok((bytes, count)) if count > 0 => linked = Some(bytes),
-                    Err(_)
-                        if condemned.is_empty()
-                            && !crate::mutants::on("inbound-no-mime-condemnation") =>
-                    {
-                        condemned = b"MIME:unparseable".to_vec()
-                    }
+                    Err(_) if condemned.is_empty() => condemned = b"MIME:unparseable".to_vec(),
                     _ => {}
                 }
             }
         }
-        // Go refreshes body extraction after a successful rewrite, while its
-        // parsed envelope/header snapshot remains the pristine original.
+        // Index rewritten body parts while retaining the authenticated headers.
         let rewritten_message = linked.as_ref().map(|bytes| {
             let mut rebuilt = message[..trace_end].to_vec();
             rebuilt.extend_from_slice(bytes);
@@ -634,16 +602,17 @@ impl Delivery {
         let body_message = rewritten_message.as_deref().unwrap_or(&message).to_vec();
         let data = linked.as_deref().unwrap_or(data).to_vec();
         let raw_ref = format!("inbound/{}", hex(&Sha256::digest(&data)));
+        let (body_text, body_html) = crate::message::body(&body_message);
+        let addresses =
+            |raw: &str| serde_json::from_str::<Value>(raw).map_err(|_| Failure::InvalidHeaders);
         let mut params = json!({
          "p_raw_ref":raw_ref,"p_message_id":message_id,"p_from_addr":sender,"p_from_name":sender_name,"p_rcpt_addr":to,
-         "p_to_addrs":serde_json::from_str::<Value>(&mime::parse_address_list(&mime::extract_header(&message,"To"))).unwrap_or_else(|_|json!([])),
-         "p_cc_addrs":serde_json::from_str::<Value>(&mime::parse_address_list(&mime::extract_header(&message,"Cc"))).unwrap_or_else(|_|json!([])),
-         "p_bcc_addrs":serde_json::from_str::<Value>(&mime::parse_address_list(&mime::extract_header(&message,"Bcc"))).unwrap_or_else(|_|json!([])),
-         "p_subject":h("Subject"),"p_in_reply_to":h("In-Reply-To"),"p_references_hdr":h("References"),
-         "p_body_text":mime::go_lossy(&mime::extract_body_text(&body_message)),"p_body_html":mime::go_lossy(&mime::extract_body_html(&body_message)),
+         "p_to_addrs":addresses(&headers.to)?,"p_cc_addrs":addresses(&headers.cc)?,"p_bcc_addrs":addresses(&headers.bcc)?,
+         "p_subject":headers.subject,"p_in_reply_to":headers.in_reply_to,"p_references_hdr":headers.references,
+         "p_body_text":body_text,"p_body_html":body_html,
          "p_size_bytes":data.len(),"p_has_attachments":message.windows(31).any(|w|w==b"Content-Disposition: attachment"),"p_sent_at":now.timestamp().to_string(),
          "p_spf_result":self.spf,"p_dkim_result":dkim.result,"p_dmarc_result":dmarc.result,"p_spam_score":spam_score,"p_spam_headers":if spam_symbols.is_empty(){Value::Null}else{json!(spam_symbols)},
-         "p_vote_response":h("X-Mailserver-Vote-Response"),"p_crypto_type":crypto_type(&h("Content-Type")),
+         "p_vote_response":headers.vote,"p_crypto_type":crypto_type(&headers.content_type),
          "p_is_external":external,"p_sender_display_name":sender_name,"p_is_name_spoof":spoof,"p_depth":0,
          "p_list_id":if list_id.is_empty(){Value::Null}else{json!(list_id)},
          "p_smime_status":null,"p_smime_signer_email":null,"p_smime_signer_cn":null,"p_smime_issuer_cn":null
@@ -686,14 +655,9 @@ impl Delivery {
                     break;
                 }
             }
-            if !listed && enabled("feature.ml_spam") && !crate::mutants::on("inbound-no-ftrl") {
+            if !listed && enabled("feature.ml_spam") {
                 if let Some(batch) = &self.spam_batch {
-                    if let Ok(score) = batch
-                        .lock()
-                        .await
-                        .score(user, &data, true)
-                        .await
-                    {
+                    if let Ok(score) = batch.lock().await.score(user, &data, true).await {
                         if score > 0.7 {
                             params["p_spam_score"] =
                                 json!(params["p_spam_score"].as_f64().unwrap_or(0.0).max(7.0));
@@ -711,19 +675,7 @@ impl Delivery {
         if let Some(blobs) = &self.blobs {
             blobs.put(&raw_ref, &data).await?
         }
-        // Go's encoding/json emits integral float64 scores without `.0`.
-        // The verbatim moderation replay payload exposes that representation.
-        let score = params["p_spam_score"].as_f64().unwrap_or(0.0);
-        if score.fract() == 0.0 && score.abs() < (1u64 << 53) as f64 {
-            params["p_spam_score"] = json!(score as i64);
-        }
-        let moderation =
-            enabled("approval.group_moderation") && !crate::mutants::on("inbound-no-moderation");
-        let condemned = if crate::mutants::on("inbound-no-condemnation") {
-            Vec::new()
-        } else {
-            condemned
-        };
+        let moderation = enabled("approval.group_moderation");
         Ok(PrepareOutcome::Ready(Box::new(Prepared {
             to: to.to_owned(),
             from: from.to_owned(),
@@ -771,6 +723,7 @@ fn crypto_type(ct: &str) -> &'static str {
     "none"
 }
 pub(crate) enum Failure {
+    InvalidHeaders,
     GroupRejected,
     DmarcAntiPhishRejected,
     AntiPhishRejected,
@@ -791,6 +744,7 @@ impl From<&str> for Failure {
 }
 pub(crate) fn failure(error: &Failure) -> &'static str {
     match error {
+        Failure::InvalidHeaders => "554 5.6.0 Invalid message headers\r\n",
         Failure::GroupRejected => {
             "550 5.7.1 Message rejected: sender not permitted to post to this group\r\n"
         }

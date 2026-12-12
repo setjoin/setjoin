@@ -1,4 +1,4 @@
-//! Transport with Go's `readLineLimited` framing: a command line is capped at
+//! The transport caps a command line at
 //! 64 KiB including its newline, and each line read is bounded by 30 minutes.
 use std::{io, time::Duration};
 use tokio::{
@@ -35,8 +35,7 @@ impl Conn {
         }
     }
 
-    /// Bytes buffered behind the previous command are dropped on a TLS upgrade,
-    /// as frozen Go abandons its old bufio.Reader.
+    /// Discard all buffered plaintext on a TLS upgrade.
     pub(crate) fn discard_buffered(&mut self) {
         self.buf.clear();
     }
@@ -60,7 +59,7 @@ impl Conn {
                 return Ok(self.buf.drain(..=i).collect());
             }
             if self.buf.len() >= MAX_LINE {
-                // Go consumed exactly the capped bytes; the rest stays queued.
+                // Callers must close the stream or discard the rest of the line.
                 self.buf.drain(..MAX_LINE);
                 return Err(LineError::TooLong);
             }
@@ -71,7 +70,7 @@ impl Conn {
         }
     }
 
-    /// Exactly `n` bytes (Go's `io.ReadFull`); EOF before that is an error.
+    /// Exactly `n` bytes; EOF before that is an error.
     pub(crate) async fn read_exact(&mut self, n: usize) -> Result<Vec<u8>, LineError> {
         while self.buf.len() < n {
             match self.read_some().await {

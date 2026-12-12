@@ -1,10 +1,6 @@
 //! DANE certificate decisions made inside the TLS handshake (RFC 6698/7671/7672).
 //!
-//! Owner-approved security fixes 2026-11-05 (#500). Frozen Go validated PKIX
-//! first and scanned TLSA records afterwards, so DANE-EE could never skip PKIX,
-//! usage 0/2 matched *any* certificate the peer chose to present (no chain linkage),
-//! and a TLS session was labelled DANE-validated whenever the feature was on, even
-//! when no record had matched. Here a verifier decides before any application byte:
+//! Verify the authenticated TLSA policy before sending any application bytes (#500).
 //! - usage 3 (DANE-EE): the leaf matches; PKIX, name and validity are skipped;
 //! - usage 2 (DANE-TA): a *presented non-leaf* certificate matches and the leaf
 //!   verifies (signatures, validity, server name) with that certificate as the only
@@ -142,44 +138,22 @@ impl Trust {
                     })
             };
             let accepted = match record.usage {
-                3 => {
-                    if crate::mutants::on("dane-ee-requires-pkix") {
-                        // Frozen Go: PKIX (including the name) always ran first.
-                        pkix().is_ok() && associates(record, end_entity)
-                    } else {
-                        associates(record, end_entity)
-                    }
-                }
+                3 => associates(record, end_entity),
                 1 => {
                     let ok = *pkix_result.get_or_insert_with(|| pkix().is_ok());
                     ok && associates(record, end_entity)
                 }
-                2 => {
-                    if crate::mutants::on("dane-ca-without-linkage") {
-                        // Frozen Go: any presented certificate (even the leaf) matched.
-                        std::iter::once(end_entity)
-                            .chain(intermediates)
-                            .any(|c| associates(record, c))
-                    } else {
-                        intermediates
-                            .iter()
-                            .filter(|c| associates(record, c))
-                            .any(linked)
-                    }
-                }
+                2 => intermediates
+                    .iter()
+                    .filter(|c| associates(record, c))
+                    .any(linked),
                 _ => {
-                    if crate::mutants::on("dane-ca-without-linkage") {
-                        std::iter::once(end_entity)
-                            .chain(intermediates)
-                            .any(|c| associates(record, c))
-                    } else {
-                        let ok = *pkix_result.get_or_insert_with(|| pkix().is_ok());
-                        ok && intermediates
-                            .iter()
-                            .chain(self.anchors.iter())
-                            .filter(|c| associates(record, c))
-                            .any(linked)
-                    }
+                    let ok = *pkix_result.get_or_insert_with(|| pkix().is_ok());
+                    ok && intermediates
+                        .iter()
+                        .chain(self.anchors.iter())
+                        .filter(|c| associates(record, c))
+                        .any(linked)
                 }
             };
             if accepted {

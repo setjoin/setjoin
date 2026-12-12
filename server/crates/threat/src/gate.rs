@@ -1,4 +1,4 @@
-//! Frozen shared/threat non-HTTP pipeline. No protocol owns a second policy engine.
+//! Shared admission and refusal policy for protocol and HTTP requests.
 use crate::Error;
 use futures_util::future::BoxFuture;
 use setjoin_authz::{
@@ -167,13 +167,13 @@ impl Default for Config {
 /// How the captcha/tarpit step runs (#349).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptchaStep {
-    /// Protocol listeners (Go `skipCaptcha=true`): neither captcha nor tarpit.
+    /// Protocol listeners skip captcha and tarpit.
     Skip,
     /// HTTP without a captcha token: captcha threshold, then tarpit.
     Full,
     /// HTTP with a captcha token that failed verification or its single-use claim:
     /// tarpit and every later step, no captcha threshold (#349 divergence
-    /// failed-captcha-runs-pipeline). A verified, claimed token runs `Skip`, as in Go.
+    /// failed-captcha-runs-pipeline). A verified, claimed token runs `Skip`.
     TarpitOnly,
 }
 /// Pre-auth worker-credential connections (#367): lockout_check, detect_spray
@@ -192,7 +192,7 @@ pub struct WorkerPools {
 }
 
 impl WorkerPools {
-    /// `DB_WORKER_DSN` when set, otherwise Go's request-DSN fallback.
+    /// `DB_WORKER_DSN` when set, otherwise the request DSN.
     pub fn from_dsns(request_dsn: &str, worker_dsn: Option<&str>) -> Result<Self, Error> {
         Self::from_dsn(worker_dsn.filter(|s| !s.is_empty()).unwrap_or(request_dsn))
     }
@@ -251,7 +251,7 @@ impl Gate {
             geo,
         });
         gate.reload_flags().await?;
-        // Go's startup drift tripwire: an explicit environment override counts
+        // An explicit environment override counts
         // as a value, but a missing seeded security control must refuse boot.
         let missing: Vec<_> = {
             let flags = gate.flags.read().unwrap();
@@ -298,7 +298,7 @@ impl Gate {
                 Ok(())
             }
             Err(e) => {
-                // Go's conservative security defaults on failed authoritative reload.
+                // Apply conservative defaults on failed authoritative reload.
                 let mut flags = self.flags.write().unwrap();
                 for k in [
                     "threat_feed",
@@ -430,7 +430,7 @@ impl Gate {
         let country = self.country(meta);
         let mut hits = 0_i64;
         if self.enabled("feature.threat_feed") {
-            // Go parity (interceptor.go:619-624): a failed feed lookup scores 0 hits; see DOX (#367).
+            // A failed feed lookup scores zero hits (#367).
             hits=tokio::time::timeout(Duration::from_secs(3),self.pool.run_public_read_pipelined("SELECT COUNT(*) FROM (SELECT 1 FROM threat_feed_blocks WHERE cidr >>= $1::inet LIMIT 2) AS hits",&[(&meta.source_ip,Type::TEXT)])).await.ok().and_then(Result::ok).and_then(|r|r.first().map(|r|r.get(0))).unwrap_or(0);
         }
         let rule = tokio::time::timeout(
@@ -449,19 +449,16 @@ impl Gate {
                     Ok(action) if action == "allow" => return Decision::allow(),
                     Ok(_) => {}
                     Err(_) => {
-                        // Divergence (#367): Go proceeds (interceptor.go:668).
                         LOG_IP_RULES.emit("ip rule check unavailable; failing closed", "decode");
                         return Decision::reject("ip_rules_unavailable");
                     }
                 },
             },
             Ok(Err(e)) => {
-                // Divergence (#367): Go proceeds (interceptor.go:668).
                 LOG_IP_RULES.emit("ip rule check unavailable; failing closed", sqlstate_of(&e));
                 return Decision::reject("ip_rules_unavailable");
             }
             Err(_) => {
-                // Divergence (#367): Go proceeds (interceptor.go:668).
                 LOG_IP_RULES.emit("ip rule check unavailable; failing closed", "timeout");
                 return Decision::reject("ip_rules_unavailable");
             }
@@ -481,7 +478,6 @@ impl Gate {
                     return Decision::new(ThreatAction::Reject, "lockout", lockout_delay(secs));
                 }
                 Err(code) => {
-                    // Divergence (#367): Go fails open (shared/threat/lockout.go:46-50).
                     LOG_LOCKOUT.emit("lockout check unavailable; failing closed", &code);
                     return Decision::reject("lockout_unavailable");
                 }
@@ -509,7 +505,7 @@ impl Gate {
             match detected {
                 Ok(false) => {}
                 Ok(true) => {
-                    // Go's best-effort side effects, in order, one checkout each.
+                    // Run best-effort side effects in order, one checkout each.
                     let _ = self
                         .worker
                         .check
@@ -545,7 +541,6 @@ impl Gate {
                     return Decision::reject("spray_detected");
                 }
                 Err(code) => {
-                    // Divergence (#367): Go fails open (shared/threat/spray.go:31-37).
                     LOG_SPRAY.emit("spray check unavailable; failing closed", &code);
                     return Decision::reject("spray_unavailable");
                 }
@@ -566,7 +561,6 @@ impl Gate {
             let (fails, tarpit) = match counts {
                 Ok(v) => v,
                 Err(code) => {
-                    // Divergence (#367): Go scores 0 (interceptor.go:731-733).
                     LOG_CAPTCHA.emit("captcha/tarpit count unavailable; failing closed", &code);
                     return Decision::reject("captcha_unavailable");
                 }
@@ -607,7 +601,6 @@ impl Gate {
                 }
                 Ok(_) => {}
                 Err(code) => {
-                    // Divergence (#367): Go fails open (shared/threat/ratelimit.go:25-29).
                     LOG_RATE_LIMIT.emit("rate limit unavailable; failing closed", &code);
                     return Decision::reject("rate_limit_unavailable");
                 }
@@ -665,8 +658,8 @@ impl Gate {
                 .await;
         }
         if !meta.username.is_empty() {
-            // Reserved record pool (#367). Keep ONE statement per key (Go
-            // lockout.go:61-63): a failing `user:` key (NUL, oversized index
+            // Reserved record pool (#367). Keep one statement per key.
+            // A failing `user:` key (NUL, oversized index
             // entry) must not roll back the `ip:` key. Never fold into unnest.
             let keys = self.keys(meta);
             if success {
@@ -851,9 +844,8 @@ impl ThreatGate for Gate {
         })
     }
 }
-/// Go stepIPRules (shared/threat/interceptor.go:652): first rule by action, 3 s
-/// bound; `expires_at` is ignored exactly as Go does. Errors require rejection
-/// with `ip_rules_unavailable`, matching Gate::decide's approved divergence.
+/// Use the first rule by action within a three-second budget. The query
+/// ignores `expires_at`. Reject errors with `ip_rules_unavailable` (#367).
 #[allow(clippy::result_unit_err)]
 pub async fn ip_rule_blocked(pool: &AppPool, source_ip: &str) -> Result<bool, ()> {
     let rows = tokio::time::timeout(
@@ -910,12 +902,11 @@ pub fn refusal_budget(outcome: &str, config: &Config) -> Option<(i32, i64)> {
 /// replenishment: at most one row per window.
 /// The probe relies on auth_attempts_admin_read (V064, USING true): if the native-RLS flip
 /// narrows SELECT for this credential, the probe sees 0 rows and the budget silently turns
-/// off (Go's unbounded behaviour) — keep this statement on a credential that can read.
+/// off. Keep this statement on a credential that can read.
 pub const REFUSAL_INSERT: &str = "INSERT INTO auth_attempts(source_ip,target_username,protocol,outcome,geo_country,device_fingerprint) SELECT $1::inet,$2,$3,$4,$5,$6 WHERE ((SELECT count(*) FROM (SELECT 1 FROM auth_attempts WHERE source_ip=$1::inet AND outcome=$4 AND occurred_at>now()-make_interval(secs=>$7::float8) LIMIT $8) AS seen)<$8) OR ($4='captcha_needed' AND NOT EXISTS (SELECT 1 FROM auth_attempts WHERE source_ip=$1::inet AND outcome=$4 AND occurred_at>now()-make_interval(secs=>$7::float8/(2*$8))))";
 
 /// Decode one `lockout_check` row (#367). No row or a NULL `locked` is an
-/// error (fail closed); locked with an unreadable remainder stays locked
-/// (Go lockout.go:38-44).
+/// error (fail closed). An unreadable remainder keeps the account locked.
 fn lockout_from(row: Option<(Option<bool>, Option<f64>)>) -> Result<Option<f64>, ()> {
     match row {
         None | Some((None, _)) => Err(()),
@@ -924,7 +915,7 @@ fn lockout_from(row: Option<(Option<bool>, Option<f64>)>) -> Result<Option<f64>,
     }
 }
 
-/// Go's tarpit-convention bound on the lockout response delay (15 s).
+/// Bound the lockout response delay to 15 seconds.
 fn lockout_delay(secs: f64) -> Duration {
     Duration::from_secs((secs.max(0.) as u64).min(15))
 }
@@ -982,7 +973,7 @@ fn prefix(s: &str, max: usize) -> &str {
 }
 
 impl Config {
-    /// Frozen boot knobs; environment/YAML precedence belongs to each binary.
+    /// Startup configuration. Each binary sets environment/YAML precedence.
     pub fn from_lookup(get: &dyn Fn(&str, &str) -> Option<String>) -> Result<Self, String> {
         let mut c = Self::default();
         for (env, path, key) in [
@@ -1192,7 +1183,7 @@ mod tests {
     }
 
     #[test]
-    fn lockout_delay_keeps_go_bound() {
+    fn lockout_delay_is_bounded_to_fifteen_seconds() {
         assert_eq!(lockout_delay(0.), Duration::ZERO);
         assert_eq!(lockout_delay(3.9), Duration::from_secs(3));
         assert_eq!(lockout_delay(900.), Duration::from_secs(15));
@@ -1268,14 +1259,16 @@ mod tests {
     fn refusal_budget_bounds_rows_without_starving_the_tarpit() {
         let default = Config::default();
         assert_eq!(refusal_budget("captcha_needed", &default), Some((900, 30)));
-        let mut high = Config::default();
-        high.tarpit_threshold = 100;
+        let high = Config {
+            tarpit_threshold: 100,
+            ..Config::default()
+        };
         assert_eq!(refusal_budget("captcha_needed", &high), Some((900, 101)));
         for config in [&default, &high] {
             let (window, max) = refusal_budget("captcha_needed", config).unwrap();
             // A full budget of max-1 rows still meets the threshold with the delay at its
             // 15 s cap; replenishment (REFUSAL_INSERT) only adds rows on top of that.
-            assert!(max - 1 >= i64::from(config.tarpit_threshold));
+            assert!(max > i64::from(config.tarpit_threshold));
             assert!(500 * (max - 1) + 500 >= 15_000);
             assert!(window > 0);
         }
@@ -1302,15 +1295,19 @@ mod tests {
         ] {
             assert_eq!(refusal_budget(outcome, &default), None, "{outcome}");
         }
-        let mut long = Config::default();
-        long.tarpit_window_mins = 43_200;
+        let long = Config {
+            tarpit_window_mins: 43_200,
+            ..Config::default()
+        };
         assert_eq!(
             refusal_budget("captcha_needed", &long),
             Some((2_592_000, 30))
         );
         for minutes in [0, -5] {
-            let mut clamped = Config::default();
-            clamped.tarpit_window_mins = minutes;
+            let clamped = Config {
+                tarpit_window_mins: minutes,
+                ..Config::default()
+            };
             assert_eq!(refusal_budget("captcha_needed", &clamped), Some((60, 30)));
         }
     }
@@ -1392,7 +1389,7 @@ mod tests {
     }
 
     /// An HTTP request without a username still pays the lockout check (#349),
-    /// so an unreachable worker pool rejects it; protocol listeners keep Go's skip.
+    /// so an unreachable worker pool rejects it. Protocol listeners skip this case.
     #[tokio::test]
     async fn http_without_username_still_checks_the_ip_lock() {
         // The request pool must be reachable so the ip-rule check passes and the

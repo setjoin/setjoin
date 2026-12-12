@@ -1,6 +1,5 @@
-"""Author the listener oracle's stimuli (v2-requests.json). It never produces or
-overwrites Go's recorded responses: those come only from the frozen Go listener
-via mailserver/internal/federation/listener_oracle_record_test.go."""
+"""Build only independent federation peer inputs and disposable SQL seeds."""
+
 
 import json
 from pathlib import Path
@@ -107,21 +106,20 @@ ok("hs_ok_ed25519_no_eku", "alpha", "alpha.test")
 ok("hs_ok_p256_server_client_eku", "bravo", "bravo.test")
 ok("hs_ok_rsa_email_eku_only", "charlie", "charlie.test")
 case(
-    "hs_ok_case_insensitive_keys",
+    "hs_reject_case_insensitive_keys",
     [
         send(
             '{"KIND":"hello","Payload":{"FromDomain":"alpha.test","VER":1,"caps":["x"],"resumeFromSeq":5}}'
         ),
         read(1),
-        quiet(300),
     ],
 )
 case(
-    "hs_ok_unicode_fold_keys",
+    "hs_reject_unicode_fold_keys",
     [send('{"KIND":"hello","Payload":{"fromDomain":"alpha.test","ver":1}}'), read(1)],
 )
 case(
-    "hs_ok_extra_fields",
+    "hs_reject_extra_fields",
     [
         send(
             '{"kind":"hello","stanzaId":"zz","extra":[1,{"a":null}],"payload":{"fromDomain":"alpha.test","ver":9,"unknown":true}}'
@@ -298,6 +296,15 @@ case(
             f'{{"kind":"msg","stanzaId":"n1","payload":{{"peerSeq":1,"contentType":"{CHAT}","payload":{{"fromAddr":"alice@alpha.test","toAddr":"carol@zulu.test","body":"a\\ud800b","clientMsgId":"n1"}}}}}}'
         ),
         read(1),
+        # A broken transport document cannot consume sequence 1. Reconnect,
+        # verify the gap and retry both messages under the original sequence.
+        {"op": "reconnect"},
+        hello(),
+        read(1),
+        chat(2),
+        read(1),
+        chat(1),
+        read(1),
         chat(2),
         read(1),
     ],
@@ -342,7 +349,7 @@ case(
     [hello(), read(1), chat(1, stanza='s<1>&é"\\'), read(1)],
 )
 case(
-    "chat_ack_stanza_invalid_utf8",
+    "chat_invalid_utf8_closes_stream",
     [
         hello(),
         read(1),
@@ -571,8 +578,12 @@ case(
     ],
 )
 case(
-    "empty_kind_ignored",
-    [hello(), read(1), send("null"), send("{}"), quiet(300), chat(1), read(1)],
+    "bad_empty_kind_halts",
+    [
+        hello(), read(1), send("null"), read(1),
+        {"op": "reconnect"}, hello(), read(1), send("{}"), read(1),
+        {"op": "reconnect"}, hello(), read(1), quiet(300), chat(1), read(1),
+    ],
 )
 case(
     "hello_midstream_ignored",
@@ -598,8 +609,11 @@ case(
 )
 case("bad_json_midstream_halts", [hello(), read(1), send("{not json"), read(1)])
 case(
-    "ack_empty_object_is_zero",
-    [hello(), read(1), send(frame("ack", payload={})), quiet(300), chat(1), read(1)],
+    "ack_empty_object_halts",
+    [
+        hello(), read(1), send(frame("ack", payload={})), read(1),
+        {"op": "reconnect"}, hello(), read(1), quiet(300), chat(1), read(1),
+    ],
 )
 
 # ---- server-initiated sends (outbox)
@@ -892,10 +906,7 @@ case(
     ],
 )
 
-# A peer may receive Go's last write before Go updates its sentCursor. A
-# zero-latency receipt then spuriously trips its forged-ack guard. Model the
-# receiving peer's apply/ack latency explicitly; retain the original recording
-# unchanged as evidence of this Go race. No response bytes are normalized.
+# Model the peer processing a delivered batch before sending a receipt.
 for c in CASES:
     if c["name"].startswith("out_"):
         settled = []
@@ -906,6 +917,6 @@ for c in CASES:
         c["steps"] = settled
 
 (ROOT / "v2-requests.json").write_text(
-    json.dumps({"cases": CASES}, indent=1, ensure_ascii=False) + "\n"
+    json.dumps({"cases": CASES}, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
 )
 print(len(CASES), "cases")

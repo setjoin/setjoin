@@ -10,7 +10,6 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::watch,
     task::JoinHandle,
@@ -88,7 +87,7 @@ async fn lost_commit(cut: CommitCut) {
         .batch_execute(include_str!("../oracle/seed.sql"))
         .await
         .unwrap();
-    let (dsn, proxy_stop, proxy_task, cuts) = proxy(&db.dsn, cut).await;
+    let (dsn, proxy_stop, proxy_task, cuts) = proxy(db.worker_dsn(), cut).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
@@ -96,43 +95,28 @@ async fn lost_commit(cut: CommitCut) {
         .with_database(setjoin_pg::WorkerPool::from_dsn(&dsn, 8).unwrap());
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
     let outcome = std::panic::AssertUnwindSafe(async {
-        let mut socket = TcpStream::connect(addr).await.unwrap();
-        let corpus: serde_json::Value =
-            serde_json::from_str(include_str!("../oracle/delivery-go.json")).unwrap();
-        for (index, step) in corpus[0]["steps"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .take(6)
-            .enumerate()
-        {
-            socket
-                .write_all(step["send"].as_str().unwrap().as_bytes())
-                .await
-                .unwrap();
-            let expected = if index == 5 {
-                "451 4.3.0 Temporary failure, please try again later\r\n"
-            } else {
-                step["reply"].as_str().unwrap()
-            };
-            let mut actual = vec![0; expected.len()];
-            tokio::time::timeout(Duration::from_secs(15), socket.read_exact(&mut actual))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                actual,
-                expected.as_bytes(),
-                "a lost COMMIT must never report success"
-            );
+        let mut socket = crate::smtp_peer::Peer::connect(addr).await;
+        let scripts: serde_json::Value =
+            serde_json::from_str(include_str!("../oracle/delivery-requests.json")).unwrap();
+        let steps = scripts[0]["steps"].as_array().unwrap();
+        assert_eq!(scripts[0]["name"], "deliver-and-repeat");
+        socket.reply(220, "mailserver ESMTP").await;
+        socket
+            .send(steps[1]["send"].as_str().unwrap().as_bytes())
+            .await;
+        socket.ehlo(None).await;
+        for (step, (code, text)) in steps[2..6].iter().zip([
+            (250, "OK"),
+            (250, "OK"),
+            (354, "Start mail input; end with <CRLF>.<CRLF>"),
+            (451, "4.3.0 Temporary failure, please try again later"),
+        ]) {
+            socket.send(step["send"].as_str().unwrap().as_bytes()).await;
+            socket.reply(code, text).await;
         }
-        socket.write_all(b"QUIT\r\n").await.unwrap();
-        let mut end = Vec::new();
-        tokio::time::timeout(Duration::from_secs(15), socket.read_to_end(&mut end))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(end, b"221 Bye\r\n");
+        socket.send(b"QUIT\r\n").await;
+        socket.reply(221, "Bye").await;
+        socket.closed().await;
         tokio::time::timeout(Duration::from_secs(3), async {
             while cuts.load(Ordering::SeqCst) == 0 {
                 tokio::task::yield_now().await

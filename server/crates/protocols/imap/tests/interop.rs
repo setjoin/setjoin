@@ -3,7 +3,7 @@
 //! profile, STARTTLS and implicit TLS with CA verification. The client image is the pinned
 //! `setjoin-interop-imap:local` (`.github/ci/images.lock`, `scripts/build-interop-images.sh`), never
 //! built, tagged or removed here (#141); the client container is named
-//! `gofree-imap1-interop-client-*`, bounded and `--rm`. Docker is required,
+//! `setjoin-imap1-interop-client-*`, bounded and `--rm`. Docker is required,
 //! never skipped. Staged scope: login, capability, namespace, SELECT/EXAMINE;
 //! message-level commands are exercised by #344/#345.
 use crate::common;
@@ -17,9 +17,8 @@ const IMAGE: &str = "setjoin-interop-imap:local";
 
 #[tokio::test]
 async fn test_imap_container_client_session() {
-    let Some(db) = setjoin_conformance::harness::Db::for_case("imap-interop") else {
-        return;
-    };
+    let db =
+        setjoin_conformance::harness::Db::for_case("imap-interop").expect("disposable PostgreSQL");
     let owner = db.connect().await.unwrap();
     seed(&owner).await;
     let hashes: serde_json::Value =
@@ -37,7 +36,7 @@ async fn test_imap_container_client_session() {
             Arc::new(server(&db, transport)).serve(listener, rx.clone()),
         ));
     }
-    let name = format!("gofree-imap1-interop-client-{pid}");
+    let name = format!("setjoin-imap1-interop-client-{pid}");
     let image_name = IMAGE.to_string();
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/interop_client.py");
     let ca = concat!(

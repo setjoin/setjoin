@@ -1,40 +1,47 @@
-//! The recorded DKIM vectors must not rot (#472): Go signs with a near-term `x=`, so a vector
-//! that was valid on the day it was recorded flipped to an expired verdict a day later.
-//! `oracle/refresh-dkim-validity.py` moves every real instant to 2100; the deliberate
-//! `x=2`-style cases (not a plausible instant) stay as recorded.
+//! A valid pre-signed mail fixture must stay valid throughout the supported
+//! test horizon (#472). Explicit synthetic expiry tests use t=1, x=2.
 #[test]
-fn recorded_dkim_signatures_do_not_expire_within_a_decade() {
+fn dkim_fixture_validity_exceeds_a_decade() {
     let horizon = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs()
         + 10 * 365 * 86_400;
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("oracle");
     let mut checked = 0;
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let text = std::fs::read_to_string(&path).unwrap();
-        let mut rest = text.as_str();
-        while let Some(at) = rest.find("DKIM-Signature:") {
-            rest = &rest[at + 15..];
-            // Only this header's own tags: stop at the first line break of the header.
-            let header = rest.split("\\r\\n").next().unwrap_or("");
-            if let Some(x) = header.split("; x=").nth(1) {
-                let digits: String = x.chars().take_while(char::is_ascii_digit).collect();
-                if let Ok(x) = digits.parse::<u64>() {
-                    // A real instant (after 2023) is a rotting vector; tiny values are deliberate.
-                    assert!(
-                        x < 1_700_000_000 || x > horizon,
-                        "{}: DKIM x={x} expires within a decade; run oracle/refresh-dkim-validity.py",
-                        path.display()
-                    );
-                    checked += 1;
+    for data in [
+        include_str!("../oracle/dkim-requests.json"),
+        include_str!("../oracle/dmarc-requests.json"),
+        include_str!("../oracle/security-imip-dkim-requests.json"),
+    ] {
+        let cases: Vec<serde_json::Value> = serde_json::from_str(data).unwrap();
+        for case in cases {
+            for step in case["steps"].as_array().unwrap() {
+                let text = step["send"].as_str().unwrap_or_default();
+                for line in text
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("DKIM-Signature:"))
+                {
+                    let tag = |key: &str| {
+                        line.split(';')
+                            .find_map(|part| part.trim().strip_prefix(key))
+                    };
+                    if let Some(value) = tag("x=") {
+                        if value == "2" && tag("t=") == Some("1") {
+                            continue;
+                        }
+                        assert!(
+                            value.parse::<u64>().unwrap() > horizon,
+                            "{}: renew the synthetic signature",
+                            case["name"]
+                        );
+                        checked += 1;
+                    }
                 }
             }
         }
     }
-    assert!(checked > 20, "expected the recorded DKIM vectors, saw {checked}");
+    assert!(
+        checked >= 23,
+        "expected all long-lived signatures, found {checked}"
+    );
 }
