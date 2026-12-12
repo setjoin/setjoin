@@ -1,5 +1,6 @@
-//! A complete, deterministic operator webmail build, shared by Go and Rust.
-use super::*;
+//! A complete, deterministic operator webmail build, used by the mux and startup tests.
+use super::{BoxError, PathBuf};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::io::Write;
 
@@ -20,11 +21,9 @@ impl Drop for Website {
     }
 }
 pub fn website(name: &str) -> Result<Website, BoxError> {
-    let parent = std::env::var_os("GOFREE_RECORD_GO_BINARY")
-        .map(|p| PathBuf::from(p).parent().unwrap().to_owned())
-        .unwrap_or_else(std::env::temp_dir);
+    let parent = std::env::temp_dir();
     let root = parent.join(format!(
-        "gofree-catchall-website-{}-{name}",
+        "setjoin-catchall-website-{}-{name}",
         std::process::id()
     ));
     resource(&format!(
@@ -39,10 +38,7 @@ pub fn website(name: &str) -> Result<Website, BoxError> {
             "_app/version.json",
             b"{\"version\":\"catchall-v1\"}\n".to_vec(),
         ),
-        (
-            "_app/immutable/app.js",
-            b"console.log(\"catchall\");\n".repeat(100),
-        ),
+        ("_app/immutable/app.js", application_script()),
         ("style.css", b"body {color: red}\n".to_vec()),
         ("manifest.webmanifest", b"{}\n".to_vec()),
         ("meet/mediapipe/model.tflite", vec![0, 1, 2, 3, 255]),
@@ -91,9 +87,6 @@ pub fn website(name: &str) -> Result<Website, BoxError> {
     times(&result.0)?;
     Ok(result)
 }
-pub fn etag() -> String {
-    format!(
-        "\"sha256-{:x}\"",
-        Sha256::digest(b"console.log(\"catchall\");\n".repeat(100))
-    )
+pub fn application_script() -> Vec<u8> {
+    b"console.log(\"catchall\");\n".repeat(100)
 }

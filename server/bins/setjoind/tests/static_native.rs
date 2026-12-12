@@ -1,5 +1,6 @@
-//! #271: contracts of the F22 adapter that need no database and no Go process:
-//! what it must hand to Go because it cannot see the configuration Go reads.
+//! Public documents, discovery and status routes dispatch locally without a database.
+#[path = "static_assets/discovery_fixture.rs"]
+mod discovery_fixture;
 use crate::common;
 use common::BoxError;
 use hyper::{Request, Response};
@@ -26,20 +27,20 @@ fn config(
     config
 }
 
-/// Returns the status and whether Go was consulted.
+/// Count calls to the dedicated authentication listener.
 async fn call(
     config: setjoin_http_adapters::surface::SurfaceConfig,
     uri: &str,
 ) -> Result<(u16, usize), BoxError> {
     let forwards = Arc::new(Mutex::new(0usize));
     let counted = forwards.clone();
-    let go = common::fake_upstream(move |_| {
+    let auth_probe = common::fake_upstream(move |_| {
         let counted = counted.clone();
         async move {
             *counted.lock().unwrap() += 1;
             Response::builder()
                 .status(418)
-                .body(common::full("go"))
+                .body(common::full("unexpected auth request"))
                 .unwrap()
         }
     })
@@ -47,9 +48,10 @@ async fn call(
     // The pool is lazy: a path that never reads the database never connects.
     let exec =
         setjoin_pg::AppPool::from_dsn("postgres://nobody@127.0.0.1:1/none", 1).map_err(|e| e.0)?;
+    let (_dns, discovery) = discovery_fixture::for_path(uri).await?;
     let surface = setjoin_http_adapters::surface::SurfaceRoute {
         tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::WorkerPool>),
-        discovery: None,
+        discovery,
         fallback: None,
         exec,
         worker: None,
@@ -68,7 +70,7 @@ async fn call(
         },
         RouteTable::default().with(surface),
     )?;
-    let gateway = crate::common::with_auth_probe(gateway, Some(go));
+    let gateway = crate::common::with_auth_probe(gateway, Some(auth_probe));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let task = tokio::spawn(gateway.serve(listener));
@@ -81,6 +83,7 @@ async fn call(
     )
     .await;
     let status = response.status().as_u16();
+    common::body_bytes(response).await;
     task.abort();
     let _ = task.await;
     let consulted = *forwards.lock().unwrap();
@@ -128,12 +131,10 @@ async fn health_fails_closed_when_live_probes_unwired() -> Result<(), BoxError> 
 }
 
 #[tokio::test]
-async fn a_path_go_would_redirect_to_its_clean_form_stays_on_go() -> Result<(), BoxError> {
-    // Post-#359: SurfaceRoute declines unclean paths and the gateway's native
-    // fallback emits Go's exact 307 clean-path redirect (zero Go hits).
+async fn only_literal_dot_segments_trigger_the_gateway_redirect() -> Result<(), BoxError> {
+    // The gateway normalizes literal path segments before dispatch.
     assert_eq!(call(config(|_| {}), "/downloads/asset/.").await?, (307, 0));
-    // Escaped dots are ordinary bytes to Go's mux (it cleans the escaped
-    // path): the handler answers.
+    // An escaped dot reaches the download handler.
     assert_eq!(
         call(config(|_| {}), "/downloads/asset/%2e").await?,
         (302, 0)
@@ -142,7 +143,7 @@ async fn a_path_go_would_redirect_to_its_clean_form_stays_on_go() -> Result<(), 
 }
 
 #[tokio::test]
-async fn a_malformed_discover_query_is_answered_without_go() -> Result<(), BoxError> {
+async fn discovery_distinguishes_malformed_and_unresolved_domains() -> Result<(), BoxError> {
     assert_eq!(
         call(config(|_| {}), "/api/discover?domain=%zz").await?,
         (400, 0)
@@ -159,13 +160,12 @@ async fn a_malformed_discover_query_is_answered_without_go() -> Result<(), BoxEr
 }
 
 #[tokio::test]
-async fn metrics_fail_closed_without_a_token_and_never_reach_go() -> Result<(), BoxError> {
+async fn metrics_reject_anonymous_requests_locally() -> Result<(), BoxError> {
     assert_eq!(call(config(|_| {}), "/metrics").await?, (401, 0));
     Ok(())
 }
 
-/// Every entry this slice turned ON returns to Go through both rollback
-/// switches, with the request intact, and the proxy counters see it by family.
+/// Exercise every registered static and Assist route with a counted auth listener.
 #[tokio::test]
 async fn every_static_route_stays_local_and_invalid_auth_is_refused() -> Result<(), BoxError> {
     use setjoin_edge_contract::routes::{edge_routes, Scope, Target};
@@ -180,7 +180,7 @@ async fn every_static_route_stays_local_and_invalid_auth_is_refused() -> Result<
     for mode in ["invalid-auth", "native"] {
         let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let counted = seen.clone();
-        let go = common::fake_upstream(move |request| {
+        let auth_probe = common::fake_upstream(move |request| {
             let counted = counted.clone();
             async move {
                 counted
@@ -189,7 +189,7 @@ async fn every_static_route_stays_local_and_invalid_auth_is_refused() -> Result<
                     .push((request.method().to_string(), request.uri().to_string()));
                 Response::builder()
                     .status(418)
-                    .body(common::full("go"))
+                    .body(common::full("unexpected auth request"))
                     .unwrap()
             }
         })
@@ -198,15 +198,15 @@ async fn every_static_route_stays_local_and_invalid_auth_is_refused() -> Result<
             .map_err(|e| e.0)?;
         let config = config(|_| {});
         let surface = {
-            let __tx_app = exec.clone();
+            let application = exec.clone();
             setjoin_http_adapters::surface::SurfaceRoute {
                 tx_factory: crate::common::tx_factory_with(
-                    &__tx_app,
+                    &application,
                     &None::<setjoin_pg::WorkerPool>,
                 ),
                 discovery: None,
                 fallback: None,
-                exec: __tx_app,
+                exec: application,
                 worker: None,
                 keys: Arc::new(common::recovery_keys()),
                 issuer: "mailserver".into(),
@@ -230,12 +230,12 @@ async fn every_static_route_stays_local_and_invalid_auth_is_refused() -> Result<
         )?;
         if mode == "invalid-auth" {
             assert!(gateway
-                .with_rust_auth_upstream(format!("http://{go}/health").parse()?)
+                .with_rust_auth_upstream(format!("http://{auth_probe}/health").parse()?)
                 .is_err());
             assert!(seen.lock().unwrap().is_empty());
             continue;
         }
-        let gateway = gateway.with_rust_auth_upstream(format!("http://{go}").parse()?)?;
+        let gateway = gateway.with_rust_auth_upstream(format!("http://{auth_probe}").parse()?)?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let task = tokio::spawn(gateway.serve(listener));
@@ -261,7 +261,12 @@ async fn every_static_route_stays_local_and_invalid_auth_is_refused() -> Result<
                         .body(common::full(""))?,
                 )
                 .await;
-                assert_ne!(response.status(), 418, "{mode}: {method} {path} reached Go");
+                assert_ne!(
+                    response.status(),
+                    418,
+                    "{mode}: {method} {path} reached the authentication listener"
+                );
+                common::body_bytes(response).await;
             }
             let response = common::send(
                 address,
@@ -271,7 +276,10 @@ async fn every_static_route_stays_local_and_invalid_auth_is_refused() -> Result<
             )
             .await;
             let metrics = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-            assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
+            assert!(
+                setjoin_conformance::active_metrics(&metrics),
+                "missing host metrics"
+            );
             assert!(seen.lock().unwrap().is_empty(), "{mode}");
             Ok::<_, BoxError>(())
         }
