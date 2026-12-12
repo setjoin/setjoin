@@ -7,6 +7,7 @@
 
 <script lang="ts">
 	import { Dialog, Button, Input, Switch } from '$lib/components/ui';
+	import { parseError } from '$lib/errors';
 	import { t } from '$lib/i18n';
 	import type { ApprovalPolicy, ApprovalConsumerType, ApproverSpec } from '$lib/admin/client';
 	import ApproverSpecPicker from './ApproverSpecPicker.svelte';
@@ -16,7 +17,7 @@
 		/** null = create mode; defined = edit mode. */
 		policy: ApprovalPolicy | null;
 		consumerType: ApprovalConsumerType;
-		onsave?: (data: Omit<ApprovalPolicy, 'id' | 'createdAt' | 'updatedAt'>) => void;
+		onsave?: (data: Omit<ApprovalPolicy, 'id' | 'createdAt' | 'updatedAt' | 'priority'>) => void | Promise<void>;
 		oncancel?: () => void;
 	}
 
@@ -30,17 +31,19 @@
 	let approverSpec = $state<ApproverSpec>({ kind: 'default_admin' });
 	let nameError = $state('');
 	let conditionsError = $state('');
+	let saving = $state(false);
+	let saveError = $state('');
 
 	$effect(() => {
+		if (!open) return;
 		name = policy?.name ?? '';
 		enabled = policy?.enabled ?? true;
 		requiresApproval = policy?.requiresApproval ?? true;
 		conditionsStr = policy?.conditions ? JSON.stringify(policy.conditions, null, 2) : '{}';
-		approverSpec = policy?.approverSpec
-			? (policy.approverSpec as unknown as ApproverSpec)
-			: { kind: 'default_admin' };
+		approverSpec = policy?.approverSpec ?? { kind: 'default_admin' };
 		nameError = '';
 		conditionsError = '';
+		saveError = '';
 	});
 
 	function validate(): boolean {
@@ -59,26 +62,35 @@
 		return nameError === '';
 	}
 
-	function submit() {
-		if (!validate()) return;
-		onsave?.({
-			consumerType,
-			name: name.trim(),
-			enabled,
-			priority: policy?.priority ?? 0,
-			conditions: JSON.parse(conditionsStr),
-			requiresApproval,
-			approverSpec,
-		});
+	async function submit() {
+		if (saving || !validate()) return;
+		saving = true;
+		saveError = '';
+		try {
+			await onsave?.({
+				consumerType,
+				name: name.trim(),
+				enabled,
+				conditions: JSON.parse(conditionsStr),
+				requiresApproval,
+				approverSpec,
+			});
+		} catch (e) {
+			saveError = parseError(e).message;
+		} finally {
+			saving = false;
+		}
 	}
 </script>
 
-<Dialog {open} title={policy ? t('admin.approvals.editor.title_edit') : t('admin.approvals.editor.title_create')} onClose={oncancel}>
+<Dialog {open} title={policy ? t('admin.approvals.editor.title_edit') : t('admin.approvals.editor.title_create')} onClose={saving ? undefined : oncancel}>
 	<form
 		class="pe-form"
+		inert={saving}
+		aria-busy={saving}
 		onsubmit={(e) => {
 			e.preventDefault();
-			submit();
+			void submit();
 		}}
 	>
 		<!-- Name -->
@@ -123,12 +135,15 @@
 
 		<!-- Approver spec -->
 		<div class="pe-field">
-			<ApproverSpecPicker bind:value={approverSpec} />
+			<ApproverSpecPicker value={approverSpec} onchange={(spec) => (approverSpec = spec)} />
 		</div>
 
+		{#if saveError}
+			<p class="pe-error" role="alert">{saveError}</p>
+		{/if}
 		<div class="pe-actions">
-			<Button variant="ghost" type="button" onclick={oncancel}>{t('admin.approvals.editor.cancel')}</Button>
-			<Button variant="primary" type="submit">{t('admin.approvals.editor.save')}</Button>
+			<Button variant="ghost" type="button" disabled={saving} onclick={oncancel}>{t('admin.approvals.editor.cancel')}</Button>
+			<Button variant="primary" type="submit" disabled={saving}>{t('admin.approvals.editor.save')}</Button>
 		</div>
 	</form>
 </Dialog>

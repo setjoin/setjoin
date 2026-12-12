@@ -834,6 +834,7 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
         };
         let body:String = match (action,label){
      ("loc-create","bad-element")=>r#"{"name":"one","countries":["US",null]}"#.into(),
+     ("loc-update","unknown")=>r#"{"name":"Branch","cidrs":[],"trusted":true}"#.into(),
      ("str-create","unknown")=>r#"{"name":"ok","slug":"example","typo":1}"#.into(),
      ("simulate","unknown")=>r#"{"CLIENT_TYPE":"web"}"#.into(),
      ("diff"|"import","bad-element")=>r#"{"schemaVersion":1,"policies":[null]}"#.into(),
@@ -859,6 +860,7 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
                 ("str-update", l) => match l {
                     "bad-json" => input("{\"slug\":"),
                     "partial" => input("{\"name\":\"only-name\"}"),
+                    "raw-null" => input(r#"{"name":"only-name","combinations":null}"#),
                     "empty" => input("{}"),
                     _ => input("{\"slug\":\"ca2-custom\",\"name\":\"Renamed\",\"combinations\":[[\"totp\"]],\"min_acr\":\"aal3\"}"),
                 },
@@ -952,7 +954,7 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
                 );
             }
         }
-        let send = |body: String| {
+        let request = |method: &'static str, path: &str, body: String| {
             let uri = format!("/api{path}");
             let token = fixed_token.clone().unwrap_or_else(|| {
                 if action == "gate" {
@@ -978,6 +980,7 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
             }
         };
 
+        let send = |body| request(method, &path, body);
         let f = reports::Fixture {
             a: a.user,
             b: b.user,
@@ -1078,6 +1081,23 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
                 };
                 let (status, v) = tx.apply(action, label, second).await?;
                 response.expect(status, &v)?;
+
+                // The editors receive an ID or 204 and then read the list. Check the
+                // complete public row shape against the independently expected change.
+                let refresh = match action {
+                    "loc-create" | "loc-update" | "loc-delete" | "loc-restore" => {
+                        Some(("loc-list", "deleted", "/admin/conditional-access/named-locations?include_deleted=1"))
+                    }
+                    "str-create" | "str-update" | "str-delete" => {
+                        Some(("str-list", "success", "/admin/conditional-access/auth-strengths-list"))
+                    }
+                    _ => None,
+                };
+                if let Some((list, kind, path)) = refresh {
+                    let expected = f.read(&owner, list, kind, &before).await?;
+                    let reply = request("GET", path, String::new()).await?;
+                    admin::Reply::read(reply).await?.expect(200, &expected)?;
+                }
             }
             if action == "gate" {
                 check_envelopes(&before)?;

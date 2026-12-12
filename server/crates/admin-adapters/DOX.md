@@ -358,10 +358,17 @@ validates `condDomainIds` and `condMailboxType` (400) and maps `22*` to 400. Pol
 create/update/delete/apply are single statements under the receipt. Reviewed post-parity fixes (#184)
 are pinned in `tests/conformance/admin-identity/divergences.json`.
 
-Go quirks kept: delete of a missing department is 204; assign-user of an unknown user
-the actor can reach is 204; policy arrays are NULL when empty and JSON `null` elements
-become zero values; `duplicateResolution` other than `numeric_suffix` (including `""`) is a CHECK 500; preview of
-an unknown policy is `null`; apply only enqueues; `createdAt` is `created_at::text`.
+Policy create, update and match count accept typed filter arrays. Explicit
+JSON null lists and null elements fail with 400. On create and match count,
+omitted or empty lists mean unrestricted. On PUT, omitted filters and
+`additionalTemplates` keep the saved values. Send `[]` to clear them to SQL
+NULL. Policy responses omit cleared lists. Match count accepts `personal`,
+`shared`, `room`, `equipment` and `distribution` mailbox types.
+
+Deleting a missing department or assigning an unknown user the actor can
+reach returns 204. A `duplicateResolution` other than `numeric_suffix`
+(including `""`) fails the CHECK with 500. Preview of an unknown policy
+returns `null`. Apply enqueues a job. `createdAt` is `created_at::text`.
 
 Divergence (reviewed): `GET /admin/departments/tree` renders deterministically in `(sort_order, name, id)`
 order with cycle-safe recursive parent-child linking so siblings are never randomized and deep

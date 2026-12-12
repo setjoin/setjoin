@@ -201,8 +201,8 @@ struct StrengthBody {
     combinations: Option<String>,
     min_acr: String,
 }
-// In this API explicit null clears the combinations. Omitting the field
-// preserves the policy on an update. Every non-null item must be a method list.
+// On update, the reducer preserves combinations for an omitted field or JSON
+// null. An empty array clears them. Each entry must be a method list.
 fn combinations<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<String>, D::Error> {
     let values = Option::<Vec<Vec<String>>>::deserialize(decoder)?;
     serde_json::to_string(&values)

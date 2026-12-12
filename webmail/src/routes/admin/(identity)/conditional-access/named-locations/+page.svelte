@@ -2,7 +2,7 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { parseError } from '$lib/errors';
+	import { parseError, problemDetail } from '$lib/errors';
 	import { Card, Badge, Button, Input, Dialog, EmptyState, Spinner, showToast } from '$lib/components/ui';
 	import { adminFetch } from '$lib/admin/client';
 	import { t } from '$lib/i18n';
@@ -11,9 +11,10 @@
 	interface NamedLocation {
 		id: number;
 		name: string;
-		cidrs: string[];
+		description: string;
+		ip_ranges: string[];
 		countries: string[];
-		trusted: boolean;
+		is_trusted: boolean;
 		deleted_at?: string | null;
 		created_at: string;
 		updated_at: string;
@@ -32,13 +33,13 @@
 	let formCidrError = $state('');
 	let saving = $state(false);
 	let formError = $state('');
+	const canSave = $derived(!saving && !!formName.trim());
 
 	let deleteTarget: NamedLocation | null = $state(null);
 	let deleting = $state(false);
 
 	let deletedLocations: NamedLocation[] = $state([]);
-	let trashVisible = $state(false);
-	let trashLoading = $state(false);
+	let restoring = $state(false);
 
 	// ── CIDR validation ──
 	// ponytail: inline regex, not a lib — the two CIDR patterns are simple enough.
@@ -61,8 +62,7 @@
 		loading = true;
 		listError = '';
 		try {
-			const res = await adminFetch('/admin/conditional-access/named-locations');
-			if (!res.ok) throw new Error(String(res.status));
+			const res = await adminFetch('/admin/conditional-access/named-locations?include_deleted=1');
 			const all: NamedLocation[] = await res.json();
 			locations = all.filter((l) => !l.deleted_at);
 			deletedLocations = all.filter((l) => !!l.deleted_at);
@@ -87,8 +87,8 @@
 	function openEdit(loc: NamedLocation) {
 		editing = loc;
 		formName = loc.name;
-		formCidrs = loc.cidrs.join('\n');
-		formTrusted = loc.trusted;
+		formCidrs = loc.ip_ranges.join('\n');
+		formTrusted = loc.is_trusted;
 		formCidrError = '';
 		formError = '';
 		showForm = true;
@@ -99,11 +99,18 @@
 	}
 
 	async function save() {
+		if (!canSave) return;
 		formCidrError = validateCidrs(formCidrs);
 		if (formCidrError) return;
 
 		const cidrs = formCidrs.split('\n').map((l) => l.trim()).filter(Boolean);
-		const body = { name: formName, cidrs, countries: [], trusted: formTrusted };
+		const body = {
+			name: formName,
+			description: editing?.description,
+			cidrs,
+			countries: editing?.countries ?? [],
+			is_trusted: formTrusted
+		};
 		saving = true;
 		formError = '';
 		try {
@@ -111,21 +118,11 @@
 			const url = editing
 				? `/admin/conditional-access/named-locations/${editing.id}`
 				: '/admin/conditional-access/named-locations';
-			const res = await adminFetch(url, { method, body: JSON.stringify(body) });
-			if (!res.ok) {
-				const err = await res.json().catch(() => ({}));
-				formError = (err as Record<string, string>)?.message ?? String(res.status);
-				return;
-			}
-			const saved: NamedLocation = await res.json();
-			if (editing) {
-				const idx = locations.findIndex((l) => l.id === editing!.id);
-				if (idx >= 0) locations[idx] = saved;
-			} else {
-				locations = [...locations, saved];
-			}
+			await adminFetch(url, { method, body: JSON.stringify(body), onError: problemDetail });
 			showForm = false;
 			showToast(t('admin.conditional_access.named_location.saved_toast', { name: formName }));
+			// A write returns only the ID. Read back PostgreSQL's canonical ranges.
+			await load();
 		} catch (e) {
 			formError = parseError(e).message;
 		} finally {
@@ -134,15 +131,15 @@
 	}
 
 	async function confirmDelete() {
-		if (!deleteTarget) return;
+		if (!deleteTarget || deleting) return;
 		const target = deleteTarget;
 		deleting = true;
 		try {
-			const res = await adminFetch(`/admin/conditional-access/named-locations/${target.id}`, { method: 'DELETE' });
-			if (!res.ok) throw new Error(String(res.status));
-			locations = locations.filter((l) => l.id !== target.id);
-			deletedLocations = [...deletedLocations, { ...target, deleted_at: new Date().toISOString() }];
-			showToast(t('admin.conditional_access.named_location.deleted_toast', { name: target.name }));
+			await adminFetch(`/admin/conditional-access/named-locations/${target.id}`, { method: 'DELETE' });
+			await load();
+			if (!listError && deletedLocations.some((loc) => loc.id === target.id)) {
+				showToast(t('admin.conditional_access.named_location.deleted_toast', { name: target.name }));
+			}
 		} catch (e) {
 			listError = parseError(e).message;
 		} finally {
@@ -151,29 +148,18 @@
 		}
 	}
 
-	async function loadTrash() {
-		trashLoading = true;
-		try {
-			const res = await adminFetch('/admin/conditional-access/named-locations?include_deleted=1');
-			if (!res.ok) throw new Error(String(res.status));
-			const all: NamedLocation[] = await res.json();
-			deletedLocations = all.filter((l) => !!l.deleted_at);
-		} catch (e) {
-			listError = parseError(e).message;
-		} finally {
-			trashLoading = false;
-		}
-	}
-
 	async function restore(loc: NamedLocation) {
+		if (restoring) return;
+		restoring = true;
 		try {
-			const res = await adminFetch(`/admin/conditional-access/named-locations/${loc.id}/restore`, { method: 'POST' });
-			if (!res.ok) throw new Error(String(res.status));
-			const restored: NamedLocation = await res.json();
-			deletedLocations = deletedLocations.filter((l) => l.id !== loc.id);
-			locations = [...locations, restored];
+			await adminFetch(`/admin/conditional-access/named-locations/${loc.id}/restore`, {
+				method: 'POST', onError: problemDetail
+			});
+			await load();
 		} catch (e) {
-			listError = parseError(e).message;
+			showToast(parseError(e).message, { variant: 'danger' });
+		} finally {
+			restoring = false;
 		}
 	}
 </script>
@@ -228,7 +214,7 @@
 								title={loc.name}
 							>{loc.name}</span>
 							<div class="nl-badges">
-								{#if loc.trusted}
+								{#if loc.is_trusted}
 									<span data-testid="nl-trusted-badge-{loc.id}">
 										<Badge
 											variant="success"
@@ -239,7 +225,7 @@
 							</div>
 						</div>
 						<div class="nl-cidrs">
-							{#each loc.cidrs as cidr}
+							{#each loc.ip_ranges as cidr, i (i)}
 								<span class="nl-cidr-chip">{cidr}</span>
 							{/each}
 						</div>
@@ -263,15 +249,11 @@
 	{/if}
 
 	<!-- Trash section -->
-	{#if deletedLocations.length > 0}
+	{#if !loading && !listError && deletedLocations.length > 0}
 		<details class="nl-trash">
-			<summary
-				class="nl-trash-summary"
-				onclick={() => { trashVisible = !trashVisible; if (trashVisible) loadTrash(); }}
-				data-testid="nl-trash-toggle"
-			>
+			<summary class="nl-trash-summary" data-testid="nl-trash-toggle">
 				{t('admin.conditional_access.named_location.trash_section')}
-				{#if trashLoading}<Spinner size={16} />{/if}
+				{#if restoring}<Spinner size={16} />{/if}
 			</summary>
 			<div class="nl-trash-list">
 				{#each deletedLocations as dl (dl.id)}
@@ -281,6 +263,7 @@
 							variant="secondary"
 							size="sm"
 							onclick={() => restore(dl)}
+							disabled={restoring}
 							data-testid="nl-restore-btn-{dl.id}"
 						>
 							{t('admin.conditional_access.named_location.restore')}
@@ -299,14 +282,15 @@
 		title={editing
 			? t('admin.conditional_access.named_location.form_edit')
 			: t('admin.conditional_access.named_location.form_new')}
-		onClose={() => (showForm = false)}
+		onClose={saving ? undefined : () => (showForm = false)}
 	>
 		{#snippet children()}
 			<div class="sj-form" data-testid="nl-form-dialog">
 				<Input
 					label={t('admin.conditional_access.named_location.name_label')}
-					value={formName}
-					oninput={(e) => (formName = (e.target as HTMLInputElement).value)}
+					bind:value={formName}
+					disabled={saving}
+					required
 					data-testid="nl-name-input"
 				/>
 				<div class="sj-form-group">
@@ -317,6 +301,7 @@
 						id="nl-cidrs"
 						class="nl-textarea"
 						rows={4}
+						disabled={saving}
 						bind:value={formCidrs}
 						oninput={() => { if (formCidrError) formCidrError = validateCidrs(formCidrs); }}
 						onblur={handleCidrBlur}
@@ -329,7 +314,7 @@
 					{/if}
 				</div>
 				<label class="nl-trusted-row">
-					<input type="checkbox" bind:checked={formTrusted} />
+					<input type="checkbox" bind:checked={formTrusted} disabled={saving} />
 					<span>{t('admin.conditional_access.named_location.trusted_label')}</span>
 				</label>
 				{#if formError}
@@ -338,11 +323,11 @@
 			</div>
 		{/snippet}
 		{#snippet footer()}
-			<Button variant="primary" disabled={saving} onclick={save} data-testid="nl-save-btn">
+			<Button variant="primary" disabled={!canSave} onclick={save} data-testid="nl-save-btn">
 				{#if saving}<Spinner size={16} />{/if}
 				{t('common.save')}
 			</Button>
-			<Button variant="secondary" onclick={() => (showForm = false)}>{t('common.cancel')}</Button>
+			<Button variant="secondary" disabled={saving} onclick={() => (showForm = false)}>{t('common.cancel')}</Button>
 		{/snippet}
 	</Dialog>
 {/if}

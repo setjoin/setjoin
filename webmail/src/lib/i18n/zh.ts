@@ -3339,10 +3339,12 @@ const zh: Record<string, string> = {
   "admin.conditional_access.auth_strength.echo_one": "要求：{factor}",
   "admin.conditional_access.auth_strength.echo_and": "要求：{factors}",
   "admin.conditional_access.auth_strength.empty_matrix":
-    "强度至少需要一个因素组合。",
+    "请为每个组合至少选择一个认证因素。",
   "admin.conditional_access.auth_strength.delete_title": '删除强度"{name}"？',
   "admin.conditional_access.auth_strength.delete_body":
-    "引用它的策略在下次评估时将回退为拦截。",
+    "如果删除此强度，要求此强度的策略将阻止登录。",
+  "admin.conditional_access.auth_strength.delete_retained":
+    "{name} 仍在列表中。服务器保留了此认证强度。",
   "admin.conditional_access.auth_strength.delete_token": "DELETE",
   "admin.conditional_access.auth_strength.saved_toast": "已保存 {name}。",
   "admin.conditional_access.auth_strength.deleted_toast": "已删除 {name}。",
@@ -3350,6 +3352,9 @@ const zh: Record<string, string> = {
   "admin.conditional_access.auth_strength.form_new": "新建强度",
   "admin.conditional_access.auth_strength.form_edit": "编辑强度",
   "admin.conditional_access.auth_strength.name_label": "强度名称",
+  "admin.conditional_access.auth_strength.slug_label": "强度标识符",
+  "admin.conditional_access.auth_strength.slug_hint":
+    "即使更改强度名称，策略仍会使用此唯一标识符。",
   "admin.conditional_access.auth_strength.min_acr_label": "最低 ACR 级别",
   "admin.conditional_access.auth_strength.add_branch": '+ 添加"或"分支',
   "admin.conditional_access.auth_strength.remove_branch": '移除"或"分支 {n}',

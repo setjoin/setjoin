@@ -4,6 +4,7 @@
  */
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte';
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { Toast, clearToasts } from '$lib/components/ui';
 import en from '$lib/i18n/en';
 import zh from '$lib/i18n/zh';
 import de from '$lib/i18n/de';
@@ -15,9 +16,10 @@ function makeLocation(overrides: Record<string, unknown> = {}) {
 	return {
 		id: 1,
 		name: 'Corporate HQ',
-		cidrs: ['10.0.0.0/8', '192.168.0.0/16'],
+		description: 'Head office',
+		ip_ranges: ['10.0.0.0/8', '192.168.0.0/16'],
 		countries: [],
-		trusted: true,
+		is_trusted: true,
 		deleted_at: null,
 		created_at: '2026-01-01T00:00:00Z',
 		updated_at: '2026-01-01T00:00:00Z',
@@ -79,15 +81,15 @@ describe('named-locations page — LIST', () => {
 	afterEach(() => vi.restoreAllMocks());
 
 	it('renders location cards with name + Trusted badge', async () => {
-		stubFetch([makeLocation({ trusted: true })]);
+		stubFetch([makeLocation({ is_trusted: true })]);
 		render(NamedLocationsPage);
 		await waitFor(() => expect(screen.getByTestId('nl-card-1')).toBeTruthy());
 		expect(screen.getByTestId('nl-card-1')).toBeTruthy();
 		expect(screen.getByTestId('nl-trusted-badge-1')).toBeTruthy();
 	});
 
-	it('does NOT show Trusted badge when trusted=false', async () => {
-		stubFetch([makeLocation({ id: 2, trusted: false })]);
+	it('does NOT show Trusted badge when is_trusted=false', async () => {
+		stubFetch([makeLocation({ id: 2, is_trusted: false })]);
 		render(NamedLocationsPage);
 		await waitFor(() => expect(screen.getByTestId('nl-card-2')).toBeTruthy());
 		expect(screen.queryByTestId('nl-trusted-badge-2')).toBeFalsy();
@@ -126,29 +128,97 @@ describe('named-locations page — CREATE / EDIT Dialog', () => {
 		expect(cidrAlert.getAttribute('role')).toBe('alert');
 	});
 
-	it('save calls POST /admin/conditional-access/named-locations and shows toast', async () => {
-		const created = makeLocation({ id: 10, name: 'Test Net' });
-		const fetchMock = vi.fn()
-			.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve([]) })
-			.mockResolvedValueOnce({ ok: true, status: 201, json: () => Promise.resolve(created) });
+	it('creates a trusted location and reads its saved ranges after the ID acknowledgement', async () => {
+		const fetchMock = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json([]))
+			.mockResolvedValueOnce(Response.json({ id: 10 }))
+			.mockResolvedValueOnce(Response.json([{
+				id: 10, name: 'Test Net', description: '', ip_ranges: ['2001:db8::/32'],
+				countries: [], is_trusted: true, deleted_at: null
+			}]));
 		vi.stubGlobal('fetch', fetchMock);
 		render(NamedLocationsPage);
-		await waitFor(() => expect(screen.queryByTestId('nl-loading')).toBeFalsy());
-		await fireEvent.click(screen.getByTestId('nl-new-btn'));
-		const nameInput = screen.getByTestId('nl-name-input');
-		await fireEvent.input(nameInput, { target: { value: 'Test Net' } });
-		const cidrInput = screen.getByTestId('nl-cidr-input');
-		await fireEvent.input(cidrInput, { target: { value: '10.0.0.0/8' } });
+		await fireEvent.click(await screen.findByTestId('nl-empty-cta'));
+		await fireEvent.input(screen.getByTestId('nl-name-input'), { target: { value: 'Test Net' } });
+		await fireEvent.input(screen.getByTestId('nl-cidr-input'), { target: { value: '2001:0db8::/32' } });
+		await fireEvent.click(screen.getByRole('checkbox', { name: 'Trusted network' }));
 		await fireEvent.click(screen.getByTestId('nl-save-btn'));
-		await waitFor(() => {
-			const calls = fetchMock.mock.calls;
-			expect(calls.some((c) => (c[0] as string).includes('named-location'))).toBe(true);
+		const [path, init] = fetchMock.mock.calls[1];
+		expect(path).toBe('/api/admin/conditional-access/named-locations');
+		expect(init?.method).toBe('POST');
+		expect(JSON.parse(String(init?.body))).toEqual({
+			name: 'Test Net', cidrs: ['2001:0db8::/32'], countries: [], is_trusted: true
 		});
+		expect((await screen.findByTestId('nl-card-10')).textContent).toContain('2001:db8::/32');
+		expect(screen.getByTestId('nl-trusted-badge-10')).toBeTruthy();
+		expect(screen.queryByRole('dialog')).toBeNull();
+	});
+
+	it('keeps the draft and shows a server validation problem without allowing duplicate saves', async () => {
+		let reply!: (response: Response) => void;
+		const pending = new Promise<Response>((resolve) => { reply = resolve; });
+		const fetchMock = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json([]))
+			.mockReturnValueOnce(pending);
+		vi.stubGlobal('fetch', fetchMock);
+		render(NamedLocationsPage);
+		await fireEvent.click(await screen.findByTestId('nl-empty-cta'));
+		const save = screen.getByTestId('nl-save-btn');
+		const name = screen.getByTestId('nl-name-input');
+		const ranges = screen.getByTestId('nl-cidr-input');
+		await fireEvent.input(name, { target: { value: '  ' } });
+		expect(save).toBeDisabled();
+		await fireEvent.input(name, { target: { value: 'Branch' } });
+		await fireEvent.input(ranges, { target: { value: '192.0.2.0/99' } });
+		await fireEvent.click(save);
+		expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+		expect(screen.queryByRole('button', { name: 'Close' })).toBeNull();
+		expect(name).toBeDisabled();
+		await fireEvent.click(save);
+		const detail = 'cidrs must contain valid CIDR ranges (e.g. 10.0.0.0/8)';
+		reply(Response.json({ detail }, { status: 400 }));
+		expect(await screen.findByRole('alert')).toHaveTextContent(detail);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(name).toHaveValue('Branch');
+		expect(ranges).toHaveValue('192.0.2.0/99');
+		expect(save).toBeEnabled();
+	});
+
+	it('updates ranges and trust without losing the saved countries or description', async () => {
+		const location = makeLocation({ countries: ['DE', 'FR'], description: 'East & West' });
+		const fetchMock = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json([location]))
+			.mockResolvedValueOnce(Response.json({ id: 1 }))
+			.mockResolvedValueOnce(Response.json([{
+				...location, ip_ranges: ['192.0.2.0/24'], is_trusted: false
+			}]));
+		vi.stubGlobal('fetch', fetchMock);
+		render(NamedLocationsPage);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+		const ranges = screen.getByTestId('nl-cidr-input') as HTMLTextAreaElement;
+		expect(ranges.value).toBe('10.0.0.0/8\n192.168.0.0/16');
+		const trust = screen.getByRole('checkbox', { name: 'Trusted network' }) as HTMLInputElement;
+		expect(trust.checked).toBe(true);
+		await fireEvent.click(trust);
+		await fireEvent.input(ranges, { target: { value: '192.0.2.0/24' } });
+		await fireEvent.click(screen.getByTestId('nl-save-btn'));
+		const [path, init] = fetchMock.mock.calls[1];
+		expect(path).toBe('/api/admin/conditional-access/named-locations/1');
+		expect(init?.method).toBe('PUT');
+		expect(JSON.parse(String(init?.body))).toEqual({
+			name: 'Corporate HQ', description: 'East & West', cidrs: ['192.0.2.0/24'],
+			countries: ['DE', 'FR'], is_trusted: false
+		});
+		expect(await screen.findByText('192.0.2.0/24')).toBeTruthy();
+		expect(screen.queryByTestId('nl-trusted-badge-1')).toBeNull();
 	});
 });
 
 describe('named-locations page — SOFT-DELETE', () => {
-	afterEach(() => vi.restoreAllMocks());
+	afterEach(() => {
+		vi.restoreAllMocks();
+		clearToasts();
+	});
 
 	it('delete opens confirm Dialog', async () => {
 		stubFetch([makeLocation()]);
@@ -158,41 +228,62 @@ describe('named-locations page — SOFT-DELETE', () => {
 		expect(screen.getByTestId('nl-delete-dialog')).toBeTruthy();
 	});
 
-	it('confirmed delete calls DELETE endpoint and removes card', async () => {
-		const fetchMock = vi.fn()
-			.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve([makeLocation()]) })
-			.mockResolvedValueOnce({ ok: true, status: 204, json: () => Promise.resolve(null) });
+	it('reloads deleted locations after DELETE and keeps same-name rows separately restorable', async () => {
+		const old = makeLocation({ id: 2, deleted_at: '2026-01-01T12:00:00Z' });
+		const fetchMock = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json([makeLocation(), old]))
+			.mockResolvedValueOnce(new Response(null, { status: 204 }))
+			.mockResolvedValueOnce(Response.json([
+				makeLocation({ deleted_at: '2026-01-02T00:00:00Z' }), old
+			]));
 		vi.stubGlobal('fetch', fetchMock);
 		render(NamedLocationsPage);
 		await waitFor(() => expect(screen.getByTestId('nl-card-1')).toBeTruthy());
 		await fireEvent.click(screen.getByTestId('nl-delete-btn-1'));
 		await fireEvent.click(screen.getByTestId('nl-delete-confirm-btn'));
-		await waitFor(() => expect(screen.queryByTestId('nl-card-1')).toBeFalsy());
+		await screen.findByTestId('nl-empty');
+		expect(fetchMock.mock.calls[1][0]).toBe('/api/admin/conditional-access/named-locations/1');
+		expect(fetchMock.mock.calls[1][1]?.method).toBe('DELETE');
+		expect(fetchMock.mock.calls[2]?.[0]).toBe('/api/admin/conditional-access/named-locations?include_deleted=1');
+		await fireEvent.click(screen.getByTestId('nl-trash-toggle'));
+		expect(screen.getByTestId('nl-restore-btn-1')).toBeInTheDocument();
+		expect(screen.getByTestId('nl-restore-btn-2')).toBeInTheDocument();
 	});
 
-	it('trash+restore: restore button calls POST .../restore', async () => {
+	it('reports a restore conflict while keeping the active and deleted rows available', async () => {
+		const detail = 'another active location already uses this name';
+		const fetchMock = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json([
+				makeLocation(), makeLocation({ id: 2, deleted_at: '2026-01-01T12:00:00Z' })
+			]))
+			.mockResolvedValueOnce(Response.json({ detail }, { status: 409 }));
+		vi.stubGlobal('fetch', fetchMock);
+		render(Toast);
+		render(NamedLocationsPage);
+		await fireEvent.click(await screen.findByTestId('nl-trash-toggle'));
+		await fireEvent.click(screen.getByTestId('nl-restore-btn-2'));
+		expect(await screen.findByRole('alert')).toHaveTextContent(detail);
+		expect(screen.getByTestId('nl-card-1')).toBeInTheDocument();
+		expect(screen.getByTestId('nl-restore-btn-2')).toBeEnabled();
+	});
+
+	it('loads deleted locations on entry and reloads the active row after restore', async () => {
 		const loc = makeLocation({ deleted_at: '2026-01-02T00:00:00Z' });
-		const fetchMock = vi.fn()
-			.mockResolvedValueOnce({
-				ok: true, status: 200,
-				json: () => Promise.resolve([{ ...loc, deleted_at: null }])
-			})
-			.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve([loc]) })
-			.mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ ...loc, deleted_at: null }) });
+		const fetchMock = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json([loc]))
+			.mockResolvedValueOnce(Response.json({ id: 1 }))
+			.mockResolvedValueOnce(Response.json([{ ...loc, deleted_at: null }]));
 		vi.stubGlobal('fetch', fetchMock);
 		render(NamedLocationsPage);
-		await waitFor(() => expect(screen.queryByTestId('nl-loading')).toBeFalsy());
-		// Expand trash
-		const trashToggle = screen.queryByTestId('nl-trash-toggle');
-		if (trashToggle) {
-			await fireEvent.click(trashToggle);
-			await waitFor(() => expect(screen.queryByTestId('nl-restore-btn-1')).toBeTruthy());
-			await fireEvent.click(screen.getByTestId('nl-restore-btn-1'));
-			await waitFor(() => {
-				const calls = fetchMock.mock.calls;
-				expect(calls.some((c) => (c[0] as string).includes('restore'))).toBe(true);
-			});
-		}
+		await fireEvent.click(await screen.findByTestId('nl-trash-toggle'));
+		expect(fetchMock.mock.calls[0][0]).toBe('/api/admin/conditional-access/named-locations?include_deleted=1');
+		expect(screen.queryByTestId('nl-card-1')).toBeNull();
+		await fireEvent.click(screen.getByTestId('nl-restore-btn-1'));
+		expect(fetchMock.mock.calls[1][0]).toBe('/api/admin/conditional-access/named-locations/1/restore');
+		expect(fetchMock.mock.calls[1][1]?.method).toBe('POST');
+		expect((await screen.findByTestId('nl-card-1')).textContent).toContain('10.0.0.0/8');
+		expect(screen.getByTestId('nl-trusted-badge-1')).toBeTruthy();
+		expect(screen.queryByTestId('nl-trash-toggle')).toBeNull();
 	});
 });
 

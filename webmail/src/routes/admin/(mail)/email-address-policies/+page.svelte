@@ -35,7 +35,7 @@
 	// $locale subscription keeps t() reactive across locale switches.
 	$locale;
 
-	const MAILBOX_TYPES = ['personal', 'shared', 'resource', 'distribution'] as const;
+	const MAILBOX_TYPES = ['personal', 'shared', 'room', 'equipment', 'distribution'] as const;
 	type MailboxType = (typeof MAILBOX_TYPES)[number];
 
 	// ── List state ──
@@ -64,7 +64,8 @@
 
 	// Conditions
 	let condDepartment = $state<string[]>([]);
-	let condDomainNames = $state<string[]>([]); // admin sees names; mapped → ids on save
+	// Keep the selection when domain names load late or need a retry.
+	let condDomainIds = $state<number[]>([]);
 	let condMailboxType = $state<string[]>([]);
 	let condAdOu = $state('');
 
@@ -169,7 +170,7 @@
 		fAdditionalTemplates = '';
 		fDuplicateResolution = 'numeric_suffix';
 		condDepartment = [];
-		condDomainNames = [];
+		condDomainIds = [];
 		condMailboxType = [];
 		condAdOu = '';
 		resetEditorTransient();
@@ -186,7 +187,7 @@
 		fAdditionalTemplates = (p.additionalTemplates ?? []).join('\n');
 		fDuplicateResolution = p.duplicateResolution || 'numeric_suffix';
 		condDepartment = [...(p.condDepartment ?? [])];
-		condDomainNames = (p.condDomainIds ?? []).map(domainNameById);
+		condDomainIds = [...(p.condDomainIds ?? [])];
 		condMailboxType = [...(p.condMailboxType ?? [])];
 		condAdOu = (p.condAdOu ?? []).join(', ');
 		resetEditorTransient();
@@ -227,20 +228,17 @@
 			.filter(Boolean);
 	}
 
-	function selectedDomainIds(): number[] {
-		return condDomainNames
-			.map((name) => domains.find((d) => d.name === name)?.id)
-			.filter((id): id is number => typeof id === 'number');
+	function buildConditions() {
+		const adOu = parseAdOu();
+		return {
+			condDepartment: condDepartment.length ? condDepartment : null,
+			condDomainIds: condDomainIds.length ? condDomainIds : null,
+			condMailboxType: condMailboxType.length ? condMailboxType : null,
+			condAdOu: adOu.length ? adOu : null,
+		};
 	}
 
 	function buildInput(): EmailAddressPolicyInput {
-		const adOu = parseAdOu();
-		// DATA-LOSS GUARD: if the domain list failed to load and we're editing an
-		// existing policy, preserve the original condDomainIds rather than
-		// re-deriving from the (empty) domain list — which would silently clear them.
-		const domainIds = (domainsError && editing?.condDomainIds?.length)
-			? editing.condDomainIds
-			: selectedDomainIds();
 		return {
 			name: fName.trim(),
 			priority: fPriority,
@@ -249,10 +247,7 @@
 			primaryTemplate: fPrimaryTemplate.trim(),
 			additionalTemplates: parseAdditional(),
 			duplicateResolution: fDuplicateResolution,
-			condDepartment: condDepartment.length ? condDepartment : null,
-			condDomainIds: domainIds.length ? domainIds : null,
-			condMailboxType: condMailboxType.length ? condMailboxType : null,
-			condAdOu: adOu.length ? adOu : null,
+			...buildConditions(),
 		};
 	}
 
@@ -327,14 +322,7 @@
 	async function runMatchCount() {
 		matchCounting = true;
 		try {
-			const adOu = parseAdOu();
-			const domainIds = selectedDomainIds();
-			const res = await adminMatchCountEAPolicy({
-				condDepartment: condDepartment.length ? condDepartment : null,
-				condDomainIds: domainIds.length ? domainIds : null,
-				condMailboxType: condMailboxType.length ? condMailboxType : null,
-				condAdOu: adOu.length ? adOu : null,
-			});
+			const res = await adminMatchCountEAPolicy(buildConditions());
 			matchCount = res.count;
 		} catch {
 			matchCount = null;
@@ -467,11 +455,11 @@
 		scheduleMatchCount();
 	}
 
-	function toggleDomain(name: string, on: boolean) {
+	function toggleDomain(id: number, on: boolean) {
 		if (on) {
-			if (!condDomainNames.includes(name)) condDomainNames = [...condDomainNames, name];
+			if (!condDomainIds.includes(id)) condDomainIds = [...condDomainIds, id];
 		} else {
-			condDomainNames = condDomainNames.filter((x) => x !== name);
+			condDomainIds = condDomainIds.filter((x) => x !== id);
 		}
 		scheduleMatchCount();
 	}
@@ -667,8 +655,8 @@
 						<legend>{t('admin.eap.condition_domain')}</legend>
 						<div class="chips">
 							{#each domains as d (d.id)}
-								<Checkbox label={d.name} checked={condDomainNames.includes(d.name)}
-									onchange={(e) => toggleDomain(d.name, (e.target as HTMLInputElement).checked)} />
+								<Checkbox label={d.name} checked={condDomainIds.includes(d.id)}
+									onchange={(e) => toggleDomain(d.id, (e.target as HTMLInputElement).checked)} />
 							{/each}
 						</div>
 					</fieldset>

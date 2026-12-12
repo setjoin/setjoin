@@ -114,6 +114,11 @@ case!(
 );
 case!(policy_create_big_priority, "policy-create", "big-priority");
 case!(policy_create_empty_arrays, "policy-create", "empty-arrays");
+case!(
+    policy_create_rejects_null_list,
+    "policy-create",
+    "null-list"
+);
 case!(policy_create_folded, "policy-create", "folded");
 case!(policy_create_denied, "policy-create", "denied");
 case!(policy_create_repeat, "policy-create", "repeat");
@@ -131,6 +136,12 @@ case!(policy_update_bad_template, "policy-update", "bad-template");
 case!(policy_update_bad_dupres, "policy-update", "bad-dupres");
 case!(policy_update_empty_dupres, "policy-update", "empty-dupres");
 case!(policy_update_arrays, "policy-update", "arrays");
+case!(policy_update_clears_lists, "policy-update", "empty-arrays");
+case!(
+    policy_update_rejects_null_list,
+    "policy-update",
+    "null-list"
+);
 case!(policy_update_typed, "policy-update", "typed");
 case!(policy_update_folded, "policy-update", "folded");
 case!(policy_update_denied, "policy-update", "denied");
@@ -182,6 +193,11 @@ case!(policy_match_count_none, "policy-match-count", "none");
 case!(policy_match_count_domain, "policy-match-count", "domain");
 case!(policy_match_count_ou, "policy-match-count", "ou");
 case!(policy_match_count_typed, "policy-match-count", "typed");
+case!(
+    policy_match_count_rejects_null_list,
+    "policy-match-count",
+    "null-list"
+);
 case!(policy_match_count_denied, "policy-match-count", "denied");
 
 case!(policy_apply_success, "policy-apply", "success");

@@ -54,6 +54,13 @@ with their own exact field names. Duplicate fields, unsupported fields,
 malformed text and trailing data fail before mutation. Preserve JSON object
 values for policy conditions and approver specifications until validation.
 
+Policy POST includes `consumerType`. PUT accepts only `name`, `enabled`,
+`requiresApproval`, `conditions` and `approverSpec`. Creation assigns priority.
+Change it with reorder using `consumerType` and `orderedIds`. The list returns
+the saved `approverSpec` object verbatim. A named approver or named manager
+fallback uses `user_id` inside that object. A role group uses `role_group_id`.
+Webmail translates these references to and from its picker fields.
+
 Approval links currently use padded base64url with HMAC-SHA256 under the server
 JWT secret. GET renders a confirmation. POST rechecks the bound request,
 approver, decision and expiry before dispatching to supported consumers.

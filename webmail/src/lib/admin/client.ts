@@ -2901,12 +2901,12 @@ export interface EmailAddressPolicy {
   name: string;
   enabled: boolean;
   overwriteDirectoryAddress: boolean;
-  condDepartment: string[] | null;
-  condDomainIds: number[] | null;
-  condMailboxType: string[] | null;
-  condAdOu: string[] | null;
+  condDepartment?: string[] | null;
+  condDomainIds?: number[] | null;
+  condMailboxType?: string[] | null;
+  condAdOu?: string[] | null;
   primaryTemplate: string;
-  additionalTemplates: string[] | null;
+  additionalTemplates?: string[] | null;
   duplicateResolution: string;
   createdAt: string;
   updatedAt: string;
@@ -2933,12 +2933,28 @@ export async function adminListEAPolicies(): Promise<EmailAddressPolicy[]> {
   return (await res.json()) as EmailAddressPolicy[];
 }
 
+// Reads omit cleared lists. The editor uses null for an empty selection and
+// the API accepts only arrays or omitted keys.
+function emailAddressPolicyBody(data: Partial<EmailAddressPolicyInput>) {
+  const body = { ...data };
+  for (const key of [
+    "condDepartment",
+    "condDomainIds",
+    "condMailboxType",
+    "condAdOu",
+    "additionalTemplates",
+  ] as const) {
+    if (body[key] === null) body[key] = [];
+  }
+  return JSON.stringify(body);
+}
+
 export async function adminCreateEAPolicy(
   data: EmailAddressPolicyInput,
 ): Promise<EmailAddressPolicy> {
   const res = await adminFetch("/admin/email-address-policies", {
     method: "POST",
-    body: JSON.stringify(data),
+    body: emailAddressPolicyBody(data),
   });
   return (await res.json()) as EmailAddressPolicy;
 }
@@ -2949,7 +2965,7 @@ export async function adminUpdateEAPolicy(
 ): Promise<EmailAddressPolicy> {
   const res = await adminFetch(`/admin/email-address-policies/${id}`, {
     method: "PUT",
-    body: JSON.stringify(data),
+    body: emailAddressPolicyBody(data),
   });
   return (await res.json()) as EmailAddressPolicy;
 }
@@ -3023,7 +3039,7 @@ export async function adminMatchCountEAPolicy(cond: {
 }): Promise<{ count: number }> {
   const res = await adminFetch("/admin/email-address-policies/match-count", {
     method: "POST",
-    body: JSON.stringify(cond),
+    body: emailAddressPolicyBody(cond),
   });
   return (await res.json()) as { count: number };
 }
@@ -3965,6 +3981,28 @@ export interface ApprovalRequestAuditRow {
   expiresAt: string;
 }
 
+// The outer policy is camelCase. The reducer stores approverSpec verbatim and
+// resolves references by snake_case keys. Keep older picker values readable.
+type StoredApproverSpec = Omit<ApproverSpec, "fallback"> & {
+  user_id?: number;
+  role_group_id?: number;
+  fallback?: (ApproverFallbackStep & { user_id?: number })[];
+};
+
+function pickerApprover({
+  user_id, role_group_id, fallback, ...spec
+}: StoredApproverSpec): ApproverSpec {
+  if (user_id !== undefined) spec.userId = user_id;
+  if (role_group_id !== undefined) spec.roleGroupId = role_group_id;
+  if (!fallback) return spec;
+  return {
+    ...spec,
+    fallback: fallback.map(({ user_id, ...step }) =>
+      user_id === undefined ? step : { ...step, userId: user_id },
+    ),
+  };
+}
+
 /** GET /admin/approval-policies?consumer_type={ct} */
 export async function adminListApprovalPolicies(
   consumerType: ApprovalConsumerType,
@@ -3972,16 +4010,41 @@ export async function adminListApprovalPolicies(
   const res = await adminFetch(
     `/admin/approval-policies?consumer_type=${encodeURIComponent(consumerType)}`,
   );
-  return (await res.json()) as ApprovalPolicy[];
+  const rows = (await res.json()) as (Omit<ApprovalPolicy, "approverSpec"> & {
+    approverSpec: StoredApproverSpec;
+  })[];
+  return rows.map((row) => ({ ...row, approverSpec: pickerApprover(row.approverSpec) }));
+}
+
+function storedApprover({ userId, roleGroupId, fallback, ...spec }: ApproverSpec) {
+  return {
+    ...spec,
+    user_id: userId,
+    role_group_id: roleGroupId,
+    fallback: fallback?.map(({ userId, ...step }) => ({
+      ...step,
+      user_id: step.kind === "named" ? userId : undefined,
+    })),
+  };
+}
+
+// A policy's priority is assigned on creation and changed only by reorder.
+function approvalPolicyFields(p: Partial<ApprovalPolicy>) {
+  const { name, enabled, requiresApproval, conditions, approverSpec } = p;
+  return {
+    name, enabled, requiresApproval, conditions,
+    approverSpec: approverSpec && storedApprover(approverSpec),
+  };
 }
 
 /** POST /admin/approval-policies */
 export async function adminCreateApprovalPolicy(
-  p: Omit<ApprovalPolicy, "id" | "createdAt" | "updatedAt">,
+  p: Omit<ApprovalPolicy, "id" | "createdAt" | "updatedAt" | "priority">,
 ): Promise<{ id: number }> {
   const res = await adminFetch("/admin/approval-policies", {
     method: "POST",
-    body: JSON.stringify(p),
+    body: JSON.stringify({ consumerType: p.consumerType, ...approvalPolicyFields(p) }),
+    onError: problemDetail,
   });
   return (await res.json()) as { id: number };
 }
@@ -3989,11 +4052,12 @@ export async function adminCreateApprovalPolicy(
 /** PUT /admin/approval-policies/{id} */
 export async function adminUpdateApprovalPolicy(
   id: number,
-  p: Partial<Omit<ApprovalPolicy, "id" | "createdAt" | "updatedAt">>,
+  p: Partial<Omit<ApprovalPolicy, "id" | "createdAt" | "updatedAt" | "priority" | "consumerType">>,
 ): Promise<void> {
   await adminFetch(`/admin/approval-policies/${id}`, {
     method: "PUT",
-    body: JSON.stringify(p),
+    body: JSON.stringify(approvalPolicyFields(p)),
+    onError: problemDetail,
   });
 }
 
