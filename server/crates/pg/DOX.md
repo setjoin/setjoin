@@ -526,6 +526,9 @@ detect a reconnect even when they missed the intervening offline state.
   and `lock_timeout` bounds alongside `statement_timeout`. Receipt pruning uses
   `begin_read_committed_write_bounded` so the ownership check sees claims committed
   before the batch acquired its advisory lock, including on pools with a different default isolation.
+  `begin_read_committed_write_bounded_with` combines fresh snapshots with the
+  idle and lock limits. Blob cleanup uses it to recheck live roots after the
+  advisory and row locks and to bound any S3 call inside that transaction.
 - **Wave 1.8 Phase `546d` dual-pool `AuthDb` (`auth_db.rs`):** contract-gated facade for
   `setjoin-identity` routing `SqlScope::UserScoped` statements onto `AppPool` (`setjoin_app`,
   `NOBYPASSRLS`) with `SET LOCAL app.current_user_id`, `SqlScope::AuthPreScope` reads inside

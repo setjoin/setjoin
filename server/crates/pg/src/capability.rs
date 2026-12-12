@@ -5346,11 +5346,23 @@ impl WorkerPool {
         &self,
         timeout: Duration,
     ) -> Result<WorkerTx, StatementFailure> {
+        self.begin_read_committed_write_bounded_with(timeout, None, None)
+            .await
+    }
+
+    /// Require a fresh statement snapshot after waiting for a lock, while also
+    /// bounding lock acquisition and idle time inside the worker transaction.
+    pub async fn begin_read_committed_write_bounded_with(
+        &self,
+        timeout: Duration,
+        idle_in_tx_timeout: Option<Duration>,
+        lock_timeout: Option<Duration>,
+    ) -> Result<WorkerTx, StatementFailure> {
         self.begin_bounded_worker_write(
             "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE",
             timeout,
-            None,
-            None,
+            idle_in_tx_timeout,
+            lock_timeout,
         )
         .await
     }

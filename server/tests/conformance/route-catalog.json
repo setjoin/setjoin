@@ -337,9 +337,10 @@
       "mutator": false,
       "handler_sources": [
         "server/bins/gateway/src/blobs.rs",
+        "server/crates/domains/blobs/src/http/blobs.rs",
         "server/crates/domains/blobs/src/lib.rs",
-        "server/bins/gateway/src/recovery_worker.rs",
-        "server/bins/gateway/src/blob_content.rs"
+        "server/crates/domains/blobs/src/store.rs",
+        "server/crates/domains/blobs/src/content.rs"
       ],
       "cases": [
         {
@@ -717,6 +718,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/recovery.rs",
+        "server/crates/domains/blobs/src/http/recovery.rs",
         "server/crates/domains/blobs/src/lib.rs"
       ],
       "cases": [
@@ -786,6 +788,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/recovery.rs",
+        "server/crates/domains/blobs/src/http/recovery.rs",
         "server/crates/domains/blobs/src/lib.rs"
       ],
       "cases": [
@@ -855,8 +858,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/recovery.rs",
+        "server/crates/domains/blobs/src/http/recovery.rs",
         "server/crates/domains/blobs/src/lib.rs",
-        "server/bins/gateway/src/recovery_worker.rs"
+        "server/crates/domains/blobs/src/store.rs"
       ],
       "cases": [
         {
@@ -915,8 +919,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/recovery.rs",
+        "server/crates/domains/blobs/src/http/recovery.rs",
         "server/crates/domains/blobs/src/lib.rs",
-        "server/bins/gateway/src/recovery_worker.rs"
+        "server/crates/domains/blobs/src/store.rs"
       ],
       "cases": [
         {
@@ -975,6 +980,7 @@
       "mutator": false,
       "handler_sources": [
         "server/bins/gateway/src/recovery.rs",
+        "server/crates/domains/blobs/src/http/recovery.rs",
         "server/crates/domains/blobs/src/lib.rs"
       ],
       "cases": [
@@ -1030,8 +1036,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/blobs.rs",
-        "server/bins/gateway/src/blob_retention.rs",
-        "server/bins/gateway/src/recovery_worker.rs",
+        "server/crates/domains/blobs/src/http/blobs.rs",
+        "server/crates/domains/blobs/src/retention.rs",
+        "server/crates/domains/blobs/src/store.rs",
         "server/crates/domains/blobs/src/lib.rs"
       ],
       "cases": [
@@ -1121,8 +1128,9 @@
       "mutator": false,
       "handler_sources": [
         "server/bins/gateway/src/attachment.rs",
+        "server/crates/domains/blobs/src/http/attachment.rs",
         "server/crates/domains/blobs/src/lib.rs",
-        "server/bins/gateway/src/blob_content.rs",
+        "server/crates/domains/blobs/src/content.rs",
         "server/crates/authz/src/mailbox.rs"
       ],
       "cases": [
@@ -1556,6 +1564,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/recovery_begin.rs",
+        "server/crates/domains/blobs/src/http/recovery_begin.rs",
         "server/crates/domains/blobs/src/lib.rs"
       ],
       "cases": [
@@ -1635,6 +1644,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/recovery_finalize.rs",
+        "server/crates/domains/blobs/src/http/recovery_finalize.rs",
         "server/crates/domains/blobs/src/lib.rs"
       ],
       "cases": [
@@ -1905,7 +1915,7 @@
       "handler_sources": [
         "server/bins/gateway/src/office.rs",
         "server/crates/domains/office/src/lib.rs",
-        "server/bins/gateway/src/recovery_worker.rs"
+        "server/crates/domains/blobs/src/store.rs"
       ],
       "cases": [
         {
@@ -2040,7 +2050,7 @@
       "handler_sources": [
         "server/bins/gateway/src/office.rs",
         "server/crates/domains/office/src/lib.rs",
-        "server/bins/gateway/src/recovery_worker.rs"
+        "server/crates/domains/blobs/src/store.rs"
       ],
       "cases": [
         {
@@ -15491,7 +15501,7 @@
       "handler_sources": [
         "server/bins/gateway/src/chat_b.rs",
         "server/crates/domains/chat/src/members.rs",
-        "server/bins/gateway/src/recovery_worker.rs"
+        "server/crates/domains/blobs/src/store.rs"
       ],
       "cases": [
         {
@@ -16869,7 +16879,7 @@
         "server/bins/gateway/src/surface.rs",
         "server/crates/domains/static/src/health.rs",
         "server/bins/gateway/src/platform.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/bins/gateway/src/health_alerts.rs"
       ],
       "cases": [
@@ -20318,6 +20328,7 @@
       "mutator": false,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -20382,6 +20393,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -20539,6 +20551,7 @@
       "mutator": false,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -20594,6 +20607,7 @@
       "mutator": false,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -20640,6 +20654,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -20739,6 +20754,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -20808,6 +20824,7 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -20897,7 +20914,8 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -21047,7 +21065,8 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -21147,7 +21166,8 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -21237,7 +21257,8 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -21307,7 +21328,8 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -21407,7 +21429,8 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -21487,7 +21510,8 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -21577,7 +21601,8 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -21647,7 +21672,8 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -21717,7 +21743,8 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -21827,7 +21854,8 @@
       "mutator": false,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -21910,7 +21938,8 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -22070,8 +22099,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_b.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/b.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -22221,8 +22251,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_b.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/b.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -22332,8 +22363,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_b.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/b.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -22463,8 +22495,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_b.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/b.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -22574,8 +22607,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_b.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/b.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -22755,8 +22789,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_b.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/b.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -22906,8 +22941,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_b.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/b.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -23027,8 +23063,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_b.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/b.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -23188,8 +23225,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_b.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/b.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -23309,8 +23347,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_b.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/b.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -23450,8 +23489,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_b.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/b.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -23571,8 +23611,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_b.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/b.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -23672,8 +23713,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_b.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/b.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -23823,8 +23865,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_b.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/b.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -23934,8 +23977,9 @@
       "mutator": false,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_b.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/b.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -24045,8 +24089,9 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_b.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/b.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -24226,8 +24271,9 @@
       "mutator": false,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_b.rs",
-        "server/bins/gateway/src/meet_livekit.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/b.rs",
+        "server/crates/domains/meet/src/livekit.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -34970,7 +35016,8 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_c.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/c.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -35270,7 +35317,8 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_c.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/c.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -35500,7 +35548,8 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_c.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/c.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -35680,7 +35729,8 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_c.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/c.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -36250,7 +36300,8 @@
       "mutator": false,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_c.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/c.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -36351,7 +36402,8 @@
       "mutator": false,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_c.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/c.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -36452,7 +36504,8 @@
       "mutator": true,
       "handler_sources": [
         "server/bins/gateway/src/meet.rs",
-        "server/bins/gateway/src/meet_c.rs",
+        "server/crates/domains/meet/src/http/mod.rs",
+        "server/crates/domains/meet/src/http/c.rs",
         "server/crates/domains/meet/src/lib.rs"
       ],
       "cases": [
@@ -47452,7 +47505,7 @@
         "server/crates/domains/compliance/src/lib.rs",
         "server/crates/domains/compliance/src/export.rs",
         "server/bins/gateway/src/compliance_export.rs",
-        "server/bins/gateway/src/recovery_worker.rs"
+        "server/crates/domains/blobs/src/store.rs"
       ],
       "cases": [
         {
@@ -51035,7 +51088,8 @@
       "path": "/rtc",
       "family": "F13",
       "handler_sources": [
-        "server/bins/gateway/src/rtc.rs"
+        "server/bins/gateway/src/rtc.rs",
+        "server/crates/domains/meet/src/rtc.rs"
       ],
       "cases": [
         {
@@ -51114,7 +51168,8 @@
       "path": "/rtc/",
       "family": "F13",
       "handler_sources": [
-        "server/bins/gateway/src/rtc.rs"
+        "server/bins/gateway/src/rtc.rs",
+        "server/crates/domains/meet/src/rtc.rs"
       ],
       "cases": [
         {
@@ -53098,7 +53153,7 @@
         "server/crates/domains/compliance/src/chat_export.rs",
         "server/bins/gateway/src/chat_compliance_export.rs",
         "server/bins/gateway/src/compliance_export.rs",
-        "server/bins/gateway/src/recovery_worker.rs"
+        "server/crates/domains/blobs/src/store.rs"
       ],
       "cases": [
         {

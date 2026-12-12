@@ -9,3 +9,10 @@ The query helpers preserve repeated pairs in encounter order and report malforme
 Both JSON readers check the cumulative data-frame size before appending bytes. The strict reader requires a complete document. The first-value reader accepts trailing syntax after a successfully decoded value while still enforcing transport errors and the size limit on the entire body. Field-name matching and malformed UTF-8/UTF-16 handling follow the Go wire contract. Raw JSON compaction preserves numeric spelling.
 
 Gateway response builders apply the listener security headers, request ID and cache policy. On HTTP/1, GET responses up to 2048 bytes carry Content-Length and larger responses use chunked transfer. HEAD responses suppress the body. The separate replacement-body helper keeps fixed-length framing.
+
+The `wire` feature exports `range::{preconditions, parse_ranges}`. Callers check
+authority and set representation validators before evaluating a request.
+The helpers distinguish malformed from disjoint ranges, apply validators before
+ranges and require strong entity tags for If-Range. Callers open the selected
+bytes only after those checks. The query-only build keeps HTTP and date
+dependencies optional.

@@ -969,7 +969,8 @@ mod tests {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = [0u8; 512];
                 let _ = sock.read(&mut buf).await;
-                let resp = format!("HTTP/1.1 {code}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let resp =
+                    format!("HTTP/1.1 {code}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 sock.write_all(resp.as_bytes()).await.unwrap();
             }
         });

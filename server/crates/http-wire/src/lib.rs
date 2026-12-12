@@ -7,7 +7,12 @@ pub mod input;
 pub mod problem;
 pub mod query;
 #[cfg(feature = "wire")]
+pub mod range;
+#[cfg(feature = "wire")]
 pub mod response;
+
+#[cfg(feature = "wire")]
+pub use range::{parse_ranges, preconditions};
 
 /// Go's encoding/json replaces each malformed UTF-8 byte with one replacement character.
 pub fn go_utf8(input: &[u8]) -> String {

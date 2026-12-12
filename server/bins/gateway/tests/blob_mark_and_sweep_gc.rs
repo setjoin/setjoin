@@ -1495,39 +1495,30 @@ async fn stress_c_codex5_attachment_commits_while_tx2b_blocked_on_for_update(
         )
         .await?;
 
-    let wdb = WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
+    // Force a stricter default. The sweeper must still recheck roots in a
+    // fresh READ COMMITTED statement after waiting on the row locks.
+    let base = db.worker_dsn();
+    let dsn = if base.starts_with("postgres://") || base.starts_with("postgresql://") {
+        let separator = if base.contains('?') { '&' } else { '?' };
+        format!(
+            "{base}{separator}options=-c%20default_transaction_isolation%3Drepeatable%5C%20read"
+        )
+    } else {
+        format!("{base} options='-c default_transaction_isolation=repeatable\\\\ read'")
+    };
+    let wdb = WorkerPool::from_dsn(&dsn, 4).map_err(|e| e.0)?;
+    let mut probe = wdb.begin_read_write().await.map_err(|e| e.message)?;
+    let isolation = probe
+        .query("SELECT current_setting('transaction_isolation')", &[])
+        .await
+        .map_err(|e| e.message)?;
+    assert_eq!(isolation[0].get::<_, String>(0), "repeatable read");
+    probe.rollback().await.map_err(|e| e.message)?;
     let gc = BlobGcWorker::new(wdb, store.clone());
     let sha_gc = digest.clone();
     let gc_task = tokio::spawn(async move { gc.purge_one(&sha_gc, 0).await });
 
-    // Poll pg_stat_activity to PROVE Tx 2B is genuinely waiting on the row lock
-    // (`wait_event_type = 'Lock'` on `FOR UPDATE OF s, b`) before holder commits.
-    let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
-    let mut observed_lock_wait = false;
-    while tokio::time::Instant::now() < wait_deadline {
-        let waiting: bool = owner
-            .query_one(
-                "SELECT EXISTS ( \
-                    SELECT 1 FROM pg_catalog.pg_stat_activity \
-                     WHERE datname = current_database() \
-                       AND pid <> pg_backend_pid() \
-                       AND wait_event_type = 'Lock' \
-                       AND query ILIKE '%FOR UPDATE OF s, b%' \
-                )",
-                &[],
-            )
-            .await?
-            .get(0);
-        if waiting {
-            observed_lock_wait = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(
-        observed_lock_wait,
-        "pg_stat_activity must prove Tx 2B is waiting on FOR UPDATE OF s, b Lock before commit"
-    );
+    await_gc_row_lock(&owner).await?;
     assert!(
         !gc_task.is_finished(),
         "Tx 2B must still be blocked waiting on FOR UPDATE OF s, b"
@@ -2441,7 +2432,9 @@ async fn v292_to_v293_upgrade_as_non_superuser_setjoin_owner_and_versioned_stagi
     )?);
     let wdb = WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
     let gc = BlobGcWorker::new(wdb, s3_store);
-    let swept = gc.sweep_abandoned_staging(std::time::Instant::now()).await;
+    let swept = gc
+        .sweep_abandoned_staging(std::time::Instant::now())
+        .await?;
     assert_eq!(
         swept, 1,
         "versioned abandoned staging sweep must discover and permanently delete hidden old staging versions"
@@ -2569,5 +2562,132 @@ async fn blob_gc_worker_pool_tx2b_enforces_lock_timeout_and_audit_keys() -> Resu
             .await;
     }
     v3_res?;
+    Ok(())
+}
+
+/// A callback can already be waiting on a blob row lock when its lease is
+/// replaced. The old owner must never touch bytes held by its successor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replaced_gc_claim_preserves_purging_bytes_until_the_current_worker_retries(
+) -> Result<(), BoxError> {
+    use setjoin_gateway::supervisor::{
+        schedule::ScheduleHandler, SupervisorConfig, WorkerSupervisor,
+    };
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("blob-gc-stale-lease") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let digest = sha("stale gc lease");
+    let store = ControlledStore::new();
+    store.seed(&digest, b"pending");
+    seed_purging_blob(&owner, &digest).await?;
+    let supervisor =
+        WorkerSupervisor::boot(SupervisorConfig::new(db.worker_dsn()).with_node_id("gc-worker"))
+            .await?;
+    let ctx = supervisor.ctx().clone();
+    let task = setjoin_gateway::runtime::build_supervised_schedule_tasks(
+        true,
+        "",
+        false,
+        Some(store.clone()),
+    )?
+    .into_iter()
+    .find(|task| task.spec.task_name == "blob-cleanup")
+    .ok_or("missing blob cleanup schedule")?;
+    let ScheduleHandler::Callback { handler, .. } = task.handler else {
+        return Err("not a callback".into());
+    };
+    let schedule = &ctx.schedule_store;
+    let name = task.spec.task_name.clone();
+    schedule.register(&task.spec).await?;
+    owner
+        .execute(
+            "UPDATE public.worker_schedules SET next_due_at = now() - interval '1 second', \
+          lease_owner = NULL, lease_expires_at = NULL WHERE task_name = $1",
+            &[&name],
+        )
+        .await?;
+    let stale = schedule
+        .claim(std::slice::from_ref(&name), &ctx.node_id, 30, 1)
+        .await?
+        .pop()
+        .ok_or("no claim")?;
+    // Exercise a takeover after the callback has passed its initial lease
+    // check and is blocked on the per-object row lock.
+    let holder = db.connect().await?;
+    holder.batch_execute("BEGIN").await?;
+    holder
+        .query_one(
+            "SELECT 1 FROM public.blob_gc_state WHERE blob_sha256 = $1 FOR UPDATE",
+            &[&digest],
+        )
+        .await?;
+    let old_token = stale.fencing_token;
+    let old_run = tokio::spawn(handler(
+        ctx.clone(),
+        stale,
+        tokio_util::sync::CancellationToken::new(),
+    ));
+    await_gc_row_lock(&owner).await?;
+    assert!(schedule.release(&name, old_token, &ctx.node_id).await?);
+    let current = schedule
+        .claim(std::slice::from_ref(&name), &ctx.node_id, 30, 1)
+        .await?
+        .pop()
+        .ok_or("no successor")?;
+    assert!(current.fencing_token > old_token);
+    holder.batch_execute("COMMIT").await?;
+    let result = old_run.await?;
+    assert!(
+        store.contains(&digest),
+        "a stale callback deleted the object"
+    );
+    assert!(result.is_err(), "a stale callback must report lease loss");
+    handler(
+        ctx.clone(),
+        current.clone(),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await?;
+    assert!(!store.contains(&digest));
+    assert!(
+        schedule
+            .release(&name, current.fencing_token, &ctx.node_id)
+            .await?
+    );
+    supervisor.shutdown().await?;
+    Ok(())
+}
+
+async fn await_gc_row_lock(owner: &tokio_postgres::Client) -> Result<(), BoxError> {
+    // Poll pg_stat_activity to PROVE Tx 2B is genuinely waiting on the row lock
+    // (`wait_event_type = 'Lock'` on `FOR UPDATE OF s, b`) before holder commits.
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+    let mut observed_lock_wait = false;
+    while tokio::time::Instant::now() < wait_deadline {
+        let waiting: bool = owner
+            .query_one(
+                "SELECT EXISTS ( \
+                    SELECT 1 FROM pg_catalog.pg_stat_activity \
+                     WHERE datname = current_database() \
+                       AND pid <> pg_backend_pid() \
+                       AND wait_event_type = 'Lock' \
+                       AND query ILIKE '%FOR UPDATE OF s, b%' \
+                )",
+                &[],
+            )
+            .await?
+            .get(0);
+        if waiting {
+            observed_lock_wait = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        observed_lock_wait,
+        "pg_stat_activity must prove Tx 2B is waiting on FOR UPDATE OF s, b Lock before commit"
+    );
     Ok(())
 }

@@ -12,35 +12,34 @@
 
 use crate::blob_gc::{BlobGcWorker, DEFAULT_TICK_BUDGET};
 use crate::recovery_worker::{ObjectStore, S3Store};
+use crate::supervisor::schedule::ScheduledLease;
 use setjoin_pg::WorkerPool;
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
-/// Canonical external worker name (preserved for `RUST_WORKERS_ON` & `worker_launch_inventory.golden`).
-pub const NAME: &str = "blob-cleanup";
-/// Accepted Wave 2.4 alias in `RUST_WORKERS_ON`.
-pub const ALIAS: &str = "blob-gc";
-/// Default periodic interval (5 minutes; `worker_schedules` `@every 300s`).
-pub const INTERVAL: Duration = Duration::from_secs(300);
-/// Schedule timeout ceiling (seconds) registered in `worker_schedules` (<= 600s).
-pub const SCHEDULE_TIMEOUT_SECS: i32 = 300;
-
-/// Go's `blob.IsInlineMessage`: inline RFC 5322 text, never an object key.
-pub fn is_inline_message(raw_ref: &str) -> bool {
-    raw_ref.contains(['\r', '\n'])
-}
+pub use setjoin_blobs::gc::{is_inline_message, ALIAS, INTERVAL, NAME, SCHEDULE_TIMEOUT_SECS};
 
 /// Executes one supervised Mark-and-Sweep GC + orphan + staging tick using the
 /// supervisor's boot-verified `WorkerPool`.
 pub async fn run_supervised_tick<S: ObjectStore>(
     pool: &WorkerPool,
+    node: &str,
+    claim: &setjoin_workqueue::ScheduleRow,
     store: Arc<S>,
     cancel: CancellationToken,
 ) -> Result<(), String> {
-    let gc = BlobGcWorker::new(pool.clone(), store)
+    let lease = ScheduledLease::new(NAME, node, claim)?;
+    let gc = BlobGcWorker::scheduled(pool.clone(), store, lease)
         .with_tick_budget(DEFAULT_TICK_BUDGET)
         .with_cancel(cancel);
-    gc.tick().await.map(|_| ())
+    let summary = gc.tick().await?;
+    if summary.s3_errors > 0 {
+        return Err(format!(
+            "blob GC deferred {} object deletes",
+            summary.s3_errors
+        ));
+    }
+    Ok(())
 }
 
 /// Standalone/test driver wrapping [`BlobGcWorker`] for unit and integration tests.

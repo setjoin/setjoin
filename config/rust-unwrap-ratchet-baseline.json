@@ -81,11 +81,6 @@
       "expect": 24,
       "panic": 0
     },
-    "server/bins/gateway/src/blobs.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
     "server/bins/gateway/src/caldav.rs": {
       "unwrap": 0,
       "expect": 1,
@@ -336,26 +331,6 @@
       "expect": 4,
       "panic": 0
     },
-    "server/bins/gateway/src/meet.rs": {
-      "unwrap": 0,
-      "expect": 5,
-      "panic": 0
-    },
-    "server/bins/gateway/src/meet_b.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/meet_c.rs": {
-      "unwrap": 0,
-      "expect": 3,
-      "panic": 0
-    },
-    "server/bins/gateway/src/meet_livekit.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
     "server/bins/gateway/src/metrics.rs": {
       "unwrap": 0,
       "expect": 1,
@@ -429,26 +404,6 @@
     "server/bins/gateway/src/platform_webhooks.rs": {
       "unwrap": 0,
       "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/recovery.rs": {
-      "unwrap": 0,
-      "expect": 10,
-      "panic": 0
-    },
-    "server/bins/gateway/src/recovery_begin.rs": {
-      "unwrap": 0,
-      "expect": 3,
-      "panic": 0
-    },
-    "server/bins/gateway/src/recovery_finalize.rs": {
-      "unwrap": 0,
-      "expect": 3,
-      "panic": 0
-    },
-    "server/bins/gateway/src/recovery_worker.rs": {
-      "unwrap": 0,
-      "expect": 1,
       "panic": 0
     },
     "server/bins/gateway/src/runtime/routes.rs": {
@@ -894,6 +849,11 @@
     "server/crates/domains/mailboxes/src/ziparchive.rs": {
       "unwrap": 0,
       "expect": 2,
+      "panic": 0
+    },
+    "server/crates/domains/meet/src/livekit.rs": {
+      "unwrap": 0,
+      "expect": 1,
       "panic": 0
     },
     "server/crates/domains/platform/src/airgap.rs": {

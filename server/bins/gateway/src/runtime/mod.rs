@@ -433,7 +433,7 @@ pub async fn run_with_options(
         None
     };
     let meet_reconcile = if subsystems.workers {
-        workers::meet_reconcile_worker()?
+        workers::meet_reconcile_store()?
     } else {
         None
     };
@@ -549,6 +549,7 @@ pub async fn run_with_options(
         } else if requested_cron_tasks(&configured_workers, work_queue.is_some())
             .next()
             .is_some()
+            || meet_reconcile.is_some()
             || recovery_cleanup_store.is_some()
             || chat_unfurl_reap_supervised
             || !settings.string("db.dsn").is_empty()
@@ -693,6 +694,15 @@ pub async fn run_with_options(
             sup.spawn("switch-readiness", move |ctx| observer.run(ctx));
         }
         workers::spawn_rules_retro(sup);
+        if let Some(store) = meet_reconcile {
+            let livekit = crate::meet_livekit::LiveKit::from_env();
+            sup.spawn(crate::meet_worker::NAME, move |ctx| async move {
+                crate::meet_worker::MeetReconcile::new(ctx.pool, livekit, Some(store))
+                    .run_until(ctx.cancel.cancelled_owned())
+                    .await;
+                Ok(())
+            });
+        }
         let wq_consumer_spawned = true;
         let mut scheduled_tasks = build_supervised_schedule_tasks_with_extras(
             true,
@@ -1337,13 +1347,6 @@ pub async fn run_with_options(
             ("spam-trainer", Ok(()))
         });
     }
-    if let Some(worker) = meet_reconcile {
-        let stop = root_stop.clone();
-        bg_tasks.spawn(async move {
-            worker.run_until(stop.cancelled_owned()).await;
-            ("meet-reconcile", Ok(()))
-        });
-    }
     if let Some(worker) = push_drain {
         let stop = root_stop.clone();
         bg_tasks.spawn(async move {
@@ -1875,12 +1878,18 @@ pub fn build_supervised_schedule_tasks_with_extras<
     }
     if let Some(gc_store) = blob_cleanup_store {
         let handler: crate::supervisor::schedule::ScheduleCallback =
-            Arc::new(move |task_ctx, _row, cancel| {
+            Arc::new(move |task_ctx, row, cancel| {
                 let store = gc_store.clone();
                 Box::pin(async move {
-                    crate::blob_cleanup::run_supervised_tick(&task_ctx.pool, store, cancel)
-                        .await
-                        .map(|()| crate::supervisor::schedule::CallbackOutcome::Completed)
+                    crate::blob_cleanup::run_supervised_tick(
+                        &task_ctx.pool,
+                        &task_ctx.node_id,
+                        &row,
+                        store,
+                        cancel,
+                    )
+                    .await
+                    .map(|()| crate::supervisor::schedule::CallbackOutcome::Completed)
                 })
             });
         scheduled_tasks.push(crate::supervisor::schedule::ScheduledTask {

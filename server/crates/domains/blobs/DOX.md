@@ -1,41 +1,32 @@
 # Blobs, attachments and recovery uploads (F16, #265)
 
-`setjoin-blobs` depends only on foundation crates. Reducers remain the business
-authority. The gateway translates HTTP and storage/scanner protocols; the sealed
-shared-authz context supplies every actor. Mailboxes and users deliberately have
-different IDs. Database rules R1–R4 apply to reads and writes.
+The Blobs crate owns F16 HTTP in `src/http/`, conditional streaming in
+`src/content.rs`, S3 in `src/store.rs`, retention in `src/retention.rs` and
+cleanup policy in `src/gc.rs`. The gateway binds verified principals and
+credentials to the database interfaces. PL/pgSQL remains authoritative.
 
 ## Selection and admission
 
-The inventory contains ten F16 method/path registrations; GET also admits HEAD.
-Go mounts blob/recovery registrations below `/api`; `/mail-attachment` is
-root-pinned. Bare GETs remain SPA routes. `f16::F16Route` installs all ten in the
-executable and HTTP dispatch tests. Inventory selection and the global kill
-switch precede adapters. Missing storage leaves F16 unmounted; when mounted,
-missing continuity or `feature.client_recovery_ingest` OFF answers 404 natively
-after member admission rather than forwarding. No adapter forwards a consumed
-body or attempted write.
+Edge selects the ten F16 registrations. Blob and recovery paths mount under
+`/api` and `/mail-attachment` is root-pinned. GET also admits HEAD.
+The inventory is a conformance fixture. No adapter forwards a consumed body
+or an attempted mutation.
 
-All ten bundled F16 registrations are ON by default after recorded replays and
-family mutants qualified them. The global gateway kill switch or an inventory
-OFF entry returns the whole request to Go; no mutator forwards after starting.
+The host checks member admission and mints a scoped `UserPrincipal` through
+`TxFactory` before accepting uploads or opening bytes. Recovery also checks
+the session denylist. Missing, cold or revoked state denies the request before
+the readiness check. An unavailable control plane, missing storage on a
+storage-backed route or missing receipt verifier on begin returns 404 after
+admission. A verified raw item still needs a working scanner for finalization.
 
-Normal blob and recovery routes use `deny::admit` (`Scope::Member`) +
-`deny::answer`; `/mail-attachment/{sha256}` uses `admit_attachment` +
-`deny::answer` (with `requires_session() == false` so `PolicyGateHttpAdapter` handles
-`ProtocolSurface::AttachmentTransfer`). Recovery admits members via `admit` decoupled from
-`control_plane_ready` and `feature.client_recovery_ingest` before its tighter
-recovery budget, then enforces auth -> denylist (`401 session_revoked`, or cold
-`401` only when `feature.cae_runtime` is ON) -> enabled (`404`; `store` required
-on non-list routes, `ReceiptKeys` on begin, `scanner` excluded). Only
-`deny::answer`-owned refusal classes and invalid WORM config after `deny::admit`
-forward to Go. JWKS and the S3 cache are shared across the installed family.
+`PolicyGateHttpAdapter` admits the dedicated attachment transfer surface.
+`admit_attachment` verifies its token. The handler checks the signed digest,
+mailbox scope, current device and revocation state, prefetch policy generation
+and owner or delegated authority before reading S3 or returning a validator.
 
-`DB_DSN` is the request credential. `DB_WORKER_DSN` (fallback `DB_DSN`) is a
-separate pool for Go's recovery reducers and cross-mailbox-for-one-user reads;
-there is no pooled `SET ROLE`. Every query still carries the authenticated actor
-or a join deriving ownership from that actor. Signed device/account targets in
-attachment tokens are revalidated against live authority before opening bytes.
+`DB_DSN` serves requests. The host uses a dedicated `DB_WORKER_DSN` for
+the explicitly authorized worker contracts and maintenance. Actor-scoped
+queries derive identity from verified context. Database rules R1–R4 apply.
 
 ## Transactions and storage
 
@@ -135,17 +126,16 @@ JMAP HTTP upload/download/recovery reuse the same foundation read gate.
 The standard verifier never accepts this narrow token on ordinary routes.
 
 Recovery incident listing calls `mail_recovery_user_incident_list` with the
-sealed user on the worker credential. Go ignores an invalid limit query.
+verified principal through `TxFactory`. The handler ignores an invalid limit query.
 
 ## Recovery cleanup worker
 
-`recovery_worker.rs` runs immediately and hourly, independent of the intake flag.
-It calls `mail_recovery_uploads_expire`, selects Go's oldest 256 terminal chunks
-on the worker credential, deletes their exact S3 keys and acknowledges through
-`mail_recovery_chunk_cleanup_complete`. Delete failure leaves the row for retry;
-failed acknowledgement can repeat the idempotent deletion. Shutdown cancels I/O.
-Enable `RUST_WORKERS_ON=mail-recovery-cleanup` and stop Go's shared-effect copy
-with `GO_WORKERS_OFF=mail-recovery-cleanup`. Process-local Go caches stay running.
+The explicit `mail-recovery-cleanup` schedule runs at startup and hourly,
+independent of intake. The domain expires uploads and visits the oldest 256
+terminal chunks. The gateway locks the exact terminal row and verifies the
+schedule lease before a bounded S3 remove. Only an acknowledged removal
+permits `mail_recovery_chunk_cleanup_complete`. Deferred deletes and failed
+acknowledgements are reported to the supervisor and retry idempotently.
 
 S3 uses `S3_ENDPOINT`, `S3_BUCKET` (mailblobs), `S3_ACCESS_KEY`, `S3_SECRET_KEY`,
 `S3_SECURE`, and corresponding `MINIO_*` fallbacks. Missing/partial credentials
@@ -192,16 +182,39 @@ makes the worker mailbox predicate tautological without changing token identity.
 They must fail the same recorded comparison and drop their schemas afterward.
 
 Integration qualification runs `python3 scripts/guards/check-gofree-oracle-adequacy.py
---execute --coverage` and `bash scripts/guards/check-server-rust.sh`. Worker tasks run
-the affected targets and default guards with assigned full-schema owner/app
-DSNs, `REQUIRE_DB=1`, task-owned target and two Cargo jobs. Never treat a DB skip
-as pass.
+--execute --coverage` and `bash scripts/guards/check-server-rust.sh`. Run `cargo test --locked -p setjoin-blobs` for injected interfaces.
+Use `suite_blobs`, `suite_recovery`, `suite_serial_drain` and the `suite_misc`
+GC, startup and dispatch cases with disposable PG17 clones and `REQUIRE_DB=1`.
 
 ## Security (#531 F3, #549, #551)
-Security (#531 F3, owner-approved 2026-11-06; unified in Wave 2.2 #549): `WorkerSupervisor::boot` checks at startup (`WorkerPool::verify_bypassrls`, `pg_roles.rolbypassrls OR rolsuper` for `current_user`) that the worker credential is not filtered by row security, failing closed BEFORE `READY=1` otherwise (so `blob-cleanup`'s global live-root/`messages.raw_ref` checks and all other supervised workers see every tenant). `DB_WORKER_DSN` (or `DB_DSN` when unset) must therefore be `setjoin_worker`/BYPASSRLS. Mutant `blob-cleanup-no-bypass-check`; test `blob_cleanup_refuses_a_credential_without_bypassrls`.
+Before readiness, `WorkerSupervisor::boot` verifies that the worker credential
+can see roots across tenants. Without that privilege startup fails closed.
+See `blob_cleanup_refuses_a_credential_without_bypassrls`.
 
 Foundation receipts / protected audits and the WORM retry handoff qualification (#419): [RECEIPTS.md](RECEIPTS.md).
 
 ## Mark-and-Sweep S3 Blob GC (#550 V292, #551 V293)
 
-`bins/gateway/src/blob_gc.rs` implements the `off|shadow|live` Mark-and-Sweep S3 Blob GC worker (`BLOB_GC_MODE` env override > `blob_gc_config.mode`, live post-V293), supervised via `WorkerSupervisor` under external worker name `blob-cleanup` (alias `blob-gc`). It enforces fail-closed `BYPASSRLS` and `WORM_MODE` validation, Phase 1 Mark (`>= 24h` grace floor), Phase 2 Two-Transaction Sweep (Tx 2A `blob_gc_claim_purging` + Tx 2B pooled `WorkerTx` with `8s` idle-in-tx timeout, per-`sha256` advisory lock + `FOR UPDATE OF s, b` followed by fresh second-statement `READ COMMITTED` live/hold re-check, version-aware `S3Store::delete_blob_checked`, concurrency 1, circuit breaker, and graceful S3 403 Object Lock reversion), lock-safe `orphaned_message_blobs` cleanup, and >24h `tmp/blob-upload/*` staging sweep. All canonical S3 uploaders serialize via `blob_gc_reactivate_v2`/`blob_gc_register_and_reactivate`. Proof: `bins/gateway/tests/blob_mark_and_sweep_gc.rs`.
+The supervisor schedules `blob-cleanup` (alias `blob-gc`). `BLOB_GC_MODE`
+overrides `blob_gc_config.mode`. Off skips cleanup and shadow marks only.
+Live mode queues previously committed purges first, claims new candidates
+and appends successful claims before starting deletion. Invalid WORM
+settings stop the sweep.
+
+The host adapter `bins/gateway/src/blob_gc.rs` commits the claim, then takes
+the digest advisory lock and `FOR UPDATE OF s, b`. A fresh READ COMMITTED
+statement checks live, quarantine, hold and retention roots. A new reference
+reactivates the row. The current schedule owner, fencing token and unexpired
+lease are checked under a shared row lock held through deletion. The domain
+bounds version-aware deletion at 5 seconds, HTTP at 4 seconds and the host
+bounds idle time in the transaction at 8 seconds. Transient failures leave
+purging rows retryable. Object Lock refusals restore retention through the
+audited reducer.
+
+Orphan cleanup rechecks roots under lock. Staging cleanup requires a known
+timestamp at least 24 hours old for every version and delete marker plus an
+acknowledged check for pending or leased promote work. An uncertain lookup
+or failed delete defers that key for retry. While the lease and time budget
+permit, cleanup continues with other keys and orphaned extracted text before
+reporting the deferred count to the supervisor. Cancellation stops new work.
+See `bins/gateway/tests/blob_mark_and_sweep_gc.rs` and `tests/garbage_collection.rs`.
