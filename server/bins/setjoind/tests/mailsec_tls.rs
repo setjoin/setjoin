@@ -1,4 +1,4 @@
-//! F06 slice `tls`: frozen-Go oracle replayed without a Go upstream.
+//! F06 slice `tls`: live HTTP and database behavior.
 use crate::common;
 use crate::mailsec_oracle;
 macro_rules! case {
@@ -30,18 +30,12 @@ case!(status_no_cache_dir, "status", "no-cache-dir");
 case!(status_challenge_only, "status", "challenge-only");
 case!(status_typed_values, "status", "typed-values");
 case!(status_ignored_query, "status", "ignored-query");
-case!(status_status_mutant, "status", "success-status-mutant");
 
 case!(config_get_success, "config-get", "success");
 case!(config_get_empty, "config-get", "empty");
 case!(config_get_denied, "config-get", "denied");
 case!(config_get_scoped, "config-get", "scoped");
 case!(config_get_ignored_query, "config-get", "ignored-query");
-case!(
-    config_get_status_mutant,
-    "config-get",
-    "success-status-mutant"
-);
 
 case!(config_put_success, "config-put", "success");
 case!(config_put_overwrite, "config-put", "overwrite");
@@ -67,11 +61,6 @@ case!(config_put_escape, "config-put", "escape");
 case!(config_put_denied, "config-put", "denied");
 case!(config_put_scoped, "config-put", "scoped");
 case!(config_put_repeat, "config-put", "repeat");
-case!(
-    config_put_status_mutant,
-    "config-put",
-    "success-status-mutant"
-);
 
 case!(import_cert_success, "import-cert", "success");
 case!(import_cert_existing, "import-cert", "existing");
@@ -89,11 +78,6 @@ case!(import_cert_key_blocked, "import-cert", "key-blocked");
 case!(import_cert_denied, "import-cert", "denied");
 case!(import_cert_scoped, "import-cert", "scoped");
 case!(import_cert_repeat, "import-cert", "repeat");
-case!(
-    import_cert_status_mutant,
-    "import-cert",
-    "success-status-mutant"
-);
 
 case!(policy_get_success, "policy-get", "success");
 case!(policy_get_set, "policy-get", "set");
@@ -105,11 +89,6 @@ case!(policy_get_partial, "policy-get", "partial");
 case!(policy_get_denied, "policy-get", "denied");
 case!(policy_get_scoped, "policy-get", "scoped");
 case!(policy_get_ignored_query, "policy-get", "ignored-query");
-case!(
-    policy_get_status_mutant,
-    "policy-get",
-    "success-status-mutant"
-);
 
 case!(policy_put_success, "policy-put", "success");
 case!(policy_put_overwrite, "policy-put", "overwrite");
@@ -136,13 +115,8 @@ case!(policy_put_null_mode, "policy-put", "null-mode");
 case!(policy_put_denied, "policy-put", "denied");
 case!(policy_put_scoped, "policy-put", "scoped");
 case!(policy_put_repeat, "policy-put", "repeat");
-case!(
-    policy_put_status_mutant,
-    "policy-put",
-    "success-status-mutant"
-);
 
-// Family mutants: each plants a real database fault the unchanged expectation must reject.
+// Additional checks for incomplete writes and scoped results.
 fault!(
     config_put_no_audit_fault,
     "config-put",
@@ -178,7 +152,7 @@ async fn status_strict_certificate_cases() -> Result<(), common::BoxError> {
     Ok(())
 }
 
-// Separately selectable when recording newly added boundary fixtures.
+// Keep the certificate boundary cases independently selectable.
 #[tokio::test]
 async fn status_oid_boundary() -> Result<(), common::BoxError> {
     for name in [
@@ -334,8 +308,8 @@ async fn import_cert_audit_rollback_returns_500_and_enforces_0600_mode(
             &[&a.user, &role],
         )
         .await?;
-    let dir = std::env::temp_dir().join(format!("wave8e-tls-import-{}", a.user));
-    let _ = std::fs::remove_dir_all(&dir);
+    let scratch = tempfile::Builder::new().prefix("mail-import-").tempdir()?;
+    let dir = scratch.path().join("imported");
     let schema = format!("wave8e_tls_audit_fail_{}", a.user);
     owner
         .batch_execute(&format!(
@@ -402,7 +376,7 @@ async fn import_cert_audit_rollback_returns_500_and_enforces_0600_mode(
         .permissions()
         .mode()
         & 0o777;
-    let _ = std::fs::remove_dir_all(&dir);
+    scratch.close()?;
 
     owner
         .batch_execute(&format!(
@@ -624,3 +598,24 @@ async fn outbound_tls_policy_pqc_toggle_roundtrip_validation_and_preserve(
     fixture::remove(&owner, &a).await?;
     Ok(())
 }
+
+fault!(
+    status_read_error_is_not_disabled,
+    "status",
+    "enabled-nocert",
+    "read-lock"
+);
+fault!(
+    policy_get_read_error_is_not_default,
+    "policy-get",
+    "set",
+    "read-lock"
+);
+fault!(
+    config_get_read_error_is_not_empty,
+    "config-get",
+    "empty",
+    "read-lock"
+);
+
+case!(policy_put_disable_pqc, "policy-put", "disable-pqc");

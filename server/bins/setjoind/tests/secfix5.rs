@@ -593,10 +593,10 @@ async fn quarantine_admin_actions_are_confined_to_the_callers_reach() -> Result<
             "org-wide admin refused"
         );
         let stats =
-            serde_json::from_str::<serde_json::Value>(&quarantine::admin_stats(&factory, &scoped_read).await)?;
+            serde_json::from_str::<serde_json::Value>(&quarantine::admin_stats(&factory, &scoped_read).await.map_err(|e| e.message)?)?;
         assert_eq!(stats["active"], 1, "scoped stats count a foreign domain: {stats}");
         let wide =
-            serde_json::from_str::<serde_json::Value>(&quarantine::admin_stats(&factory, &global_read).await)?;
+            serde_json::from_str::<serde_json::Value>(&quarantine::admin_stats(&factory, &global_read).await.map_err(|e| e.message)?)?;
         assert!(wide["active"].as_i64().unwrap() >= 2, "org-wide stats lost a row: {wide}");
         // Wave 3C (#230): quarantine list endpoints return populated items (not {"items":null})
         // and honor scoped-admin reach even with nullable columns (virus_name = NULL).

@@ -1,9 +1,11 @@
 //! Slice `tls` (#323): TLS status, `tls_*` configuration, certificate import and the
 //! outbound TLS policy. `system_config` is global, so a case stashes every `tls%` and
 //! `outbound_tls%` row, seeds its own, and `teardown` puts the stash back. The certificate
-//! cache directory is a per-case host directory mounted at the same path into the Go
-//! container, so Go and Rust read and write the very same files.
-use super::{Req, Seed};
+//! cache and import directory belong to one isolated test.
+use super::{
+    checks::{rows, unique, Case, Effects, Reply, MAIL_READ},
+    Req, Seed,
+};
 use crate::common::BoxError;
 use serde_json::{json, Value};
 use setjoin_conformance::fixture::Account;
@@ -15,18 +17,11 @@ const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49
 const BOUNDARY: &str = "XTLSORACLEBOUNDARY";
 const KEYS: &str = "key LIKE 'tls%' OR key LIKE 'outbound\\_tls%'";
 
-/// The certificate cache directory of a case (same path in Go's container and Rust).
-pub fn dir(a: &Account) -> PathBuf {
-    std::env::temp_dir().join(format!("gofree-mailsec4-tls-{}", a.user))
-}
-
-/// Process environment and mounts Go needs to see the same directory.
-pub fn go_env(a: &Account) -> Vec<(&'static str, String)> {
-    let path = dir(a).display().to_string();
-    vec![
-        ("TLS_AUTOCERT_CACHE_DIR", path.clone()),
-        ("--volume", format!("{path}:{path}")),
-    ]
+pub fn dir(seed: &Seed) -> Result<&std::path::Path, BoxError> {
+    seed.directory
+        .as_ref()
+        .map(tempfile::TempDir::path)
+        .ok_or_else(|| "missing TLS directory".into())
 }
 
 pub fn route(action: &str) -> (&'static str, &'static str) {
@@ -46,31 +41,6 @@ pub fn granted(action: &str) -> Vec<&'static str> {
         "config-put" | "import-cert" | "policy-put" => vec!["security.write"],
         _ => vec!["mail.pipeline"],
     }
-}
-
-pub fn wanted(action: &str, label: &str) -> Option<u16> {
-    Some(match (action, label) {
-        (_, "denied") => 403,
-        (
-            "config-put",
-            "invalid-json" | "array-body" | "string-body" | "number-body" | "invalid-number",
-        ) => 400,
-        ("config-put", "sentinel-absent" | "secret") => 500,
-        (
-            "import-cert",
-            "not-multipart" | "no-boundary" | "missing-cert" | "missing-key" | "no-filename"
-            | "too-large" | "swapped",
-        ) => 400,
-        ("import-cert", "dir-blocked" | "key-blocked") => 500,
-        (
-            "policy-put",
-            "invalid-json" | "trailing" | "array-body" | "missing-enforce" | "null-enforce"
-            | "null-mode" | "missing-skip" | "missing-mode" | "bad-mode" | "bad-mode-quote"
-            | "enforce-wrong-type" | "mode-number",
-        ) => 400,
-        ("config-put" | "policy-put", _) => 204,
-        _ => 200,
-    })
 }
 
 async fn insert(
@@ -115,7 +85,7 @@ fn cache_file(dir: &std::path::Path, domain: &str) -> PathBuf {
 
 pub async fn seed(
     owner: &tokio_postgres::Client,
-    a: &Account,
+    _a: &Account,
     _b: &Account,
     action: &str,
     label: &str,
@@ -132,9 +102,8 @@ pub async fn seed(
     owner
         .batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM system_config WHERE {KEYS}; COMMIT;"))
         .await?;
-    let dir = dir(a);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir)?;
+    let directory = tempfile::Builder::new().prefix("mail-policy-").tempdir()?;
+    let dir = directory.path();
     let dir_text = serde_json::to_string(&dir.display().to_string())?;
     let baseline = !matches!(
         (action, label),
@@ -180,24 +149,24 @@ pub async fn seed(
                         set("tls_autocert_cache_dir", dir_text.clone()).await?;
                     }
                     match l {
-                        "enabled-cert" => std::fs::write(cache_file(&dir, "a.test"), CERT)?,
+                        "enabled-cert" => std::fs::write(cache_file(dir, "a.test"), CERT)?,
                         l if l.starts_with("cert-strict-") => std::fs::write(
-                            cache_file(&dir, "a.test"),
+                            cache_file(dir, "a.test"),
                             super::certificates::pem(&l[12..]),
                         )?,
                         "cert-garbage" => {
-                            std::fs::write(cache_file(&dir, "a.test"), "not a certificate")?
+                            std::fs::write(cache_file(dir, "a.test"), "not a certificate")?
                         }
-                        "cert-wrong-block" => std::fs::write(cache_file(&dir, "a.test"), KEY)?,
+                        "cert-wrong-block" => std::fs::write(cache_file(dir, "a.test"), KEY)?,
                         "cert-after-junk" => {
-                            std::fs::write(cache_file(&dir, "a.test"), format!("junk\n{CERT}\n"))?
+                            std::fs::write(cache_file(dir, "a.test"), format!("junk\n{CERT}\n"))?
                         }
                         _ => {}
                     }
                 }
             }
         }
-        ("config-get", l) if matches!(l, "success" | "ignored-query") => {
+        ("config-get", "success" | "ignored-query") => {
             let envelope = r#"{"format":"x","ciphertext":"abc"}"#;
             insert(owner, "tls_secret_enc", envelope, true).await?;
             insert(owner, "tls_plain_enc", "\"visible-by-suffix\"", false).await?;
@@ -336,16 +305,12 @@ pub async fn seed(
     }
     Ok(Seed {
         stash,
-        names: vec![],
+        directory: Some(directory),
         vars: Default::default(),
     })
 }
 
-pub async fn teardown(
-    owner: &tokio_postgres::Client,
-    a: &Account,
-    seed: &Seed,
-) -> Result<(), BoxError> {
+pub async fn teardown(owner: &tokio_postgres::Client, seed: &Seed) -> Result<(), BoxError> {
     owner
         .batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM system_config WHERE {KEYS} OR key = 'not_tls_key';"))
         .await?;
@@ -355,8 +320,6 @@ pub async fn teardown(
             .await?;
     }
     owner.batch_execute("COMMIT;").await?;
-    // The imported files were written as root by the Go container; the directory tree is ours.
-    let _ = std::fs::remove_dir_all(dir(a));
     Ok(())
 }
 
@@ -375,7 +338,6 @@ fn multipart(parts: &[(&str, Option<&str>, &str)]) -> String {
 pub fn request(action: &str, label: &str, _seed: &Seed) -> Req {
     let (_, pattern) = route(action);
     let mut headers: Vec<(String, String)> = vec![];
-    let mut recorded_body = String::new();
     let body = match (action, label) {
         ("config-put", l) => match l {
             "success" | "repeat" => r#"{"tls_a":"x","tls_b":5,"tls_c":true,"tls_d":null,"tls_e":{"z":1,"a":[1.5e300,"<&>"]},"tls_big":12345678901234567890,"tls_exp":1e21,"tls_small":1e-7,"tls_neg":-0.5,"other":"ignored"}"#.into(),
@@ -399,6 +361,7 @@ pub fn request(action: &str, label: &str, _seed: &Seed) -> Req {
         },
         ("policy-put", l) => match l {
             "success" | "repeat" | "overwrite" => r#"{"enforce_domains":["a.test","b.test"],"skip_domains":["c.test"],"global_mode":"enforce"}"#.into(),
+            "disable-pqc"=>r#"{"enforce_domains":[],"skip_domains":["test.local"],"global_mode":"enforce","pqc_enabled":false}"#.into(),
             "opportunistic" => r#"{"enforce_domains":[],"skip_domains":[],"global_mode":"opportunistic"}"#.into(),
             "html-escape" => r#"{"enforce_domains":["a&b<c>.test","caf\u00e9.test"],"skip_domains":[],"global_mode":"enforce"}"#.into(),
             "invalid-json" => "{".into(),
@@ -447,7 +410,6 @@ pub fn request(action: &str, label: &str, _seed: &Seed) -> Req {
                 }
                 "too-large" => {
                     headers.push(("content-type".into(), ct));
-                    recorded_body = "<11 MiB multipart body>".into();
                     multipart(&[("cert", Some("c.pem"), &"A".repeat(11 << 20)), ("key", Some("k.pem"), KEY)])
                 }
                 "empty-files" => {
@@ -470,8 +432,6 @@ pub fn request(action: &str, label: &str, _seed: &Seed) -> Req {
     Req {
         path: pattern.to_string(),
         query: query.to_string(),
-        recorded_query: String::new(),
-        recorded_body,
         body,
         headers,
     }
@@ -479,15 +439,15 @@ pub fn request(action: &str, label: &str, _seed: &Seed) -> Req {
 
 pub async fn snapshot(
     owner: &tokio_postgres::Client,
-    a: &Account,
+    _a: &Account,
     _b: &Account,
-    _seed: &Seed,
+    seed: &Seed,
 ) -> Result<Value, BoxError> {
     let codec = codec(owner).await?;
     let mut config = vec![];
     for row in owner
         .query(
-            &format!("SELECT key, value::text, encrypted, description FROM system_config WHERE {KEYS} ORDER BY key"),
+            &format!("SELECT key, value::text, encrypted, description, to_jsonb(updated_at)::text, updated_by FROM system_config WHERE {KEYS} ORDER BY key COLLATE \"C\""),
             &[],
         )
         .await?
@@ -495,32 +455,32 @@ pub async fn snapshot(
         let key: String = row.get(0);
         let text: String = row.get(1);
         let encrypted: bool = row.get(2);
-        // A sealed value carries a random nonce: compare what it opens to instead.
+        // Preserve both digests to catch unintended envelope replacement.
+        // No decrypted content appears in diagnostics.
         let value = if setjoin_config_secret::is_config_secret_envelope(text.as_bytes()) {
-            match codec.decrypt(&key, text.as_bytes()) {
-                Ok(plain) => json!({"sealed": String::from_utf8_lossy(&plain)}),
-                Err(error) => json!({"sealed": "unopenable", "error": error.to_string()}),
-            }
+            let plain=codec.decrypt(&key,text.as_bytes()).map_err(|_|"invalid stored fixture envelope")?;
+            json!({"plaintext_digest":checksum(&plain),"envelope_digest":checksum(text.as_bytes())})
         } else {
             serde_json::from_str(&text)?
         };
-        config.push(json!({"key":key,"value":value,"encrypted":encrypted,"description":row.get::<_, Option<String>>(3)}));
+        let updated:Value=serde_json::from_str(row.get(4))?;
+        config.push(json!({"key":key,"value":value,"encrypted":encrypted,"description":row.get::<_, Option<String>>(3),
+            "updated_at":updated,"updated_by":row.get::<_,Option<i64>>(5)}));
     }
-    let imported = dir(a).join("imported");
+    let imported = dir(seed)?.join("imported");
     let mut files = vec![];
-    if let Ok(meta) = std::fs::metadata(&imported) {
+    if imported.try_exists()? {
+        let meta = std::fs::metadata(&imported)?;
         use std::os::unix::fs::PermissionsExt;
         files.push(json!({"name":".","kind":if meta.is_dir() {"dir"} else {"file"},"mode":format!("{:o}", meta.permissions().mode() & 0o7777)}));
         if meta.is_dir() {
-            let mut names: Vec<_> = std::fs::read_dir(&imported)?
-                .filter_map(Result::ok)
-                .collect();
+            let mut names: Vec<_> = std::fs::read_dir(&imported)?.collect::<Result<_, _>>()?;
             names.sort_by_key(|e| e.file_name());
             for entry in names {
                 let meta = entry.metadata()?;
                 let content = if meta.is_file() {
                     let bytes = std::fs::read(entry.path())?;
-                    json!({"sha256":Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>(),"bytes":bytes.len()})
+                    json!({"sha256":checksum(&bytes),"bytes":bytes.len()})
                 } else {
                     json!({"kind":"dir"})
                 };
@@ -531,167 +491,266 @@ pub async fn snapshot(
     Ok(json!({"config":config,"files":files}))
 }
 
-/// #322 divergence: `POST /admin/tls/import-cert` now validates uploaded PEM cert/key pairs
-/// instead of writing arbitrary or empty bytes to disk. Frozen Go accepted `empty-files` and
-/// `duplicate-cert` ("FIRST CERT") with 200; adjust the in-memory expectation for those two
-/// immutable Go goldens to assert the fixed 400 + zero side effects.
-pub fn normalize_issue322_expected(action: &str, label: &str, expected: &mut Value) {
-    if action != "import-cert" || !matches!(label, "empty-files" | "duplicate-cert") {
-        return;
+pub fn expect(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
+    if case.label == "denied" {
+        return Ok(case.denied(
+            effects,
+            if matches!(case.action, "policy-put" | "config-put" | "import-cert") {
+                "security.write"
+            } else {
+                MAIL_READ
+            },
+        ));
     }
-    if let Some(effect) = expected
-        .get_mut("effects")
-        .and_then(Value::as_array_mut)
-        .and_then(|a| a.first_mut())
-    {
-        effect["after"] = effect["before"].clone();
+    if case.label == "ignored-query" {
+        return Ok(Reply::problem(400, "invalid URL encoding"));
     }
-    if let Some(obs) = expected.get_mut("observation") {
-        obs["audit"] = json!([]);
-        if let Some(effect) = obs["effects"].as_array_mut().and_then(|a| a.first_mut()) {
-            effect["after"] = effect["before"].clone();
+    match case.action {
+        "policy-get" => {
+            let (enforce, skip, mode): (&[&str], &[&str], &str) = match case.label {
+                "set" => (&["a.test", "b.test"], &["c.test"], "enforce"),
+                "bad-types" => (&[], &["a", "", "", "", "c"], "opportunistic"),
+                "html" => (&["a&b<c>.test"], &[], "opportunistic"),
+                "partial" => (&[], &["only-skip.test"], "opportunistic"),
+                _ => (&[], &[], "opportunistic"),
+            };
+            Ok(Reply::json(
+                200,
+                json!({"enforce_domains":enforce,"skip_domains":skip,"global_mode":mode,"pqc_enabled":true}),
+            ))
         }
-        let body = "{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"invalid certificate PEM\",\"instance\":\"\"}\n";
-        obs["response"]["status"] = json!(400);
-        obs["response"]["body"] = json!(body);
-        obs["response"]["headers"]["content-type"] = json!(["application/problem+json"]);
-        obs["response"]["headers"]["content-length"] = json!([body.len().to_string()]);
+        "status" => status(case),
+        "config-get" => config_read(case),
+        "config-put" => config_write(case, effects),
+        "policy-put" => policy_write(case, effects),
+        "import-cert" => import(case, effects),
+        _ => Err(format!("unrecognized TLS case {}/{}", case.action, case.label).into()),
     }
 }
 
-/// #244 divergences against immutable frozen-Go TLS goldens:
-/// - `config-get` (`success`, `ignored-query`): `LIKE 'tls\_%' ESCAPE '\'` excludes `tlsx_wild`.
-/// - `config-put` (`success`, `repeat`): `go_marshal` preserves 64-bit integer precision (`tls_big`).
-/// - `config-put` (`secret`): `ConfigSecretCodec` seals `tls_*_enc` values and returns 204.
-pub fn normalize_issue244_expected(action: &str, label: &str, expected: &mut Value) {
-    match (action, label) {
-        ("config-get", "success" | "ignored-query") => {
-            if let Some(obs) = expected.get_mut("observation") {
-                if let Some(body) = obs["response"]["body"].as_str() {
-                    let fixed = body.replace(",\"tlsx_wild\":\"wildcard\"", "");
-                    obs["response"]["headers"]["content-length"] = json!([fixed.len().to_string()]);
-                    obs["response"]["body"] = json!(fixed);
-                }
-            }
+fn status(case: &Case<'_>) -> Result<Reply, BoxError> {
+    let directory = dir(case.seed)?.to_str().ok_or("missing fixture path")?;
+    let mut body = match case.label {
+        "success" | "scoped" | "challenge-only" => json!({
+            "enabled":false,"challenge":if case.label=="challenge-only" {"http-01"}else{"tls-alpn-01"},
+            "domains":null,"email":"","dns_provider":"","cache_dir":""
+        }),
+        "typed-values" => json!({
+            "enabled":true,"challenge":"5","domains":["[\"x\"]"],"email":"","dns_provider":"","cache_dir":directory
+        }),
+        _ => json!({
+            "enabled":true,"challenge":"http-01","domains":["a.test","b.test"],"email":"ops@a.test",
+            "dns_provider":"cloudflare","cache_dir":if case.label=="no-cache-dir"{""}else{directory}
+        }),
+    };
+    let certificate = if let Some(name) = case.label.strip_prefix("cert-strict-") {
+        let profile = super::certificates::cases()
+            .into_iter()
+            .find(|c| c.name == name)
+            .ok_or("unknown profile case")?;
+        (!profile.rejected).then(|| super::certificates::pem(name))
+    } else if matches!(case.label, "enabled-cert" | "cert-after-junk") {
+        Some(CERT.to_owned())
+    } else {
+        None
+    };
+    if let Some(public) = certificate {
+        let cert = super::smime::material(&public)?;
+        body["cert_info"] = json!({
+            "subject":cert.subject_cn,"issuer":cert.issuer_cn,
+            "not_before":jiff::Timestamp::from_second(cert.not_before)?.to_string(),
+            "not_after":jiff::Timestamp::from_second(cert.not_after)?.to_string(),
+            "days_left":(cert.not_after-case.start.as_second())/86_400
+        });
+    }
+    Ok(Reply::json(200, body))
+}
+
+fn checksum(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn config_read(case: &Case<'_>) -> Result<Reply, BoxError> {
+    let mut result = json!({});
+    for row in rows(&case.before["config"])? {
+        let key = row["key"].as_str().ok_or("missing setting name")?;
+        if !key.starts_with("tls_") {
+            continue;
         }
-        ("config-put", "success" | "repeat") => {
-            fn fix_big(effects: &mut Value) {
-                let Some(arr) = effects.as_array_mut() else {
-                    return;
-                };
-                for eff in arr {
-                    for side in ["before", "after"] {
-                        if let Some(cfg) = eff[side]["config"].as_array_mut() {
-                            for item in cfg {
-                                if item["key"] == "tls_big"
-                                    && item["value"] == json!(12345678901234567000u64)
-                                {
-                                    item["value"] = json!(12345678901234567890u64);
-                                }
-                            }
-                        }
-                    }
-                }
+        result[key] = if key.ends_with("_enc") || row["encrypted"] == true {
+            json!("[ENCRYPTED]")
+        } else {
+            match &row["value"] {
+                Value::Null => json!(""),
+                text @ Value::String(_) => text.clone(),
+                // Non-string fields expose PostgreSQL's canonical jsonb text.
+                Value::Object(_) if key == "tls_obj" => json!(r#"{"a": 1, "b": [1, 2]}"#),
+                other => json!(other.to_string()),
             }
-            if let Some(effects) = expected.get_mut("effects") {
-                fix_big(effects);
-            }
-            if let Some(obs) = expected.get_mut("observation") {
-                if let Some(effects) = obs.get_mut("effects") {
-                    fix_big(effects);
-                }
-            }
-        }
-        ("config-put", "secret") => {
-            fn apply_secret_after(effects: &mut Value) {
-                let Some(eff) = effects.as_array_mut().and_then(|a| a.first_mut()) else {
-                    return;
-                };
-                let mut rows = eff["before"]["config"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-                let dns_row = json!({
-                    "description": "TLS configuration",
-                    "encrypted": true,
-                    "key": "tls_dns_token_enc",
-                    "value": {"sealed": "\"s3cret\""}
-                });
-                let mode_pos = rows
-                    .iter()
-                    .position(|r| r["key"] == "tls_mode")
-                    .unwrap_or(rows.len());
-                rows.insert(mode_pos, dns_row);
-                rows.push(json!({
-                    "description": "TLS configuration",
-                    "encrypted": true,
-                    "key": "tls_obj_enc",
-                    "value": {"sealed": "{\"k\":\"v\"}"}
-                }));
-                rows.push(json!({
-                    "description": "TLS configuration",
-                    "encrypted": false,
-                    "key": "tls_plain",
-                    "value": "visible"
-                }));
-                eff["after"]["config"] = Value::Array(rows);
-            }
-            if let Some(effects) = expected.get_mut("effects") {
-                apply_secret_after(effects);
-            }
-            if let Some(obs) = expected.get_mut("observation") {
-                if let Some(effects) = obs.get_mut("effects") {
-                    apply_secret_after(effects);
-                }
-                obs["audit"] = json!([{
-                    "action": "tls_config_set",
-                    "after_state": {
-                        "description": "TLS configuration",
-                        "keys": ["tls_dns_token_enc", "tls_obj_enc", "tls_plain"]
-                    },
-                    "before_state": null,
-                    "checksum": "<checksum>",
-                    "id": "<audit>",
-                    "ip": "127.0.0.1",
-                    "notes": "tls_dns_token_enc,tls_obj_enc,tls_plain",
-                    "occurred_at": "<timestamp>",
-                    "target_id": null,
-                    "target_type": "system_config",
-                    "user_id": "<actor>"
-                }]);
-                obs["notify"] = json!([
-                    {"channel": "config_changed", "payload": {"encrypted": false, "key": "tls_plain", "operation": "insert"}},
-                    {"channel": "config_changed", "payload": {"encrypted": true, "key": "tls_dns_token_enc", "operation": "insert"}},
-                    {"channel": "config_changed", "payload": {"encrypted": true, "key": "tls_obj_enc", "operation": "insert"}}
-                ]);
-                obs["response"]["status"] = json!(204);
-                obs["response"]["body"] = json!("");
-                if let Some(hdrs) = obs["response"]["headers"].as_object_mut() {
-                    hdrs.remove("content-type");
-                    hdrs.remove("content-length");
-                }
-            }
-        }
+        };
+    }
+    Ok(Reply::json(200, result))
+}
+
+fn policy_write(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
+    let fail = |reason: &str| Ok(Reply::problem(400, reason));
+    match case.label {
+        "invalid-json" | "trailing" | "array-body" | "enforce-wrong-type" | "mode-number"
+        | "key-case" | "null-elements" | "null-mode" => return fail("invalid JSON"),
+        "missing-enforce" | "null-enforce" => return fail("enforce_domains must be an array"),
+        "missing-skip" => return fail("skip_domains must be an array"),
+        "missing-mode" => return fail("global_mode is required"),
         _ => {}
     }
+    let input: Value = serde_json::from_str(&case.req.body)?;
+    if case.label.starts_with("bad-mode") {
+        return fail(&format!(
+            "global_mode must be 'enforce' or 'opportunistic', got {}",
+            input["global_mode"].to_string().replace("\\u0001", "\\x01")
+        ));
+    }
+    for field in [
+        "enforce_domains",
+        "skip_domains",
+        "global_mode",
+        "pqc_enabled",
+    ] {
+        if !input[field].is_null() {
+            update(
+                case,
+                effects,
+                &format!("outbound_tls_{field}"),
+                &input[field],
+                false,
+            )?;
+        }
+    }
+    effects.receipt = Some("tls.policy.put");
+    effects.notify(
+        "config_changed",
+        json!({"key":"outbound_tls_policy","enabled":true}),
+    );
+    Ok(Reply::empty(204))
 }
 
-/// #752 divergence against immutable frozen-Go TLS goldens:
-/// `GET /admin/outbound-tls-policy` now emits `"pqc_enabled":true` when absent/default.
-/// Only patch `200` responses; never mutate `403` `denied` goldens.
-pub fn normalize_issue752_expected(action: &str, expected: &mut Value) {
-    if action != "policy-get" {
-        return;
+fn config_write(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
+    if matches!(
+        case.label,
+        "invalid-json"
+            | "array-body"
+            | "null-body"
+            | "string-body"
+            | "number-body"
+            | "invalid-number"
+            | "trailing"
+            | "duplicate-keys"
+    ) {
+        return Ok(Reply::problem(400, "invalid JSON"));
     }
-    let Some(obs) = expected.get_mut("observation") else {
-        return;
+    if case.label == "sentinel-absent" {
+        return Ok(Reply::problem(500, "database error"));
+    }
+    let input: Value = serde_json::from_str(&case.req.body)?;
+    let mut keys: Vec<_> = input
+        .as_object()
+        .ok_or("missing config")?
+        .keys()
+        .filter(|key| key.starts_with("tls_"))
+        .collect();
+    keys.sort();
+    for key in &keys {
+        let value = &input[key.as_str()];
+        let encrypted = key.ends_with("_enc");
+        if encrypted && value == "[ENCRYPTED]" {
+            continue;
+        }
+        update(case, effects, key, value, encrypted)?;
+    }
+    let names: Vec<_> = keys.iter().map(|k| k.as_str()).collect();
+    effects.audit = Some(audit(
+        case,
+        "tls_config_set",
+        json!({"description":"TLS configuration","keys":names}),
+        &names.join(","),
+    ));
+    effects.receipt = Some("tls.config.put");
+    Ok(Reply::empty(204))
+}
+
+fn audit(case: &Case<'_>, action: &str, after: Value, notes: &str) -> Value {
+    json!({"user_id":case.a.user,"ip":"127.0.0.1","action":action,"target_type":"system_config",
+        "target_id":null,"before_state":null,"after_state":after,"notes":notes})
+}
+
+fn update(
+    case: &Case<'_>,
+    effects: &mut Effects,
+    key: &str,
+    value: &Value,
+    encrypted: bool,
+) -> Result<(), BoxError> {
+    let stored = unique(&case.after["config"], "key", &json!(key))?;
+    let at = case.generated(&stored["updated_at"])?;
+    let table = effects.rows["config"]
+        .as_array_mut()
+        .ok_or("missing settings")?;
+    let prior = table.iter().position(|row| row["key"] == key);
+    let mut row = match prior {
+        Some(i) => table.remove(i),
+        None => {
+            json!({"key":key,"updated_by":null,"description":(case.action=="config-put").then_some("TLS configuration")})
+        }
     };
-    if obs["response"]["status"].as_u64() != Some(200) {
-        return;
+    row["updated_at"] = at;
+    row["encrypted"] = json!(encrypted);
+    row["value"] = if encrypted {
+        // A new encryption nonce varies. Require both a new envelope and
+        // the expected independently serialized value inside it.
+        let fingerprint = stored["value"]["envelope_digest"]
+            .as_str()
+            .ok_or("missing encrypted value")?;
+        if row["value"]["envelope_digest"] == fingerprint {
+            return Err("unchanged encryption envelope".into());
+        }
+        json!({"plaintext_digest":checksum(&serde_json::to_vec(value)?),"envelope_digest":fingerprint})
+    } else {
+        value.clone()
+    };
+    table.push(row);
+    table.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
+    effects.notify("config_changed",json!({"key":key,"encrypted":encrypted,"operation":if prior.is_some() {"update"}else{"insert"}}));
+    Ok(())
+}
+
+fn import(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
+    let invalid = |why| Ok(Reply::problem(400, why));
+    match case.label {
+        "not-multipart" | "no-boundary" | "too-large" => return invalid("failed to parse form"),
+        "missing-cert" | "no-filename" | "swapped" => return invalid("cert file required"),
+        "missing-key" => return invalid("key file required"),
+        "duplicate-cert" | "empty-files" => return invalid("invalid certificate PEM"),
+        "dir-blocked" => return Ok(Reply::problem(500, "storage error")),
+        "success" | "scoped" | "existing" | "repeat" | "key-blocked" => {}
+        other => return Err(format!("unknown TLS import case {other}").into()),
     }
-    if let Some(body) = obs["response"]["body"].as_str() {
-        let fixed = body.replace("}\n", ",\"pqc_enabled\":true}\n");
-        obs["response"]["headers"]["content-length"] = json!([fixed.len().to_string()]);
-        obs["response"]["body"] = json!(fixed);
+    let before = rows(&case.before["files"])?;
+    let root = before
+        .first()
+        .cloned()
+        .unwrap_or_else(|| json!({"name":".","kind":"dir","mode":"700"}));
+    let file = |name: &str, data: &[u8]| json!({"name":name,"mode":"600","content":{"sha256":checksum(data),"bytes":data.len()}});
+    let cert = file("custom.cert.pem", CERT.as_bytes());
+    if case.label == "key-blocked" {
+        // Only the first write succeeds. No transaction runs on storage failure.
+        let blocked = unique(&case.before["files"], "name", &json!("custom.key.pem"))?;
+        effects.rows["files"] = json!([root, cert, blocked]);
+        return Ok(Reply::problem(500, "storage error"));
     }
+    effects.rows["files"] = json!([root, cert, file("custom.key.pem", KEY.as_bytes())]);
+    let dir = dir(case.seed)?.join("imported");
+    let paths =
+        json!({"certPath":dir.join("custom.cert.pem"),"keyPath":dir.join("custom.key.pem")});
+    effects.audit = Some(audit(case, "tls_cert_import", paths.clone(), ""));
+    effects.receipt = Some("tls.cert.import");
+    Ok(Reply::json(200, paths))
 }

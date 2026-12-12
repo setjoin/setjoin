@@ -1,11 +1,11 @@
 //! F06 slice `tls`: HTTP side of the TLS status, `tls_*` configuration,
 //! certificate import and outbound TLS policy routes (#684).
 
-use setjoin_http_wire::response::status_problem;
 use super::{chunked_json_response, input, unknown_outcome, Action, Body, RequestContext};
 use crate::tls as db;
 use hyper::{Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
+use setjoin_http_wire::response::status_problem;
 use setjoin_pg::CommandOutcome;
 
 pub const DEFAULT_CACHE_DIR: &str = "/var/cache/mailserver/autocert";
@@ -67,7 +67,9 @@ pub async fn handle(
     let ip = c.client_ip.to_string();
     match what {
         Action::TlsStatus => {
-            let status = db::status_input(factory, admin).await;
+            let Ok(status) = db::status_input(factory, admin).await else {
+                return status_problem(500, "database error", c.scheme, id);
+            };
             let mut cert = None;
             if status.enabled && !status.cache_dir.is_empty() && !status.domains.is_empty() {
                 let path = db::cert_cache_path(&status.cache_dir, &status.domains[0]);
@@ -86,13 +88,10 @@ pub async fn handle(
             Err(_) => status_problem(500, "database error", c.scheme, id),
         },
         Action::TlsConfigPut => {
-            let Ok(body) = input::request::<serde_json::Value>(&mut r).await else {
+            let Ok(values) =
+                input::request::<serde_json::Map<String, serde_json::Value>>(&mut r).await
+            else {
                 return status_problem(400, "invalid JSON", c.scheme, id);
-            };
-            let values = match body {
-                serde_json::Value::Null => serde_json::Map::new(),
-                serde_json::Value::Object(map) => map,
-                _ => return status_problem(400, "invalid JSON", c.scheme, id),
             };
             match db::config_set(factory, admin, user, &ip, &values, codec, operation).await {
                 Ok(()) => no_content(),
@@ -152,7 +151,10 @@ pub async fn handle(
                 }
             }
         }
-        Action::PolicyGet => reply(db::policy_get(factory, admin).await, 200),
+        Action::PolicyGet => match db::policy_get(factory, admin).await {
+            Ok(body) => reply(body, 200),
+            Err(_) => status_problem(500, "database error", c.scheme, id),
+        },
         Action::PolicyPut => {
             let Ok(body) = input::one_capped::<input::TlsPolicy>(&mut r, 1 << 20).await else {
                 return status_problem(400, "invalid JSON", c.scheme, id);

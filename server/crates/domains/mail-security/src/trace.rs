@@ -329,12 +329,12 @@ struct Latest {
     mx_host: Option<String>,
     code: Option<i32>,
     text: Option<String>,
-    at: Option<String>,
+    at: String,
     outcome: String,
 }
 struct Attempt {
     n: i32,
-    at: Option<String>,
+    at: String,
     mx_host: Option<String>,
     code: Option<i32>,
     text: Option<String>,
@@ -392,7 +392,7 @@ fn attempt_json(a: &Attempt) -> String {
     format!(
         "{{\"n\":{},\"at\":{},\"mxHost\":{},\"smtpCode\":{},\"smtpText\":{},\"outcome\":{},\"tls\":{}}}",
         a.n,
-        opt_str(&a.at),
+        s(&a.at),
         opt_str(&a.mx_host),
         opt_num(a.code),
         opt_str(&a.text),
@@ -414,7 +414,7 @@ fn recipient_json(r: &Recipient) -> String {
     )
 }
 
-fn decode_latest(rows: &[Row]) -> HashMap<String, Latest> {
+fn decode_latest(rows: &[Row]) -> Result<HashMap<String, Latest>, StatementFailure> {
     let mut out = HashMap::new();
     for row in rows {
         let (Ok(email), Ok(mx_host), Ok(code), Ok(text), Ok(at), Ok(outcome)) = (
@@ -422,10 +422,10 @@ fn decode_latest(rows: &[Row]) -> HashMap<String, Latest> {
             row.try_get::<_, Option<String>>(1),
             row.try_get::<_, Option<i32>>(2),
             row.try_get::<_, Option<String>>(3),
-            row.try_get::<_, Option<String>>(4),
+            row.try_get::<_, String>(4),
             row.try_get::<_, String>(5),
         ) else {
-            return out;
+            return Err(invalid());
         };
         out.insert(
             email,
@@ -438,23 +438,23 @@ fn decode_latest(rows: &[Row]) -> HashMap<String, Latest> {
             },
         );
     }
-    out
+    Ok(out)
 }
 
-fn decode_history(rows: &[Row]) -> HashMap<String, Vec<Attempt>> {
+fn decode_history(rows: &[Row]) -> Result<HashMap<String, Vec<Attempt>>, StatementFailure> {
     let mut out: HashMap<String, Vec<Attempt>> = HashMap::new();
     for row in rows {
         let (Ok(email), Ok(n), Ok(at), Ok(mx_host), Ok(code), Ok(text), Ok(outcome), Ok(tls)) = (
             row.try_get::<_, String>(0),
             row.try_get::<_, i32>(1),
-            row.try_get::<_, Option<String>>(2),
+            row.try_get::<_, String>(2),
             row.try_get::<_, Option<String>>(3),
             row.try_get::<_, Option<i32>>(4),
             row.try_get::<_, Option<String>>(5),
             row.try_get::<_, String>(6),
             row.try_get::<_, bool>(7),
         ) else {
-            return out;
+            return Err(invalid());
         };
         out.entry(email).or_default().push(Attempt {
             n,
@@ -466,35 +466,29 @@ fn decode_history(rows: &[Row]) -> HashMap<String, Vec<Attempt>> {
             tls,
         });
     }
-    out
+    Ok(out)
 }
 
 async fn read_latest_admin(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
     pk: i64,
-) -> HashMap<String, Latest> {
-    match factory
+) -> Result<HashMap<String, Latest>, StatementFailure> {
+    let rows = factory
         .run_admin_read_contract(admin, &sql::TRACE_DELIVERY_LATEST_ADMIN, &[&pk])
-        .await
-    {
-        Ok(rows) => decode_latest(&rows),
-        Err(_) => HashMap::new(),
-    }
+        .await?;
+    decode_latest(&rows)
 }
 
 async fn read_history_admin(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
     pk: i64,
-) -> HashMap<String, Vec<Attempt>> {
-    match factory
+) -> Result<HashMap<String, Vec<Attempt>>, StatementFailure> {
+    let rows = factory
         .run_admin_read_contract(admin, &sql::TRACE_DELIVERY_HISTORY_ADMIN, &[&pk])
-        .await
-    {
-        Ok(rows) => decode_history(&rows),
-        Err(_) => HashMap::new(),
-    }
+        .await?;
+    decode_history(&rows)
 }
 
 async fn read_latest_user(
@@ -502,14 +496,11 @@ async fn read_latest_user(
     cap: &ReadCapability,
     pk: i64,
     mailbox: i64,
-) -> HashMap<String, Latest> {
-    match factory
+) -> Result<HashMap<String, Latest>, StatementFailure> {
+    let rows = factory
         .run_mailbox_read_contract(cap, &sql::TRACE_DELIVERY_LATEST_USER, &[&pk, &mailbox])
-        .await
-    {
-        Ok(rows) => decode_latest(&rows),
-        Err(_) => HashMap::new(),
-    }
+        .await?;
+    decode_latest(&rows)
 }
 
 async fn read_history_user(
@@ -517,20 +508,16 @@ async fn read_history_user(
     cap: &ReadCapability,
     pk: i64,
     mailbox: i64,
-) -> HashMap<String, Vec<Attempt>> {
-    match factory
+) -> Result<HashMap<String, Vec<Attempt>>, StatementFailure> {
+    let rows = factory
         .run_mailbox_read_contract(cap, &sql::TRACE_DELIVERY_HISTORY_USER, &[&pk, &mailbox])
-        .await
-    {
-        Ok(rows) => decode_history(&rows),
-        Err(_) => HashMap::new(),
-    }
+        .await?;
+    decode_history(&rows)
 }
 
 // ---- GET /admin/trace/{messageId} ----
 
-/// The ordered delivery timeline of one message. Any read error before the recipients is
-/// Go's 500; the per-recipient reads degrade.
+/// A timeline is complete only after its events and recipient history are available.
 pub async fn timeline(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -549,7 +536,7 @@ pub async fn timeline(
             row.try_get::<_, Option<String>>(4),
             row.try_get::<_, String>(5),
         ) else {
-            continue;
+            return Err(invalid());
         };
         events.push(format!(
             "{{\"event\":{},\"rcptAddr\":{},\"fromAddr\":{},\"remoteHost\":{},\"details\":{},\"occurredAt\":{}}}",
@@ -578,7 +565,7 @@ pub async fn timeline(
     let bad = |_| invalid();
     let status: String = row.try_get(0).map_err(bad)?;
     let attempts: i32 = row.try_get(1).map_err(bad)?;
-    let next: Option<String> = row.try_get(2).map_err(bad)?;
+    let next: String = row.try_get(2).map_err(bad)?;
     let last: Option<String> = row.try_get(3).map_err(bad)?;
     let rcpts: Vec<String> = row.try_get(4).map_err(bad)?;
     let queued: String = row.try_get(5).map_err(bad)?;
@@ -586,7 +573,7 @@ pub async fn timeline(
     out += &format!(
         "\"queue\":{{\"status\":{},\"attemptCount\":{attempts},\"nextAttemptAt\":{},\"lastError\":{},\"rcptAddrs\":[{}],\"queuedAt\":{}}},\"multiRecipient\":{}",
         s(&status),
-        opt_str(&next),
+        s(&next),
         opt_str(&last),
         rcpts.iter().map(|r| s(r)).collect::<Vec<_>>().join(","),
         s(&queued),
@@ -594,8 +581,8 @@ pub async fn timeline(
     );
     if let Some(pk) = pk {
         let overall = overall_status(&status);
-        let latest = read_latest_admin(factory, admin, pk).await;
-        let history = read_history_admin(factory, admin, pk).await;
+        let latest = read_latest_admin(factory, admin, pk).await?;
+        let history = read_history_admin(factory, admin, pk).await?;
         let (recipients, expired) = if latest.is_empty() && is_terminal(&overall) {
             (vec![], true)
         } else {
@@ -662,7 +649,7 @@ fn recipients(
                 r.code = l.code;
                 r.text = l.text;
                 if r.status == "delivered" {
-                    r.delivered_at = delivered.cloned().or(l.at);
+                    r.delivered_at = delivered.cloned().or(Some(l.at));
                 }
                 if r.status == "deferred" {
                     r.next_attempt_at = next.cloned();
@@ -708,25 +695,25 @@ pub async fn owned(
     }))
 }
 
-/// `isSentMessage`: any error reads as inbound.
-pub async fn is_sent(factory: &TxFactory, cap: &ReadCapability, om: &Owned) -> bool {
-    let at = om.received_at;
-    let Ok(rows) = factory
+/// The absence of a Sent label means inbound only after a successful lookup.
+pub async fn is_sent(
+    factory: &TxFactory,
+    cap: &ReadCapability,
+    om: &Owned,
+) -> Result<bool, StatementFailure> {
+    let rows = factory
         .run_mailbox_read_contract(
             cap,
             &sql::TRACE_USER_IS_SENT,
-            &[&om.pk, &at, &om.mailbox_id],
+            &[&om.pk, &om.received_at, &om.mailbox_id],
         )
-        .await
-    else {
-        return false;
-    };
+        .await?;
     rows.first()
-        .and_then(|r| r.try_get::<_, bool>(0).ok())
-        .unwrap_or(false)
+        .ok_or_else(invalid)?
+        .try_get(0)
+        .map_err(|_| invalid())
 }
 
-/// `user.sanitizeFilename`: every rune outside `[A-Za-z0-9._-]` becomes `_`, 100 bytes max.
 fn sanitize_filename(subject: &str) -> String {
     let mut out: String = subject
         .chars()
@@ -756,32 +743,31 @@ pub fn download_url(base: &str, om: &Owned) -> String {
 }
 
 /// `writeOutbound`: the per-recipient delivery view of a Sent message.
-pub async fn outbound(factory: &TxFactory, cap: &ReadCapability, om: &Owned, base: &str) -> String {
-    // readOutboundQueue
+pub async fn outbound(
+    factory: &TxFactory,
+    cap: &ReadCapability,
+    om: &Owned,
+    base: &str,
+) -> Result<String, StatementFailure> {
     let queue = factory
         .run_mailbox_read_contract(
             cap,
             &sql::TRACE_USER_OUTBOUND_QUEUE,
             &[&om.pk, &om.mailbox_id],
         )
-        .await
-        .ok()
-        .and_then(|rows| {
-            let row = rows.first()?;
-            Some((
-                row.try_get::<_, String>(0).ok()?,
-                row.try_get::<_, Option<String>>(1).ok()?,
-                row.try_get::<_, Option<String>>(2).ok()?,
-                row.try_get::<_, Vec<String>>(3).ok()?,
-            ))
-        });
-    let found = queue.is_some();
-    let (mut overall, next, delivered, rcpts) = match queue {
-        Some((status, next, delivered, rcpts)) => (overall_status(&status), next, delivered, rcpts),
-        None => (String::new(), None, None, vec![]),
+        .await?;
+    let found = !queue.is_empty();
+    let (mut overall, next, delivered, rcpts) = if let Some(row) = queue.first() {
+        let status: String = row.try_get(0).map_err(|_| invalid())?;
+        let next: String = row.try_get(1).map_err(|_| invalid())?;
+        let delivered: Option<String> = row.try_get(2).map_err(|_| invalid())?;
+        let rcpts: Vec<String> = row.try_get(3).map_err(|_| invalid())?;
+        (overall_status(&status), Some(next), delivered, rcpts)
+    } else {
+        (String::new(), None, None, vec![])
     };
-    let latest = read_latest_user(factory, cap, om.pk, om.mailbox_id).await;
-    let history = read_history_user(factory, cap, om.pk, om.mailbox_id).await;
+    let latest = read_latest_user(factory, cap, om.pk, om.mailbox_id).await?;
+    let history = read_history_user(factory, cap, om.pk, om.mailbox_id).await?;
     let list = if found && latest.is_empty() && is_terminal(&overall) {
         vec![]
     } else {
@@ -799,12 +785,12 @@ pub async fn outbound(factory: &TxFactory, cap: &ReadCapability, om: &Owned, bas
     if overall.is_empty() {
         overall = derive_overall(&list).to_owned();
     }
-    done(format!(
+    Ok(done(format!(
         "{{\"direction\":\"outbound\",\"auth\":{{}},\"raw\":{{\"url\":{},\"sizeBytes\":0}},\"overallStatus\":{},\"recipients\":[{}]}}",
         s(&download_url(base, om)),
         s(&overall),
         list.iter().map(recipient_json).collect::<Vec<_>>().join(",")
-    ))
+    )))
 }
 
 /// `deriveOverallStatus`, worst first.

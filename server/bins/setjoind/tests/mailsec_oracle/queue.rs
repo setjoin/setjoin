@@ -3,7 +3,10 @@
 //! `outbound_queue` is a global table, so a case moves every row it did not seed aside
 //! (triggers off) and `teardown` removes its own rows and the DSN actions they enqueued,
 //! then puts the others back.
-use super::{Req, Seed};
+use super::{
+    checks::{unique, Case, Effects, Reply, MAIL_READ},
+    Req, Seed,
+};
 use crate::common::BoxError;
 use serde_json::{json, Value};
 use setjoin_conformance::fixture::Account;
@@ -23,19 +26,6 @@ pub fn granted(action: &str) -> Vec<&'static str> {
     match action {
         "retry" | "bounce" => vec!["queue.write"],
         _ => vec!["mail.pipeline"],
-    }
-}
-
-pub fn wanted(action: &str, label: &str) -> Option<u16> {
-    let write = matches!(action, "retry" | "bounce");
-    match (action, label) {
-        (_, "denied") => Some(403),
-        (_, "bad-id") => Some(400),
-        ("retry", "already" | "missing" | "sending" | "bounced") => Some(404),
-        ("bounce", "missing") => Some(404),
-        ("bounce", "delivered") => Some(500),
-        _ if write => Some(204),
-        _ => Some(200),
     }
 }
 
@@ -97,7 +87,7 @@ const SPECS: [Spec; 6] = [
     },
     Spec {
         key: "q6",
-        status: "pending",
+        status: "sending",
         attempts: 2,
         error: None,
         rcpts: &["g@ext.test"],
@@ -123,7 +113,6 @@ pub async fn seed(
     owner
         .batch_execute("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM outbound_queue; COMMIT;")
         .await?;
-    let mut names: Vec<(&'static str, i64, String)> = vec![];
     let mut vars = std::collections::BTreeMap::new();
     if label != "empty" {
         for spec in &SPECS {
@@ -160,29 +149,13 @@ pub async fn seed(
                 .await?
                 .get(0);
             vars.insert(spec.key, id);
-            names.push(("id", id, format!("<{}>", spec.key)));
         }
     }
-    for (account, who) in [(a, "actor"), (b, "other")] {
-        names.push(("mailboxId", account.mailbox, format!("<mailbox-{who}>")));
-        names.push(("mailbox_id", account.mailbox, format!("<mailbox-{who}>")));
-    }
-    Ok(Seed { stash, names, vars })
-}
-
-/// Go's startup recovery resets every `sending` row to `pending` when it boots, so the
-/// `sending` item exists only once the process is up: the case flips it here, in record and
-/// in replay alike.
-pub async fn after_start(owner: &tokio_postgres::Client, seed: &Seed) -> Result<(), BoxError> {
-    if let Some(id) = seed.vars.get("q6") {
-        owner
-            .execute(
-                "UPDATE outbound_queue SET status='sending' WHERE id=$1",
-                &[id],
-            )
-            .await?;
-    }
-    Ok(())
+    Ok(Seed {
+        stash,
+        directory: None,
+        vars,
+    })
 }
 
 /// Removes this case's rows and their DSN actions, then restores the rows moved aside.
@@ -246,9 +219,7 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
     Req {
         path: pattern.replace("{id}", &id),
         query: query.to_string(),
-        recorded_query: String::new(),
         body: String::new(),
-        recorded_body: String::new(),
         headers: vec![],
     }
 }
@@ -257,22 +228,124 @@ pub async fn snapshot(
     owner: &tokio_postgres::Client,
     _a: &Account,
     _b: &Account,
-    seed: &Seed,
+    _seed: &Seed,
 ) -> Result<Value, BoxError> {
-    let mut queue = vec![];
-    for (key, id) in &seed.vars {
-        let row = owner
-            .query_opt(
-                "SELECT jsonb_build_object('seed',$2::text,'status',q.status,'attempt_count',q.attempt_count,'next_attempt_at',q.next_attempt_at,'delivered_at',q.delivered_at,'last_error',q.last_error,'mailbox_id',q.mailbox_id,\
-                 'dsn_actions',(SELECT COALESCE(jsonb_agg(jsonb_build_object('kind',s.action_kind,'status',s.status,'dedup_matches',s.dedup_key='dsn:'||q.id::text,'mailbox_id',s.mailbox_id)),'[]'::jsonb) FROM scheduled_actions s WHERE s.action_kind='dsn' AND (s.payload->>'queue_id')::bigint=q.id))::text \
-                 FROM outbound_queue q WHERE q.id=$1",
-                &[id, &key.to_string()],
-            )
-            .await?;
-        queue.push(match row {
-            Some(r) => serde_json::from_str(&r.get::<_, String>(0))?,
-            None => json!({"seed":key,"row":"gone"}),
-        });
+    Ok(json!({
+        "queue":super::rows(owner, "SELECT to_jsonb(q)::text FROM outbound_queue q ORDER BY id").await?,
+        "dsn":super::rows(owner,"SELECT to_jsonb(s)::text FROM scheduled_actions s WHERE action_kind='dsn' ORDER BY created_at,id").await?
+    }))
+}
+
+pub fn expect(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
+    let (action, label) = (case.action, case.label);
+    let error = |status, detail| Reply::at(status, &case.req.path, detail);
+    if label == "denied" {
+        return Ok(case.denied(
+            effects,
+            if matches!(action, "list" | "summary") {
+                MAIL_READ
+            } else {
+                "queue.write"
+            },
+        ));
     }
-    Ok(json!({"queue":queue}))
+    if label == "ignored-query" {
+        return Ok(Reply::problem(400, "invalid URL encoding"));
+    }
+    match action {
+        "summary" => Ok(Reply::json(
+            200,
+            match label {
+                "empty" => {
+                    json!({"bouncedToday":0,"deferred":0,"oldestMinutes":"0 min","pending":0,"stuck":0})
+                }
+                "success" | "scoped" => {
+                    json!({"bouncedToday":1,"deferred":2,"oldestMinutes":"90 min","pending":1,"stuck":1})
+                }
+                _ => return Err(format!("unknown queue summary option {label}").into()),
+            },
+        )),
+        "list" => list(case),
+        "retry" | "bounce" if label == "bad-id" => Ok(error(400, "invalid queue id")),
+        "bounce" if label == "delivered" => Ok(error(500, "database error")),
+        "retry" => {
+            effects.receipt = Some("queue.retry");
+            let key = match label {
+                "already" | "bounced" | "sending" | "missing" => {
+                    return Ok(error(404, "item not found or not retriable"))
+                }
+                "pending" => "q1",
+                "success" | "scoped" | "repeat" => "q2",
+                _ => return Err(format!("unknown queue retry {label}").into()),
+            };
+            let id = json!(case.seed.vars[key]);
+            let actual = unique(&case.after["queue"], "id", &id)?;
+            let target =
+                setjoin_conformance::check::row_mut(&mut effects.rows["queue"], "id", &id)?;
+            target["status"] = json!("pending");
+            target["next_attempt_at"] = case.generated(&actual["next_attempt_at"])?;
+            Ok(Reply::empty(204))
+        }
+        "bounce" => {
+            effects.receipt = Some("queue.bounce");
+            let key = match label {
+                "missing" => return Ok(error(404, "item not found")),
+                "deferred" => "q2",
+                "bounced-again" => "q4",
+                "success" | "scoped" | "repeat" => "q1",
+                _ => return Err(format!("unknown queue bounce {label}").into()),
+            };
+            let id = json!(case.seed.vars[key]);
+            let actual = unique(&case.after["queue"], "id", &id)?;
+            let target =
+                setjoin_conformance::check::row_mut(&mut effects.rows["queue"], "id", &id)?;
+            let time = case.generated(&actual["delivered_at"])?;
+            let schedule = target["status"] != "bounced";
+            target["status"] = json!("bounced");
+            target["delivered_at"] = time.clone();
+            let mailbox = target["mailbox_id"].clone();
+            if schedule {
+                let dedup = json!(format!("dsn:{id}"));
+                let dsn = unique(&case.after["dsn"], "dedup_key", &dedup)?;
+                let uuid = dsn["id"].as_str().ok_or("missing scheduled action id")?;
+                if setjoin_contracts::ids::parse_nonzero_uuid(uuid).as_deref() != Some(uuid) {
+                    return Err("invalid scheduled action id".into());
+                }
+                effects.rows["dsn"].as_array_mut().ok_or("missing scheduled actions")?.push(
+                    json!({"id":uuid,"action_kind":"dsn","fire_at":time,"payload":{"queue_id":id},
+                           "status":"pending","attempts":0,"locked_until":null,"locked_by":null,
+                           "last_error":null,"dedup_key":dedup,"mailbox_id":mailbox,
+                           "created_at":time,"updated_at":time}));
+            }
+            Ok(Reply::empty(204))
+        }
+        _ => Err(format!("unknown queue action {action}").into()),
+    }
+}
+
+fn list(case: &Case<'_>) -> Result<Reply, BoxError> {
+    // Queue fixtures run newest to oldest, including the other mailbox and one unowned row.
+    let selected: &[usize] = match case.label {
+        "success" | "scoped" | "all" | "bad-limit" | "negative-offset" | "zero-limit"
+        | "big-limit" | "max-limit" => &[0, 1, 2, 3, 4, 5],
+        "empty" | "unknown-status" => &[],
+        "pending" => &[0],
+        "deferred" => &[1, 2],
+        "bounced" | "failed" => &[3],
+        "sending" => &[5],
+        "delivered" => &[4],
+        "held" | "status-limit" => &[2],
+        "limit" => &[0, 1],
+        "offset" => &[2, 3],
+        label => return Err(format!("unknown queue list filter {label}").into()),
+    };
+    let items:Vec<_>=selected.iter().map(|&index| {
+        let item=&SPECS[index];
+        let mailbox=item.mailbox.map(|own|if own {case.a.mailbox}else{case.b.mailbox});
+        json!({"id":case.seed.vars[item.key],"attemptCount":item.attempts,"fromAddr":"sender@q.test",
+            "lastError": item.error.unwrap_or(""),"mailboxId":mailbox,"messageId":format!("<{}@q.test>",item.key),
+            "nextAttemptAt":"2026-10-01T11:00:00Z","queuedAt":item.queued,"recipients":item.rcpts,
+            "status":item.status})
+    }).collect();
+    Ok(Reply::json(200, Value::Array(items)))
 }

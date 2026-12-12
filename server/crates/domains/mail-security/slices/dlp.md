@@ -25,27 +25,24 @@
   Return 200 with an empty body on success. The PostgreSQL-backed
   `dlp_replacement_requires_authority_and_a_complete_unambiguous_list` test
   verifies readback after denial, validation errors, rollback and clearing.
-- Anti-phish: GET reads `antiphish_%` rows (value trimmed of `"`, `true`/`True` are true, a list that does not
-  decode is `[]`, a stored `null` list renders `null`); PUT caps the body at 1 MiB (`#246`), is one upsert
-  statement (Go's six upserts are one batch transaction), and a missing list marshals as `null`.
-- Audit list: `since` is Go's `time.Parse(RFC3339)` (a zero time adds no filter), `limit` 1..100 else 50,
-  ordered by `created_at DESC, id DESC`, items render `created_at` in the process's local zone; nullable
-  `message_id` (serialized as `null`) and `client_ip` (serialized as `""`) rows are preserved instead of
-  truncating the list at the first unresolved click (`#246`); the document keys are `count` then `items` (a map).
-- Click: the token is `base64(payload).base64(HMAC)` under a key derived per version
-  (`JWT_SECRET`, `JWT_LINK_PROTECT_TOKEN_VERSION`, `JWT_LINK_PROTECT_TOKEN_PREVIOUS_SECRET`, all from the
-  environment; with `SETJOIN_CONFIG` set and `JWT_SECRET` or `SAFEBROWSING_API_KEY` unset the route forwards to
-  Go). Scanners: Safe Browsing when `SAFEBROWSING_API_KEY` is set, then the Spamhaus DBL over DNS
-  (`<host>.dbl.spamhaus.org`, NXDOMAIN or an empty answer is clean, `127.0.1.*` is listed, any other failure is a
-  scanner error; the host is Go's `url.Parse` authority, never the userinfo). The reducer
-  `link_protect_check_and_audit` decides and audits in one receipted transaction scoped to the signed mailbox;
-  a failure fails closed to the warn page. Strict mode is `feature_toggles` (default ON when the row is absent);
-  with only the DBL it can never change a verdict, because the base verdict is unknown only after a scanner error.
-- Oracle: `tests/mailsec_oracle/dlp.rs` (admin routes, global tables moved aside and restored) and the stand-alone
-  `tests/mailsec_linkprotect.rs` (fake DBL on 127.0.0.66:53, run as root; Go's container mounts a `resolv.conf`
-  naming it; the Go request pool is the owner pool, as for `POST /report`).
-
-Owner review (#468, 2026-11-03): the Safe Browsing scanner is accepted as implemented.
-Frozen Go calls Google directly and cannot be recorded without a live API key; the
-request and verdict mapping remain tested against a local HTTP peer. The fake-DBL
-Go recordings remain authoritative for the rest of the link-protection path.
+- Anti-phish GET reads `antiphish_%` rows. It recognizes `true` and `True`.
+  An undecodable exclusion list yields `[]` and a stored null yields `null`.
+  PUT accepts one typed object up to 1 MiB, rejects unknown fields and writes
+  six settings in one statement. An absent exclusion list stores `null`.
+- The audit list accepts `since` in RFC 3339 and a limit of 1..100, default 50.
+  Results use `created_at DESC, id DESC`. Unresolved links retain a null
+  `message_id` and a missing `client_ip` becomes `""`. Read failures return
+  a 500 problem before any items are sent.
+- `GET /link-protect` uses the gateway's configured token version and key
+  rotation settings. It runs Safe Browsing when configured, then the
+  Spamhaus DBL for the URL host. NXDOMAIN and an empty answer are clean,
+  `127.0.1.*` is listed and other failures are scanner errors.
+  `link_protect_check_and_audit` decides and audits in one receipted
+  transaction scoped to the signed mailbox. Strict mode defaults on.
+  A scanner outage leaves the verdict unknown. A failed audit or invalid
+  mailbox shows the warning page.
+- `tests/mailsec_oracle/dlp.rs` checks the admin routes and persisted rows.
+  `tests/mailsec_linkprotect.rs` runs a per-test DBL responder on an ephemeral
+  loopback UDP port. It checks the redirect or interstitial, audit, message
+  resolution and receipt for every click. Safe Browsing mapping uses the
+  local HTTP peer in the domain tests (#468).

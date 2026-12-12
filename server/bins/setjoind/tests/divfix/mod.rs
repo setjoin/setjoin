@@ -1,15 +1,20 @@
-//! #468 HTTP transport metadata oracle; ordinary replay never launches Go.
-use crate::{common, drain_oracle};
+//! Client certificate status from request metadata and a real loopback TLS peer.
+use crate::{
+    common,
+    mailsec_oracle::{
+        checks::{time, Effects, Reply, Window, REQUEST_ID},
+        smime,
+    },
+};
 use common::BoxError;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_admin_adapters::mail_security::MailSecurityRoute;
-use setjoin_conformance::{fixture, golden, harness::Db};
+use setjoin_conformance::{fixture, harness::Db};
 use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
 use setjoin_pg::{AppPool, WorkerPool};
 use setjoind::{Config, Gateway, RouteTable};
 use std::{
-    path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -17,8 +22,8 @@ use tokio_rustls::rustls::pki_types::CertificateDer;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-// The HTTP seam supplies transport metadata, as Go's r.TLS does. A separate TLS
-// socket case exercises the production handshake-to-request plumbing.
+// Transport metadata lets expiry cases exercise the public route without
+// depending on which historical dates a TLS handshake can negotiate.
 struct Transport {
     route: MailSecurityRoute<setjoin_http_adapters::jmap::jwks::Jwks>,
     leaf: Option<setjoin_tls::PeerCertificate>,
@@ -34,17 +39,7 @@ impl Intercept for Transport {
         self.route.handle(r, c)
     }
 }
-fn root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/mail-security/divfix")
-}
-fn normalize(mut response: Value, expires: &str) -> Value {
-    if !expires.is_empty() {
-        if let Some(body) = response["body"].as_str() {
-            response["body"] = json!(body.replace(expires, "<expires-at>"));
-        }
-    }
-    response
-}
+
 fn certificate(case: &str) -> Result<String, BoxError> {
     Ok(match case {
         "valid" => {
@@ -76,10 +71,101 @@ fn certificate(case: &str) -> Result<String, BoxError> {
         _ => return Err(format!("unknown certificate status case {case}").into()),
     })
 }
-struct File(PathBuf);
-impl Drop for File {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+
+// Expected status comes from the named lifecycle case. Read the public
+// certificate separately for the exact expiry second and subject name.
+fn expected_status(case: &str, pem: &str) -> Result<Value, BoxError> {
+    if case == "none" {
+        return Ok(json!({"status":"none"}));
+    }
+    let info = smime::material(pem)?;
+    let (status, days) = match case {
+        "valid" | "future" | "valid-31days" | "tls-peer" => ("valid", None),
+        "expired" => ("expired", None),
+        "expires-today" => ("expiring", Some(0)),
+        "expiring" => ("expiring", Some(30)),
+        _ => return Err(format!("unknown peer status case {case}").into()),
+    };
+    if case == "tls-peer" && info.subject_cn != "DIVFIX TLS client" {
+        return Err("unexpected synthetic peer subject".into());
+    }
+    let mut answer = json!({
+        "status":status,"subject_cn":info.subject_cn,
+        "expires_at":jiff::Timestamp::from_second(info.not_after)?.to_string()
+    });
+    if let Some(n) = days {
+        answer["expires_in_days"] = json!(n);
+    }
+    Ok(answer)
+}
+
+// The HTTPS gateway has a stricter connect-src directive than HTTP.
+fn verify_tls_status(
+    status: u16,
+    headers: &hyper::HeaderMap,
+    bytes: &[u8],
+    expected: &Value,
+) -> Result<(), BoxError> {
+    use setjoin_conformance::check;
+    const HTTPS_POLICY:&str="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; \
+        style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; \
+        connect-src 'self' wss: https:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; \
+        base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';";
+    check::reply(status, headers, bytes, 200, Some("application/json"))?;
+    let required=[
+        ("x-request-id",REQUEST_ID),
+        ("x-content-type-options","nosniff"),
+        ("x-frame-options","DENY"),
+        ("referrer-policy","strict-origin-when-cross-origin"),
+        ("cross-origin-opener-policy","same-origin"),
+        ("permissions-policy","camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"),
+        ("content-security-policy",HTTPS_POLICY),
+        ("strict-transport-security","max-age=63072000; includeSubDomains; preload"),
+        ("cache-control","no-store")
+    ];
+    for (name, value) in required {
+        check::header(headers, name, Some(value))?;
+    }
+    let date = headers.get("date").ok_or("missing date")?.to_str()?;
+    httpdate::parse_http_date(date)?;
+    check::header(headers, "date", Some(date))?;
+    // reply() has also checked the unique Content-Length and Content-Type.
+    if headers.len() != required.len() + 3 {
+        return Err("unexpected TLS response headers".into());
+    }
+    let actual: Value = setjoin_http_wire::input::parse_json(bytes)?;
+    check::same("TLS peer certificate status", expected, &actual)?;
+    Ok(())
+}
+
+struct Read {
+    before: Value,
+    window: Window,
+    start: jiff::Timestamp,
+}
+
+impl Read {
+    async fn begin(
+        db: &Db,
+        owner: &tokio_postgres::Client,
+        account: &fixture::Account,
+    ) -> Result<Self, BoxError> {
+        let before = smime::snapshot(owner).await?;
+        let window = Window::listen(db, owner, account, None).await?;
+        let start = time(owner).await?;
+        Ok(Self {
+            before,
+            window,
+            start,
+        })
+    }
+
+    async fn unchanged(self, owner: &tokio_postgres::Client) -> Result<(), BoxError> {
+        let end = time(owner).await?;
+        let after = smime::snapshot(owner).await?;
+        Effects::unchanged(&self.before)
+            .verify(owner, &after, self.start..=end, self.window, None)
+            .await
     }
 }
 
@@ -92,72 +178,58 @@ pub async fn status(case: &str) -> Result<(), BoxError> {
     let a = fixture::account(&owner, "divfix-status").await?;
     let result = async {
         let pem = certificate(case)?;
-        let (leaf, expires) = if pem.is_empty() {
-            (None, String::new())
+        let expected = expected_status(case, &pem)?;
+        let leaf = if pem.is_empty() {
+            None
         } else {
             let (_, block) = x509_parser::pem::parse_x509_pem(pem.as_bytes())?;
-            let (_, cert) = x509_parser::parse_x509_certificate(&block.contents)?;
-            // Go's RFC3339 UTC output has whole seconds and Z, independent of the
-            // fixture library's Display formatting.
-            let t = cert.validity().not_after.to_datetime();
-            let expires = format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", t.year(), u8::from(t.month()), t.day(), t.hour(), t.minute(), t.second());
-            (Some(setjoin_tls::PeerCertificate(CertificateDer::from(block.contents))), expires)
+            Some(setjoin_tls::PeerCertificate(CertificateDer::from(
+                block.contents,
+            )))
         };
         let exec = AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).map_err(|e| e.0)?;
         let worker = WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?;
-        let route = MailSecurityRoute::new(exec, worker, Arc::new(common::recovery_keys()), "mailserver".into());
-        let recording = std::env::var_os("GOFREE_RECORD_DIVFIX").is_some();
-        let upstream_addr = setjoin_conformance::ports::address();
-        let gateway = Gateway::new(Config {
-            trusted_proxies: TrustedProxies::default(),
-            upstream_header_timeout: Duration::from_secs(30), edge_limit: None,
-        }, if recording { RouteTable::default() } else { RouteTable::default().with(Transport { route, leaf }) })?;
+        let route = MailSecurityRoute::new(
+            exec,
+            worker,
+            Arc::new(common::recovery_keys()),
+            "mailserver".into(),
+        );
+        let gateway = Gateway::new(
+            Config {
+                trusted_proxies: TrustedProxies::default(),
+                upstream_header_timeout: Duration::from_secs(30),
+                edge_limit: None,
+            },
+            RouteTable::default().with(Transport { route, leaf }),
+        )?;
+        let read = Read::begin(&db, &owner, &a).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(gateway.serve_until(listener, async { let _ = stopped.await; }));
-        let response = if recording {
-            let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../test-results/gofree-divfix");
-            std::fs::create_dir_all(&folder)?;
-            let cert_file = File(folder.join(format!("status-{}.pem", a.user)));
-            let result_file = File(folder.join(format!("status-{}.json", a.user)));
-            std::fs::write(&cert_file.0, &pem)?;
-            let tick = drain_oracle::GoTick {
-                package: "cmd/mailserverd", overlay: "divfix_status_test.go.txt", test: "TestGoFreeDIVFIXStatus", file: "gofree_divfix_status_test.go",
-                env: vec![
-                    ("GOFREE_DIVFIX_UPSTREAM".into(), upstream_addr.to_string()),
-                    ("GOFREE_DIVFIX_EDGE".into(), format!("http://{addr}")),
-                    ("GOFREE_DIVFIX_CERT".into(), if pem.is_empty() { String::new() } else { format!("/src/test-results/gofree-divfix/status-{}.pem", a.user) }),
-                    ("GOFREE_DIVFIX_RESULT".into(), format!("/src/test-results/gofree-divfix/status-{}.json", a.user)),
-                ], docker: vec![],
-            };
-            let result = tokio::task::spawn_blocking(move || tick.run()).await?;
-            let _ = stop.send(()); server.await?;
-            result?;
-            serde_json::from_slice(&std::fs::read(&result_file.0)?)?
-        } else {
-            let response = common::send(addr, Request::get("/api/user/cert-status")
-                .header("authorization", format!("Bearer {}", common::recovery_token(a.user)))
-                .body(common::full(""))?).await;
-            let status = response.status().as_u16();
-            let content_type = response.headers()["content-type"].to_str()?.to_owned();
-            let body = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-            let _ = stop.send(()); server.await?;
-            json!({"status": status, "content_type": content_type, "body": body})
-        };
-        let response = normalize(response, &expires);
-        let observation = json!({"request": {"method": "GET", "path": "/user/cert-status"}, "response": response, "effects": [], "audit": [], "notify": []});
-        let path = root().join(format!("status-{case}.json"));
-        if recording {
-            std::fs::create_dir_all(root())?;
-            golden::record(&path, &json!({"format": 1, "route": "GET /user/cert-status", "case": format!("tls-{case}"), "go_source": std::env::var("GOFREE_GO_SOURCE")?, "observation": observation}))?;
-        } else {
-            let expected: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-            golden::compare(&expected["observation"], &observation)?;
-            eprintln!("GOLDEN-REPLAY: GET /user/cert-status :: tls-{case}");
-        }
-        Ok::<_, BoxError>(())
-    }.await;
+        let server = tokio::spawn(gateway.serve_until(listener, async {
+            let _ = stopped.await;
+        }));
+        let response = common::send(
+            addr,
+            Request::get("/api/user/cert-status")
+                .header(
+                    "authorization",
+                    format!("Bearer {}", common::recovery_token(a.user)),
+                )
+                .header("x-request-id", REQUEST_ID)
+                .body(common::full(""))?,
+        )
+        .await;
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let bytes = common::body_bytes(response).await;
+        let _ = stop.send(());
+        server.await?;
+        Reply::json(200, expected).verify(status, &headers, &bytes)?;
+        read.unchanged(&owner).await
+    }
+    .await;
     fixture::remove(&owner, &a).await?;
     result
 }
@@ -208,10 +280,8 @@ async fn tls_peer_status_with_roots(configured: bool, empty_roots: bool) -> Resu
     };
     let owner = db.connect().await?;
     let a = fixture::account(&owner, "divfix-tls-peer").await?;
-    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../test-results/gofree-divfix")
-        .join(format!("tls-{}", a.user));
-    std::fs::create_dir_all(&folder)?;
+    let directory = tempfile::Builder::new().prefix("mail-peer-").tempdir()?;
+    let folder = directory.path();
     let prior = if configured {
         owner.query_opt("SELECT enabled,config_json::text,updated_at::text FROM auth_methods WHERE slug='certificate'", &[]).await?
     } else {
@@ -231,7 +301,7 @@ async fn tls_peer_status_with_roots(configured: bool, empty_roots: bool) -> Resu
             let config = json!({"ca_bundle_path": folder.join(if empty_roots { "missing-ca.pem" } else { "cert.pem" }), "crl_paths": []}).to_string();
             owner.execute("INSERT INTO auth_methods(slug,name,enabled,config_json) VALUES('certificate','DIVFIX test',true,$1::text::jsonb) ON CONFLICT(slug) DO UPDATE SET enabled=true,config_json=excluded.config_json", &[&config]).await?;
             let exec = AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).map_err(|e| e.0)?;
-            let _environment = if empty_roots { Some(RootEnvironment::empty(&folder)?) } else { None };
+            let _environment = if empty_roots { Some(RootEnvironment::empty(folder)?) } else { None };
             setjoind::tls_runtime::client_verifier(Some(&exec)).await?
         } else {
             rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots.clone()), setjoin_tls::standard_server_provider()).allow_unauthenticated().build()?
@@ -251,6 +321,7 @@ async fn tls_peer_status_with_roots(configured: bool, empty_roots: bool) -> Resu
         let server = tokio::spawn(gateway.serve_tls_until(listener, frontend, async { let _ = stopped.await; }));
         let result = async {
             for with_cert in if empty_roots { [false, true] } else { [true, false] } {
+                let read=Read::begin(&db,&owner,&a).await?;
                 let builder = rustls::ClientConfig::builder_with_provider(setjoin_tls::client_provider())
                     .with_safe_default_protocol_versions()?.with_root_certificates(roots.clone());
                 let config = if with_cert {
@@ -258,7 +329,10 @@ async fn tls_peer_status_with_roots(configured: bool, empty_roots: bool) -> Resu
                 } else { builder.with_no_client_auth() };
                 let stream = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(ServerName::try_from("localhost")?, tokio::net::TcpStream::connect(addr).await?).await;
                 let stream = match stream {
-                    Err(_) if empty_roots && with_cert => continue,
+                    Err(_) if empty_roots && with_cert => {
+                        read.unchanged(&owner).await?;
+                        continue;
+                    }
                     value => value?,
                 };
                 let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
@@ -266,6 +340,7 @@ async fn tls_peer_status_with_roots(configured: bool, empty_roots: bool) -> Resu
                 let response = sender.send_request(Request::get("/api/user/cert-status")
                     .header("host", "localhost")
                     .header("authorization", format!("Bearer {}", common::recovery_token(a.user)))
+                    .header("x-request-id",REQUEST_ID)
                     // Neither this spoof nor proxy identity headers supply TLS metadata.
                     .header("x-ssl-client-cert", "forged client")
                     .header("x-forwarded-client-cert", "forged client")
@@ -275,18 +350,19 @@ async fn tls_peer_status_with_roots(configured: bool, empty_roots: bool) -> Resu
                     drop(sender);
                     let _ = driver.await?;
                     if !rejected { return Err("untrusted peer accepted with an empty root pool".into()) }
+                    read.unchanged(&owner).await?;
                     continue;
                 }
                 let response = response?;
-                if response.status() != 200 { return Err(format!("unexpected TLS HTTP status {}", response.status()).into()); }
-                let body = String::from_utf8(response.into_body().collect().await?.to_bytes().to_vec())?;
-                let parsed: Value = serde_json::from_str(&body)?;
-                if with_cert {
-                    if parsed["status"] != "valid" || parsed["subject_cn"] != "DIVFIX TLS client" { return Err(format!("peer leaf disappeared: {body}").into()); }
-                } else {
-                    let expected: Value = serde_json::from_slice(&std::fs::read(root().join("status-none.json"))?)?;
-                    if body != expected["observation"]["response"]["body"].as_str().ok_or("no none body")? { return Err(format!("certificate header spoof accepted: {body}").into()); }
-                }
+                let (parts,body)=response.into_parts();
+                let bytes=body.collect().await?.to_bytes();
+                let expected=if with_cert{
+                    expected_status("tls-peer",&cert.pem())?
+                }else{
+                    expected_status("none","")?
+                };
+                verify_tls_status(parts.status.as_u16(),&parts.headers,&bytes,&expected)?;
+                read.unchanged(&owner).await?;
                 drop(sender);
                 driver.await??;
             }
@@ -308,7 +384,7 @@ async fn tls_peer_status_with_roots(configured: bool, empty_roots: bool) -> Resu
                 .await?;
         }
     }
-    std::fs::remove_dir_all(&folder)?;
+    directory.close()?;
     fixture::remove(&owner, &a).await?;
     result
 }

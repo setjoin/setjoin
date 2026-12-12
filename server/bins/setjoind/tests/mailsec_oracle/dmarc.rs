@@ -2,8 +2,11 @@
 //!
 //! `dmarc_reports` and `auth_event_log` are global tables, so a case moves every row it
 //! did not seed aside (triggers off) and `teardown` removes its own rows and puts the
-//! others back. Dates are relative to the run day: `mask_days` renders them `<today-N>`.
-use super::{Req, Seed};
+//! others back. Report dates use the UTC day of setup.
+use super::{
+    checks::{scoped_rows, unique, utc, utc_seconds, Case, Effects, Reply, MAIL_READ},
+    Req, Seed,
+};
 use crate::common::BoxError;
 use serde_json::{json, Value};
 use setjoin_conformance::fixture::Account;
@@ -23,17 +26,6 @@ pub fn granted(action: &str) -> Vec<&'static str> {
     match action {
         "auth-log" => vec!["audit.read"],
         _ => vec!["mail.pipeline"],
-    }
-}
-
-pub fn wanted(action: &str, label: &str) -> Option<u16> {
-    match (action, label) {
-        (_, "denied") => Some(403),
-        // A domain-scoped principal is refused the org-wide-only audit surface.
-        ("auth-log", "scoped") => Some(403),
-        // #245: invalid `since` or `limit` parameters answer 400 instead of 200 [].
-        ("auth-log", "bad-since" | "bad-limit" | "negative-limit" | "zero-limit") => Some(400),
-        _ => Some(200),
     }
 }
 
@@ -161,7 +153,15 @@ const EVENTS: [Event; 6] = [
 ];
 
 /// `(sender, spf, dkim, dmarc, age, belongs to actor)`.
-const MESSAGES: [(&str, Option<&str>, Option<&str>, &str, &str, bool); 7] = [
+type Message<'a> = (
+    &'a str,
+    Option<&'a str>,
+    Option<&'a str>,
+    &'a str,
+    &'a str,
+    bool,
+);
+const MESSAGES: [Message<'_>; 7] = [
     (
         "f1@dmarc-oracle.test",
         Some("pass"),
@@ -228,11 +228,9 @@ pub async fn seed(
     label: &str,
 ) -> Result<Seed, BoxError> {
     let mut stash = vec![];
-    let mut names: Vec<(&'static str, i64, String)> = vec![];
     let mut vars = std::collections::BTreeMap::new();
-    if action != "auth-log" {
-        // The reads observe the global auth log's row count (recorded as 0); rows other suites
-        // left behind are moved aside like the `auth-log` case does, and restored by `teardown`.
+    {
+        // Preserve the global auth events on every report, including a failed read.
         for row in owner
             .query(
                 "SELECT 'a:' || to_jsonb(e)::text FROM auth_event_log e",
@@ -245,14 +243,6 @@ pub async fn seed(
         owner
             .batch_execute("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM auth_event_log; COMMIT;")
             .await?;
-    }
-    for account in [a, b] {
-        let who = if account.user == a.user {
-            "actor"
-        } else {
-            "other"
-        };
-        names.push(("userId", account.user, format!("<{who}>")));
     }
     let empty = label == "empty";
     let domain_of = |id: i64| async move {
@@ -332,30 +322,15 @@ pub async fn seed(
                         .get(0);
                     owner
                         .execute(
-                            "INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary) SELECT id, received_at, $2, 'system', true FROM messages WHERE id=$1",
-                            &[&id, &account.inbox],
+                            "INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary) SELECT id, received_at, $2, 'system', true FROM messages WHERE id=$1 AND mailbox_id=$3",
+                            &[&id, &account.inbox, &account.mailbox],
                         )
                         .await?;
-                    vars.insert(
-                        Box::leak(format!("m{n}").into_boxed_str()) as &'static str,
-                        id,
-                    );
+                    vars.insert(["m0", "m1", "m2", "m3", "m4", "m5", "m6"][n], id);
                 }
             }
         }
         "auth-log" => {
-            for row in owner
-                .query(
-                    "SELECT 'a:' || to_jsonb(e)::text FROM auth_event_log e",
-                    &[],
-                )
-                .await?
-            {
-                stash.push(row.get::<_, String>(0));
-            }
-            owner
-                .batch_execute("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM auth_event_log; COMMIT;")
-                .await?;
             if !empty {
                 for e in &EVENTS {
                     let user = e.user.map(|mine| if mine { a.user } else { b.user });
@@ -368,13 +343,16 @@ pub async fn seed(
                         .await?
                         .get(0);
                     vars.insert(e.key, id);
-                    names.push(("id", id, format!("<{}>", e.key)));
                 }
             }
         }
         _ => panic!("unknown dmarc action {action}"),
     }
-    Ok(Seed { stash, names, vars })
+    Ok(Seed {
+        stash,
+        directory: None,
+        vars,
+    })
 }
 
 /// Removes this case's rows, then restores the rows moved aside.
@@ -444,43 +422,115 @@ pub fn request(action: &str, label: &str, _seed: &Seed) -> Req {
     Req {
         path: pattern.to_string(),
         query: query.to_string(),
-        recorded_query: String::new(),
         body: String::new(),
-        recorded_body: String::new(),
         headers: vec![],
     }
 }
 
-/// Reads change nothing: the snapshot is the row counts of the tables a case reads.
 pub async fn snapshot(
     owner: &tokio_postgres::Client,
-    _a: &Account,
-    _b: &Account,
+    a: &Account,
+    b: &Account,
     _seed: &Seed,
 ) -> Result<Value, BoxError> {
-    let row = owner
-        .query_one(
-            "SELECT (SELECT count(*) FROM dmarc_reports)::bigint, (SELECT count(*) FROM auth_event_log)::bigint, \
-             (SELECT count(*) FROM messages WHERE dmarc_result='fail')::bigint",
-            &[],
-        )
-        .await?;
-    Ok(
-        json!({"dmarc_reports":row.get::<_,i64>(0),"auth_event_log":row.get::<_,i64>(1),"failed_messages":row.get::<_,i64>(2)}),
-    )
+    Ok(json!({
+        "reports":super::rows(owner,"SELECT to_jsonb(r)::text FROM dmarc_reports r ORDER BY id").await?,
+        "events":super::rows(owner,"SELECT to_jsonb(e)::text FROM auth_event_log e ORDER BY id").await?,
+        "messages":scoped_rows(owner,"SELECT to_jsonb(m)::text FROM messages m WHERE mailbox_id=ANY($1) ORDER BY mailbox_id,id,received_at",
+                                   &[a.mailbox,b.mailbox]).await?,
+    }))
 }
 
-/// The shared masks, then this slice's: the scoped admin's domain id inside the audited denial
-/// text and quoted run-relative dates (`"2026-11-02"` becomes `"<today-N>"`).
-pub fn mask_text(
-    text: &str,
-    scoped: &(String, &str),
-    days: &[String],
-    shared: impl Fn(&str) -> String,
-) -> String {
-    let mut out = shared(text).replace(scoped.0.as_str(), scoped.1);
-    for (n, day) in days.iter().enumerate() {
-        out = out.replace(&format!("\"{day}\""), &format!("\"<today-{n}>\""));
+pub fn expect(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
+    let (action, label) = (case.action, case.label);
+    if label == "denied" || (action == "auth-log" && label == "scoped") {
+        return Ok(case.denied(
+            effects,
+            if action == "auth-log" {
+                "audit.read"
+            } else {
+                MAIL_READ
+            },
+        ));
     }
-    out
+    if label == "ignored-query" {
+        return Ok(Reply::problem(400, "invalid URL encoding"));
+    }
+    match action {
+        // These fixtures end no later than midnight UTC. The separate active-window
+        // regression exercises the current-day aggregate.
+        "live" => Ok(Reply::json(
+            200,
+            json!({"pass":0,"fail":0,"none":0,"temperror":0,"byDomain":null}),
+        )),
+        "trend" if label == "empty" => Ok(Reply::json(200, json!({"days":null}))),
+        "trend" => {
+            let today = super::checks::stamp(&case.before["reports"][0]["end_time"])?
+                .to_zoned(jiff::tz::TimeZone::UTC)
+                .date();
+            let totals: &[(i64, i64, i64, i64)] = match label {
+                "success" => &[(3, 4, 0, 2), (2, 3, 3, 3), (1, 15, 12, 1)],
+                "scoped" => &[(2, 3, 3, 3), (1, 7, 9, 0)],
+                _ => return Err(format!("unknown trend fixture {label}").into()),
+            };
+            let mut days = vec![];
+            for &(age, pass, fail, none) in totals {
+                let date = today.checked_sub(jiff::Span::new().days(age))?.to_string();
+                days.push(json!({"date":date,"pass":pass,"fail":fail,"none":none}));
+            }
+            Ok(Reply::json(200, json!({"days":days})))
+        }
+        "failures" => failures(case),
+        "auth-log" => auth_log(case),
+        _ => Err(format!("unknown reporting action {action}").into()),
+    }
+}
+
+fn failures(case: &Case<'_>) -> Result<Reply, BoxError> {
+    let indices: &[usize] = match case.label {
+        "empty" => return Ok(Reply::json(200, json!({"failures":null}))),
+        "success" | "bad-limit" | "big-limit" | "zero-limit" | "negative-limit" => &[0, 1, 5, 6, 2],
+        "limit" => &[0],
+        "scoped" => &[5, 6],
+        label => return Err(format!("unknown failures fixture {label}").into()),
+    };
+    let mut items = Vec::new();
+    for &i in indices {
+        let (from, spf, dkim, dmarc, _, _) = MESSAGES[i];
+        let row = unique(&case.before["messages"], "from_addr", &json!(from))?;
+        items.push(json!({"from":from,"time":utc_seconds(&row["received_at"])?,
+            "spf":spf.unwrap_or(""),"dkim":dkim.unwrap_or(""),"dmarc":dmarc,"details":""}));
+    }
+    Ok(Reply::json(200, json!({"failures":items})))
+}
+
+fn auth_log(case: &Case<'_>) -> Result<Reply, BoxError> {
+    let indices: &[usize] = match case.label {
+        "empty" | "no-match" => &[],
+        "success" | "provider-all" => &[5, 0, 1, 2, 3, 4],
+        "provider" => &[0, 4],
+        "event" => &[1, 4],
+        "since" | "limit" => &[5, 0],
+        "email" => &[3],
+        "email-like" => &[5, 0, 1, 3, 4],
+        "combined" => &[0],
+        "bad-since" => return Ok(Reply::problem(400, "invalid since")),
+        "bad-limit" | "negative-limit" | "zero-limit" => {
+            return Ok(Reply::problem(400, "invalid limit"))
+        }
+        label => return Err(format!("unknown auth log filter {label}").into()),
+    };
+    let mut events = Vec::new();
+    for &index in indices {
+        let event = &EVENTS[index];
+        let id = case.seed.vars[event.key];
+        let stored = unique(&case.before["events"], "id", &json!(id))?;
+        let mut view = json!({"id":id,"event":event.event,"provider":event.provider,"email":event.email.unwrap_or(""),
+            "ipAddress":event.ip.unwrap_or(""),"occurredAt":utc(&stored["occurred_at"])?});
+        if let Some(own) = event.user {
+            view["userId"] = json!(if own { case.a.user } else { case.b.user });
+        }
+        events.push(view);
+    }
+    Ok(Reply::json(200, Value::Array(events)))
 }

@@ -1,4 +1,4 @@
-//! F06 slice `quarantine`: frozen-Go oracle replayed without a Go upstream.
+//! F06 slice `quarantine`: live HTTP and database behavior.
 use crate::common;
 use crate::mailsec_oracle;
 macro_rules! case {
@@ -27,20 +27,29 @@ case!(user_list_bad_limit, "user-list", "bad-limit");
 case!(user_list_negative_offset, "user-list", "negative-offset");
 case!(user_list_zero_limit, "user-list", "zero-limit");
 case!(user_list_ignored_query, "user-list", "ignored-query");
-case!(
-    user_list_status_mutant,
-    "user-list",
-    "success-status-mutant"
+
+fault!(
+    user_count_read_error_is_not_zero,
+    "user-count",
+    "success",
+    "read-lock"
+);
+fault!(
+    admin_stats_read_error_is_not_zero,
+    "admin-stats",
+    "success",
+    "read-lock"
+);
+fault!(
+    admin_preview_read_error_is_not_missing,
+    "admin-preview",
+    "success",
+    "read-lock"
 );
 
 case!(user_count_success, "user-count", "success");
 case!(user_count_foreign, "user-count", "foreign");
 case!(user_count_ignored_query, "user-count", "ignored-query");
-case!(
-    user_count_status_mutant,
-    "user-count",
-    "success-status-mutant"
-);
 
 case!(user_release_success, "user-release", "success");
 case!(user_release_foreign, "user-release", "foreign");
@@ -48,11 +57,6 @@ case!(user_release_bad_id, "user-release", "bad-id");
 case!(user_release_already, "user-release", "already");
 case!(user_release_missing, "user-release", "missing");
 case!(user_release_repeat, "user-release", "repeat");
-case!(
-    user_release_status_mutant,
-    "user-release",
-    "success-status-mutant"
-);
 
 case!(user_reject_success, "user-reject", "success");
 case!(user_reject_foreign, "user-reject", "foreign");
@@ -61,11 +65,6 @@ case!(user_reject_already, "user-reject", "already");
 case!(user_reject_missing, "user-reject", "missing");
 case!(user_reject_rejected_again, "user-reject", "rejected-again");
 case!(user_reject_repeat, "user-reject", "repeat");
-case!(
-    user_reject_status_mutant,
-    "user-reject",
-    "success-status-mutant"
-);
 
 case!(admin_list_success, "admin-list", "success");
 case!(admin_list_denied, "admin-list", "denied");
@@ -83,21 +82,11 @@ case!(admin_list_offset, "admin-list", "offset");
 case!(admin_list_bad_limit, "admin-list", "bad-limit");
 case!(admin_list_negative_offset, "admin-list", "negative-offset");
 case!(admin_list_big_limit, "admin-list", "big-limit");
-case!(
-    admin_list_status_mutant,
-    "admin-list",
-    "success-status-mutant"
-);
 
 case!(admin_stats_success, "admin-stats", "success");
 case!(admin_stats_denied, "admin-stats", "denied");
 case!(admin_stats_scoped, "admin-stats", "scoped");
 case!(admin_stats_ignored_query, "admin-stats", "ignored-query");
-case!(
-    admin_stats_status_mutant,
-    "admin-stats",
-    "success-status-mutant"
-);
 
 case!(admin_preview_success, "admin-preview", "success");
 case!(admin_preview_denied, "admin-preview", "denied");
@@ -105,11 +94,6 @@ case!(admin_preview_scoped, "admin-preview", "scoped");
 case!(admin_preview_bad_id, "admin-preview", "bad-id");
 case!(admin_preview_missing, "admin-preview", "missing");
 case!(admin_preview_no_html, "admin-preview", "no-html");
-case!(
-    admin_preview_status_mutant,
-    "admin-preview",
-    "success-status-mutant"
-);
 
 case!(admin_release_success, "admin-release", "success");
 case!(admin_release_denied, "admin-release", "denied");
@@ -118,11 +102,6 @@ case!(admin_release_bad_id, "admin-release", "bad-id");
 case!(admin_release_missing, "admin-release", "missing");
 case!(admin_release_already, "admin-release", "already");
 case!(admin_release_repeat, "admin-release", "repeat");
-case!(
-    admin_release_status_mutant,
-    "admin-release",
-    "success-status-mutant"
-);
 
 case!(admin_reject_success, "admin-reject", "success");
 case!(admin_reject_denied, "admin-reject", "denied");
@@ -131,13 +110,8 @@ case!(admin_reject_bad_id, "admin-reject", "bad-id");
 case!(admin_reject_missing, "admin-reject", "missing");
 case!(admin_reject_already, "admin-reject", "already");
 case!(admin_reject_repeat, "admin-reject", "repeat");
-case!(
-    admin_reject_status_mutant,
-    "admin-reject",
-    "success-status-mutant"
-);
 
-// Family mutants: each plants a real database fault the unchanged expectation must reject.
+// Additional checks for incomplete writes and scoped results.
 fault!(
     user_list_no_tenant_filter_fault,
     "user-list",

@@ -25,13 +25,12 @@
   No peer (including plain HTTP) is `{"status":"none"}`; certificate headers are ignored.
   It returns `valid`, `expired`, or `expiring` when the truncated remaining day count is
   at most 30 (including 0). Only expiring adds `expires_in_days`; all peer responses include
-  `expires_at` (UTC) and the last subject CN. As in Go, this hint does not check NotBefore
-  or look up a user S/MIME row. Go-recorded lifecycle cases live in `mail-security/divfix/`.
-- `smime::trust::TrustCache` is Go's per-domain pool cache (`smimeRootsForDomain`: deployment-wide plus
-  the domain's rows, only certificates whose DER fingerprint equals the row's) and
-  The gateway forwards `smime_trust_changed` to `SmimeTrustController` in `src/worker/smime_trust.rs` to clear it; see the gateway DOX.
-- Oracle: `tests/mailsec_oracle/smime.rs` stashes and restores the global table; fixed certificates live
-  in `tests/conformance/mail-security/smime-certs/` and their validity dates are masked by name. A
-  `scoped-<variant>` label is a domain-scoped persona. Family faults `no-smime-notify` and
-  `no-delete-scope` (R3: delete ignoring the caller's scope) run in `mailsec_smime.rs` outside the
-  catalog (the family-mutant names are one per family).
+  `expires_at` (UTC) and the last subject CN. This hint skips NotBefore
+  checks and user S/MIME lookup. The `divfix` tests exercise TLS peers.
+- `smime::trust::TrustCache` combines deployment and domain anchors whose
+  DER fingerprints match their rows. The gateway forwards `smime_trust_changed`
+  to `SmimeTrustController` in `src/worker/smime_trust.rs` to clear it.
+- `tests/mailsec_oracle/smime.rs` checks real validity dates, fingerprints,
+  labels, domain scope and transaction effects using fixed public certificates.
+  `mailsec_smime.rs` includes a suppressed-notification fixture and a scoped
+  delete with the same certificate present in two domains.

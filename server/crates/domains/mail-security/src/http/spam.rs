@@ -1,7 +1,6 @@
 //! F06 slice `spam`: HTTP side of the spam dashboard, sender lists,
 //! trusted senders, sender control center and the user report (#684).
 
-use setjoin_http_wire::response::status_problem;
 use super::{
     chunked_json_response, input, render_problem, segment, segment_path, unknown_outcome, Action,
     Body, MailSecurityWorkerPort, RequestContext,
@@ -13,6 +12,7 @@ use setjoin_contracts::ids::parse_nonzero_uuid as real_uuid;
 use setjoin_http_wire::problem::Problem;
 use setjoin_http_wire::query::query_param;
 use setjoin_http_wire::response::accept_language;
+use setjoin_http_wire::response::status_problem;
 use setjoin_pg::{CommandOutcome, StatementFailure};
 use sha2::{Digest, Sha256};
 
@@ -148,11 +148,12 @@ pub async fn handle(
             let Some(admin) = admin else {
                 return problem(403, "Forbidden");
             };
-            out.json(
-                db::dashboard_with_stats(factory, admin, setjoin_spam::process_stats().snapshot())
-                    .await,
-                200,
-            )
+            match db::dashboard_with_stats(factory, admin, setjoin_spam::process_stats().snapshot())
+                .await
+            {
+                Ok(body) => out.json(body, 200),
+                Err(_) => problem(500, "database error"),
+            }
         }
         A::SpamReset | A::SpamDisable | A::SpamEnable => {
             let Some(admin) = admin else {
@@ -409,7 +410,10 @@ pub async fn handle(
                 CommandOutcome::Unknown { operation } => unknown(operation),
             }
         }
-        A::ExternalGet => out.json(db::external_get(factory, user).await, 200),
+        A::ExternalGet => match db::external_get(factory, user).await {
+            Ok(body) => out.json(body, 200),
+            Err(_) => status_problem(500, "database error", out.c.scheme, out.id),
+        },
         A::ExternalPut => {
             let Ok(body) = input::request::<input::External>(&mut r).await else {
                 return status_problem(400, "invalid json", out.c.scheme, out.id);
@@ -435,8 +439,7 @@ pub async fn handle(
     }
 }
 
-/// `senderControlWrite`: ETag only when the reducer gave a generation, always 200.
+/// A complete control response always carries its generation as the ETag.
 fn control_write(out: &Out<'_>, raw: db::Raw) -> Response<Body> {
-    let tag = (!raw.generation.is_empty()).then_some(raw.generation.as_str());
-    out.send(raw.body, 200, tag)
+    out.send(raw.body, 200, Some(&raw.generation))
 }

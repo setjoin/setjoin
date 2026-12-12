@@ -1,39 +1,28 @@
-//! `received::parse_trace` against Go's `received.ParseTrace`: every vector was recorded
-//! from the frozen Go package (go 1.26.6) with identity {mailserver, mail.test,
-//! internal.example}; `ERR` is a marshal error (no body).
+//! Preserve every historical Received-header input and every decoded field.
+//! ERR means the parser cannot render an RFC 3339 timestamp. The HTTP layer
+//! supplies the empty inbound document in that case.
 use setjoin_mail_security::received::{parse_trace, Identity};
 
 #[test]
 fn parse_trace_matches_recorded_go() {
     let vectors: Vec<serde_json::Value> =
         serde_json::from_str(include_str!("received_vectors.json")).expect("vectors");
-    assert!(vectors.len() > 250);
+    assert_eq!(vectors.len(), 265);
     let identity = Identity::from_config("mail.test", "internal.example");
-    let mut failures = vec![];
-    for v in &vectors {
-        let raw = hex(v["raw"].as_str().unwrap());
-        let want = v["want"].as_str().unwrap();
-        let got = parse_trace(&raw, &identity);
-        let got = got.as_deref().unwrap_or("ERR");
-        if got != want {
-            failures.push(format!(
-                "raw {:?}\n want {want}\n got  {got}",
-                String::from_utf8_lossy(&raw)
-            ));
+    for (index, vector) in vectors.iter().enumerate() {
+        let raw = hex(vector["raw"].as_str().expect("input hex"));
+        let expected = vector["want"].as_str().expect("expected trace");
+        let actual = parse_trace(&raw, &identity);
+        if expected == "ERR" {
+            assert!(actual.is_none(), "vector {index} should be unrenderable");
+            continue;
         }
+        let expected: serde_json::Value = serde_json::from_str(expected).expect("valid vector");
+        let rendered = actual.unwrap_or_else(|| panic!("missing trace for vector {index}"));
+        let actual: serde_json::Value =
+            serde_json::from_str(&rendered).expect("valid trace document");
+        assert_eq!(expected, actual, "received vector {index}");
     }
-    assert!(
-        failures.is_empty(),
-        "{} of {} differ:\n{}",
-        failures.len(),
-        vectors.len(),
-        failures
-            .iter()
-            .take(8)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
 }
 
 fn hex(text: &str) -> Vec<u8> {
