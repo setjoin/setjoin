@@ -210,9 +210,12 @@ loads existing ES256 plus deployment HS256/SM2 keys once, without rotation.
 verbatim into the shared foundation; the gateway re-exports its public API.
 `ssrf::blocked` holds the literal-IP policy and `ssrf::valid_url` the
 HTTP and HTTPS URL checks. The gateway re-exports both. Authserver WebPush registration
-uses the Go parser plus this policy; DNS/dial-time enforcement stays with the
-sender. Go's cheap ValidateURL accepts both http and https and treats nonstandard
-numeric hosts as hostnames; registration must preserve that behavior.
+uses the Go parser plus this policy. The shared `ssrf::safe_http_client`
+uses the canonical TLS provider, filters DNS answers to public addresses and
+disables proxies and redirects. Webhook delivery, JMAP one-click unsubscribe,
+chat previews and mail policy requests retain their caller-specific timeouts.
+Callers check literal IP addresses before sending. Registration preserves
+Go's ValidateURL behavior for HTTP, HTTPS and nonstandard numeric hostnames.
 
 ## Go NumericDate and scoped-path admission (#354)
 

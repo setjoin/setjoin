@@ -414,7 +414,7 @@ async fn gateway_workers_and_agent_confirm_in_process_pg_paths() {
         .map(|r| r.get(0));
     owner.execute("INSERT INTO feature_toggles(key, enabled) VALUES ('feature.meet', true), ('feature.drive', true) ON CONFLICT (key) DO UPDATE SET enabled = true", &[]).await.unwrap();
     owner.execute("INSERT INTO user_app_entitlements(user_id, app, enabled) VALUES ($1, 'meet', true), ($1, 'drive', true) ON CONFLICT (user_id, app) DO UPDATE SET enabled = true", &[&guest.user]).await.unwrap();
-    let jmap_route = JmapRoute(jmap_cmds.clone());
+    let jmap_route = JmapRoute::new(jmap_cmds.clone());
     let mut req_wk = Request::builder()
         .method(Method::GET)
         .uri("/.well-known/jmap")
@@ -469,7 +469,7 @@ async fn gateway_workers_and_agent_confirm_in_process_pg_paths() {
         denylist: None,
         tx_factory: closed_tf.clone(),
     });
-    let closed_jmap = JmapRoute(closed_cmds);
+    let closed_jmap = JmapRoute::new(closed_cmds);
     let mut req_jmap_closed = Request::builder()
         .method(Method::POST)
         .uri("/jmap")
@@ -544,10 +544,7 @@ async fn gateway_workers_and_agent_confirm_in_process_pg_paths() {
         .unwrap()
         .map(|r| r.get(0));
     owner.execute("INSERT INTO feature_toggles(key, enabled) VALUES ('feature.chat', true) ON CONFLICT (key) DO UPDATE SET enabled = true", &[]).await.unwrap();
-    let pres_route = PresenceRoute {
-        commands: jmap_cmds.clone(),
-        registry: Default::default(),
-    };
+    let pres_route = PresenceRoute::new(jmap_cmds.clone(),Default::default());
     let req_pres_nochat = Request::builder()
         .method(Method::GET)
         .uri(format!("/api/chat/presence?ids={}", alice.user))

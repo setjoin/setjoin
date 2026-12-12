@@ -4,8 +4,10 @@ use crate::booking_mail::GatewayBookingStore;
 use crate::recovery_worker::S3Store;
 use setjoin_authz::principals::TxFactory;
 use setjoin_calendar::booking_mail::{BookingMailObjectStore, BoxFuture};
+use setjoin_calendar::imip::Imip;
 use setjoin_calendar::imip::RequestMailQueue;
-pub(crate) use setjoin_calendar::imip::{Imip, MAX_MESSAGES_PER_REQUEST, METHODS};
+#[cfg(test)]
+use setjoin_calendar::imip::{MAX_MESSAGES_PER_REQUEST, METHODS};
 use setjoin_contracts::ids::ActorId;
 use setjoin_pg::{StatementFailure, Type};
 use std::sync::Arc;
@@ -479,5 +481,87 @@ mod db {
         let stored = memory.0.lock().expect("memory store");
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].1, mail.mime.as_bytes());
+    }
+}
+
+pub(super) struct Calendar(pub(super) Option<Arc<S3Store>>);
+impl setjoin_jmap::ports::CalendarEgress for Calendar {
+    fn prepare(&self, payload: &str, counter: bool) -> Option<setjoin_jmap::ports::Invitation> {
+        let Imip {
+            message_id,
+            from,
+            recipients,
+            mime,
+        } = if counter {
+            Imip::counter(payload)
+        } else {
+            Imip::invite(payload)
+        }?;
+        Some(setjoin_jmap::ports::Invitation {
+            message_id,
+            from,
+            recipients,
+            mime,
+        })
+    }
+    fn send(
+        &self,
+        tx: TxFactory,
+        actor: ActorId,
+        method: &'static str,
+        mail: setjoin_jmap::ports::Invitation,
+    ) {
+        let setjoin_jmap::ports::Invitation {
+            message_id,
+            from,
+            recipients,
+            mime,
+        } = mail;
+        let Some(store) = self.0.clone() else {
+            return dropped(method, &message_id, "no object store");
+        };
+        spawn(
+            tx,
+            store,
+            actor,
+            method,
+            Imip {
+                message_id,
+                from,
+                recipients,
+                mime,
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jmap_and_calendar_share_the_egress_bounds() {
+        assert_eq!(setjoin_jmap::http::imip::METHODS, METHODS);
+        assert_eq!(
+            setjoin_jmap::http::imip::MAX_MESSAGES_PER_REQUEST,
+            MAX_MESSAGES_PER_REQUEST
+        );
+    }
+
+    #[test]
+    fn unavailable_storage_does_not_hide_valid_invitations() {
+        use setjoin_jmap::ports::CalendarEgress;
+        let payload = r#"{
+            "method":"REQUEST","uid":"valid-invite@setjoin.test","title":"Review",
+            "start":"2026-11-22T10:00:00Z","end":"2026-11-22T11:00:00Z",
+            "organizerEmail":"org@setjoin.test","organizerName":"Org User",
+            "attendees":[{"email":"guest@setjoin.test","name":"Guest","role":"required","participationStatus":"accepted","expectReply":true}]
+        }"#;
+        let invitation = Calendar(None)
+            .prepare(payload, false)
+            .expect("valid request");
+        assert_eq!(invitation.message_id, "valid-invite@setjoin.test");
+        assert!(invitation.mime.contains("METHOD:REQUEST"));
+        assert_eq!(invitation.recipients, ["guest@setjoin.test"]);
     }
 }

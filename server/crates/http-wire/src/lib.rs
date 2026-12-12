@@ -1,6 +1,8 @@
 //! Shared HTTP wire representations.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "artifact")]
+pub mod artifact;
 #[cfg(feature = "wire")]
 pub mod input;
 #[cfg(feature = "wire")]

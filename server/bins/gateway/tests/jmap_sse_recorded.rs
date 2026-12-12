@@ -150,7 +150,7 @@ async fn run_inner(case: &str, mutant: bool) -> Result<(), BoxError> {
             } });
             let mut ws = setjoin_gateway::jmap::push::WebSocketRoute::new(commands,db.direct.clone());
             if case.starts_with("prod-"){ws.production=true;ws.allowed_host="mail.test".into();}
-            let presence=setjoin_gateway::jmap::presence::PresenceRoute{commands:ws.commands.clone(),registry:ws.registry.clone()};
+            let presence=setjoin_gateway::jmap::presence::PresenceRoute::new(ws.commands.clone(),ws.registry.clone());
             let mut sse=setjoin_gateway::jmap::sse::EventSourceRoute::new(&ws);
             // Frozen Go's `write-deadline.json` specifically records Go's legacy
             // 120s whole-stream `http.Server.WriteTimeout` cutoff.

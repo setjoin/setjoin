@@ -5779,6 +5779,7 @@ version = "0.0.0"
 dependencies = [
  "futures-util",
  "serde_json",
+ "setjoin-authz",
  "setjoin-contracts",
  "setjoin-db",
  "setjoin-jmap",
@@ -6102,14 +6103,40 @@ dependencies = [
 name = "setjoin-jmap"
 version = "0.0.0"
 dependencies = [
+ "async_zip",
+ "base64 0.22.1",
+ "bytes",
+ "futures-lite",
+ "futures-util",
+ "getrandom 0.2.17",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jiff",
+ "rand 0.10.3",
+ "regex",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
  "setjoin-authz",
+ "setjoin-calendar-format",
  "setjoin-conformance",
  "setjoin-contracts",
  "setjoin-db",
+ "setjoin-edge-contract",
+ "setjoin-http-wire",
  "setjoin-pg",
+ "setjoin-smtp",
  "setjoin-sql-catalog",
+ "sha2 0.10.9",
  "tokio",
  "tokio-postgres",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tokio-util",
+ "url",
+ "zeroize",
 ]
 
 [[package]]

@@ -37,3 +37,9 @@ The helpers distinguish malformed from disjoint ranges, apply validators before
 ranges and require strong entity tags for If-Range. Callers open the selected
 bytes only after those checks. The query-only build keeps HTTP and date
 dependencies optional.
+
+The optional `artifact` feature shares a bounded response producer between
+mail exports, ZIP downloads and compliance exports. A complete prefix through
+2 KiB stays buffered. Larger responses stream with backpressure. HEAD drains
+the producer and suppresses an overflowing body. Dropping a consumer cancels
+the producer and releases its snapshot and socket.

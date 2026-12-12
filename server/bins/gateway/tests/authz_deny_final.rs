@@ -783,7 +783,7 @@ async fn mailboxless_jmap_http_messages_and_handlers_match_go() -> Result<(), Bo
             AttachmentSigner::from_master(SECRET).expect("attachment signer"),
         ));
         let denylist = common::loaded_denylist(&db).await?;
-        let jmap = JmapRoute(Arc::new({ let __tx_app = exec.clone(); let __tx_worker = Some(worker.clone()); JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+        let jmap = JmapRoute::new(Arc::new({ let __tx_app = exec.clone(); let __tx_worker = Some(worker.clone()); JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
             services: Some(Arc::new(services)),
             exec: __tx_app,
             worker: __tx_worker,
@@ -1258,7 +1258,7 @@ async fn drive_b_guest_defense_in_depth_and_malformed_act() -> Result<(), BoxErr
             }
         };
         let denylist = common::loaded_denylist(&db).await?;
-        let jmap = JmapRoute(Arc::new({
+        let jmap = JmapRoute::new(Arc::new({
             let __tx_app = exec.clone();
             JmapCommands {
                 tx_factory: crate::common::tx_factory_with(&__tx_app, &Some(&worker)),
@@ -1410,7 +1410,7 @@ async fn impersonation_suspended_and_alternative_credential_native_answers() -> 
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
         let denylist = common::loaded_denylist(&db).await?;
         let worker = common::patient_worker(&db.dsn, 4)?;
-        let jmap = JmapRoute(Arc::new({ let __tx_app = exec.clone(); let __tx_worker = Some(worker.clone()); JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+        let jmap = JmapRoute::new(Arc::new({ let __tx_app = exec.clone(); let __tx_worker = Some(worker.clone()); JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
             services: Some(Arc::new(JmapServices::new(
                 worker.clone(),
                 "mail.test".into(),

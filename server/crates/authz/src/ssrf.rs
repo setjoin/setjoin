@@ -1,5 +1,8 @@
-//! Frozen shared/ssrf literal-IP policy. DNS/dial enforcement belongs to the sender.
+//! Shared literal-IP policy and public-address DNS resolver for outbound requests.
+//! Callers also check literal IP hosts, which never reach a DNS resolver.
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 pub fn blocked(ip: IpAddr) -> bool {
     match ip {
@@ -109,4 +112,34 @@ pub fn valid_url(raw: &str) -> bool {
         Some(url::Host::Ipv4(ip)) => !blocked(IpAddr::V4(ip)),
         Some(url::Host::Ipv6(ip)) => !blocked(IpAddr::V6(ip)),
     }
+}
+
+/// Go's `ssrf.safeControl` as a resolver: only public addresses survive.
+struct PublicOnly;
+impl Resolve for PublicOnly {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let found: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .filter(|a| !blocked(a.ip()))
+                .collect();
+            if found.is_empty() {
+                return Err("URL is not allowed (must be http/https to a public host)".into());
+            }
+            Ok(Box::new(found.into_iter()) as Addrs)
+        })
+    }
+}
+
+/// Go's `ssrf.SafeHTTPClient(timeout)`: public addresses only, no proxy, redirects not followed.
+pub fn safe_http_client(timeout: Duration) -> reqwest::Client {
+    setjoin_tls::install_default_provider();
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .dns_resolver(Arc::new(PublicOnly))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(timeout)
+        .build()
+        .expect("ssrf client")
 }

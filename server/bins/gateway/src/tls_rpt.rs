@@ -185,7 +185,7 @@ impl TlsRptReport {
         Self::with_client(
             pool,
             hostname,
-            crate::webhook::safe_http_client(POST_TIMEOUT),
+            setjoin_authz::ssrf::safe_http_client(POST_TIMEOUT),
             true,
         )
     }

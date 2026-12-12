@@ -813,7 +813,7 @@ async fn build_with_keys<K: KeySource + 'static>(
     if let Some(hub) = listen_hub {
         push = push.with_listen_hub(hub);
     }
-    push.worker = Some(
+    push = push.with_worker(
         setjoin_pg::WorkerPool::from_dsn(env("DB_WORKER_DSN").as_deref().unwrap_or_default(), 4)
             .map_err(|e| format!("push DB_WORKER_DSN: {}", e.0))?,
     );
@@ -825,10 +825,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         push.allowed_host = hostname;
     }
     let event_source = crate::jmap::sse::EventSourceRoute::new(&push);
-    let presence = crate::jmap::presence::PresenceRoute {
-        commands: commands.clone(),
-        registry: push.registry.clone(),
-    };
+    let presence = crate::jmap::presence::PresenceRoute::new(commands.clone(),push.registry.clone());
     let agent = crate::agent::AgentRoute {
         exec: exec.clone(),
         tx_factory: tx_factory.clone(),
@@ -851,7 +848,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         .with(event_source)
         .with(push)
         .with(presence)
-        .with(JmapRoute(commands));
+        .with(JmapRoute::new(commands));
     table = table
         .with(compliance)
         .with(chat_compliance)

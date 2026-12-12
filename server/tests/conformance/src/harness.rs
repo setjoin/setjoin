@@ -558,6 +558,13 @@ fn quote_ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
+/// Fixture-only request transactions for domain tests. Keep credential
+/// construction here so domain tests exercise the same capability interface.
+pub fn request_tx(dsn: &str, size: usize) -> Result<setjoin_authz::principals::TxFactory, String> {
+    let request = setjoin_pg::AppPool::from_dsn(dsn, size).map_err(|e| e.0)?;
+    Ok(setjoin_authz::principals::TxFactory::new(request))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

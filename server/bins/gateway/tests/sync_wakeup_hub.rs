@@ -100,7 +100,7 @@ impl GatewayHarness {
         let hub = SyncWakeupHub::from_direct_dsn(
             &db.direct,
             setjoin_authz::principals::TxFactory::new(exec.clone()),
-            Some(worker.clone()),
+            setjoin_gateway::jmap::sync_store(Some(worker.clone())),
         )
         .ok_or("failed to initialize SyncWakeupHub")?;
         assert!(
@@ -133,7 +133,7 @@ impl GatewayHarness {
         let routes = RouteTable::proxy_all()
             .with(ws)
             .with(sse)
-            .with(JmapRoute(commands));
+            .with(JmapRoute::new(commands));
         let gateway = Gateway::new(
             Config {
                 upstream: None,
@@ -1402,7 +1402,7 @@ async fn personal_rule_intents_only_wake_the_mailbox_owner() -> Result<(), BoxEr
     let hub = SyncWakeupHub::from_direct_dsn(
         &db.direct,
         setjoin_authz::principals::TxFactory::new(common::patient_exec(db.app_dsn(), 4)?),
-        Some(common::patient_worker(db.worker_dsn(), 4)?),
+        setjoin_gateway::jmap::sync_store(Some(common::patient_worker(db.worker_dsn(), 4)?)),
     )
     .ok_or("rule test sync hub failed")?;
     let drain = NotifyIntentDrain::new(common::patient_worker(db.worker_dsn(), 4)?);
@@ -1506,13 +1506,13 @@ async fn two_replica_ha_fanout_over_pg_listen() -> Result<(), BoxError> {
     let hub_a = SyncWakeupHub::from_direct_dsn(
         &db.direct,
         setjoin_authz::principals::TxFactory::new(common::patient_exec(app_dsn, 4)?),
-        Some(common::patient_worker(&db.dsn, 4)?),
+        setjoin_gateway::jmap::sync_store(Some(common::patient_worker(&db.dsn, 4)?)),
     )
     .ok_or("hub_a failed")?;
     let hub_b = SyncWakeupHub::from_direct_dsn(
         &db.direct,
         setjoin_authz::principals::TxFactory::new(common::patient_exec(app_dsn, 4)?),
-        Some(common::patient_worker(&db.dsn, 4)?),
+        setjoin_gateway::jmap::sync_store(Some(common::patient_worker(&db.dsn, 4)?)),
     )
     .ok_or("hub_b failed")?;
     assert!(hub_a.wait_ready(Duration::from_secs(5)).await);

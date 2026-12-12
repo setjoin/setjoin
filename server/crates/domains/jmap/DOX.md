@@ -1,6 +1,58 @@
 # setjoin-jmap — DOX (#214)
 
-Parent: [server/AGENTS.md](../../../AGENTS.md). Moved verbatim from the parent (#385).
+The [server contract](../../../AGENTS.md) applies.
+
+## HTTP, push and synchronization (#685)
+
+[HTTP](src/http/mod.rs) owns command classification, argument decoding,
+ordered batch execution, created IDs, result references and wire errors.
+Both HTTP and WebSocket calls use the same executor and a maximum of 32
+calls. Both check each call's 2 MB limit and declared capability in request
+order before any method can commit. A violation rejects the entire request.
+Method errors, including invalid result references and unknown methods, stay
+in the ordered response and preserve earlier successful changes.
+
+Request identity comes from verified admission. The domain compares
+an account ID with the admitted mailbox or resolves a delegated grant.
+`JmapScope` carries actor, mailbox and generation for operation envelopes.
+Queries still need a matching principal or capability.
+
+The [injected services](src/ports.rs) connect the host's front door, object
+store, search facade and Calendar egress to the handlers. The host translates
+an existing PolicyGate admission, applies the session denylist and binds
+the dedicated worker credential to domain-selected statements. Only the
+domain can construct a bound statement. It controls submission prelocks,
+receipt recording, commit classification and rollback. The host keeps
+database pools and private credential material out of the domain API.
+Calendar builds invitations, checks the verified sender before storage,
+retries storage and enqueues using the request credential. JMAP checks
+the method and bounds egress to 100 messages per call.
+
+The [sync hub](src/sync_hub.rs) shares the host LISTEN dispatcher with
+WebSocket and EventSource. Keep the same connection registry, connection
+limit, policy gate, and explicit or lazily initialized sync hub for both
+transports. The closed `SyncRead` operations distinguish user-scoped guest
+and membership reads from cross-tenant invalidation and revocation reads.
+Recheck current access before detaching a scope. A surviving calendar
+grant limits the mailbox data types. Pending Agent Access requests wake
+only the primary mailbox owner. Saturating the priority control queue
+forces a restart. Ordinary wakeups coalesce separately.
+
+The table ownership manifest records read-only use of chat channel
+membership for guest presence, sender and recipient S/MIME certificates,
+and the revocation registries. Private key reads always filter by the
+verified actor. Directory lookups by recipient email return public
+certificates. The S/MIME operation binds the mailbox and actor to the
+credentialed read. The [HTTP wire](../../http-wire/DOX.md) artifact producer
+shares bounded download framing with compliance exports.
+
+Run the `setjoin-jmap` lane and the host's JMAP, sync wakeup, WebSocket
+and EventSource suites. Keep the family database tests in the database
+and coverage wrappers under `http::family::seam`. Use the conformance
+harness for disposable fixtures. The [domain tests](tests/domain_seams.rs)
+cover scope narrowing, batch correlation and actor-bound blob projection.
+
+## Mail command contracts
 
 Rust mail commands on
 `setjoin-pg`. `set_message_seen` (`SetMessageSeen`, sheet `MARK_SEEN`):
@@ -23,12 +75,11 @@ push). Contract: `src/email_list.rs`.
 `email_changes` (#315, JMAP1): `Email/changes` as one static
 `SELECT jmap_email_changes($1,$2,$3)::text` in a `READ ONLY` scoped read; the
 reducer owns the journal collapse and cap. SQLSTATE `BZ011`/`BZ006` map to
-`ChangesError`, anything else is `Other` (the gateway forwards to Go).
+`ChangesError`, anything else is `Other`.
 Writes nothing. Contract: `src/email_changes.rs`.
 
 `email_get` (#315, #328): `jmap_email_get` plus the `email_get` audit row (details
-NULL as Go) in one statement through `TxFactory::run_mailbox_audited_read_contract` (no receipt row: a read that is
-not served forwards to Go). Gateway handles `smime-encrypted` decrypt-on-read
+NULL as Go) in one statement through `TxFactory::run_mailbox_audited_read_contract` without a receipt row. `src/http/smime_decrypt.rs` handles `smime-encrypted` decrypt-on-read
 and `email_decrypt_read` auditing post-read. Contract: `src/email_get.rs`.
 
 `email_query`/`email_set`/`failure` (#315, #356 Wave 2a): `Email/query` passes filter/sort JSON to
@@ -53,19 +104,19 @@ online map. Shutdown permanently closes registration; late upgrades invoke their
 `GET /chat/presence` (#318's scope amendment) is a user-domain projection:
 members retain Go's coarse directory-wide read; guests see only channel
 co-members, with outsiders and nonexistent IDs uniformly false. Guest membership
-reads use `read_user_scoped`, including for mailbox-less accounts. Raw trimmed
+reads use `TxFactory::run_user_read_contract`, including for mailbox-less accounts. Raw trimmed
 numeric response keys are preserved. Bad query-escape/semicolon pairs are
 discarded as Go's URL.Query does; invalid decoded IDs produce the shared problem.
 
 F18 slices (#315-#319, `JMAP_SLICES` in `scripts/check-gofree-route-inventory.py`):
 `email-methods`, `mailbox-thread-other`, `submission`, `websocket-push`,
 `sse-event-source`. `POST /jmap` is owned by `email-methods`; the method
-families on it are served per command and unclaimed shapes forward to Go.
+families on it are served per command. Unknown methods get a correlated error.
 
 JMAP1 admission (#315, 2026-11-04): `feature.rust_mark_read` and
 `feature.rust_inbox_list` are retired pilot switches. Their OFF/ON values do
-not change native Email/set or Email/query service. The gateway authorizes
-once through `authorize_request`, retaining security gates and bounded reads.
+not change native Email/set or Email/query service. The host admits once
+through the shared policy gate, retaining security gates and bounded reads.
 `tests/jmap_db.rs` compares both flag values against frozen-Go reply templates
 and verifies native encrypted `Email/get` (`no_key` when keys absent).
 The gateway's coarse budget likewise uses `EdgeLimit::for_front_door` and
@@ -73,11 +124,10 @@ Go's captured 429 bytes under every flag value; the legacy flag-reading
 constructor is removed. Recording explicitly uses a proxy-only route table
 ([harness](../../../tests/conformance/jmap/README.md)), independent of flags.
 Seen/List share the general adapters' native `accountNotFound` denial for an
-account without a delegate grant. Delegated accounts still require the
-unported delegated-method policy. The flag matrix checks both query adapters'
+account without a delegate grant. Delegated accounts require the method-specific grant. The flag matrix checks both query adapters'
 cross-account denials against frozen-Go bytes.
 
-JMAP4 (#318) WebSocket transport is ON in the gateway's `src/jmap/push.rs`.
+JMAP4 (#318) WebSocket transport lives in `src/http/push.rs`.
 `push_state::tokens` reads the six mailbox/satellite cursors in read-only scoped
 transactions; mailbox ownership is the verified actor/mailbox pair. Query
 failures retain Go's `unavailable` sentinel independently for each lookup.
@@ -87,13 +137,11 @@ One shared direct-DSN dispatcher has independent bounded state/revoke/raw rails;
 full rails drop new notifications as Go does. No LISTEN uses the request pool.
 The immutable live-socket oracle is [push/README.md](../../../tests/conformance/jmap/push/README.md).
 
-The WS batch envelope uses the qualified HTTP command executor with sealed
-push authorization; Go's push seam has no HTTP CSRF or lifecycle middleware.
-Core/echo, typed request errors and ordered result references are native.
-Methods/shapes not claimed by the merged command adapters, delegated invocation
-policy (#316) and continuity helpers (#316) forward as a whole WS application
-frame **before any Rust command runs**. The handoff uses Go's WS seam, not
-HTTP POST, and counts as an F18 Go proxy. The shared classifier includes the
+The WS batch envelope uses the qualified HTTP command executor with
+sealed push authorization. Session and app access are checked upon
+admission and periodically for the lifetime of each connection. The
+frame check precedes dispatch. Core/echo, typed request errors and ordered
+result references remain native. The shared classifier includes the
 Mailbox, Identity, Blob and submission adapters (which handle S/MIME and
 attachments natively via #328/#356). WebSocket responses accumulate createdIds across set methods. Never retry a partly
 executed batch. Qualified Email commands retain their existing reducer,
@@ -106,7 +154,7 @@ reducers in authenticated read-only scope. Malformed IDs remain notFound;
 empty `ids: []` returns an empty list (`None` means get-all), `properties`
 projects fields while retaining `id`, and owner `myRights.maySubmit` is `true`
 (#252, #261). Responses larger than 2 KiB use chunked HTTP/1.1 framing via
-`jmap::reply::response`.
+`http::reply::response`.
 
 `mailbox_set::set` calls `jmap_mailbox_set_batch` once through the foundation
 receipted executor (`jmap` / `mailbox.set`). The wrapper preserves Go's atomic
@@ -114,7 +162,7 @@ phase order and merge, using the existing effect-owning reducers. Go writes
 no mailbox audit; the Rust receipt is internal commit-recovery metadata.
 Unknown returns the operation ID, never success. Request accountId is only
 compared; database scope and actor always come from verified auth.
-Oracle: gateway `tests/jmap_other.rs`, shared case/record runner in
+Oracle: host `tests/jmap_other.rs`, shared case/record runner in
 `tests/jmap_email_oracle/`, frozen-Go goldens in `tests/conformance/jmap/`.
 
 Thread/get, Thread/changes and SearchSnippet/get (#316, #261) use the same scoped
@@ -127,10 +175,10 @@ message. Foreign thread/message IDs remain notFound.
 
 Core/echo reflects arbitrary JSON under the core capability (including null or
 a foreign accountId); it reads/writes no user data. Blob/get, copy and lookup
-use `blob::owned` on the explicit worker credential, with actor ownership in
+use `http::blob::OwnedBlobs` on the explicit worker credential, with actor ownership in
 the attachment join across owned mailboxes. Account strings are echoed, not
 used as authority. Blob/copy writes nothing in frozen Go. Empty errors omit
-detail through the common gateway `problem::jmap` encoder.
+detail through the shared `problem::jmap` encoder.
 
 `JmapServices` supplies that worker executor; the executable always installs
 it. Native replay scrapes HTTP metrics and requires both total and F18 Go
@@ -138,7 +186,7 @@ proxy counters to remain zero. The shared single-call argument adapter handles
 unique ASCII struct field names without case, preserving raw create/update
 JSON. Batch/result-reference execution and full envelope/client-id/argument
 grammar (including duplicate/non-ASCII struct-field keys) and deferred delegated method admission belong to #318's shared
-HTTP/WebSocket execution engine; these shapes forward whole before effects.
+HTTP/WebSocket execution engine.
 Identity methods use the submission capability and are ported here in #316;
 EmailSubmission stays with #317.
 
@@ -159,7 +207,7 @@ with measured bytes, authenticated actor, configured grace/quota and no new
 mailbox audit. Staging precedes accounting; canonical promotion follows commit.
 Download reads immutable metadata and actor/delegate attachment ownership on
 the explicit worker pool; invalid account selectors retain Go's own-blob path.
-The gateway supplies Go's untrusted-content headers, range framing and ETags.
+The download handler supplies the untrusted-content headers, range framing and ETags.
 
 Raw recovery and `Email/recoveryReceipt` (#356 Wave 2a): `recovery_receipt_contexts` commits
 server-global wall-clock/boot metadata via `continuity_recovery_receipt_context` under `jmap` / `recovery.raw`
@@ -173,7 +221,7 @@ process retains only its boot UUID for this endpoint.
 Attachment-transfer mint writes no database rows. The native-device lookup
 binds authenticated actor/fingerprint/platform; the authoritative policy reducer
 supplies the exact JSONB text whose SHA-256 is the generation. Blob scope is the
-same actor/delegate attachment join as download. `jmap::transfer::Signer` uses
+same actor/delegate attachment join as download. `http::transfer::Signer` uses
 ring HKDF-SHA256 and HMAC-SHA256, salt `mailserver-mail-attachment-token-v1`,
 master `MAIL_ATTACHMENT_TOKEN_SECRET` falling back to `JWT_SECRET`. It copies
 only Go's allowed parent identity/device/family fields, derives origin JTI/iat
@@ -224,12 +272,12 @@ credential for local recipient fan-out. Each mutation uses
 `TxFactory::run_mailbox_submit_contract_pipelined` (`jmap` / `submission.cancel|submission.set`), preserves
 reducer-owned state/journal/notify, and writes no extra mailbox audit row.
 Unknown commits return the operation ID for a scoped receipt lookup; they never
-report success or retry through Go. The gateway mirrors Go's top-level
-`createdIds` accumulation. The gateway's `smime_outbound` pass handles
+report success or retry. The executor accumulates top-level `createdIds`.
+The `smime_outbound` pass handles
 attachments, fail-closed `signSMIME`, and `encryptSMIME`, passing
 `p_processed_raw_ref` and `p_is_encrypted` into `jmap_email_submission_set`.
 The generic JMAP multi-call/reference and delegated-account policy remains
-the #318 boundary. HTTP/effect recordings: gateway `tests/jmap_submission.rs`,
+the #318 boundary. HTTP/effect recordings: host `tests/jmap_submission.rs`,
 shared runner `jmap_email_oracle`; full `scheduled_actions` rows join the
 mailbox row diff.
 
@@ -246,9 +294,9 @@ serializes per `Message-ID`, and rejects repeated recalls (`alreadyRecalled`)
 before inserting stubs. Unsubscribe (#310): returns `500` on failed writes,
 sets `Content-Type: application/json`, and writes `core`-tier audit rows.
 
-The REST adapter is `src/jmap/submission_actions.rs` in the gateway, mounted at
+The REST adapter is `src/http/submission_actions.rs`, mounted at
 `/api/messages/{id}/undo|recall`; inventory/golden paths retain Go's registration
-paths without `/api`. Problems use the gateway's shared Go-ordered encoder.
+paths without `/api`. Problems use the shared HTTP wire encoder.
 `submission_input.rs` mirrors the anonymous Go request structs (ordered folded
 keys, nulls and typed errors). Generic envelope/reference/delegate handling
 remains #318 and shared identity admission remains #331.
@@ -264,12 +312,12 @@ its acknowledgement: both replies stay Unknown, scoped lookup resolves the
 receipt, and effects are absent or equal one Go request. No rollback tests or
 new kill switches were added (owner decision 2026-11-04).
 
-Submission MIME & S/MIME (#328/#356 Wave 2b): gateway `smime_outbound.rs`
+Submission MIME & S/MIME (#328/#356 Wave 2b): `src/http/smime_outbound.rs`
 assembles `multipart/mixed` attachments, signs fail-closed (`signSMIME`), and
 encrypts (`encryptSMIME`) with `$actor`-scoped keys before `submission::create`
 writes `p_processed_raw_ref`/`p_is_encrypted`. Invalid/missing draft IDs pass
 to the reducer or fail closed on requested `signSMIME`.
-SSE (#319) is ON in gateway `src/jmap/sse.rs`, cloning the configured WebSocket
+SSE (#319) runs in `src/http/sse.rs`, cloning the configured WebSocket
 service's commands, hub, registry and client budget. The executable installs it
 beside WS and presence. Oracle: [SSE recordings](../../../tests/conformance/jmap/sse/README.md).
 
@@ -314,7 +362,7 @@ No SSE worker is outstanding.
 
 ## Mailbox-less discovery (#406)
 
-The gateway's JMAP HTTP adapter admits active guests through shared user proof.
+The JMAP HTTP adapter admits active guests through shared user proof.
 Its exact discovery branch returns Go's minimal guest capability object before
 constructing mailstore authority. Ordinary mail commands keep real primary
 mailboxes; guest route containment remains the front door's shared belt.
@@ -333,7 +381,7 @@ actor authority. Download/upload/raw-recovery HTTP oracles cover the shared gate
 Ownership is always `mb.user_id` of the verified token (R1-R3), on the worker credential
 because a message may sit in any of the user's mailboxes (Go's `ResolveOwnedMessage`).
 `set_focus` is one receipted statement (`jmap/message.focus`): the owner join, `received_at`
-and `m.mailbox_id` feed `set_message_focus` in the same statement; the gateway first resolves
+and `m.mailbox_id` feed `set_message_focus` in the same statement; the handler first resolves
 the owning mailbox only to pick the command scope. `record_unsubscribe` writes the
 `unsubscribe_newsletter` audit row and the `user_sender_list` block in ONE statement
 (`jmap/message.unsubscribe`); Go issues them as two best-effort statements. The id stays text

@@ -706,7 +706,7 @@ async fn verify_rust_journal_inner(
         }
     });
     let routes = RouteTable::proxy_all()
-        .with(JmapRoute(commands.clone()))
+        .with(JmapRoute::new(commands.clone()))
         .with(WebSocketRoute::new(commands, db.direct.clone()));
     let gateway = Gateway::new(
         Config {
@@ -886,9 +886,9 @@ async fn observe(
             }
         });
         let table = if mutation == Mutation::Status {
-            RouteTable::proxy_all().with(StatusMutant(JmapRoute(commands.clone())))
+            RouteTable::proxy_all().with(StatusMutant(JmapRoute::new(commands.clone())))
         } else {
-            RouteTable::proxy_all().with(JmapRoute(commands.clone()))
+            RouteTable::proxy_all().with(JmapRoute::new(commands.clone()))
         };
         table.with(WebSocketRoute::new(commands, db.direct.clone()))
     };

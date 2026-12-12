@@ -806,6 +806,11 @@
           "consumer": "guests",
           "mode": "read_only",
           "reason": "Guest detail and listing SQL queries project joined chat channel memberships."
+        },
+        {
+          "consumer": "jmap",
+          "mode": "read_only",
+          "reason": "JMAP presence limits the requested user IDs to members sharing a channel with the authenticated user."
         }
       ]
     },
@@ -3205,7 +3210,13 @@
       "security_class": "user_scoped",
       "rls_posture": "enforced",
       "rls_scope_column": "owner_user_id",
-      "read_contracts": []
+      "read_contracts": [
+        {
+          "consumer": "jmap",
+          "mode": "read_only",
+          "reason": "JMAP looks up recipient certificates saved by the authenticated sender."
+        }
+      ]
     },
     "reminders": {
       "owner": "calendar",
@@ -3481,7 +3492,13 @@
       "owner": "mail-security",
       "security_class": "org_global",
       "rls_posture": "not_applicable",
-      "read_contracts": []
+      "read_contracts": [
+        {
+          "consumer": "jmap",
+          "mode": "read_only",
+          "reason": "JMAP checks S/MIME certificate fingerprints against recorded revocations before encryption."
+        }
+      ]
     },
     "smime_journal_certs": {
       "owner": "compliance",
@@ -3493,7 +3510,13 @@
       "owner": "mail-security",
       "security_class": "org_global",
       "rls_posture": "not_applicable",
-      "read_contracts": []
+      "read_contracts": [
+        {
+          "consumer": "jmap",
+          "mode": "read_only",
+          "reason": "JMAP rejects blocked S/MIME certificate fingerprints before encryption."
+        }
+      ]
     },
     "smime_trust_anchors": {
       "owner": "mail-security",
@@ -3931,7 +3954,13 @@
       "security_class": "user_scoped",
       "rls_posture": "enforced",
       "rls_scope_column": "user_id",
-      "read_contracts": []
+      "read_contracts": [
+        {
+          "consumer": "jmap",
+          "mode": "read_only",
+          "reason": "JMAP reads the authenticated user's signing and decryption keys and looks up public certificates by recipient email."
+        }
+      ]
     },
     "user_spam_model": {
       "owner": "mail-security",
