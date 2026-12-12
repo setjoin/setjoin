@@ -18493,6 +18493,7 @@ components:
           type: string
         keepOriginal:
           type: boolean
+      additionalProperties: false
       x-setjoin-strict: true
     Rules.ForwardingEdit:
       type: object
@@ -18511,6 +18512,7 @@ components:
             $ref: '#/components/schemas/Rules.RuleAction'
           x-setjoin-opaque-items: true
       description: Lossless update to an already-bound incoming forwarding rule in the authenticated administrator's primary mailbox.
+      additionalProperties: false
       x-setjoin-strict: true
     Rules.InstantiatedRuleResponse:
       type: object
@@ -18580,6 +18582,7 @@ components:
           additionalProperties:
             type: string
       description: A rule-engine action executed when conditions match.
+      additionalProperties: false
       x-setjoin-strict: true
     Rules.RuleConditionGroup:
       type: object
@@ -18610,6 +18613,7 @@ components:
           $ref: '#/components/schemas/Rules.RuleConditionValue'
       unevaluatedProperties:
         not: {}
+      additionalProperties: false
       x-setjoin-strict: true
     Rules.RuleConditionNode:
       anyOf:

@@ -1,8 +1,5 @@
 """V318 upgrade rehearsal against an explicitly assigned disposable database."""
 
-if not __debug__:
-    raise RuntimeError("v321_upgrade.py must not run with Python optimization (-O / PYTHONOPTIMIZE)")
-
 import argparse
 import json
 import os
@@ -35,13 +32,20 @@ LEGACY_USER_COLUMN = (
 )
 
 
+def require(condition, detail=None):
+    """Fail loudly even under python -O / PYTHONOPTIMIZE."""
+    if not condition:
+        raise AssertionError("check failed" if detail is None else repr(detail))
+
+
 def check_result(result, failure=None):
     if failure:
-        assert result.returncode != 0 and failure in result.stderr, (
-            failure, result.returncode, result.stdout, result.stderr
+        require(
+            result.returncode != 0 and failure in result.stderr,
+            (failure, result.returncode, result.stdout, result.stderr),
         )
     else:
-        assert result.returncode == 0, (result.stdout, result.stderr)
+        require(result.returncode == 0, (result.stdout, result.stderr))
     return result.stdout.strip()
 
 
@@ -55,14 +59,12 @@ def assert_source_parity():
             start = source.index(b"CREATE OR REPLACE FUNCTION " + name + b"(")
             end = source.index(b"\n$$;\n", start) + len(b"\n$$;\n")
             source = source[start:end]
-        assert migration[match.end():].startswith(source), path.decode()
-    assert len(re.findall(rb"^-- Source: ", migration, re.M)) == 16
+        require(migration[match.end():].startswith(source), path.decode())
+    require(len(re.findall(rb"^-- Source: ", migration, re.M)) == 16)
 
 
 class Rehearsal:
     def __init__(self, binary, database, superuser_dsn=None):
-        if not __debug__:
-            raise RuntimeError("v321_upgrade.py requires assertions enabled (do not pass -O)")
         self.binary = binary.resolve()
         self.database = database
         self.superuser_dsn = superuser_dsn
@@ -71,17 +73,21 @@ class Rehearsal:
             APP: os.environ["DB_APP_DSN"],
             WORKER: os.environ["DB_WORKER_DSN"],
         }
-        assert database.startswith("gofree_") or database.endswith("_test"), database
+        require(database.startswith("gofree_") or database.endswith("_test"), database)
         for role, dsn in self.dsns.items():
             name = urllib.parse.unquote(urllib.parse.urlparse(dsn).path.lstrip("/"))
-            assert name == database, f"{role} must target the assigned disposable database"
-            assert self.sql("SELECT current_database()", role=role) == database
+            require(name == database, f"{role} must target the assigned disposable database")
+            require(self.sql("SELECT current_database()", role=role) == database)
             bypass = "t" if role == WORKER else "f"
-            assert self.sql(
-                "SELECT session_user, current_user, rolsuper, rolbypassrls "
-                "FROM pg_roles WHERE rolname=current_user", role=role
-            ) == f"{role}|{role}|f|{bypass}"
-        assert self.sql("SELECT pg_has_role(current_user,'setjoin_worker','USAGE')") == "t"
+            require(
+                self.sql(
+                    "SELECT session_user, current_user, rolsuper, rolbypassrls "
+                    "FROM pg_roles WHERE rolname=current_user",
+                    role=role,
+                )
+                == f"{role}|{role}|f|{bypass}"
+            )
+        require(self.sql("SELECT pg_has_role(current_user,'setjoin_worker','USAGE')") == "t")
 
     def psql(self, *args, role=OWNER, failure=None):
         result = subprocess.run(
@@ -129,7 +135,7 @@ class Rehearsal:
 
     def v319_failures(self, ledger, actor):
         signatures = self.drive_signatures()
-        assert signatures.count("CREATE OR REPLACE FUNCTION") == 7, signatures
+        require(signatures.count("CREATE OR REPLACE FUNCTION") == 7, signatures)
 
         space = int(self.sql(
             "INSERT INTO public.drive_spaces(name, owner_user_id, acl_mode) "
@@ -137,11 +143,14 @@ class Rehearsal:
         ))
         try:
             self.apply("drive_spaces_v319_no_shadow_mode_chk")
-            assert self.ledger() == ledger
-            assert self.drive_signatures() == signatures
-            assert self.sql(
-                f"SELECT acl_mode FROM public.drive_spaces WHERE id={space}", role=WORKER
-            ) == "shadow"
+            require(self.ledger() == ledger)
+            require(self.drive_signatures() == signatures)
+            require(
+                self.sql(
+                    f"SELECT acl_mode FROM public.drive_spaces WHERE id={space}", role=WORKER
+                )
+                == "shadow"
+            )
         finally:
             self.sql(f"DELETE FROM public.drive_spaces WHERE id={space}", role=WORKER)
 
@@ -151,14 +160,14 @@ class Rehearsal:
         )
         try:
             self.apply("SQLSTATE 2BP01")
-            assert self.ledger() == ledger
-            assert self.drive_signatures() == signatures
-            assert self.sql("SELECT to_regclass('public.v319_retired_dependency') IS NOT NULL") == "t"
+            require(self.ledger() == ledger)
+            require(self.drive_signatures() == signatures)
+            require(self.sql("SELECT to_regclass('public.v319_retired_dependency') IS NOT NULL") == "t")
         finally:
             self.sql("DROP VIEW public.v319_retired_dependency")
 
     def v319_tampered_replay(self):
-        assert "CREATE OR REPLACE FUNCTION" not in self.drive_signatures()
+        require("CREATE OR REPLACE FUNCTION" not in self.drive_signatures())
         before = self.ledger()
         self.sql(
             "CREATE FUNCTION public.drive_acl_cutover(bigint,bigint,bigint) "
@@ -166,10 +175,13 @@ class Rehearsal:
         )
         try:
             self.replay(319, "V319 is recorded but a retired Drive ACL shadow reducer still exists")
-            assert self.ledger() == before
-            assert self.sql(
-                "SELECT to_regprocedure('public.drive_acl_cutover(bigint,bigint,bigint)') IS NOT NULL"
-            ) == "t"
+            require(self.ledger() == before)
+            require(
+                self.sql(
+                    "SELECT to_regprocedure('public.drive_acl_cutover(bigint,bigint,bigint)') IS NOT NULL"
+                )
+                == "t"
+            )
         finally:
             self.sql("DROP FUNCTION public.drive_acl_cutover(bigint,bigint,bigint)")
 
@@ -193,15 +205,18 @@ class Rehearsal:
             try:
                 self.apply(constraint)
                 ledger = self.ledger()
-                assert [line.split("|")[0] for line in ledger] == ["318", "319"], ledger
-                assert self.sql(LEGACY_USER_COLUMN) == "t"
-                assert json.loads(self.sql(original_query, role=WORKER)) == original
-                assert self.sql(template_query, role=WORKER) == templates_before
-                assert self.sql(
-                    "SELECT count(*) FROM pg_constraint "
-                    "WHERE conname IN ('rules_scope_shape_chk','rules_transport_no_legacy_user_chk',"
-                    "'rules_v320_mailbox_user_fkey','mailboxes_v320_id_user_uniq')"
-                ) == "0"
+                require([line.split("|")[0] for line in ledger] == ["318", "319"], ledger)
+                require(self.sql(LEGACY_USER_COLUMN) == "t")
+                require(json.loads(self.sql(original_query, role=WORKER)) == original)
+                require(self.sql(template_query, role=WORKER) == templates_before)
+                require(
+                    self.sql(
+                        "SELECT count(*) FROM pg_constraint "
+                        "WHERE conname IN ('rules_scope_shape_chk','rules_transport_no_legacy_user_chk',"
+                        "'rules_v320_mailbox_user_fkey','mailboxes_v320_id_user_uniq')"
+                    )
+                    == "0"
+                )
             finally:
                 self.sql(f"DELETE FROM public.rules WHERE id={rule}", role=WORKER)
 
@@ -210,8 +225,8 @@ class Rehearsal:
         self.sql("ALTER TABLE public.rules ADD COLUMN user_id bigint")
         try:
             self.replay(320, "V320 is recorded but the retired rules user column still exists")
-            assert self.sql(LEGACY_USER_COLUMN) == "t"
-            assert self.ledger() == ledger
+            require(self.sql(LEGACY_USER_COLUMN) == "t")
+            require(self.ledger() == ledger)
         finally:
             self.sql("ALTER TABLE public.rules DROP COLUMN user_id")
 
@@ -219,11 +234,11 @@ class Rehearsal:
             "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
             "WHERE conrelid='public.rules'::regclass AND conname='rules_scope_shape_chk'"
         )
-        assert definition.startswith("CHECK "), definition
+        require(definition.startswith("CHECK "), definition)
         self.sql("ALTER TABLE public.rules DROP CONSTRAINT rules_scope_shape_chk")
         try:
             self.replay(320, "V320 is recorded but the validated rules scope constraint is missing or incorrect")
-            assert self.ledger() == ledger
+            require(self.ledger() == ledger)
         finally:
             self.sql(f"ALTER TABLE public.rules ADD CONSTRAINT rules_scope_shape_chk {definition}")
 
@@ -248,24 +263,34 @@ class Rehearsal:
             role=WORKER,
         )
         work, generation, sweep = claimed.split("|")
-        assert sweep == handle
-        assert self.sql(
-            f"SELECT public.rules_retro_execute_chunk({int(work)},{int(generation)},'v321-upgrade')->>'status'",
-            role=WORKER,
-        ) == "done"
-        assert self.sql(
-            f"SELECT is_flagged FROM public.messages WHERE mailbox_id={mailbox} AND id={message}",
-            role=WORKER,
-        ) == "t"
+        require(sweep == handle)
+        require(
+            self.sql(
+                f"SELECT public.rules_retro_execute_chunk({int(work)},{int(generation)},'v321-upgrade')->>'status'",
+                role=WORKER,
+            )
+            == "done"
+        )
+        require(
+            self.sql(
+                f"SELECT is_flagged FROM public.messages WHERE mailbox_id={mailbox} AND id={message}",
+                role=WORKER,
+            )
+            == "t"
+        )
 
     def run(self):
         ledger = self.ledger()
-        assert len(ledger) == 1 and ledger[0].startswith("318|"), ledger
-        assert self.sql("SELECT has_schema_privilege('setjoin_worker','public','CREATE')") == "f"
-        assert self.sql(
-            "SELECT to_regprocedure('public.rule_personal_create"
-            "(bigint,bigint,text,boolean,integer,text,jsonb,jsonb,boolean)') IS NULL"
-        ) == "t", "fixture must be provisioned at V318 with its original reducers"
+        require(len(ledger) == 1 and ledger[0].startswith("318|"), ledger)
+        require(self.sql("SELECT has_schema_privilege('setjoin_worker','public','CREATE')") == "f")
+        require(
+            self.sql(
+                "SELECT to_regprocedure('public.rule_personal_create"
+                "(bigint,bigint,text,boolean,integer,text,jsonb,jsonb,boolean)') IS NULL"
+            )
+            == "t",
+            "fixture must be provisioned at V318 with its original reducers",
+        )
         mailbox, actor = self.account("v321-owner")
         _, other_actor = self.account("v321-other")
         self.v319_failures(ledger, actor)
@@ -273,28 +298,34 @@ class Rehearsal:
         if self.superuser_dsn:
             self.v320_worker_drift(mailbox, other_actor)
         upgrade_out = self.apply()
-        assert "database schema is now at version 321" in upgrade_out, upgrade_out
+        require("database schema is now at version 321" in upgrade_out, upgrade_out)
         applied = self.ledger()
-        assert [line.split("|")[0] for line in applied] == ["318", "319", "320", "321"]
-        assert self.sql(LEGACY_USER_COLUMN) == "f"
-        assert self.sql(
-            "SELECT conditions->>'operator' FROM public.rule_templates WHERE is_system AND name='Smart Mute'",
-            role=WORKER,
-        ) == "AND"
-        assert self.sql(
-            "SELECT pg_get_userbyid(proowner), prosecdef FROM pg_proc WHERE oid="
-            "'public.rules_apply_retroactive(bigint,bigint,text)'::regprocedure"
-        ) == "setjoin_worker|t"
-        assert self.sql("SELECT has_schema_privilege('setjoin_worker','public','CREATE')") == "f"
+        require([line.split("|")[0] for line in applied] == ["318", "319", "320", "321"])
+        require(self.sql(LEGACY_USER_COLUMN) == "f")
+        require(
+            self.sql(
+                "SELECT conditions->>'operator' FROM public.rule_templates WHERE is_system AND name='Smart Mute'",
+                role=WORKER,
+            )
+            == "AND"
+        )
+        require(
+            self.sql(
+                "SELECT pg_get_userbyid(proowner), prosecdef FROM pg_proc WHERE oid="
+                "'public.rules_apply_retroactive(bigint,bigint,text)'::regprocedure"
+            )
+            == "setjoin_worker|t"
+        )
+        require(self.sql("SELECT has_schema_privilege('setjoin_worker','public','CREATE')") == "f")
         self.execute_first_chunk(mailbox, actor)
         self.v319_tampered_replay()
         self.v320_tampered_replay()
         for version in (319, 320, 321):
             self.replay(version)
         replay_out = self.apply()
-        assert replay_out == "database schema is up to date (version 321)", replay_out
-        assert self.ledger() == applied
-        assert self.sql("SELECT has_schema_privilege('setjoin_worker','public','CREATE')") == "f"
+        require(replay_out == "database schema is up to date (version 321)", replay_out)
+        require(self.ledger() == applied)
+        require(self.sql("SELECT has_schema_privilege('setjoin_worker','public','CREATE')") == "f")
         print("PASS V318 owner upgrade, V319/V320 rollback and replay, and V321 chunk execution")
 
     def v320_worker_drift(self, mailbox, other_actor):
@@ -336,8 +367,8 @@ class Rehearsal:
             ))
             revoked = True
             self.apply("V320 preflight refused: row security is still active")
-            assert [line.split("|")[0] for line in self.ledger()] == ["318", "319"]
-            assert self.sql(LEGACY_USER_COLUMN) == "t"
+            require([line.split("|")[0] for line in self.ledger()] == ["318", "319"])
+            require(self.sql(LEGACY_USER_COLUMN) == "t")
         finally:
             if revoked:
                 check_result(subprocess.run(
@@ -345,7 +376,7 @@ class Rehearsal:
                      "-c", "ALTER ROLE setjoin_worker BYPASSRLS"],
                     capture_output=True, text=True, timeout=30,
                 ))
-            assert json.loads(self.sql(original_query, role=WORKER)) == original
+            require(json.loads(self.sql(original_query, role=WORKER)) == original)
             self.sql(f"DELETE FROM public.rules WHERE id={rule}", role=WORKER)
 
 

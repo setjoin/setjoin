@@ -74,7 +74,7 @@ INSERT INTO mailboxes (id, user_id, domain_id, email, display_name, is_primary)
 VALUES (961002, 6102, 96100, 'wp3b@wp3-audit.test', 'WP3B', TRUE)
   ON CONFLICT (id) DO NOTHING;
 SELECT ok(rule_config_create(6102, 961002, 'wp3-rule', TRUE, 5, 'server',
-         FALSE, '{"all":[{"subject":"x"}]}'::jsonb, '[{"addTo":"y"}]'::jsonb, FALSE) > 0,
+         FALSE, '[{"field":"subject","op":"contains","value":"x"}]'::jsonb, '[{"type":"mark_read"}]'::jsonb, FALSE) > 0,
   'rule create returns an id');
 SELECT is((SELECT count(*) FROM admin_audit_log WHERE action='rule_config_create'),
   1::bigint, 'rule create audited');

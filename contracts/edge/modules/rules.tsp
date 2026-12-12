@@ -52,6 +52,7 @@ union RuleConditionOperator {
 }
 
 @extension("x-setjoin-strict", true)
+@extension("additionalProperties", false)
 model RuleConditionLeaf {
   ...Record<never>;
   field: string;
@@ -80,6 +81,7 @@ union RuleConditionProgram {
 
 @doc("A rule-engine action executed when conditions match.")
 @extension("x-setjoin-strict", true)
+@extension("additionalProperties", false)
 model RuleAction {
   type: string;
   params?: Record<string>;
@@ -265,6 +267,7 @@ interface RulesOperations {
 
 @doc("Lossless update to an already-bound incoming forwarding rule in the authenticated administrator's primary mailbox.")
 @extension("x-setjoin-strict", true)
+@extension("additionalProperties", false)
 model ForwardingEdit {
   address: string;
   keepOriginal: boolean;
@@ -293,6 +296,7 @@ model AdminRuleUpdateInput {
 }
 
 @extension("x-setjoin-strict", true)
+@extension("additionalProperties", false)
 model ForwardingCreate {
   address: string;
   keepOriginal?: boolean;
