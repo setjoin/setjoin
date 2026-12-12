@@ -44737,7 +44737,7 @@
         "server/bins/gateway/src/calendar.rs",
         "server/crates/domains/calendar/src/http/calendar.rs",
         "server/crates/domains/calendar/src/lib.rs",
-        "server/bins/gateway/src/ssrf.rs"
+        "server/crates/authz/src/ssrf.rs"
       ],
       "cases": [
         {

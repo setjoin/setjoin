@@ -142,7 +142,10 @@ F06 spam trainer whole-model and seed/tick recordings (#451): [spam-trainer](spa
 F08 recovery administration, signed airgap files and SSH deployment (#455):
 [Platform qualification contract](../../crates/domains/platform/DOX.md#recovery-administration-455).
 `platform/goldens` holds immutable HTTP/effect/SSH observations; `platform/security`
-holds the reviewed #512 device-scope expectations, and `platform/ssh` holds the RSA test-key pair. The individually selectable floor target is `platform_qualification`.
+holds the reviewed #512 device-scope expectations, and `platform/ssh` holds the RSA test-key pair. The `platform_qualification::`
+and `platform_recovery_admin::` groups in `--test suite_serial_platform`
+share recovery acceptance checks for both message snapshots, including the
+new reply and submission columns.
 F08 storage HTTP and seed-plus-one-run oracle (#459): [storage contract](../../crates/domains/platform/storage.DOX.md).
 
 F21 mailserver-only self-service HTTP/effect recordings (#494): [oracle contract](identity-self-service/README.md).
