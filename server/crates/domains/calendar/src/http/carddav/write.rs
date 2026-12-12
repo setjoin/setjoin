@@ -8,7 +8,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_http_wire::go_utf8;
-use setjoin_http_wire::problem::Problem;
 use setjoin_pg::CommandOutcome;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -132,12 +131,11 @@ pub(super) async fn handle(
         .map(|vc| json!({key.clone():payload(vc,book)}).to_string())
         .unwrap_or_default();
     let Some(operation) = random_operation() else {
-        return reply(
+        return setjoin_http_wire::response::bare_problem(
             503,
-            Problem::new(503, "service unavailable").body(),
-            Some("application/problem+json"),
+            "service unavailable",
             c.scheme,
-            id,
+            &id,
         );
     };
     let raw = match carddav::publish(tx, user, book, contact, &payload, kind, operation).await {

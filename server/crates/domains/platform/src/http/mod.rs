@@ -4,6 +4,7 @@ pub mod airgap;
 pub mod deploy;
 pub mod input;
 pub mod jobs;
+pub mod office_response;
 pub mod recovery_admin;
 pub mod terms;
 pub mod updates;
@@ -338,14 +339,12 @@ async fn run_import(
                     setjoin_contracts::go_quote::quote(key.as_bytes())
                 ))
             ));
-            let mut response = setjoin_http_wire::response::json_response(
+            return Import::Refused(setjoin_http_wire::response::json_response(
                 body,
                 hyper::StatusCode::FORBIDDEN,
                 c.scheme,
                 id,
-            );
-            *response.status_mut() = hyper::StatusCode::FORBIDDEN;
-            return Import::Refused(response);
+            ));
         }
         let Some(raw_value) = object.get("value") else {
             eprintln!("setjoin-gateway: config import skipped key={key:?} reason=missing_value");
@@ -453,7 +452,9 @@ impl Call<'_> {
         )
         .await
         {
-            CommandOutcome::Committed(true) => self.empty(204),
+            CommandOutcome::Committed(true) => {
+                setjoin_http_wire::response::no_content(self.c.scheme, self.id)
+            }
             CommandOutcome::Committed(false) => {
                 let _ = crate::console_denied(
                     self.factory,
@@ -488,11 +489,6 @@ impl Call<'_> {
             self.c.scheme,
             self.id,
         )
-    }
-    fn empty(&self, status: u16) -> Response<Body> {
-        let mut response = self.json(String::new(), status);
-        response.headers_mut().remove("content-type");
-        response
     }
     fn error(&self, status: u16, detail: &str) -> Response<Body> {
         bare(status, detail, self.c.scheme, self.id)
@@ -701,7 +697,9 @@ async fn serve_b(
                 }
             };
             match outcome {
-                CommandOutcome::Committed(None) => call.empty(204),
+                CommandOutcome::Committed(None) => {
+                    setjoin_http_wire::response::no_content(call.c.scheme, call.id)
+                }
                 CommandOutcome::Committed(Some(result)) => {
                     call.json(crate::done(config::compact(&result)), 200)
                 }
@@ -781,7 +779,9 @@ async fn serve_b(
             )
             .await
             {
-                CommandOutcome::Committed(()) => call.empty(204),
+                CommandOutcome::Committed(()) => {
+                    setjoin_http_wire::response::no_content(call.c.scheme, call.id)
+                }
                 CommandOutcome::RolledBack(_) => call.error(500, "database error"),
                 CommandOutcome::Unknown { operation } => call.unknown(operation),
             }
@@ -806,7 +806,11 @@ async fn serve_b(
                 )
                 .await
             {
-                Ok(CommandOutcome::Committed(())) => call.empty(202),
+                Ok(CommandOutcome::Committed(())) => setjoin_http_wire::response::empty_response(
+                    hyper::StatusCode::ACCEPTED,
+                    call.c.scheme,
+                    call.id,
+                ),
                 Ok(CommandOutcome::RolledBack(_)) | Err(()) => {
                     call.error(500, "failed to send test email")
                 }
@@ -859,7 +863,9 @@ async fn serve_b(
             match crate::auth_methods::update(factory, user, admin, &slug, &patch, call.operation)
                 .await
             {
-                CommandOutcome::Committed(true) => call.empty(204),
+                CommandOutcome::Committed(true) => {
+                    setjoin_http_wire::response::no_content(call.c.scheme, call.id)
+                }
                 CommandOutcome::Committed(false) => call.error(404, "auth method not found"),
                 CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(e))
                     if e.sqlstate.as_deref() == Some("22P02") =>
@@ -1038,9 +1044,7 @@ pub async fn handle_authorized(
             .await
             {
                 CommandOutcome::Committed(()) => {
-                    let mut response = reply(String::new(), 204);
-                    response.headers_mut().remove("content-type");
-                    response
+                    setjoin_http_wire::response::no_content(c.scheme, id)
                 }
                 CommandOutcome::RolledBack(_) => bare(500, "database error", c.scheme, id),
                 CommandOutcome::Unknown { operation } => {

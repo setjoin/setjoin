@@ -42,16 +42,6 @@ pub async fn handle(
     let domain_scope = admin.enforced_domain_scope().unwrap_or(0);
     let head = r.method() == hyper::Method::HEAD;
     let reply = |body: String, status: u16| chunked_json_response(body, status, head, c.scheme, id);
-    let empty = |status: u16| {
-        let mut response = setjoin_http_wire::response::json_response(
-            String::new(),
-            hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR),
-            c.scheme,
-            id,
-        );
-        response.headers_mut().remove("content-type");
-        response
-    };
     match what {
         Action::DlpGet => match db::patterns_get(factory, admin).await {
             Ok(body) => reply(body, 200),
@@ -81,7 +71,9 @@ pub async fn handle(
                 })
                 .collect();
             match db::patterns_put(factory, user, &patterns, operation).await {
-                Ok(()) => empty(200),
+                Ok(()) => {
+                    setjoin_http_wire::response::empty_response(hyper::StatusCode::OK, c.scheme, id)
+                }
                 Err(db::ReplaceError::Clear) => bare(500, "failed to clear patterns", c.scheme, id),
                 Err(db::ReplaceError::Save) => bare(500, "failed to save patterns", c.scheme, id),
                 Err(db::ReplaceError::Unknown(operation)) => unknown_outcome(
@@ -109,7 +101,9 @@ pub async fn handle(
             };
             let (keys, values) = db::antiphish_put_args(&body);
             match worker.antiphish_put(&keys, &values, operation).await {
-                CommandOutcome::Committed(()) => empty(204),
+                CommandOutcome::Committed(()) => {
+                    setjoin_http_wire::response::no_content(c.scheme, id)
+                }
                 CommandOutcome::RolledBack(_) => bare(500, "database error", c.scheme, id),
                 CommandOutcome::Unknown { operation } => {
                     unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)

@@ -366,11 +366,7 @@ pub async fn handle_authorized(
                 )
                 .await
             {
-                Ok(CommandOutcome::Committed(_)) => {
-                    let mut response = reply(String::new(), 204);
-                    response.headers_mut().remove("content-type");
-                    response
-                }
+                Ok(CommandOutcome::Committed(_)) => setjoin_http_wire::response::no_content(c.scheme, id),
                 Ok(CommandOutcome::RolledBack(_)) | Err(()) => bare(500, "database error", c.scheme, id),
                 Ok(CommandOutcome::Unknown { operation }) => unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id),
             }

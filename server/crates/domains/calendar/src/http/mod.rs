@@ -19,6 +19,22 @@ pub use setjoin_http_wire::response::{Body, BoxError, BoxFuture, RequestContext}
 
 pub(crate) use setjoin_http_wire::response::random_operation;
 
+/// Derive the request ID and require fresh randomness for a Calendar or Contacts command.
+pub fn request_operation(
+    headers: &hyper::HeaderMap,
+    operation: Option<[u8; 16]>,
+    c: &RequestContext<'_>,
+) -> Result<([u8; 16], String), Box<Response<Body>>> {
+    let id = setjoin_http_wire::response::request_id(
+        headers.get("x-request-id"),
+        operation.unwrap_or_default(),
+    );
+    match operation {
+        Some(operation) => Ok((operation, id)),
+        None => Err(Box::new(bare(503, "service unavailable", c.scheme, &id))),
+    }
+}
+
 pub(crate) fn problem_reply(
     status: u16,
     detail: &str,

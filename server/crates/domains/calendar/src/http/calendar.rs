@@ -14,7 +14,7 @@ use setjoin_http_wire::input::time::timestamp;
 use setjoin_http_wire::input::{fold, go_json_bytes};
 use setjoin_http_wire::problem::Problem;
 use setjoin_http_wire::query::{segment, segment_path, unescape_percent};
-use setjoin_http_wire::response::{plain_line, request_id};
+use setjoin_http_wire::response::plain_line;
 use setjoin_http_wire::{go_string, go_utf8};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 use std::collections::BTreeMap;
@@ -338,11 +338,10 @@ pub async fn handle(
     mut r: Request<Body>,
     c: RequestContext<'_>,
 ) -> Response<Body> {
-    let Some(operation) = random_operation() else {
-        let id = request_id(r.headers().get("x-request-id"), [0; 16]);
-        return json_or_503(&c, id);
+    let (operation, id) = match super::request_operation(r.headers(), random_operation(), &c) {
+        Ok(value) => value,
+        Err(response) => return *response,
     };
-    let id = request_id(r.headers().get("x-request-id"), operation);
     let path = r.uri().path().to_owned();
     let out = Out {
         c: &c,
@@ -440,10 +439,7 @@ pub async fn handle(
             };
             match crate::unsubscribe(tx, &user, subscription, operation).await {
                 CommandOutcome::Committed(true) => {
-                    let mut response = out.ok(String::new());
-                    *response.status_mut() = hyper::StatusCode::NO_CONTENT;
-                    response.headers_mut().remove("content-type");
-                    response
+                    setjoin_http_wire::response::no_content(c.scheme, &out.id)
                 }
                 CommandOutcome::Committed(false) => out.bare(404, "subscription not found"),
                 CommandOutcome::RolledBack(_) => out.bare(500, "database error"),
@@ -457,10 +453,6 @@ pub async fn handle(
             subscribe(&deps, r, &c, &out, &auth, operation).await
         }
     }
-}
-
-fn json_or_503(c: &RequestContext<'_>, id: String) -> Response<Body> {
-    ok_json(Problem::new(503, "service unavailable").body(), c, &id)
 }
 
 async fn public(

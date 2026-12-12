@@ -160,17 +160,20 @@ pub fn problem_response<E: Send + Sync + 'static>(
     response
 }
 
+/// Empty response without a media type, keeping the endpoint's own status.
+pub fn empty_response<E: Send + Sync + 'static>(
+    status: StatusCode,
+    scheme: &str,
+    request_id: &str,
+) -> Response<BoxBody<Bytes, E>> {
+    build(String::new(), status, None, scheme, request_id)
+}
+
 pub fn no_content<E: Send + Sync + 'static>(
     scheme: &str,
     request_id: &str,
 ) -> Response<BoxBody<Bytes, E>> {
-    build(
-        String::new(),
-        StatusCode::NO_CONTENT,
-        None,
-        scheme,
-        request_id,
-    )
+    empty_response(StatusCode::NO_CONTENT, scheme, request_id)
 }
 
 pub fn plain_response<E: Send + Sync + 'static>(
@@ -330,7 +333,36 @@ pub fn unknown_outcome<E>(
 where
     E: Send + Sync + 'static,
 {
-    let mut response = bare_problem(503, "operation outcome unknown", scheme, request_id);
+    unknown_problem(
+        "operation outcome unknown",
+        operation_hex,
+        scheme,
+        request_id,
+    )
+}
+
+/// Office and curated-app clients use the original commit-specific wording.
+pub fn unknown_commit<E>(
+    operation_hex: &str,
+    scheme: &str,
+    request_id: &str,
+) -> Response<BoxBody<Bytes, E>>
+where
+    E: Send + Sync + 'static,
+{
+    unknown_problem("commit outcome unknown", operation_hex, scheme, request_id)
+}
+
+fn unknown_problem<E>(
+    detail: &'static str,
+    operation_hex: &str,
+    scheme: &str,
+    request_id: &str,
+) -> Response<BoxBody<Bytes, E>>
+where
+    E: Send + Sync + 'static,
+{
+    let mut response = bare_problem(503, detail, scheme, request_id);
     if let Ok(value) = HeaderValue::from_str(operation_hex) {
         response.headers_mut().insert("x-operation-id", value);
     }

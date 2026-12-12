@@ -45,13 +45,17 @@ module with `route`, `granted`, `seed`, `request`, `wanted` and `snapshot`, a te
 
 ## Authorization
 
-Admin gates mirror Go: `requireMailPerm` is any of `domains.read|queue.read|reports.read|
-mail.pipeline|mail.security`, `requireMailExport` is `mail.export`, `requireSecurityWrite`
-is `security.write`. A refusal writes Go's durable `console.denied` row and answers the bare
-403. None of these is org-wide-only (`audit.read`/`audit.export` are), so a domain-scoped
-admin is served, and Go has no handler-level domain filter on quarantine: a scoped admin sees
-and acts on every mailbox (mirrored, recorded as the `scoped` cases). User routes need only
-a verified token; ownership is the token's user in the same WHERE as each write.
+`requireMailPerm` accepts any of `domains.read|queue.read|reports.read|mail.pipeline|mail.security`.
+`requireMailExport` needs `mail.export` and `requireSecurityWrite` needs
+`security.write`. A permission refusal writes the durable `console.denied`
+audit entry and returns 403. Audit read and export require an org-wide grant.
+
+Quarantine list, stats, preview, release and reject restrict domain-scoped
+admins to reachable mailbox owners for the route's permission. Preview and
+actions return 404 for a row outside that scope. See the
+[quarantine scope contract](#security-fix-quarantine-domain-scope-448-511).
+User routes use the verified token's user in the ownership predicate of
+each write.
 
 ## Slice `quarantine`
 

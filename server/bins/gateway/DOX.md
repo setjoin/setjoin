@@ -11,7 +11,9 @@ input parsing and worker decisions. The gateway provides verified admission,
 `TxFactory`, request and worker stores, network clients and supervised tasks.
 Cross-family calls use the owning domain's interface. The same
 [HTTP wire crate](../../crates/http-wire/DOX.md) supplies common responses
-and input rules.
+and input rules. `src/office.rs` uses Platform's [shared response
+projection](../../crates/domains/platform/DOX.md) for Office and curated
+apps. Each route keeps its own admission and success handling.
 
 Historical front-door and per-family qualification details below document how each surface transferred into `bins/gateway/`:
 

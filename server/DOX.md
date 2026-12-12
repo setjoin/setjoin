@@ -698,7 +698,9 @@ Every Rust `application/problem+json` body is built by `crates/http-wire/src/pro
 (`Problem` builder, `title`, `set_body`), never from `serde_json::json!` (it sorts keys).
 It writes Go's `httputil.Problem` bytes: key order `type,title,status,detail,instance,
 invalid-params,remediation,remediation_tou_id,code,retryable,holderId`, HTML-escaped
-strings, trailing newline. The default title is Go's `http.StatusText` (413 is "Request
+strings, trailing newline. Office and curated apps use `Problem::json_body`
+to preserve plain JSON escaping under their existing wire contract.
+The default title is Go's `http.StatusText` (413 is "Request
 Entity Too Large", not hyper's "Payload Too Large"); never use `canonical_reason()`.
 Replays check the raw bytes: `tests/common/problem_bytes.rs` runs inside
 `common::body_bytes` for every problem response (`tests/problem_bytes.rs` pins the
@@ -1671,7 +1673,7 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
 - Rust operation receipts: [foundation contract](crates/pg/DOX.md#rust-operation-receipts-257265).
 - Protected audit GUCs: [named foundation allowlist](crates/pg/DOX.md#protected-audit-gucs).
 - F16 defaults ON with qualified replays; [family contract](crates/domains/blobs/DOX.md).
-- `crates/domains/office` (`setjoin-office`, #270) — F15; [contract](crates/domains/office/DOX.md).
+- `crates/domains/office` (`setjoin-office`, #270) — F15 Office with the shared curated-app response format. See [contract](crates/domains/office/DOX.md).
 - Authenticated Drive user scope: [foundation contract](crates/pg/DOX.md#authenticated-user-scope), used by F15.
 - Direct-DB oracle restoration releases partition locks between DDL statements; see the [mailctl contract](bins/mailctl/DOX.md#direct-database-commands-354).
 - `crates/domains/approvals` (`setjoin-approvals`, #269) — F10; read its [DOX.md](crates/domains/approvals/DOX.md).
@@ -1693,7 +1695,7 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
 - `crates/protocols/imap` (`setjoin-imap`, #343–#345) — IMAP listener (all commands, Inbox MOVE attribution, shared threat admission #202); [contract](crates/protocols/imap/DOX.md).
 - `crates/domains/compliance` (`setjoin-compliance`, #289) — F04 eDiscovery, retention/audit and slice ownership; [contract](crates/domains/compliance/DOX.md).
 - `crates/domains/mail-security` (`setjoin-mail-security`, #320) — F06 HTTP, scoped moderation, policy and report workers. See [contract](crates/domains/mail-security/DOX.md), per-slice detail in `slices/*.md`.
-- `crates/domains/platform` (`setjoin-platform`, #299) — F08 HTTP, configuration, storage, jobs and webhook delivery. See [contract](crates/domains/platform/DOX.md).
+- `crates/domains/platform` (`setjoin-platform`, #299) — F08 HTTP, curated-app and Office responses, configuration, storage, jobs and webhook delivery. See [contract](crates/domains/platform/DOX.md).
 - `crates/domains/user-settings` (`setjoin-user-settings`, #306) — F19 User mail settings and profile: four-slice map (all ON); [contract](crates/domains/user-settings/DOX.md).
 - `crates/domains/conditional-access` (`setjoin-conditional-access`, #313) — F03 Conditional access: two-slice map, policy model, policies; [contract](crates/domains/conditional-access/DOX.md).
 - `crates/protocols/federation` (`setjoin-federation`, #346) — native socket-activated peer protocol and residue reaper; [contract](crates/protocols/federation/DOX.md).

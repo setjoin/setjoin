@@ -8,6 +8,11 @@ targets and never grant authority. Business authority stays in reducers.
 Each configuration key keeps its own receipted transaction. An unknown
 commit returns the operation ID for lookup. Reads redact stored secrets.
 
+`src/http/office_response.rs` projects reducer errors for curated apps and
+the gateway's [Office routes](../office/DOX.md). The callers keep their
+own permissions and success payloads. `--test office_responses` checks the
+shared SQLSTATE mapping, JSON bytes and 503 receipt header.
+
 `src/discovery.rs`, `src/acme.rs`, `src/secevents.rs`, `src/health_alerts.rs`
 and `src/telemetry.rs` hold discovery, retired ACME preflight and event
 processing. The gateway manages connections and supervised task lifetimes.
@@ -67,9 +72,10 @@ stay at the root); `inventory.rs` mounts family 8's `/admin/` entries accordingl
   numbers with Go's exponent thresholds, sorted object keys); export writes the value
   verbatim, compacted.
 - Put is Go's whole transaction (one `INSERT .. ON CONFLICT`; the table trigger raises
-  `config_changed`): one receipted statement. Only the 18 writable keys are accepted;
-  `apps_caps_strict` additionally needs a boolean-like value. A missing `value` binds NULL and
-  is Go's 500.
+  `config_changed`): one receipted statement. The allowlist in `src/config.rs`
+  has 17 keys. `worm_legal_hold_enabled` accepts a JSON boolean or the
+  strings `1`, `0`, `true` and `false` without regard to case. A missing
+  `value` binds NULL and returns 500.
 - Import streams like Go's `json.Decoder` over a 4 MiB `MaxBytesReader` and applies items one
   transaction each, so earlier items persist when a later one fails. A disallowed key is a 403
   with Go's `%q` quoting; skipped items (redacted placeholder, non-string value/description, or

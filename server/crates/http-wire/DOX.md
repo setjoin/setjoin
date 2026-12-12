@@ -23,6 +23,11 @@ uses a numeric entity.
 `response` defines the request context, body and future aliases, operation
 ID generation, bare and instance problems and reducer errors. An unknown
 commit returns HTTP 503 and the operation ID for receipt lookup.
+`unknown_commit` retains the Office-specific detail. `Problem::json_body`
+uses plain JSON escaping for Office, including literal ampersands in the
+decoded instance. The default `Problem::body` keeps Go's HTML escaping.
+`empty_response` and `no_content` keep security headers and the request ID
+while omitting the media type on empty successes.
 
 Gateway response builders apply the listener security headers, request ID and cache policy. On HTTP/1, GET responses up to 2048 bytes carry Content-Length and larger responses use chunked transfer. HEAD responses suppress the body. The separate replacement-body helper keeps fixed-length framing.
 

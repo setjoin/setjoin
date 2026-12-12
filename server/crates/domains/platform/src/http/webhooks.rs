@@ -256,9 +256,7 @@ pub async fn handle_authorized(
             };
             match worker.webhook_delete(admin, sub_id, owner, operation).await {
                 Ok(CommandOutcome::Committed(true)) => {
-                    let mut response = reply(String::new(), 204);
-                    response.headers_mut().remove("content-type");
-                    response
+                    setjoin_http_wire::response::no_content(c.scheme, id)
                 }
                 Ok(CommandOutcome::Committed(false)) => bare(404, "not found", c.scheme, id),
                 Ok(CommandOutcome::RolledBack(_)) => bare(500, "database error", c.scheme, id),

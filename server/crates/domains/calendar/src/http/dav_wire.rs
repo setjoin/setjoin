@@ -13,12 +13,12 @@ pub fn reply(
     scheme: &str,
     id: String,
 ) -> Response<Body> {
-    let mut response = json_response(
-        body,
-        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR),
-        scheme,
-        &id,
-    );
+    let status =
+        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
+    if content_type.is_none() && body.is_empty() {
+        return setjoin_http_wire::response::empty_response(status, scheme, &id);
+    }
+    let mut response = json_response(body, status, scheme, &id);
     response.headers_mut().remove("content-type");
     if let Some(ct) = content_type {
         response

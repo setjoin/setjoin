@@ -131,15 +131,7 @@ pub async fn serve(
 ) -> Response<Body> {
     if !start {
         wizard.reset().await;
-        let mut response = setjoin_http_wire::response::json_response(
-            String::new(),
-            hyper::StatusCode::OK,
-            c.scheme,
-            id,
-        );
-        *response.status_mut() = hyper::StatusCode::NO_CONTENT;
-        response.headers_mut().remove("content-type");
-        return response;
+        return setjoin_http_wire::response::no_content(c.scheme, id);
     }
     // #542 (owner-approved security fix 2026-11-05): frozen Go decoded the request without a
     // size bound and the port re-parsed the growing buffer on every frame (quadratic). Read at
@@ -175,14 +167,12 @@ pub async fn serve(
             id,
         );
     }
-    let mut response = setjoin_http_wire::response::json_response(
+    setjoin_http_wire::response::json_response(
         "{\"status\":\"deploying\"}\n".into(),
-        hyper::StatusCode::OK,
+        hyper::StatusCode::ACCEPTED,
         c.scheme,
         id,
-    );
-    *response.status_mut() = hyper::StatusCode::ACCEPTED;
-    response
+    )
 }
 
 /// Request body cap for the deployment start route.

@@ -2,7 +2,7 @@
 //! (`/admin/apps*`). Reads need `apps.view|apps.manage`, operations `apps.manage` plus the
 //! required-reason policy of the `apps` area. Each route is one reducer call; refusals
 //! decided by a reducer use the Office admin problem mapping.
-use super::super::Body;
+use super::super::{office_response, Body};
 use super::{Action, Env};
 use crate::apps;
 use hyper::Request;
@@ -131,11 +131,15 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
         .to_owned();
     let app = setjoin_http_wire::query::segment(r.uri().path(), 4);
     let operation_id = setjoin_http_wire::query::segment(r.uri().path(), 6);
-    let finish = |outcome| office_command_response(outcome, e);
+    let finish =
+        |outcome| match office_response::command_result(outcome, &e.raw_path, e.c.scheme, e.id) {
+            Ok(body) => e.reply(body, 202),
+            Err(response) => *response,
+        };
     if what == Action::AppList {
         return match apps::list(e.factory, e.admin).await {
             Ok(body) => e.reply(body, 200),
-            Err(f) => office_reducer_problem(&f, &e.raw_path, true, e.c, e.id),
+            Err(f) => office_response::reducer_problem(&f, &e.raw_path, true, e.c.scheme, e.id),
         };
     }
     // The required-reason middleware runs before the handler.
@@ -200,82 +204,4 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
         )
         .await,
     )
-}
-
-fn office_reducer_problem(
-    e: &setjoin_pg::StatementFailure,
-    path: &str,
-    admin: bool,
-    c: &super::super::RequestContext<'_>,
-    request_id: &str,
-) -> Response<Body> {
-    let (status, detail, slug) = match e.sqlstate.as_deref() {
-        Some("BZ321") => (404, "notFound", "not-found"),
-        Some("BZ322") => (400, "invalidArguments", "invalid-arguments"),
-        Some("BZ323") => (403, "forbidden", "forbidden"),
-        Some("BZ324") => (
-            409,
-            "stateMismatch",
-            if admin {
-                "state-mismatch"
-            } else {
-                "session-stale"
-            },
-        ),
-        Some("BZ325") => (409, "conflict", "lock-conflict"),
-        Some("BZ326") => (409, "stateMismatch", "replay-conflict"),
-        Some("BZ327") => (409, "conflict", "provider-unavailable"),
-        Some("BZ139") => (404, "notFound", ""),
-        Some("BZ140" | "BZ253") => (403, "forbidden", ""),
-        Some("BZ141" | "BZ144") => (422, "unprocessable", ""),
-        Some(
-            "BZ142" | "BZ143" | "BZ145" | "BZ146" | "BZ147" | "BZ149" | "BZ150" | "BZ254" | "BZ255"
-            | "BZ256",
-        ) => (409, "conflict", ""),
-        Some("BZ148") => (507, "overQuota", ""),
-        Some("BZ252") => (400, "invalidArguments", ""),
-        _ => (500, "request failed", ""),
-    };
-    let decoded = setjoin_http_wire::go_utf8(&setjoin_http_wire::query::unescape_percent(path));
-    let instance = decoded.strip_prefix("/api").unwrap_or(&decoded);
-    let kind = if slug.is_empty() {
-        "about:blank".to_owned()
-    } else {
-        format!("https://setjoin.com/problems/office/{slug}")
-    };
-    let mut problem = setjoin_http_wire::problem::Problem::new(status, detail)
-        .kind(&kind)
-        .instance(instance);
-    if !slug.is_empty() {
-        if let Some(code) = e.sqlstate.as_deref() {
-            problem = problem.code(code);
-        }
-    }
-    setjoin_http_wire::response::render_problem(&problem, Some("en"), c.scheme, request_id)
-}
-
-fn office_command_response(
-    out: setjoin_pg::CommandOutcome<String, setjoin_pg::StatementFailure>,
-    env: &Env<'_>,
-) -> Response<Body> {
-    let path = &env.raw_path;
-    match out {
-        setjoin_pg::CommandOutcome::Committed(body) => env.reply(body, 202),
-        setjoin_pg::CommandOutcome::RolledBack(reason) => {
-            let e = match reason {
-                setjoin_pg::Rejection::Body(e) | setjoin_pg::Rejection::Statement(e) => e,
-                _ => setjoin_pg::StatementFailure {
-                    sqlstate: None,
-                    hint: None,
-                    message: "Office command failed".into(),
-                },
-            };
-            office_reducer_problem(&e, path, path.starts_with("/api/admin/"), env.c, env.id)
-        }
-        setjoin_pg::CommandOutcome::Unknown { operation } => super::super::unknown_outcome(
-            &setjoin_pg::operation_hex(operation),
-            env.c.scheme,
-            env.id,
-        ),
-    }
 }

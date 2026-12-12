@@ -779,16 +779,10 @@ pub async fn handle(
             .instance(&path);
         return problem_response(&p, Some(&language), c.scheme, &id);
     }
-    let Some(operation) = random_operation() else {
-        let id = request_id(r.headers().get("x-request-id"), [0; 16]);
-        return json_response(
-            Problem::new(503, "service unavailable").body(),
-            hyper::StatusCode::OK,
-            c.scheme,
-            &id,
-        );
+    let (_, id) = match super::request_operation(r.headers(), random_operation(), &c) {
+        Ok(value) => value,
+        Err(response) => return *response,
     };
-    let id = request_id(r.headers().get("x-request-id"), operation);
     let out = Out { c: &c, id };
     let path = segment_path(r.uri().path());
     let (get, post) = (*r.method() == Method::GET, *r.method() == Method::POST);

@@ -4,6 +4,7 @@ use http_body_util::BodyExt;
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use setjoin_pg::{AppPool, WorkerPool};
+use setjoin_platform::http::office_response::{command_result, reducer_problem};
 pub struct OfficeRoute {
     exec: AppPool,
     store: Option<std::sync::Arc<crate::recovery_worker::S3Store>>,
@@ -69,7 +70,13 @@ impl Intercept for OfficeRoute {
             let p = match setjoin_office::projection(&factory, id, &token).await {
                 Ok(p) => p,
                 Err(e) => {
-                    return reducer_problem(&e, r.uri().path(), false, &c, request_id.clone())
+                    return reducer_problem(
+                        &e,
+                        r.uri().path(),
+                        false,
+                        c.identity.proto,
+                        &request_id,
+                    )
                 }
             };
             if p["proofMode"] != "test_disabled"
@@ -110,56 +117,34 @@ impl Intercept for OfficeRoute {
                     Ok(u) => u,
                     Err(_) => return problem(500, "request failed", &c, request_id.clone()),
                 };
-                let response = match setjoin_office::lock(
-                    &factory, &user, &p, &token, &operation, value, old, id,
-                )
-                .await
-                {
-                    setjoin_pg::CommandOutcome::Committed(out) => {
-                        let mut reply = crate::jmap::reply::response(
-                            String::new(),
-                            c.identity.proto,
-                            request_id.clone(),
-                        );
-                        reply.headers_mut().remove("content-type");
-                        if out["conflict"] == true {
-                            *reply.status_mut() = hyper::StatusCode::CONFLICT;
-                            if let Ok(lock) = hyper::header::HeaderValue::from_str(
-                                out["currentLock"].as_str().unwrap_or(""),
-                            ) {
-                                reply.headers_mut().insert("x-wopi-lock", lock);
-                            }
-                            reply.headers_mut().insert(
-                                "x-wopi-lockfailurereason",
-                                hyper::header::HeaderValue::from_static(
-                                    "The file is locked by another editor session",
-                                ),
-                            );
-                        }
-                        reply
+                let result =
+                    setjoin_office::lock(&factory, &user, &p, &token, &operation, value, old, id)
+                        .await;
+                let out =
+                    match command_result(result, r.uri().path(), c.identity.proto, &request_id) {
+                        Ok(out) => out,
+                        Err(response) => return *response,
+                    };
+                let mut reply = setjoin_http_wire::response::empty_response(
+                    hyper::StatusCode::OK,
+                    c.identity.proto,
+                    &request_id,
+                );
+                if out["conflict"] == true {
+                    *reply.status_mut() = hyper::StatusCode::CONFLICT;
+                    if let Ok(lock) = hyper::header::HeaderValue::from_str(
+                        out["currentLock"].as_str().unwrap_or(""),
+                    ) {
+                        reply.headers_mut().insert("x-wopi-lock", lock);
                     }
-                    setjoin_pg::CommandOutcome::RolledBack(reason) => {
-                        let e = match reason {
-                            setjoin_pg::Rejection::Body(e)
-                            | setjoin_pg::Rejection::Statement(e) => e,
-                            _ => setjoin_pg::StatementFailure {
-                                sqlstate: None,
-                                hint: None,
-                                message: "Office command failed".into(),
-                            },
-                        };
-                        reducer_problem(&e, r.uri().path(), false, &c, request_id.clone())
-                    }
-                    setjoin_pg::CommandOutcome::Unknown { operation } => {
-                        let mut reply =
-                            problem(503, "commit outcome unknown", &c, request_id.clone());
-                        if let Ok(v) = crate::jmap::reply::hex(&operation.0).parse() {
-                            reply.headers_mut().insert("x-operation-id", v);
-                        }
-                        reply
-                    }
-                };
-                return response;
+                    reply.headers_mut().insert(
+                        "x-wopi-lockfailurereason",
+                        hyper::header::HeaderValue::from_static(
+                            "The file is locked by another editor session",
+                        ),
+                    );
+                }
+                return reply;
             }
             if contents {
                 let chunks = p["manifest"].as_array().cloned().unwrap_or_default();
@@ -311,90 +296,13 @@ impl Intercept for OfficeRoute {
 }
 
 fn problem(status: u16, detail: &str, c: &RequestContext, request_id: String) -> Response<Body> {
-    let title = crate::problem::title(status);
-    let json_str = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned());
-    let body = format!(
-        "{{\"type\":\"about:blank\",\"title\":{},\"status\":{status},\"detail\":{},\"instance\":\"\"}}\n",
-        json_str(title),
-        json_str(detail)
-    );
-    let mut response = crate::jmap::reply::response(body, c.identity.proto, request_id);
-    *response.status_mut() =
-        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
-    response.headers_mut().insert(
-        "content-type",
-        hyper::header::HeaderValue::from_static("application/problem+json"),
-    );
-    response
-}
-
-pub(crate) fn reducer_problem(
-    e: &setjoin_pg::StatementFailure,
-    path: &str,
-    admin: bool,
-    c: &RequestContext,
-    request_id: String,
-) -> Response<Body> {
-    let (status, detail, slug) = match e.sqlstate.as_deref() {
-        Some("BZ321") => (404, "notFound", "not-found"),
-        Some("BZ322") => (400, "invalidArguments", "invalid-arguments"),
-        Some("BZ323") => (403, "forbidden", "forbidden"),
-        Some("BZ324") => (
-            409,
-            "stateMismatch",
-            if admin {
-                "state-mismatch"
-            } else {
-                "session-stale"
-            },
-        ),
-        Some("BZ325") => (409, "conflict", "lock-conflict"),
-        Some("BZ326") => (409, "stateMismatch", "replay-conflict"),
-        Some("BZ327") => (409, "conflict", "provider-unavailable"),
-        // Office uses the shared classifier for Drive errors, without Drive's
-        // route-specific quota/lock status overrides or Office error slugs.
-        Some("BZ139") => (404, "notFound", ""),
-        Some("BZ140" | "BZ253") => (403, "forbidden", ""),
-        Some("BZ141" | "BZ144") => (422, "unprocessable", ""),
-        Some(
-            "BZ142" | "BZ143" | "BZ145" | "BZ146" | "BZ147" | "BZ149" | "BZ150" | "BZ254" | "BZ255"
-            | "BZ256",
-        ) => (409, "conflict", ""),
-        Some("BZ148") => (507, "overQuota", ""),
-        Some("BZ252") => (400, "invalidArguments", ""),
-        _ => (500, "request failed", ""),
-    };
-    let mut response = problem(status, detail, c, request_id);
-    let title = crate::problem::title(status);
-    let kind = if slug.is_empty() {
-        "about:blank".to_owned()
-    } else {
-        format!("https://setjoin.com/problems/office/{slug}")
-    };
-    let json_str = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned());
-    let code = if slug.is_empty() {
-        String::new()
-    } else if let Some(sqlstate) = e.sqlstate.as_deref() {
-        format!(",\"code\":{}", json_str(sqlstate))
-    } else {
-        String::new()
-    };
-    let decoded = decoded_path(path);
-    let body = format!(
-        "{{\"type\":{},\"title\":{},\"status\":{status},\"detail\":{},\"instance\":{}{code}}}\n",
-        json_str(&kind),
-        json_str(title),
-        json_str(detail),
-        json_str(decoded.strip_prefix("/api").unwrap_or(&decoded))
-    );
-    *response.body_mut() = http_body_util::Full::new(bytes::Bytes::from(body))
-        .map_err(|never| match never {})
-        .boxed();
-    response.headers_mut().insert(
-        "content-language",
-        hyper::header::HeaderValue::from_static("en"),
-    );
-    response
+    setjoin_http_wire::response::problem_response(
+        setjoin_http_wire::problem::Problem::new(status, detail).json_body(),
+        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR),
+        None,
+        c.identity.proto,
+        &request_id,
+    )
 }
 
 fn chunks_len_sentinel() -> usize {
@@ -424,40 +332,6 @@ impl hyper::body::Body for ChunkBody {
     }
 }
 
-pub(crate) fn command_result<T>(
-    out: setjoin_pg::CommandOutcome<T, setjoin_pg::StatementFailure>,
-    path: &str,
-    c: &RequestContext,
-    request_id: &str,
-) -> Result<T, Response<Body>> {
-    match out {
-        setjoin_pg::CommandOutcome::Committed(v) => Ok(v),
-        setjoin_pg::CommandOutcome::RolledBack(reason) => {
-            let e = match reason {
-                setjoin_pg::Rejection::Body(e) | setjoin_pg::Rejection::Statement(e) => e,
-                _ => setjoin_pg::StatementFailure {
-                    sqlstate: None,
-                    hint: None,
-                    message: "Office command failed".into(),
-                },
-            };
-            Err(reducer_problem(
-                &e,
-                path,
-                path.starts_with("/api/admin/"),
-                c,
-                request_id.into(),
-            ))
-        }
-        setjoin_pg::CommandOutcome::Unknown { operation } => {
-            let mut reply = problem(503, "commit outcome unknown", c, request_id.into());
-            if let Ok(v) = crate::jmap::reply::hex(&operation.0).parse() {
-                reply.headers_mut().insert("x-operation-id", v);
-            }
-            Err(reply)
-        }
-    }
-}
 async fn put_file(
     mut r: Request<Body>,
     c: RequestContext,
@@ -482,7 +356,7 @@ async fn put_file(
                 request_id.clone(),
             )
         }
-        Err(e) => return reducer_problem(&e, &path, false, &c, request_id.clone()),
+        Err(e) => return reducer_problem(&e, &path, false, c.identity.proto, &request_id),
     }
     let Some(actor_id) = p.actor_user_id() else {
         return problem(500, "Office save staging failed", &c, request_id.clone());
@@ -579,7 +453,7 @@ async fn put_file(
         operation,
     )
     .await;
-    match command_result(result, &path, &c, &request_id) {
+    match command_result(result, &path, c.identity.proto, &request_id) {
         Ok(value) => {
             let mut reply = crate::jmap::reply::response(
                 crate::recovery::go_json(&value),
@@ -594,7 +468,7 @@ async fn put_file(
             }
             reply
         }
-        Err(reply) => reply,
+        Err(reply) => *reply,
     }
 }
 #[allow(clippy::too_many_arguments)]
@@ -652,7 +526,7 @@ async fn stage_chunk(
     )
     .await;
     let _ = store.remove(&key).await;
-    command_result(outcome, path, c, request_id)?;
+    command_result(outcome, path, c.identity.proto, request_id).map_err(|reply| *reply)?;
     Ok(sha)
 }
 
@@ -777,13 +651,13 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                     operation,
                 )
                 .await;
-                return match command_result(out, r.uri().path(), &c, &request_id) {
+                return match command_result(out, r.uri().path(), c.identity.proto, &request_id) {
                     Ok(v) => crate::jmap::reply::response(
                         v.to_string(),
                         c.identity.proto,
                         request_id.clone(),
                     ),
-                    Err(reply) => reply,
+                    Err(reply) => *reply,
                 };
             }
             if r.method() == Method::POST && decoded_path(r.uri().path()).ends_with("/qualify") {
@@ -828,7 +702,9 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                 .await
                 {
                     Ok(t) => t,
-                    Err(e) => return reducer_problem(&e, &path, true, &c, request_id.clone()),
+                    Err(e) => {
+                        return reducer_problem(&e, &path, true, c.identity.proto, &request_id)
+                    }
                 };
                 if target["providerId"].as_str().is_none_or(|v| v.is_empty())
                     || target["generation"].as_i64().unwrap_or(0) <= 0
@@ -895,13 +771,13 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                     operation,
                 )
                 .await;
-                return match command_result(out, &path, &c, &request_id) {
+                return match command_result(out, &path, c.identity.proto, &request_id) {
                     Ok(v) => crate::jmap::reply::response(
                         v.to_string(),
                         c.identity.proto,
                         request_id.clone(),
                     ),
-                    Err(reply) => reply,
+                    Err(reply) => *reply,
                 };
             }
             if r.method() == Method::POST {
@@ -954,13 +830,13 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                     operation,
                 )
                 .await;
-                return match command_result(out, &path, &c, &request_id) {
+                return match command_result(out, &path, c.identity.proto, &request_id) {
                     Ok(value) => crate::jmap::reply::response(
                         value.to_string(),
                         c.identity.proto,
                         request_id.clone(),
                     ),
-                    Err(reply) => reply,
+                    Err(reply) => *reply,
                 };
             }
             if r.method() == Method::PUT {
@@ -1014,19 +890,19 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                     operation,
                 )
                 .await;
-                return match command_result(out, &path, &c, &request_id) {
+                return match command_result(out, &path, c.identity.proto, &request_id) {
                     Ok(value) => crate::jmap::reply::response(
                         crate::jmap::reply::go_compact(&value.to_string())
                             .unwrap_or_else(|| value.to_string()),
                         c.identity.proto,
                         request_id.clone(),
                     ),
-                    Err(reply) => reply,
+                    Err(reply) => *reply,
                 };
             }
             match setjoin_office::admin_list(&factory, &proof).await {
                 Ok(raw) => crate::jmap::reply::response(raw, c.identity.proto, request_id.clone()),
-                Err(e) => reducer_problem(&e, r.uri().path(), true, &c, request_id.clone()),
+                Err(e) => reducer_problem(&e, r.uri().path(), true, c.identity.proto, &request_id),
             }
         })
     }

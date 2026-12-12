@@ -123,3 +123,22 @@ fn large_json_marks_the_transfer_before_header_inspection() {
         );
     }
 }
+
+#[tokio::test]
+async fn empty_successes_keep_their_status_without_a_json_media_type() {
+    use http_body_util::BodyExt;
+    for status in [StatusCode::OK, StatusCode::ACCEPTED] {
+        let reply = response::empty_response::<Infallible>(status, "https", "job");
+        assert_eq!(reply.status(), status);
+        assert_eq!(reply.headers()["cache-control"], "no-store");
+        assert_eq!(reply.headers()["x-request-id"], "job");
+        assert!(!reply.headers().contains_key("content-type"));
+        assert!(reply
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty());
+    }
+}

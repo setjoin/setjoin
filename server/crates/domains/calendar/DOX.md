@@ -11,7 +11,9 @@ CardDAV. The gateway installs `TxFactory`, the booking worker store,
 object storage, and a subscription kick when the worker is enabled. Worker
 ticks live in `src/worker`. Schedules and database connections stay in the
 gateway. `cargo test -p setjoin-calendar --test domain_seams` exercises
-these interfaces without network access.
+these interfaces without network access. `http_operations` verifies that
+Calendar and Contacts return a 503 Problem with the request ID when
+operation-ID generation fails, before starting a command.
 
 ## Contract
 
@@ -103,9 +105,11 @@ observations and no Go upstream; record with `GOFREE_RECORD_GO_BINARY` and
 `GOFREE_GO_SOURCE`. The workers have `--test booking_expiry` (seed plus one tick of
 Go's real `Sweeper.Run` through an overlay) and `--test subscription_sync` (real
 `calendarsync.Worker` ticks against a feed fixture, `GOFREE_RECORD_SYNC=1` to
-record), each with a `_startup` test.
+record). The `booking_expiry_startup::` and `subscription_sync_startup::`
+checks run in `--test suite_misc`.
 Case list and Go quirks: [CASES.md](../../../tests/conformance/calendar/CASES.md).
-The contacts slice is `--test contacts` (55 cases + 5 status mutants), goldens in
+Replay contacts with `cargo test -p setjoin-gateway --test suite_calendar_mail -- contacts::`.
+The goldens live in
 `tests/conformance/contacts/goldens`, cases in [CASES.md](../../../tests/conformance/contacts/CASES.md).
 
 Calendar oracle fixture-day normalization (#446 validation): requests use a future
@@ -126,9 +130,9 @@ incorrectly overrode that exception. Basic auth is handled natively via
 `DavBasicAuth` + `authorize_basic_member` (#355a); `Negotiate` proof is handled
 natively via `DavBasicAuth::authenticate_negotiate` (#355b, zero Go hops).
 
-CAL4 preserves Go's timezone catalog keyed solely by TZID, including foreign
-stored definitions (Go `caldav.go:75–94,254–269`). The isolated-calendar fix is
-assigned separately by the orchestrator; the immutable recording stays unchanged.
+CAL4 isolates stored timezone definitions by calendar ID and TZID (#512).
+A matching TZID in another calendar cannot supply this calendar's definition.
+The foreign-calendar replay checks that boundary.
 
 GET's first qualified resource case selects the owned master row (detached
 occurrences never own a URI). The iCalendar serializer lives in
@@ -165,11 +169,13 @@ rows, using a high event sequence floor to avoid literal-digit collisions.
 PUT updates and occurrence reconciliation use Go's canonical reducers and
 independent user-scoped transactions; normal reducer refusals in occurrence
 reconciliation remain best effort. Unknown commits always return uncertainty.
-Go's update ETag is empty and a recurring create's ETag predates reconciliation;
-both wire quirks are recorded. Shared `setjoin-calendar-format` adds attendee/occurrence fields
+After occurrence reconciliation both creates and updates read the stored
+master ETag (#302). Shared `setjoin-calendar-format` adds attendee/occurrence fields
 without adding them to subscription JSON. DELETE uses `jmap_calendar_event_set_destroy` with the same actor-bound
-transaction/receipt and ownership check. MKCALENDAR preserves Go's unconditional
-403 caused by its invalid LIMIT-before-UNION SQL, so it writes no calendar.
+transaction/receipt and ownership check. `MKCALENDAR` accepts one collection
+directly under the calendar home. It requires mailbox mutation authority
+and records the `caldav-mkcalendar` receipt with `caldav_create_calendar`.
+Success returns 201 and a `Location` for the new ID. Nested paths return 403.
 Unsupported scheduling POST and HEAD return Go's bare 405; all advertised
 methods have recorded floors. No HTTP CalDAV path in Go enqueues iMIP mail;
 Rust preserves the empty queue and the unsupported scheduling POST response.
@@ -188,13 +194,12 @@ a denial mirrors Go's 403 and independent best-effort `audit_write` routine row.
 The denial oracle forces full audit policy, checks actor/IP/action, validates the
 checksum format, and masks its generated digest and timestamp.
 
-`CalDavRoute::new` warms the process-local TZID catalog before serving. Its
-optional `DB_DIRECT_DSN` listener reloads on `timezone_changed`; request-pool
-reads fetch definitions, while the direct connection only LISTENs. Shutdown or
-last-owner drop stops the owned task. Reload merges keys without clearing,
-matching Go. This local cache runs in both processes until Go deletion; it has
-no worker handover flag. The owned lifecycle recording checks stale reads before
-NOTIFY and refreshed bytes afterward. The foreign-TZID disclosure stays mirrored.
+`CalDavRoute::new` warms the process-local cache. The gateway listens for
+`timezone_changed` through the shared hub or its direct listener. Only the
+request pool reads definitions. Reload replaces the catalog and clears old
+entries. Cache misses fetch `owned_timezone` under the verified user and
+calendar. The lifecycle recording checks stale reads before notification and
+refreshed bytes afterward. Shutdown or last-owner drop stops the owned task.
 
 `dav::lookup_operation` accepts a fresh verified user context and a code-owned
 Create/Update/Occurrence/Delete category. It takes the publisher's actor/operation
@@ -211,7 +216,7 @@ each HTTP observation plus final effects/NOTIFY, and requires total Go proxies
 zero. Python is needed only for recording; see the CalDAV conformance README.
 
 Production startup snapshots `feature.caldav` to install the route, warms its
-cache before accepting connections, and starts its direct timezone listener.
+cache before accepting connections, and subscribes to timezone changes.
 `executable_client_sessions` replays the same immutable client transcript against
 the actual gateway executable with shared admission, bundled ON inventory and
 no Go mail upstream; all bytes, effects and zero total proxies must match.

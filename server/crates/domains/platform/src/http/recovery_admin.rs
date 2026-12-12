@@ -75,17 +75,7 @@ pub enum Kind {
 }
 
 pub fn problem(status: u16, detail: &str, c: &RequestContext<'_>, id: &str) -> Response<Body> {
-    let mut response = setjoin_http_wire::response::json_response(
-        Problem::new(status, detail).body(),
-        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR),
-        c.scheme,
-        id,
-    );
-    response.headers_mut().insert(
-        "content-type",
-        hyper::header::HeaderValue::from_static("application/problem+json"),
-    );
-    response
+    super::bare(status, detail, c.scheme, id)
 }
 
 pub async fn serve(

@@ -4,6 +4,12 @@ The domain crate depends only on foundation crates. WOPI uses the SHA-256 of
 an opaque launch token, not a browser JWT. `office_wopi_file_query` resolves
 actor, file and live authority together; URL IDs never supply ownership.
 The HTTP edge is `bins/gateway/src/office.rs`. Office is mounted at `/api`.
+The gateway and curated apps use the same
+[Office response projection](../platform/DOX.md) in
+`setjoin_platform::http::office_response`. It preserves Office SQLSTATE
+slugs and plain JSON escaping. Unconfirmed commits return a 503 Problem
+with `commit outcome unknown` and the original `x-operation-id`. Replay
+`office_admin::` and `office_recorded::` in `--test suite_drive`.
 
 All nine F15 registrations are qualified and ON by default. The catalog and
 [case ledger](../../../tests/conformance/office/CASES.md) identify the oracle.

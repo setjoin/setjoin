@@ -21,15 +21,6 @@ fn timestamp(unix: Option<i64>) -> String {
         })
         .unwrap_or_else(|_| "0001-01-01T00:00:00Z".into())
 }
-fn unavailable(c: &RequestContext<'_>, id: String) -> Response<Body> {
-    reply(
-        503,
-        Problem::new(503, "service unavailable").body(),
-        Some("application/problem+json"),
-        c.scheme,
-        id,
-    )
-}
 fn object(event: &setjoin_calendar_format::Event) -> Value {
     let mut obj = json!({"uid":event.uid,"title":event.title,"description":event.description,"location":event.location,"start":timestamp(event.start),"end":timestamp(event.end),"isAllDay":event.all_day,"timeZone":event.timezone,"status":event.status,"recurrenceRule":event.rrule,"attendees":event.attendees});
     if let Some(org_email) = event
@@ -129,7 +120,12 @@ pub(super) async fn put(
         return reply(412, String::new(), None, c.scheme, id);
     }
     let Some(operation) = random_operation() else {
-        return unavailable(&c, id);
+        return setjoin_http_wire::response::bare_problem(
+            503,
+            "service unavailable",
+            c.scheme,
+            &id,
+        );
     };
     let mut value = object(event);
     let outcome = if let Some(existing) = &existing {
@@ -216,7 +212,12 @@ pub(super) async fn put(
             }
             for (instant, patch) in patches {
                 let Some(operation) = random_operation() else {
-                    return unavailable(&c, id);
+                    return setjoin_http_wire::response::bare_problem(
+                        503,
+                        "service unavailable",
+                        c.scheme,
+                        &id,
+                    );
                 };
                 if let CommandOutcome::Unknown { operation } = crate::dav::occurrence(
                     tx,
@@ -303,7 +304,12 @@ pub(super) async fn delete(
         return reply(404, String::new(), None, c.scheme, id);
     }
     let Some(operation) = random_operation() else {
-        return unavailable(&c, id);
+        return setjoin_http_wire::response::bare_problem(
+            503,
+            "service unavailable",
+            c.scheme,
+            &id,
+        );
     };
     match crate::dav::destroy(
         tx,
@@ -485,7 +491,12 @@ pub(super) async fn mkcalendar(
         );
     };
     let Some(op_bytes) = random_operation() else {
-        return unavailable(&c, id);
+        return setjoin_http_wire::response::bare_problem(
+            503,
+            "service unavailable",
+            c.scheme,
+            &id,
+        );
     };
     let external = OperationId(op_bytes);
     let payload_tag = format!("mkcalendar:{mb_raw}:{name}:{color}:{timezone}");
