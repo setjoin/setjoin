@@ -35,7 +35,7 @@ Guard: `inventory_guard::platform_slice_ownership_is_exhaustive_and_disjoint`.
 | `terms-remaining` (#303, `src/http/terms/mod.rs`) | 29: terms, domains, branding, federation peers, DNS, alerts, apps, monitor, reports, `/setup/status`, `/terms/*` | 29 ON (27 platform + 2 `rust-auth` #363) |
 | `configuration` (#414, `src/http/mod.rs`) | 1: `POST /admin/reload` | ON; [gateway configuration contract](../../../bins/setjoind/DOX.md#gateway-configuration-414) |
 | `secevents` (#304) | none: worker-only slice | n/a |
-| `acme-control` (#305) | 9: the ACME :80 listener and the unix setup control socket (3 ON, see below); the 6 federation test-harness routes stay OFF | 3 ON |
+| `acme-control` (#305) | Local Unix socket for `POST /setup/preflight` and `POST /setup/restore`. ACME retired in #560. | Two local routes |
 
 Queue filters accept one status, one limit from 1 through 200 and one
 offset from 0 through 1,000,000. Ambiguous filters return 400. A failed
@@ -267,19 +267,35 @@ queue reads and the storage reads, `requireQueueWrite` for the journal retry,
 - Storage status, DR start/reconcile and migration start/cancel are owned by the process
   runtime (#459); lifecycle, transports and oracles: [storage.DOX.md](storage.DOX.md).
 
-## Slice `acme-control` (#305; ACME retired in #560)
+## Slice `acme-control` (#305)
 
-Auxiliary listener the gateway never mounts publicly (`listener` `control` in the inventory, ON as
-`local-rust`; its oracle is the Go-recorded goldens named in each entry's `oracle_goldens`, checked
-by `scripts/guards/check-gofree-oracle-adequacy.py` like the captions bot). Built-in ACME :80,
-`setjoin-acme.socket`, `crates/acme`, and the `acme-renewal` worker were retired in Release N+1
-(`#560`; `src/acme.rs` now enforces a fail-closed startup error directing operators to
-`docs/guides/EDGE_TLS_ACME_MIGRATION.md`).
+`RUST_WORKERS_ON=setup-control` enables the local Unix socket. The gateway
+never mounts these handlers publicly. The listener in
+`crates/http-adapters/src/setup_control.rs` uses a 0600 socket, tightens a
+loose directory to 0750 and refuses relative paths, non-socket files and
+active sockets. An unset setup token returns 503. The handler checks
+`X-Setup-Token` before reading the body. Both operations refuse a populated
+system and require primary storage.
 
-- **Setup control socket** (`src/setup_control.rs`, socket in `crates/http-adapters/src/setup_control.rs`, restore engine in
-  `setjoin-backup::restore`): `RUST_WORKERS_ON=setup-control`. Socket 0600 (born 0700), directory
-  0750, refuses a relative path, a non-socket path and an active socket; `X-Setup-Token` compared
-  constant-time, empty token answers 503; preflight/restore refuse once any user exists.
+`src/setup_control.rs` accepts one JSON object up to 1 MiB. Keys are exact
+and case-sensitive. Malformed input, duplicate or unknown fields, positional
+arrays, nulls and incorrect types return 400 before any restore job. The
+`bucket`, `access_key` and `secret_key` strings are required, and `type` is
+`full`, `config` or `blobs`. The storage driver validates `provider`,
+`endpoint` and `region`. Omitted `hashes` selects the manifest inventory.
+
+Preflight reads the backup manifest without claiming a job. Restore uses
+`setjoin-backup::restore` to claim one job, apply eligible settings through
+`restore_config_apply` and copy verified objects. A configuration or
+manifest failure returns 500. Individual blob errors are reported in
+the 200 response and mark the job failed. See
+[the Unix socket tests](../../../bins/setjoind/tests/setup_control_recorded.rs)
+for response, job, quarantine, notification and object checks against
+disposable PostgreSQL and local storage.
+
+The built-in ACME listener, `setjoin-acme.socket`, `crates/acme` and the
+`acme-renewal` worker were retired in Release N+1 (#560). `src/acme.rs`
+directs operators to `docs/guides/EDGE_TLS_ACME_MIGRATION.md`.
 
 ## Terms-remaining groups (#303)
 

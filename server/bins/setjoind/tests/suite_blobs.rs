@@ -1,7 +1,10 @@
-//! Consolidated integration test suite `suite_blobs` (preserves exact submodule test coverage).
+//! Live HTTP, PostgreSQL and storage checks for blob and attachment transfers.
 
-#[allow(dead_code)]
 pub mod common;
+
+mod f16_download;
+mod f16_http;
+mod f16_storage;
 
 #[path = "attachment_transfer.rs"]
 mod attachment_transfer;

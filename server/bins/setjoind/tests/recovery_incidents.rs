@@ -1,14 +1,17 @@
 //! HTTP seam for the user recovery incident list.
-use crate::common;
+use crate::{
+    common,
+    f16_http::Server,
+    recovery_fixture::{Attempt, Reply},
+};
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use http_body_util::BodyExt;
 use p256::ecdsa::{signature::Signer, SigningKey};
 use serde_json::json;
-use setjoin_conformance::{fixture, golden, harness::Db};
+use setjoin_conformance::{fixture, harness::Db};
 use setjoin_http_adapters::jmap::jwks::{jwk, Jwks};
 use setjoin_http_adapters::recovery::{RecoveryCommands, RecoveryRoute};
 use setjoin_http_adapters::TrustedProxies;
@@ -32,7 +35,6 @@ enum Case {
     IgnoredInvalidQuery,
     EdgeBudget,
     Guest,
-    Mutant,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -62,46 +64,16 @@ async fn front_door_serves_incidents_after_authenticated_guest_precheck(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn guest_token_still_forwards_before_the_recovery_route_budget(
+async fn guest_without_admission_verifier_fails_before_recovery_route_budget(
 ) -> Result<(), common::BoxError> {
     run_case(Case::Guest).await
-}
-
-struct ChangedStatus<K: setjoin_authz::token::KeySource + 'static>(RecoveryRoute<K>);
-impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept
-    for ChangedStatus<K>
-{
-    fn matches(&self, r: &hyper::Request<setjoin_http_adapters::Body>) -> bool {
-        self.0.matches(r)
-    }
-    fn handle(
-        &self,
-        r: hyper::Request<setjoin_http_adapters::Body>,
-        c: setjoin_http_adapters::RequestContext,
-    ) -> setjoin_http_adapters::BoxFuture<hyper::Response<setjoin_http_adapters::Body>> {
-        let future = self.0.handle(r, c);
-        Box::pin(async move {
-            let mut response = future.await;
-            *response.status_mut() = hyper::StatusCode::CREATED;
-            response
-        })
-    }
-}
-#[tokio::test]
-async fn incident_oracle_rejects_a_changed_rust_status() -> Result<(), common::BoxError> {
-    let error = run_case(Case::Mutant)
-        .await
-        .expect_err("mutant must disagree with Go");
-    assert!(error.to_string().contains("/response/status"), "{error}");
-    eprintln!("MUTANT-REJECTED: GET /recovery/incidents :: changed-status");
-    Ok(())
 }
 
 async fn run_case(case: Case) -> Result<(), common::BoxError> {
     let case_name = match case {
         Case::Empty | Case::Guest => "recovery-incidents-empty",
         Case::Foreign => "recovery-incidents-foreign",
-        Case::Visible | Case::EdgeBudget | Case::Mutant => "recovery-incidents-visible",
+        Case::Visible | Case::EdgeBudget => "recovery-incidents-visible",
         Case::IgnoredInvalidQuery => "recovery-incidents-ignored-invalid-query",
     };
     let Some(db) = Db::for_case(case_name) else {
@@ -118,153 +90,172 @@ async fn run_case(case: Case) -> Result<(), common::BoxError> {
     let incident_owner = match case {
         Case::Empty | Case::Guest => None,
         Case::Foreign => foreign.as_ref(),
-        Case::Visible | Case::IgnoredInvalidQuery | Case::EdgeBudget | Case::Mutant => {
-            Some(&account)
-        }
+        Case::Visible | Case::IgnoredInvalidQuery | Case::EdgeBudget => Some(&account),
     };
     let incident = if let Some(other) = incident_owner {
-        let rows = owner.query_typed(
-            "INSERT INTO mail_recovery_incidents (id,installation_id,minimum_timeline,maximum_timeline,reason,opened_by,step_up_binding,expires_at,idempotency_key) VALUES (gen_random_uuid(),gen_random_uuid(),1,2,'oracle incident',$1,decode(repeat('00',32),'hex'),now()+interval '1 day',gen_random_uuid()) RETURNING id::text",
-            &[(&other.user, Type::INT8)],
-        ).await?;
+        let rows = owner
+            .query_typed(
+                "INSERT INTO mail_recovery_incidents (id,installation_id,minimum_timeline,\
+             maximum_timeline,reason,opened_by,step_up_binding,expires_at,\
+             idempotency_key) VALUES (gen_random_uuid(),gen_random_uuid(),1,2,'fixture \
+             incident',$1,decode(repeat('00',32),'hex'),now()+interval '1 day',\
+             gen_random_uuid()) RETURNING id::text",
+                &[(&other.user, Type::INT8)],
+            )
+            .await?;
         let id: String = rows[0].get(0);
-        owner.query_typed(
-            "INSERT INTO mail_recovery_incident_accounts (incident_id,mailbox_id,affected_user_id,evidence_token_sha256) VALUES ($1::text::uuid,$2,$3,decode(repeat('00',32),'hex'))",
-            &[(&id, Type::TEXT), (&other.mailbox, Type::INT8), (&other.user, Type::INT8)],
-        ).await?;
+        owner
+            .query_typed(
+                "INSERT INTO mail_recovery_incident_accounts (incident_id,mailbox_id,\
+             affected_user_id,evidence_token_sha256) VALUES ($1::text::uuid,$2,$3,\
+             decode(repeat('00',32),'hex'))",
+                &[
+                    (&id, Type::TEXT),
+                    (&other.mailbox, Type::INT8),
+                    (&other.user, Type::INT8),
+                ],
+            )
+            .await?;
         Some(id)
     } else {
         None
     };
     let result = async {
         let key = SigningKey::from_slice(&[0x11; 32])?;
-        let doc = json!({"keys": [jwk("test-es256-1", &public(&key))]}).to_string().into_bytes();
+        let doc = json!({"keys": [jwk("test-es256-1", &public(&key))]})
+            .to_string()
+            .into_bytes();
         let jwks = Jwks::with_fetch(Box::new(move || {
             let doc = doc.clone();
             Box::pin(async move { Ok(doc) })
         }));
         let denylist = common::loaded_denylist(&db).await?;
-        let route = RecoveryRoute(Arc::new({ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?; RecoveryCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
-            exec: __tx_app,
-            worker_exec: __tx_worker,
+        let app = common::patient_exec(db.app_dsn(), 4)?;
+        let worker = common::patient_worker(db.worker_dsn(), 4)?;
+        let route = RecoveryRoute(Arc::new(RecoveryCommands {
+            tx_factory: common::tx_factory_with(&app, &worker),
+            exec: app,
+            worker_exec: worker,
             keys: jwks,
             issuer: "mailserver".into(),
             denylist: Some(denylist),
             control_plane_ready: true,
             store: None,
-        } }));
+        }));
         crate::common::assert_native_route(16, "GET", "/recovery/incidents");
-        let oracle=if std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some() && !matches!(case,Case::Guest|Case::Mutant) {
-            let endpoint=common::fake_upstream(|request|async move {
-                if request.uri().query()==Some("location=") {hyper::Response::new(common::full("<LocationConstraint>us-east-1</LocationConstraint>"))}
-                else {hyper::Response::new(common::full(""))}
-            }).await;
-            common::go_oracle::start(&db,endpoint).await?
-        } else {None};
-        let recording = std::env::var("GOFREE_RECORD_UPSTREAM").ok().filter(|v| !v.is_empty()).or_else(||oracle.as_ref().map(|oracle|format!("http://{}",oracle.address)));
+        let (called, mut calls) = tokio::sync::mpsc::unbounded_channel();
         let upstream = if matches!(case, Case::Guest) {
-            let address = common::fake_upstream(|request| async move {
-                assert!(request.headers().get("authorization").is_some());
-                hyper::Response::builder().status(418).body(common::full("unexpected auth dispatch")).unwrap()
-            }).await;
+            let address = common::fake_upstream(move |_request| {
+                let _ = called.send(());
+                async move {
+                    hyper::Response::builder()
+                        .status(418)
+                        .body(common::full("unexpected auth dispatch"))
+                        .unwrap()
+                }
+            })
+            .await;
             Some(format!("http://{address}").parse()?)
-        } else { None };
-        let routes = if recording.is_some() { RouteTable::default() } else if matches!(case,Case::Mutant) {RouteTable::default().with(ChangedStatus(route))} else { RouteTable::default().with(route) };
-        let gateway = Gateway::new(Config {
-            trusted_proxies: TrustedProxies::parse("")?,
-            upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
-            edge_limit: if matches!(case, Case::EdgeBudget | Case::Guest) {
-                Some(setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
-                    setjoin_http_adapters::jmap::limit::Limiter::new(600, 60)))
-            } else { None },
-        }, routes)?;
+        } else {
+            None
+        };
+        let routes = RouteTable::default().with(route);
+        let gateway = Gateway::new(
+            Config {
+                trusted_proxies: TrustedProxies::parse("")?,
+                upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
+                edge_limit: if matches!(case, Case::EdgeBudget | Case::Guest) {
+                    Some(
+                        setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
+                            setjoin_http_adapters::jmap::limit::Limiter::new(600, 60),
+                        ),
+                    )
+                } else {
+                    None
+                },
+            },
+            routes,
+        )?;
         let gateway = match upstream {
             Some(uri) => gateway.with_rust_auth_upstream(uri)?,
             None => gateway,
         };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-        let server = tokio::spawn(gateway.serve(listener));
+        let server = Server::serve(gateway).await?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
-        let header = URL_SAFE_NO_PAD.encode(json!({"alg":"ES256", "kid":"test-es256-1", "typ":"JWT"}).to_string());
-        let mut claims = json!({"uid":account.user,"email":"x@test","typ":"access","jti":"recovery-test","fam":"recovery-test","iss":"mailserver","aud":["mailserver-gateway"],"iat":now-10,"exp":now+600});
-        if matches!(case, Case::Guest) { claims["acct"] = "guest".into(); }
+        let header = URL_SAFE_NO_PAD
+            .encode(json!({"alg":"ES256", "kid":"test-es256-1", "typ":"JWT"}).to_string());
+        let mut claims = json!({
+            "uid": account.user,
+            "email": "x@test",
+            "typ": "access",
+            "jti": "recovery-test",
+            "fam": "recovery-test",
+            "iss": "mailserver",
+            "aud": ["mailserver-gateway"],
+            "iat": now-10,
+            "exp": now+600
+        });
+        if matches!(case, Case::Guest) {
+            claims["acct"] = "guest".into();
+        }
         let claims = URL_SAFE_NO_PAD.encode(claims.to_string());
         let sig: p256::ecdsa::Signature = key.sign(format!("{header}.{claims}").as_bytes());
-        let token = format!("{header}.{claims}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()));
-        let path = if matches!(case, Case::IgnoredInvalidQuery) { "/api/recovery/incidents?limit=not-an-integer" } else { "/api/recovery/incidents" };
-        let response = common::send(address, hyper::Request::get(path)
-            .header("host", "mail.test").header("origin", "http://mail.test")
-            .header("x-request-id", "gofree-blobs1-recovery-oracle")
-            .header("authorization", format!("Bearer {token}"))
-            .body(common::full(""))?).await;
-        let status = response.status();
-        let mut headers = serde_json::Map::new();
-        for name in response.headers().keys() {
-            let values: Result<Vec<_>, _> = response.headers().get_all(name).iter().map(|value| {
-                let text = value.to_str()?;
-                Ok::<_, hyper::header::ToStrError>(if name == "date" { "<timestamp>".to_owned() } else { text.to_owned() })
-            }).collect();
-            headers.insert(name.to_string(), json!(values?));
-        }
-        let body = response.into_body().collect().await?.to_bytes();
-        server.abort();
-        if let Some(length) = headers.get("content-length").and_then(|v| v[0].as_str()) {
-            if length.parse::<usize>()? != body.len() {
-                return Err("incorrect response content-length".into());
-            }
-        }
-        if matches!(case, Case::Guest) {
-            let text = String::from_utf8_lossy(&body);
-            if status != 503 || !text.contains("service unavailable") {
-                return Err(format!("guest without admission verifier must fail closed with 503 (D-357a-1): {status} {text}").into());
-            }
-            return Ok(());
-        }
-        if status != 200 && !matches!(case,Case::Mutant) {
-            return Err(format!("unexpected response: {status} {}", String::from_utf8_lossy(&body)).into());
-        }
-        let value: serde_json::Value = serde_json::from_slice(&body)?;
-        let expected_count = if matches!(case, Case::Visible | Case::IgnoredInvalidQuery | Case::EdgeBudget | Case::Mutant) { 1 } else { 0 };
-        if (status != 200 && !matches!(case,Case::Mutant)) || value["list"].as_array().map(Vec::len) != Some(expected_count) {
-            return Err(format!("unexpected response: {status} {}", String::from_utf8_lossy(&body)).into());
-        }
-        let mut normalized_body = String::from_utf8(body.to_vec())?;
-        if expected_count == 1 {
-            let item = &value["list"][0];
-            if item["id"].as_str() != incident.as_deref()
-                || item["mailboxId"].as_str() != Some(account.mailbox.to_string().as_str())
-            {
-                return Err(format!("incident ownership did not match the caller: {item}").into());
-            }
-            let expected_expiry:String=owner.query_one("SELECT to_jsonb(expires_at)::text FROM mail_recovery_incidents WHERE id=$1::text::uuid AND opened_by=$2",&[&incident.as_ref().unwrap(),&account.user]).await?.get(0);
-            if serde_json::to_string(&item["expiresAt"])?!=expected_expiry {return Err("incident expiry differs from fixture DB value".into());}
-            for (field, placeholder) in [("id", "<incident>"), ("mailboxId", "<mailbox>"), ("expiresAt", "<expires>")] {
-                let original = item[field].as_str().ok_or_else(|| format!("missing {field} in incident"))?;
-                normalized_body = normalized_body.replace(&format!("\"{field}\": \"{original}\""), &format!("\"{field}\": \"{placeholder}\""));
-            }
-            if headers.contains_key("content-length") {
-                headers.insert("content-length".into(), json!([normalized_body.len().to_string()]));
-            }
-        }
-        let response = json!({"status":status.as_u16(), "headers":headers, "body":normalized_body});
-        let canonical_case=case_name.replacen("recovery-incidents","incident-list",1);
-        let observed=json!({"request":{"method":"GET","path":"/recovery/incidents","external_path":path,"headers":{"authorization":"<fixture-access-token>","x-request-id":"gofree-blobs1-recovery-oracle"}},"response":response,"effects":[],"audit":[],"notify":[]});
-        let golden_path=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/conformance/blobs/goldens/{canonical_case}.json"));
-        if recording.is_some() {
-            golden::record(&golden_path,&json!({"format":1,"route":"GET /recovery/incidents","case":canonical_case,"go_source":std::env::var("GOFREE_GO_SOURCE")?,"normalization":["response date","verified fixture id/mailbox/DB expiry and adjusted content-length","fixture authorization"],"observation":observed}))?;
+        let token = format!(
+            "{header}.{claims}.{}",
+            URL_SAFE_NO_PAD.encode(sig.to_bytes())
+        );
+        let path = if matches!(case, Case::IgnoredInvalidQuery) {
+            "/api/recovery/incidents?limit=not-an-integer"
         } else {
-            let expected:serde_json::Value=serde_json::from_slice(&std::fs::read(golden_path)?)?;
-            golden::compare(&expected["observation"],&observed)?;
-            eprintln!("GOLDEN-REPLAY: GET /recovery/incidents :: {canonical_case}");
+            "/api/recovery/incidents"
+        };
+
+        let mut accounts = vec![&account];
+        if let Some(other) = &foreign {
+            accounts.push(other);
         }
-        Ok(())
-    }.await;
+        let attempt = Attempt::open(&db, &owner, &accounts).await?;
+        let reply = match case {
+            Case::Guest => Reply::Problem(503, "service unavailable"),
+            Case::Visible | Case::IgnoredInvalidQuery | Case::EdgeBudget => Reply::Json(
+                200,
+                json!({"list":[{
+                    "id":incident.as_ref().ok_or("incident missing")?,
+                    "mailboxId":account.mailbox.to_string(), "minimumTimeline":"1",
+                    "maximumTimeline":"2",
+                    "expiresAt":attempt.expected["incidents"][0]["expires_at"],
+                    "reason":"fixture incident"
+                }]}),
+            ),
+            Case::Empty | Case::Foreign => Reply::Json(200, json!({"list":[]})),
+        };
+        let response = common::send(
+            server.address,
+            hyper::Request::get(path)
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header("x-request-id", "recovery-incidents")
+                .header("authorization", format!("Bearer {token}"))
+                .body(common::full(""))?,
+        )
+        .await;
+
+        reply.check("recovery-incidents", response).await?;
+        if calls.try_recv().is_ok() {
+            return Err("incident listing reached the auth upstream".into());
+        }
+        attempt.check().await
+    }
+    .await;
     if let Some(id) = incident {
         owner
             .query_typed(
-                "DELETE FROM mail_recovery_incidents WHERE id=$1::text::uuid",
-                &[(&id, Type::TEXT)],
+                "DELETE FROM mail_recovery_incidents WHERE id=$1::text::uuid AND \
+             opened_by=$2",
+                &[
+                    (&id, Type::TEXT),
+                    (&incident_owner.ok_or("missing owner")?.user, Type::INT8),
+                ],
             )
             .await?;
     }
