@@ -97,7 +97,7 @@ async fn run_case(executable: bool, protected: bool) {
             async move {
                 let bytes = req.body_mut().collect().await.unwrap().to_bytes();
                 // The boot client and worker have separate region caches.
-                // Preserve the worker-only signed wire golden after boot's ping.
+                // The worker does its own signed lookup after startup.
                 if !booted.load(std::sync::atomic::Ordering::Acquire) {
                     assert!(matches!(req.uri().path(), "/mailblobs" | "/mailblobs/"));
                     assert!(bytes.is_empty());
@@ -113,22 +113,30 @@ async fn run_case(executable: bool, protected: bool) {
                     };
                     return hyper::Response::new(common::full(body));
                 }
-                let mut request = common::s3::observe(&req,&bytes).expect("valid S3 signature");
+                let verified=common::s3::observe(&req,&bytes).expect("valid S3 signature");
+                assert_eq!(verified["signature_valid"],true);
+                assert!(bytes.is_empty());
+                use sha2::{Digest,Sha256};
+                assert_eq!(verified["sha256"],format!("{:x}",Sha256::digest([])));
+                assert_eq!(verified["signed_headers"],"host;x-amz-content-sha256;x-amz-date");
+                let region=if req.method()==hyper::Method::DELETE{"eu-central-1"}else{"us-east-1"};
+                let date=req.headers()["x-amz-date"].to_str().unwrap();
+                let scope=format!("Credential=test-access/{}/{region}/s3/aws4_request,",&date[..8]);
+                assert!(req.headers()["authorization"].to_str().unwrap().contains(&scope));
+                captured.lock().unwrap().push((req.method().clone(),req.uri().to_string()));
                 if req.method() == hyper::Method::DELETE {
                     assert_eq!(req.uri().path(),format!("/mailblobs/{expected_key}"));
-                    request["uri"] = "/mailblobs/<quarantine-key>".into();
-                    captured.lock().unwrap().push(request);
                     let key = req.uri().path().strip_prefix("/mailblobs/").unwrap().to_owned();
                     observed.0.lock().unwrap().push(key);
                     hyper::Response::builder().status(204).body(common::full("")).unwrap()
                 } else {
-                    captured.lock().unwrap().push(request);
                     hyper::Response::new(common::full("<LocationConstraint>eu-central-1</LocationConstraint>"))
                 }
             }
         }).await;
-        let mut process = Process(Command::new(env!("CARGO_BIN_EXE_setjoind")).arg("--subsystems=workers")
-            .arg0("gofree-blobs1-recovery-worker")
+        let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+        command.arg("--subsystems=workers")
+            .arg0("recovery-worker-test")
             .env_clear()
             .env("GATEWAY_LISTEN", "127.0.0.1:0")
             .env("AUTHSERVER_URL", "http://127.0.0.1:1")
@@ -140,7 +148,11 @@ async fn run_case(executable: bool, protected: bool) {
             .env("S3_ENDPOINT", format!("http://{endpoint}"))
             .env("S3_ACCESS_KEY", "test-access")
             .env("S3_SECRET_KEY", "test-secret")
-            .stdout(Stdio::null()).stderr(Stdio::piped()).spawn_boot()?);
+            .stdout(Stdio::null()).stderr(Stdio::piped());
+        if let Some(path)=std::env::var_os("LLVM_PROFILE_FILE"){
+            command.env("LLVM_PROFILE_FILE",path);
+        }
+        let mut process=Process(command.spawn_boot()?);
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 if process.0.try_wait().unwrap().is_some() {
@@ -156,12 +168,12 @@ async fn run_case(executable: bool, protected: bool) {
         }).await.map_err(|_| "startup must run an immediate cleanup tick")??;
     } else {
         stale_cleanup_must_not_remove(&worker_dsn, &owner, store.clone()).await?;
-        RecoveryCleanup::new(WorkerPool::from_dsn(&worker_dsn, 4).map_err(|e| e.0)?, store.clone())
-            .tick()
-            .await?;
+        let cleanup=RecoveryCleanup::new(WorkerPool::from_dsn(&worker_dsn,4).map_err(|e|e.0)?,store.clone());
+        cleanup.tick().await?;
+        cleanup.tick().await?;
     }
     let checksum: String = owner.query_one("SELECT checksum FROM admin_audit_log WHERE action='mail_recovery_upload_expire' AND user_id=$1 AND after_state->>'sessionId'=$2", &[&account.user, &session]).await?.get(0);
-    if checksum.starts_with("v3:") != protected { return Err("cleanup audit must use the configured Go chain format".into()); }
+    if checksum.starts_with("v3:") != protected { return Err("cleanup audit must use the configured chain format".into()); }
     let removed = store.0.lock().unwrap().clone();
     let row = owner.query_one("SELECT s.status, i.status, (SELECT count(*) FROM mail_recovery_upload_chunks WHERE session_id=s.id) FROM mail_recovery_upload_sessions s JOIN mail_recovery_upload_items i ON i.session_id=s.id WHERE s.id=$1::text::uuid AND i.item_id='raw'", &[&session]).await?;
     let status = row.get::<_, String>(0);
@@ -187,20 +199,22 @@ async fn run_case(executable: bool, protected: bool) {
     drop(owner);
     driver.await.unwrap().unwrap();
     let (removed, status, item_status, remaining) = outcome.unwrap();
-    let mut actual = serde_json::json!({
-        "session_status": status,
-        "item_status": item_status,
-        "remaining_chunks": remaining,
-        "removed_object": removed == vec![key],
-    });
-    let golden = if executable {
-        actual["requests"] = serde_json::json!(requests.lock().unwrap().clone());
-        include_str!("golden/go-recovery-cleanup-http.json")
+    assert_eq!(status, "expired");
+    assert_eq!(item_status, "aborted");
+    assert_eq!(remaining, 0);
+    assert_eq!(removed.as_slice(), std::slice::from_ref(&key));
+    let requests = requests.lock().unwrap();
+    if executable {
+        assert_eq!(
+            requests.as_slice(),
+            [
+                (hyper::Method::GET, "/mailblobs/?location=".to_owned()),
+                (hyper::Method::DELETE, format!("/mailblobs/{key}")),
+            ]
+        );
     } else {
-        include_str!("golden/go-recovery-cleanup.json")
-    };
-    let expected: serde_json::Value = serde_json::from_str(golden).unwrap();
-    assert_eq!(actual, expected);
+        assert!(requests.is_empty());
+    }
 }
 
 async fn stale_cleanup_must_not_remove(

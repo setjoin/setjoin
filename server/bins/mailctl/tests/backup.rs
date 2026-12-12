@@ -1,6 +1,4 @@
-/// Per-file serial guard (#362). Both oracles take the host-wide
-/// `/tmp/gofree-mctl4-backup.lock`; run in parallel, the preflight's 30 s
-/// subprocess deadline expires while the minutes-long replay holds it.
+/// Serialize the preflight and the complete round trip under libtest.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -10,7 +8,7 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[test]
-fn backup_oracle_checks_restore_capacity_and_roundtrip_database_isolation() {
+fn backup_preflight_checks_restore_capacity_and_roundtrip_database_isolation() {
     let _serial = serial();
     let status = std::process::Command::new("python3")
         .arg(concat!(
@@ -18,21 +16,17 @@ fn backup_oracle_checks_restore_capacity_and_roundtrip_database_isolation() {
             "/tests/backup_preflight.py"
         ))
         .status()
-        .expect("backup preflight oracle requires Python");
-    assert!(status.success(), "backup oracle preflight checks failed");
+        .expect("backup preflight requires Python");
+    assert!(status.success(), "backup preflight checks failed");
 }
 
 #[test]
-fn frozen_go_backup_process_oracle() {
+fn backup_restore_round_trips_and_authentication() {
     let _serial = serial();
     let status = std::process::Command::new("python3")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/backup_oracle.py"
-        ))
-        .arg("replay")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/backup.py"))
         .arg(env!("CARGO_BIN_EXE_mailctl"))
         .status()
-        .expect("backup process oracle requires Python and PostgreSQL tools");
-    assert!(status.success(), "backup process parity failed");
+        .expect("backup process test requires Python and PostgreSQL tools");
+    assert!(status.success(), "backup process checks failed");
 }

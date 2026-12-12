@@ -1,11 +1,9 @@
-//! The Rust cron catalog: frozen Go's `AllTasks()` (`mailserver/internal/cron/tasks.go`)
-//! plus Rust-only maintenance tasks (`prune-rust-operation-receipts`, #473).
-//!
-//! Tasks run via `supervisor::schedule::ScheduleRunner` against `WorkerPool`
-//! / owner pools; schedules and timeouts live in `workers::go_task_spec`.
+//! Scheduled maintenance statements and their credentials.
+//! ScheduleRunner selects the correct pool, and workers::cron_task_spec
+//! supplies the cadence and timeout for each catalog entry.
 use std::time::{Duration, Instant};
 
-/// Rust-only retention sweep for `public.rust_operation_receipts` (#473).
+/// Retention sweep for `public.rust_operation_receipts` (#473).
 pub const PRUNE_RECEIPTS_TASK: &str = "prune-rust-operation-receipts";
 pub const PRUNE_RECEIPTS_BATCH_SIZE: i32 = 5_000;
 pub const PRUNE_RECEIPTS_MAX_BATCHES: usize = 20;
@@ -21,7 +19,7 @@ pub enum Credential {
     Owner,
 }
 
-/// `(task name, frozen statement, credential)` in Go's `AllTasks()` order.
+/// Each entry binds a task name, SQL statement and required credential.
 pub const CATALOG: &[(&str, &str, Credential)] = &[
     ("drain-outbound-hot", "SELECT drain_outbound_hot()", Credential::Worker),
     ("dispatch-scheduled-actions", "SELECT dispatch_scheduled_actions('cron')", Credential::Worker),
@@ -154,7 +152,7 @@ pub async fn drain_rust_operation_receipts_pool(
     Ok(Some(total))
 }
 
-/// The frozen SQL statement for `name`, or None if unknown.
+/// The SQL statement for `name`, or None if unknown.
 pub fn statement(name: &str) -> Option<&'static str> {
     CATALOG
         .iter()

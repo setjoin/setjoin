@@ -146,7 +146,7 @@ impl Default for ScheduleRunnerConfig {
 /// `prune-rust-operation-receipts` (#473) and bounded `WorkerPool` SQL
 /// execution for all other catalog tasks.
 pub fn scheduled_task_for_cron(name: &str, schedule_tz: &str) -> Result<ScheduledTask, String> {
-    let Some((spec_str, timeout_secs)) = crate::workers::go_task_spec(name) else {
+    let Some((spec_str, timeout_secs)) = crate::workers::cron_task_spec(name) else {
         return Err(format!("cron:{name} has no Rust implementation yet"));
     };
     let Some(&(_, sql, credential)) = crate::cron_catalog::CATALOG
@@ -254,9 +254,7 @@ pub fn catalog_tasks(schedule_tz: &str) -> Vec<ScheduledTask> {
         .collect()
 }
 
-/// Wave 2+ native supervised maintenance tasks outside the frozen Go 31-task
-/// `cron_catalog::CATALOG` (`#552` `scope_revocations` + `#553` `chat_changes`
-/// retention, and #767 rule attribution expiry).
+/// Additional maintenance for scope revocation, chat changes and rule attribution.
 pub fn wave2_maintenance_tasks(schedule_tz: &str) -> Vec<ScheduledTask> {
     vec![
         ScheduledTask {

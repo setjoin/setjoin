@@ -24,6 +24,9 @@ fn gateway(db: &Db, padded: bool) -> std::io::Result<crate::common::boot::Child>
     ] {
         command.env(k, v);
     }
+    if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", path);
+    }
     command.spawn_boot()
 }
 
@@ -40,7 +43,6 @@ async fn starts_with_explicit_selection() -> Result<(), BoxError> {
     if !alive {
         return Err(format!("gateway exited: {}", String::from_utf8_lossy(&out.stderr)).into());
     }
-    println!("GOLDEN-REPLAY: worker user-risk :: starts-with-explicit-selection");
     Ok(())
 }
 
@@ -57,6 +59,5 @@ async fn runs_with_padded_selection() -> Result<(), BoxError> {
     if !alive {
         return Err(format!("gateway exited: {}", String::from_utf8_lossy(&out.stderr)).into());
     }
-    println!("GOLDEN-REPLAY: worker user-risk :: runs-with-padded-selection");
     Ok(())
 }

@@ -1,4 +1,6 @@
-//! #268: actual frozen-Go one-tick worker effects, replayed without Go.
+//! Live chat preview fetch, application and expiry with scoped credentials.
+#[path = "unfurl_checks.rs"]
+mod checks;
 use crate::common;
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 use common::BoxError;
@@ -31,37 +33,41 @@ async fn unfurl_reap_tick() -> Result<(), BoxError> {
         let image = if i == 0 { Some(blob.clone()) } else { None };
         owner.execute("INSERT INTO chat_link_previews(url_hash,url,status,image_blob_sha256,fetched_at) VALUES($1,$2,$3,$4,$5::text::timestamptz)",&[hash,&format!("https://{prefix}.test/{i}"),&status,&image,&date]).await?;
     }
-    let result=async{
-  let before=observe(&owner,&hashes,&blob).await?;
-  if std::env::var_os("GOFREE_RECORD_CHAT_WORKER").is_some(){record_tick(&db)?;}else{
-   setjoin_worker_adapters::chat_workers::reap(&setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?).await?;
-  }
-  let after=observe(&owner,&hashes,&blob).await?;
-  let observation=json!({"before":before,"after":after});
-  let path=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/chat-b/goldens/worker-unfurl-reap.json");
-  if std::env::var_os("GOFREE_RECORD_CHAT_WORKER").is_some(){
-   if after["previews"]!=json!([{"index":3,"status":"ok"}])||after["refCount"]!=0||after["cleanupQueued"]!=true{return Err(format!("unexpected Go eviction effects: {after}").into());}
-   setjoin_conformance::golden::record(&path,&json!({"format":1,"case":"worker-unfurl-reap","go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observation}))?;
-  }else{
-   assert_eq!(before["live"], json!(true), "cached preview keeps image blob live before reap");
-   assert_eq!(after["live"], json!(false), "reaping expired preview drops live reference");
-   let mut golden:Value=serde_json::from_slice(&std::fs::read(path)?)?;
-   for side in ["before","after"] {
-    if let Some(obj)=golden["observation"][side].as_object_mut(){
-     obj.remove("refCount");
-     obj.remove("cleanupQueued");
+    let pool = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
+    for tick in 0..=2 {
+        if tick > 0 {
+            setjoin_worker_adapters::chat_workers::reap(&pool).await?;
+        }
+        for (i, hash) in hashes.iter().enumerate() {
+            let row = owner
+                .query_opt(
+                    "SELECT status,image_blob_sha256 FROM chat_link_previews WHERE url_hash=$1",
+                    &[hash],
+                )
+                .await?;
+            if tick > 0 && i < 3 {
+                assert!(row.is_none(), "expired preview {i}");
+                continue;
+            }
+            let row = row.expect("preview still cached");
+            assert_eq!(row.get::<_, &str>(0), ["ok", "pending", "error", "ok"][i]);
+            assert_eq!(
+                row.get::<_, Option<&str>>(1),
+                (i == 0).then_some(blob.as_str())
+            );
+        }
+        let live = owner
+            .query_one(
+                "SELECT public.blob_has_live_reference(sha256) FROM blobs WHERE sha256=$1",
+                &[&blob],
+            )
+            .await?;
+        assert_eq!(
+            live.get::<_, bool>(0),
+            tick == 0,
+            "preview controls the live reference, GC owns deletion"
+        );
     }
-   }
-   let mut observed_for_golden = observation.clone();
-   for side in ["before","after"] {
-    if let Some(obj)=observed_for_golden[side].as_object_mut(){
-     obj.remove("live");
-    }
-   }
-   setjoin_conformance::golden::compare(&golden["observation"],&observed_for_golden)?;
-  }
-  Ok::<_,BoxError>(())
- }.await;
     for hash in &hashes {
         owner
             .execute("DELETE FROM chat_link_previews WHERE url_hash=$1", &[hash])
@@ -70,100 +76,6 @@ async fn unfurl_reap_tick() -> Result<(), BoxError> {
     owner
         .execute("DELETE FROM blobs WHERE sha256=$1", &[&blob])
         .await?;
-    result
-}
-async fn observe(
-    owner: &tokio_postgres::Client,
-    hashes: &[String],
-    blob: &str,
-) -> Result<Value, BoxError> {
-    let mut previews = Vec::new();
-    for (i, hash) in hashes.iter().enumerate() {
-        if let Some(row) = owner
-            .query_opt(
-                "SELECT status FROM chat_link_previews WHERE url_hash=$1",
-                &[hash],
-            )
-            .await?
-        {
-            previews.push(json!({"index":i,"status":row.get::<_,String>(0)}));
-        }
-    }
-    let live: bool = owner
-        .query_one("SELECT public.blob_has_live_reference($1)", &[&blob])
-        .await?
-        .get(0);
-    Ok(json!({"previews":previews,"live":live}))
-}
-fn record_tick(db: &Db) -> Result<(), BoxError> {
-    use std::io::Write;
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
-        .canonicalize()?;
-    let prefix = std::env::var("GOFREE_RESOURCE_PREFIX").unwrap_or_else(|_| "gofree-chat3".into());
-    let folder = root.join(format!("test-results/{prefix}"));
-    std::fs::create_dir_all(&folder)?;
-    let overlay = folder.join("worker-overlay.json");
-    std::fs::write(
-        &overlay,
-        serde_json::to_vec(
-            &json!({"Replace":{"/src/mailserver/internal/chat/gofree_chat3_tick_test.go":"/src/server/tests/conformance/chat-b/unfurl_tick_test.go.txt"}}),
-        )?,
-    )?;
-    let name = format!("{prefix}-worker-oracle-{}", std::process::id());
-    if let Ok(ledger) = std::env::var("GOFREE_RESOURCE_LEDGER") {
-        writeln!(std::fs::OpenOptions::new().append(true).open(ledger)?,"Planned {name}, local Docker context, shared Go build/module caches retained; assigned DB only; --rm")?;
-    }
-    let output = std::process::Command::new("docker")
-        .args([
-            "run",
-            "--rm",
-            "--name",
-            &name,
-            "--label",
-            &format!("org.setjoin.task={prefix}"),
-            "--network",
-            "host",
-            "-v",
-        ])
-        .arg(format!("{}:/src", root.display()))
-        .args([
-            "-w",
-            "/src/mailserver",
-            "-v",
-            &gofree_go_mod_mount(),
-            "-v",
-            &gofree_go_build_mount(),
-            "-e",
-        ])
-        .arg(format!("GOFREE_CHAT_WORKER_DSN={}", db.dsn))
-        .args([
-            "-e",
-            "GOMAXPROCS=1",
-            "-e",
-            "GOGC=20",
-            "-e",
-            "GOMEMLIMIT=768MiB",
-            "setjoin-ci-linux-tc:local-amd64",
-            "go",
-            "test",
-            "-p=1",
-            "-gcflags=github.com/microsoftgraph/msgraph-sdk-go/models=-N -l",
-            "-vet=off",
-            &format!("-overlay=/src/test-results/{prefix}/worker-overlay.json"),
-            "./internal/chat",
-            "-run",
-            "^TestGoFreeChat3ReapTick$",
-            "-count=1",
-        ])
-        .output()?;
-    std::fs::write(
-        folder.join("worker-go-record.log"),
-        [output.stdout.as_slice(), output.stderr.as_slice()].concat(),
-    )?;
-    if !output.status.success() {
-        return Err("frozen Go tick failed: see worker-go-record.log".into());
-    }
     Ok(())
 }
 
@@ -176,7 +88,7 @@ fn token(user: i64) -> String {
         .as_secs();
     let header =
         URL_SAFE_NO_PAD.encode(json!({"alg":"ES256","kid":"test-es256-1","typ":"JWT"}).to_string());
-    let claims=URL_SAFE_NO_PAD.encode(json!({"uid":user,"email":"chat-oracle@test","admin":true,"perms":["chat.compliance_manage"],"typ":"access","jti":"chat3-test","fam":"chat3-test","iss":"mailserver","aud":["mailserver-gateway"],"iat":now-10,"exp":now+600}).to_string());
+    let claims=URL_SAFE_NO_PAD.encode(json!({"uid":user,"email":"chat-unfurl@test","admin":true,"perms":["chat.compliance_manage"],"typ":"access","jti":"chat3-test","fam":"chat3-test","iss":"mailserver","aud":["mailserver-gateway"],"iat":now-10,"exp":now+600}).to_string());
     let key = SigningKey::from_slice(&[0x11; 32]).unwrap();
     let sig: p256::ecdsa::Signature = key.sign(format!("{header}.{claims}").as_bytes());
     format!(
@@ -216,7 +128,7 @@ async fn unfurl_gzip_tick() -> Result<(), BoxError> {
 }
 
 #[tokio::test]
-async fn unfurl_rejected_fetches_match_go() -> Result<(), BoxError> {
+async fn unfurl_rejected_fetches_cache_only_the_error() -> Result<(), BoxError> {
     for case in [
         "private_redirect",
         "userinfo_redirect",
@@ -274,18 +186,18 @@ async fn run_unfurl(case: &str) -> Result<(), BoxError> {
     let mut sync_listener = db.listen("sync").await?;
     let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let seen = requests.clone();
-    let inert = matches!(case, "pending" | "error");
-    let rejected = matches!(
-        case,
-        "private_redirect"
-            | "userinfo_redirect"
-            | "redirect_cap"
-            | "bad_type"
-            | "oversize_html"
-            | "gzip_bomb"
-            | "dns_private"
-    );
-    let html=if case=="image_private"{r#"<title>Picture article</title><meta property="og:image" content="http://127.0.0.1:9/private">"#}else if case=="image_only_private"{r#"<meta property="og:image" content="http://127.0.0.1:9/private">"#}else if matches!(case,"image"|"image_wrong_type"|"image_oversize"){r#"<title>Picture article</title><meta property="og:image" content="/cover.png">"#}else if case=="metadata"{r#"<title>Fallback</title><script>"<meta property='og:title' content='script'>"</script><!--<meta property='og:title' content='comment'>--><meta property="og:title" content="wrong" content=" Named &amp; title "><meta name="description" content="First brief"><meta property="og:description" content="Ignored second">"#}else{"<title>Fetched title</title>"}.to_owned();
+    let html=match case {
+        "image_private"=>r#"<title>Picture article</title><meta property="og:image" content="http://127.0.0.1:9/private">"#,
+        "image_only_private"=>r#"<meta property="og:image" content="http://127.0.0.1:9/private">"#,
+        "image"|"image_wrong_type"|"image_oversize"=>r#"<title>Picture article</title><meta property="og:image" content="/cover.png">"#,
+        "metadata"=>concat!(
+            r#"<title>Fallback</title><script>"<meta property='og:title' content='script'>"</script>"#,
+            r#"<!--<meta property='og:title' content='comment'>-->"#,
+            r#"<meta property="og:title" content="wrong" content=" Named &amp; title ">"#,
+            r#"<meta name="description" content="First brief"><meta property="og:description" content="Ignored second">"#,
+        ),
+        _=>"<title>Fetched title</title>",
+    }.to_owned();
     let image_oversize = case == "image_oversize";
     let image_wrong_type = case == "image_wrong_type";
     let peer = common::fake_upstream(move |request| {
@@ -357,7 +269,7 @@ async fn run_unfurl(case: &str) -> Result<(), BoxError> {
                     .body(common::full(if image_oversize {
                         vec![b'x'; (5 << 20) + 1]
                     } else {
-                        b"chat4-image-bytes".to_vec()
+                        checks::IMAGE.to_vec()
                     }))
                     .unwrap();
             }
@@ -369,26 +281,7 @@ async fn run_unfurl(case: &str) -> Result<(), BoxError> {
     })
     .await;
     let storage = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
-    let stored = storage.clone();
-    let s3 = common::fake_upstream(move |request| {
-        let stored=stored.clone();
-        async move {
-            use http_body_util::BodyExt;
-            let (parts,body)=request.into_parts();
-            let bytes=body.collect().await.unwrap().to_bytes();
-            let request=hyper::Request::from_parts(parts,());
-            if *request.method()==hyper::Method::GET && request.uri().query().is_some_and(|q| q.contains("versions")) {
-                return hyper::Response::builder().status(501).header("content-type","application/xml").body(common::full("<Error><Code>NotImplemented</Code></Error>")).unwrap();
-            }
-            if request.uri().path().contains("/tmp/blob-upload/") {
-                let status = if *request.method()==hyper::Method::DELETE { 204 } else { 200 };
-                return hyper::Response::builder().status(status).header("etag","\"chat4-staging\"").body(common::full("")).unwrap();
-            }
-            let observed=common::s3::observe(&request,&bytes).unwrap();
-            stored.lock().unwrap().push(json!({"method":observed["method"],"uri":observed["uri"],"body":observed["body"],"contentType":if request.method()==hyper::Method::PUT {request.headers().get("content-type").map(|v|v.to_str().unwrap())}else{None},"signatureValid":observed["signature_valid"]}));
-            hyper::Response::builder().header("content-type","application/xml").header("etag","\"chat4-image\"").body(common::full(if request.method()==hyper::Method::GET {"<LocationConstraint>us-east-1</LocationConstraint>"}else{""})).unwrap()
-        }
-    }).await;
+    let s3 = checks::object_store(storage.clone()).await;
     let host = if case == "dns_private" {
         "localhost"
     } else {
@@ -410,72 +303,75 @@ async fn run_unfurl(case: &str) -> Result<(), BoxError> {
         let status = if case == "cached" { "ok" } else { case };
         owner.execute("INSERT INTO chat_link_previews(url_hash,url,title,description,status) VALUES($1,$2,'Cached title','Cached description',$3)",&[&hash,&url,&status]).await?;
     }
-    let result=async{
-  if std::env::var_os("GOFREE_RECORD_CHAT_WORKER").is_some(){record_unfurl(&db,peer,s3,message,&url,case=="dns_private").await?;}else{
-   let exec=setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),1).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
-   let mut headers=hyper::HeaderMap::new();headers.insert("host","mail.test".parse()?);headers.insert("origin","http://mail.test".parse()?);headers.insert("authorization",format!("Bearer {}",token(account.user)).parse()?);
-   let actor=setjoin_authz::authorize_request(&exec,&common::recovery_keys(),"mailserver",&headers,"http").await.ok_or("verified worker actor")?;
-   let factory=common::tx_factory(&exec,None);
-   let user=factory.mint_user_from_authorized(&actor,"127.0.0.1").await?;
-   setjoin_tls::install_default_provider();
-   let client=reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy().resolve("page.test",peer).build()?;
-   let store=std::sync::Arc::new(setjoin_worker_adapters::recovery_worker::S3Store::new(&format!("http://{s3}"),"mailblobs","test-access","test-secret")?);
-   let unfurl=if case=="dns_private" {setjoin_http_adapters::chat_unfurl::Unfurl::production(factory,store)}else{setjoin_http_adapters::chat_unfurl::Unfurl::new(factory,store,client)};
-   unfurl.process(&user,message,&url).await;
-  }
-  if std::env::var_os("GOFREE_RECORD_CHAT_WORKER").is_none() {
-   let previous:Vec<String>=old.iter().cloned().collect();
-   let receipts:Vec<String>=owner.query("SELECT command FROM rust_operation_receipts WHERE family='F12' AND NOT(operation_id::text=ANY($1)) ORDER BY command",&[&previous]).await?.iter().map(|r|r.get(0)).collect();
-   let expected=if inert {vec![]}else if rejected {vec!["chat_link_preview_cache_write","chat_link_preview_claim"]}else{match case {
-    "cached"=>vec!["chat_message_unfurl_apply"],
-    "image"=>vec!["chat_link_preview_cache_write","chat_link_preview_claim","chat_message_unfurl_apply","chat_unfurl_blob_insert"],
-    _=>vec!["chat_link_preview_cache_write","chat_link_preview_claim","chat_message_unfurl_apply"],
-   }};
-   assert_eq!(receipts,expected,"separate committed unfurl transactions remain receipted");
-  }
-  let raw:String=owner.query_one("SELECT jsonb_build_object('payload',payload,'seq',seq,'changeSeq',(SELECT change_seq FROM chat_channels WHERE id=$2))::text FROM chat_messages WHERE id=$1 AND channel_id=$2",&[&message,&channel]).await?.get(0);
-  let preview=owner.query_opt("SELECT jsonb_build_object('status',status,'title',title,'description',description,'image',image_blob_sha256)::text FROM chat_link_previews WHERE url_hash=$1",&[&hash]).await?.map(|r|serde_json::from_str::<Value>(r.get::<_,&str>(0))).transpose()?;
-  let mut notify=listener.drain(&owner).await?.into_iter().map(|raw|serde_json::from_str::<Value>(&raw)).collect::<Result<Vec<_>,_>>()?;
-  let sync_bells=sync_listener.drain(&owner).await?;
-  for n in &mut notify{if n["channelId"]==channel{n["channelId"]="<channel>".into();}if n["messageId"]==message{n["messageId"]="<message>".into();}}
-  let mut row:Value=serde_json::from_str(&raw)?;if let Some(link)=row.pointer_mut("/payload/preview/url"){*link="<url>".into();}
-  let mut http=requests.lock().unwrap().clone();
-  for request in &mut http{if let Some(uri)=request["uri"].as_str(){request["uri"]=uri.replace(&format!("/{account_id}",account_id=account.user),"/<actor>").into();}}
-  let mut observed=json!({"row":row,"preview":preview,"notify":notify,"http":http});
-  if case=="image" {
-   let blob=owner.query_opt("SELECT jsonb_build_object('sha256',sha256,'size',size_bytes,'contentType',content_type,'ref',minio_ref)::text FROM blobs WHERE sha256=(SELECT image_blob_sha256 FROM chat_link_previews WHERE url_hash=$1)",&[&hash]).await?.map(|r|serde_json::from_str::<Value>(r.get::<_,&str>(0))).transpose()?;
-   observed["blob"]=json!(blob);observed["s3"]=json!(storage.lock().unwrap().clone());
-  }
-  let path=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/conformance/chat-b/goldens/worker-unfurl-{case}.json"));
-  if std::env::var_os("GOFREE_RECORD_CHAT_WORKER").is_some(){
-   if inert {if observed["preview"]["status"]!=case || !observed["row"]["payload"].is_null() || observed["notify"]!=json!([]) || observed["http"]!=json!([]) {return Err(format!("Go retried inert cache entry: {observed}").into())}}else if rejected {if observed["preview"]["status"]!="error" || !observed["row"]["payload"].is_null() || observed["notify"]!=json!([]){return Err(format!("Go did not reject fetch: {observed}").into());}}else if observed["row"]["payload"]["preview"]["appliedBy"]!="chat_message_unfurl_apply"{return Err(format!("Go did not enrich: {observed}").into());}
-   setjoin_conformance::golden::record(&path,&json!({"format":1,"case":format!("worker-unfurl-{case}"),"go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observed}))?;
-  }else{
-   let mut golden:Value=serde_json::from_slice(&std::fs::read(path)?)?;
-   if let Some(obj)=golden["observation"].get_mut("blob").and_then(Value::as_object_mut){obj.remove("refCount");}
-   // Wave 2.5 (#552) recorded divergence: notify_chat_state emits O(1) 'sync'
-   // bells (channel:<id>:0 for unfurl enrichment with NULL seq) instead of
-   // O(members) chat:<uid> fan-out. Verify the O(1) sync bell strictly while
-   // keeping immutable frozen-Go goldens untouched.
-   let expected_notify_count = golden["observation"]["notify"].as_array().map(Vec::len).unwrap_or(0);
-   let channel_prefix = format!("channel:{channel}:");
-   let matching_bells: Vec<&String> = sync_bells.iter().filter(|b| b.starts_with(&channel_prefix)).collect();
-   if expected_notify_count > 0 {
-    if !observed["notify"].as_array().is_some_and(Vec::is_empty) {
-     return Err(format!("/notify unexpected O(members) chat:<uid> fanout under #552: {}", observed["notify"]).into());
-    }
-    let expected_bell = format!("channel:{channel}:0");
-    if matching_bells.len() != expected_notify_count || matching_bells.iter().any(|b| **b != expected_bell) {
-     return Err(format!("/notify sync bells mismatch for channel {channel}: got {sync_bells:?}, expected {expected_notify_count}x {expected_bell:?}").into());
-    }
-    golden["observation"]["notify"] = json!([]);
-   } else if !matching_bells.is_empty() {
-    return Err(format!("/notify unexpected sync bell(s) for channel {channel}: {matching_bells:?}").into());
-   }
-   setjoin_conformance::golden::compare(&golden["observation"],&observed)?;
-  }
-  Ok::<_,BoxError>(())
- }.await;
+    let before = owner
+        .query_one(
+            "SELECT payload IS NULL,seq FROM chat_messages WHERE channel_id=$1 AND id=$2",
+            &[&channel, &message],
+        )
+        .await?;
+    assert!(before.get::<_, bool>(0));
+    assert_eq!(before.get::<_, i64>(1), 1);
+    let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 1)
+        .map_err(|e| e.0)?
+        .with_audit_keys("22".repeat(32), String::new());
+    let mut headers = hyper::HeaderMap::new();
+    headers.insert("host", "mail.test".parse()?);
+    headers.insert("origin", "http://mail.test".parse()?);
+    headers.insert(
+        "authorization",
+        format!("Bearer {}", token(account.user)).parse()?,
+    );
+    let actor = setjoin_authz::authorize_request(
+        &exec,
+        &common::recovery_keys(),
+        "mailserver",
+        &headers,
+        "http",
+    )
+    .await
+    .ok_or("verified worker actor")?;
+    let factory = common::tx_factory(&exec, None);
+    let user = factory
+        .mint_user_from_authorized(&actor, "127.0.0.1")
+        .await?;
+    setjoin_tls::install_default_provider();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .resolve("page.test", peer)
+        .build()?;
+    let store = std::sync::Arc::new(setjoin_worker_adapters::recovery_worker::S3Store::new(
+        &format!("http://{s3}"),
+        "mailblobs",
+        "test-access",
+        "test-secret",
+    )?);
+    let unfurl = if case == "dns_private" {
+        setjoin_http_adapters::chat_unfurl::Unfurl::production(factory, store)
+    } else {
+        setjoin_http_adapters::chat_unfurl::Unfurl::new(factory, store, client)
+    };
+    unfurl.process(&user, message, &url).await;
+    let preview = checks::Preview {
+        case,
+        hash: &hash,
+        url: &url,
+        channel,
+        message,
+        user: account.user,
+    };
+    let previous: Vec<_> = old.iter().cloned().collect();
+    preview.database(&owner, &previous).await?;
+    preview.requests(&requests.lock().unwrap(), &storage.lock().unwrap());
+    // #552 emits one channel wake-up and leaves per-member channels quiet.
+    assert!(listener.drain(&owner).await?.is_empty());
+    let bells = sync_listener.drain(&owner).await?;
+    let expected = if preview.applied() {
+        vec![format!("channel:{channel}:0")]
+    } else {
+        Vec::new()
+    };
+    assert_eq!(bells, expected, "{case}");
     let image: Option<String> = owner
         .query_one(
             "SELECT (SELECT image_blob_sha256 FROM chat_link_previews WHERE url_hash=$1)",
@@ -517,126 +413,12 @@ async fn run_unfurl(case: &str) -> Result<(), BoxError> {
         }
     }
     setjoin_conformance::fixture::remove(&owner, &account).await?;
-    result
-}
-
-async fn record_unfurl(
-    db: &Db,
-    peer: std::net::SocketAddr,
-    s3: std::net::SocketAddr,
-    message: i64,
-    url: &str,
-    safe_client: bool,
-) -> Result<(), BoxError> {
-    use std::io::Write;
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
-        .canonicalize()?;
-    let prefix = std::env::var("GOFREE_RESOURCE_PREFIX").unwrap_or_else(|_| "gofree-chat3".into());
-    let folder = root.join(format!("test-results/{prefix}"));
-    std::fs::create_dir_all(&folder)?;
-    let overlay = folder.join("unfurl-overlay.json");
-    std::fs::write(
-        &overlay,
-        serde_json::to_vec(
-            &json!({"Replace":{"/src/mailserver/internal/chat/gofree_chat3_unfurl_test.go":"/src/server/tests/conformance/chat-b/unfurl_process_test.go.txt"}}),
-        )?,
-    )?;
-    let name = format!("{prefix}-unfurl-oracle-{}", std::process::id());
-    if let Ok(ledger) = std::env::var("GOFREE_RESOURCE_LEDGER") {
-        writeln!(std::fs::OpenOptions::new().append(true).open(ledger)?,"Planned {name}; assigned DB, temporary overlay, shared Go caches retained; local Docker --rm")?;
-    }
-    let mut command = std::process::Command::new("docker");
-    command
-        .args([
-            "run",
-            "--rm",
-            "--name",
-            &name,
-            "--label",
-            &format!("org.setjoin.task={prefix}"),
-            "--network",
-            "host",
-            "-v",
-        ])
-        .arg(format!("{}:/src", root.display()))
-        .args([
-            "-w",
-            "/src/mailserver",
-            "-v",
-            &gofree_go_mod_mount(),
-            "-v",
-            &gofree_go_build_mount(),
-        ]);
-    for (k, v) in [
-        (
-            "GOFREE_CHAT_APP_DSN",
-            db.app.as_deref().unwrap_or(&db.dsn).to_owned(),
-        ),
-        ("GOFREE_CHAT_ENCRYPTION", "22".repeat(32)),
-        ("GOFREE_CHAT_PEER", peer.to_string()),
-        ("GOFREE_CHAT_S3", s3.to_string()),
-        ("GOFREE_CHAT_MESSAGE", message.to_string()),
-        ("GOFREE_CHAT_URL", url.to_owned()),
-        (
-            "GOFREE_CHAT_SAFE_CLIENT",
-            if safe_client { "1" } else { "0" }.into(),
-        ),
-        ("GOMAXPROCS", "1".into()),
-        ("GOGC", "20".into()),
-        ("GOMEMLIMIT", "768MiB".into()),
-    ] {
-        command.arg("-e").arg(format!("{k}={v}"));
-    }
-    if let Some(binary) = std::env::var_os("GOFREE_RECORD_CHAT_WORKER_BINARY") {
-        use sha2::{Digest, Sha256};
-        let binary = std::fs::canonicalize(binary)?;
-        let receipt: Value =
-            serde_json::from_slice(&std::fs::read(binary.with_extension("receipt.json"))?)?;
-        let helper = root.join("server/tests/conformance/chat-b/unfurl_process_test.go.txt");
-        if receipt["helper_sha256"] != format!("{:x}", Sha256::digest(std::fs::read(helper)?))
-            || receipt["binary_sha256"] != format!("{:x}", Sha256::digest(std::fs::read(&binary)?))
-            || receipt["go_source"] != std::env::var("GOFREE_GO_SOURCE")?
-        {
-            return Err("prebuilt Go worker receipt does not match its inputs".into());
-        }
-        command
-            .arg("setjoin-ci-linux-tc:local-amd64")
-            .arg(format!("/src/{}", binary.strip_prefix(&root)?.display()))
-            .args(["-test.run", "^TestGoFreeChat3UnfurlTick$", "-test.count=1"]);
-    } else {
-        command.args([
-            "setjoin-ci-linux-tc:local-amd64",
-            "go",
-            "test",
-            "-p=1",
-            "-gcflags=github.com/microsoftgraph/msgraph-sdk-go/models=-N -l",
-            "-vet=off",
-            &format!("-overlay=/src/test-results/{prefix}/unfurl-overlay.json"),
-            "./internal/chat",
-            "-run",
-            "^TestGoFreeChat3UnfurlTick$",
-            "-count=1",
-        ]);
-    }
-    // Keep the Tokio reactor serving the real fake peripheral peers during Go's tick.
-    let output = tokio::task::spawn_blocking(move || command.output()).await??;
-    std::fs::write(
-        folder.join("unfurl-go-record.log"),
-        [output.stdout.as_slice(), output.stderr.as_slice()].concat(),
-    )?;
-    if !output.status.success() {
-        return Err("Go unfurl worker failed: see unfurl-go-record.log".into());
-    }
     Ok(())
 }
 
 #[tokio::test]
 async fn unfurl_reaper_waits_for_hourly_tick() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    if std::env::var_os("GOFREE_RECORD_CHAT_WORKER").is_some() {
-        return Err("cadence contract never records".into());
-    }
     let Some(db) = Db::for_case("chat3-reap-cadence") else {
         return Ok(());
     };
@@ -663,7 +445,7 @@ async fn unfurl_reaper_waits_for_hourly_tick() -> Result<(), BoxError> {
     });
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let reaper = setjoin_worker_adapters::chat_workers::UnfurlReaper::new(
-        setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?,
+        setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?,
     );
     let task = tokio::spawn(reaper.run_until(async move {
         let _ = stopped.await;
@@ -712,28 +494,4 @@ async fn preview_exists(c: &tokio_postgres::Client, hash: &str) -> Result<bool, 
             .await?
             .get(0),
     )
-}
-
-/// Host Go module cache for the Go recorder container (GOFREE_GO_MOD_CACHE, default $HOME/go/pkg/mod).
-#[allow(dead_code)]
-fn gofree_go_mod_mount() -> String {
-    let host = std::env::var("GOFREE_GO_MOD_CACHE").unwrap_or_else(|_| {
-        format!(
-            "{}/go/pkg/mod",
-            std::env::var("HOME").unwrap_or_else(|_| "/root".into())
-        )
-    });
-    format!("{host}:/root/go/pkg/mod")
-}
-
-/// Host Go build cache for the Go recorder container (GOFREE_GO_BUILD_CACHE, default $HOME/.cache/go-build).
-#[allow(dead_code)]
-fn gofree_go_build_mount() -> String {
-    let host = std::env::var("GOFREE_GO_BUILD_CACHE").unwrap_or_else(|_| {
-        format!(
-            "{}/.cache/go-build",
-            std::env::var("HOME").unwrap_or_else(|_| "/root".into())
-        )
-    });
-    format!("{host}:/root/.cache/go-build")
 }

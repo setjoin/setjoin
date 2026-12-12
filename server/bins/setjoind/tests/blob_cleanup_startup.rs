@@ -29,6 +29,9 @@ fn gateway(
     {
         command.env(k, v);
     }
+    if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", path);
+    }
     command.spawn_boot()
 }
 
@@ -53,7 +56,6 @@ async fn starts_with_explicit_selection() -> Result<(), BoxError> {
     let running = child.try_wait()?.is_none();
     stop(&mut child);
     assert!(running, "blob-cleanup must start");
-    println!("GOLDEN-REPLAY: worker blob-cleanup :: starts-with-explicit-selection");
     Ok(())
 }
 
@@ -82,7 +84,6 @@ async fn starts_with_padded_selection_and_stops_on_sigterm() -> Result<(), BoxEr
     let running = child.try_wait()?.is_none();
     stop(&mut child);
     assert!(running, "gateway without the worker should start");
-    println!("GOLDEN-REPLAY: worker blob-cleanup :: starts-with-padded-selection");
     Ok(())
 }
 

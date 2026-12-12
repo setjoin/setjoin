@@ -231,4 +231,4 @@ and `scim_remove_group_members` (#390, owner-approved 2026-11-05).
 requires `identity.write`. The reducers `field_policy_upsert` and `field_policy_delete`
 repeat the check. See `field_policy_reach_uses_the_route_permission`.
 
-Catalog runtime (#400): [CATALOG.md](CATALOG.md).
+See [catalog worker lifecycle and verification](CATALOG.md) for identity sources (#400).

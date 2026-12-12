@@ -20,7 +20,7 @@ impl Drop for Process {
 fn spawn(
     name: &str,
     address: std::net::SocketAddr,
-    go: std::net::SocketAddr,
+    auth_peer: std::net::SocketAddr,
     keys: std::net::SocketAddr,
     db: &Db,
     workers: &[(&str, &str)],
@@ -28,15 +28,15 @@ fn spawn(
     let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
     command.arg("--subsystems=http,workers");
     command
-        .arg0(format!("gofree-admin11-gateway-{name}"))
+        .arg0(format!("admin-worker-host-{name}"))
         .env_clear()
         .env("GATEWAY_LISTEN", address.to_string())
-        .env("AUTHSERVER_URL", format!("http://{go}"))
+        .env("AUTHSERVER_URL", format!("http://{auth_peer}"))
         .env("DB_DSN", db.app_dsn())
         .env("DB_WORKER_DSN", db.worker_dsn())
         .env("DB_DIRECT_DSN", &db.direct)
         .env("DB_ENCRYPTION_KEY", "22".repeat(32))
-        .env("JWT_SECRET", "blobs1-test-jwt-secret-for-recording")
+        .env("JWT_SECRET", "admin-worker-local-test-signing-key")
         .env(
             "AUTHSERVER_JWKS_URL",
             format!("http://{keys}/.well-known/jwks.json"),
@@ -45,6 +45,9 @@ fn spawn(
         .env("ADMIN_RATE_LIMIT", "100000")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", path);
+    }
     for (key, value) in workers {
         command.env(key, value);
     }
@@ -56,7 +59,7 @@ async fn admin_job_workers_start_with_explicit_selection() -> Result<(), BoxErro
     let Some(db) = Db::for_case("admin-job-workers-startup-guard") else {
         return Ok(());
     };
-    let go = common::fake_upstream(|_| async { Response::new(full("go")) }).await;
+    let auth_peer = common::fake_upstream(|_| async { Response::new(full("{}")) }).await;
     let keys = common::fake_upstream(|_| async { Response::new(full("{}")) }).await;
     for name in [
         "bulk-role-jobs",
@@ -71,7 +74,7 @@ async fn admin_job_workers_start_with_explicit_selection() -> Result<(), BoxErro
             let mut process = spawn(
                 label,
                 address,
-                go,
+                auth_peer,
                 keys,
                 &db,
                 &[("RUST_WORKERS_ON", &selection)],

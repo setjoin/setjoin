@@ -124,7 +124,7 @@ setjoin-jmap = { path = "../../crates/domains/jmap" }
 setjoin-meet = { path = "../../crates/domains/meet" }
 setjoin-mime = { path = "../../crates/mime" }
 setjoin-office = { path = "../../crates/domains/office" }
-setjoin-push = { path = "../../crates/push", features = ["oracle-loopback"] }
+setjoin-push = { path = "../../crates/push", features = ["test-loopback"] }
 setjoin-user-settings = { path = "../../crates/domains/user-settings" }
 setjoind = { path = ".", features = ["route-tests"] }
 sha1 = "=0.10.7"

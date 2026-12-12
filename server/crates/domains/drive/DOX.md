@@ -132,12 +132,17 @@ per-user ACL mutation budget commits independently. Exhaustion returns
 each request. `BZ252` maps to 400, `BZ253` to 403, and `BZ254` and `BZ256`
 to 409. These ACL errors carry class detail without a slug.
 
-[`DriveWatch`](src/watch.rs) listens to `drive` with `DB_DIRECT_DSN`.
-It resolves changes or locks and eligible ancestor watchers with
-`DB_WORKER_DSN`. The watcher must request the operation and retain
-`read_metadata`. Delivery uses `drive-watch:<uid>` with a process-local
-60-second deduplication window per user, node and operation. Select this
-worker with `RUST_WORKERS_ON=drive-watch`.
+The [`drive-watch`](src/watch.rs) worker listens on `drive` with `DB_DIRECT_DSN`. Its two
+notification shapes are a change with `spaceId` and `seq` or a lock with
+`spaceId`, `kind` set to `lock` and `nodeId`. The worker requires integer IDs,
+exact field names and one complete JSON object. It drops extra, ambiguous
+and malformed fields before any lookup.
+
+Select `RUST_WORKERS_ON=drive-watch` and use `DB_WORKER_DSN` to resolve
+the change and its ancestors. Only current watchers with `read_metadata`
+and matching operations receive events on `drive-watch:<uid>`. A process
+suppresses repeats for the same user, node and operation for 60 seconds.
+Verify `drive_watch::` and `drive_watch_startup::` in `setjoind --test suite_misc`.
 
 ## Mailbox-less guest admission (#188)
 

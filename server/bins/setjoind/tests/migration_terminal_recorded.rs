@@ -1,22 +1,18 @@
-//! #457: terminal `migration.completed` / `migration.failed` webhook events from the Rust
-//! migration runner. Frozen Go's real Orchestrator (overlay
-//! `tests/conformance/drain/migration_terminal_tick_test.go.txt`) runs the same steps over
-//! the same seed against a fake receiver; the Rust orchestrator must deliver the same
-//! requests (path, signature, exact body) and leave the same job, delivery and publication
-//! rows. Record: `GOFREE_RECORD_DRAIN=all GOFREE_GO_SOURCE=<sha>`; replay needs no Go.
+//! Terminal transitions and startup recovery must commit one scoped event per job.
+//! A publication can be observed before dispatch or after two worker passes.
 use crate::common;
-use crate::drain_oracle;
+use crate::common::BoxError;
+use crate::delivered::{self, Event};
 use common::webhook_receiver::{self as hooks, Seen};
-use drain_oracle::{settle, BoxError, GoTick};
 use serde_json::{json, Value};
-use setjoin_conformance::{fixture, harness::Db};
 use setjoin_admin_adapters::migration_runner::{Config, Dialer, Orchestrator};
+use setjoin_conformance::{fixture, harness::Db};
 use std::sync::Arc;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const ROOT: &str = "gofree-migration-root";
 
-async fn run(name: &str, outbox: bool) -> Result<(), BoxError> {
+async fn run(dispatch: bool) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("migration-terminal") else {
         return Ok(());
@@ -67,101 +63,95 @@ async fn run(name: &str, outbox: bool) -> Result<(), BoxError> {
             ).await?.get(0);
             ids.push(id);
         }
-        let steps = format!("complete:{},fail:{},cancel:{},complete:{},complete:{},recover", ids[0], ids[1], ids[4], ids[4], ids[5]);
-        if std::env::var_os("GOFREE_RECORD_DRAIN").is_some() {
-            GoTick {
-                package: "internal/migration",
-                overlay: "migration_terminal_tick_test.go.txt",
-                test: "TestGoFreeMigrationTerminal",
-                file: "gofree_migration_terminal_test.go",
-                env: vec![
-                    ("GOFREE_DRAIN_DSN".into(), db.dsn.clone()),
-                    ("GOFREE_WEBHOOK_MASTER".into(), hooks::MASTER.into()),
-                    ("GOFREE_MIGRATION_STEPS".into(), steps.clone()),
-                ],
-                docker: vec![],
-            }
-            .run_with(&[("internal/webhook", "gofree_unguarded_export.go", "webhook_unguarded_export.go.txt")])?;
-        } else {
-            let dispatcher = hooks::unguarded(&db.dsn)?;
-            let orchestrator = Orchestrator::new(Config {
-                db: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?,
-                store: Arc::new(NoStore),
-                root: ROOT.into(),
-                dialer: Dialer::system(),
-                dispatcher: Some(dispatcher.clone()),
-            });
-            for step in steps.split(',') {
-                if step == "recover" {
-                    orchestrator.recover_stuck().await?;
-                } else {
-                    let (phase, id) = step.split_once(':').unwrap();
-                    let _ = orchestrator.orchestrate(id.parse()?, phase, None).await;
-                }
-            }
-            if !outbox {
-                setjoin_worker_adapters::webhook::PublicationWorker::new(dispatcher.clone()).tick().await;
-            }
-            dispatcher.shutdown().await;
+
+        let dispatcher = hooks::unguarded(db.worker_dsn())?;
+        let orchestrator = Orchestrator::new(Config {
+            db: setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4)?,
+            store: Arc::new(NoStore),
+            root: ROOT.into(),
+            dialer: Dialer::system(),
+            dispatcher: Some(dispatcher.clone()),
+        });
+        assert_eq!(orchestrator.orchestrate(ids[0], "complete", None).await?, "completed");
+        assert_eq!(orchestrator.orchestrate(ids[1], "fail", None).await?, "failed");
+        for phase in ["cancel","complete"] {
+            let error = orchestrator.orchestrate(ids[4], phase, None).await.unwrap_err();
+            assert!(error.contains("BZ048"), "{error}");
         }
-        // Job ids are run-specific: name each by its seed position in every body.
-        let label = |text: String| {
-            let mut text = text;
-            for (i, id) in ids.iter().enumerate() {
-                for form in [format!("\\\"job_id\\\":{id}}}"), format!("\\\"job_id\\\": {id}}}")] {
-                    text = text.replace(&form, &format!("\\\"job_id\\\":\\\"<job{i}>\\\"}}"));
-                }
-            }
-            text
-        };
-        let mut jobs = Vec::new();
-        for (i, id) in ids.iter().enumerate() {
-            let row = owner.query_one("SELECT status,error_log::text,source_config_enc IS NOT NULL FROM migration_jobs WHERE id=$1", &[id]).await?;
-            jobs.push(json!([i, row.get::<_, String>(0), row.get::<_, String>(1), row.get::<_, bool>(2)]));
+        assert_eq!(orchestrator.orchestrate(ids[5], "complete", None).await?, "completed");
+        assert_eq!(orchestrator.recover_stuck().await?, 2);
+        assert_eq!(orchestrator.recover_stuck().await?, 0);
+        if dispatch {
+            let worker = setjoin_worker_adapters::webhook::PublicationWorker::new(dispatcher.clone());
+            worker.tick().await;
+            worker.tick().await;
         }
-        let publications: Vec<Value> = owner
-            .query("SELECT event_type,audience,state,subject_user_id=ANY($1),subject_mailbox_id IS NOT NULL FROM webhook_publications ORDER BY event_type,audience,subject_user_id", &[&accounts.iter().map(|a| a.user).collect::<Vec<_>>()])
-            .await?
-            .iter()
-            .map(|r| json!([r.get::<_, String>(0), r.get::<_, String>(1), r.get::<_, String>(2), r.get::<_, bool>(3), r.get::<_, bool>(4)]))
-            .collect();
-        let relabel = |value: Value| serde_json::from_str::<Value>(&label(value.to_string())).unwrap();
-        let deliveries = relabel(hooks::deliveries(&owner).await?);
-        let requests = relabel(hooks::requests(&seen));
-        if outbox {
-            settle(
-                name,
-                json!({
-                    "jobs": jobs, "publications": publications,
-                    "deliveries": deliveries,
-                    "requests": requests,
-                }),
-                std::env::var_os("GOFREE_RECORD_DRAIN").is_some(),
-            )
-        } else {
-            // #762 retired feature.webhook_publication_outbox (always ON): all 5 publications
-            // enroll into webhook_publications, and PublicationWorker::tick() drains them to
-            // /org (5), /self-a..d (4), and /self-e (1, fallback user audience when target_mailbox
-            // does not belong to user e).
-            assert_eq!(publications.len(), 5, "all 5 publications drained via outbox: {publications:?}");
-            assert!(publications.iter().all(|p| p[2] == "delivered"), "expected all delivered: {publications:?}");
-            let del_arr = deliveries.as_array().ok_or("deliveries array")?;
-            let req_arr = requests.as_array().ok_or("requests array")?;
-            assert_eq!(del_arr.len(), 10, "expected 10 outbox deliveries: {deliveries}");
-            assert_eq!(req_arr.len(), 10, "expected 10 outbox HTTP requests: {requests}");
-            let paths: Vec<&str> = req_arr.iter().filter_map(|r| r["path"].as_str()).collect();
-            assert_eq!(paths.iter().filter(|&&p| p == "/org").count(), 5);
-            for self_path in ["/self-a", "/self-b", "/self-c", "/self-d", "/self-e"] {
-                assert!(paths.contains(&self_path), "missing {self_path} in {paths:?}");
+        dispatcher.shutdown().await;
+        let mut events = Vec::new();
+        for (i, (account, status, mailbox, paths)) in [
+            (a, "completed", Some(a.mailbox), &["/org", "/self-a"]),
+            (b, "failed", None, &["/org", "/self-b"]),
+            (c, "failed", Some(c.mailbox), &["/org", "/self-c"]),
+            (d, "failed", None, &["/org", "/self-d"]),
+            (a, "cancelled", None, &["/org", "/self-a"]),
+            (e, "completed", None, &["/org", "/self-e"]),
+        ].into_iter().enumerate() {
+            let job = owner.query_one(
+                "SELECT status, error_log::text, source_config_enc IS NULL, completed_at IS NOT NULL
+                 FROM migration_jobs WHERE id=$1 AND user_id=$2", &[&ids[i], &account.user],
+            ).await?;
+            assert_eq!(job.get::<_,&str>(0), status);
+            let errors = if i == 2 || i == 3 {
+                json!(["startup_recovery: gateway restart during migration"])
+            } else {
+                json!([])
+            };
+            assert_eq!(serde_json::from_str::<Value>(job.get(1))?, errors);
+            assert!(job.get::<_,bool>(2));
+            assert_eq!(job.get::<_,bool>(3),status=="completed");
+            if status=="cancelled" {
+                continue;
             }
-            assert!(req_arr.iter().all(|r| r["signature"] == "<valid>"));
-            Ok(())
+            let kind = if status=="completed" { "migration.completed" } else { "migration.failed" };
+            let id = format!("migration-{}-{status}", ids[i]);
+            let publication = owner.query_one(
+                "SELECT event_type,source,audience,subject_mailbox_id,payload::text,state,attempt_count,
+                        completed_at IS NOT NULL,lease_owner IS NULL AND lease_expires_at IS NULL AND last_error IS NULL
+                 FROM webhook_publications WHERE event_id=$1 AND subject_user_id=$2",
+                &[&id,&account.user],
+            ).await?;
+            let data = json!({"job_id":ids[i]});
+            assert_eq!(publication.get::<_,&str>(0),kind);
+            assert_eq!(publication.get::<_,&str>(1),"mailserver/gateway");
+            assert_eq!(publication.get::<_,&str>(2), if mailbox.is_some() { "mailbox" } else { "user" });
+            assert_eq!(publication.get::<_,Option<i64>>(3), mailbox);
+            assert_eq!(serde_json::from_str::<Value>(publication.get(4))?,data);
+            assert_eq!(publication.get::<_,&str>(5), if dispatch { "delivered" } else { "pending" });
+            assert_eq!(publication.get::<_,i32>(6), i32::from(dispatch));
+            assert_eq!(publication.get::<_,bool>(7), dispatch);
+            assert!(publication.get::<_,bool>(8));
+            if dispatch {
+                events.push(Event { id:Some(id), source:"mailserver/gateway", kind, data, paths });
+            }
         }
+        let count = owner.query_one("SELECT count(*) FROM webhook_publications", &[]).await?;
+        assert_eq!(count.get::<_,i64>(0),5, "cancelled job must not publish");
+        delivered::check(&owner,&seen,events).await
     }
     .await;
-    let _ = hooks::clear(&owner).await;
-    let _ = owner.execute("DELETE FROM webhook_publications WHERE subject_user_id=ANY($1)", &[&accounts.iter().map(|a| a.user).collect::<Vec<_>>()]).await;
-    let _ = owner.execute("DELETE FROM migration_jobs WHERE user_id=ANY($1)", &[&accounts.iter().map(|a| a.user).collect::<Vec<_>>()]).await;
+    hooks::clear(&owner).await?;
+    owner
+        .execute(
+            "DELETE FROM webhook_publications WHERE subject_user_id=ANY($1)",
+            &[&accounts.iter().map(|a| a.user).collect::<Vec<_>>()],
+        )
+        .await?;
+    owner
+        .execute(
+            "DELETE FROM migration_jobs WHERE user_id=ANY($1)",
+            &[&accounts.iter().map(|a| a.user).collect::<Vec<_>>()],
+        )
+        .await?;
     for account in &accounts {
         fixture::remove(&owner, account).await?;
     }
@@ -181,10 +171,10 @@ impl setjoin_worker_adapters::recovery_worker::ObjectStore for NoStore {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn migration_terminal_events_delivered_from_outbox() -> Result<(), BoxError> {
-    run("migration-terminal-events", false).await
+    run(true).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn migration_terminal_events_enrolled_in_publication_outbox() -> Result<(), BoxError> {
-    run("migration-terminal-events-outbox", true).await
+    run(false).await
 }

@@ -22,12 +22,8 @@ pub async fn execute(action: &str, args: &[String]) -> Result<(), String> {
         return Err("DB_ENCRYPTION_KEY is required to encrypt imported private keys (set it to the SAME value the gateway uses, or pass --dry-run to validate only)".into());
     }
     let path = &positional[0];
-    let data = std::fs::read(path).map_err(|e| {
-        format!(
-            "open manifest: open {path}: {}",
-            crate::flags::go_io_error(&e)
-        )
-    })?;
+    let data = std::fs::read(path)
+        .map_err(|e| format!("open manifest: open {path}: {}", crate::flags::io_error(&e)))?;
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
@@ -170,7 +166,7 @@ pub async fn execute(action: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 fn read_file(path: &str) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|e| format!("open {path}: {}", crate::flags::go_io_error(&e)))
+    std::fs::read(path).map_err(|e| format!("open {path}: {}", crate::flags::io_error(&e)))
 }
 struct Certificate {
     emails: Vec<String>,

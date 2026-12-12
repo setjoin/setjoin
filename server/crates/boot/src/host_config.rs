@@ -515,14 +515,13 @@ fn normalize_yaml_underscore_numbers(yaml: &str) -> String {
                     edits.push((start, end, format!("\"{normalized}\"")));
                 }
             }
-            ScalarStyle::SingleQuoted => {
+            ScalarStyle::SingleQuoted
                 if end >= start + 2
                     && yaml.as_bytes().get(start) == Some(&b'\'')
                     && yaml.as_bytes().get(end - 1) == Some(&b'\'')
-                    && yaml.get(start + 1..end - 1) == Some(text.as_ref())
-                {
-                    edits.push((start, end, format!("'{normalized}'")));
-                }
+                    && yaml.get(start + 1..end - 1) == Some(text.as_ref()) =>
+            {
+                edits.push((start, end, format!("'{normalized}'")));
             }
             _ => {}
         }

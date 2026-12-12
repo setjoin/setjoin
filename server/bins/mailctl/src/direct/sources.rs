@@ -167,14 +167,7 @@ pub async fn execute(action: &str, args: &[String]) -> Result<(), String> {
     }
     if truth(value(&fs, "json")) {
         let raw = serde_json::to_string_pretty(&report).unwrap();
-        println!(
-            "{}",
-            raw.replace('<', "\\u003c")
-                .replace('>', "\\u003e")
-                .replace('&', "\\u0026")
-                .replace('\u{2028}', "\\u2028")
-                .replace('\u{2029}', "\\u2029")
-        );
+        println!("{raw}");
     } else {
         print_report(&report);
     }

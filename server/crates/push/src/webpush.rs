@@ -114,7 +114,7 @@ pub(crate) async fn send(
     let sig = vapid
         .sign(&rng, unsigned.as_bytes())
         .map_err(|_| "webpush send: could not sign VAPID")?;
-    // Frozen Go supplies only VAPIDPrivateKey, leaving the advertised public key empty.
+    // Existing deployments supply only a private key and advertise an empty public key.
     let authorization = format!(
         "vapid t={unsigned}.{}, k=",
         URL_SAFE_NO_PAD.encode(sig.as_ref())
@@ -130,10 +130,10 @@ pub(crate) async fn send(
         .await
         .map_err(|_| denied())?
         .collect::<Vec<_>>();
-    #[cfg(not(feature = "oracle-loopback"))]
+    #[cfg(not(feature = "test-loopback"))]
     let allow_loopback = false;
-    #[cfg(feature = "oracle-loopback")]
-    let allow_loopback = env("MAILCTL_ORACLE_WEBPUSH_LOOPBACK") == "1"
+    #[cfg(feature = "test-loopback")]
+    let allow_loopback = env("MAILCTL_TEST_WEBPUSH_LOOPBACK") == "1"
         && addresses.iter().all(|a| a.ip().is_loopback());
     if addresses.is_empty() || (!allow_loopback && addresses.iter().any(|a| blocked(a.ip()))) {
         return Err(denied());

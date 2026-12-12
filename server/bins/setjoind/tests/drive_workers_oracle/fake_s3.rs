@@ -1,4 +1,4 @@
-//! A stateful in-memory fake S3 for the Drive worker oracle (#409). It answers
+//! A stateful in-memory fake S3 for Drive workers (#409). It answers
 //! bucket-location probes, ListObjectsV2 (prefix, start-after, max-keys,
 //! continuation token, `encoding-type=url`), object GET/PUT/DELETE and
 //! `PUT ?retention`, and logs every request that is not a location probe.
@@ -267,6 +267,16 @@ impl DriveS3 {
     /// Requests since the last call, in arrival order.
     pub fn take_log(&self) -> Vec<Value> {
         std::mem::take(&mut self.state.lock().unwrap().log)
+    }
+
+    /// Inspect stored bytes independently of the HTTP transcript.
+    pub fn bytes(&self, key: &str) -> Option<Vec<u8>> {
+        self.state
+            .lock()
+            .unwrap()
+            .objects
+            .get(key)
+            .map(|(bytes, _)| bytes.clone())
     }
 
     /// Keys still stored, sorted.

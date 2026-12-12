@@ -1,25 +1,14 @@
-//! #408: seed-plus-one-tick oracle for `push-intent-drain`. Frozen Go's real
-//! `pushjobs.Worker.Run` (overlay `tests/conformance/drain/`) runs one tick
-//! over seeded queues with the real provider set pointed at an owned loopback
-//! peer (Web Push, APNs, FCM, HMS, OAuth) and a fake object store; the Rust
-//! worker's tick must leave the same rows, make the same outbound requests
-//! (including decrypted Web Push bodies) and store the same digest mail.
-//! Nothing is ever sent to a real provider or store.
-//!
-//! Record: `GOFREE_RECORD_DRAIN=all|case,case` (+ `GOFREE_GO_SOURCE`); delete a
-//! golden to re-record it. Replay needs no Go (it needs python3 and openssl for
-//! the peer, as the mailctl push oracle does).
-use crate::drain_oracle;
-use crate::peers;
+//! Deliver real mail, chat and digest intents to the local provider and S3 peers.
+//! The Python peer independently verifies signatures, headers and encrypted bodies.
+use crate::common::BoxError;
+use crate::peers::{repo_root, FakeS3, PushPeer};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use drain_oracle::{repo_root, settle, BoxError, GoTick};
-use peers::{FakeS3, PushPeer};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
-use setjoin_worker_adapters::push_drain::{GuestDigest, PushIntentDrain};
 use setjoin_pg::WorkerPool;
+use setjoin_worker_adapters::push_drain::{GuestDigest, PushIntentDrain};
 use std::{collections::BTreeMap, sync::Arc};
-use tokio_postgres::{Client, SimpleQueryMessage};
+use tokio_postgres::Client;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const KEY: &str = "gofree-drain-encryption-key";
@@ -31,23 +20,7 @@ const NAMES: [&str; 16] = [
 struct Case {
     name: &'static str,
     seed: &'static [&'static str],
-    /// Read-only observations as `(label, sql)`; each row is one text column.
-    observe: &'static [(&'static str, &'static str)],
 }
-
-const MAIL_OBSERVE: &[(&str, &str)] = &[
-    ("intents", "SELECT coalesce(m.subject,'<gone>')||':'||i.status||':'||i.attempts||':'||coalesce(i.last_error,'')||':'||(i.next_attempt_at>now()+interval '60 seconds') FROM push_intents i LEFT JOIN messages m ON m.id=i.message_id AND m.mailbox_id=i.mailbox_id WHERE i.mailbox_id IN ({ALLM}) ORDER BY 1"),
-    ("devices", "SELECT u.username||':'||d.push_provider||':'||coalesce(push_decrypt_token(d.push_token_enc),'<undecryptable>')||':'||(d.revoked_at IS NOT NULL) FROM push_devices d JOIN users u ON u.id=d.user_id WHERE d.user_id IN ({ALLU}) ORDER BY 1"),
-];
-const CHAT_OBSERVE: &[(&str, &str)] = &[
-    ("chat_intents", "SELECT m.body||':'||i.status||':'||i.attempts||':'||coalesce(i.last_error,'') FROM chat_push_intents i JOIN chat_messages m ON m.id=i.message_id WHERE i.channel_id IN (9100001,9100002,9100003) ORDER BY m.id"),
-    ("devices", "SELECT u.username||':'||d.push_provider||':'||coalesce(push_decrypt_token(d.push_token_enc),'<undecryptable>')||':'||(d.revoked_at IS NOT NULL) FROM push_devices d JOIN users u ON u.id=d.user_id WHERE d.user_id IN ({ALLU}) ORDER BY 1"),
-];
-const DIGEST_OBSERVE: &[(&str, &str)] = &[
-    ("guest_intents", "SELECT u.username||':'||g.kind||':'||g.ref||':'||(g.sent_at IS NOT NULL) FROM guest_notification_intents g JOIN users u ON u.id=g.user_id WHERE g.user_id IN ({ALLU}) ORDER BY g.id"),
-    ("outbound", "SELECT rcpt_addrs::text||':'||status||':'||regexp_replace(message_id,'[0-9]+','N')||':'||regexp_replace(raw_ref,'[0-9a-f]{64}','H')||':'||from_addr FROM outbound_queue WHERE from_addr='noreply@gofree-drain.test' ORDER BY rcpt_addrs::text"),
-];
-
 const CASES: &[Case] = &[
     Case {
         name: "push-mail-matrix",
@@ -64,7 +37,6 @@ const CASES: &[Case] = &[
             "INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,from_name,thread_id,raw_ref,size_bytes,subject,received_at) VALUES ({c.m},1,'<m4@gofree-drain.test>','sender@x.test','C','t4','r4',1,'not-due','2026-10-25 10:00:00+00')",
             "INSERT INTO push_intents(mailbox_id,message_id,received_at,next_attempt_at) SELECT mailbox_id,id,received_at,now()+interval '1 hour' FROM messages WHERE mailbox_id={c.m} AND subject='not-due'",
         ],
-        observe: MAIL_OBSERVE,
     },
     Case {
         name: "push-mail-failures",
@@ -73,7 +45,6 @@ const CASES: &[Case] = &[
             "INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,from_name,thread_id,raw_ref,size_bytes,subject,received_at) VALUES ({d.m},1,'<d@gofree-drain.test>','s@x.test','S','td','rd',1,'retry-once','2026-10-25 10:00:00+00'),({e.m},1,'<e@gofree-drain.test>','s@x.test','S','te','re',1,'all-pruned','2026-10-25 10:00:00+00'),({f.m},1,'<f@gofree-drain.test>','s@x.test','S','tf','rf',1,'exhausted','2026-10-25 10:00:00+00'),({g.m},1,'<g@gofree-drain.test>','s@x.test','S','tg','rg',1,'success-prune-fail','2026-10-25 10:00:00+00')",
             "INSERT INTO push_intents(mailbox_id,message_id,received_at,next_attempt_at,attempts) SELECT mailbox_id,id,received_at,now()-interval '3 minutes',CASE WHEN subject='exhausted' THEN 4 ELSE 0 END FROM messages WHERE mailbox_id IN ({d.m},{e.m},{f.m},{g.m})",
         ],
-        observe: MAIL_OBSERVE,
     },
     Case {
         name: "push-chat-fanout",
@@ -86,7 +57,6 @@ const CASES: &[Case] = &[
             "INSERT INTO push_devices(user_id,push_provider,push_token_enc) VALUES ({a.u},'apns',pgp_sym_encrypt('ok-apns-a','{KEY}')::bytea),({a.u},'webpush',pgp_sym_encrypt('{WP:ok-web-a}','{KEY}')::bytea),({c.u},'hms',pgp_sym_encrypt('ok-hms-c','{KEY}')::bytea),({d.u},'fcm',pgp_sym_encrypt('fail-fcm-d','{KEY}')::bytea),({e.u},'apns',pgp_sym_encrypt('gone-apns-e','{KEY}')::bytea)",
             "INSERT INTO chat_push_intents(channel_id,message_id,sender_user_id,next_attempt_at) VALUES (9100001,9200001,{s.u},now()-interval '9 minutes'),(9100001,9200002,{s.u},now()-interval '8 minutes'),(9100001,9200003,{s.u},now()-interval '7 minutes'),(9100002,9200004,{s.u},now()-interval '6 minutes'),(9100003,9200005,{s.u},now()-interval '5 minutes'),(9100001,9200006,{s.u},now()-interval '4 minutes'),(9100001,9200007,{s.u},now()-interval '3 minutes')",
         ],
-        observe: CHAT_OBSERVE,
     },
     Case {
         name: "push-guest-digest",
@@ -104,11 +74,10 @@ const CASES: &[Case] = &[
             "INSERT INTO guest_notification_intents(user_id,kind,ref,created_at,sent_at) VALUES ({m.u},'dm','9100002:9200002',now()-interval '30 minutes',now()-interval '5 minutes')",
             "INSERT INTO guest_notification_intents(user_id,kind,ref,created_at) VALUES ({h.u},'mention','9100001:9200001',now()-interval '60 minutes'),({h.u},'dm','9100002:9200002',now()-interval '59 minutes'),({h.u},'mention','9100001:9200003',now()-interval '58 minutes'),({h.u},'meeting_invite','9300001',now()-interval '57 minutes'),({h.u},'meeting_invite','9300002',now()-interval '56 minutes'),({h.u},'meeting_invite','0',now()-interval '55 minutes'),({h.u},'dm','garbage',now()-interval '54 minutes'),({i.u},'meeting_invite','9300001',now()-interval '50 minutes'),({j.u},'dm','9100002:9200002',now()-interval '40 minutes'),({k.u},'dm','9100002:9200002',now()-interval '40 minutes'),({l.u},'dm','9100002:9200002',now()-interval '40 minutes'),({m.u},'dm','9100002:9200002',now()-interval '40 minutes'),({n.u},'dm','9100002:9200099',now()-interval '40 minutes'),({o.u},'dm','9100002:9200002',now()-interval '40 minutes')",
         ],
-        observe: DIGEST_OBSERVE,
     },
     Case {
         // The object store refuses the write: nothing is queued or stamped and
-        // the batch stays pending for a later tick (Go: "send failed").
+        // the batch stays pending for a later tick.
         name: "push-guest-digest-store-fails",
         seed: &[
             "INSERT INTO chat_channels(id,kind,name,created_by) OVERRIDING SYSTEM VALUE VALUES (9100002,'dm',NULL,{s.u})",
@@ -117,7 +86,6 @@ const CASES: &[Case] = &[
             "INSERT INTO guest_accounts(user_id,invited_email,invited_by_email,host_domain_id,status) VALUES ({h.u},'gofree-guest-h@guest.test','host@x.test',{DOM},'active')",
             "INSERT INTO guest_notification_intents(user_id,kind,ref,created_at) VALUES ({h.u},'dm','9100002:9200002',now()-interval '60 minutes')",
         ],
-        observe: DIGEST_OBSERVE,
     },
     Case {
         name: "push-reaps",
@@ -128,10 +96,6 @@ const CASES: &[Case] = &[
             "INSERT INTO guest_accounts(user_id,invited_email,invited_by_email,host_domain_id,status) VALUES ({h.u},'gofree-guest-h@guest.test','host@x.test',{DOM},'active')",
             "INSERT INTO guest_notification_intents(user_id,kind,ref,created_at,sent_at) VALUES ({h.u},'dm','1:1',now()-interval '9 days',now()-interval '8 days'),({h.u},'dm','2:2',now()-interval '1 day',now()-interval '1 hour')",
             "INSERT INTO guest_notification_intents(user_id,kind,ref,created_at) VALUES ({i.u},'dm','3:3',now()-interval '9 days'),({i.u},'dm','4:4',now()-interval '1 day')",
-        ],
-        observe: &[
-            ("chat_intents", "SELECT m.body||':'||i.status FROM chat_push_intents i JOIN chat_messages m ON m.id=i.message_id WHERE i.channel_id=9100001 ORDER BY m.id"),
-            ("guest_intents", "SELECT u.username||':'||g.ref||':'||(g.sent_at IS NOT NULL) FROM guest_notification_intents g JOIN users u ON u.id=g.user_id WHERE g.user_id IN ({ALLU}) ORDER BY g.ref"),
         ],
     },
 ];
@@ -187,7 +151,6 @@ impl Fixture {
     }
 }
 
-// Multi-threaded: the blocking Go container run must not stall the fake S3.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn push_drain_seed_plus_one_tick() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
@@ -195,43 +158,35 @@ async fn push_drain_seed_plus_one_tick() -> Result<(), BoxError> {
         return Ok(());
     };
     let owner = db.connect().await?;
-    let record = std::env::var("GOFREE_RECORD_DRAIN").ok();
-    let only = std::env::var("GOFREE_DRAIN_ONLY").ok();
-    let listed = |filter: &Option<String>, name: &str| {
-        filter
-            .as_deref()
-            .is_none_or(|f| f == "all" || f.split(',').any(|t| t == name))
-    };
-    let selected: Vec<&Case> = CASES
-        .iter()
-        .filter(|c| {
-            let recording = record.is_some() && listed(&record, c.name);
-            !(record.is_some() && !recording || !listed(&only, c.name))
-        })
-        .collect();
-    assert!(!selected.is_empty(), "no case selected");
-
+    assert_eq!(CASES.len(), 6);
     let peer = PushPeer::start()?;
     let s3 = FakeS3::start().await;
     let fixture = fixture(&owner, peer.url()).await?;
-    let config = provider_config(&peer, &s3)?;
+    let _config = provider_config(&peer, &s3)?;
     let mut failures = Vec::new();
-    for case in selected {
-        let recording = record.is_some() && listed(&record, case.name);
-        let result = run_case(&db, &owner, &fixture, &peer, &s3, &config, case, recording).await;
-        reset(&owner, &fixture).await;
+    let excerpt = Case {
+        name: "push-guest-control-character",
+        seed: CASES
+            .iter()
+            .find(|c| c.name == "push-guest-digest")
+            .unwrap()
+            .seed,
+    };
+    for case in CASES.iter().chain([&excerpt]) {
+        let result = run_case(&db, &owner, &fixture, &peer, &s3, case).await;
+        reset(&owner, &fixture).await?;
         if let Err(error) = result {
             failures.push(format!("{}: {error}", case.name));
         }
     }
     let ids = fixture.render("{ALLM}");
     let users = fixture.render("{ALLU}");
-    let _ = owner
+    owner
         .batch_execute(&format!(
             "DELETE FROM mailboxes WHERE id IN ({ids}); DELETE FROM users WHERE id IN ({users}); DELETE FROM domains WHERE id={}",
             fixture.domain
         ))
-        .await;
+        .await?;
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }
@@ -276,12 +231,12 @@ async fn fixture(owner: &Client, peer_url: String) -> Result<Fixture, BoxError> 
             &[(&KEY, tokio_postgres::types::Type::TEXT)],
         )
         .await?;
-    reset(owner, &fixture).await;
+    reset(owner, &fixture).await?;
     Ok(fixture)
 }
 
 /// Remove everything a case seeds, leaving the fixture users in place.
-async fn reset(owner: &Client, fixture: &Fixture) {
+async fn reset(owner: &Client, fixture: &Fixture) -> Result<(), BoxError> {
     for sql in [
         "DELETE FROM push_intents WHERE mailbox_id IN ({ALLM})",
         "DELETE FROM chat_push_intents WHERE channel_id IN (9100001,9100002,9100003)",
@@ -300,22 +255,30 @@ async fn reset(owner: &Client, fixture: &Fixture) {
         "DELETE FROM system_config WHERE key='org.name'",
         "UPDATE users SET enabled=true WHERE id IN ({ALLU})",
     ] {
-        let _ = owner.batch_execute(&fixture.render(sql)).await;
+        owner.batch_execute(&fixture.render(sql)).await?;
     }
+    Ok(())
 }
 
-/// Provider and transport configuration shared by Go (container paths) and
-/// Rust (host paths): every provider points at the owned peer.
-struct ProviderConfig {
-    /// `(name, host value, container value)`
-    env: Vec<(String, String, String)>,
-    s3_endpoint: String,
+/// Restore process-local provider settings after the test.
+struct ProviderConfig(Vec<(String, Option<std::ffi::OsString>)>);
+
+impl Drop for ProviderConfig {
+    fn drop(&mut self) {
+        for (key, old) in self.0.drain(..) {
+            if let Some(value) = old {
+                std::env::set_var(key, value);
+            } else {
+                std::env::remove_var(key);
+            }
+        }
+    }
 }
 
 fn provider_config(peer: &PushPeer, s3: &FakeS3) -> Result<ProviderConfig, BoxError> {
     let root = repo_root()?;
     let fixtures = root.join("server/bins/mailctl/tests/fixtures");
-    let folder = root.join("test-results/gofree-drainw");
+    let folder = peer.dir.path();
     let sa = folder.join(format!("sa-{}.json", std::process::id()));
     std::fs::write(
         &sa,
@@ -331,53 +294,54 @@ fn provider_config(peer: &PushPeer, s3: &FakeS3) -> Result<ProviderConfig, BoxEr
         serde_json::from_str(&std::fs::read_to_string(fixtures.join("push-vapid.json"))?)?;
     let proxy = peer.url();
     let host = |p: &std::path::Path| p.display().to_string();
-    let container =
-        |p: &std::path::Path| format!("/src/{}", p.strip_prefix(&root).unwrap().display());
     let mut env = Vec::new();
-    let mut both = |k: &str, v: String| env.push((k.to_owned(), v.clone(), v));
-    both(
+    let mut set = |k: &str, v: String| env.push((k.to_owned(), v));
+    set(
         "VAPID_PRIVATE_KEY",
         vapid["private"].as_str().unwrap().into(),
     );
-    both("APNS_CERT_PASSWORD", "synthetic".into());
-    both("APNS_BUNDLE_ID", "test.fixture.app".into());
-    both("HMS_APP_ID", "fixture-app".into());
-    both("HMS_APP_SECRET", "synthetic-secret".into());
-    both("DB_ENCRYPTION_KEY", KEY.into());
-    both("MAILCTL_ORACLE_WEBPUSH_LOOPBACK", "1".into());
-    both(
-        "MAILCTL_ORACLE_APNS_ADDR",
-        format!("127.0.0.1:{}", peer.port),
-    );
+    set("APNS_CERT_PASSWORD", "synthetic".into());
+    set("APNS_BUNDLE_ID", "test.fixture.app".into());
+    set("HMS_APP_ID", "fixture-app".into());
+    set("HMS_APP_SECRET", "synthetic-secret".into());
+    set("DB_ENCRYPTION_KEY", KEY.into());
+    set("MAILCTL_TEST_WEBPUSH_LOOPBACK", "1".into());
+    set("MAILCTL_TEST_APNS_ADDR", format!("127.0.0.1:{}", peer.port));
     for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
-        both(name, proxy.clone());
+        set(name, proxy.clone());
     }
     for name in ["NO_PROXY", "no_proxy"] {
-        both(name, "127.0.0.1,localhost".into());
+        set(name, "127.0.0.1,localhost".into());
     }
     let p12 = fixtures.join("push-apns.p12");
     let ca = fixtures.join("push-ca.pem");
-    env.push(("APNS_CERT_PATH".into(), host(&p12), container(&p12)));
-    env.push(("FCM_SERVICE_ACCOUNT_FILE".into(), host(&sa), container(&sa)));
-    env.push(("SSL_CERT_FILE".into(), host(&ca), container(&ca)));
-    Ok(ProviderConfig {
-        env,
-        s3_endpoint: format!("127.0.0.1:{}", s3.addr.port()),
-    })
+    set("APNS_CERT_PATH", host(&p12));
+    set("FCM_SERVICE_ACCOUNT_FILE", host(&sa));
+    set("SSL_CERT_FILE", host(&ca));
+    set("S3_ENDPOINT", format!("127.0.0.1:{}", s3.addr.port()));
+    set("S3_BUCKET", "mailblobs".into());
+    set("S3_ACCESS_KEY", "test-access".into());
+    set("S3_SECRET_KEY", "test-secret".into());
+    Ok(ProviderConfig(
+        env.into_iter()
+            .map(|(k, v)| {
+                let old = std::env::var_os(&k);
+                std::env::set_var(&k, v);
+                (k, old)
+            })
+            .collect(),
+    ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_case(
     db: &Db,
     owner: &Client,
     fixture: &Fixture,
     peer: &PushPeer,
     s3: &FakeS3,
-    config: &ProviderConfig,
     case: &Case,
-    recording: bool,
 ) -> Result<(), BoxError> {
-    reset(owner, fixture).await;
+    reset(owner, fixture).await?;
     for sql in case.seed {
         owner
             .batch_execute(&fixture.render(sql))
@@ -387,103 +351,29 @@ async fn run_case(
     peer.take()?;
     s3.take();
     s3.reject_puts(case.name.contains("store-fails"));
-    if recording {
-        let mut env: Vec<(String, String)> = config
-            .env
-            .iter()
-            .map(|(k, _, c)| (k.clone(), c.clone()))
-            .collect();
-        env.push(("GOFREE_DRAIN_DSN".into(), db.dsn.clone()));
-        env.push(("GOFREE_DRAIN_S3".into(), config.s3_endpoint.clone()));
-        GoTick {
-            package: "internal/pushjobs",
-            overlay: "push_tick_test.go.txt",
-            test: "TestGoFreePushDrainTick",
-            file: "gofree_push_tick_test.go",
-            env,
-            docker: vec![],
-        }
-        .run()?;
-    } else {
-        for (name, value, _) in &config.env {
-            std::env::set_var(name, value);
-        }
-        std::env::set_var("S3_ENDPOINT", &config.s3_endpoint);
-        std::env::set_var("S3_BUCKET", "mailblobs");
-        std::env::set_var("S3_ACCESS_KEY", "test-access");
-        std::env::set_var("S3_SECRET_KEY", "test-secret");
-        let (providers, _) = setjoin_push::build();
-        let store = setjoin_worker_adapters::recovery_worker::S3Store::from_env()?;
-        let worker = PushIntentDrain::new(
-            WorkerPool::from_dsn(&db.dsn, 2)?.with_audit_keys(KEY.into(), HMAC.into()),
-            providers,
-            Some(GuestDigest {
-                store: Arc::new(store),
-                from_addr: "noreply@gofree-drain.test".into(),
-                from_name: "SetJoin".into(),
-                webmail_url: "https://gofree-drain.test".into(),
-            }),
-        );
-        worker.tick().await;
+    if case.name == "push-guest-control-character" {
+        owner.execute("UPDATE chat_messages SET body=body||chr(7) WHERE id=9200002 AND channel_id=9100002 AND author_id=$1",&[&fixture.ids["s"].0]).await?;
     }
-    let mut rows = Map::new();
-    for (label, sql) in case.observe {
-        let observed = text_rows(owner, &fixture.render(sql)).await?;
-        let masked: Vec<String> = observed
-            .into_iter()
-            .map(|row| row.replace(&fixture.peer_url, "{PEER}"))
-            .collect();
-        rows.insert((*label).into(), json!(masked));
-    }
-    let requests = peer.take()?;
-    let puts: Vec<Value> = s3.take().into_iter().map(mask_put).collect();
-    let observation = json!({"rows": rows, "requests": requests, "object_puts": puts});
-    if recording && requests.is_empty() && puts.is_empty() && case.name != "push-reaps" {
-        return Err(format!("Go's tick made no outbound effect: {observation}").into());
-    }
-    settle(case.name, observation, recording)
-}
-
-/// The key and the Message-ID/Date headers carry a hash, a clock and a nanosecond counter.
-fn mask_put(put: Value) -> Value {
-    let path = put["path"].as_str().unwrap_or("");
-    let masked_path = match path.rsplit_once('/') {
-        Some((dir, file)) if file.ends_with(".eml") && file.len() == 68 => {
-            format!("{dir}/{{HASH}}.eml")
-        }
-        _ => path.to_owned(),
-    };
-    let body = put["body"]
-        .as_str()
-        .unwrap_or("")
-        .split("\r\n")
-        .map(|line| {
-            if line.starts_with("Message-ID: <digest/") {
-                let host = line.rsplit_once('@').map(|(_, h)| h).unwrap_or("");
-                format!("Message-ID: <digest/{{N}}@{host}")
-            } else if line.starts_with("Date: ") {
-                "Date: {DATE}".to_owned()
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\r\n");
-    json!({"path": masked_path, "content_type": put["content_type"], "body": body})
-}
-
-async fn text_rows(owner: &Client, sql: &str) -> Result<Vec<String>, BoxError> {
-    let mut out = Vec::new();
-    for message in owner
-        .simple_query(sql)
-        .await
-        .map_err(|e| format!("`{sql}`: {}", db_text(&e)))?
-    {
-        if let SimpleQueryMessage::Row(row) = message {
-            out.push(row.get(0).unwrap_or("<null>").to_string());
-        }
-    }
-    Ok(out)
+    let before = rows(owner, fixture).await?;
+    let (providers, _) = setjoin_push::build();
+    let store = setjoin_worker_adapters::recovery_worker::S3Store::from_env()?;
+    let worker = PushIntentDrain::new(
+        WorkerPool::from_dsn(db.worker_dsn(), 2)?.with_audit_keys(KEY.into(), HMAC.into()),
+        providers,
+        Some(GuestDigest {
+            store: Arc::new(store),
+            from_addr: "noreply@gofree-drain.test".into(),
+            from_name: "SetJoin".into(),
+            webmail_url: "https://gofree-drain.test".into(),
+        }),
+    );
+    worker.tick().await;
+    let calls = peer.take()?;
+    let puts = s3.take();
+    let after = rows(owner, fixture).await?;
+    check_rows(case.name, fixture, &before, &after);
+    check_providers(case.name, &calls);
+    check_digest(owner, case.name, &puts).await
 }
 
 fn db_text(error: &tokio_postgres::Error) -> String {
@@ -491,4 +381,312 @@ fn db_text(error: &tokio_postgres::Error) -> String {
         || error.to_string(),
         |d| format!("{} ({})", d.message(), d.code().code()),
     )
+}
+
+/// Keep the complete identity and content of every fixture row separate
+/// from the handful of fields that delivery may update.
+struct Rows {
+    devices: Vec<Value>,
+    mail: Vec<Value>,
+    chat: Vec<Value>,
+    guests: Vec<Value>,
+}
+async fn rows(owner: &Client, fx: &Fixture) -> Result<Rows, BoxError> {
+    async fn read(owner: &Client, sql: String) -> Result<Vec<Value>, BoxError> {
+        owner
+            .query(&sql, &[])
+            .await?
+            .iter()
+            .map(|r| Ok(serde_json::from_str(r.get(0))?))
+            .collect()
+    }
+    Ok(Rows{
+        devices:read(owner,fx.render(
+            "SELECT jsonb_build_object('id',id,'user',user_id,'provider',push_provider,
+                'token',push_decrypt_token(push_token_enc),'revoked',revoked_at IS NOT NULL)::text
+             FROM push_devices WHERE user_id IN ({ALLU}) ORDER BY id",
+        )).await?,
+        mail:read(owner,fx.render(
+            "SELECT jsonb_build_object('id',i.id,'mailbox',i.mailbox_id,'message',i.message_id,
+                'subject',m.subject,'status',i.status,'attempts',i.attempts,'error',coalesce(i.last_error,''),
+                'delayed',i.next_attempt_at>now()+interval '60 seconds')::text
+             FROM push_intents i LEFT JOIN messages m ON m.id=i.message_id AND m.mailbox_id=i.mailbox_id
+             WHERE i.mailbox_id IN ({ALLM}) ORDER BY i.id",
+        )).await?,
+        chat:read(owner,fx.render(
+            "SELECT jsonb_build_object('id',i.message_id,'channel',i.channel_id,'body',m.body,
+               'status',i.status,'attempts',i.attempts,'error',coalesce(i.last_error,''))::text
+             FROM chat_push_intents i JOIN chat_messages m ON m.id=i.message_id AND i.channel_id=m.channel_id
+             WHERE i.channel_id IN (9100001,9100002,9100003) ORDER BY m.id",
+        )).await?,
+        guests:read(owner,fx.render(
+            "SELECT jsonb_build_object('id',id,'user',user_id,'kind',kind,'ref',ref,'sent',sent_at IS NOT NULL)::text
+             FROM guest_notification_intents WHERE user_id IN ({ALLU}) ORDER BY id",
+        )).await?,
+    })
+}
+
+fn check_rows(name: &str, fx: &Fixture, before: &Rows, after: &Rows) {
+    assert_eq!(before.devices.len(), after.devices.len());
+    for (seed, saved) in before.devices.iter().zip(&after.devices) {
+        let mut expected = seed.clone();
+        if seed["token"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("gone-") || t.contains("?d=gone-"))
+        {
+            expected["revoked"] = json!(true);
+        }
+        assert_eq!(&expected, saved, "only unregistered devices are revoked");
+    }
+    assert_eq!(before.mail.len(), after.mail.len());
+    for (seed, saved) in before.mail.iter().zip(&after.mail) {
+        let mut expected = seed.clone();
+        let (status, error, late) = match seed["subject"].as_str() {
+            Some("not-due") => {
+                assert_eq!(seed, saved);
+                continue;
+            }
+            Some("retry-once") => ("pending", "fcm: HTTP 500", true),
+            Some("exhausted") => ("failed", "hms rejected: 80200001", false),
+            _ => ("done", "", false),
+        };
+        expected["status"] = json!(status);
+        expected["error"] = json!(error);
+        expected["attempts"] = json!(seed["attempts"].as_i64().unwrap() + 1);
+        expected["delayed"] = json!(late);
+        assert_eq!(&expected, saved, "mail settlement");
+    }
+    if name == "push-reaps" {
+        assert_eq!(after.chat.len(), 2);
+        assert_eq!(
+            after.chat,
+            before.chat[2..],
+            "only expired terminal chat intents may be reaped"
+        );
+    } else {
+        assert_eq!(before.chat.len(), after.chat.len());
+        for (seed, saved) in before.chat.iter().zip(&after.chat) {
+            let mut expected = seed.clone();
+            expected["status"] = json!("done");
+            expected["attempts"] = json!(1);
+            expected["error"] = json!("");
+            assert_eq!(&expected, saved, "one settlement per chat message");
+        }
+    }
+    let eligible = before
+        .guests
+        .iter()
+        .filter(|g| name != "push-reaps" || !matches!(g["ref"].as_str(), Some("1:1" | "3:3")))
+        .collect::<Vec<_>>();
+    assert_eq!(eligible.len(), after.guests.len());
+    for (seed, saved) in eligible.into_iter().zip(&after.guests) {
+        let mut expected = seed.clone();
+        // A recently active session or a recent digest defers new items.
+        if name != "push-guest-digest-store-fails"
+            && seed["user"] != fx.ids["l"].0
+            && seed["user"] != fx.ids["m"].0
+        {
+            expected["sent"] = json!(true);
+        }
+        assert_eq!(&expected, saved, "guest digest stamps");
+    }
+}
+
+/// The peer has already checked the transport envelope and provider identity.
+fn check_providers(name: &str, calls: &[Value]) {
+    let mut calls = calls.iter();
+    let mut expect = |call: Value| {
+        assert_eq!(
+            calls.next(),
+            Some(&call),
+            "{name}: provider request sequence"
+        )
+    };
+    let sent = |token: &str, payload: &Value| {
+        let status = if token.starts_with("gone-") {
+            410
+        } else if token.starts_with("fail-fcm-") {
+            500
+        } else {
+            200
+        };
+        json!({"token":token,"payload":payload,"status":status})
+    };
+    let mail = |account: &str, id: &str, subject: &str| {
+        let (sender, label) = if account == "a" {
+            ("sender@x.test", "Zoë <Ünï> & \"Co\"")
+        } else {
+            ("s@x.test", "S")
+        };
+        json!({"type":"mail","actions":["archive","reply"],"mailbox":format!("gofree-drain-{account}@gofree-drain.test"),
+            "messageId":format!("<{id}@gofree-drain.test>"),"subject":subject,
+            "sender":{"email":sender,"name":label}})
+    };
+    match name {
+        "push-mail-matrix" => {
+            let payload = mail("a", "m1", "Hello <b>x</b> & more");
+            for provider in ["apns", "fcm", "hms", "web"] {
+                if matches!(provider, "hms" | "fcm") {
+                    expect(json!({"oauth":provider}));
+                }
+                expect(sent(&format!("ok-{provider}-a"), &payload));
+            }
+        }
+        "push-mail-failures" => {
+            expect(json!({"oauth":"fcm"}));
+            expect(sent("fail-fcm-d", &mail("d", "d", "retry-once")));
+            for token in ["gone-apns-e", "gone-web-e"] {
+                expect(sent(token, &mail("e", "e", "all-pruned")));
+            }
+            expect(json!({"oauth":"hms"}));
+            expect(sent("fail-hms-f", &mail("f", "f", "exhausted")));
+            let mixed = mail("g", "g", "success-prune-fail");
+            expect(sent("ok-fcm-g", &mixed));
+            expect(sent("gone-apns-g", &mixed));
+            expect(json!({"oauth":"hms"}));
+            expect(sent("fail-hms-g", &mixed));
+        }
+        "push-chat-fanout" => {
+            // One notification for each mention, DM, group DM and broadcast.
+            // The payload excludes the private message text. The recipient
+            // sees peers' names only in group DMs.
+            let mut authorized = std::collections::BTreeSet::new();
+            for (channel, message, seq, recipients) in [
+                (9100001, 9200002, 2, "ade"),
+                (9100002, 9200004, 1, "a"),
+                (9100003, 9200005, 1, "acd"),
+                (9100001, 9200006, 4, "ad"),
+            ] {
+                for user in recipients.chars() {
+                    let group = ['a', 'c', 'd', 's']
+                        .into_iter()
+                        .filter(|&x| x != user)
+                        .map(|x| format!("User {} Name", x.to_ascii_uppercase()))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let title = match channel {
+                        9100001 => "general",
+                        9100002 => "",
+                        _ => &group,
+                    };
+                    let mention = message == 9200006 || (message == 9200002 && user == 'a');
+                    let payload = json!({"type":"chat","channelId":channel,"channelName":title,"messageId":message,
+                        "seq":seq,"mention":mention,"dedupeTag":format!("chat-{channel}"),"sender":"User S Name"});
+                    let tokens: &[&str] = match user {
+                        'a' => &["ok-apns-a", "ok-web-a"],
+                        'c' => &["ok-hms-c"],
+                        'd' => &["fail-fcm-d"],
+                        'e' => &["gone-apns-e"],
+                        _ => unreachable!(),
+                    };
+                    if matches!(user, 'c' | 'd') && authorized.insert(user) {
+                        expect(json!({"oauth":if user=='c'{"hms"}else{"fcm"}}));
+                    }
+                    for token in tokens {
+                        expect(sent(token, &payload));
+                    }
+                }
+            }
+        }
+        "push-reaps"
+        | "push-guest-digest"
+        | "push-guest-digest-store-fails"
+        | "push-guest-control-character" => {}
+        _ => panic!("unknown push case {name}"),
+    }
+    assert!(calls.next().is_none(), "{name}: extra provider request");
+}
+
+async fn check_digest(owner: &Client, name: &str, puts: &[Value]) -> Result<(), BoxError> {
+    use mailparse::MailHeaderMap;
+    use sha2::{Digest, Sha256};
+    let refused = name == "push-guest-digest-store-fails";
+    let users: &[&str] = match name {
+        "push-guest-digest" | "push-guest-control-character" => &["h", "i"],
+        "push-guest-digest-store-fails" => &["h"],
+        _ => &[],
+    };
+    assert_eq!(puts.len(), users.len(), "one object per guest digest");
+    let mut queue=owner.query(
+        "SELECT message_id,rcpt_addrs,status,raw_ref FROM outbound_queue WHERE from_addr='noreply@gofree-drain.test'",
+        &[],
+    ).await?;
+    let organization = if refused {
+        "your organization"
+    } else {
+        "Gofree <Org> & Co"
+    };
+    for (put, user) in puts.iter().zip(users) {
+        let raw = put["body"].as_str().unwrap();
+        let key = format!("digest/{:x}.eml", Sha256::digest(raw.as_bytes()));
+        assert_eq!(put["path"], format!("/mailblobs/{key}"));
+        assert_eq!(put["content_type"], "message/rfc822");
+        let mail = mailparse::parse_mail(raw.as_bytes())?;
+        let header = |key: &str| mail.headers.get_first_value(key).unwrap();
+        let recipient = format!("gofree-guest-{user}@guest.test");
+        assert_eq!(header("To"), format!("<{recipient}>"));
+        assert_eq!(header("From"), "\"SetJoin\" <noreply@gofree-drain.test>");
+        assert_eq!(header("MIME-Version"), "1.0");
+        assert_eq!(header("Content-Type"), "text/plain; charset=utf-8");
+        assert_eq!(header("Content-Transfer-Encoding"), "quoted-printable");
+        assert_eq!(mail.headers.len(), 8);
+        let id = header("Message-ID");
+        let nanos = id
+            .strip_prefix("<digest/")
+            .and_then(|v| v.strip_suffix("@gofree-drain.test>"))
+            .unwrap()
+            .parse::<i64>()?;
+        let date = mailparse::dateparse(&header("Date"))?;
+        assert!((0..=2).contains(&(date - nanos / 1_000_000_000)));
+        let mut items = vec![];
+        if refused {
+            items.push("New message from User S Name: \"Direct hello\"".to_owned());
+        } else {
+            if *user == "h" {
+                let text="Hi guest, a long message with \"quotes\", tab\tand a very long tail so that the excerpt reaches one hundred characters in total, past the end";
+                let short = text.chars().take(100).collect::<String>();
+                items.push(format!(
+                    "You were mentioned in #general by User S Name: {}",
+                    json!(short)
+                ));
+                let control = if name == "push-guest-control-character" {
+                    "\\u0007"
+                } else {
+                    ""
+                };
+                items.push(format!(
+                    "New message from User S Name: \"Direct hello Zoë{control}\""
+                ));
+            }
+            items.push("New meeting: Standup <daily> (2026-11-03 09:30 UTC)".to_owned());
+            if *user == "h" {
+                items.push("New meeting: Unscheduled (time not set)".to_owned());
+            }
+        }
+        let subject = if items.len() == 1 {
+            format!("New activity in {organization}")
+        } else {
+            format!("{} new items in {organization}", items.len())
+        };
+        assert_eq!(header("Subject"), subject);
+        items.push(String::new());
+        items.push(format!(
+            "This message was sent because you have a guest account in {organization}."
+        ));
+        items.push("Log in to view full content: https://gofree-drain.test".into());
+        let decoded = mail.get_body()?;
+        assert_eq!(decoded.trim_end().lines().collect::<Vec<_>>(), items);
+        if !refused {
+            let idx = queue
+                .iter()
+                .position(|r| r.get::<_, &str>(0) == id)
+                .ok_or("stored digest not queued")?;
+            let row = queue.swap_remove(idx);
+            assert_eq!(row.get::<_, Vec<String>>(1), [recipient]);
+            assert_eq!(row.get::<_, &str>(2), "pending");
+            assert_eq!(row.get::<_, &str>(3), key);
+        }
+    }
+    assert!(queue.is_empty(), "unexpected outbound digest");
+    Ok(())
 }

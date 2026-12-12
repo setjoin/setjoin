@@ -1,10 +1,8 @@
-//! #276 drive-watch worker: frozen-Go seed + one `drive` NOTIFY tick, then the
-//! per-watcher `drive-watch:<uid>` pushes. Replay runs the Rust worker with Go
-//! unset; recording runs only Go's `drive-watch` worker (others are off).
-use crate::common;
-use common::BoxError;
+//! One committed Drive notification fans out to current authorized watchers.
+//! A second, distinct node acts as an ordering barrier on every recipient channel.
+use crate::common::BoxError;
 use serde_json::{json, Value};
-use setjoin_conformance::{fixture as accounts, golden, harness::Db};
+use setjoin_conformance::{fixture as accounts, harness::Db};
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
@@ -88,117 +86,22 @@ async fn run(case: &str) -> Result<(), BoxError> {
         &[&root, &outsider.user],
     )
     .await?;
-    let result = async {
-        let endpoint = common::fake_upstream(|_| async { hyper::Response::new(common::full("")) }).await;
-        let oracle = common::go_oracle::start_named(&db, endpoint, None, "gofree-drive4-watch").await?;
-        let recording = oracle.is_some();
-        let mut task = None;
-        if !recording {
-            let direct = format!("{}{}application_name=gofree-drive4-watch-listener", db.dsn, if db.dsn.contains('?') { "&" } else { "?" });
-            let worker = setjoin_drive::watch::DriveWatch::new(db.dsn.clone());
-            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-            let handle = tokio::spawn(worker.run_until(direct, async move {
-                let _ = stopped.await;
-            }));
-            task = Some((stop, handle));
-            let mut ready = false;
-            for _ in 0..100 {
-                ready = c.query_one("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND application_name='gofree-drive4-watch-listener' AND query LIKE 'LISTEN%')", &[]).await?.get(0);
-                if ready {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            if !ready {
-                return Err("drive-watch listener did not become ready".into());
-            }
-        }
-        let mut listeners = vec![];
-        for a in [&owner, &peer, &outsider] {
-            listeners.push(db.listen(&format!("drive-watch:{}", a.user)).await?);
-        }
-        let lock = json!({"spaceId":space,"kind":"lock","nodeId":root}).to_string();
-        match case {
-            "change" => {
-                let since_drive_id: i64 = c
-                    .query_one(
-                        "SELECT COALESCE(MAX(id), 0)::bigint FROM public.notify_intents WHERE channel = 'drive'",
-                        &[],
-                    )
-                    .await?
-                    .get(0);
-                c.query_one("SELECT drive_node_create($1,$2,$3,'file','new.txt')", &[&owner.user, &space, &root]).await?;
-                // Wave 2.1 (#548): drive_notify_change writes app_notify('drive', ...) into
-                // notify_intents; flush into pg_notify since this test runs DriveWatch standalone
-                // without NotifyIntentDrain.
-                if !recording {
-                    let flushed = c
-                        .query(
-                            "WITH batch AS ( \
-                               DELETE FROM public.notify_intents \
-                                WHERE id IN ( \
-                                    SELECT id FROM public.notify_intents \
-                                     WHERE channel = 'drive' AND id > $1 \
-                                     ORDER BY id \
-                                     FOR UPDATE SKIP LOCKED \
-                                ) \
-                                RETURNING id, payload \
-                             ) \
-                             SELECT payload FROM batch ORDER BY id",
-                            &[&since_drive_id],
-                        )
-                        .await?;
-                    for row in flushed {
-                        let payload: String = row.get(0);
-                        c.execute("SELECT pg_notify('drive', $1)", &[&payload])
-                            .await?;
-                    }
-                }
-            }
-            "lock" => {
-                c.execute("SELECT pg_notify('drive',$1)", &[&lock]).await?;
-            }
-            "dedupe" => {
-                c.execute("SELECT pg_notify('drive',$1)", &[&lock]).await?;
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                c.execute("SELECT pg_notify('drive',$1)", &[&lock]).await?;
-            }
-            _ => {
-                c.execute("SELECT pg_notify('drive','not json')", &[]).await?;
-            }
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(if case == "malformed" { 1 } else { 2 })).await;
-        let mut pushes = serde_json::Map::new();
-        for (label, a, l) in [("owner", &owner, 0), ("peer", &peer, 1), ("outsider", &outsider, 2)] {
-            let mut items = vec![];
-            for payload in listeners[l].drain(&c).await? {
-                let mut v: Value = serde_json::from_str(&payload)?;
-                if v["nodeId"] == json!(root) {
-                    v["nodeId"] = json!("<root>");
-                } else {
-                    v["nodeId"] = json!("<created>");
-                }
-                v["spaceId"] = json!("<space>");
-                items.push(v);
-            }
-            let _ = a;
-            pushes.insert(label.into(), json!(items));
-        }
-        if let Some((stop, handle)) = task {
-            let _ = stop.send(());
-            tokio::time::timeout(std::time::Duration::from_secs(3), handle).await??;
-        }
-        let observed = json!({"pushes":pushes});
-        let file = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/conformance/drive-c/goldens/worker-watch-{case}.json"));
-        if recording {
-            golden::record(&file, &json!({"format":1,"worker":"drive-watch","case":format!("seed-one-tick-{case}"),"go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observed}))?;
-        } else {
-            let expected: Value = serde_json::from_slice(&std::fs::read(file)?)?;
-            golden::compare(&expected["observation"], &observed)?;
-            println!("GOLDEN-REPLAY: worker drive-watch :: {case}");
-        }
-        Ok::<_, BoxError>(())
-    }
+    let barrier: i64 = c
+        .query_one(
+            "SELECT drive_node_create($1,$2,$3,'file','barrier.txt')",
+            &[&owner.user, &space, &root],
+        )
+        .await?
+        .get(0);
+    let result = exercise(
+        &db,
+        &c,
+        case,
+        [owner.user, peer.user, outsider.user],
+        space,
+        root,
+        barrier,
+    )
     .await;
     c.execute("DELETE FROM drive_nodes WHERE space_id=$1", &[&space])
         .await?;
@@ -219,4 +122,121 @@ async fn run(case: &str) -> Result<(), BoxError> {
         accounts::remove(&c, a).await?;
     }
     result
+}
+
+async fn exercise(
+    db: &Db,
+    c: &tokio_postgres::Client,
+    case: &str,
+    watchers: [i64; 3],
+    space: i64,
+    root: i64,
+    barrier: i64,
+) -> Result<(), BoxError> {
+    let separator = if db.direct.contains('?') { "&" } else { "?" };
+    let direct = format!(
+        "{}{separator}application_name=drive-watch-listener",
+        db.direct
+    );
+    let worker = setjoin_drive::watch::DriveWatch::new(db.worker_dsn().to_owned());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(worker.run_until(direct, async move {
+        let _ = stopped.await;
+    }));
+    let mut listeners = vec![];
+    for user in watchers {
+        listeners.push(db.listen(&format!("drive-watch:{user}")).await?);
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(5),async{
+            loop{
+                let ready=c.query_one("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND application_name='drive-watch-listener' AND query LIKE 'LISTEN%' AND state='idle')",&[]).await?;
+                if ready.get::<_,bool>(0){return Ok::<_,BoxError>(());}
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await??;
+    let lock = json!({"spaceId":space,"kind":"lock","nodeId":root}).to_string();
+    let mut expected = Vec::new();
+    match case {
+        "change" => {
+            let mut drive = db.listen("drive").await?;
+            let created: i64 = c
+                .query_one(
+                    "SELECT drive_node_create($1,$2,$3,'file','new.txt')",
+                    &[&watchers[0], &space, &root],
+                )
+                .await?
+                .get(0);
+            let sequence:i64=c.query_one("SELECT seq FROM drive_changes WHERE space_id=$1 AND node_id=$2 AND op='create'",&[&space,&created]).await?.get(0);
+            // Deliver the committed intent to the standalone worker.
+            let inputs = drive.drain(c).await?;
+            assert_eq!(inputs.len(), 1);
+            assert_eq!(
+                serde_json::from_str::<Value>(&inputs[0])?,
+                json!({"spaceId":space,"seq":sequence})
+            );
+            expected.push(json!({"spaceId":space,"nodeId":created,"op":"create"}));
+        }
+        "lock" | "dedupe" => {
+            c.execute("SELECT pg_notify('drive',$1)", &[&lock]).await?;
+            if case == "dedupe" {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                c.execute("SELECT pg_notify('drive',$1)", &[&lock]).await?;
+            }
+            expected.push(json!({"spaceId":space,"nodeId":root,"op":"lock"}));
+        }
+        "malformed" => {
+            for bad in [
+                "not json".into(),
+                lock.replace("spaceId", "SpaceId"),
+                lock.replace("kind", "Kind"),
+                lock.replace("nodeId", "nodeid"),
+                lock.replace("\"kind\":", "\"kind\":\"lock\",\"kind\":"),
+                format!("{lock} []"),
+                json!({"spaceId":space,"nodeId":root,"kind":"lock","seq":null}).to_string(),
+                json!({"spaceId":space,"nodeId":root,"kind":"lock","extra":false}).to_string(),
+                json!({"spaceId":space,"nodeId":root.to_string(),"kind":"lock"}).to_string(),
+            ] {
+                c.execute("SELECT pg_notify('drive',$1)", &[&bad]).await?;
+            }
+        }
+        _ => unreachable!(),
+    }
+    let marker = json!({"spaceId":space,"nodeId":barrier,"op":"lock"});
+    let payload = json!({"spaceId":space,"nodeId":barrier,"kind":"lock"}).to_string();
+    c.execute("SELECT pg_notify('drive',$1)", &[&payload])
+        .await?;
+    expected.push(marker.clone());
+    let mut received = [vec![], vec![], vec![]];
+    let completed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            for (listener, messages) in listeners.iter_mut().zip(&mut received) {
+                for text in listener.drain_raw(c).await? {
+                    messages.push(serde_json::from_str::<Value>(&text)?);
+                }
+            }
+            if received[..2]
+                .iter()
+                .all(|messages| messages.contains(&marker))
+            {
+                return Ok::<_, BoxError>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let _ = stop.send(());
+    tokio::time::timeout(std::time::Duration::from_secs(3), handle).await??;
+    completed??;
+    for (listener, messages) in listeners.iter_mut().zip(&mut received) {
+        for text in listener.drain_raw(c).await? {
+            messages.push(serde_json::from_str::<Value>(&text)?);
+        }
+    }
+    assert_eq!(received[0], expected, "owner");
+    assert_eq!(received[1], expected, "peer");
+    assert!(
+        received[2].is_empty(),
+        "former member received a notification"
+    );
+    Ok::<_, BoxError>(())
 }

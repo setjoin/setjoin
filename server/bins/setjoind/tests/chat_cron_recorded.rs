@@ -1,30 +1,14 @@
-//! #365: Chat's two cron callbacks. Frozen Go's real cron Worker runs one tick
-//! of each task over a seeded channel; the native callbacks must leave the
-//! identical rows. Replay needs no Go process.
+//! Anchor and purge a chat channel through the actual scheduled callbacks.
+use setjoin_worker_adapters::chat_workers::{chain_anchor, purge_expired};
+use sha2::{Digest, Sha256};
 mod common;
 use common::BoxError;
 use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
 use setjoin_pg::WorkerPool;
 
-const HMAC: &str = "gofree-chat-cron-oracle-hmac-key";
-const GO_OFF: &str = "cron:chat-chain-anchor,cron:chat-purge-expired";
+const HMAC: &str = "gofree-chat-cron-test-hmac-key";
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// (phase, local wall-clock time of the Go tick, GO_WORKERS_OFF, native action)
-#[derive(Clone, Copy)]
-enum Native {
-    Nothing,
-    Anchor,
-    Purge,
-}
-const PHASES: [(&str, &str, &str, Native); 4] = [
-    // Go skips both tasks: no effect at all, so nothing may run in Rust either.
-    ("go-off-skips", "02:40", GO_OFF, Native::Nothing),
-    ("anchor", "02:40", "", Native::Anchor),
-    ("purge", "02:50", "", Native::Purge),
-    ("anchor-again", "02:40", "", Native::Anchor),
-];
 
 #[tokio::test]
 async fn chat_cron_seed_plus_one_tick() -> Result<(), BoxError> {
@@ -33,7 +17,6 @@ async fn chat_cron_seed_plus_one_tick() -> Result<(), BoxError> {
         return Ok(());
     };
     let owner = db.connect().await?;
-    let recording = std::env::var_os("GOFREE_RECORD_CHAT_CRON").is_some();
     let prior: Option<bool> = owner
         .query_opt(
             "SELECT enabled FROM feature_toggles WHERE key='feature.chat_compliance'",
@@ -41,12 +24,12 @@ async fn chat_cron_seed_plus_one_tick() -> Result<(), BoxError> {
         )
         .await?
         .map(|row| row.get(0));
-    owner.execute("INSERT INTO feature_toggles(key,enabled) VALUES ('feature.chat_compliance',true) ON CONFLICT(key) DO UPDATE SET enabled=true", &[]).await?;
+    owner.execute("INSERT INTO feature_toggles(key,enabled) VALUES ('feature.chat_compliance',false) ON CONFLICT(key) DO UPDATE SET enabled=false", &[]).await?;
     let channel: i64 = owner
         .query_one("INSERT INTO chat_channels(kind,name,created_by,retention_days) VALUES ('channel',$1,1,1) RETURNING id", &[&format!("gofree-chat-cron-{}", std::process::id())])
         .await?
         .get(0);
-    let result = run(&db, &owner, channel, recording).await;
+    let result = run(&db, &owner, channel).await;
     // Audit rows cascade with the channel; the append-only notary rows stay.
     owner
         .execute("DELETE FROM chat_channels WHERE id=$1", &[&channel])
@@ -72,12 +55,7 @@ async fn chat_cron_seed_plus_one_tick() -> Result<(), BoxError> {
     result
 }
 
-async fn run(
-    db: &Db,
-    owner: &tokio_postgres::Client,
-    channel: i64,
-    recording: bool,
-) -> Result<(), BoxError> {
+async fn run(db: &Db, owner: &tokio_postgres::Client, channel: i64) -> Result<(), BoxError> {
     // Three messages from earlier days (past the 1-day retention) and one today.
     let mut ids = Vec::new();
     for (seq, (age, body)) in [
@@ -105,184 +83,94 @@ async fn run(
         )
         .await?
         .get(0);
-    let native = WorkerPool::from_dsn(&db.dsn, 4)
+    let native = WorkerPool::from_dsn(db.worker_dsn(), 4)
         .map_err(|e| e.0)?
         .with_audit_keys(String::new(), HMAC.into());
-    let mut phases = Vec::new();
-    for (name, at, go_off, action) in PHASES {
-        if recording {
-            record_go_tick(db, at, go_off)?;
-        } else {
-            match action {
-                Native::Nothing => {}
-                Native::Anchor => setjoin_worker_adapters::chat_workers::chain_anchor(&native).await?,
-                Native::Purge => setjoin_worker_adapters::chat_workers::purge_expired(&native).await?,
+    let messages=owner.query("SELECT id,author_id,extract(epoch FROM created_at)::text,body FROM chat_messages WHERE channel_id=$1 ORDER BY id",&[&channel]).await?;
+    let mut leaves = Vec::new();
+    let mut destroyed = serde_json::Map::new();
+    for (row, id) in messages.iter().zip(&ids).take(3) {
+        assert_eq!(row.get::<_, i64>(0), *id);
+        let author = row.get::<_, i64>(1);
+        let created = row.get::<_, &str>(2);
+        let hash = Sha256::digest(row.get::<_, &str>(3).as_bytes());
+        let leaf = format!("{id}:{author}:{created}:{hash:x}");
+        destroyed.insert(id.to_string(), json!(leaf));
+        leaves.push(leaf);
+    }
+    let digest = format!("{:x}", Sha256::digest(leaves.join("|").as_bytes()));
+    let mut anchor_id = None;
+    for stage in 0..4 {
+        match stage {
+            0 => {
+                chain_anchor(&native).await?;
+                purge_expired(&native).await?;
+            }
+            1 => {
+                owner.execute("UPDATE feature_toggles SET enabled=true WHERE key='feature.chat_compliance'",&[]).await?;
+                chain_anchor(&native).await?;
+            }
+            2 => purge_expired(&native).await?,
+            3 => chain_anchor(&native).await?,
+            _ => unreachable!(),
+        }
+        let purged = stage >= 2;
+        let remaining: Vec<i64> = owner
+            .query(
+                "SELECT id FROM chat_messages WHERE channel_id=$1 ORDER BY id",
+                &[&channel],
+            )
+            .await?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(remaining, &ids[if purged { 3 } else { 0 }..]);
+        let seq: i64 = owner
+            .query_one(
+                "SELECT last_purged_seq FROM chat_channels WHERE id=$1",
+                &[&channel],
+            )
+            .await?
+            .get(0);
+        assert_eq!(seq, if purged { 3 } else { 0 });
+        let logs=owner.query("SELECT id,action,after_state::text FROM chat_audit_log WHERE channel_id=$1 ORDER BY id",&[&channel]).await?;
+        assert_eq!(logs.len(), stage.min(2));
+        let notaries=owner.query("SELECT (after_state->'heads'->$1::text)::text FROM admin_audit_log WHERE action='chat.chain_notary' ORDER BY id OFFSET $2",&[&channel.to_string(),&notary_base]).await?;
+        assert_eq!(notaries.len(), [0, 1, 1, 2][stage]);
+        for (i, row) in logs.iter().enumerate() {
+            let id = row.get::<_, i64>(0);
+            let action = row.get::<_, &str>(1);
+            let mut state = serde_json::from_str::<Value>(row.get(2))?;
+            let checksum = state
+                .as_object_mut()
+                .unwrap()
+                .remove("_checksum")
+                .expect("audit checksum");
+            assert!(!checksum.as_str().unwrap().is_empty());
+            if let Some(notary) = notaries.get(i) {
+                let head = serde_json::from_str::<Value>(notary.get(0))?;
+                assert_eq!(head, json!({"id":id,"checksum":checksum}));
+            }
+            if i == 0 {
+                assert_eq!(
+                    *anchor_id.get_or_insert(id),
+                    id,
+                    "do not re-anchor after purge"
+                );
+                assert_eq!(action, "chain.anchor");
+                assert_eq!(
+                    state,
+                    json!({"idFrom":ids[0],"idTo":ids[2],"count":3,"digest":digest})
+                );
+            } else {
+                assert_eq!(action, "purge.execute");
+                assert_eq!(
+                    state,
+                    json!({"idFrom":ids[0],"idTo":ids[2],"purgedCount":3,"retentionDays":1,"scheduledDestroyedCount":0,
+                    "scheduledDestroyedIds":[],"seqMax":3,"source":"retention","destroyedElems":destroyed})
+                );
             }
         }
-        phases.push(json!({"phase":name,"after":observe(owner,channel,&ids,notary_base).await?}));
-    }
-    let observation = json!({ "phases": phases });
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/conformance/chat-b/goldens/cron-chat-tick.json");
-    if recording {
-        let anchored = &phases[1]["after"]["anchors"];
-        let purged = &phases[2]["after"]["messages"];
-        if anchored.as_array().is_none_or(|a| a.len() != 1)
-            || purged != &json!([3])
-            || phases[0]["after"]["anchors"] != json!([])
-        {
-            return Err(format!("unexpected Go cron effects: {observation}").into());
-        }
-        setjoin_conformance::golden::record(
-            &path,
-            &json!({"format":1,"case":"cron-chat-tick","go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observation}),
-        )?;
-    } else {
-        let golden: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        setjoin_conformance::golden::compare(&golden["observation"], &observation)?;
-        println!("GOLDEN-REPLAY: cron chat-tick :: seed-plus-one-tick");
     }
     Ok(())
-}
-
-/// Row-level effects with ids replaced by message indexes (ids differ per run).
-async fn observe(
-    owner: &tokio_postgres::Client,
-    channel: i64,
-    ids: &[i64],
-    notary_base: i64,
-) -> Result<Value, BoxError> {
-    let index = |id: i64| ids.iter().position(|m| *m == id);
-    let anchors = owner.query("SELECT after_state::text FROM chat_audit_log WHERE channel_id=$1 AND action='chain.anchor' ORDER BY id", &[&channel]).await?;
-    let anchors: Vec<Value> = anchors
-        .iter()
-        .map(|row| {
-            let s: Value = serde_json::from_str(&row.get::<_, String>(0)).unwrap();
-            json!({
-                "idFrom": index(s["idFrom"].as_i64().unwrap_or(-1)),
-                "idTo": index(s["idTo"].as_i64().unwrap_or(-1)),
-                "count": s["count"],
-                "digestLen": s["digest"].as_str().map(str::len),
-            })
-        })
-        .collect();
-    let messages: Vec<usize> = owner
-        .query(
-            "SELECT id FROM chat_messages WHERE channel_id=$1 ORDER BY id",
-            &[&channel],
-        )
-        .await?
-        .iter()
-        .filter_map(|row| index(row.get(0)))
-        .collect();
-    let acts: Vec<Value> = owner.query("SELECT action, (after_state - 'digest' - '_checksum' - 'destroyedElems')::text FROM chat_audit_log WHERE channel_id=$1 AND action<>'chain.anchor' ORDER BY id", &[&channel]).await?
-        .iter()
-        .map(|row| json!({"action": row.get::<_, String>(0), "after": row.get::<_, Option<String>>(1).map(|v| strip_ids(serde_json::from_str(&v).unwrap(), ids))}))
-        .collect();
-    let notary: i64 = owner
-        .query_one(
-            "SELECT count(*) FROM admin_audit_log WHERE action='chat.chain_notary'",
-            &[],
-        )
-        .await?
-        .get(0);
-    let seq: i64 = owner
-        .query_one(
-            "SELECT last_purged_seq FROM chat_channels WHERE id=$1",
-            &[&channel],
-        )
-        .await?
-        .get(0);
-    Ok(json!({
-        "anchors": anchors,
-        "messages": messages,
-        "otherActs": acts,
-        "notaryRowsAdded": notary - notary_base,
-        "lastPurgedSeq": seq,
-    }))
-}
-
-fn strip_ids(mut value: Value, ids: &[i64]) -> Value {
-    for key in ["idFrom", "idTo"] {
-        if let Some(id) = value.get(key).and_then(Value::as_i64) {
-            value[key] = json!(ids.iter().position(|m| *m == id));
-        }
-    }
-    value
-}
-
-fn record_go_tick(db: &Db, at: &str, go_off: &str) -> Result<(), BoxError> {
-    use std::io::Write;
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
-        .canonicalize()?;
-    let folder = root.join("test-results/gofree-fix2-cron");
-    std::fs::create_dir_all(&folder)?;
-    let overlay = folder.join("overlay.json");
-    std::fs::write(
-        &overlay,
-        serde_json::to_vec(
-            &json!({"Replace":{"/src/mailserver/internal/cron/gofree_chat_cron_tick_test.go":"/src/server/tests/conformance/chat-b/cron_tick_test.go.txt"}}),
-        )?,
-    )?;
-    let name = format!("gofree-fix2-cron-oracle-{}", std::process::id());
-    if let Ok(ledger) = std::env::var("GOFREE_RESOURCE_LEDGER") {
-        writeln!(
-            std::fs::OpenOptions::new().append(true).open(ledger)?,
-            "Planned {name}, local Docker, go cache {}/go-cache; assigned DB only; --rm",
-            folder.display()
-        )?;
-    }
-    let output = std::process::Command::new("docker")
-        .args(["run", "--rm", "--name", &name, "--network", "host", "-v"])
-        .arg(format!("{}:/src", root.display()))
-        .args(["-v", &gofree_go_mod_mount(), "-w", "/src/mailserver", "-e"])
-        .arg(format!("GOFREE_CHAT_CRON_DSN={}", db.dsn))
-        .args(["-e", &format!("GOFREE_CHAT_CRON_HMAC={HMAC}")])
-        .args(["-e", &format!("GOFREE_CHAT_CRON_AT={at}")])
-        .args(["-e", &format!("GO_WORKERS_OFF={go_off}")])
-        .args([
-            "-e",
-            "GOMAXPROCS=1",
-            "-e",
-            "GOGC=50",
-            "-e",
-            "GOMEMLIMIT=768MiB",
-        ])
-        .args(["-e", "GOCACHE=/src/test-results/gofree-fix2-cron/go-cache"])
-        .args([
-            "setjoin-ci-linux-tc:local-amd64",
-            "go",
-            "test",
-            "-p=1",
-            "-vet=off",
-            "-overlay=/src/test-results/gofree-fix2-cron/overlay.json",
-            "./internal/cron",
-            "-run",
-            "^TestGoFreeChatCronTick$",
-            "-count=1",
-        ])
-        .output()?;
-    std::fs::write(
-        folder.join("go-record.log"),
-        [output.stdout.as_slice(), output.stderr.as_slice()].concat(),
-    )?;
-    if !output.status.success() {
-        return Err(
-            "frozen Go cron tick failed: see test-results/gofree-fix2-cron/go-record.log".into(),
-        );
-    }
-    Ok(())
-}
-
-/// Host Go module cache for the Go recorder container (GOFREE_GO_MOD_CACHE, default $HOME/go/pkg/mod).
-#[allow(dead_code)]
-fn gofree_go_mod_mount() -> String {
-    let host = std::env::var("GOFREE_GO_MOD_CACHE").unwrap_or_else(|_| {
-        format!(
-            "{}/go/pkg/mod",
-            std::env::var("HOME").unwrap_or_else(|_| "/root".into())
-        )
-    });
-    format!("{host}:/root/go/pkg/mod")
 }

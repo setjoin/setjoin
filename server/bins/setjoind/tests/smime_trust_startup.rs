@@ -24,6 +24,9 @@ fn gateway(db: &Db, rust_on: &str) -> std::io::Result<crate::common::boot::Child
     ] {
         command.env(k, v);
     }
+    if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", path);
+    }
     command.spawn_boot()
 }
 
@@ -46,14 +49,12 @@ async fn starts_with_explicit_selection() -> Result<(), BoxError> {
     stop(&mut child);
     assert!(
         running,
-        "process-local Rust cache needs its own listener while Go still runs"
+        "the process-local S/MIME trust cache needs its listener"
     );
-    println!("GOLDEN-REPLAY: worker smime-trust-listener :: both-process-local-caches-observe");
     Ok(())
 }
 
-/// With Go off and Rust on the worker is accepted and the process stays up (the listener only waits for
-/// notifications).
+/// The listener stays live while waiting for notifications.
 #[tokio::test]
 async fn starts_with_padded_selection() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("smime-trust-startup") else {
@@ -65,6 +66,5 @@ async fn starts_with_padded_selection() -> Result<(), BoxError> {
     let running = child.try_wait()?.is_none();
     stop(&mut child);
     assert!(running, "the gateway exited with the worker enabled");
-    println!("GOLDEN-REPLAY: worker smime-trust-listener :: starts-when-go-is-off");
     Ok(())
 }

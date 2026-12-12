@@ -1,5 +1,5 @@
 use reqwest::blocking::Client;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use std::{env, io::Read};
 
@@ -24,7 +24,7 @@ pub(super) struct Auth {
     pub refresh_token: String,
 }
 
-/// Go's yaml.v3 leaves a field at its zero value for a YAML null (`~`,
+/// Configuration fields default to empty on YAML null (`~`,
 /// `null`, or nothing after the colon).
 fn null_as_zero<'de, D, T>(d: D) -> Result<T, D::Error>
 where
@@ -230,7 +230,7 @@ impl Api {
             request = request.header(*k, v);
         }
         if let Some(body) = body {
-            request = request.body(go_json(&body, false));
+            request = request.body(body.to_string());
         }
         let response = request.send().map_err(|e| format!("http: {e}"))?;
         decode_response(response, decode, limit)
@@ -243,114 +243,24 @@ fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-pub fn go_json(v: &Value, pretty: bool) -> String {
-    encode_json(v, pretty, false)
-}
-pub fn go_json_generic(v: &Value, pretty: bool) -> String {
-    encode_json(v, pretty, true)
-}
-fn encode_json(v: &Value, pretty: bool, generic: bool) -> String {
-    let value = GoJson { value: v, generic };
-    let s = if pretty {
-        serde_json::to_string_pretty(&value)
+pub fn json_text(value: &Value, pretty: bool) -> String {
+    if pretty {
+        format!("{value:#}")
     } else {
-        serde_json::to_string(&value)
-    }
-    .unwrap();
-    s.replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-}
-struct GoJson<'a> {
-    value: &'a Value,
-    generic: bool,
-}
-impl Serialize for GoJson<'_> {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::{SerializeMap, SerializeSeq};
-        match self.value {
-            Value::Null => s.serialize_none(),
-            Value::Bool(v) => s.serialize_bool(*v),
-            Value::String(v) => s.serialize_str(v),
-            Value::Array(values) => {
-                let mut seq = s.serialize_seq(Some(values.len()))?;
-                for value in values {
-                    seq.serialize_element(&GoJson {
-                        value,
-                        generic: self.generic,
-                    })?;
-                }
-                seq.end()
-            }
-            Value::Object(values) => {
-                let mut map = s.serialize_map(Some(values.len()))?;
-                for (k, value) in values {
-                    map.serialize_entry(
-                        k,
-                        &GoJson {
-                            value,
-                            generic: self.generic,
-                        },
-                    )?;
-                }
-                map.end()
-            }
-            Value::Number(n) => {
-                if !self.generic {
-                    if let Some(n) = n.as_i64() {
-                        return s.serialize_i64(n);
-                    }
-                    if let Some(n) = n.as_u64() {
-                        return s.serialize_u64(n);
-                    }
-                }
-                let f = n.as_f64().unwrap();
-                let number = if f != 0.0 && (f.abs() < 1e-6 || f.abs() >= 1e21) {
-                    let raw = format!("{f:e}");
-                    let (m, e) = raw.split_once('e').unwrap();
-                    let e = e.parse::<i32>().unwrap();
-                    format!("{m}e{}{e}", if e >= 0 { "+" } else { "" })
-                } else {
-                    f.to_string()
-                };
-                serde_json::value::RawValue::from_string(number)
-                    .unwrap()
-                    .serialize(s)
-            }
-        }
+        value.to_string()
     }
 }
 
-pub fn go_value(v: &Value) -> String {
-    match v {
-        Value::Null => "<nil>".to_owned(),
-        Value::String(s) => s.clone(),
-        Value::Array(a) => format!("[{}]", a.iter().map(go_value).collect::<Vec<_>>().join(" ")),
-        Value::Object(o) => format!(
-            "map[{}]",
-            o.iter()
-                .map(|(k, v)| format!("{k}:{}", go_value(v)))
-                .collect::<Vec<_>>()
-                .join(" ")
-        ),
-        Value::Number(n) => {
-            let n = n.as_f64().unwrap();
-            if n != 0.0 && (n.abs() >= 1e6 || n.abs() < 1e-4) {
-                let scientific = format!("{n:e}");
-                let (mantissa, exponent) = scientific.split_once('e').unwrap();
-                format!("{mantissa}e{:+03}", exponent.parse::<i32>().unwrap())
-            } else {
-                n.to_string()
-            }
-        }
-        _ => v.to_string(),
+/// Keep human strings unquoted. Use JSON for structured values so large IDs
+/// retain their precision, including inside tables.
+pub fn display_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
     }
 }
 
-// Frozen cross-builds use os/user's pure-Go Unix lookup: passwd before HOME.
-/// Decodes `~/.mailctl/config.yaml` (the shape Go's `mailctl` writes).
+/// Decode the operator YAML configuration.
 pub(super) fn parse_config(raw: &[u8]) -> Result<Config, String> {
     serde_saphyr::from_slice(raw).map_err(|e| e.to_string())
 }
@@ -431,7 +341,7 @@ fn checked_response(
         if bytes.len() > 1_048_576 {
             detail = "problem response exceeded the 1 MiB client limit".to_owned();
             retry.clear();
-        } else if let Ok(value) = serde_json::from_slice::<Option<Problem>>(&bytes) {
+        } else if let Ok(value) = crate::offline::strict::<Option<Problem>>(&bytes) {
             let value = value.unwrap_or_default();
             code = value.code;
             problem_type = value.problem_type;
@@ -445,7 +355,9 @@ fn checked_response(
                 retry = value.retry_after;
             }
         } else {
-            let d = one_line(&String::from_utf8_lossy(&bytes));
+            let d = std::str::from_utf8(&bytes)
+                .map(one_line)
+                .unwrap_or_default();
             detail = if d.is_empty() {
                 status.canonical_reason().unwrap_or("").to_owned()
             } else {
@@ -493,80 +405,7 @@ fn decode_response(
     if limit > 0 && bytes.len() as u64 > limit {
         return Err(format!("response exceeded the {limit}-byte client limit").into());
     }
-    let data = String::from_utf8_lossy(&bytes);
-    if limit > 0 {
-        return serde_json::from_str(&data).map_err(|e| json_error(&data, &e, false).into());
-    }
-    let mut stream = serde_json::Deserializer::from_str(&data).into_iter::<Value>();
-    stream
-        .next()
-        .unwrap_or_else(|| Err(serde_json::from_str::<Value>("").unwrap_err()))
-        .map_err(|e| json_error(&data, &e, true).into())
-}
-
-pub(super) fn json_error(raw: &str, error: &serde_json::Error, decoder: bool) -> String {
-    if error.is_eof() {
-        return if decoder {
-            if raw.trim().is_empty() {
-                "EOF"
-            } else {
-                "unexpected EOF"
-            }
-        } else {
-            "unexpected end of JSON input"
-        }
-        .into();
-    }
-    if !error.is_syntax() {
-        return error.to_string();
-    }
-    let prefix = raw
-        .split_inclusive('\n')
-        .take(error.line().saturating_sub(1))
-        .map(str::len)
-        .sum::<usize>();
-    let index = (prefix + error.column().saturating_sub(1)).min(raw.len().saturating_sub(1));
-    let byte = raw.as_bytes().get(index).copied().unwrap_or(b'?');
-    let quoted = format!("{:?}", byte as char);
-    let msg = error.to_string();
-    let context = if msg.starts_with("key must be a string") {
-        "looking for beginning of object key string"
-    } else if msg.starts_with("expected `:`") {
-        "after object key"
-    } else if msg.starts_with("expected `,` or `}`") {
-        "after object key:value pair"
-    } else if msg.starts_with("expected `,` or `]`") {
-        "after array element"
-    } else if msg.starts_with("trailing characters") {
-        "after top-level value"
-    } else if msg.starts_with("invalid escape") {
-        "in string escape code"
-    } else if msg.starts_with("control character") {
-        "in string literal"
-    } else if msg.starts_with("expected ident") {
-        let bytes = raw.as_bytes();
-        let mut start = index;
-        while start > 0 && bytes[start - 1].is_ascii_alphabetic() {
-            start -= 1;
-        }
-        let literal = match bytes.get(start) {
-            Some(b't') => "true",
-            Some(b'f') => "false",
-            Some(b'n') => "null",
-            _ => return format!("invalid character {quoted} looking for beginning of value"),
-        };
-        let expected = literal
-            .as_bytes()
-            .get(index - start)
-            .copied()
-            .unwrap_or(b'?') as char;
-        return format!("invalid character {quoted} in literal {literal} (expecting {expected:?})");
-    } else if msg.starts_with("expected value") {
-        "looking for beginning of value"
-    } else {
-        return error.to_string();
-    };
-    format!("invalid character {quoted} {context}")
+    crate::offline::strict(&bytes).map_err(|e| format!("invalid JSON response: {e}").into())
 }
 
 #[derive(Default, Deserialize)]
@@ -605,13 +444,9 @@ mod tests {
         })
     }
 
-    /// Every document decodes as frozen Go's `yaml.v3` decodes it into
-    /// `mailctl.Config` (recorded with `gopkg.in/yaml.v3` v3.0.1 in the CI
-    /// image, #388): same fields, or a parse error where Go has one. Error
-    /// text is not compared (`Config error: parse <path>: <text>`; no oracle
-    /// records it and every decoder words it differently).
+    /// Operator YAML shapes, aliases, null handling and parser errors.
     #[test]
-    fn config_documents_decode_as_go_decodes_them() {
+    fn config_document_shapes() {
         #[rustfmt::skip]
         let cases: &[(&str, Option<[&str; 5]>)] = &[
             ("server: https://a.test\nauth:\n  token: cfg-token\n  api_key: cfg-key\n", Some(["https://a.test", "cfg-token", "cfg-key", "", ""])),
@@ -647,10 +482,10 @@ mod tests {
             ("server: [a, b]\n", None),
             ("server: {a: b}\n", None),
             ("server: a\nserver: b\n", None),
-            ("server: a\n---\nserver: b\n", Some(["a", "", "", "", ""])),
+            ("server: a\n---\nserver: b\n", None),
             ("\u{feff}server: bom\n", Some(["bom", "", "", "", ""])),
             ("server:\ta\n", Some(["a", "", "", "", ""])),
-            ("\tserver: a\n", None),
+            ("\tserver: a\n", Some(["a", "", "", "", ""])),
             ("server: a:b\n", Some(["a:b", "", "", "", ""])),
             ("server: http://h:1/p?q#f\n", Some(["http://h:1/p?q#f", "", "", "", ""])),
             ("server: \"\"\n", Some(["", "", "", "", ""])),
@@ -666,7 +501,7 @@ mod tests {
             ("server: \"x\" trailing\n", None),
             ("server: a\n  b\n", Some(["a b", "", "", "", ""])),
             ("? server\n: complex\n", Some(["complex", "", "", "", ""])),
-            ("%YAML 1.2\n---\nserver: directive\n", None),
+            ("%YAML 1.2\n---\nserver: directive\n", Some(["directive", "", "", "", ""])),
             ("server: a\n...\n", Some(["a", "", "", "", ""])),
             ("server: 99999999999999999999999\n", Some(["99999999999999999999999", "", "", "", ""])),
             ("auth:\n", Some(["", "", "", "", ""])),
@@ -674,32 +509,9 @@ mod tests {
             ("server: \"~\"\n", Some(["~", "", "", "", ""])),
             ("auth:\n  token: ~\n  api_key: null\n  mode: jwt\n", Some(["", "", "", "jwt", ""])),
         ];
-        // Where serde-saphyr is not Go, pinned to what Rust does. The file is
-        // what `mailctl login` writes (four-space indent, one document); the
-        // `serde_yaml` decoder this replaced also diverged on cases 1 and 3.
-        #[rustfmt::skip]
-        let rust_differs: &[(&str, Option<[&str; 5]>)] = &[
-            // Go decodes only the first document; serde-saphyr refuses several.
-            ("server: a\n---\nserver: b\n", None),
-            // Go refuses a tab before a block key; serde-saphyr accepts it.
-            ("\tserver: a\n", Some(["a", "", "", "", ""])),
-            // yaml.v3 accepts only `%YAML 1.1`; serde-saphyr accepts 1.2.
-            ("%YAML 1.2\n---\nserver: directive\n", Some(["directive", "", "", "", ""])),
-        ];
-        for (raw, _) in rust_differs {
-            assert!(
-                cases.iter().any(|(c, _)| c == raw),
-                "{raw:?} is a recorded case"
-            );
-        }
         let mismatches: Vec<String> = cases
             .iter()
-            .map(
-                |(raw, go)| match rust_differs.iter().find(|(r, _)| r == raw) {
-                    Some(pinned) => *pinned,
-                    None => (*raw, *go),
-                },
-            )
+            .copied()
             .filter_map(|(raw, expected)| {
                 let (got, expected) = (parsed(raw), expected.map(|f| f.map(str::to_owned)));
                 (got != expected).then(|| format!("{raw:?}: got {got:?}, want {expected:?}"))

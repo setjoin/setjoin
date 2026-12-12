@@ -5,8 +5,6 @@ pub mod common;
 #[allow(dead_code)]
 pub mod divfix;
 #[allow(dead_code)]
-pub mod drain_oracle;
-#[allow(dead_code)]
 pub mod exchange_oracle;
 pub mod jmap_checks;
 pub mod jmap_effects;

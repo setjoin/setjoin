@@ -41,7 +41,7 @@ libc = "=0.2.191"
 sha2 = "=0.10.9"
 
 [dev-dependencies]
-setjoin-push = { path = "../../crates/push", features = ["oracle-loopback"] }
+setjoin-push = { path = "../../crates/push", features = ["test-loopback"] }
 
 [[test]]
 name = "direct_db"

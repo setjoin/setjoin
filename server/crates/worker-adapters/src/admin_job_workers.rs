@@ -1,12 +1,7 @@
-//! Admin identity job workers (#412): `bulk-role-jobs`, `email-address-policy-jobs`,
-//! `identity-operations` and `identity-transitions`, ported from Go's
-//! `bulkroles`, `eapjobs`, `identityops` and `identitytransition` packages.
+//! Admin role grants, email address policies, identity jobs and identity transitions.
 //!
-//! Every worker runs on the worker credential (`DB_WORKER_DSN`, BYPASSRLS after the
-//! native-RLS flip) with the deployment audit keys set per session, as Go's
-//! `workerPool`; every state change is a reducer or one of Go's own statements.
-//! `tick` is the unit the oracle drives (one Go `Run` iteration); `run_until` adds
-//! the polling interval.
+//! Each worker uses the dedicated worker pool and the deployment audit keys.
+//! A tick processes its queue according to the job's lease and retry rules.
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use setjoin_pg::{Param, Row, StatementFailure, Type, WorkerPool, WorkerTx};
@@ -15,7 +10,7 @@ use std::time::Duration;
 
 type Error = String;
 
-/// A random version-4 UUID, as `uuid.New()`.
+/// A random version-4 UUID.
 pub fn new_uuid() -> String {
     let mut b = [0u8; 16];
     getrandom::getrandom(&mut b).expect("os randomness");
@@ -52,8 +47,7 @@ async fn query_rw(pool: &WorkerPool, sql: &str, params: &[Param<'_>]) -> Result<
     Ok(rows)
 }
 
-/// Go's ticker loop: wait `interval`, run `body`, until `stop` resolves. A tick
-/// in flight is dropped (Go cancels its context) when `stop` wins.
+/// Run on an interval and cancel an in-flight tick when `stop` resolves.
 async fn every<F, Fut>(
     interval: Duration,
     immediate: bool,
@@ -82,7 +76,7 @@ async fn every<F, Fut>(
 
 // ---------------------------------------------------------------- bulk-role-jobs
 
-/// `bulk-role-jobs` (Go `bulkroles.Worker`): claim, apply and settle in ONE
+/// Claim, apply and settle a bulk role assignment in one
 /// transaction so the row stays locked for the whole run.
 pub struct BulkRoleJobs {
     pub db: WorkerPool,
@@ -90,19 +84,6 @@ pub struct BulkRoleJobs {
 
 impl BulkRoleJobs {
     pub const INTERVAL: Duration = Duration::from_secs(3);
-
-    /// Frozen-Go parity helper for `admin_job_workers_recorded` only.
-    /// NEVER called at runtime startup (#549): blind `UPDATE ... WHERE status='running'`
-    /// clobbers active jobs on peer HA nodes.
-    pub async fn reclaim(&self) -> Result<(), Error> {
-        query_rw(
-            &self.db,
-            "UPDATE bulk_role_jobs SET status='queued', updated_at=now() WHERE status='running'",
-            &[],
-        )
-        .await
-        .map(|_| ())
-    }
 
     /// Execute one specific queued `bulk_role_jobs` row by ID (used by the
     /// durable `WorkQueue` `admin.bulk_role_apply` consumer, #549).
@@ -146,7 +127,7 @@ impl BulkRoleJobs {
         self.settle_applied(tx, job_id, applied).await
     }
 
-    /// One Go ticker iteration: drain every queued job (legacy drain-then-retire leg).
+    /// Drain the queued bulk role jobs.
     pub async fn tick(&self) -> Result<(), Error> {
         loop {
             match self.process_once().await {
@@ -218,7 +199,7 @@ impl BulkRoleJobs {
                 let text = format!("bulk_role_job_apply: {detail}");
                 if failure.sqlstate.as_deref() == Some("57014") {
                     // PostgreSQL query_canceled (statement timeout or cancellation):
-                    // keep the job queued for retry, matching Go's applyFailureIsCancellation.
+                    // keep the job queued for retry.
                     eprintln!(
                         "bulkroles: job apply cancelled — left queued for retry id={id}: {detail}"
                     );
@@ -284,8 +265,7 @@ impl BulkRoleJobs {
 
 /// `email-address-policy-jobs` (`eap_apply_jobs` status/progress table +
 /// `SKIP LOCKED` legacy drain + durable `WorkQueue` `admin.eap_apply` consumer, #549).
-/// Process-local in-memory DLQ (`failures`) and blind multi-node startup `reclaim()`
-/// are retired.
+/// A running job can belong to a peer and must stay untouched on startup.
 pub struct EapJobs {
     pub db: WorkerPool,
 }
@@ -295,18 +275,6 @@ impl EapJobs {
 
     pub fn new(db: WorkerPool) -> Self {
         Self { db }
-    }
-
-    /// Frozen-Go parity helper for `admin_job_workers_recorded` only.
-    /// NEVER called at runtime startup (#549).
-    pub async fn reclaim(&self) -> Result<(), Error> {
-        query_rw(
-            &self.db,
-            "UPDATE eap_apply_jobs SET status='queued', updated_at=now() WHERE status='running'",
-            &[],
-        )
-        .await
-        .map(|_| ())
     }
 
     /// Execute one specific queued `eap_apply_jobs` row by ID (used by the
@@ -339,7 +307,7 @@ impl EapJobs {
         self.apply_claimed(tx, row).await
     }
 
-    /// One Go ticker iteration: drain queued jobs via `FOR UPDATE SKIP LOCKED`.
+    /// Drain queued jobs via `FOR UPDATE SKIP LOCKED`.
     pub async fn tick(&self) -> Result<(), Error> {
         loop {
             if !self.process_one().await? {
@@ -536,8 +504,8 @@ struct BatchProgress<'a> {
     items: Option<()>,
 }
 
-/// `identity-operations` (Go `identityops.Worker`): leases one job per tick from
-/// `identity_job_claim` and settles every batch through a reducer.
+/// Lease one identity job per tick from
+/// `identity_job_claim` and settle every batch through a reducer.
 pub struct IdentityOperations {
     pub db: WorkerPool,
     worker_id: String,
@@ -553,7 +521,7 @@ impl IdentityOperations {
         }
     }
 
-    /// One Go `tick`: claim at most one job and run it.
+    /// Claim at most one job and run it.
     pub async fn tick(&self) -> Result<(), Error> {
         let rows = query_rw(
             &self.db,
@@ -568,7 +536,7 @@ impl IdentityOperations {
         let job: ClaimedJob =
             serde_json::from_str(&raw).map_err(|e| format!("decode identity job claim: {e}"))?;
         if job.job_id.is_empty() || job.job_id == "00000000-0000-0000-0000-000000000000" {
-            return Err("decode identity job claim: %!w(<nil>)".into());
+            return Err("identity job claim has a missing or nil jobId".into());
         }
         let outcome = match job.kind.as_str() {
             "upgrade_backfill" => self.run_backfill(&job).await,
@@ -677,7 +645,7 @@ impl IdentityOperations {
             return Err("invalid diagnostic request scope".into());
         };
         let evidence = self.diagnostic_evidence(job, since).await?;
-        let created = go_rfc3339_nano(jiff::Timestamp::now());
+        let created = jiff::Timestamp::now().to_string();
         let manifest = manifest_json(job, &created, since);
         let artifact = build_diagnostic_zip(&manifest, &evidence)?;
         if artifact.len() > MAX_ARTIFACT_BYTES {
@@ -777,12 +745,7 @@ impl IdentityOperations {
     }
 }
 
-/// `time.RFC3339Nano` of a UTC instant: fractional seconds with trailing zeros trimmed.
-pub fn go_rfc3339_nano(at: jiff::Timestamp) -> String {
-    at.to_string()
-}
-
-/// Go's `json.Marshal` of the manifest map: keys sorted.
+/// Retain the compact, sorted manifest layout stored alongside the artifact.
 fn manifest_json(job: &ClaimedJob, created: &str, since: i64) -> String {
     let text = |v: &str| serde_json::to_string(v).expect("string");
     let optional = |v: &Option<String>| v.as_deref().map_or("null".to_owned(), text);
@@ -795,10 +758,8 @@ fn manifest_json(job: &ClaimedJob, created: &str, since: i64) -> String {
     )
 }
 
-/// Go's `buildDiagnosticZIP`: `manifest.json` then `evidence.jsonl`, deflated, with
-/// `archive/zip`'s layout (data descriptors, extended timestamp, Unix mode 0600).
-/// The deflate stream itself is `flate2`'s, not `compress/flate`'s (same content,
-/// different bytes).
+/// Store `manifest.json` then `evidence.jsonl` as deflated entries with
+/// data descriptors, a fixed extended timestamp and Unix mode 0600.
 pub fn build_diagnostic_zip(manifest: &str, evidence: &[String]) -> Result<Vec<u8>, Error> {
     use std::io::Write;
     let mut manifest_bytes = manifest.as_bytes().to_vec();
@@ -820,7 +781,7 @@ pub fn build_diagnostic_zip(manifest: &str, evidence: &[String]) -> Result<Vec<u
     }
     let mut out: Vec<u8> = Vec::new();
     let mut entries = Vec::new();
-    // MS-DOS date of 1970-01-01 as archive/zip computes it (the year wraps).
+    // The stored DOS date for 1970-01-01 wraps the year before the 1980 epoch.
     const DOS_DATE: u16 = 0xEC21;
     const EXTRA: [u8; 9] = [0x55, 0x54, 5, 0, 1, 0, 0, 0, 0];
     for (name, payload) in [
@@ -892,7 +853,7 @@ pub fn build_diagnostic_zip(manifest: &str, evidence: &[String]) -> Result<Vec<u
 
 // ------------------------------------------------------------ identity-transitions
 
-/// The LiveKit credentials of Go's `meetRooms` (absent when LiveKit is not configured).
+/// Connection details for the configured LiveKit server.
 #[derive(Clone)]
 pub struct Rooms {
     pub endpoint: String,
@@ -912,9 +873,8 @@ impl Rooms {
         .await
     }
 
-    /// Go's `mediaevict.EvictParticipantThrough`: kick until the horizon
-    /// (microseconds since the epoch) has passed; a not-found answer is success
-    /// for that attempt but does not stop the loop.
+    /// Evict through the horizon in microseconds since the epoch. A missing
+    /// participant counts as success for one attempt. Keep polling until due.
     async fn evict_through(
         &self,
         room: &str,
@@ -946,9 +906,7 @@ struct Effect {
     kind: String,
 }
 
-/// `identity-transitions` (Go `identitytransition.Worker`): durable post-commit
-/// identity effects (notice, LiveKit eviction, auth sessions) and session
-/// eviction intents, both settled through reducers or Go's own statements.
+/// Deliver durable post-commit identity effects and session evictions.
 pub struct IdentityTransitions {
     pub db: WorkerPool,
     pub rooms: Option<Rooms>,
@@ -966,7 +924,7 @@ impl IdentityTransitions {
         }
     }
 
-    /// One Go iteration: `drain` then `drainSessionEvictions`.
+    /// Process transition effects before session evictions.
     pub async fn tick(&self) {
         self.drain().await;
         self.drain_session_evictions().await;
@@ -1257,22 +1215,20 @@ mod tests {
         )
         .unwrap();
         let bulk = BulkRoleJobs { db: fast.clone() };
-        assert!(bulk.reclaim().await.is_err());
         assert!(bulk.process_job_by_id(1).await.is_err());
         assert!(bulk.process_once().await.is_err());
         assert!(bulk
             .process_once_bounded(Duration::from_millis(20))
             .await
             .is_err());
-        let _ = bulk.tick().await;
+        assert!(bulk.tick().await.is_err());
 
         let eap = EapJobs::new(fast.clone());
-        assert!(eap.reclaim().await.is_err());
         assert!(eap.process_job_by_id(1).await.is_err());
-        let _ = eap.tick().await;
+        assert!(eap.tick().await.is_err());
 
         let ops = IdentityOperations::new(fast.clone());
-        let _ = ops.tick().await;
+        assert!(ops.tick().await.is_err());
 
         let trans = IdentityTransitions::new(fast, None);
         trans.tick().await;

@@ -1,17 +1,14 @@
-//! #400 identity-source runtime: seed-plus-one-tick oracle for the catalog `ldap:`/`ad:`
-//! source manager. Record mode starts frozen Go on a seeded catalog (its manager
-//! reconciles at boot and every source runs one cycle) and waits for the database to
-//! settle; replay runs the Rust manager's `start` on the same seed and compares rows and
-//! directory operations. Directories are in-process fakes on random loopback ports
-//! (catalog sources name their own host and port; there is no DNS discovery).
-//!
-//! Record: GOFREE_RECORD_GO_BINARY=<frozen mailserverd> GOFREE_GO_SOURCE=<commit>
-//! cargo test -p setjoind --test identity_source_runtime -- --test-threads=1
+//! The catalog manager syncs with real loopback LDAP and Active Directory peers.
+//! Verify each request, durable row and lease against the original directory entries.
+#[path = "identity_source/checks.rs"]
+mod checks;
 use base64::Engine;
-use serde_json::{json, Value};
+use serde_json::json;
 use setjoin_conformance::ldap_fake::{Entry, FakeLdap, Transport, CA_PEM};
-use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_worker_adapters::directory_sync_workers::catalog::{IdentitySourceRuntime, SourceConfig};
+use setjoin_conformance::{fixture, harness::Db};
+use setjoin_worker_adapters::directory_sync_workers::catalog::{
+    IdentitySourceRuntime, SourceConfig,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -280,101 +277,6 @@ fn envelope(
     Ok(codec.encrypt(&format!("identity_source.{}", s.key), plain.as_bytes())?)
 }
 
-fn timestamp_like(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() > 18
-        && b[..4].iter().all(u8::is_ascii_digit)
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && (b[10] == b'T' || b[10] == b' ')
-        && b[13] == b':'
-        && (s.ends_with('Z') || s.ends_with("+00:00"))
-}
-
-/// Run-specific values replaced by stable names.
-fn mask(v: &mut Value, domain: &str) {
-    match v {
-        Value::String(s) => {
-            *s = s.replace(domain, "host-a.test");
-            if timestamp_like(s) {
-                *s = "<timestamp>".into();
-            }
-        }
-        Value::Array(xs) => xs.iter_mut().for_each(|x| mask(x, domain)),
-        Value::Object(map) => {
-            for (k, x) in map.iter_mut() {
-                if k == "duration_ms" {
-                    *x = json!("<ms>");
-                } else if k == "batch_id" || k == "batchId" || k == "process_instance_id" {
-                    *x = json!("<uuid>");
-                } else if (k.ends_with("_id") || k == "id") && x.is_number() {
-                    *x = json!("<id>");
-                } else {
-                    mask(x, domain);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-async fn rows(
-    c: &tokio_postgres::Client,
-    sql: &str,
-    args: &[&(dyn tokio_postgres::types::ToSql + Sync)],
-) -> Result<Vec<Value>, BoxError> {
-    c.query(sql, args)
-        .await?
-        .iter()
-        .map(|r| serde_json::from_str(&r.get::<_, String>(0)).map_err(Into::into))
-        .collect()
-}
-
-async fn snapshot(
-    c: &tokio_postgres::Client,
-    domain: i64,
-    keys: &[String],
-) -> Result<Value, BoxError> {
-    Ok(json!({
-        "sources": rows(c, "SELECT jsonb_build_object('key',source_key,'state',state,'generation',generation,\
-            'cursor',committed_cursor,'pending',pending_cursor,'success',last_success_at IS NOT NULL,\
-            'failure',last_failure_at IS NOT NULL,'error',last_error_code)::text \
-            FROM identity_sources WHERE source_key=ANY($1) ORDER BY source_key", &[&keys]).await?,
-        "users": rows(c, "SELECT jsonb_build_object('email',u.email,'sync_source',u.sync_source,'enabled',u.enabled,\
-            'display_name',u.display_name,'first_name',u.first_name,'last_name',u.last_name,'job_title',u.job_title,\
-            'phone',u.phone,'krb5_principal',u.krb5_principal,'ad_upn',u.ad_upn,'username',u.username,\
-            'manager',(SELECT m.email FROM users m WHERE m.id=u.manager_id),\
-            'department',(SELECT d.path FROM departments d WHERE d.id=u.department_id),\
-            'local_overrides',u.local_overrides)::text FROM users u WHERE u.domain_id=$1 ORDER BY u.email", &[&domain]).await?,
-        "links": rows(c, "SELECT jsonb_build_object('source',s.source_key,'subject',l.external_subject,'user',u.email,\
-            'state',l.state,'purposes',l.purposes,'method',l.link_method)::text \
-            FROM user_identity_links l JOIN users u ON u.id=l.user_id JOIN identity_sources s ON s.id=l.source_id \
-            WHERE u.domain_id=$1 ORDER BY 1", &[&domain]).await?,
-        "batches": rows(c, "SELECT jsonb_build_object('source',s.source_key,'generation',b.source_generation,\
-            'cursor',b.remote_cursor,'state',b.state,'entries',b.entry_count,'applied',b.applied_count,\
-            'quarantined',b.quarantined_count,'error',b.last_error_code)::text \
-            FROM identity_source_batches b JOIN identity_sources s ON s.id=b.source_id \
-            WHERE s.source_key=ANY($1) ORDER BY 1", &[&keys]).await?,
-        "inbox": rows(c, "SELECT jsonb_build_object('source',s.source_key,'object_key',i.object_key,'state',i.state,\
-            'subject',i.immutable_subject,'payload',i.sanitized_payload,'attempts',i.attempt_count,\
-            'error',i.last_error_code)::text \
-            FROM identity_source_inbox i JOIN identity_sources s ON s.id=i.source_id \
-            WHERE s.source_key=ANY($1) ORDER BY 1", &[&keys]).await?,
-        "quarantine": rows(c, "SELECT jsonb_build_object('source',s.source_key,'object_key',q.object_key,\
-            'reason',q.reason_code,'occurrences',q.occurrences)::text \
-            FROM identity_source_quarantines q JOIN identity_sources s ON s.id=q.source_id \
-            WHERE s.source_key=ANY($1) ORDER BY 1", &[&keys]).await?,
-        "leases": rows(c, "SELECT jsonb_build_object('source',s.source_key,'generation',l.source_generation)::text \
-            FROM identity_source_leases l JOIN identity_sources s ON s.id=l.source_id \
-            WHERE s.source_key=ANY($1) ORDER BY 1", &[&keys]).await?,
-        "sync_log": rows(c, "SELECT jsonb_build_object('source',l.source,'key',s.source_key,'checked',l.users_checked,\
-            'created',l.users_created,'updated',l.users_updated,'disabled',l.users_disabled,\
-            'skipped',l.fields_skipped,'conflicts',l.conflicts_found,'error',l.error,'details',l.details)::text \
-            FROM identity_sync_log l JOIN identity_sources s ON s.id=l.source_id \
-            WHERE s.source_key=ANY($1) ORDER BY 1", &[&keys]).await?,
-    }))
-}
-
 struct Directory {
     fake: Option<FakeLdap>,
     port: u16,
@@ -410,34 +312,6 @@ async fn directory(s: &Src, dom: &str) -> Result<Directory, BoxError> {
     })
 }
 
-/// Poll until the observed rows stop changing (after at least `floor`).
-async fn settle(
-    owner: &tokio_postgres::Client,
-    domain: i64,
-    keys: &[String],
-    floor: Duration,
-) -> Result<Value, BoxError> {
-    let started = Instant::now();
-    let mut last = String::new();
-    let mut stable = 0;
-    loop {
-        let now = snapshot(owner, domain, keys).await?.to_string();
-        if now == last {
-            stable += 1;
-        } else {
-            stable = 0;
-            last = now;
-        }
-        if stable >= 5 && started.elapsed() >= floor {
-            return Ok(serde_json::from_str(&last)?);
-        }
-        if started.elapsed() > Duration::from_secs(120) {
-            return Err("catalog sources did not settle".into());
-        }
-        tokio::time::sleep(Duration::from_millis(400)).await;
-    }
-}
-
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Setup {
@@ -449,12 +323,20 @@ struct Setup {
     saved: Vec<(String, String)>,
     audit_start: i64,
     log_after: i64,
+    prior_ca: Option<std::ffi::OsString>,
+}
+
+impl Drop for Setup {
+    fn drop(&mut self) {
+        if let Some(prior) = self.prior_ca.take() {
+            std::env::set_var("SSL_CERT_FILE", prior);
+        } else {
+            std::env::remove_var("SSL_CERT_FILE");
+        }
+    }
 }
 
 async fn setup() -> Result<Option<Setup>, BoxError> {
-    let ca = std::env::temp_dir().join("setjoin-identity-source-oracle-ca.pem");
-    std::fs::write(&ca, CA_PEM)?;
-    std::env::set_var("SSL_CERT_FILE", &ca);
     let Some(db) = Db::for_case("identity-source-runtime") else {
         return Ok(None);
     };
@@ -486,7 +368,14 @@ async fn setup() -> Result<Option<Setup>, BoxError> {
         .await?
         .get(0);
     let codec = codec(&deployment)?;
+    let ca = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/directory-sync/ldap-fixture/ca.pem")
+        .canonicalize()?;
+    assert_eq!(std::fs::read_to_string(&ca)?, CA_PEM);
+    let prior_ca = std::env::var_os("SSL_CERT_FILE");
+    std::env::set_var("SSL_CERT_FILE", ca);
     Ok(Some(Setup {
+        prior_ca,
         db,
         owner,
         account,
@@ -498,13 +387,7 @@ async fn setup() -> Result<Option<Setup>, BoxError> {
     }))
 }
 
-async fn seed(
-    st: &Setup,
-    list: &[Src],
-    dirs: &[Directory],
-    _gate: bool,
-    fault: Option<&str>,
-) -> Opt {
+async fn seed(st: &Setup, list: &[Src], dirs: &[Directory]) -> Opt {
     let o = &st.owner;
     // Baseline: the legacy catalog rows as the schema seeds them, so only the new sources matter.
     o.batch_execute("UPDATE identity_sources SET state='active' WHERE source_key='legacy:ad'; UPDATE identity_sources SET state='paused' WHERE source_key='legacy:ldap'").await?;
@@ -528,17 +411,12 @@ async fn seed(
             .await?;
         }
     }
-    // A local account Go and Rust must treat alike when the directory presents the same address.
+    // This conflicting local account must never be adopted by the directory.
     o.execute(
         "INSERT INTO users(username,email,domain_id,display_name,password_hash,sync_source,enabled) VALUES($1,$1,$2,'Bob Local','x','local',true)",
         &[&format!("bob@{}", st.domain), &st.account.domain],
     )
     .await?;
-    match fault {
-        Some("drop-links") => o.batch_execute("CREATE FUNCTION public.is7_fault() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RETURN NULL; END $f$; CREATE TRIGGER is7_fault BEFORE INSERT ON user_identity_links FOR EACH ROW EXECUTE FUNCTION public.is7_fault();").await?,
-        Some("touch-users") => o.batch_execute("CREATE FUNCTION public.is7_fault() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN NEW.job_title := COALESCE(NEW.job_title,'') || '!'; RETURN NEW; END $f$; CREATE TRIGGER is7_fault BEFORE INSERT OR UPDATE ON users FOR EACH ROW EXECUTE FUNCTION public.is7_fault();").await?,
-        _ => {}
-    }
     Ok(())
 }
 
@@ -574,7 +452,6 @@ async fn cleanup(st: &Setup, keys: &[String]) -> Opt {
         .collect::<Vec<_>>()
         .join(",");
     let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
-    o.batch_execute("DROP TRIGGER IF EXISTS is7_fault ON user_identity_links; DROP TRIGGER IF EXISTS is7_fault ON users; DROP FUNCTION IF EXISTS public.is7_fault();").await?;
     o.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{}; DELETE FROM mailbox_audit_log WHERE mailbox_id=ANY('{{{boxes}}}'); COMMIT;", st.audit_start)).await?;
     o.execute("DELETE FROM sync_conflicts WHERE user_id=ANY($1)", &[&ids])
         .await?;
@@ -626,206 +503,73 @@ async fn cleanup(st: &Setup, keys: &[String]) -> Opt {
     Ok(())
 }
 
-fn golden_path(case: &str) -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/conformance/directory-sync/goldens")
-        .join(format!("identity-source-{case}.json"))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mutant {
-    None,
-    /// The Rust manager is never started.
-    SkipStart,
-    Fault(&'static str),
-}
-
-async fn run(case: &str, gate: bool, mutant: Mutant) -> Opt {
+async fn run(case: &str) -> Opt {
     let _serial = SERIAL.lock().await;
     let Some(st) = setup().await? else {
         return Ok(());
     };
-    let list = sources(case);
+    let mut list = sources(case);
+    let inactive = case == "inactive";
+    if inactive {
+        for source in &mut list {
+            if source.state == "active" {
+                source.state = "paused";
+            }
+        }
+    }
     let mut keys: Vec<String> = list.iter().map(|s| s.key.to_owned()).collect();
     keys.push("legacy:ad".into());
-    let mut dirs = vec![];
-    for s in &list {
-        dirs.push(directory(s, &st.domain).await?);
+    let mut dirs = Vec::new();
+    for source in &list {
+        dirs.push(directory(source, &st.domain).await?);
     }
-    let fault = match mutant {
-        Mutant::Fault(f) => Some(f),
-        _ => None,
-    };
-    let result = async {
-        seed(&st, &list, &dirs, gate, fault).await?;
-        let before = snapshot(&st.owner, st.account.domain, &keys).await?;
-        for d in &dirs {
-            if let Some(f) = &d.fake {
-                f.clear_log();
-            }
+    let result=async {
+        seed(&st,&list,&dirs).await?;
+        if inactive {
+            st.owner.execute("UPDATE identity_sources SET state='paused' WHERE source_key='legacy:ad'",&[]).await?;
         }
-        let recording = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some() && mutant == Mutant::None;
-        let after = if recording {
-            let s3 = common::fake_upstream(|_| async { hyper::Response::new(common::full("")) }).await;
-            std::env::set_var(
-                "GOFREE_ORACLE_EXTRA_ENV",
-                "SSL_CERT_FILE=/src/server/tests/conformance/directory-sync/ldap-fixture/ca.pem",
-            );
-            let go = common::go_oracle::start_named_with_env(&st.db, s3, "gofree-dirsync7-source", &[]).await?;
-            let go = go.ok_or("GOFREE_RECORD_GO_BINARY is not set")?;
-            let after = settle(&st.owner, st.account.domain, &keys, Duration::from_secs(4)).await?;
-            drop(go);
-            after
-        } else {
-            let runtime = IdentitySourceRuntime::with_parts(
-                setjoin_pg::WorkerPool::from_dsn(&st.db.dsn, 4).map_err(|e| e.0)?,
-                Some(st.codec.clone()),
-                decode,
-                15,
-                15,
-            );
-            if mutant != Mutant::SkipStart {
-                runtime.start().await?;
-            }
-            let after = settle(&st.owner, st.account.domain, &keys, Duration::from_secs(2)).await?;
-            runtime.stop().await;
-            after
-        };
-        let mut directory = serde_json::Map::new();
-        for (s, d) in list.iter().zip(&dirs) {
-            directory.insert(
-                s.key.to_owned(),
-                json!(d.fake.as_ref().map(FakeLdap::log).unwrap_or_default()),
-            );
-        }
-        let mut observation = json!({"case": case, "gate": gate, "before": before, "after": after, "directory": directory});
-        mask(&mut observation, &st.domain);
-        // Run-specific ports never reach the logs, but keep the comparison honest about them.
-        let text = observation.to_string();
-        for d in &dirs {
-            if text.contains(&format!(":{}", d.port)) {
-                return Err("a directory port leaked into the observation".into());
-            }
-        }
-        let path = golden_path(case);
-        if recording {
-            let source = std::env::var("GOFREE_GO_SOURCE")?;
-            let value = json!({"format": 1, "case": case, "go_source": source, "observation": observation});
-            if std::env::var_os("GOFREE_VERIFY_GO").is_some() {
-                let expected: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-                golden::compare(&expected, &value)?;
-            } else {
-                golden::record(&path, &value)?;
-            }
-        } else {
-            let mut expected: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-            if matches!(case, "failures" | "tick" | "incremental") {
-                // Wave 3C (#186) deterministic expectation normalization: failing directories,
-                // invalid/undecodable catalog envelopes, and blocked batches now record
-                // non-NULL last_failure_at and their authoritative last_error_code on
-                // identity_sources instead of leaving source health NULL.
-                if let Some(sources) = expected
-                    .pointer_mut("/observation/after/sources")
-                    .and_then(Value::as_array_mut)
-                {
-                    for s in sources {
-                        match (case, s["key"].as_str()) {
-                            (_, Some("ad:noenvelope" | "ldap:nosecret" | "legacy:ad")) => {
-                                s["failure"] = json!(true);
-                                s["error"] = json!("SOURCE_BUILD_FAILED");
-                            }
-                            ("failures", Some("ad:beta")) => {
-                                s["failure"] = json!(true);
-                                s["error"] = json!("BIND_AUTH_FAILED");
-                            }
-                            ("failures", Some("ldap:alpha")) => {
-                                s["failure"] = json!(true);
-                                s["error"] = json!("DIRECTORY_UNREACHABLE");
-                            }
-                            ("tick" | "incremental", Some("ad:beta")) => {
-                                s["failure"] = json!(true);
-                                s["error"] = json!("IDENTITY_PENDING");
-                            }
-                            ("tick" | "incremental", Some("ldap:alpha")) => {
-                                s["failure"] = json!(true);
-                                s["error"] = json!("BZ230");
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            // Normalize `inbox` array order by `(source, object_key, state)` on both
-            // sides: the snapshot query orders by `jsonb::text`, whose collation differs
-            // between Linux glibc `en_US.utf8` and macOS/C locales.
-            let sort_inbox = |obs: &mut Value| {
-                for phase in ["before", "after"] {
-                    if let Some(arr) = obs
-                        .pointer_mut(&format!("/{phase}/inbox"))
-                        .and_then(Value::as_array_mut)
-                    {
-                        arr.sort_by(|a, b| {
-                            (
-                                a["source"].as_str().unwrap_or(""),
-                                a["object_key"].as_str().unwrap_or(""),
-                                a["state"].as_str().unwrap_or(""),
-                            )
-                                .cmp(&(
-                                    b["source"].as_str().unwrap_or(""),
-                                    b["object_key"].as_str().unwrap_or(""),
-                                    b["state"].as_str().unwrap_or(""),
-                                ))
-                        });
-                    }
-                }
-            };
-            sort_inbox(&mut expected["observation"]);
-            sort_inbox(&mut observation);
-            let compared = golden::compare(&expected["observation"], &observation);
-            match mutant {
-                Mutant::None => {
-                    compared?;
-                    eprintln!("GOLDEN-REPLAY: identity-source-runtime :: {case}");
-                }
-                _ => {
-                    if compared.is_ok() {
-                        return Err("planted mutant survived".into());
-                    }
-                    eprintln!("MUTANT-REJECTED: identity-source-runtime :: {case}");
-                }
-            }
-        }
-        Ok::<_, BoxError>(())
-    }
-    .await;
+        checks::catalog(&st,&list,&dirs,&keys,inactive,false).await?;
+        let runtime=IdentitySourceRuntime::with_parts(
+            setjoin_pg::WorkerPool::from_dsn(st.db.worker_dsn(),4).map_err(|e|e.0)?,
+            Some(st.codec.clone()),decode,15,15,
+        );
+        runtime.start().await?;
+        let workers=runtime.running().await;
+        let expected=st.owner.query("SELECT id,generation FROM identity_sources WHERE source_key=ANY($1) AND state='active' AND source_key IN ('ldap:alpha','ad:beta','ldap:gamma','ad:consist') ORDER BY id",&[&keys]).await?
+            .iter().map(|r|(r.get::<_,i64>(0),r.get::<_,i64>(1))).collect::<Vec<_>>();
+        assert_eq!(workers,expected);
+        let finished=until("catalog outcomes and lease release",||async {
+            st.owner.query_one("SELECT NOT EXISTS (
+                SELECT 1 FROM identity_sources s
+                LEFT JOIN identity_source_leases l ON l.source_id=s.id
+                WHERE s.source_key=ANY($1) AND (l.source_id IS NOT NULL OR
+                    (s.state='active' AND s.last_success_at IS NULL AND s.last_failure_at IS NULL)))",&[&keys])
+                .await.is_ok_and(|row|row.get::<_,bool>(0))
+        }).await;
+        runtime.stop().await;
+        finished?;
+        assert!(runtime.running().await.is_empty());
+        checks::catalog(&st,&list,&dirs,&keys,inactive,true).await
+    }.await;
     cleanup(&st, &keys).await?;
     result
 }
 
 #[tokio::test]
 async fn tick_seeded_catalog() -> Opt {
-    run("tick", true, Mutant::None).await
+    run("tick").await
 }
 #[tokio::test]
 async fn tick_incremental_cursors() -> Opt {
-    run("incremental", true, Mutant::None).await
+    run("incremental").await
 }
 #[tokio::test]
 async fn tick_failing_directories() -> Opt {
-    run("failures", true, Mutant::None).await
-}
-// #762 retired feature.identity_model_v2 (catalog runtime no longer gates on it); tick_master_gate_off retired.
-#[tokio::test]
-async fn mutant_manager_never_started() -> Opt {
-    run("tick", true, Mutant::SkipStart).await
+    run("failures").await
 }
 #[tokio::test]
-async fn mutant_links_dropped() -> Opt {
-    run("tick", true, Mutant::Fault("drop-links")).await
-}
-#[tokio::test]
-async fn mutant_users_touched() -> Opt {
-    run("tick", true, Mutant::Fault("touch-users")).await
+async fn inactive_catalog_has_no_directory_or_database_effects() -> Opt {
+    run("inactive").await
 }
 
 async fn until<F, Fut>(what: &str, mut check: F) -> Opt
@@ -843,9 +587,8 @@ where
     Ok(())
 }
 
-/// Reconciliation behaviour the one-tick oracle cannot show: a notification
-/// wakes the manager at once, the poll closes the lost-notification window,
-/// a moved generation replaces a worker, a paused source and a closed gate stop it.
+/// A notification wakes the manager. Moving to a new generation replaces the
+/// worker. Pausing a source stops it.
 #[tokio::test]
 async fn manager_follows_the_catalog() -> Opt {
     let _serial = SERIAL.lock().await;
@@ -860,7 +603,7 @@ async fn manager_follows_the_catalog() -> Opt {
         dirs.push(directory(s, &st.domain).await?);
     }
     let result = async {
-        seed(&st, &list, &dirs, true, None).await?;
+        seed(&st, &list, &dirs).await?;
         let id = |key: &str| {
             let owner = &st.owner;
             let key = key.to_owned();
@@ -883,7 +626,7 @@ async fn manager_follows_the_catalog() -> Opt {
         // A long poll: only the trigger can wake the manager inside this test.
         let runtime = Arc::new(
             IdentitySourceRuntime::with_parts(
-                setjoin_pg::WorkerPool::from_dsn(&st.db.dsn, 4).map_err(|e| e.0)?,
+                setjoin_pg::WorkerPool::from_dsn(st.db.worker_dsn(), 4).map_err(|e| e.0)?,
                 Some(st.codec.clone()),
                 decode,
                 15,
@@ -1000,10 +743,10 @@ async fn poll_closes_the_lost_notification_window() -> Opt {
         dirs.push(directory(s, &st.domain).await?);
     }
     let result = async {
-        seed(&st, &list, &dirs, true, None).await?;
+        seed(&st, &list, &dirs).await?;
         let runtime = Arc::new(
             IdentitySourceRuntime::with_parts(
-                setjoin_pg::WorkerPool::from_dsn(&st.db.dsn, 4).map_err(|e| e.0)?,
+                setjoin_pg::WorkerPool::from_dsn(st.db.worker_dsn(), 4).map_err(|e| e.0)?,
                 Some(st.codec.clone()),
                 decode,
                 15,
@@ -1055,9 +798,8 @@ async fn poll_closes_the_lost_notification_window() -> Opt {
     result
 }
 
-/// A worker stopped mid-cycle still frees its source lease (Go releases it on a context that
-/// survives the cancel). Without it the replacement worker, a new instance, skips its immediate
-/// cycle against the abandoned lease and waits a whole interval (#472).
+/// Cancellation releases the source lease so a replacement instance can
+/// run immediately instead of waiting through a full interval (#472).
 #[tokio::test]
 async fn a_stopped_workers_lease_is_released() -> Opt {
     let _serial = SERIAL.lock().await;
@@ -1072,7 +814,7 @@ async fn a_stopped_workers_lease_is_released() -> Opt {
         dirs.push(directory(s, &st.domain).await?);
     }
     let result = async {
-        seed(&st, &list, &dirs, true, None).await?;
+        seed(&st, &list, &dirs).await?;
         let (source, generation): (i64, i64) = {
             let row = st
                 .owner
@@ -1094,9 +836,11 @@ async fn a_stopped_workers_lease_is_released() -> Opt {
             .get(0);
         assert!(held, "the abandoned cycle held the lease");
         let other = "0b1a2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
-        let db = setjoin_pg::WorkerPool::from_dsn(&st.db.dsn, 2).map_err(|e| e.0)?;
-        setjoin_worker_adapters::directory_sync_workers::ldap_normalized::release_abandoned(&db, other)
-            .await?;
+        let db = setjoin_pg::WorkerPool::from_dsn(st.db.worker_dsn(), 2).map_err(|e| e.0)?;
+        setjoin_worker_adapters::directory_sync_workers::ldap_normalized::release_abandoned(
+            &db, other,
+        )
+        .await?;
         let still: i64 = st
             .owner
             .query_one(
@@ -1106,8 +850,10 @@ async fn a_stopped_workers_lease_is_released() -> Opt {
             .await?
             .get(0);
         assert_eq!(still, 1, "another instance's lease is left alone");
-        setjoin_worker_adapters::directory_sync_workers::ldap_normalized::release_abandoned(&db, instance)
-            .await?;
+        setjoin_worker_adapters::directory_sync_workers::ldap_normalized::release_abandoned(
+            &db, instance,
+        )
+        .await?;
         let left: i64 = st
             .owner
             .query_one(
@@ -1156,9 +902,9 @@ async fn bad_catalog_source_does_not_block_boot_and_records_failure() -> Opt {
         dirs.push(directory(s, &st.domain).await?);
     }
     let result = async {
-        seed(&st, &list, &dirs, true, None).await?;
+        seed(&st, &list, &dirs).await?;
         let runtime = IdentitySourceRuntime::with_parts(
-            setjoin_pg::WorkerPool::from_dsn(&st.db.dsn, 4).map_err(|e| e.0)?,
+            setjoin_pg::WorkerPool::from_dsn(st.db.worker_dsn(), 4).map_err(|e| e.0)?,
             Some(st.codec.clone()),
             decode,
             15,

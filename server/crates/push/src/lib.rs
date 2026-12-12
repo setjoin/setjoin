@@ -310,7 +310,7 @@ async fn fcm_send(
     Ok(())
 }
 // Every provider transport error removes URL capabilities before reaching CLI,
-// workers or database error sinks. Provider response bodies retain Go's format.
+// workers or database error sinks. Preserve provider response bodies.
 fn scrub(input: &str) -> String {
     let mut result = input.to_owned();
     let mut start = 0;

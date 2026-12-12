@@ -1,4 +1,4 @@
-//! Wire shapes are ordered like Go's structs, including zero fields and nil slices.
+//! Typed command responses retain zero fields and null lists.
 use serde::{Deserialize, Serialize};
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]

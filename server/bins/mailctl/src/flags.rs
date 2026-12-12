@@ -1,4 +1,4 @@
-//! Go flag.FlagSet compatibility for the small flagsets in this CLI slice.
+//! CLI flag parsing, command help and secret inputs.
 use std::collections::BTreeMap;
 
 pub struct Flags {
@@ -182,7 +182,7 @@ pub fn secret(flags: &Flags, name: &str, label: &str) -> Result<String, String> 
     }
     if !path.is_empty() {
         let metadata = std::fs::symlink_metadata(path)
-            .map_err(|e| format!("read {label}: lstat {path}: {}", go_io_error(&e)))?;
+            .map_err(|e| format!("read {label}: lstat {path}: {}", io_error(&e)))?;
         #[cfg(unix)]
         let public = {
             use std::os::unix::fs::PermissionsExt;
@@ -196,7 +196,7 @@ pub fn secret(flags: &Flags, name: &str, label: &str) -> Result<String, String> 
             ));
         }
         let raw = std::fs::read_to_string(path)
-            .map_err(|e| format!("read {label}: open {path}: {}", go_io_error(&e)))?;
+            .map_err(|e| format!("read {label}: open {path}: {}", io_error(&e)))?;
         let raw = raw.strip_suffix('\n').unwrap_or(&raw);
         let raw = raw.strip_suffix('\r').unwrap_or(raw);
         if raw.is_empty() || raw.contains(['\r', '\n', '\0']) {
@@ -220,7 +220,19 @@ pub fn secret(flags: &Flags, name: &str, label: &str) -> Result<String, String> 
     }
     Ok(String::new())
 }
-pub fn go_io_error(e: &std::io::Error) -> String {
+pub fn decimal(raw: &str, label: &str) -> Result<i64, String> {
+    raw.parse::<i64>().map_err(|e| {
+        let reason = match e.kind() {
+            std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => {
+                "value out of range"
+            }
+            _ => "invalid syntax",
+        };
+        format!("invalid {label} {raw:?}: {reason}")
+    })
+}
+
+pub fn io_error(e: &std::io::Error) -> String {
     match e.kind() {
         std::io::ErrorKind::NotFound => "no such file or directory".into(),
         std::io::ErrorKind::PermissionDenied => "permission denied".into(),

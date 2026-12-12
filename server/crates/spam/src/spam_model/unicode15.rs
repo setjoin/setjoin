@@ -1,6 +1,6 @@
 // Copyright 2009 The Go Authors. All rights reserved.
 // BSD-style license: GO-LICENSE in this directory.
-// Generated from Go 1.26.6 unicode 15.0.0 via spam_model_compat_test.go.txt.
+// Simple case mappings from Go 1.26.6 Unicode 15.0.0, pinned for persisted model compatibility.
 pub(super) const LOWER: &[(u32, u32)] = &[
     (0x41, 0x61),
     (0x42, 0x62),

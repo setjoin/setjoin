@@ -1,9 +1,9 @@
-/// Both oracles dump and restore the one database: libtest's threads must take turns.
+/// The backup tests restore the assigned database, so libtest must run them in turn.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn ensure_exclusive_lock() {
@@ -16,20 +16,28 @@ fn ensure_exclusive_lock() {
     }
 }
 
-#[test]
-fn recorded_go_backup_worker_through_gateway_process() {
+fn run_backup(with_recovery: bool) {
     let _serial = serial();
     ensure_exclusive_lock();
-    let status = std::process::Command::new("python3")
+    let mut command = std::process::Command::new("python3");
+    command
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../mailctl/tests/backup_worker.py"
         ))
-        .arg("replay")
-        .arg(env!("CARGO_BIN_EXE_setjoind"))
+        .arg(env!("CARGO_BIN_EXE_setjoind"));
+    if with_recovery {
+        command.arg("--with-mail-recovery");
+    }
+    let status = command
         .status()
-        .expect("backup worker oracle requires Python, PostgreSQL tools and OpenSSL");
-    assert!(status.success(), "backup worker parity failed");
+        .expect("backup worker tests require Python, PostgreSQL tools and OpenSSL");
+    assert!(status.success(), "backup worker checks failed");
+}
+
+#[test]
+fn backup_worker_publication_retention_and_replication() {
+    run_backup(false);
 }
 
 #[test]
@@ -42,6 +50,7 @@ fn backup_effects_require_db_dsn() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_setjoind"))
         .arg("--subsystems=workers")
         .env_clear()
+        .envs(std::env::vars_os().filter(|(key, _)| key == "LLVM_PROFILE_FILE"))
         .env("GATEWAY_LISTEN", "127.0.0.1:0")
         .env("BACKUP_SIGNING_KEY_FILE", &key)
         .env("BACKUP_PROVIDER", "s3")
@@ -56,22 +65,6 @@ fn backup_effects_require_db_dsn() {
 }
 
 #[test]
-fn backup_keeps_go_parity_with_recovery_cleanup_enabled() {
-    let _serial = serial();
-    ensure_exclusive_lock();
-    let status = std::process::Command::new("python3")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../mailctl/tests/backup_worker.py"
-        ))
-        .arg("replay")
-        .arg(env!("CARGO_BIN_EXE_setjoind"))
-        .env("MAILCTL_WORKER_CASE", "worker")
-        .env("MAILCTL_WORKER_WITH_RECOVERY", "1")
-        .status()
-        .expect("combined worker oracle requires Python, PostgreSQL tools and OpenSSL");
-    assert!(
-        status.success(),
-        "backup parity with recovery cleanup failed"
-    );
+fn backup_commits_while_recovery_cleanup_is_enabled() {
+    run_backup(true);
 }
