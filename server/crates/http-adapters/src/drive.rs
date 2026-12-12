@@ -449,7 +449,7 @@ async fn sharing_worker_read_json(
 ) -> Result<Value, setjoin_pg::StatementFailure> {
     let mut tx = worker.begin_repeatable_read_only().await?;
     let rows = tx.query_iterated_contract(contract, values).await?;
-    let _ = tx.commit().await;
+    tx.commit().await?;
     setjoin_drive::decode_json_rows(&rows)
 }
 
@@ -508,6 +508,18 @@ where
     }
 }
 
+fn sharing_id(rows: &[setjoin_pg::Row]) -> Result<Option<i64>, setjoin_pg::StatementFailure> {
+    rows.first()
+        .map(|row| row.try_get::<_, Option<i64>>(0))
+        .transpose()
+        .map(Option::flatten)
+        .map_err(|_| setjoin_pg::StatementFailure {
+            sqlstate: None,
+            message: "invalid sharing ownership identifier".into(),
+            hint: None,
+        })
+}
+
 async fn sharing_primary_mailbox(
     worker: &setjoin_pg::WorkerPool,
     user: &setjoin_authz::principals::UserPrincipal,
@@ -517,8 +529,8 @@ async fn sharing_primary_mailbox(
     let rows = tx
         .query_contract(&setjoin_drive::sql::PRIMARY_MAILBOX, &[&actor])
         .await?;
-    let _ = tx.commit().await;
-    Ok(rows.first().and_then(|r| r.try_get(0).ok()))
+    tx.commit().await?;
+    sharing_id(&rows)
 }
 
 async fn sharing_actor_domain(
@@ -530,8 +542,8 @@ async fn sharing_actor_domain(
     let rows = tx
         .query_contract(&setjoin_drive::sql::ACTOR_DOMAIN, &[&actor])
         .await?;
-    let _ = tx.commit().await;
-    Ok(rows.first().and_then(|r| r.try_get(0).ok()))
+    tx.commit().await?;
+    sharing_id(&rows)
 }
 
 async fn sharing_grant(

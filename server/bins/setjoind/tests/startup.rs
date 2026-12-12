@@ -359,26 +359,47 @@ async fn executable_starts_the_transferred_worker_using_its_direct_connection() 
         .env("DB_WORKER_DSN", &dsn)
         .env("DB_DIRECT_DSN", &direct)
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
+        .stderr(Stdio::piped());
     let mut process = Process(command.spawn_boot().unwrap());
     let (observer, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
         .await
         .unwrap();
     let connection = tokio::spawn(connection);
-    let observed=tokio::time::timeout(std::time::Duration::from_secs(15), async {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let stderr = tokio::process::ChildStderr::from_std(process.0.stderr.take().unwrap()).unwrap();
+    let mut lines = BufReader::new(stderr).lines();
+    let mut probe = tokio::time::interval(std::time::Duration::from_millis(100));
+    let mut sent = false;
+    // The hub multiplexes several channels. pg_stat_activity reports only its
+    // most recent command, so another LISTEN may already have replaced the
+    // session subscription. Require a direct listener AND delivery to the
+    // session consumer. The invalid fixture changes no session state.
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
         loop {
-            assert!(process.0.try_wait().unwrap().is_none(), "gateway exited");
-            // Identity has its own config_changed listener on the same direct
-            // DSN; require the session worker's actual LISTEN statement.
-            let count: i64 = observer.query_one("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1 AND query='LISTEN \"session_revoke\"'", &[&listener_name]).await.unwrap().get(0);
-            if count == 1 { break; }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tokio::select! {
+                _ = probe.tick() => {
+                    assert!(process.0.try_wait().unwrap().is_none(), "server exited");
+                    let result = observer.query_opt(
+                        "SELECT pg_notify('session_revoke', 'invalid-test-event')
+                         WHERE EXISTS (SELECT 1 FROM pg_stat_activity
+                          WHERE datname=current_database() AND application_name=$1
+                          AND query LIKE 'LISTEN %')",
+                        &[&listener_name],
+                    ).await.unwrap();
+                    sent |= result.is_some();
+                }
+                line = lines.next_line() => {
+                    let line = line.unwrap().expect("server stderr closed before notification");
+                    if sent && line.contains("session denylist: malformed session_revoke notification") {
+                        break;
+                    }
+                }
+            }
         }
-    }).await;
-    if observed.is_err() {
-        let rows=observer.query("SELECT application_name,state,query,coalesce(wait_event,'') FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1",&[&listener_name]).await.unwrap();
-        panic!("gateway did not open the direct LISTEN connection: {rows:?}");
-    }
+    })
+    .await
+    .expect("direct session listener did not consume the test notification");
     drop(process);
     drop(observer);
     connection.await.unwrap().unwrap();

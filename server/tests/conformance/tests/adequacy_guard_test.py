@@ -2027,8 +2027,9 @@ class RustNativeRouteOriginGate(unittest.TestCase):
     def test_rust_native_rejects_go_source_missing_file_and_unknown_origin(self):
         with tempfile.TemporaryDirectory(prefix="gofree-rust-native-bad-") as d:
             root = Path(d)
-            (root / "server/bins/setjoind/src").mkdir(parents=True)
-            (root / "server/crates/admin-adapters/src/agent.rs").write_text("pub fn ok() {}\n")
+            handler = root / "server/crates/admin-adapters/src/agent.rs"
+            handler.parent.mkdir(parents=True)
+            handler.write_text("pub fn ok() {}\n")
             base = {
                 "listener": "gateway",
                 "method": "GET",

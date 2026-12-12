@@ -4,4 +4,6 @@
 
 Derive actor and mailbox scope from verified credentials. Retain the host's membership resolver when attaching an administrative worker store. Keep trusted proxy changes behind the configuration publisher. Callers receive a read handle so in-flight connections see reloads. Never grant in-process issuance or construct raw principals here.
 
+Drive sharing returns results only after the read transaction commits. Missing ownership and a database failure lead to different outcomes.
+
 Verify listener behavior through `setjoind` integration suites, including `suite_misc`, `suite_serial_mailsec_jmap` and `suite_calendar_mail`. Run the family-isolation guard and the library tests with their assigned database wrappers.
