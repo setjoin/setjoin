@@ -12,16 +12,42 @@ name = "setjoin_jmap"
 path = "src/lib.rs"
 
 [dependencies]
+async_zip = { version = "=0.0.19", default-features = false, features = ["tokio", "deflate"] }
+base64 = "=0.22.1"
+bytes = "=1.12.1"
+futures-lite = "=2.6.1"
+futures-util = "=0.3.34"
+getrandom = "=0.2.17"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.12.0", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "=0.1.21", features = ["http1", "http2", "server", "server-auto", "tokio"] }
+jiff = "=0.2.39"
+rand = "=0.10.3"
+regex = "=1.13.1"
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots-no-provider", "gzip", "json"] }
+ring = "=0.17.14"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["raw_value"] }
 setjoin-authz = { path = "../../authz" }
+setjoin-calendar-format = { path = "../../calendar-format" }
 setjoin-contracts = { path = "../../contracts" }
 setjoin-db = { path = "../../db" }
+setjoin-edge-contract = { path = "../../edge-contract" }
+setjoin-http-wire = { path = "../../http-wire", features = ["artifact"] }
 setjoin-pg = { path = "../../pg" }
+setjoin-smtp = { path = "../../protocols/smtp" }
 setjoin-sql-catalog = { path = "../../sql-catalog" }
+sha2 = "=0.10.9"
+tokio = { version = "=1.54.1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
+tokio-util = { version = "=0.7.20", default-features = false }
+url = "=2.5.9"
+zeroize = "=1.9.1"
 
-# Test-only: the conformance harness (DB gate, fixtures) and a runtime.
+# The conformance harness owns the DB gate and fixture credentials.
 [dev-dependencies]
 setjoin-conformance = { path = "../../../tests/conformance" }
-tokio = { version = "1.54", features = ["rt", "macros", "time", "sync", "net", "io-util"] }
 tokio-postgres = "0.7.18"
 
 [lints]

@@ -4,6 +4,8 @@ F21 SAML SP HTTP/binding, shared-link/COMMIT and worker seams (#341): [identity-
 
 The recorded-oracle contract remains in `../../DOX.md`. Fixture identities have
 separate user/mailbox IDs and belong only to their disposable database.
+Domain tests obtain a request `TxFactory` from `harness::request_tx`. The host
+provides verified authority in production. Both paths recheck access through authz.
 
 `route-catalog.json` tracks HTTP implementation paths in the Calendar,
 Mail Security and Platform domains alongside their gateway adapters.

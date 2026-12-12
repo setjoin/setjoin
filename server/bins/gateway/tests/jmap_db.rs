@@ -130,7 +130,7 @@ async fn env_with_denylist(
         None => common::loaded_denylist(db).await.unwrap(),
     };
     let worker = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).unwrap();
-    let route = JmapRoute(Arc::new({
+    let route = JmapRoute::new(Arc::new({
         let __tx_app = exec.clone();
         JmapCommands {
             tx_factory: crate::common::tx_factory_with(&__tx_app, &Some(worker.clone())),
@@ -851,7 +851,7 @@ db_case!(unconfigured_legacy_keys_forward_whole_requests, |e| {
         let doc = doc.clone();
         Box::pin(async move { Ok(doc) })
     }));
-    let route = JmapRoute(Arc::new({
+    let route = JmapRoute::new(Arc::new({
         let __tx_app = e.exec.clone();
         JmapCommands {
             tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
@@ -945,7 +945,7 @@ db_case!(recorded_go_auth_responses_survive_deferral, |e| {
         let doc = doc.clone();
         Box::pin(async move { Ok(doc) })
     }));
-    let route = JmapRoute(Arc::new({
+    let route = JmapRoute::new(Arc::new({
         let __tx_app = e.exec.clone();
         JmapCommands {
             tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
@@ -1733,7 +1733,7 @@ async fn jmap_route_admit_http_enforces_denylist_directly() -> Result<(), BoxErr
                         hyper::Response::builder().status(299).body(full("go")).unwrap()
                     }
                 }).await;
-                let route = JmapRoute(Arc::new(JmapCommands {
+                let route = JmapRoute::new(Arc::new(JmapCommands {
                     tx_factory: common::tx_factory_with(&exec, &None::<setjoin_pg::WorkerPool>),
                     services: None,
                     worker: None,

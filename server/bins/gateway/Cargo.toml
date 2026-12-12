@@ -24,7 +24,7 @@ oracle-mutants = ["setjoin-mail-security/oracle-mutants", "setjoin-contracts/ora
 
 [dependencies]
 setjoin-edge-contract = { path = "../../crates/edge-contract" }
-setjoin-http-wire = { path = "../../crates/http-wire" }
+setjoin-http-wire = { path = "../../crates/http-wire", features = ["artifact"] }
 percent-encoding = "=2.3.2"
 setjoin-calendar-format = { path = "../../crates/calendar-format" }
 setjoin-search = { path = "../../crates/search" }

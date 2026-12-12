@@ -990,7 +990,7 @@ async fn execute(
         db.dsn.clone()
     };
     let denylist = common::loaded_denylist(&db).await?;
-    let handler = JmapRoute(Arc::new({
+    let handler = JmapRoute::new(Arc::new({
         let __tx_app = exec.clone();
         let __tx_worker = Some(setjoin_pg::WorkerPool::from_dsn(&worker_dsn, 1).map_err(|e| e.0)?);
         JmapCommands {

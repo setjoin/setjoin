@@ -64,10 +64,7 @@ async fn routes(
     Ok((
         RouteTable::proxy_all()
             .with(ws)
-            .with(setjoin_gateway::jmap::presence::PresenceRoute {
-                commands,
-                registry: registry.clone(),
-            }),
+            .with(setjoin_gateway::jmap::presence::PresenceRoute::new(commands,registry.clone())),
         registry,
     ))
 }

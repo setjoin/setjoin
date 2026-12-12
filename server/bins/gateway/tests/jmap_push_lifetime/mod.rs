@@ -145,7 +145,7 @@ pub async fn run(case: &str) -> Result<(), BoxError> {
             let commands=Arc::new({ let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn),4)?; JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>), services: None, worker: None,exec: __tx_app,keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:Some(denylist)} });
             let mut ws=WebSocketRoute::new(commands,db.direct.clone());
             ws.production=case.starts_with("prod-");ws.allowed_host=if ws.production {"mail.test".into()} else {String::new()};
-            ws.worker = Some(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?);
+            ws = ws.with_worker(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?);
             RouteTable::proxy_all().with(ws)
         };
         let inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;

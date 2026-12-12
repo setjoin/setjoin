@@ -4,84 +4,9 @@ use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::Response;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
+use setjoin_http_wire::artifact::{self, Ready, Writer};
 use sha2::{Digest, Sha256};
-use std::{
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Poll},
-};
-use tokio::sync::{mpsc, oneshot};
-enum Ready {
-    Full(Vec<u8>),
-    Stream,
-    Error(String),
-}
-pub(crate) struct Writer {
-    prefix: Vec<u8>,
-    head: bool,
-    overflow: bool,
-    ready: Option<oneshot::Sender<Ready>>,
-    tx: mpsc::Sender<Result<Bytes, String>>,
-}
-impl Writer {
-    pub(crate) async fn write(&mut self, bytes: Bytes) -> Result<(), String> {
-        if self.head && self.overflow {
-            return Ok(());
-        }
-        if self.ready.is_some() && self.prefix.len() + bytes.len() <= 2048 {
-            self.prefix.extend_from_slice(&bytes);
-            return Ok(());
-        }
-        if self.head {
-            self.overflow = true;
-            self.prefix.clear();
-            return Ok(());
-        }
-        if let Some(ready) = self.ready.take() {
-            ready.send(Ready::Stream).map_err(|_| "client closed")?;
-            self.tx
-                .send(Ok(Bytes::from(std::mem::take(&mut self.prefix))))
-                .await
-                .map_err(|_| "client closed")?;
-        }
-        self.tx
-            .send(Ok(bytes))
-            .await
-            .map_err(|_| "client closed".into())
-    }
-    pub(crate) async fn fail(mut self, err: String) {
-        if let Some(ready) = self.ready.take() {
-            let _ = ready.send(Ready::Error(err));
-        } else {
-            let _ = self.tx.send(Err(err)).await;
-        }
-    }
-    pub(crate) fn finish(mut self) {
-        if let Some(ready) = self.ready.take() {
-            let _ = ready.send(if self.head && self.overflow {
-                Ready::Stream
-            } else {
-                Ready::Full(self.prefix)
-            });
-        }
-    }
-}
-struct Stream(mpsc::Receiver<Result<Bytes, String>>);
-impl hyper::body::Body for Stream {
-    type Data = Bytes;
-    type Error = crate::BoxError;
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
-        self.0.poll_recv(cx).map(|item| {
-            item.map(|res| match res {
-                Ok(bytes) => Ok(hyper::body::Frame::data(bytes)),
-                Err(err) => Err(err.into()),
-            })
-        })
-    }
-}
+use std::sync::Arc;
 pub(crate) struct Selection {
     pub head: bool,
     pub case: i64,
@@ -109,18 +34,7 @@ pub(crate) async fn response(
         "attachment; filename=ediscovery-{}.mbox",
         now.strftime("%Y%m%d-%H%M%S")
     );
-    let (ready, rx) = oneshot::channel();
-    let (tx, chunks) = mpsc::channel(2);
-    let closed = tx.clone();
-    tokio::spawn(async move {
-        let work = async move {
-            let mut w = Writer {
-                prefix: Vec::new(),
-                head,
-                overflow: false,
-                ready: Some(ready),
-                tx,
-            };
+    let (ready,stream)=artifact::produce(head,move |mut w| async move {
             let digest = Sha256::digest(&raw);
             let mut header=format!("From custody-chain@mailserver {}\r\nX-Custody-Case-ID: {case}\r\nX-Custody-Message-Count: {}\r\nX-Custody-Checksum: sha256:{digest:x}\r\nX-Custody-Requested-At: {}\r\nX-Custody-Message-IDs: ",now.strftime("%a %b %d %H:%M:%S %Y"),original.len(),now.strftime("%Y-%m-%dT%H:%M:%SZ")).into_bytes();
             header.extend_from_slice(&raw);
@@ -167,10 +81,8 @@ pub(crate) async fn response(
                 }
             }
             w.finish();
-        };
-        tokio::select! {_=closed.closed()=>{},_=work=>{}}
-    });
-    match rx.await {
+    }).await;
+    match ready {
         Ok(Ready::Full(bytes)) => {
             let mut r = crate::jmap::reply::response(String::new(), c.identity.proto, request_id);
             *r.body_mut() = http_body_util::Full::new(Bytes::from(bytes))
@@ -187,7 +99,7 @@ pub(crate) async fn response(
         }
         Ok(Ready::Stream) => {
             let mut r = crate::jmap::reply::response(String::new(), c.identity.proto, request_id);
-            *r.body_mut() = Stream(chunks).boxed();
+            *r.body_mut() = stream.boxed();
             r.headers_mut().insert(
                 "transfer-encoding",
                 hyper::header::HeaderValue::from_static("chunked"),
@@ -236,41 +148,5 @@ where
     F: FnOnce(Writer) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let (ready, rx) = oneshot::channel();
-    let (tx, chunks) = mpsc::channel(2);
-    let closed = tx.clone();
-    let writer = Writer {
-        prefix: Vec::new(),
-        head,
-        overflow: false,
-        ready: Some(ready),
-        tx,
-    };
-    tokio::spawn(async move {
-        tokio::select! {_=closed.closed()=>{},_=produce(writer)=>{}}
-    });
-    let mut r = crate::jmap::reply::response(String::new(), c.identity.proto, id);
-    match rx.await {
-        Ok(Ready::Full(bytes)) => {
-            *r.body_mut() = http_body_util::Full::new(Bytes::from(bytes))
-                .map_err(|never| match never {})
-                .boxed()
-        }
-        Ok(Ready::Stream) => {
-            *r.body_mut() = Stream(chunks).boxed();
-            r.headers_mut().insert(
-                "transfer-encoding",
-                hyper::header::HeaderValue::from_static("chunked"),
-            );
-        }
-        Ok(Ready::Error(_)) | Err(_) => {}
-    }
-    r.headers_mut().insert(
-        "content-type",
-        hyper::header::HeaderValue::from_static(kind),
-    );
-    if let Ok(value) = disposition.parse() {
-        r.headers_mut().insert("content-disposition", value);
-    }
-    r
+    artifact::stream(head, kind, disposition, c.identity.proto, id, produce).await
 }

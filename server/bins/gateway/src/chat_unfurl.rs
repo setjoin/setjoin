@@ -29,7 +29,7 @@ impl Unfurl {
         Self::new(
             tx_factory,
             store,
-            crate::webhook::safe_http_client(Duration::from_secs(10)),
+            setjoin_authz::ssrf::safe_http_client(Duration::from_secs(10)),
         )
     }
     /// Called only with the result of this verified actor's committed send.

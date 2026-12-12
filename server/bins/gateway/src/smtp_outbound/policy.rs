@@ -16,7 +16,7 @@ impl Default for HttpPolicyFetch {
 impl HttpPolicyFetch {
     pub fn new() -> Self {
         Self {
-            client: crate::webhook::safe_http_client(std::time::Duration::from_secs(10)),
+            client: setjoin_authz::ssrf::safe_http_client(std::time::Duration::from_secs(10)),
             guard: true,
         }
     }

@@ -32,7 +32,6 @@ pub mod admin_agent;
 pub mod agent;
 pub mod attachment;
 pub mod auth_admin;
-use setjoin_http_wire::range as blob_content;
 pub mod blobs;
 pub mod catchall;
 pub mod cert_monitor;

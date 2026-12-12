@@ -1104,7 +1104,1534 @@ pub const FAMILY_CONTINUITY_CLIENT_WITNESS_RECORD: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+// JMAP HTTP and family calls. ContactCard/set's three historical missing
+// reducers stay in the schema-negative test until their migration exists.
+pub const ACCOUNT_PRIMARY_MAILBOX: SqlContract = SqlContract {
+    id: "jmap.account.primary_mailbox",
+    domain: "jmap",
+    sql: "SELECT id FROM mailboxes WHERE user_id = $1 AND is_primary = TRUE LIMIT 1",
+    params: &[Type::INT8],
+    columns: &[ColumnSpec::named("id", Type::INT8)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const ACCOUNT_DELEGATE_GRANTS: SqlContract = SqlContract {
+    id: "jmap.account.delegate_grants",
+    domain: "jmap",
+    sql: "SELECT permission::text FROM mailbox_delegates WHERE mailbox_id=$1 AND user_id=$2",
+    params: &[Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::named("permission", Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const GUEST_SESSION_CAPABILITIES: SqlContract = SqlContract {
+    id: "jmap.http.guest_session_capabilities",
+    domain: "jmap",
+    sql: "SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.chat'),false) AND check_user_app_entitlement($1,'chat'), coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.meet'),false) AND coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.guest_accounts'),false) AND check_user_app_entitlement($1,'meet'),coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.drive'),false) AND coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.guest_accounts'),false) AND check_user_app_entitlement($1,'drive')",
+    params: &[Type::INT8],
+    columns: &[
+        ColumnSpec::unnamed(Type::BOOL),
+        ColumnSpec::unnamed(Type::BOOL),
+        ColumnSpec::unnamed(Type::BOOL),
+    ],
+    scope: SqlScope::AuthPreScope,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const GUEST_PROFILE_FLAGS: SqlContract = SqlContract {
+    id: "jmap.http.guest_profile_flags",
+    domain: "jmap",
+    sql: "SELECT guest_profile_flag($1,'allow_meet_create'),guest_profile_flag($1,'allow_meet_host'),guest_profile_flag($1,'allow_download')",
+    params: &[Type::INT8],
+    columns: &[
+        ColumnSpec::named("guest_profile_flag", Type::BOOL),
+        ColumnSpec::named("guest_profile_flag", Type::BOOL),
+        ColumnSpec::named("guest_profile_flag", Type::BOOL),
+    ],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const DRIVE_HAS_ADMIN_PERM: SqlContract = SqlContract {
+    id: "jmap.push.drive_has_admin_perm",
+    domain: "jmap",
+    sql: "SELECT drive_has_admin_perm($1,'drive.view') OR drive_has_admin_perm($1,'drive.manage')",
+    params: &[Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::BOOL)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SEAM_APP_ENTITLED: SqlContract = SqlContract {
+    id: "jmap.family.seam.app_entitled",
+    domain: "jmap",
+    sql: "SELECT check_user_app_entitlement($1,$2)",
+    params: &[Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::named("check_user_app_entitlement", Type::BOOL)],
+    scope: SqlScope::AuthPreScope,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SEAM_CALENDAR_GET_SHARED: SqlContract = SqlContract {
+    id: "jmap.family.seam.calendar_get_shared",
+    domain: "jmap",
+    sql: "SELECT jmap_calendar_get_shared($2,$3)::text WHERE $1::bigint>=0 AND $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SEAM_CALENDAR_EVENT_GET_SHARED: SqlContract = SqlContract {
+    id: "jmap.family.seam.calendar_event_get_shared",
+    domain: "jmap",
+    sql: "SELECT jmap_calendar_event_get_shared($2,$3,$4::text::timestamptz,$5::text::timestamptz)::text WHERE $1::bigint>=0 AND $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SEAM_QUICK_STEP_APPLY: SqlContract = SqlContract {
+    id: "jmap.family.seam.quick_step_apply",
+    domain: "jmap",
+    sql: "SELECT CASE WHEN r.received_at IS NULL THEN NULL ELSE quick_step_apply($1,$4,$5,r.received_at)::text END FROM (SELECT max(received_at) AS received_at FROM messages WHERE mailbox_id = $1 AND id = $5) r WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SEAM_DELEGATE_MAILBOX: SqlContract = SqlContract {
+    id: "jmap.family.seam.delegate_mailbox",
+    domain: "jmap",
+    sql: "SELECT m.id FROM mailboxes m JOIN mailbox_delegates d ON d.mailbox_id = m.id WHERE d.user_id = $1 AND m.email = $2 AND m.is_primary = TRUE AND d.permission IN ('full_access','manage_calendar') ORDER BY m.id LIMIT 1",
+    params: &[Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::named("id", Type::INT8)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SEAM_DELEGATE_RSVP: SqlContract = SqlContract {
+    id: "jmap.family.seam.delegate_rsvp",
+    domain: "jmap",
+    sql:
+        "SELECT jmap_calendar_event_rsvp($1,$4,$5,$6,$2)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[
+        Type::INT8,
+        Type::INT8,
+        Type::TEXT,
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_ADDRESSBOOK_GET: SqlContract = SqlContract {
+    id: "jmap.family.jmap_addressbook_get",
+    domain: "jmap",
+    sql: "SELECT jmap_addressbook_get($1,$3::bigint[])::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::INT8_ARRAY],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_ADDRESSBOOK_CHANGES: SqlContract = SqlContract {
+    id: "jmap.family.jmap_addressbook_changes",
+    domain: "jmap",
+    sql: "SELECT jmap_addressbook_changes($1,$3)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_ADDRESSBOOK_SET_CREATE: SqlContract = SqlContract {
+    id: "jmap.family.jmap_addressbook_set_create",
+    domain: "jmap",
+    sql: "SELECT jmap_addressbook_set_create($1,$3::text::jsonb)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_ADDRESSBOOK_SET_UPDATE: SqlContract = SqlContract {
+    id: "jmap.family.jmap_addressbook_set_update",
+    domain: "jmap",
+    sql: "SELECT jmap_addressbook_set_update($1,$3::text::jsonb)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_ADDRESSBOOK_SET_DESTROY: SqlContract = SqlContract {
+    id: "jmap.family.jmap_addressbook_set_destroy",
+    domain: "jmap",
+    sql: "SELECT jmap_addressbook_set_destroy($1,$3::bigint[])::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::INT8_ARRAY],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CONTACT_GROUP_GET: SqlContract = SqlContract {
+    id: "jmap.family.jmap_contact_group_get",
+    domain: "jmap",
+    sql: "SELECT jmap_contact_group_get($1,$3::bigint[])::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::INT8_ARRAY],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CONTACT_GROUP_QUERY: SqlContract = SqlContract {
+    id: "jmap.family.jmap_contact_group_query",
+    domain: "jmap",
+    sql: "SELECT jmap_contact_group_query($1,$3::text::jsonb)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CONTACT_GROUP_SET_CREATE: SqlContract = SqlContract {
+    id: "jmap.family.jmap_contact_group_set_create",
+    domain: "jmap",
+    sql: "SELECT jmap_contact_group_set_create($1,$3::text::jsonb)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CONTACT_GROUP_SET_UPDATE: SqlContract = SqlContract {
+    id: "jmap.family.jmap_contact_group_set_update",
+    domain: "jmap",
+    sql: "SELECT jmap_contact_group_set_update($1,$3::text::jsonb)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CONTACT_GROUP_SET_DESTROY: SqlContract = SqlContract {
+    id: "jmap.family.jmap_contact_group_set_destroy",
+    domain: "jmap",
+    sql: "SELECT jmap_contact_group_set_destroy($1,$3::bigint[])::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::INT8_ARRAY],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_CONTACT_GROUP_MEMBERS_SET: SqlContract = SqlContract {
+    id: "jmap.family.contact_group_members_set",
+    domain: "jmap",
+    sql: "SELECT contact_group_members_set($1,$4,$5::text::jsonb,$6::text::jsonb)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_EXPAND_CONTACT_GROUP: SqlContract = SqlContract {
+    id: "jmap.family.expand_contact_group",
+    domain: "jmap",
+    sql: "SELECT expand_contact_group($1,$3)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CALENDAR_GET: SqlContract = SqlContract {
+    id: "jmap.family.jmap_calendar_get",
+    domain: "jmap",
+    sql: "SELECT jmap_calendar_get($1,$3::bigint[])::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::INT8_ARRAY],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CALENDAR_CHANGES: SqlContract = SqlContract {
+    id: "jmap.family.jmap_calendar_changes",
+    domain: "jmap",
+    sql: "SELECT jmap_calendar_changes($1,$3)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CALENDAR_SET_UPDATE: SqlContract = SqlContract {
+    id: "jmap.family.jmap_calendar_set_update",
+    domain: "jmap",
+    sql: "SELECT jmap_calendar_set_update($1,$4::text::jsonb)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CALENDAR_SHARE_GET: SqlContract = SqlContract {
+    id: "jmap.family.jmap_calendar_share_get",
+    domain: "jmap",
+    sql: "SELECT jmap_calendar_share_get($1,$3)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CALENDAR_SHARE_SET: SqlContract = SqlContract {
+    id: "jmap.family.jmap_calendar_share_set",
+    domain: "jmap",
+    sql: "SELECT jmap_calendar_share_set($1,$4,$5::text::jsonb,$6::text::jsonb)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CALENDAR_EVENT_GET: SqlContract = SqlContract {
+    id: "jmap.family.jmap_calendar_event_get",
+    domain: "jmap",
+    sql: "SELECT jmap_calendar_event_get($1,$3::bigint[])::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::INT8_ARRAY],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CALENDAR_EVENT_QUERY: SqlContract = SqlContract {
+    id: "jmap.family.jmap_calendar_event_query",
+    domain: "jmap",
+    sql: "SELECT jmap_calendar_event_query($1,$3::text::jsonb,$4::text::jsonb,$5,$6)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::INT4, Type::INT4],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CALENDAR_EVENT_CHANGES: SqlContract = SqlContract {
+    id: "jmap.family.jmap_calendar_event_changes",
+    domain: "jmap",
+    sql: "SELECT jmap_calendar_event_changes($1,$3)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CALENDAR_EVENT_SET_CREATE: SqlContract = SqlContract {
+    id: "jmap.family.jmap_calendar_event_set_create",
+    domain: "jmap",
+    sql: "SELECT jmap_calendar_event_set_create($1,$2,$4,$5::text::jsonb)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CALENDAR_EVENT_SET_UPDATE: SqlContract = SqlContract {
+    id: "jmap.family.jmap_calendar_event_set_update",
+    domain: "jmap",
+    sql: "SELECT jmap_calendar_event_set_update($1,$4::text::jsonb)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CALENDAR_EVENT_SET_DESTROY: SqlContract = SqlContract {
+    id: "jmap.family.jmap_calendar_event_set_destroy",
+    domain: "jmap",
+    sql: "SELECT jmap_calendar_event_set_destroy($1,$4::bigint[])::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8_ARRAY],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_CALENDAR_FINALIZE_CREATE_BOOKINGS: SqlContract = SqlContract {
+    id: "jmap.family.calendar_finalize_create_bookings",
+    domain: "jmap",
+    sql: "SELECT calendar_finalize_create_bookings($1,$4::bigint[])::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8_ARRAY],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_CALENDAR_FINALIZE_CREATE_INVITES: SqlContract = SqlContract {
+    id: "jmap.family.calendar_finalize_create_invites",
+    domain: "jmap",
+    sql: "SELECT calendar_finalize_create_invites($1,$3::bigint[],$4,$5)::text WHERE $2::bigint>0",
+    params: &[
+        Type::INT8,
+        Type::INT8,
+        Type::INT8_ARRAY,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_CALENDAR_IMPORT_ICS: SqlContract = SqlContract {
+    id: "jmap.family.calendar_import_ics",
+    domain: "jmap",
+    sql: "SELECT calendar_import_ics($1,$2,$4,$5,$6::text::jsonb,$7)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_CALENDAR_FREE_BUSY: SqlContract = SqlContract {
+    id: "jmap.family.calendar_free_busy",
+    domain: "jmap",
+    sql: "SELECT calendar_free_busy($1,$3::bigint[],$4::text::timestamptz,$5::text::timestamptz)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::INT8_ARRAY, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_CALENDAR_FIND_FREE_SLOTS: SqlContract = SqlContract {
+    id: "jmap.family.calendar_find_free_slots",
+    domain: "jmap",
+    sql: "SELECT calendar_find_free_slots($1,$3::bigint[],$4::text::timestamptz,$5::text::timestamptz,$6,$7,$8::text::time,$9::text::time,$10)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::INT8_ARRAY, Type::TEXT, Type::TEXT, Type::INT4, Type::INT4, Type::TEXT, Type::TEXT, Type::INT4],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CALENDAR_EVENT_RSVP: SqlContract = SqlContract {
+    id: "jmap.family.jmap_calendar_event_rsvp",
+    domain: "jmap",
+    sql: "SELECT jmap_calendar_event_rsvp($1,$4,$5,$6)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[
+        Type::INT8,
+        Type::INT8,
+        Type::TEXT,
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CALENDAR_EVENT_COUNTER: SqlContract = SqlContract {
+    id: "jmap.family.jmap_calendar_event_counter",
+    domain: "jmap",
+    sql: "SELECT jmap_calendar_event_counter($1,$3,$4::text::timestamptz,$5::text::timestamptz,$6,$7)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CALENDAR_EVENT_SET_OCCURRENCE: SqlContract = SqlContract {
+    id: "jmap.family.jmap_calendar_event_set_occurrence",
+    domain: "jmap",
+    sql: "SELECT jmap_calendar_event_set_occurrence($1,$4,$5::text::timestamptz,$6,$7::text::jsonb)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CALENDAR_RESOURCE_LIST: SqlContract = SqlContract {
+    id: "jmap.family.jmap_calendar_resource_list",
+    domain: "jmap",
+    sql: "SELECT jmap_calendar_resource_list($1)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CALENDAR_EVENT_SEND_UPDATE: SqlContract = SqlContract {
+    id: "jmap.family.jmap_calendar_event_send_update",
+    domain: "jmap",
+    sql: "SELECT jmap_calendar_event_send_update($1,$4)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CONTACT_GET: SqlContract = SqlContract {
+    id: "jmap.family.jmap_contact_get",
+    domain: "jmap",
+    sql: "SELECT jmap_contact_get($1,$3::bigint[])::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::INT8_ARRAY],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CONTACT_QUERY: SqlContract = SqlContract {
+    id: "jmap.family.jmap_contact_query",
+    domain: "jmap",
+    sql: "SELECT jmap_contact_query($1,$3::text::jsonb,$4::text::jsonb,$5,$6)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::INT4, Type::INT4],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CONTACT_CHANGES: SqlContract = SqlContract {
+    id: "jmap.family.jmap_contact_changes",
+    domain: "jmap",
+    sql: "SELECT jmap_contact_changes($1,$3)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CONTACTCARD_SET_CREATE: SqlContract = SqlContract {
+    id: "jmap.family.jmap_contactcard_set_create",
+    domain: "jmap",
+    sql: "SELECT jmap_contactcard_set_create($1,$3::text::jsonb)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CONTACTCARD_SET_UPDATE: SqlContract = SqlContract {
+    id: "jmap.family.jmap_contactcard_set_update",
+    domain: "jmap",
+    sql: "SELECT jmap_contactcard_set_update($1,$3::text::jsonb)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_CONTACTCARD_SET_DESTROY: SqlContract = SqlContract {
+    id: "jmap.family.jmap_contactcard_set_destroy",
+    domain: "jmap",
+    sql: "SELECT jmap_contactcard_set_destroy($1,$3::bigint[])::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::INT8_ARRAY],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_CONTACT_FIND_DUPLICATES: SqlContract = SqlContract {
+    id: "jmap.family.contact_find_duplicates",
+    domain: "jmap",
+    sql: "SELECT contact_find_duplicates($1)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_CONTACT_MERGE: SqlContract = SqlContract {
+    id: "jmap.family.contact_merge",
+    domain: "jmap",
+    sql: "SELECT contact_merge($1,$4,$5)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_GAL_SEARCH: SqlContract = SqlContract {
+    id: "jmap.family.gal_search",
+    domain: "jmap",
+    sql: "SELECT gal_search($1,$3,$4)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT4],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_DIRECTORY_TREE: SqlContract = SqlContract {
+    id: "jmap.family.directory_tree",
+    domain: "jmap",
+    sql: "SELECT directory_tree($1)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_DIRECTORY_MEMBERS: SqlContract = SqlContract {
+    id: "jmap.family.directory_members",
+    domain: "jmap",
+    sql: "SELECT directory_members($1,$3,$4,$5)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::INT8, Type::INT4, Type::INT4],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_DIRECTORY_SEARCH: SqlContract = SqlContract {
+    id: "jmap.family.directory_search",
+    domain: "jmap",
+    sql: "SELECT directory_search($1,$3,$4)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT4],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_MAIL_DRAFT_GET: SqlContract = SqlContract {
+    id: "jmap.family.mail_draft_get",
+    domain: "jmap",
+    sql: "SELECT mail_draft_get($1,$2,$3::text[]::uuid[])::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT_ARRAY],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_MAIL_DRAFT_SESSION_OPEN: SqlContract = SqlContract {
+    id: "jmap.family.mail_draft_session_open",
+    domain: "jmap",
+    sql: "SELECT mail_draft_session_open($1,$2,$4::text::uuid,$5,$6::text::timestamptz,$7,$8)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_MAIL_DRAFT_LEASE_ACTION: SqlContract = SqlContract {
+    id: "jmap.family.mail_draft_lease_action",
+    domain: "jmap",
+    sql: "SELECT mail_draft_lease_action($1,$2,$4::text::uuid,$5::text::uuid,$6,$7,$8,$9,$10)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_MAIL_DRAFT_REVISION_ACCEPT: SqlContract = SqlContract {
+    id: "jmap.family.mail_draft_revision_accept",
+    domain: "jmap",
+    sql: "SELECT mail_draft_revision_accept($1,$2,$4::text::uuid,$5::text::uuid,$6,$7,$8,$9::text::timestamptz,$10,$11,$12)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::INT8, Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_MAIL_DRAFT_REPLACE: SqlContract = SqlContract {
+    id: "jmap.family.mail_draft_replace",
+    domain: "jmap",
+    sql: "SELECT mail_draft_replace($1,$2,$4::text::uuid,$5::text::uuid,$6,$7,$8::text::jsonb,$9)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_MAIL_COMMENT_GET: SqlContract = SqlContract {
+    id: "jmap.family.mail_comment_get",
+    domain: "jmap",
+    sql: "SELECT mail_comment_get($1,$2,$3,$4::text::timestamptz,$5)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::INT4],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_MAIL_COMMENT_SET: SqlContract = SqlContract {
+    id: "jmap.family.mail_comment_set",
+    domain: "jmap",
+    sql: "SELECT mail_comment_set($1,$2,$4,$5::text::uuid,$6,$7,$8,$9::text::uuid,$10,$11)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::INT8, Type::TEXT, Type::INT8_ARRAY, Type::TEXT, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_MAIL_WORK_GET: SqlContract = SqlContract {
+    id: "jmap.family.mail_work_get",
+    domain: "jmap",
+    sql: "SELECT mail_work_get($1,$2,$3)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT_ARRAY],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_MAIL_WORK_CHANGES: SqlContract = SqlContract {
+    id: "jmap.family.mail_work_changes",
+    domain: "jmap",
+    sql: "SELECT mail_work_changes($1,$2,$3,$4)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT4],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_MAIL_WORK_SET: SqlContract = SqlContract {
+    id: "jmap.family.mail_work_set",
+    domain: "jmap",
+    sql: "SELECT mail_work_set($1,$2,$4,$5::text::uuid,$6,$7::text::bigint,$8::text::bigint,$9,$10::text::timestamptz,$11,$12)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_MAIL_WORK_ACTION_ENQUEUE: SqlContract = SqlContract {
+    id: "jmap.family.mail_work_action_enqueue",
+    domain: "jmap",
+    sql: "SELECT mail_work_action_enqueue($1,$2,$4,$5::text::uuid,$6::text::bigint,$7,$8::text::bigint,$9)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_MAIL_WORK_COLLABORATORS_GET: SqlContract = SqlContract {
+    id: "jmap.family.mail_work_collaborators_get",
+    domain: "jmap",
+    sql: "SELECT mail_work_collaborators_get($1,$2,$3,$4)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT4],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_MAIL_WORK_SLA_POLICY_GET: SqlContract = SqlContract {
+    id: "jmap.family.mail_work_sla_policy_get",
+    domain: "jmap",
+    sql: "SELECT mail_work_sla_policy_get($1,$2)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_MAIL_WORK_SLA_POLICY_SET: SqlContract = SqlContract {
+    id: "jmap.family.mail_work_sla_policy_set",
+    domain: "jmap",
+    sql: "SELECT mail_work_sla_policy_set($1,$2,$4::text::uuid,$5::text::bigint,$6,$7,$8::text::time,$9::text::time,$10::text[]::date[],$11,$12)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::INT4, Type::TEXT, Type::TEXT, Type::TEXT_ARRAY, Type::INT4, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_MAIL_WORK_NOTIFICATION_PREFERENCES_GET: SqlContract = SqlContract {
+    id: "jmap.family.mail_work_notification_preferences_get",
+    domain: "jmap",
+    sql: "SELECT mail_work_notification_preferences_get($1,$2)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_MAIL_WORK_NOTIFICATION_PREFERENCES_SET: SqlContract = SqlContract {
+    id: "jmap.family.mail_work_notification_preferences_set",
+    domain: "jmap",
+    sql: "SELECT mail_work_notification_preferences_set($1,$2,$4::text::uuid,$5,$6,$7,$8,$9::text::bigint,$10)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::INT4, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_MAIL_WORK_METRICS_GET: SqlContract = SqlContract {
+    id: "jmap.family.mail_work_metrics_get",
+    domain: "jmap",
+    sql: "SELECT mail_work_metrics_get($1,$2,$3::text::date,$4::text::date,$5)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::INT4],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_REMINDERS_GET: SqlContract = SqlContract {
+    id: "jmap.family.reminders_get",
+    domain: "jmap",
+    sql: "SELECT reminders_get($1,$3)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::INT4],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_REMINDER_DISMISS_ALL: SqlContract = SqlContract {
+    id: "jmap.family.reminder_dismiss_all",
+    domain: "jmap",
+    sql: "SELECT reminder_dismiss_all($1)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_REMINDER_DISMISS: SqlContract = SqlContract {
+    id: "jmap.family.reminder_dismiss",
+    domain: "jmap",
+    sql: "SELECT reminder_dismiss($1,$4)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_REMINDER_SNOOZE: SqlContract = SqlContract {
+    id: "jmap.family.reminder_snooze",
+    domain: "jmap",
+    sql: "SELECT reminder_snooze($1,$4,$5::text::timestamptz)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_TASK_GET: SqlContract = SqlContract {
+    id: "jmap.family.jmap_task_get",
+    domain: "jmap",
+    sql: "SELECT jmap_task_get($1,$3::bigint[])::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::INT8_ARRAY],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_TASK_QUERY: SqlContract = SqlContract {
+    id: "jmap.family.jmap_task_query",
+    domain: "jmap",
+    sql:
+        "SELECT jmap_task_query($1,$3::text::jsonb,$4::text::jsonb,$5,$6)::text WHERE $2::bigint>0",
+    params: &[
+        Type::INT8,
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::INT4,
+        Type::INT4,
+    ],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_TASK_CHANGES: SqlContract = SqlContract {
+    id: "jmap.family.jmap_task_changes",
+    domain: "jmap",
+    sql: "SELECT jmap_task_changes($1,$3)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_TASK_ACTIVITY_LIST: SqlContract = SqlContract {
+    id: "jmap.family.task_activity_list",
+    domain: "jmap",
+    sql: "SELECT task_activity_list($1,$3)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_TASK_COMMENT_CREATE: SqlContract = SqlContract {
+    id: "jmap.family.task_comment_create",
+    domain: "jmap",
+    sql: "SELECT task_comment_create($1,$4,$5,$6::text::jsonb)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_TASK_SET_CREATE: SqlContract = SqlContract {
+    id: "jmap.family.jmap_task_set_create",
+    domain: "jmap",
+    sql: "SELECT jmap_task_set_create($1,$3::text::jsonb)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_TASK_SET_UPDATE: SqlContract = SqlContract {
+    id: "jmap.family.jmap_task_set_update",
+    domain: "jmap",
+    sql: "SELECT jmap_task_set_update($1,$3::text::jsonb)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_JMAP_TASK_SET_DESTROY: SqlContract = SqlContract {
+    id: "jmap.family.jmap_task_set_destroy",
+    domain: "jmap",
+    sql: "SELECT jmap_task_set_destroy($1,$3::bigint[])::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8, Type::INT8_ARRAY],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_SAVED_SEARCH_LIST: SqlContract = SqlContract {
+    id: "jmap.family.saved_search_list",
+    domain: "jmap",
+    sql: "SELECT saved_search_list($1)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_SAVED_SEARCH_SET: SqlContract = SqlContract {
+    id: "jmap.family.saved_search_set",
+    domain: "jmap",
+    sql: "SELECT saved_search_set($1,$4,$5)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_SAVED_SEARCH_DELETE: SqlContract = SqlContract {
+    id: "jmap.family.saved_search_delete",
+    domain: "jmap",
+    sql: "SELECT saved_search_delete($1,$4)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_QUICK_STEP_LIST: SqlContract = SqlContract {
+    id: "jmap.family.quick_step_list",
+    domain: "jmap",
+    sql: "SELECT quick_step_list($1)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_QUICK_STEP_DELETE: SqlContract = SqlContract {
+    id: "jmap.family.quick_step_delete",
+    domain: "jmap",
+    sql: "SELECT quick_step_delete($1,$4)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_QUICK_STEP_SET: SqlContract = SqlContract {
+    id: "jmap.family.quick_step_set",
+    domain: "jmap",
+    sql: "SELECT quick_step_set($1,$4,$5,$6,$7::text::jsonb)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_EMAIL_TEMPLATE_LIST: SqlContract = SqlContract {
+    id: "jmap.family.email_template_list",
+    domain: "jmap",
+    sql: "SELECT email_template_list($1)::text WHERE $2::bigint>0",
+    params: &[Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_EMAIL_TEMPLATE_SET: SqlContract = SqlContract {
+    id: "jmap.family.email_template_set",
+    domain: "jmap",
+    sql: "SELECT email_template_set($1,$4,$5,$6)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[
+        Type::INT8,
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const FAMILY_EMAIL_TEMPLATE_DELETE: SqlContract = SqlContract {
+    id: "jmap.family.email_template_delete",
+    domain: "jmap",
+    sql: "SELECT email_template_delete($1,$4)::text WHERE $2::bigint>0 AND $3::text<>''",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const WORKER_CALENDAR_DELEGATES: SqlContract = SqlContract {
+    id: "jmap.worker.calendar_delegates",
+    domain: "jmap",
+    sql: "SELECT coalesce(jsonb_agg(jsonb_build_object('email',x.email,'name',x.name,'permission',x.permission) ORDER BY x.name),'[]'::jsonb)::text FROM (SELECT mb.email::text AS email, COALESCE(u.display_name, mb.email)::text AS name, d.permission FROM mailbox_delegates d JOIN mailboxes mb ON mb.id = d.mailbox_id LEFT JOIN users u ON u.id = mb.user_id WHERE d.user_id = $1 AND d.permission IN ('full_access','manage_calendar')) x",
+    params: &[Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const WORKER_TASK_LIST_GET: SqlContract = SqlContract {
+    id: "jmap.worker.task_list_get",
+    domain: "jmap",
+    sql: "SELECT task_list_get($1)::text",
+    params: &[Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const WORKER_TASK_LIST_TASKS: SqlContract = SqlContract {
+    id: "jmap.worker.task_list_tasks",
+    domain: "jmap",
+    sql: "SELECT task_list_tasks($1,$2)::text",
+    params: &[Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const WORKER_TASK_LIST_GET_ROSTER: SqlContract = SqlContract {
+    id: "jmap.worker.task_list_get_roster",
+    domain: "jmap",
+    sql: "SELECT task_list_get_roster($1,$2)::text",
+    params: &[Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const WORKER_TASKS_ASSIGNED_TO_ME: SqlContract = SqlContract {
+    id: "jmap.worker.tasks_assigned_to_me",
+    domain: "jmap",
+    sql: "SELECT tasks_assigned_to_me($1)::text",
+    params: &[Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const WORKER_TASK_LIST_CREATE: SqlContract = SqlContract {
+    id: "jmap.worker.task_list_create",
+    domain: "jmap",
+    sql: "SELECT task_list_create($1,$2,$3)::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const WORKER_TASK_LIST_UPDATE: SqlContract = SqlContract {
+    id: "jmap.worker.task_list_update",
+    domain: "jmap",
+    sql: "SELECT task_list_update($1,$2,$3::text::jsonb)::text",
+    params: &[Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const WORKER_TASK_LIST_DELETE: SqlContract = SqlContract {
+    id: "jmap.worker.task_list_delete",
+    domain: "jmap",
+    sql: "SELECT task_list_delete($1,$2)::text",
+    params: &[Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const WORKER_TASK_LIST_ADD_MEMBER: SqlContract = SqlContract {
+    id: "jmap.worker.task_list_add_member",
+    domain: "jmap",
+    sql: "SELECT task_list_add_member($1,$2,$3)::text",
+    params: &[Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const WORKER_TASK_LIST_REMOVE_MEMBER: SqlContract = SqlContract {
+    id: "jmap.worker.task_list_remove_member",
+    domain: "jmap",
+    sql: "SELECT task_list_remove_member($1,$2,$3)::text",
+    params: &[Type::INT8, Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const WORKER_TASK_LIST_TASK_SET: SqlContract = SqlContract {
+    id: "jmap.worker.task_list_task_set",
+    domain: "jmap",
+    sql: "SELECT task_list_task_set($1,$2,$3::text::jsonb,$4::text::jsonb,$5::text::jsonb)::text",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const WORKER_TASK_ASSIGNEE_SET_STATUS: SqlContract = SqlContract {
+    id: "jmap.worker.task_assignee_set_status",
+    domain: "jmap",
+    sql: "SELECT task_assignee_set_status($1,$2,$3)::text",
+    params: &[Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SMIME_DECRYPT_KEYS: SqlContract = SqlContract {
+    id: "jmap.smime.decrypt_keys",
+    domain: "jmap",
+    sql: "SELECT cert_pem, \
+                pgp_sym_decrypt(private_key_enc::bytea, current_setting('app.encryption_key')) \
+         FROM user_smime_certs \
+         WHERE user_id = $1 AND private_key_enc IS NOT NULL \
+         ORDER BY is_default DESC, created_at DESC",
+    params: &[Type::INT8],
+    columns: &[
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+    ],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SMIME_DRAFT: SqlContract = SqlContract {
+    id: "jmap.smime.draft",
+    domain: "jmap",
+    sql: "SELECT COALESCE(from_addr, ''), COALESCE(raw_ref, ''), received_at, COALESCE(has_attachments, FALSE) \
+         FROM messages WHERE id = $1 AND mailbox_id = $2",
+    params: &[Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT), ColumnSpec::unnamed(Type::TEXT), ColumnSpec::unnamed(Type::TIMESTAMPTZ), ColumnSpec::unnamed(Type::BOOL)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SMIME_ATTACHMENTS: SqlContract = SqlContract {
+    id: "jmap.smime.attachments",
+    domain: "jmap",
+    sql: "SELECT ma.blob_sha256, \
+                COALESCE(ma.filename, 'attachment'), \
+                COALESCE(ma.content_type, 'application/octet-stream'), \
+                COALESCE(ma.disposition, 'attachment'), \
+                COALESCE(ma.content_id, '') \
+         FROM message_attachments ma \
+         JOIN messages m ON m.id = ma.message_id AND m.received_at = ma.received_at \
+         WHERE ma.message_id = $1 AND ma.received_at = $2 AND m.mailbox_id = $3 \
+         ORDER BY ma.id",
+    params: &[Type::INT8, Type::TIMESTAMPTZ, Type::INT8],
+    columns: &[
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+    ],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SMIME_SIGN_CANDIDATES: SqlContract = SqlContract {
+    id: "jmap.smime.sign_candidates",
+    domain: "jmap",
+    sql: "SELECT cert_pem, \
+                pgp_sym_decrypt(private_key_enc::bytea, current_setting('app.encryption_key')), \
+                is_default \
+         FROM user_smime_certs \
+         WHERE user_id = $1 AND private_key_enc IS NOT NULL \
+           AND (expires_at IS NULL OR expires_at > now()) \
+         ORDER BY is_default DESC, created_at DESC",
+    params: &[Type::INT8],
+    columns: &[
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::BOOL),
+    ],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SMIME_CANON_RECIPIENT: SqlContract = SqlContract {
+    id: "jmap.smime.canon_recipient",
+    domain: "jmap",
+    sql: "SELECT a2.email \
+         FROM aliases a1 \
+         JOIN aliases a2 ON a2.mailbox_id = a1.mailbox_id AND a2.is_primary = TRUE \
+         WHERE a1.email = $1 \
+         LIMIT 1",
+    params: &[Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SMIME_REVOKED: SqlContract = SqlContract {
+    id: "jmap.smime.revoked",
+    domain: "jmap",
+    sql: "SELECT EXISTS(SELECT 1 FROM smime_revocation_blocklist WHERE fingerprint = $1) \
+             OR EXISTS(SELECT 1 FROM smime_cert_revocations WHERE fingerprint = $1)",
+    params: &[Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::BOOL)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SMIME_DIRECTORY_CERT: SqlContract = SqlContract {
+    id: "jmap.smime.directory_cert",
+    domain: "jmap",
+    sql: "SELECT sc.cert_pem \
+         FROM user_smime_certs sc \
+         JOIN users u ON u.id = sc.user_id \
+         WHERE lower(u.email) = $1 \
+         ORDER BY sc.is_default DESC, sc.created_at DESC",
+    params: &[Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SMIME_RECIPIENT_CERT: SqlContract = SqlContract {
+    id: "jmap.smime.recipient_cert",
+    domain: "jmap",
+    sql: "SELECT cert_pem \
+         FROM recipient_smime_certs \
+         WHERE owner_user_id = $1 AND email = $2 \
+         ORDER BY last_seen DESC",
+    params: &[Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SMIME_SENDER: SqlContract = SqlContract {
+    id: "jmap.smime.sender",
+    domain: "jmap",
+    sql: "SELECT COALESCE(m.from_addr, ''), mb.domain_id, \
+                COALESCE(m.to_addrs, '[]'::jsonb)::text, \
+                COALESCE(m.cc_addrs, '[]'::jsonb)::text, \
+                COALESCE(m.bcc_addrs, '[]'::jsonb)::text \
+         FROM messages m \
+         JOIN mailboxes mb ON mb.id = m.mailbox_id \
+         WHERE m.id = $1 AND m.mailbox_id = $2",
+    params: &[Type::INT8, Type::INT8],
+    columns: &[
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::INT8),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+    ],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SMIME_JOURNAL_REQUIRED: SqlContract = SqlContract {
+    id: "jmap.smime.journal_required",
+    domain: "jmap",
+    sql: "SELECT journaling_required_for_domain($1)",
+    params: &[Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::BOOL)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SMIME_JOURNAL_CERT: SqlContract = SqlContract {
+    id: "jmap.smime.journal_cert",
+    domain: "jmap",
+    sql: "SELECT COALESCE(journal_cert_pem_for_domain($1), '')",
+    params: &[Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const PRESENCE_CO_MEMBERS: SqlContract = SqlContract {
+    id: "jmap.presence.co_members",
+    domain: "jmap",
+    sql: "SELECT DISTINCT m2.user_id FROM chat_channel_members m1 JOIN chat_channel_members m2 ON m2.channel_id=m1.channel_id WHERE m1.user_id=$1 AND m2.user_id=ANY($2)",
+    params: &[Type::INT8, Type::INT8_ARRAY],
+    columns: &[ColumnSpec::unnamed(Type::INT8)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const PRESENCE_ENABLED: SqlContract = SqlContract {
+    id: "jmap.presence.enabled",
+    domain: "jmap",
+    sql: "SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key=$1),false)",
+    params: &[Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::BOOL)],
+    scope: SqlScope::AuthPreScope,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const SQL_CONTRACTS: &[SqlContract] = &[
+    PRESENCE_CO_MEMBERS,
+    PRESENCE_ENABLED,
+    SMIME_DECRYPT_KEYS,
+    SMIME_DRAFT,
+    SMIME_ATTACHMENTS,
+    SMIME_SIGN_CANDIDATES,
+    SMIME_CANON_RECIPIENT,
+    SMIME_REVOKED,
+    SMIME_DIRECTORY_CERT,
+    SMIME_RECIPIENT_CERT,
+    SMIME_SENDER,
+    SMIME_JOURNAL_REQUIRED,
+    SMIME_JOURNAL_CERT,
+    ACCOUNT_PRIMARY_MAILBOX,
+    ACCOUNT_DELEGATE_GRANTS,
+    GUEST_SESSION_CAPABILITIES,
+    GUEST_PROFILE_FLAGS,
+    DRIVE_HAS_ADMIN_PERM,
+    SEAM_APP_ENTITLED,
+    SEAM_CALENDAR_GET_SHARED,
+    SEAM_CALENDAR_EVENT_GET_SHARED,
+    SEAM_QUICK_STEP_APPLY,
+    SEAM_DELEGATE_MAILBOX,
+    SEAM_DELEGATE_RSVP,
+    FAMILY_JMAP_ADDRESSBOOK_GET,
+    FAMILY_JMAP_ADDRESSBOOK_CHANGES,
+    FAMILY_JMAP_ADDRESSBOOK_SET_CREATE,
+    FAMILY_JMAP_ADDRESSBOOK_SET_UPDATE,
+    FAMILY_JMAP_ADDRESSBOOK_SET_DESTROY,
+    FAMILY_JMAP_CONTACT_GROUP_GET,
+    FAMILY_JMAP_CONTACT_GROUP_QUERY,
+    FAMILY_JMAP_CONTACT_GROUP_SET_CREATE,
+    FAMILY_JMAP_CONTACT_GROUP_SET_UPDATE,
+    FAMILY_JMAP_CONTACT_GROUP_SET_DESTROY,
+    FAMILY_CONTACT_GROUP_MEMBERS_SET,
+    FAMILY_EXPAND_CONTACT_GROUP,
+    FAMILY_JMAP_CALENDAR_GET,
+    FAMILY_JMAP_CALENDAR_CHANGES,
+    FAMILY_JMAP_CALENDAR_SET_UPDATE,
+    FAMILY_JMAP_CALENDAR_SHARE_GET,
+    FAMILY_JMAP_CALENDAR_SHARE_SET,
+    FAMILY_JMAP_CALENDAR_EVENT_GET,
+    FAMILY_JMAP_CALENDAR_EVENT_QUERY,
+    FAMILY_JMAP_CALENDAR_EVENT_CHANGES,
+    FAMILY_JMAP_CALENDAR_EVENT_SET_CREATE,
+    FAMILY_JMAP_CALENDAR_EVENT_SET_UPDATE,
+    FAMILY_JMAP_CALENDAR_EVENT_SET_DESTROY,
+    FAMILY_CALENDAR_FINALIZE_CREATE_BOOKINGS,
+    FAMILY_CALENDAR_FINALIZE_CREATE_INVITES,
+    FAMILY_CALENDAR_IMPORT_ICS,
+    FAMILY_CALENDAR_FREE_BUSY,
+    FAMILY_CALENDAR_FIND_FREE_SLOTS,
+    FAMILY_JMAP_CALENDAR_EVENT_RSVP,
+    FAMILY_JMAP_CALENDAR_EVENT_COUNTER,
+    FAMILY_JMAP_CALENDAR_EVENT_SET_OCCURRENCE,
+    FAMILY_JMAP_CALENDAR_RESOURCE_LIST,
+    FAMILY_JMAP_CALENDAR_EVENT_SEND_UPDATE,
+    FAMILY_JMAP_CONTACT_GET,
+    FAMILY_JMAP_CONTACT_QUERY,
+    FAMILY_JMAP_CONTACT_CHANGES,
+    FAMILY_CONTACT_FIND_DUPLICATES,
+    FAMILY_CONTACT_MERGE,
+    FAMILY_GAL_SEARCH,
+    FAMILY_DIRECTORY_TREE,
+    FAMILY_DIRECTORY_MEMBERS,
+    FAMILY_DIRECTORY_SEARCH,
+    FAMILY_MAIL_DRAFT_GET,
+    FAMILY_MAIL_DRAFT_SESSION_OPEN,
+    FAMILY_MAIL_DRAFT_LEASE_ACTION,
+    FAMILY_MAIL_DRAFT_REVISION_ACCEPT,
+    FAMILY_MAIL_DRAFT_REPLACE,
+    FAMILY_MAIL_COMMENT_GET,
+    FAMILY_MAIL_COMMENT_SET,
+    FAMILY_MAIL_WORK_GET,
+    FAMILY_MAIL_WORK_CHANGES,
+    FAMILY_MAIL_WORK_SET,
+    FAMILY_MAIL_WORK_ACTION_ENQUEUE,
+    FAMILY_MAIL_WORK_COLLABORATORS_GET,
+    FAMILY_MAIL_WORK_SLA_POLICY_GET,
+    FAMILY_MAIL_WORK_SLA_POLICY_SET,
+    FAMILY_MAIL_WORK_NOTIFICATION_PREFERENCES_GET,
+    FAMILY_MAIL_WORK_NOTIFICATION_PREFERENCES_SET,
+    FAMILY_MAIL_WORK_METRICS_GET,
+    FAMILY_REMINDERS_GET,
+    FAMILY_REMINDER_DISMISS_ALL,
+    FAMILY_REMINDER_DISMISS,
+    FAMILY_REMINDER_SNOOZE,
+    FAMILY_JMAP_TASK_GET,
+    FAMILY_JMAP_TASK_QUERY,
+    FAMILY_JMAP_TASK_CHANGES,
+    FAMILY_TASK_ACTIVITY_LIST,
+    FAMILY_TASK_COMMENT_CREATE,
+    FAMILY_JMAP_TASK_SET_CREATE,
+    FAMILY_JMAP_TASK_SET_UPDATE,
+    FAMILY_JMAP_TASK_SET_DESTROY,
+    FAMILY_SAVED_SEARCH_LIST,
+    FAMILY_SAVED_SEARCH_SET,
+    FAMILY_SAVED_SEARCH_DELETE,
+    FAMILY_QUICK_STEP_LIST,
+    FAMILY_QUICK_STEP_DELETE,
+    FAMILY_QUICK_STEP_SET,
+    FAMILY_EMAIL_TEMPLATE_LIST,
+    FAMILY_EMAIL_TEMPLATE_SET,
+    FAMILY_EMAIL_TEMPLATE_DELETE,
+    WORKER_CALENDAR_DELEGATES,
+    WORKER_TASK_LIST_GET,
+    WORKER_TASK_LIST_TASKS,
+    WORKER_TASK_LIST_GET_ROSTER,
+    WORKER_TASKS_ASSIGNED_TO_ME,
+    WORKER_TASK_LIST_CREATE,
+    WORKER_TASK_LIST_UPDATE,
+    WORKER_TASK_LIST_DELETE,
+    WORKER_TASK_LIST_ADD_MEMBER,
+    WORKER_TASK_LIST_REMOVE_MEMBER,
+    WORKER_TASK_LIST_TASK_SET,
+    WORKER_TASK_ASSIGNEE_SET_STATUS,
     BLOB_OWNED,
     EMAIL_RECOVER,
     EMAIL_PURGE,
@@ -1185,4 +2712,231 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     SUBMISSION_SENDER_ALIAS,
     SUBMISSION_RECALL,
     SUBMISSION_HAS_ATTACHMENTS,
+];
+
+#[cfg(test)]
+pub(crate) const FAMILY_CONTRACTS: &[(&str, &SqlContract)] = &[
+    ("FAMILY_JMAP_ADDRESSBOOK_GET", &FAMILY_JMAP_ADDRESSBOOK_GET),
+    (
+        "FAMILY_JMAP_ADDRESSBOOK_CHANGES",
+        &FAMILY_JMAP_ADDRESSBOOK_CHANGES,
+    ),
+    (
+        "FAMILY_JMAP_ADDRESSBOOK_SET_CREATE",
+        &FAMILY_JMAP_ADDRESSBOOK_SET_CREATE,
+    ),
+    (
+        "FAMILY_JMAP_ADDRESSBOOK_SET_UPDATE",
+        &FAMILY_JMAP_ADDRESSBOOK_SET_UPDATE,
+    ),
+    (
+        "FAMILY_JMAP_ADDRESSBOOK_SET_DESTROY",
+        &FAMILY_JMAP_ADDRESSBOOK_SET_DESTROY,
+    ),
+    (
+        "FAMILY_JMAP_CONTACT_GROUP_GET",
+        &FAMILY_JMAP_CONTACT_GROUP_GET,
+    ),
+    (
+        "FAMILY_JMAP_CONTACT_GROUP_QUERY",
+        &FAMILY_JMAP_CONTACT_GROUP_QUERY,
+    ),
+    (
+        "FAMILY_JMAP_CONTACT_GROUP_SET_CREATE",
+        &FAMILY_JMAP_CONTACT_GROUP_SET_CREATE,
+    ),
+    (
+        "FAMILY_JMAP_CONTACT_GROUP_SET_UPDATE",
+        &FAMILY_JMAP_CONTACT_GROUP_SET_UPDATE,
+    ),
+    (
+        "FAMILY_JMAP_CONTACT_GROUP_SET_DESTROY",
+        &FAMILY_JMAP_CONTACT_GROUP_SET_DESTROY,
+    ),
+    (
+        "FAMILY_CONTACT_GROUP_MEMBERS_SET",
+        &FAMILY_CONTACT_GROUP_MEMBERS_SET,
+    ),
+    ("FAMILY_EXPAND_CONTACT_GROUP", &FAMILY_EXPAND_CONTACT_GROUP),
+    ("FAMILY_JMAP_CALENDAR_GET", &FAMILY_JMAP_CALENDAR_GET),
+    (
+        "FAMILY_JMAP_CALENDAR_CHANGES",
+        &FAMILY_JMAP_CALENDAR_CHANGES,
+    ),
+    (
+        "FAMILY_JMAP_CALENDAR_SET_UPDATE",
+        &FAMILY_JMAP_CALENDAR_SET_UPDATE,
+    ),
+    (
+        "FAMILY_JMAP_CALENDAR_SHARE_GET",
+        &FAMILY_JMAP_CALENDAR_SHARE_GET,
+    ),
+    (
+        "FAMILY_JMAP_CALENDAR_SHARE_SET",
+        &FAMILY_JMAP_CALENDAR_SHARE_SET,
+    ),
+    (
+        "FAMILY_JMAP_CALENDAR_EVENT_GET",
+        &FAMILY_JMAP_CALENDAR_EVENT_GET,
+    ),
+    (
+        "FAMILY_JMAP_CALENDAR_EVENT_QUERY",
+        &FAMILY_JMAP_CALENDAR_EVENT_QUERY,
+    ),
+    (
+        "FAMILY_JMAP_CALENDAR_EVENT_CHANGES",
+        &FAMILY_JMAP_CALENDAR_EVENT_CHANGES,
+    ),
+    (
+        "FAMILY_JMAP_CALENDAR_EVENT_SET_CREATE",
+        &FAMILY_JMAP_CALENDAR_EVENT_SET_CREATE,
+    ),
+    (
+        "FAMILY_JMAP_CALENDAR_EVENT_SET_UPDATE",
+        &FAMILY_JMAP_CALENDAR_EVENT_SET_UPDATE,
+    ),
+    (
+        "FAMILY_JMAP_CALENDAR_EVENT_SET_DESTROY",
+        &FAMILY_JMAP_CALENDAR_EVENT_SET_DESTROY,
+    ),
+    (
+        "FAMILY_CALENDAR_FINALIZE_CREATE_BOOKINGS",
+        &FAMILY_CALENDAR_FINALIZE_CREATE_BOOKINGS,
+    ),
+    (
+        "FAMILY_CALENDAR_FINALIZE_CREATE_INVITES",
+        &FAMILY_CALENDAR_FINALIZE_CREATE_INVITES,
+    ),
+    ("FAMILY_CALENDAR_IMPORT_ICS", &FAMILY_CALENDAR_IMPORT_ICS),
+    ("FAMILY_CALENDAR_FREE_BUSY", &FAMILY_CALENDAR_FREE_BUSY),
+    (
+        "FAMILY_CALENDAR_FIND_FREE_SLOTS",
+        &FAMILY_CALENDAR_FIND_FREE_SLOTS,
+    ),
+    (
+        "FAMILY_JMAP_CALENDAR_EVENT_RSVP",
+        &FAMILY_JMAP_CALENDAR_EVENT_RSVP,
+    ),
+    (
+        "FAMILY_JMAP_CALENDAR_EVENT_COUNTER",
+        &FAMILY_JMAP_CALENDAR_EVENT_COUNTER,
+    ),
+    (
+        "FAMILY_JMAP_CALENDAR_EVENT_SET_OCCURRENCE",
+        &FAMILY_JMAP_CALENDAR_EVENT_SET_OCCURRENCE,
+    ),
+    (
+        "FAMILY_JMAP_CALENDAR_RESOURCE_LIST",
+        &FAMILY_JMAP_CALENDAR_RESOURCE_LIST,
+    ),
+    (
+        "FAMILY_JMAP_CALENDAR_EVENT_SEND_UPDATE",
+        &FAMILY_JMAP_CALENDAR_EVENT_SEND_UPDATE,
+    ),
+    ("FAMILY_JMAP_CONTACT_GET", &FAMILY_JMAP_CONTACT_GET),
+    ("FAMILY_JMAP_CONTACT_QUERY", &FAMILY_JMAP_CONTACT_QUERY),
+    ("FAMILY_JMAP_CONTACT_CHANGES", &FAMILY_JMAP_CONTACT_CHANGES),
+    (
+        "FAMILY_JMAP_CONTACTCARD_SET_CREATE",
+        &FAMILY_JMAP_CONTACTCARD_SET_CREATE,
+    ),
+    (
+        "FAMILY_JMAP_CONTACTCARD_SET_UPDATE",
+        &FAMILY_JMAP_CONTACTCARD_SET_UPDATE,
+    ),
+    (
+        "FAMILY_JMAP_CONTACTCARD_SET_DESTROY",
+        &FAMILY_JMAP_CONTACTCARD_SET_DESTROY,
+    ),
+    (
+        "FAMILY_CONTACT_FIND_DUPLICATES",
+        &FAMILY_CONTACT_FIND_DUPLICATES,
+    ),
+    ("FAMILY_CONTACT_MERGE", &FAMILY_CONTACT_MERGE),
+    ("FAMILY_GAL_SEARCH", &FAMILY_GAL_SEARCH),
+    ("FAMILY_DIRECTORY_TREE", &FAMILY_DIRECTORY_TREE),
+    ("FAMILY_DIRECTORY_MEMBERS", &FAMILY_DIRECTORY_MEMBERS),
+    ("FAMILY_DIRECTORY_SEARCH", &FAMILY_DIRECTORY_SEARCH),
+    (
+        "FAMILY_CONTINUITY_CONTEXT_ISSUE",
+        &FAMILY_CONTINUITY_CONTEXT_ISSUE,
+    ),
+    (
+        "FAMILY_CONTINUITY_CLIENT_WITNESS_RECORD",
+        &FAMILY_CONTINUITY_CLIENT_WITNESS_RECORD,
+    ),
+    ("FAMILY_MAIL_DRAFT_GET", &FAMILY_MAIL_DRAFT_GET),
+    (
+        "FAMILY_MAIL_DRAFT_SESSION_OPEN",
+        &FAMILY_MAIL_DRAFT_SESSION_OPEN,
+    ),
+    (
+        "FAMILY_MAIL_DRAFT_LEASE_ACTION",
+        &FAMILY_MAIL_DRAFT_LEASE_ACTION,
+    ),
+    (
+        "FAMILY_MAIL_DRAFT_REVISION_ACCEPT",
+        &FAMILY_MAIL_DRAFT_REVISION_ACCEPT,
+    ),
+    ("FAMILY_MAIL_DRAFT_REPLACE", &FAMILY_MAIL_DRAFT_REPLACE),
+    ("FAMILY_MAIL_COMMENT_GET", &FAMILY_MAIL_COMMENT_GET),
+    ("FAMILY_MAIL_COMMENT_SET", &FAMILY_MAIL_COMMENT_SET),
+    ("FAMILY_MAIL_WORK_GET", &FAMILY_MAIL_WORK_GET),
+    ("FAMILY_MAIL_WORK_CHANGES", &FAMILY_MAIL_WORK_CHANGES),
+    ("FAMILY_MAIL_WORK_SET", &FAMILY_MAIL_WORK_SET),
+    (
+        "FAMILY_MAIL_WORK_ACTION_ENQUEUE",
+        &FAMILY_MAIL_WORK_ACTION_ENQUEUE,
+    ),
+    (
+        "FAMILY_MAIL_WORK_COLLABORATORS_GET",
+        &FAMILY_MAIL_WORK_COLLABORATORS_GET,
+    ),
+    (
+        "FAMILY_MAIL_WORK_SLA_POLICY_GET",
+        &FAMILY_MAIL_WORK_SLA_POLICY_GET,
+    ),
+    (
+        "FAMILY_MAIL_WORK_SLA_POLICY_SET",
+        &FAMILY_MAIL_WORK_SLA_POLICY_SET,
+    ),
+    (
+        "FAMILY_MAIL_WORK_NOTIFICATION_PREFERENCES_GET",
+        &FAMILY_MAIL_WORK_NOTIFICATION_PREFERENCES_GET,
+    ),
+    (
+        "FAMILY_MAIL_WORK_NOTIFICATION_PREFERENCES_SET",
+        &FAMILY_MAIL_WORK_NOTIFICATION_PREFERENCES_SET,
+    ),
+    (
+        "FAMILY_MAIL_WORK_METRICS_GET",
+        &FAMILY_MAIL_WORK_METRICS_GET,
+    ),
+    ("FAMILY_REMINDERS_GET", &FAMILY_REMINDERS_GET),
+    ("FAMILY_REMINDER_DISMISS_ALL", &FAMILY_REMINDER_DISMISS_ALL),
+    ("FAMILY_REMINDER_DISMISS", &FAMILY_REMINDER_DISMISS),
+    ("FAMILY_REMINDER_SNOOZE", &FAMILY_REMINDER_SNOOZE),
+    ("FAMILY_JMAP_TASK_GET", &FAMILY_JMAP_TASK_GET),
+    ("FAMILY_JMAP_TASK_QUERY", &FAMILY_JMAP_TASK_QUERY),
+    ("FAMILY_JMAP_TASK_CHANGES", &FAMILY_JMAP_TASK_CHANGES),
+    ("FAMILY_TASK_ACTIVITY_LIST", &FAMILY_TASK_ACTIVITY_LIST),
+    ("FAMILY_TASK_COMMENT_CREATE", &FAMILY_TASK_COMMENT_CREATE),
+    ("FAMILY_JMAP_TASK_SET_CREATE", &FAMILY_JMAP_TASK_SET_CREATE),
+    ("FAMILY_JMAP_TASK_SET_UPDATE", &FAMILY_JMAP_TASK_SET_UPDATE),
+    (
+        "FAMILY_JMAP_TASK_SET_DESTROY",
+        &FAMILY_JMAP_TASK_SET_DESTROY,
+    ),
+    ("FAMILY_SAVED_SEARCH_LIST", &FAMILY_SAVED_SEARCH_LIST),
+    ("FAMILY_SAVED_SEARCH_SET", &FAMILY_SAVED_SEARCH_SET),
+    ("FAMILY_SAVED_SEARCH_DELETE", &FAMILY_SAVED_SEARCH_DELETE),
+    ("FAMILY_QUICK_STEP_LIST", &FAMILY_QUICK_STEP_LIST),
+    ("FAMILY_QUICK_STEP_DELETE", &FAMILY_QUICK_STEP_DELETE),
+    ("FAMILY_QUICK_STEP_SET", &FAMILY_QUICK_STEP_SET),
+    ("FAMILY_EMAIL_TEMPLATE_LIST", &FAMILY_EMAIL_TEMPLATE_LIST),
+    ("FAMILY_EMAIL_TEMPLATE_SET", &FAMILY_EMAIL_TEMPLATE_SET),
+    (
+        "FAMILY_EMAIL_TEMPLATE_DELETE",
+        &FAMILY_EMAIL_TEMPLATE_DELETE,
+    ),
 ];

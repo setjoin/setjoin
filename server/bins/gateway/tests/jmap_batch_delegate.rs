@@ -128,7 +128,7 @@ async fn env(db: &Db) -> Env {
         52_428_800,
     ));
     let denylist = common::loaded_denylist(db).await.unwrap();
-    let route = JmapRoute(Arc::new({
+    let commands = Arc::new({
         let __tx_app = exec.clone();
         JmapCommands {
             tx_factory: crate::common::tx_factory_with(&__tx_app, &Some(&worker)),
@@ -139,7 +139,8 @@ async fn env(db: &Db) -> Env {
             keys: jwks.clone(),
             issuer: "mailserver".into(),
         }
-    }));
+    });
+    let route = JmapRoute::new(commands.clone());
     let worker_db = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).unwrap();
     let gate = Arc::new(
         setjoin_authz::policy_gate::PolicyGate::from_tx_factory(
@@ -154,8 +155,12 @@ async fn env(db: &Db) -> Env {
         .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist)),
     );
     gate.engine().initialize().await;
+    let ws = setjoin_gateway::jmap::push::WebSocketRoute::new(commands, db.direct.clone())
+        .with_policy_gate(gate.clone())
+        .without_sync_hub();
     let routes = RouteTable::proxy_all()
         .with(route)
+        .with(ws)
         .with_policy_gate(setjoin_gateway::http_gate::PolicyGateHttpAdapter::new(gate));
     let gateway = common::gateway_limited(
         upstream,
@@ -599,6 +604,90 @@ wave1_case!(http_multicall_batch_result_ref_and_created_ids, |e| {
         distinct_email_ops, 2,
         "two Email/set mutators in one batch must record 2 distinct OperationIds"
     );
+});
+
+/// A request-wide error must leave preceding mutators entirely untouched.
+/// Method-level errors are covered separately below and retain their effects.
+async fn assert_rejected_batch(e: &Env, websocket: bool, oversize: bool) {
+    let token = e.token(e.a.user);
+    let mailbox = e.a.mailbox.to_string();
+    let message = e.a.inbox_only;
+    let audits = e.audit_rows(e.a.mailbox).await;
+    assert!(!e.is_read(message).await);
+    let (tail, kind) = if oversize {
+        (
+            json!(["Email/get",{"accountId":mailbox,"padding":"x".repeat(2_000_000)},"second"]),
+            "requestTooLarge",
+        )
+    } else {
+        (
+            json!(["Core/echo",{"input":"undeclared"},"second"]),
+            "unknownCapability",
+        )
+    };
+    let mut batch = json!({
+        "using":["urn:ietf:params:jmap:mail"],
+        "methodCalls":[
+            ["Email/set",{"accountId":mailbox,"update":{message.to_string():{"keywords":{"$seen":true}}}},"first"],
+            tail
+        ]
+    });
+    let doc: Value = if websocket {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+        batch["@type"] = json!("Request");
+        batch["id"] = json!("reject-whole-batch");
+        let mut request = format!("ws://{}/jmap/ws", e.gateway)
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("cookie", format!("access_token={token}").parse().unwrap());
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        socket
+            .send(Message::Text(batch.to_string().into()))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match socket.next().await.unwrap().unwrap() {
+                    Message::Text(value) => break serde_json::from_str::<Value>(&value).unwrap(),
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    other => panic!("unexpected WebSocket frame {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("batch response");
+        socket.close(None).await.unwrap();
+        assert_eq!(reply["@type"], "RequestError");
+        assert_eq!(reply["requestId"], "reject-whole-batch");
+        reply
+    } else {
+        let (status, body, hit) = e.post(&token, &batch.to_string()).await;
+        assert_eq!((status, hit), (400, false));
+        serde_json::from_str(&body).unwrap()
+    };
+    assert_eq!(doc["type"], format!("urn:ietf:params:jmap:error:{kind}"));
+    assert!(doc.get("methodResponses").is_none());
+    assert_eq!(
+        (e.is_read(message).await, e.audit_rows(e.a.mailbox).await),
+        (false, audits),
+        "rejected request executed Email/set"
+    );
+}
+
+wave1_case!(preflight_http_undeclared_capability, |e| {
+    assert_rejected_batch(&e, false, false).await;
+});
+wave1_case!(preflight_http_oversized_call, |e| {
+    assert_rejected_batch(&e, false, true).await;
+});
+wave1_case!(preflight_websocket_undeclared_capability, |e| {
+    assert_rejected_batch(&e, true, false).await;
+});
+wave1_case!(preflight_websocket_oversized_call, |e| {
+    assert_rejected_batch(&e, true, true).await;
 });
 
 wave1_case!(
@@ -1404,9 +1493,11 @@ wave1_case!(wave2a_email_recovery_receipt_end_to_end, |e| {
         )
         .unwrap(),
     ));
-    let denylist = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(worker.admin_pool()));
+    let denylist = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(
+        worker.admin_pool(),
+    ));
     denylist.refresh_once().await.unwrap();
-    let route = JmapRoute(Arc::new(JmapCommands {
+    let route = JmapRoute::new(Arc::new(JmapCommands {
         tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
         services: Some(Arc::new(services)),
         exec,
@@ -1792,11 +1883,13 @@ wave1_case!(wave2b_smime_attachments_and_decrypt_on_read, |e| {
         .unwrap(),
     );
 
-    let denylist = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(worker.admin_pool()));
+    let denylist = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(
+        worker.admin_pool(),
+    ));
     denylist.refresh_once().await.unwrap();
     let mut services_no_store = JmapServices::new(worker.clone(), "mail.test".into(), 52_428_800);
     services_no_store.store = None;
-    let route_no_store = JmapRoute(Arc::new({
+    let route_no_store = JmapRoute::new(Arc::new({
         let __tx_app = exec.clone();
         let __tx_worker = Some(worker.clone());
         JmapCommands {
@@ -1866,7 +1959,7 @@ wave1_case!(wave2b_smime_attachments_and_decrypt_on_read, |e| {
     let mut services = JmapServices::new(worker.clone(), "mail.test".into(), 52_428_800);
     services.store = Some(store);
     services.decrypt_limiter = Some(Arc::new(Limiter::new(2, 60)));
-    let route = JmapRoute(Arc::new(JmapCommands {
+    let route = JmapRoute::new(Arc::new(JmapCommands {
         tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
         services: Some(Arc::new(services)),
         exec,

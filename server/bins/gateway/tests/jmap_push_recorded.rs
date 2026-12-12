@@ -417,7 +417,7 @@ async fn run_with_mutant(case: &str, mutant: bool) -> Result<(), BoxError> {
             } });
             let ws = WebSocketRoute::new(commands.clone(), db.direct.clone());
             let registry = ws.registry.clone();
-            let presence=setjoin_gateway::jmap::presence::PresenceRoute { commands, registry };
+            let presence=setjoin_gateway::jmap::presence::PresenceRoute::new(commands,registry);
             if mutant && case=="controls" {RouteTable::proxy_all().with(StatusMutant(ws)).with(presence)}
             else if mutant {RouteTable::proxy_all().with(ws).with(StatusMutant(presence))}
             else{RouteTable::proxy_all().with(ws).with(presence)}

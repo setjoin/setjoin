@@ -1,5 +1,4 @@
 //! Thin gateway adapter for webhook delivery executor and workers (#302) over `setjoin_platform::webhook`.
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use setjoin_pg::{Type, WorkerPool, WorkerTx};
 use setjoin_platform::webhook::{
     BoxFuture, DispatcherRunner, DurableClaim, PublicationWorkerRunner, RetryWorkerRunner,
@@ -9,7 +8,7 @@ pub use setjoin_platform::webhook::{
     CloudEvent, DELIVERY_TIMEOUT, PUBLICATIONS, RETRY, RETRY_TICK,
 };
 use setjoin_platform::webhook_secret::{SecretCodec, NOT_CONFIGURED};
-use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 /// Sealed subscription signing secret loader (no plaintext fallback or lazy re-seal).
 async fn load_subscription_secret(
@@ -57,36 +56,6 @@ async fn load_subscription_secret(
         return Err("webhook: signing secret envelope missing key id".into());
     };
     codec.open(&envelope, &key_id)
-}
-
-/// Go's `ssrf.safeControl` as a resolver: only public addresses survive.
-pub(crate) struct PublicOnly;
-impl Resolve for PublicOnly {
-    fn resolve(&self, name: Name) -> Resolving {
-        Box::pin(async move {
-            let found: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
-                .await?
-                .filter(|a| !crate::ssrf::blocked(a.ip()))
-                .collect();
-            if found.is_empty() {
-                return Err("URL is not allowed (must be http/https to a public host)".into());
-            }
-            Ok(Box::new(found.into_iter()) as Addrs)
-        })
-    }
-}
-
-/// Go's `ssrf.SafeHTTPClient(timeout)`: public addresses only, no proxy, redirects not followed.
-pub(crate) fn safe_http_client(timeout: Duration) -> reqwest::Client {
-    setjoin_tls::install_default_provider();
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .dns_resolver(Arc::new(PublicOnly))
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(timeout)
-        .build()
-        .expect("ssrf client")
 }
 
 pub fn pool_timeouts() -> setjoin_pg::Timeouts {
@@ -451,7 +420,7 @@ impl Dispatcher {
     pub fn new(pool: WorkerPool, codec: Option<SecretCodec>) -> Self {
         Self(DispatcherRunner::with_client(
             Arc::new(GatewayWebhookStore(pool, codec)),
-            safe_http_client(DELIVERY_TIMEOUT),
+            setjoin_authz::ssrf::safe_http_client(DELIVERY_TIMEOUT),
             true,
         ))
     }
