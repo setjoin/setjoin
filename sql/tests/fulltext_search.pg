@@ -9,7 +9,7 @@
 -- not exist" — reverted here to plain GIN + websearch_to_tsquery/ts_rank/
 -- ts_headline; no ParadeDB dependency, no skips.
 BEGIN;
-SELECT plan(20);
+SELECT plan(25);
 
 CREATE TEMP TABLE _acct AS SELECT mk_account('ftstest') AS mb_id;
 
@@ -158,27 +158,29 @@ SELECT ok(
 INSERT INTO messages (id, mailbox_id, folder_id, message_id, subject, from_addr, body_text, size_bytes, thread_id, raw_ref, received_at)
 VALUES (960020, (SELECT mb_id FROM _cjk), get_tag_id('Inbox', (SELECT mb_id FROM _cjk)), '<fts20@t>', 'CJK', 'c@ext.com', '你好世界', 100, 'thr-960020', 'raw-960020', now());
 
-SELECT ok(
-  (jmap_email_query((SELECT mb_id FROM _cjk), '{"body":"你好世界"}'::JSONB)->>'total')::INT = 1,
-  'CJK: an exact full-token match succeeds via plain GIN + websearch_to_tsquery'
-);
-
-SELECT ok(
-  (jmap_email_query((SELECT mb_id FROM _cjk), '{"body":"你好"}'::JSONB)->>'total')::INT = 0,
-  'CJK: a substring/partial term does NOT match under ''simple'' (documented recall limit of the plain-GIN revert, not a regression from this fix)'
-);
-
 INSERT INTO messages (id, mailbox_id, folder_id, message_id, subject, from_addr, body_text, size_bytes, thread_id, raw_ref, received_at)
 SELECT 960021, mb_id, get_tag_id('Inbox', mb_id), '<fts21@t>', '日本語 索引', 'c@ext.com',
        '우편함 검색', 100, 'thr-960021', 'raw-960021', now()
 FROM _cjk;
 
-SELECT is((jmap_email_query(mb_id, '{"text":"日本語"}'::jsonb)->>'total')::int, 1,
-          'CJK: full-text search finds the Japanese subject token') FROM _cjk;
-SELECT is((jmap_email_query(mb_id, '{"body":"우편함"}'::jsonb)->>'total')::int, 1,
-          'CJK: body search finds the Korean token') FROM _cjk;
-SELECT is((jmap_email_query(mb_id, '{"body":"日本語"}'::jsonb)->>'total')::int, 0,
-          'CJK: body search excludes a subject-only token') FROM _cjk;
+-- The reducer counts and fetches separately. Check both results of each call
+-- with both messages present so returning a different message also fails.
+WITH cases(criteria, expected, description) AS (
+  VALUES
+    ('{"body":"你好世界"}'::jsonb, '["960020"]'::jsonb, 'exact Chinese body token'),
+    ('{"body":"你好"}', '[]', 'simple search excludes partial Chinese tokens'),
+    ('{"text":"日本語"}', '["960021"]', 'Japanese subject token'),
+    ('{"body":"우편함"}', '["960021"]', 'Korean body token'),
+    ('{"body":"日本語"}', '[]', 'body search excludes a subject-only token')
+), searches AS MATERIALIZED (
+  SELECT jmap_email_query(mb_id, criteria) AS result, expected, description
+  FROM _cjk CROSS JOIN cases
+)
+SELECT unnest(ARRAY[
+  is((result->>'total')::int, jsonb_array_length(expected), description || ' total'),
+  is(result->'ids', expected, description || ' message IDs')
+])
+FROM searches;
 
 -- =====================================================================
 -- Area 6: no match → zero rows, never an error (the correctness contract:
