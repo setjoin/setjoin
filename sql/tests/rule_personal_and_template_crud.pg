@@ -1,0 +1,252 @@
+BEGIN;
+SELECT plan(63);
+
+SELECT mk_account('rule-crud-owner') AS mb, mk_account('rule-crud-other') AS other_mb \gset
+SELECT user_id AS actor FROM public.mailboxes WHERE id = :mb \gset
+SELECT user_id AS other_actor, domain_id AS other_domain FROM public.mailboxes WHERE id = :other_mb \gset
+
+INSERT INTO public.rules(mailbox_id, name, enabled, actions)
+VALUES (:mb, 'Disabled forwarding', false, '[{"type":"forward_to","params":{"address":"desk@internal"}}]')
+RETURNING id AS forwarding_id \gset
+INSERT INTO public.rules(mailbox_id, name)
+VALUES (:other_mb, 'Foreign rule') RETURNING id AS other_id \gset
+
+INSERT INTO public.rules(mailbox_id, name, enabled, run_on, actions)
+VALUES (:mb, 'Client forwarding', true, 'client', '[{"type":"forward_to","params":{"address":"desk@internal"}}]')
+RETURNING id AS client_rule, to_jsonb(rules) AS client_before \gset
+INSERT INTO public.rules(mailbox_id, name, enabled, run_on, actions)
+VALUES (:mb, 'Disabled client forwarding', false, 'client', '[{"type":"forward_to","params":{"address":"desk@internal"}}]')
+RETURNING id AS disabled_client_rule \gset
+
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = :'actor';
+SET LOCAL app.current_mailbox_id = :'mb';
+
+SELECT public.rule_personal_create(:mb, :actor, 'Initial', true, 9, 'both',
+    '{"operator":"AND","conditions":[{"field":"subject","op":"contains","value":"invoice"}]}',
+    '[{"type":"mark_read"}]', true) AS rule_id \gset
+SELECT is(public.rule_personal_update(:mb, :actor, :rule_id, NULL, false, 0, NULL,
+    '[]', '[]', NULL), true, 'personal partial update succeeds');
+SELECT results_eq(
+    format('SELECT name,enabled,priority,run_on,conditions,actions,stop_processing FROM public.rules WHERE id=%s', :rule_id),
+    $$VALUES ('Initial'::text,false,0,'both'::text,'[]'::jsonb,'[]'::jsonb,true)$$,
+    'omitted fields and explicit false, zero and empty arrays persist');
+SELECT is(public.rule_personal_update(:mb, :actor, :rule_id, 'Renamed', NULL, NULL, NULL,
+    NULL, NULL, NULL), true, 'name-only update succeeds');
+SELECT results_eq(
+    format('SELECT enabled,priority,run_on,conditions,actions,stop_processing FROM public.rules WHERE id=%s', :rule_id),
+    $$VALUES (false,0,'both'::text,'[]'::jsonb,'[]'::jsonb,true)$$,
+    'name-only update preserves omitted fields');
+SELECT throws_ok(format(
+    'SELECT public.rule_personal_update(%s,%s,%s,NULL,true,NULL,NULL,NULL,NULL,NULL)', :mb, :actor, :forwarding_id),
+    '22P02', 'action type "forward_to" is not allowed on personal rules (organize-only)',
+    'enabling a legacy forwarding rule checks the effective program');
+SELECT is((SELECT enabled FROM public.rules WHERE id = :forwarding_id), false, 'rejected enable leaves the rule disabled');
+SELECT throws_ok(format(
+    'SELECT public.rule_personal_update(%s,%s,%s,NULL,true,NULL,NULL,NULL,NULL,NULL)', :mb, :actor, :disabled_client_rule),
+    '22P02', 'action type "forward_to" is not allowed on personal rules (organize-only)',
+    'explicitly enabling a disabled client-only forwarding rule checks the effective program');
+SELECT is((SELECT enabled FROM public.rules WHERE id = :disabled_client_rule), false,
+    'rejected client-only enable leaves the rule disabled');
+SELECT throws_ok(format(
+    $$SELECT public.rule_personal_update(%s,%s,%s,NULL,NULL,NULL,%L,NULL,NULL,NULL)$$,
+    :mb, :actor, :client_rule, run_on),
+    '22P02', 'action type "forward_to" is not allowed on personal rules (organize-only)',
+    'runOn-only edit cannot activate legacy forwarding on ' || run_on)
+FROM (VALUES ('server'), ('both')) AS modes(run_on);
+SELECT is((SELECT to_jsonb(r) FROM public.rules r WHERE id=:client_rule),
+    :'client_before'::jsonb,
+    'rejected runOn edits preserve the enabled client-only rule and its program');
+SELECT is(public.rule_personal_update(:mb, :actor, :other_id, 'Foreign edit', NULL, NULL, NULL,
+    NULL, NULL, NULL), false, 'foreign update is invisible under FORCE RLS');
+SELECT is(public.rule_personal_delete(:mb, :actor, :other_id), false, 'foreign delete is denied');
+SELECT is((SELECT count(*) FROM public.rules WHERE id = :other_id), 0::bigint, 'FORCE RLS hides the foreign row');
+SELECT throws_ok(format(
+    $$SELECT public.rule_personal_create(%s,%s,'Foreign create',true,0,'server','[]','[]',false)$$, :other_mb, :other_actor),
+    '42501', NULL, 'a caller cannot create into another mailbox by supplying its owner');
+SELECT is(public.rule_personal_delete(:mb, :actor, :rule_id), true, 'personal delete succeeds');
+
+RESET ROLE;
+SELECT is((SELECT count(*) FROM public.mailbox_audit_log
+    WHERE mailbox_id=:mb AND details->>'rule_id'=:'client_rule'), 0::bigint,
+    'rejected runOn edits leave no mailbox audit');
+DELETE FROM public.rules WHERE id IN (:client_rule, :disabled_client_rule) AND mailbox_id=:mb;
+SELECT results_eq(
+    format($$SELECT action,count(*) FROM public.mailbox_audit_log WHERE mailbox_id=%s AND actor_user_id=%s
+        AND message_id IS NULL AND details->>'rule_id'=%L GROUP BY action ORDER BY action$$, :mb, :actor, :'rule_id'),
+    $$VALUES ('rule.create'::text,1::bigint),('rule.delete',1::bigint),('rule.update',2::bigint)$$,
+    'each CRUD mutation records one attributable mailbox audit row');
+SELECT is(public.entity_state(:mb, 'Rule'), 4::bigint, 'each successful mutation increments Rule state');
+SELECT is((SELECT count(*) FROM public.notify_intents WHERE channel='sync' AND payload='mailbox:' || :mb || ':0:Rule'),
+    4::bigint, 'each successful mutation enqueues one Rule bell');
+SELECT is((SELECT count(*) FROM public.scheduled_actions WHERE mailbox_id = :mb AND action_kind='rules_retro'),
+    0::bigint, 'CRUD never enqueues a retroactive sweep');
+
+SAVEPOINT rollback_personal;
+SELECT public.rule_personal_create(:mb, :actor, 'Rolled back rule', true, 0, 'server', '[]', '[]', false);
+ROLLBACK TO rollback_personal;
+SELECT is((SELECT count(*) FROM public.rules WHERE mailbox_id=:mb AND name='Rolled back rule'),
+    0::bigint, 'rolling back removes the personal rule');
+SELECT is((SELECT count(*) FROM public.mailbox_audit_log WHERE mailbox_id=:mb AND action LIKE 'rule.%'),
+    4::bigint, 'rolling back removes its audit row');
+SELECT is(public.entity_state(:mb, 'Rule'), 4::bigint, 'rolling back removes its Rule state increment');
+SELECT is((SELECT count(*) FROM public.notify_intents WHERE channel='sync' AND payload='mailbox:' || :mb || ':0:Rule'),
+    4::bigint, 'rolling back removes its Rule bell');
+SELECT throws_ok(format($$SELECT public.rule_personal_create(%s,%s,'Bad regex',true,0,'server',
+    '{"field":"subject","op":"matches_regex","value":"["}','[]',false)$$, :mb, :actor),
+    '2201B', NULL, 'PostgreSQL rejects an invalid regex on save');
+SELECT throws_ok(format($$SELECT public.rule_personal_create(%s,%s,'Bad bigint',true,0,'server',
+    '{"field":"size_bytes","op":"gt_bytes","value":"9223372036854775808"}','[]',false)$$, :mb, :actor),
+    '22003', NULL, 'PostgreSQL rejects an out of range bigint operand');
+
+-- A late intent failure must undo both the preceding mailbox audit and Rule bump.
+CREATE FUNCTION pg_temp.reject_rule_intent() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.channel = 'sync' AND NEW.payload LIKE 'mailbox:%:0:Rule' THEN
+        RAISE EXCEPTION 'injected Rule intent failure';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER rule_crud_test_intent_failure BEFORE INSERT ON public.notify_intents
+FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_rule_intent();
+SELECT throws_ok(format(
+    $$SELECT public.rule_personal_create(%s,%s,'Failed intent',true,0,'server','[]','[]',false)$$, :mb, :actor),
+    'P0001', 'injected Rule intent failure', 'late intent failure aborts create');
+DROP TRIGGER rule_crud_test_intent_failure ON public.notify_intents;
+SELECT is((SELECT count(*) FROM public.rules WHERE mailbox_id=:mb AND name='Failed intent'),
+    0::bigint, 'intent failure rolls back the rule');
+SELECT is((SELECT count(*) FROM public.mailbox_audit_log WHERE mailbox_id=:mb AND action LIKE 'rule.%'),
+    4::bigint, 'intent failure rolls back mailbox audit');
+SELECT is(public.entity_state(:mb, 'Rule'), 4::bigint, 'intent failure rolls back Rule state');
+SELECT is((SELECT count(*) FROM public.notify_intents WHERE channel='sync' AND payload='mailbox:' || :mb || ':0:Rule'),
+    4::bigint, 'intent failure leaves no partial bell');
+
+SELECT throws_ok(format($$SELECT public.rule_personal_create(%s,%s,'Missing folder',true,0,'server',
+    '[]','[{"type":"move_to"}]',false)$$, :mb, :actor),
+    '22P02', 'move_to requires folder or role', 'save-time validation rejects missing action parameters');
+
+INSERT INTO public.rules(mailbox_id,name)
+SELECT :mb, 'Cap fixture ' || n FROM generate_series(1,99) n;
+SELECT throws_ok(format(
+    $$SELECT public.rule_personal_create(%s,%s,'Over limit',true,0,'server','[]','[]',false)$$, :mb, :actor),
+    '23514', 'rule limit reached for this mailbox', 'the reducer enforces the full mailbox cap');
+SELECT is((SELECT count(*) FROM public.rules WHERE mailbox_id=:mb), 100::bigint, 'cap rejection adds no rule');
+
+INSERT INTO public.admin_role_groups(name, permissions, domain_scope)
+VALUES ('rule-crud-global', ARRAY['mail.pipeline'], NULL) RETURNING id AS global_role \gset
+INSERT INTO public.admin_role_groups(name, permissions, domain_scope)
+VALUES ('rule-crud-scoped', ARRAY['mail.pipeline'], :other_domain) RETURNING id AS scoped_role \gset
+INSERT INTO public.admin_role_assignments(user_id,role_group_id,granted_by,eligible)
+VALUES (:actor, :global_role, :actor, false), (:other_actor, :scoped_role, :actor, false);
+
+SELECT throws_ok(format(
+    $$SELECT public.rule_template_create(%s,'Unauthorized',NULL,'general','[]','[]','[]',true,0)$$, :other_actor),
+    '42501', 'global mail.pipeline permission required', 'domain-scoped role cannot create templates');
+-- Instantiation keeps the template's permitted forwarding action while sharing
+-- the personal mailbox lock, capacity check and synchronization effects.
+SELECT throws_ok(format(
+    $$SELECT public.rule_config_template_create(%s,%s,'Template over cap','[]','[]')$$, :actor, :mb),
+    '23514', 'rule limit reached for this mailbox', 'template instantiation cannot create the 101st rule');
+SELECT is((SELECT count(*) FROM public.rules WHERE mailbox_id=:mb), 100::bigint,
+    'template cap rejection leaves the mailbox at 100 rules');
+DELETE FROM public.rules WHERE mailbox_id=:mb AND name='Cap fixture 99';
+
+CREATE TRIGGER rule_crud_test_intent_failure BEFORE INSERT ON public.notify_intents
+FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_rule_intent();
+SELECT throws_ok(format(
+    $$SELECT public.rule_config_template_create(%s,%s,'Template intent failure','[]','[]')$$, :actor, :mb),
+    'P0001', 'injected Rule intent failure', 'the final sync intent failure rolls back template instantiation');
+DROP TRIGGER rule_crud_test_intent_failure ON public.notify_intents;
+SELECT is((SELECT count(*) FROM public.rules WHERE mailbox_id=:mb), 99::bigint,
+    'failed template instantiation rolls back the rule');
+SELECT is((SELECT count(*) FROM public.admin_audit_log
+    WHERE user_id=:actor AND action='rule_config_template_create'), 0::bigint,
+    'failed template instantiation rolls back core audit');
+SELECT is((SELECT count(*) FROM public.mailbox_audit_log WHERE mailbox_id=:mb AND action LIKE 'rule.%'),
+    4::bigint, 'failed template instantiation rolls back mailbox audit');
+SELECT is(public.entity_state(:mb, 'Rule'), 4::bigint,
+    'failed template instantiation rolls back Rule state');
+SELECT is((SELECT count(*) FROM public.notify_intents
+    WHERE channel='sync' AND payload='mailbox:' || :mb || ':0:Rule'), 4::bigint,
+    'failed template instantiation leaves the Rule bells unchanged');
+
+SELECT public.rule_config_template_create(:actor, :mb, 'Instantiated forwarding', '[]',
+    '[{"type":"forward_to","params":{"address":"desk@internal"}}]') AS instantiated \gset
+SELECT is((SELECT count(*) FROM public.rules WHERE mailbox_id=:mb), 100::bigint,
+    'template instantiation may fill the last available slot');
+SELECT is((SELECT count(*) FROM public.admin_audit_log WHERE user_id=:actor
+    AND action='rule_config_template_create' AND target_id=:instantiated), 1::bigint,
+    'instantiation writes one core admin audit');
+SELECT is((SELECT count(*) FROM public.mailbox_audit_log WHERE mailbox_id=:mb AND actor_user_id=:actor
+    AND action='rule.create' AND details->>'rule_id'=:'instantiated'), 1::bigint,
+    'instantiation writes one attributed mailbox audit');
+SELECT is(public.entity_state(:mb, 'Rule'), 5::bigint, 'instantiation bumps Rule state exactly once');
+SELECT is((SELECT count(*) FROM public.notify_intents WHERE channel='sync' AND payload='mailbox:' || :mb || ':0:Rule'),
+    5::bigint, 'instantiation emits one owner-only Rule bell');
+
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = :'actor';
+SET LOCAL app.current_mailbox_id = :'mb';
+SELECT is(public.rule_personal_update(:mb, :actor, :instantiated, 'Renamed forwarding', NULL, NULL, NULL, NULL, NULL, NULL),
+    true, 'name-only edit on an already-enabled admin-created forwarding rule succeeds');
+SELECT is((SELECT name FROM public.rules WHERE id = :instantiated), 'Renamed forwarding',
+    'name-only edit updates the admin-created forwarding rule name');
+RESET ROLE;
+
+SELECT public.rule_template_create(:actor, 'Custom', 'Description', 'general',
+    '{"field":"has_attachments","op":"is_true"}', '[{"type":"mark_read"}]', '[]', true, 3) AS template_id \gset
+SELECT is(public.rule_template_update(:actor,:template_id,NULL,NULL,false,NULL,NULL,'[]',NULL,false,0),
+    true, 'template partial update accepts false, zero and empty actions');
+SELECT results_eq(
+    format('SELECT name,description,category,conditions,actions,enabled,sort_order FROM public.rule_templates WHERE id=%s', :template_id),
+    $$VALUES ('Custom'::text,'Description'::text,'general'::text,'{"field":"has_attachments","op":"is_true"}'::jsonb,'[]'::jsonb,false,0)$$,
+    'template partial update preserves omitted metadata and program');
+SELECT is(public.rule_template_visibility_set(:actor,:template_id,NULL,true), true, 'global hidden override is saved');
+SELECT is((SELECT hidden FROM public.rule_template_visibility WHERE template_id=:template_id AND user_id IS NULL),
+    true, 'visibility row records the global override');
+
+SAVEPOINT rollback_template;
+SELECT public.rule_template_visibility_set(:actor,:template_id,NULL,false);
+ROLLBACK TO rollback_template;
+SELECT is((SELECT hidden FROM public.rule_template_visibility WHERE template_id=:template_id AND user_id IS NULL),
+    true, 'rolling back visibility preserves the override');
+CREATE FUNCTION pg_temp.reject_rule_template_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.action = 'rule_template_update' THEN
+        RAISE EXCEPTION 'injected template audit failure';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER rule_crud_test_audit_failure BEFORE INSERT ON public.admin_audit_log
+FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_rule_template_audit();
+SELECT throws_ok(format('SELECT public.rule_template_update(%s,%s,%L,NULL,false,NULL,NULL,NULL,NULL,NULL,NULL)',
+    :actor, :template_id, 'Failed audit'),
+    'P0001', 'injected template audit failure', 'template update fails when its core audit fails');
+DROP TRIGGER rule_crud_test_audit_failure ON public.admin_audit_log;
+SELECT is((SELECT name FROM public.rule_templates WHERE id=:template_id),
+    'Custom', 'audit failure rolls back the template update');
+SELECT is(public.rule_template_delete(:actor,:template_id), true, 'custom template deletion succeeds');
+SELECT results_eq(
+    format($$SELECT action,count(*) FROM public.admin_audit_log WHERE user_id=%s AND target_type='rule_template'
+        AND target_id=%s GROUP BY action ORDER BY action$$, :actor, :template_id),
+    $$VALUES ('rule_template_create'::text,1::bigint),('rule_template_delete',1::bigint),
+             ('rule_template_update',1::bigint),('rule_template_visibility_set',1::bigint)$$,
+    'template CRUD and visibility write one core audit per commit and none for the rolled-back write');
+
+SELECT id AS system_id, name AS system_name FROM public.rule_templates WHERE is_system ORDER BY id LIMIT 1 \gset
+SELECT public.rule_template_update(:actor,:system_id,'Changed',NULL,true,'general','[]','[]','[]',NULL,NULL);
+SELECT is((SELECT name FROM public.rule_templates WHERE id=:system_id), :'system_name', 'system metadata cannot be changed');
+SELECT is(public.rule_template_delete(:actor,:system_id), false, 'system templates cannot be deleted');
+
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = :'actor';
+INSERT INTO public.rule_template_visibility(template_id, user_id, hidden) VALUES (:system_id, :other_actor, true);
+SELECT is((SELECT hidden FROM public.rule_template_visibility WHERE template_id=:system_id AND user_id=:other_actor),
+    true, 'ALLOW rule_template_visibility: setjoin_app admin write succeeds');
+DELETE FROM public.rule_template_visibility WHERE template_id=:system_id AND user_id=:other_actor;
+RESET ROLE;
+
+SELECT * FROM finish();
+ROLLBACK;

@@ -114,11 +114,11 @@ describe('admin transport ownership boundaries', () => {
 			/^export(?:\s+type)?\s+\{([^}]+)\}\s+from/gm
 		)].flatMap((match) => match[1].split(',').map((name) => name.trim()));
 		const publicExports = [...directExports, ...compatibilityExports];
-		// 418: adminPathSegment (S19-URL-CONSTRUCTION hardening) joined the
-		// public surface deliberately — guarded path-segment encoding for the
-		// client.ts helpers. Bump ONLY with a reviewed, named addition.
-		expect(publicExports).toHaveLength(418);
-		expect(new Set(publicExports).size).toBe(418);
+		// 419: AdminRuleUpdateInput (#833 EdgeContract cutover for adminRuleUpdate)
+		// joined the public surface deliberately alongside adminPathSegment (418).
+		// Bump ONLY with a reviewed, named addition.
+		expect(publicExports).toHaveLength(419);
+		expect(new Set(publicExports).size).toBe(419);
 		expect(compatibilityExports).toEqual([
 			'adminFetch',
 			'adminHealth',

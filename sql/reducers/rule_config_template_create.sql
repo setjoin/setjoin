@@ -1,9 +1,5 @@
--- rule_config_template_create.sql — create a rule from a resolved template
--- (WP3: the INSERT moved out of internal/user/rules.go's createFromTemplate;
--- the template LOOKUP and placeholder resolution stay in Go — they are reads
--- plus string substitution — while the WRITE is reducer-owned and audited).
--- The mailbox is server-derived in Go via identity.ResolvePrimaryMailbox and
--- passed in; it is never request-owned (R2).
+-- Create and audit a personal rule from a template bound by the Rust server.
+-- The gateway supplies the authenticated actor's primary mailbox (R2).
 
 CREATE OR REPLACE FUNCTION rule_config_template_create(
     p_actor       BIGINT,
@@ -15,6 +11,16 @@ CREATE OR REPLACE FUNCTION rule_config_template_create(
 DECLARE
     v_id BIGINT;
 BEGIN
+    PERFORM public.rule_template_require_pipeline(p_actor);
+    IF p_mailbox_id IS NULL OR p_mailbox_id <= 0
+       OR NOT public.rule_personal_can_create(p_mailbox_id, p_actor) THEN
+        RAISE EXCEPTION 'mailbox_id required for template instantiation'
+            USING ERRCODE='BZ162', HINT='{"type":"invalidArguments"}';
+    END IF;
+
+    PERFORM public.rule_validate_conditions(p_conditions, false);
+    PERFORM public.rule_validate_actions(p_actions, false);
+
     INSERT INTO rules (mailbox_id, name, enabled, priority, run_on, conditions, actions, stop_processing)
     VALUES (p_mailbox_id, p_name, TRUE, 0, 'server', p_conditions, p_actions, FALSE)
     RETURNING id INTO v_id;
@@ -28,6 +34,7 @@ BEGIN
                            'source', 'template'),
         NULL, NULL, 'core');
 
+    PERFORM public.rule_personal_changed(p_mailbox_id, p_actor, 'rule.create', v_id);
     RETURN v_id;
 END;
 $$ LANGUAGE plpgsql;

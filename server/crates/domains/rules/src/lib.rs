@@ -1,8 +1,21 @@
-//! Rules and templates (F09). Frozen Go is authoritative; see DOX.md.
+//! Personal and admin rule operations (F09).
 #![forbid(unsafe_code)]
 pub mod authority;
 pub mod input;
 pub mod sql;
+macro_rules! encode_or_rollback {
+    ($json:expr) => {
+        match $json {
+            Ok(value) => value,
+            Err(error) => {
+                return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(
+                    error.into(),
+                ))
+            }
+        }
+    };
+}
+
 pub mod templates;
 pub use sql::SQL_CONTRACTS;
 
@@ -12,7 +25,10 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{Digest, Generation, OperationId},
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Row, StatementFailure, ToSql};
+use setjoin_edge_contract::generated::{
+    AdminRuleInput, AdminRuleUpdateInput, RuleInput, RuleUpdateInput,
+};
+use setjoin_pg::{CommandOutcome, ReceiptCommand, Rejection, Row, StatementFailure, ToSql};
 use setjoin_sql_catalog::SqlContract;
 use sha2::{Digest as _, Sha256};
 
@@ -29,7 +45,7 @@ fn s(v: &str) -> String {
 }
 
 fn done(v: String) -> String {
-    setjoin_http_wire::go_escape(&v) + "\n"
+    v + "\n"
 }
 
 fn deadline() -> std::time::Instant {
@@ -64,7 +80,7 @@ fn rule(r: &Row) -> Result<String, StatementFailure> {
     ))
 }
 
-/// Format rows produced by `sql::ADMIN_LIST_*` or `sql::PERSONAL_LIST` into Go wire JSON.
+/// Format stored programs without projecting away legacy JSON fields.
 pub fn format_rules_json(rows: &[Row]) -> String {
     done(format!(
         "[{}]",
@@ -151,8 +167,8 @@ pub async fn personal_list(
     Ok(format_rules_json(&rows))
 }
 
+/// Published limit for clients and checks. The personal create reducer enforces it.
 pub const PERSONAL_RULE_CAP: i64 = 100;
-pub const ACTIVE_SWEEP_CAP: i64 = 3;
 
 #[derive(Debug)]
 pub enum CappedError {
@@ -166,126 +182,90 @@ impl From<StatementFailure> for CappedError {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn write_capped(
-    tx_factory: &TxFactory,
-    mutate: &MutateCapability,
-    op: [u8; 16],
-    name: &'static str,
-    count_contract: &'static SqlContract,
-    cap: i64,
-    write_contract: &'static SqlContract,
-    values: &[&(dyn ToSql + Sync)],
-    digest_input: &str,
-) -> CommandOutcome<String, CappedError> {
-    let mb = mutate.mailbox().get();
-    let envelope = mailbox_envelope(mutate, op, name, digest_input);
-    tx_factory
-        .run_mailbox_locked_tx(mutate, &envelope, deadline(), async move |tx| {
-            tx.query_contract(&sql::LOCK_MAILBOX, &[&mb]).await?;
-            let counted = tx.query_contract(count_contract, &[&mb]).await?;
-            let n: i64 = counted
-                .first()
-                .and_then(|r| r.try_get(0).ok())
-                .ok_or_else(invalid)?;
-            if n >= cap {
-                return Err(CappedError::CapReached);
-            }
-            let rows = tx.query_contract(write_contract, values).await?;
-            let value = project_text0(rows)?;
-            tx.record_receipt(
-                OperationId(op),
-                ReceiptCommand {
-                    family: "F09",
-                    command: name,
-                },
-            )
-            .await?;
-            Ok(value)
-        })
-        .await
-}
-
-/// `RolledBack(Rejection::Body(CappedError::CapReached))` means the mailbox is at
-/// its personal-rule cap and nothing (rule or operation receipt) was written.
-/// Owner-approved security fix 2026-11-05 (#484): the cap is enforced in the database
-/// under a mailbox row lock without an unlocked pre-read.
 pub async fn personal_create(
     tx_factory: &TxFactory,
     mutate: &MutateCapability,
-    r: &input::Rule,
+    r: &RuleInput,
     op: [u8; 16],
 ) -> CommandOutcome<String, CappedError> {
-    let cap = if setjoin_contracts::mutants::on("rules-cap-count-then-insert") {
-        i64::MAX
-    } else {
-        PERSONAL_RULE_CAP
-    };
-    let mb = mutate.mailbox().get();
-    let digest = format!(
-        "{mb}:{}:{}:{}:{}:{:?}:{:?}:{}",
-        r.name, r.enabled, r.priority, r.run_on, r.conditions.0, r.actions.0, r.stop
-    );
-    write_capped(
+    let conditions = encode_or_rollback!(input::json(&r.conditions));
+    let actions = encode_or_rollback!(input::json(&r.actions));
+    let outcome = mailbox_write(
         tx_factory,
         mutate,
         op,
         "personal.create",
-        &sql::PERSONAL_COUNT,
-        cap,
         &sql::PERSONAL_CREATE,
         &[
-            &mb,
+            &mutate.mailbox().get(),
+            &mutate.actor().get(),
             &r.name,
-            &r.enabled,
-            &r.priority,
-            &r.run_on,
-            &r.conditions.0,
-            &r.actions.0,
-            &r.stop,
+            &r.enabled.unwrap_or(false),
+            &r.priority.unwrap_or(0),
+            &r.run_on.as_ref().map_or("server", input::run_on),
+            &conditions,
+            &actions,
+            &r.stop_processing.unwrap_or(false),
         ],
-        &digest,
+        &format!("{r:?}"),
     )
-    .await
+    .await;
+    map_cap(outcome, "23514", "personal_rule_cap")
+}
+
+fn map_cap(
+    outcome: CommandOutcome<String, StatementFailure>,
+    code: &str,
+    hint: &str,
+) -> CommandOutcome<String, CappedError> {
+    match outcome {
+        CommandOutcome::Committed(value) => CommandOutcome::Committed(value),
+        CommandOutcome::Unknown { operation } => CommandOutcome::Unknown { operation },
+        CommandOutcome::RolledBack(Rejection::Statement(e))
+            if e.sqlstate.as_deref() == Some(code) && e.hint.as_deref() == Some(hint) =>
+        {
+            CommandOutcome::RolledBack(Rejection::Body(CappedError::CapReached))
+        }
+        CommandOutcome::RolledBack(reason) => CommandOutcome::RolledBack(match reason {
+            Rejection::Unavailable => Rejection::Unavailable,
+            Rejection::Authority(error) => Rejection::Authority(error),
+            Rejection::Statement(error) => Rejection::Statement(error),
+            Rejection::Body(error) => Rejection::Body(CappedError::Statement(error)),
+            Rejection::CommitRefused(error) => Rejection::CommitRefused(error),
+        }),
+    }
 }
 
 pub async fn personal_update(
     tx_factory: &TxFactory,
     mutate: &MutateCapability,
     id: i64,
-    r: &input::Rule,
+    r: &RuleUpdateInput,
     op: [u8; 16],
 ) -> CommandOutcome<String, StatementFailure> {
-    let uid = mutate.actor().get();
-    let digest = format!(
-        "{id}:{uid}:{}:{}:{}:{}:{:?}:{:?}:{}",
-        r.name, r.enabled, r.priority, r.run_on, r.conditions.0, r.actions.0, r.stop
-    );
-    let envelope = mailbox_envelope(mutate, op, "personal.update", &digest);
-    tx_factory
-        .run_mailbox_write_contract_pipelined(
-            mutate,
-            &envelope,
-            deadline(),
-            &sql::PERSONAL_UPDATE,
-            &[
-                &id,
-                &uid,
-                &r.name,
-                &r.enabled,
-                &r.priority,
-                &r.run_on,
-                &r.conditions.0,
-                &r.actions.0,
-                &r.stop,
-            ],
-            Some(ReceiptCommand {
-                family: "F09",
-                command: "personal.update",
-            }),
-            project_text0,
-        )
-        .await
+    let conditions = encode_or_rollback!(input::optional_json(r.conditions.as_ref()));
+    let actions = encode_or_rollback!(input::optional_json(r.actions.as_deref()));
+    mailbox_write(
+        tx_factory,
+        mutate,
+        op,
+        "personal.update",
+        &sql::PERSONAL_UPDATE,
+        &[
+            &mutate.mailbox().get(),
+            &mutate.actor().get(),
+            &id,
+            &r.name,
+            &r.enabled,
+            &r.priority,
+            &r.run_on.as_ref().map(input::run_on),
+            &conditions,
+            &actions,
+            &r.stop_processing,
+        ],
+        &format!("{id}:{r:?}"),
+    )
+    .await
 }
 
 pub async fn personal_delete(
@@ -294,28 +274,46 @@ pub async fn personal_delete(
     id: i64,
     op: [u8; 16],
 ) -> CommandOutcome<String, StatementFailure> {
-    let uid = mutate.actor().get();
-    let envelope = mailbox_envelope(mutate, op, "personal.delete", &format!("{id}:{uid}"));
+    mailbox_write(
+        tx_factory,
+        mutate,
+        op,
+        "personal.delete",
+        &sql::PERSONAL_DELETE,
+        &[&mutate.mailbox().get(), &mutate.actor().get(), &id],
+        &id.to_string(),
+    )
+    .await
+}
+
+async fn mailbox_write(
+    tx_factory: &TxFactory,
+    mutate: &MutateCapability,
+    op: [u8; 16],
+    name: &'static str,
+    contract: &'static SqlContract,
+    values: &[&(dyn ToSql + Sync)],
+    digest: &str,
+) -> CommandOutcome<String, StatementFailure> {
+    let envelope = mailbox_envelope(mutate, op, name, digest);
     tx_factory
         .run_mailbox_write_contract_pipelined(
             mutate,
             &envelope,
             deadline(),
-            &sql::PERSONAL_DELETE,
-            &[&id, &uid],
+            contract,
+            values,
             Some(ReceiptCommand {
                 family: "F09",
-                command: "personal.delete",
+                command: name,
             }),
             project_text0,
         )
         .await
 }
 
-/// `RolledBack(Rejection::Body(CappedError::CapReached))` means the mailbox already
-/// has [`ACTIVE_SWEEP_CAP`] sweeps in progress and nothing (sweep or operation receipt)
-/// was written (security fix 2026-11-05, #484: counted under the mailbox row lock in
-/// the same transaction as the enqueue, without an unlocked pre-read).
+/// The reducer returns the existing sweep before enforcing the three-active-sweep
+/// limit under the mailbox lock. Cap rejection rolls back the operation receipt.
 pub async fn apply(
     tx_factory: &TxFactory,
     mutate: &MutateCapability,
@@ -323,24 +321,18 @@ pub async fn apply(
     window: &str,
     op: [u8; 16],
 ) -> CommandOutcome<String, CappedError> {
-    let cap = if setjoin_contracts::mutants::on("rules-cap-count-then-insert") {
-        i64::MAX
-    } else {
-        ACTIVE_SWEEP_CAP
-    };
     let mb = mutate.mailbox().get();
-    write_capped(
+    let outcome = mailbox_write(
         tx_factory,
         mutate,
         op,
         "personal.apply",
-        &sql::ACTIVE_SWEEPS,
-        cap,
         &sql::APPLY_RETROACTIVE,
         &[&mb, &id, &window],
         &format!("{mb}:{id}:{window}"),
     )
-    .await
+    .await;
+    map_cap(outcome, "BZ122", r#"{"type":"rules_retro_cap"}"#)
 }
 
 pub async fn apply_status(
@@ -362,6 +354,9 @@ pub async fn apply_status(
     }
     if let Some(v) = row.try_get::<_, Option<bool>>(2).map_err(|_| invalid())? {
         out["truncated"] = serde_json::json!(v)
+    }
+    if let Some(v) = row.try_get::<_, Option<i64>>(3).map_err(|_| invalid())? {
+        out["totalEstimate"] = serde_json::json!(v)
     }
     Ok(Some(done(out.to_string())))
 }
@@ -398,15 +393,6 @@ pub async fn admin_get(
     rows.first().map(|r| rule(r).map(done)).transpose()
 }
 
-pub async fn mailbox_exists(tx_factory: &TxFactory, proof: &AdminPermissionProof, id: i64) -> bool {
-    tx_factory
-        .run_admin_read_contract(proof, &sql::MAILBOX_EXISTS, &[&id])
-        .await
-        .ok()
-        .and_then(|r| r.first().and_then(|r| r.try_get::<_, bool>(0).ok()))
-        .unwrap_or(false)
-}
-
 /// The narrow forwarding form binds the primary mailbox from signed context.
 pub async fn admin_forwarding_save(
     tx_factory: &TxFactory,
@@ -431,7 +417,14 @@ pub async fn admin_forwarding_save(
                 family: "F09",
                 command: "admin.forwarding_save",
             }),
-            |rows, _| project_text0(rows),
+            |rows, audited| {
+                let value = project_text0(rows)?;
+                if audited || matches!(value.as_str(), "invalid" | "missing" | "conflict") {
+                    Ok(value)
+                } else {
+                    Err(invalid())
+                }
+            },
         )
         .await
 }
@@ -439,93 +432,65 @@ pub async fn admin_forwarding_save(
 pub async fn admin_create(
     tx_factory: &TxFactory,
     proof: &AdminPermissionProof,
-    r: &input::Rule,
+    r: &AdminRuleInput,
     op: [u8; 16],
 ) -> CommandOutcome<String, StatementFailure> {
-    let digest = format!(
-        "{:?}:{}:{}:{}:{}:{}:{:?}:{:?}:{}",
-        r.mailbox_id,
-        r.name,
-        r.enabled,
-        r.priority,
-        r.run_on,
-        r.transport,
-        r.conditions.0,
-        r.actions.0,
-        r.stop
-    );
-    let envelope = admin_envelope(proof, op, "admin.create", &digest);
-    tx_factory
-        .run_admin_audited_reducer_contract(
-            proof,
-            &envelope,
-            deadline(),
-            &sql::ADMIN_CREATE,
-            &[
-                &r.mailbox_id,
-                &r.name,
-                &r.enabled,
-                &r.priority,
-                &r.run_on,
-                &r.transport,
-                &r.conditions.0,
-                &r.actions.0,
-                &r.stop,
-            ],
-            Some(ReceiptCommand {
-                family: "F09",
-                command: "admin.create",
-            }),
-            |rows, _| project_text0(rows),
-        )
-        .await
+    let conditions = encode_or_rollback!(input::json(&r.conditions));
+    let actions = encode_or_rollback!(input::json(&r.actions));
+    admin_write(
+        tx_factory,
+        proof,
+        op,
+        "admin.create",
+        &sql::ADMIN_CREATE,
+        &[
+            &r.mailbox_id.flatten(),
+            &r.name,
+            &r.enabled.unwrap_or(false),
+            &r.priority.unwrap_or(0),
+            &r.run_on.as_ref().map_or("server", input::run_on),
+            &r.is_transport_rule.unwrap_or(false),
+            &conditions,
+            &actions,
+            &r.stop_processing.unwrap_or(false),
+        ],
+        &format!("{r:?}"),
+    )
+    .await
 }
 
 pub async fn admin_update(
     tx_factory: &TxFactory,
     proof: &AdminPermissionProof,
     id: i64,
-    r: &input::Rule,
+    r: &AdminRuleUpdateInput,
     op: [u8; 16],
 ) -> CommandOutcome<String, StatementFailure> {
-    let digest = format!(
-        "{id}:{:?}:{}:{}:{}:{}:{}:{:?}:{:?}:{}",
-        r.mailbox_id,
-        r.name,
-        r.enabled,
-        r.priority,
-        r.run_on,
-        r.transport,
-        r.conditions.0,
-        r.actions.0,
-        r.stop
-    );
-    let envelope = admin_envelope(proof, op, "admin.update", &digest);
-    tx_factory
-        .run_admin_audited_reducer_contract(
-            proof,
-            &envelope,
-            deadline(),
-            &sql::ADMIN_UPDATE,
-            &[
-                &id,
-                &r.mailbox_id,
-                &r.name,
-                &r.enabled,
-                &r.priority,
-                &r.run_on,
-                &r.transport,
-                &r.conditions.0,
-                &r.actions.0,
-                &r.stop,
-            ],
-            Some(ReceiptCommand {
-                family: "F09",
-                command: "admin.update",
-            }),
-            |rows, _| project_text0(rows),
-        )
-        .await
+    let conditions = encode_or_rollback!(input::optional_json(r.conditions.as_ref()));
+    let actions = encode_or_rollback!(input::optional_json(r.actions.as_deref()));
+    // The reducer reserves zero for clearing a nullable mailbox binding.
+    let mailbox = r.mailbox_id.map(|value| value.unwrap_or(0));
+    admin_write(
+        tx_factory,
+        proof,
+        op,
+        "admin.update",
+        &sql::ADMIN_UPDATE,
+        &[
+            &id,
+            &mailbox,
+            &r.name,
+            &r.enabled,
+            &r.priority,
+            &r.run_on.as_ref().map(input::run_on),
+            &r.is_transport_rule,
+            &conditions,
+            &actions,
+            &r.stop_processing,
+        ],
+        &format!("{id}:{r:?}"),
+    )
+    .await
 }
 
 pub async fn admin_delete(
@@ -534,19 +499,47 @@ pub async fn admin_delete(
     id: i64,
     op: [u8; 16],
 ) -> CommandOutcome<String, StatementFailure> {
-    let envelope = admin_envelope(proof, op, "admin.delete", &id.to_string());
+    admin_write(
+        tx_factory,
+        proof,
+        op,
+        "admin.delete",
+        &sql::ADMIN_DELETE,
+        &[&id],
+        &id.to_string(),
+    )
+    .await
+}
+
+async fn admin_write(
+    tx_factory: &TxFactory,
+    proof: &AdminPermissionProof,
+    op: [u8; 16],
+    name: &'static str,
+    contract: &'static SqlContract,
+    values: &[&(dyn ToSql + Sync)],
+    digest: &str,
+) -> CommandOutcome<String, StatementFailure> {
+    let envelope = admin_envelope(proof, op, name, digest);
     tx_factory
         .run_admin_audited_reducer_contract(
             proof,
             &envelope,
             deadline(),
-            &sql::ADMIN_DELETE,
-            &[&id],
+            contract,
+            values,
             Some(ReceiptCommand {
                 family: "F09",
-                command: "admin.delete",
+                command: name,
             }),
-            |rows, _| project_text0(rows),
+            |rows, audited| {
+                let value = project_text0(rows)?;
+                if audited || value == "false" {
+                    Ok(value)
+                } else {
+                    Err(invalid())
+                }
+            },
         )
         .await
 }

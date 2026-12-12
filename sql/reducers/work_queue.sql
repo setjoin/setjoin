@@ -627,6 +627,9 @@ BEGIN
         )
         RETURNING id INTO v_dlq_id;
 
+        IF v_row.kind = 'rules.retro_chunk' THEN
+            PERFORM public.rules_retro_dead_letter(v_row.payload, v_err);
+        END IF;
         DELETE FROM public.work_items WHERE id = v_row.id;
         RETURN QUERY SELECT 'dead_lettered'::TEXT, v_dlq_id;
         RETURN;
@@ -672,13 +675,22 @@ BEGIN
     PERFORM public.work_queue_require_worker();
 
     FOR v_row IN
-        SELECT *
-          FROM public.work_items
-         WHERE status = 'leased'
-           AND lease_expires_at <= now()
-         ORDER BY lease_expires_at ASC, id ASC
-         FOR UPDATE SKIP LOCKED
-         LIMIT v_batch
+        -- Lock the batch before any domain rows. Reclaimers that share
+        -- mailboxes settle retro chunks in the same mailbox order.
+        WITH expired AS MATERIALIZED (
+            SELECT *
+              FROM public.work_items
+             WHERE status = 'leased' AND lease_expires_at <= now()
+             ORDER BY lease_expires_at, id
+             FOR UPDATE SKIP LOCKED
+             LIMIT v_batch
+        )
+        SELECT e.*
+          FROM expired e
+          LEFT JOIN public.rules_retro_sweeps s
+            ON e.kind = 'rules.retro_chunk' AND e.attempts >= e.max_attempts
+           AND s.id = public.rules_retro_payload_sweep_id(e.payload)
+         ORDER BY s.mailbox_id NULLS FIRST, e.lease_expires_at, e.id
     LOOP
         IF v_row.attempts >= v_row.max_attempts THEN
             v_err := public.work_truncate_utf8(
@@ -695,7 +707,9 @@ BEGIN
             );
             DELETE FROM public.work_items WHERE id = v_row.id;
 
-            IF starts_with(v_row.kind, 'scheduled_action.') THEN
+            IF v_row.kind = 'rules.retro_chunk' THEN
+                PERFORM public.rules_retro_dead_letter(v_row.payload, v_err);
+            ELSIF starts_with(v_row.kind, 'scheduled_action.') THEN
                 BEGIN
                     v_action_id := (v_row.payload->>'scheduled_action_id')::UUID;
                 EXCEPTION WHEN OTHERS THEN
@@ -807,7 +821,8 @@ AS $$
 DECLARE
     v_dlq       public.work_dead_letters;
     v_action_id UUID;
-    v_sa_status TEXT;
+    v_action    public.scheduled_actions;
+    v_mailbox_id BIGINT;
     v_idem      TEXT;
     v_new_id    BIGINT;
     v_coalesced BOOLEAN;
@@ -842,7 +857,9 @@ BEGIN
                   HINT = '{"type":"dlq_replay_still_active"}';
     END IF;
 
-    IF starts_with(v_dlq.kind, 'scheduled_action.') THEN
+    IF v_dlq.kind = 'rules.retro_chunk' THEN
+        PERFORM public.rules_retro_reopen(v_dlq.payload);
+    ELSIF starts_with(v_dlq.kind, 'scheduled_action.') THEN
         BEGIN
             v_action_id := (v_dlq.payload->>'scheduled_action_id')::UUID;
         EXCEPTION WHEN OTHERS THEN
@@ -854,9 +871,22 @@ BEGIN
                       HINT = '{"type":"invalid_scheduled_action_payload"}';
         END IF;
 
-        SELECT status INTO v_sa_status
+        IF v_dlq.kind = 'scheduled_action.rules_retro' THEN
+            -- Match enqueue and chunk replay: lock the mailbox before either sweep store.
+            SELECT mailbox_id INTO v_mailbox_id
+              FROM public.scheduled_actions
+             WHERE id = v_action_id AND action_kind = 'rules_retro';
+            PERFORM 1 FROM public.mailboxes WHERE id = v_mailbox_id FOR UPDATE;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'work_queue_dlq_replay: scheduled_action % not found', v_action_id
+                    USING ERRCODE = 'BZ040', HINT = '{"type":"scheduled_action_not_found"}';
+            END IF;
+        END IF;
+
+        SELECT * INTO v_action
           FROM public.scheduled_actions
-         WHERE id = v_action_id
+         WHERE id = v_action_id AND 'scheduled_action.' || action_kind = v_dlq.kind
+           AND (v_mailbox_id IS NULL OR mailbox_id = v_mailbox_id)
          FOR UPDATE;
 
         IF NOT FOUND THEN
@@ -865,11 +895,34 @@ BEGIN
                       HINT = '{"type":"scheduled_action_not_found"}';
         END IF;
 
-        IF v_sa_status <> 'failed' THEN
+        IF v_action.status <> 'failed' THEN
             RAISE EXCEPTION 'work_queue_dlq_replay: refusing to replay scheduled_action % in status % (only failed actions may be replayed)',
-                v_action_id, v_sa_status
+                v_action_id, v_action.status
                 USING ERRCODE = 'BZ040',
                       HINT = '{"type":"scheduled_action_not_failed"}';
+        END IF;
+
+        IF v_dlq.kind = 'scheduled_action.rules_retro' THEN
+            IF v_action.dedup_key IS NULL THEN
+                RAISE EXCEPTION 'legacy rule sweep has no deduplication key'
+                    USING ERRCODE = 'BZ040', HINT = '{"type":"invalid_scheduled_action_payload"}';
+            END IF;
+            IF EXISTS (
+                SELECT 1 FROM public.rules_retro_sweeps
+                 WHERE mailbox_id = v_mailbox_id AND dedup_key = v_action.dedup_key
+                   AND status IN ('pending','processing')
+                UNION ALL
+                SELECT 1 FROM public.scheduled_actions
+                 WHERE mailbox_id = v_mailbox_id AND action_kind = 'rules_retro'
+                   AND dedup_key = v_action.dedup_key AND status IN ('pending','enqueued','processing')
+            ) THEN
+                RAISE EXCEPTION 'a replacement rule sweep is already active'
+                    USING ERRCODE = 'BZ040', HINT = '{"type":"rules_retro_replacement_active"}';
+            END IF;
+            IF public.rules_retro_active_count(v_mailbox_id) >= 3 THEN
+                RAISE EXCEPTION 'mailbox has three active rule sweeps'
+                    USING ERRCODE = 'BZ122', HINT = '{"type":"rules_retro_cap"}';
+            END IF;
         END IF;
     END IF;
 

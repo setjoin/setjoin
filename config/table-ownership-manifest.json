@@ -3258,6 +3258,13 @@
       "rls_scope_column": "mailbox_id",
       "read_contracts": []
     },
+    "rules_retro_sweeps": {
+      "owner": "rules",
+      "security_class": "mailbox_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "mailbox_id",
+      "read_contracts": []
+    },
     "rust_operation_receipts": {
       "owner": "foundation",
       "security_class": "system_only",

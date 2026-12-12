@@ -1,0 +1,264 @@
+BEGIN;
+SELECT plan(71);
+
+SELECT mk_account('retro-chunks') AS mb, mk_account('retro-bulk') AS bulk_mb,
+       mk_account('retro-cap') AS cap_mb \gset
+SELECT user_id AS actor FROM public.mailboxes WHERE id = :mb \gset
+SELECT user_id AS foreign_actor FROM public.mailboxes WHERE id = :bulk_mb \gset
+SELECT id AS inbox FROM public.tags WHERE mailbox_id = :mb AND name = 'Inbox' \gset
+SELECT id AS bulk_inbox FROM public.tags WHERE mailbox_id = :bulk_mb AND name = 'Inbox' \gset
+
+CREATE FUNCTION pg_temp.run_retro_chunk(p_limit INT) RETURNS TEXT LANGUAGE sql AS $$
+    SELECT public.rules_retro_execute_chunk(id, claim_generation, 'retro-pgtap', p_limit)->>'status'
+      FROM public.work_queue_claim('retro-pgtap', ARRAY['rules.retro_chunk'], 1, 60, NULL);
+$$;
+
+INSERT INTO public.rules (mailbox_id, name, enabled, conditions, actions)
+VALUES (:mb, 'flag past mail', true, '[]', '[{"type":"flag"}]') RETURNING id AS flag_rule \gset
+INSERT INTO public.rules (mailbox_id, name, enabled, conditions, actions)
+VALUES (:mb, 'mark past mail read', true, '[]', '[{"type":"mark_read"}]') RETURNING id AS read_rule \gset
+
+INSERT INTO public.messages (mailbox_id, folder_id, message_id, from_addr, thread_id, raw_ref, received_at)
+SELECT :mb, :inbox, '<retro-' || g || '@test>', 'sender@test', 'retro-' || g, 'raw/retro-' || g, now() - interval '1 day'
+  FROM generate_series(1, 6) AS g ORDER BY g;
+
+SELECT public.rules_apply_retroactive(:mb, :flag_rule, 'all') AS sweep \gset
+SELECT results_eq(
+    format('SELECT status, processed, total_estimate FROM public.rules_retro_sweeps WHERE id = %L', :'sweep'),
+    $$ VALUES ('pending'::text, 0::bigint, 6::bigint) $$, 'enqueue records a bounded estimate before any work');
+SELECT is(pg_temp.run_retro_chunk(2), 'processing', 'first chunk leaves the sweep processing');
+SELECT results_eq(
+    format('SELECT message_id FROM public.messages WHERE mailbox_id = %s AND is_flagged ORDER BY id DESC', :mb),
+    $$ VALUES ('<retro-6@test>'::text), ('<retro-5@test>'::text) $$, 'equal timestamps are scanned in descending id order');
+SELECT is((SELECT next_chunk_seq FROM public.rules_retro_sweeps WHERE id = :'sweep'), 1,
+    'one successor sequence is recorded');
+
+SELECT work_item_id FROM public.work_enqueue('rules.retro_chunk',
+    jsonb_build_object('sweep_id', :'sweep', 'chunk_seq', 0), p_priority => 1::smallint);
+SELECT is(pg_temp.run_retro_chunk(2), 'stale_noop', 'duplicate delivery with an old sequence is acknowledged');
+SELECT is((SELECT processed FROM public.rules_retro_sweeps WHERE id = :'sweep'), 2::bigint,
+    'duplicate delivery adds no progress');
+SELECT is((SELECT count(*) FROM public.messages WHERE mailbox_id = :mb AND is_flagged), 2::bigint,
+    'duplicate delivery has no further message effects');
+
+DELETE FROM public.messages WHERE mailbox_id = :mb AND message_id = '<retro-4@test>';
+INSERT INTO public.messages (mailbox_id, folder_id, message_id, from_addr, thread_id, raw_ref, received_at)
+VALUES (:mb, :inbox, '<backdated-behind@test>', 'sender@test', 'behind', 'raw/behind', now() - interval '2 days'),
+       (:mb, :inbox, '<backdated-ahead@test>', 'sender@test', 'ahead', 'raw/ahead', now() - interval '12 hours'),
+       (:mb, :inbox, '<beyond-upper@test>', 'sender@test', 'future', 'raw/future', now() + interval '1 second');
+SELECT is(pg_temp.run_retro_chunk(2), 'processing', 'second chunk continues from the saved cursor');
+SELECT is(pg_temp.run_retro_chunk(2), 'done', 'third chunk completes after deletion and backdated insertion');
+SELECT results_eq(
+    format('SELECT processed, total_estimate, truncated FROM public.rules_retro_sweeps WHERE id = %L', :'sweep'),
+    'VALUES (6::bigint, 6::bigint, false)', 'estimate stays fixed and deleted candidates are skipped');
+SELECT results_eq(
+    format('SELECT message_id FROM public.messages WHERE mailbox_id = %s AND NOT is_flagged ORDER BY message_id', :mb),
+    $$ VALUES ('<backdated-ahead@test>'::text), ('<beyond-upper@test>'::text) $$,
+    'arrivals ahead of the cursor or beyond the upper bound are left untouched');
+SELECT is((SELECT count(*) FROM public.work_items WHERE payload->>'sweep_id' = :'sweep'), 0::bigint,
+    'terminal sweep leaves no queued successor');
+
+SELECT public.rules_apply_retroactive(:mb, :read_rule, 'all') AS deleted_sweep \gset
+SELECT is(pg_temp.run_retro_chunk(2), 'processing', 'targeted sweep makes progress before deletion');
+DELETE FROM public.rules WHERE mailbox_id = :mb AND id = :read_rule;
+SELECT is(pg_temp.run_retro_chunk(2), 'rule_deleted', 'next chunk settles a deleted target');
+SELECT results_eq(
+    format('SELECT status, error_message, processed FROM public.rules_retro_sweeps WHERE id = %L', :'deleted_sweep'),
+    $$ VALUES ('failed'::text, 'rule_deleted'::text, 2::bigint) $$, 'failed sweep preserves committed progress');
+SELECT is((SELECT count(*) FROM public.messages WHERE mailbox_id = :mb AND is_read), 2::bigint,
+    'deleted target has no further message effects');
+INSERT INTO public.rules (mailbox_id, name, enabled, conditions, actions)
+VALUES (:mb, 'disabled', false, '[]', '[{"type":"mark_read"}]') RETURNING id AS disabled_rule \gset
+SELECT public.rules_apply_retroactive(:mb, :disabled_rule, 'all') AS disabled_sweep \gset
+SELECT is(pg_temp.run_retro_chunk(500), 'done', 'a disabled rule is scanned without firing');
+SELECT is((SELECT count(*) FROM public.messages WHERE mailbox_id = :mb AND is_read), 2::bigint,
+    'disabled target leaves unread messages untouched');
+
+INSERT INTO public.messages (mailbox_id, folder_id, message_id, from_addr, thread_id, raw_ref, received_at)
+SELECT :bulk_mb, :bulk_inbox, '<bulk-' || g || '@test>', 'sender@test', 'bulk-' || g, 'raw/bulk-' || g, now()
+  FROM generate_series(1, 5001) AS g;
+SELECT public.rules_apply_retroactive(:bulk_mb, NULL, 'all') AS bulk_sweep \gset
+SELECT is((SELECT total_estimate FROM public.rules_retro_sweeps WHERE id = :'bulk_sweep'), 5000::bigint,
+    'enqueue estimate is capped at 5000');
+SELECT is(pg_temp.run_retro_chunk(500), 'processing', 'bulk sweep leaves work after its first chunk');
+SELECT is((SELECT truncated FROM public.rules_retro_sweeps WHERE id = :'bulk_sweep'), false,
+    'truncated stays false until the final cap probe');
+DO $$ BEGIN
+    FOR i IN 1..8 LOOP
+        IF pg_temp.run_retro_chunk(500) IS DISTINCT FROM 'processing' THEN
+            RAISE EXCEPTION 'bulk chunk % did not advance', i + 1;
+        END IF;
+    END LOOP;
+END $$;
+SELECT is(pg_temp.run_retro_chunk(500), 'done', 'tenth bulk chunk finishes at the cap');
+SELECT results_eq(
+    format('SELECT processed, truncated, next_chunk_seq FROM public.rules_retro_sweeps WHERE id = %L', :'bulk_sweep'),
+    'VALUES (5000::bigint, true, 10)', '5001st message proves truncation across chunks');
+
+INSERT INTO public.rules (mailbox_id, name) VALUES (:cap_mb, 'cap-1') RETURNING id AS rule1 \gset
+INSERT INTO public.rules (mailbox_id, name) VALUES (:cap_mb, 'cap-2') RETURNING id AS rule2 \gset
+INSERT INTO public.rules (mailbox_id, name) VALUES (:cap_mb, 'cap-3') RETURNING id AS rule3 \gset
+SELECT public.rules_apply_retroactive(:cap_mb, :rule1, 'all') AS original \gset
+SELECT id AS old_item, claim_generation AS old_gen
+  FROM public.work_queue_claim('cap-worker', ARRAY['rules.retro_chunk'], 1, 60, NULL) \gset
+SELECT is(public.rules_retro_execute_chunk(:old_item, :old_gen + 1, 'cap-worker')->>'status',
+    'lease_lost', 'a wrong generation cannot run the chunk');
+SELECT dead_letter_id AS original_dlq
+  FROM public.work_queue_fail(:old_item, :old_gen, 'cap-worker', repeat('界', 300), NULL, true) \gset
+SELECT results_eq(
+    format('SELECT status, octet_length(error_message), completed_at IS NOT NULL FROM public.rules_retro_sweeps WHERE id = %L', :'original'),
+    $$ VALUES ('failed'::text, 510, true) $$, 'permanent failure settles the sweep and bounds UTF-8 error bytes');
+
+SELECT public.rules_apply_retroactive(:cap_mb, :rule2, 'all') AS cap2 \gset
+SELECT public.rules_apply_retroactive(:cap_mb, :rule3, 'all') AS cap3 \gset
+INSERT INTO public.scheduled_actions (mailbox_id, action_kind, fire_at, status, dedup_key)
+VALUES (:cap_mb, 'rules_retro', now() + interval '1 day', 'enqueued', 'rules_retro:' || :cap_mb || ':all')
+RETURNING id AS legacy \gset
+SELECT is(public.rules_apply_retroactive(:cap_mb, :rule2, '1y'), :'cap2'::uuid,
+    'duplicate new sweep returns its existing handle at cap');
+SELECT is(public.rules_apply_retroactive(:cap_mb, NULL, 'all'), :'legacy'::uuid,
+    'duplicate legacy sweep returns its existing handle at cap');
+SELECT throws_ok(format('SELECT public.rules_apply_retroactive(%s, %s, %L)', :cap_mb, :rule1, 'all'),
+    'BZ122', NULL, 'fourth distinct sweep is denied across both stores');
+SELECT throws_ok(format('SELECT public.work_queue_dlq_replay(%s)', :original_dlq),
+    'BZ122', NULL, 'DLQ replay cannot reopen a sweep at cap');
+UPDATE public.scheduled_actions SET dedup_key = 'rules_retro:' || :cap_mb || ':' || :rule1
+WHERE id = :'legacy';
+SELECT throws_ok(format('SELECT public.work_queue_dlq_replay(%s)', :original_dlq),
+    'BZ040', 'a replacement rule sweep is already active', 'DLQ replay rejects a replacement legacy sweep');
+UPDATE public.scheduled_actions SET status = 'done', dedup_key = NULL WHERE id = :'legacy';
+INSERT INTO public.scheduled_actions (mailbox_id, action_kind, fire_at, status, dedup_key)
+VALUES (:cap_mb, 'rules_retro', now(), 'failed', 'rules_retro:' || :cap_mb || ':all')
+RETURNING id AS failed_legacy \gset
+INSERT INTO public.work_dead_letters (work_item_id, kind, payload, attempts, max_attempts, last_error, enqueued_at)
+VALUES (0, 'scheduled_action.rules_retro', jsonb_build_object('scheduled_action_id', :'failed_legacy'), 1, 1, 'failed', now())
+RETURNING id AS legacy_dlq \gset
+
+SELECT public.rules_apply_retroactive(:cap_mb, :rule1, '90d') AS replacement \gset
+SELECT throws_ok(format('SELECT public.work_queue_dlq_replay(%s)', :original_dlq),
+    'BZ040', 'a replacement rule sweep is already active', 'DLQ replay rejects a replacement sweep');
+SELECT throws_ok(format('SELECT public.work_queue_dlq_replay(%s)', :legacy_dlq),
+    'BZ122', 'mailbox has three active rule sweeps', 'legacy DLQ replay cannot open a fourth sweep');
+SELECT is(pg_temp.run_retro_chunk(2), 'done', 'finishing a second sweep releases its slot');
+UPDATE public.scheduled_actions SET dedup_key = 'rules_retro:' || :cap_mb || ':' || :rule1
+WHERE id = :'failed_legacy';
+SELECT throws_ok(format('SELECT public.work_queue_dlq_replay(%s)', :legacy_dlq),
+    'BZ040', 'a replacement rule sweep is already active',
+    'legacy DLQ replay rejects a current-store replacement even with a free slot');
+SELECT is((SELECT status FROM public.scheduled_actions WHERE id = :'failed_legacy'), 'failed',
+    'denied legacy replay leaves the action failed');
+SELECT ok((SELECT replayed_at IS NULL AND replayed_work_item_id IS NULL
+    FROM public.work_dead_letters WHERE id = :legacy_dlq), 'denied replay leaves the dead letter unchanged');
+SELECT is((SELECT count(*) FROM public.work_items WHERE payload->>'scheduled_action_id' = :'failed_legacy'),
+    0::bigint, 'denied replay enqueues no work');
+SELECT throws_ok(format('SELECT public.work_queue_dlq_replay(%s)', :original_dlq),
+    'BZ040', 'a replacement rule sweep is already active', 'DLQ replay rejects replacement even with a free slot');
+SELECT is(pg_temp.run_retro_chunk(2), 'done', 'third sweep finishes');
+SELECT is(pg_temp.run_retro_chunk(2), 'done', 'replacement finishes');
+SELECT work_item_id AS replay_item FROM public.work_queue_dlq_replay(:original_dlq) \gset
+SELECT results_eq(
+    format('SELECT status, error_message, completed_at FROM public.rules_retro_sweeps WHERE id = %L', :'original'),
+    $$ VALUES ('processing'::text, NULL::text, NULL::timestamptz) $$, 'DLQ replay reopens the failed sequence when a slot is free');
+UPDATE public.work_items SET max_attempts = 1 WHERE id = :replay_item;
+SELECT id AS expiring, claim_generation AS expires_gen
+  FROM public.work_queue_claim('expires', ARRAY['rules.retro_chunk'], 1, 60, NULL) \gset
+UPDATE public.work_items SET lease_expires_at = now() WHERE id = :expiring;
+SELECT is((SELECT dead_lettered FROM public.work_queue_reclaim_expired(1)), 1, 'final lease expiry dead-letters the chunk');
+SELECT is(public.rules_retro_execute_chunk(:expiring, :expires_gen, 'expires')->>'status',
+    'lease_lost', 'the expired worker cannot apply that chunk after reclaim');
+SELECT is((SELECT status FROM public.rules_retro_sweeps WHERE id = :'original'), 'failed',
+    'final lease expiry releases the active sweep slot');
+
+SELECT public.rules_apply_retroactive(:cap_mb, :rule2, 'all') AS retry_sweep \gset
+UPDATE public.work_items SET max_attempts = 2 WHERE payload->>'sweep_id' = :'retry_sweep';
+SELECT id AS retry_item, claim_generation AS retry_gen
+  FROM public.work_queue_claim('retry-one', ARRAY['rules.retro_chunk'], 1, 60, NULL) \gset
+SELECT is((SELECT outcome FROM public.work_queue_fail(:retry_item, :retry_gen, 'retry-one', 'retry', 0, false)),
+    'retried', 'transient failure before the final attempt retries');
+SELECT is((SELECT status FROM public.rules_retro_sweeps WHERE id = :'retry_sweep'), 'pending',
+    'retry keeps the sweep active');
+SELECT id AS retry_item2, claim_generation AS retry_gen2
+  FROM public.work_queue_claim('retry-two', ARRAY['rules.retro_chunk'], 1, 60, NULL) \gset
+SELECT is((SELECT outcome FROM public.work_queue_fail(:retry_item2, :retry_gen2, 'retry-two', 'exhausted', 0, false)),
+    'dead_lettered', 'final transient failure dead-letters the chunk');
+SELECT is((SELECT error_message FROM public.rules_retro_sweeps WHERE id = :'retry_sweep'), 'exhausted',
+    'final transient failure settles the matching sweep');
+
+SELECT ok(relrowsecurity AND relforcerowsecurity, 'sweep progress has enabled and forced RLS')
+  FROM pg_class WHERE oid = 'public.rules_retro_sweeps'::regclass;
+CREATE TEMP TABLE jmap_entity_state (LIKE public.jmap_entity_state INCLUDING ALL);
+GRANT ALL ON TABLE pg_temp.jmap_entity_state TO setjoin_worker;
+SELECT COALESCE((SELECT seq FROM public.jmap_entity_state WHERE mailbox_id = :mb AND datatype = 'Rule'), 0) AS old_state \gset
+SELECT count(*) AS old_bells FROM public.notify_intents
+ WHERE channel = 'sync' AND payload = 'mailbox:' || :mb || ':0:Rule' \gset
+INSERT INTO public.scheduled_actions (mailbox_id, action_kind, fire_at)
+VALUES (:mb, 'rules_retro', now() + interval '1 day') RETURNING id AS own_legacy \gset
+INSERT INTO public.scheduled_actions (mailbox_id, action_kind, fire_at)
+VALUES (:mb, 'send', now() + interval '1 day') RETURNING id AS own_send \gset
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :'actor', true), set_config('app.current_mailbox_id', :'mb', true);
+SELECT is((SELECT count(*) FROM public.rules_retro_sweeps WHERE id = :'sweep'), 1::bigint,
+    'setjoin_app sees its own sweep');
+SELECT is((SELECT count(*) FROM public.rules_retro_sweeps WHERE id = :'bulk_sweep'), 0::bigint,
+    'setjoin_app cannot see a foreign rules_retro_sweeps row');
+SELECT throws_ok(format(
+    'INSERT INTO public.rules_retro_sweeps (mailbox_id, apply_all, window_name, status, dedup_key)
+     VALUES (%s, true, %L, %L, %L)', :mb, 'all', 'done', 'forged'),
+    '42501', NULL, 'setjoin_app cannot insert sweep rows in its own mailbox');
+SELECT throws_ok(format('UPDATE public.rules_retro_sweeps SET processed = 9 WHERE id = %L', :'sweep'),
+    '42501', NULL, 'setjoin_app cannot forge sweep progress');
+SELECT throws_ok(format('DELETE FROM public.rules_retro_sweeps WHERE id = %L', :'sweep'),
+    '42501', NULL, 'setjoin_app cannot delete own sweep rows');
+SELECT is((SELECT count(*) FROM public.scheduled_actions WHERE id = :'own_legacy'), 1::bigint,
+    'setjoin_app can still poll its legacy sweep');
+SELECT throws_ok(format('INSERT INTO public.scheduled_actions (mailbox_id, action_kind, fire_at)
+    VALUES (%s, %L, now())', :mb, 'rules_retro'), '42501', NULL, 'setjoin_app cannot insert a legacy sweep');
+SELECT throws_ok(format('UPDATE public.scheduled_actions SET action_kind = %L WHERE id = %L',
+    'rules_retro', :'own_send'), '42501', NULL, 'setjoin_app cannot turn a send into a legacy sweep');
+SELECT is_empty(format('WITH changed AS (UPDATE public.scheduled_actions SET payload = %L WHERE id = %L RETURNING id)
+    SELECT id FROM changed', '{"processed":9}', :'own_legacy'), 'setjoin_app cannot update an existing legacy sweep');
+SELECT is_empty(format('WITH changed AS (DELETE FROM public.scheduled_actions WHERE id = %L RETURNING id)
+    SELECT id FROM changed', :'own_legacy'),
+    'setjoin_app cannot delete an existing legacy sweep');
+SELECT throws_ok(format('SELECT public.rules_apply_retroactive(%s)', :bulk_mb), 'BZ003', NULL,
+    'enqueue refuses a mailbox outside the mailbox GUC');
+SELECT set_config('app.current_user_id', :'foreign_actor', true);
+SELECT throws_ok(format('SELECT public.rules_apply_retroactive(%s)', :mb), 'BZ003', NULL,
+    'enqueue refuses a mismatched owner with a matching mailbox GUC');
+SELECT set_config('app.current_user_id', '', true);
+SELECT throws_ok(format('SELECT public.rules_apply_retroactive(%s)', :mb), 'BZ003', NULL,
+    'enqueue requires an authenticated actor GUC');
+SELECT set_config('app.current_user_id', :'actor', true);
+SELECT set_config('app.current_mailbox_id', '', true);
+SELECT throws_ok(format('SELECT public.rules_apply_retroactive(%s)', :mb), 'BZ003', NULL,
+    'enqueue requires a mailbox GUC even for the owner');
+SELECT set_config('app.current_mailbox_id', :'mb', true);
+SELECT public.rules_apply_retroactive(:mb, :flag_rule, 'all') AS app_sweep \gset
+SELECT throws_ok($$ SELECT public.rules_retro_execute_chunk(0, 0, 'app') $$,
+    '42501', NULL, 'setjoin_app lacks execute privilege on chunk executor');
+RESET ROLE;
+
+SELECT is((SELECT seq FROM public.jmap_entity_state WHERE mailbox_id = :mb AND datatype = 'Rule'),
+    :old_state + 1::bigint, 'app enqueue increments the real Rule state despite temp-table shadowing');
+SELECT is((SELECT count(*) FROM public.notify_intents WHERE channel = 'sync' AND payload = 'mailbox:' || :mb || ':0:Rule'),
+    :old_bells + 1::bigint, 'app enqueue records one owner-only Rule wakeup');
+SELECT is_empty('SELECT * FROM pg_temp.jmap_entity_state', 'the shadow state table receives no writes');
+SELECT is((SELECT count(*) FROM public.mailbox_audit_log
+    WHERE mailbox_id = :mb AND actor_user_id = :actor AND action = 'rule.retro_apply'
+      AND details->>'sweep_id' = :'app_sweep'), 1::bigint, 'app enqueue records the authenticated actor once');
+SELECT is((SELECT count(*) FROM public.work_items WHERE payload->>'sweep_id' = :'app_sweep'
+    AND kind = 'rules.retro_chunk'), 1::bigint, 'app enqueue commits the initial work item');
+SELECT throws_ok($$ SELECT public.rules_retro_execute_chunk(0, 0, 'worker', 501) $$,
+    'BZ120', NULL, 'chunk size outside the supported range is rejected');
+
+-- Even if an operator grants EXECUTE accidentally, the reducer's own role
+-- check rejects the request before touching the queue or mailbox.
+GRANT EXECUTE ON FUNCTION public.rules_retro_execute_chunk(bigint,bigint,text,integer) TO setjoin_app;
+GRANT EXECUTE ON FUNCTION public.work_queue_require_worker() TO setjoin_app;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok($$ SELECT public.rules_retro_execute_chunk(0, 0, 'app') $$,
+    'BZ003', NULL, 'non-worker fails the chunk executor worker check');
+RESET ROLE;
+
+SELECT * FROM finish();
+ROLLBACK;

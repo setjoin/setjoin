@@ -3,7 +3,7 @@
 --   2. rule_dry_run read-only condition evaluation (matching, non-matching, transport, missing)
 --   3. rule_config_update & rule_config_delete on NULL-mailbox transport rules (org-wide admin vs domain-scoped vs non-admin)
 BEGIN;
-SELECT plan(16);
+SELECT plan(28);
 
 SELECT mk_account('rules267-admin') AS mb_admin \gset
 SELECT mk_account('rules267-scoped') AS mb_scoped \gset
@@ -60,6 +60,41 @@ SELECT is(rule_config_update(:u_scoped, :tr_id, NULL, 'Scoped hijack', true, 2, 
 SELECT is(rule_config_update(:u_admin, :tr_id, NULL, 'Transport 267 Updated', true, 5, 'server', true, NULL, NULL, false),
   true, 'org-wide mail.pipeline admin can update NULL-mailbox transport rule');
 SELECT is((SELECT name FROM rules WHERE id = :tr_id), 'Transport 267 Updated', 'transport rule name updated');
+
+-- #833: A domain-null assignment can still be limited to an OU or scope set.
+SELECT mk_account('rules-ou-admin') AS ou_mb, mk_account('rules-set-admin') AS set_mb \gset
+INSERT INTO departments(name, path, ldap_ou)
+VALUES ('rules-ou-scope', '/rules-ou-scope', 'ou=rules-ou-scope') RETURNING id AS ou_id \gset
+INSERT INTO admin_scope_sets(name) VALUES ('rules-set-scope') RETURNING id AS set_id \gset
+CREATE TEMP TABLE scoped_rules_admins AS
+SELECT id AS mailbox_id, user_id, CASE WHEN id = :ou_mb THEN 'ou' ELSE 'set' END AS scope_type,
+       CASE WHEN id = :ou_mb THEN :ou_id ELSE :set_id END AS scope_id
+FROM public.mailboxes WHERE id IN (:ou_mb, :set_mb);
+INSERT INTO public.admin_role_assignments(user_id, role_group_id, granted_by, eligible, scope_type, scope_id)
+SELECT user_id, :rg_org, :u_admin, false, scope_type, scope_id FROM scoped_rules_admins;
+INSERT INTO public.rules(mailbox_id, name) SELECT mailbox_id, scope_type FROM scoped_rules_admins;
+
+SELECT throws_ok(format(
+    $$SELECT public.rule_config_create(%s,NULL,'Scoped transport',true,0,'server',true,'[]','[]',false)$$, user_id),
+    '42501', 'global mail.pipeline permission required', scope_type || ' cannot create a transport rule')
+FROM scoped_rules_admins;
+SELECT throws_ok(format(
+    $$SELECT public.rule_config_update(%s,%s,0,NULL,NULL,NULL,NULL,true,NULL,NULL,NULL)$$, a.user_id, r.id),
+    '42501', 'global mail.pipeline permission required', a.scope_type || ' cannot convert a personal rule to transport')
+FROM scoped_rules_admins a JOIN public.rules r ON r.mailbox_id = a.mailbox_id;
+SELECT is(public.rule_config_update(user_id, :tr_id, NULL, 'Scoped edit', NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+    false, scope_type || ' cannot edit a transport rule')
+FROM scoped_rules_admins;
+SELECT is(public.rule_config_delete(user_id, :tr_id), false, scope_type || ' cannot delete a transport rule')
+FROM scoped_rules_admins;
+SELECT throws_ok(format(
+    $$SELECT public.rule_template_create(%s,'Scoped template',NULL,'general','[]','[]','[]',true,0)$$, user_id),
+    '42501', 'global mail.pipeline permission required', scope_type || ' cannot create a global template')
+FROM scoped_rules_admins;
+SELECT throws_ok(format(
+    $$SELECT public.rule_config_template_create(%s,%s,'Scoped instantiation','[]','[]')$$, user_id, mailbox_id),
+    '42501', 'global mail.pipeline permission required', scope_type || ' cannot instantiate a template through the admin route')
+FROM scoped_rules_admins;
 
 -- 3. rule_dry_run evaluation
 SELECT id AS inbox_tag FROM tags WHERE mailbox_id = :mb_user AND name = 'Inbox' \gset

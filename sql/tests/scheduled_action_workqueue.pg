@@ -3,7 +3,7 @@
 -- cancel-before-fire_at, rules_apply_retroactive idempotency while 'enqueued',
 -- DLQ replay when scheduled_actions.attempts >= 5, and 'done' replay refusal.
 BEGIN;
-SELECT plan(25);
+SELECT plan(27);
 
 INSERT INTO domains (name, is_local) VALUES ('sawq.test', TRUE) ON CONFLICT (name) DO NOTHING;
 INSERT INTO users (id, username, domain_id, email, display_name, password_hash, must_change_password)
@@ -23,8 +23,10 @@ RESET ROLE;
 SELECT is(cancel_scheduled_action(98548, 'snooze', '{"tag":"future"}'::jsonb), 1,
   'cancel_scheduled_action cancels future pending action before promotion');
 
--- 2. rules_apply_retroactive called twice while 'enqueued' -> ZERO 23505 crash.
-SELECT rules_apply_retroactive(98548, NULL, '90d') AS sa_retro1 \gset
+-- 2. An outstanding pre-upgrade sweep is promoted and still deduplicates new requests.
+INSERT INTO public.scheduled_actions (mailbox_id, action_kind, fire_at, payload, dedup_key)
+VALUES (98548, 'rules_retro', now(), '{"window":"90d"}', 'rules_retro:98548:all')
+RETURNING id AS sa_retro1 \gset
 SET LOCAL ROLE setjoin_worker;
 SELECT cmp_ok(public.promote_due_scheduled_actions(50), '>=', 1, 'due rules_retro action promoted to enqueued');
 RESET ROLE;
@@ -34,6 +36,15 @@ SELECT is((SELECT normalized FROM queue_status_normalized WHERE queue = 'schedul
   'active', 'queue_status_normalized maps enqueued -> active');
 SELECT is(rules_apply_retroactive(98548, NULL, '90d'), :'sa_retro1'::uuid,
   'rules_apply_retroactive called while enqueued returns existing id with zero 23505');
+SET LOCAL ROLE setjoin_worker;
+SELECT id AS retro_work, claim_generation AS retro_gen
+  FROM public.work_queue_claim('legacy-retro', ARRAY['scheduled_action.rules_retro'], 1, 60, NULL) \gset
+SELECT is((SELECT outcome FROM public.execute_scheduled_action_work(:'sa_retro1', 'legacy-retro', 1, 5, FALSE)),
+  'complete', 'worker drains the enqueued legacy sweep after V321');
+SELECT public.work_queue_complete(:retro_work, :retro_gen, 'legacy-retro');
+SELECT is((SELECT status FROM public.scheduled_actions WHERE id = :'sa_retro1'), 'done',
+  'legacy sweep handle remains readable after completion');
+RESET ROLE;
 
 -- 3. execute_scheduled_action_work refuses 'pending' actions (must be promoted first).
 SELECT enqueue_scheduled_action('snooze', now() + interval '5 minutes', '{"_test_outcome":"ok"}'::jsonb, 98548) AS sa_pend \gset

@@ -4628,11 +4628,11 @@ const en: Record<string, string> = {
   "rules.applyWindow.all": "All mail",
   "rules.applyRun": "Apply now",
   "rules.applyRunning": "Applying…",
+  "rules.applyProgress": "Processed {count} / {total} messages",
   "rules.applyQueued": "Queued — applying this rule to existing mail…",
   "rules.applyDone": "Applied to {count} message(s).",
-  "rules.applyTruncated": " Reached the limit; run again to continue.",
-  "rules.applyStillRunning":
-    "Still running in the background — check back shortly.",
+  "rules.applyTruncated": " Reached the 5,000-message limit.",
+  "rules.applyStillRunning": "The sweep is still running.",
   "rules.applyFailed": "Could not apply the rule to existing mail.",
 
   // ── Sharing & delegation (spec 2026-06-27 §6/§7) ──

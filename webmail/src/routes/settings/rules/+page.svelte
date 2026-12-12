@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
 	import { t } from '$lib/i18n';
@@ -9,7 +9,7 @@
 	import {
 		listRules, createRule, updateRule, deleteRule,
 		applyRuleRetro, getApplyStatus,
-		type UserRule, type RuleInput, type RunOn, type RetroWindow
+		type UserRule, type RuleInput, type RuleConditionNode, type RunOn, type RetroWindow
 	} from '$lib/api/rules';
 	import {
 		Card, Button, IconButton, Input, Select, Switch, Checkbox,
@@ -126,12 +126,22 @@
 		error = '';
 	}
 
-	// Only offer this flat organizer when saving can reproduce the stored program.
+	// Only offer this flat editor when its inputs can reproduce the stored program.
+	function flatConditions(r: UserRule): CondRow[] | null {
+		if (!Array.isArray(r.conditions)) return null;
+		const rows: CondRow[] = [];
+		for (const c of r.conditions) {
+			if (!c || typeof c !== 'object' || !('field' in c) || !(FIELDS as readonly string[]).includes(c.field)
+				|| !(OPS as readonly string[]).includes(c.op)
+				|| !Object.keys(c).every(k => ['field', 'op', 'value'].includes(k))
+				|| (c.op === 'is_true' ? c.value !== undefined : typeof c.value !== 'string')) return null;
+			rows.push({ field: c.field, op: c.op, value: String(c.value ?? '') });
+		}
+		return rows;
+	}
+
 	function canEdit(r: UserRule): boolean {
-		return Array.isArray(r.conditions) && r.conditions.every(c =>
-			c && (FIELDS as readonly string[]).includes(c.field) && (OPS as readonly string[]).includes(c.op)
-			&& typeof c.value === 'string' && Object.keys(c).every(k => ['field', 'op', 'value'].includes(k))
-		) && Array.isArray(r.actions) && r.actions.every(a => {
+		return flatConditions(r) !== null && Array.isArray(r.actions) && r.actions.every(a => {
 			if (!a || !(ACTIONS as readonly string[]).includes(a.type)) return false;
 			const k = paramKeyFor(a.type);
 			if (!k) return Object.keys(a).every(key => key === 'type');
@@ -140,37 +150,34 @@
 		});
 	}
 
-	// Personal create decodes object entries with a case-insensitive "type" key.
-	// Nested condition objects pass through unchanged, even when the editor cannot edit them.
-	function personalEntryAllowed(entry: unknown, action: boolean): boolean {
-		if (entry === null) return true;
-		if (typeof entry !== 'object' || Array.isArray(entry)) return false;
-		let kind = '';
-		for (const [key, value] of Object.entries(entry)) {
-			if (key.toLowerCase() !== 'type' || value === null) continue;
-			if (typeof value !== 'string') return false;
-			kind = value;
-		}
-		return !action || !['forward_to', 'redirect', 'bcc', 'add_header', 'append_footer'].includes(kind);
-	}
-
 	function canAuthorActions(r: UserRule): boolean {
-		return Array.isArray(r.actions) && r.actions.every(a => personalEntryAllowed(a, true));
+		return Array.isArray(r.actions) && r.actions.every(a => a && typeof a.type === 'string'
+			&& !['forward_to', 'redirect', 'bcc', 'add_header', 'append_footer'].includes(a.type));
 	}
 
-	function canRestore(r: UserRule): boolean {
+	function programEntries(node: RuleConditionNode, depth = 1): number {
+		if (!node || typeof node !== 'object') return Infinity;
+		if ('conditions' in node) {
+			if (depth > 8 || !Array.isArray(node.conditions)) return Infinity;
+			return 1 + node.conditions.reduce((sum, child) => sum + programEntries(child, depth + 1), 0);
+		}
+		return typeof node.field === 'string' && typeof node.op === 'string' ? 1 : Infinity;
+	}
+
+	function restoreInput(r: UserRule): RuleInput | null {
+		const { name, enabled, priority, runOn, stopProcessing, conditions, actions } = r;
+		if (!conditions || !actions || !canAuthorActions(r) || !name.trim()) return null;
 		const bytes = (text: string) => new TextEncoder().encode(text).length;
-		return r.name.length > 0 && bytes(r.name) <= 200
-			&& ['server', 'client', 'both'].includes(r.runOn)
-			&& canAuthorActions(r)
-			&& Array.isArray(r.conditions) && r.conditions.every(c => personalEntryAllowed(c, false))
-			&& [r.conditions, r.actions].every(program =>
-				program.length <= 20 && bytes(JSON.stringify(program)) <= 16 * 1024
-			);
+		const nodes = Array.isArray(conditions) ? conditions : [conditions];
+		if (bytes(name) > 200 || actions.length > 20
+			|| nodes.reduce((sum, node) => sum + programEntries(node), 0) > 20
+			|| [conditions, actions].some(program => bytes(JSON.stringify(program)) > 16 * 1024)) return null;
+		return $state.snapshot({ name, enabled, priority, runOn, stopProcessing, conditions, actions });
 	}
 
 	function startEdit(r: UserRule) {
-		if (!canEdit(r)) return;
+		const conditions = flatConditions(r);
+		if (!conditions || !canEdit(r)) return;
 		const next: FormModel = {
 			id: r.id,
 			name: r.name,
@@ -178,9 +185,7 @@
 			priority: String(r.priority),
 			runOn: r.runOn,
 			stopProcessing: r.stopProcessing,
-			conditions: (Array.isArray(r.conditions) ? r.conditions : [])
-				.filter((c) => c && typeof c.field === 'string')
-				.map((c) => ({ field: c.field, op: c.op, value: c.value ?? '' })),
+			conditions,
 			actions: (Array.isArray(r.actions) ? r.actions : []).map((a) => {
 				const k = paramKeyFor(a.type);
 				return { type: a.type, param: k ? (a.params?.[k] ?? '') : '' };
@@ -217,7 +222,9 @@
 			priority: parseInt(f.priority, 10) || 0,
 			runOn: f.runOn as RunOn,
 			// Flat AND list of simple conditions (rule_engine handles this as implicit AND).
-			conditions: f.conditions.map((c) => ({ field: c.field, op: c.op, value: c.value })),
+			conditions: f.conditions.map(({ field, op, value }) =>
+				op === 'is_true' ? { field, op } : { field, op, value }
+			),
 			actions: f.actions.map((a) => {
 				const k = paramKeyFor(a.type);
 				return k ? { type: a.type, params: { [k]: a.param } } : { type: a.type };
@@ -253,14 +260,7 @@
 
 	async function toggle(r: UserRule) {
 		try {
-			await updateRule(r.id, {
-				name: r.name,
-				enabled: !r.enabled,
-				priority: r.priority,
-				runOn: r.runOn,
-				...(canEdit(r) ? { conditions: r.conditions, actions: r.actions } : {}),
-				stopProcessing: r.stopProcessing
-			});
+			await updateRule(r.id, { enabled: !r.enabled });
 			await load();
 		} catch (e) {
 			error = parseError(e).message;
@@ -268,19 +268,11 @@
 	}
 
 	async function remove(r: UserRule) {
-		const snapshot: RuleInput = {
-			name: r.name,
-			enabled: r.enabled,
-			priority: r.priority,
-			runOn: r.runOn,
-			conditions: JSON.parse(JSON.stringify(r.conditions)),
-			actions: JSON.parse(JSON.stringify(r.actions)),
-			stopProcessing: r.stopProcessing,
-		};
+		const snapshot = restoreInput(r);
 		try {
 			await deleteRule(r.id);
 			await load();
-			if (!canRestore(r)) {
+			if (!snapshot) {
 				showToast(t('rules.deleted'));
 				return;
 			}
@@ -307,6 +299,8 @@
 	let applyWindow = $state<RetroWindow>('90d');
 	let applyBusy = $state(false);
 	let applyMsg = $state('');
+	let applyRequest: AbortController | undefined;
+	onDestroy(() => applyRequest?.abort());
 
 	function openApply(r: UserRule) {
 		applyRuleId = applyRuleId === r.id ? null : r.id;
@@ -315,16 +309,18 @@
 	}
 
 	async function runApply(r: UserRule) {
+		if (applyBusy) return;
+		applyRequest = new AbortController();
+		const { signal } = applyRequest;
 		applyBusy = true;
 		applyMsg = t('rules.applyQueued');
 		try {
-			const { actionId } = await applyRuleRetro(r.id, applyWindow);
-			// The dispatcher runs on a ~1-min cron tick; poll a bounded window.
-			for (let i = 0; i < 48; i++) {
-				await new Promise((res) => setTimeout(res, 2500));
-				const st = await getApplyStatus(actionId);
+			const { actionId } = await applyRuleRetro(r.id, applyWindow, signal);
+			while (!signal.aborted) {
+				const st = await getApplyStatus(actionId, signal);
+				if (signal.aborted) return;
+				const count = String(st.processed ?? 0);
 				if (st.status === 'done') {
-					const count = String(st.processed ?? 0);
 					applyMsg = t('rules.applyDone', { count }) + (st.truncated ? t('rules.applyTruncated') : '');
 					showToast(applyMsg);
 					return;
@@ -333,25 +329,48 @@
 					applyMsg = t('rules.applyFailed');
 					return;
 				}
+				applyMsg = st.totalEstimate === undefined
+					? t('rules.applyStillRunning')
+					: t('rules.applyProgress', { count, total: String(st.totalEstimate) });
+				await new Promise<void>((resolve) => {
+					const timer = setTimeout(() => {
+						signal.removeEventListener('abort', stop);
+						resolve();
+					}, 2500);
+					function stop() {
+						clearTimeout(timer);
+						resolve();
+					}
+					signal.addEventListener('abort', stop, { once: true });
+				});
 			}
-			applyMsg = t('rules.applyStillRunning'); // still pending after the poll window
 		} catch (e) {
-			applyMsg = parseError(e).message;
+			if (!signal.aborted) applyMsg = parseError(e).message;
 		} finally {
+			applyRequest = undefined;
 			applyBusy = false;
 		}
 	}
 
-	// Human-readable summary (rendered as TEXT — never {@html}).
+	// Human-readable summary (rendered as text).
+	function summarizeCondition(node: RuleConditionNode): string {
+		if (!node || typeof node !== 'object') return '';
+		if ('conditions' in node && Array.isArray(node.conditions)) {
+			const children = node.conditions.map(summarizeCondition);
+			const operator = (node.operator ?? 'AND').toUpperCase();
+			if (children.length === 0) return JSON.stringify(node);
+			if (operator === 'NOT') return children.map(child => 'NOT (' + child + ')').join(' ' + t('rules.and') + ' ');
+			return '(' + children.join(operator === 'OR' ? ' OR ' : ' ' + t('rules.and') + ' ') + ')';
+		}
+		if (!('field' in node)) return '';
+		const field = t('rules.field.' + node.field);
+		const op = t('rules.op.' + node.op);
+		return node.op === 'is_true' ? field + ' ' + op : field + ' ' + op + ' ' + String(node.value);
+	}
+
 	function summarize(r: UserRule): string {
-		const conds = (Array.isArray(r.conditions) ? r.conditions : [])
-			.filter((c) => c && typeof c.field === 'string')
-			.map((c) => {
-				const f = t(`rules.field.${c.field}`);
-				const op = t(`rules.op.${c.op}`);
-				return c.op === 'is_true' ? `${f} ${op}` : `${f} ${op} ${c.value}`;
-			})
-			.join(` ${t('rules.and')} `);
+		const nodes = Array.isArray(r.conditions) ? r.conditions : r.conditions ? [r.conditions] : [];
+		const conds = nodes.map(summarizeCondition).filter(Boolean).join(' ' + t('rules.and') + ' ');
 		const acts = (Array.isArray(r.actions) ? r.actions : [])
 			.map((a) => {
 				if (!a) return '';
@@ -459,7 +478,7 @@
 							<span class="sj-rules-item__name">{r.name}</span>
 							<span class="sj-rules-item__summary">{summarize(r)}</span>
 						</div>
-						<IconButton label={t('rules.applyExisting')} variant="ghost" size="sm" onclick={() => openApply(r)}>
+						<IconButton label={t('rules.applyExisting')} variant="ghost" size="sm" onclick={() => openApply(r)} disabled={applyBusy}>
 							<Icon name="RefreshCw" size={14} strokeWidth={1.75} />
 						</IconButton>
 						{#if canEdit(r)}

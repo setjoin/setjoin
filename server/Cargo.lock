@@ -6321,7 +6321,7 @@ dependencies = [
  "setjoin-authz",
  "setjoin-contracts",
  "setjoin-db",
- "setjoin-http-wire",
+ "setjoin-edge-contract",
  "setjoin-pg",
  "setjoin-sql-catalog",
  "sha2 0.10.9",

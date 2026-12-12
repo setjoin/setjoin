@@ -214,9 +214,12 @@ BEGIN
 
     -- Breakout: an explicit To/Cc recipient overrides the mute (the reply is
     -- directed at this user, so it should reach the Inbox).
-    IF v_is_muted AND (
-         p_to_addrs @> jsonb_build_array(jsonb_build_object('email', lower(p_rcpt_addr)))
-      OR p_cc_addrs @> jsonb_build_array(jsonb_build_object('email', lower(p_rcpt_addr)))
+    IF v_is_muted AND EXISTS (
+      SELECT 1 FROM jsonb_array_elements(COALESCE(p_to_addrs, '[]'::jsonb)) AS elem
+      WHERE lower(btrim(elem->>'email')) = lower(btrim(p_rcpt_addr))
+      UNION ALL
+      SELECT 1 FROM jsonb_array_elements(COALESCE(p_cc_addrs, '[]'::jsonb)) AS elem
+      WHERE lower(btrim(elem->>'email')) = lower(btrim(p_rcpt_addr))
     ) THEN
       v_is_muted := FALSE;
     END IF;

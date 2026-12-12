@@ -28,7 +28,9 @@ BEGIN
         RAISE EXCEPTION 'rule name required'
             USING ERRCODE='BZ162', HINT='{"type":"invalidArguments","detail":"name required"}';
     END IF;
-    IF p_mailbox_id IS NULL AND NOT COALESCE(p_is_transport, FALSE) THEN
+    IF COALESCE(p_is_transport, FALSE) THEN
+        PERFORM public.rule_template_require_pipeline(p_actor);
+    ELSIF p_mailbox_id IS NULL THEN
         RAISE EXCEPTION 'mailbox_id required for non-transport rules'
             USING ERRCODE='BZ162', HINT='{"type":"invalidArguments"}';
     END IF;
@@ -38,6 +40,9 @@ BEGIN
         RAISE EXCEPTION 'mailbox not found'
             USING ERRCODE='BZ162', HINT='{"type":"invalidArguments","detail":"mailbox not found"}';
     END IF;
+
+    PERFORM public.rule_validate_conditions(p_conditions, false);
+    PERFORM public.rule_validate_actions(p_actions, false);
 
     INSERT INTO rules (mailbox_id, name, enabled, priority, run_on, is_transport_rule,
                        conditions, actions, stop_processing)

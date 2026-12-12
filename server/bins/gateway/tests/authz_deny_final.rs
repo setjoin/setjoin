@@ -69,7 +69,10 @@ fn token(uid: i64, extra: Value) -> String {
     let claims = URL_SAFE_NO_PAD.encode(c.to_string());
     let key = SigningKey::from_slice(&[0x11; 32]).unwrap();
     let sig: p256::ecdsa::Signature = key.sign(format!("{header}.{claims}").as_bytes());
-    format!("{header}.{claims}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
+    format!(
+        "{header}.{claims}.{}",
+        URL_SAFE_NO_PAD.encode(sig.to_bytes())
+    )
 }
 
 fn req_ctx() -> RequestContext {
@@ -432,10 +435,10 @@ async fn deploy_remote_fence_persists_mailboxless_admin_user_id() -> Result<(), 
     }
 }
 
-/// Required Test 2: `POST /api/admin/rules?from_template={id}` with a mailbox-less
-/// admin returns `201` and persists `rules.mailbox_id IS NULL` (not 500 FK error).
+/// V320 requires a primary mailbox for template instantiation. Transport rules
+/// use a separate explicit create mode.
 #[tokio::test]
-async fn rule_template_apply_allows_mailboxless_admin_with_null_mailbox() -> Result<(), BoxError> {
+async fn rule_template_apply_rejects_mailboxless_admin() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("final359-rule-template") else {
         return Ok(());
@@ -457,32 +460,16 @@ async fn rule_template_apply_allows_mailboxless_admin_with_null_mailbox() -> Res
             &[&admin, &role],
         )
         .await?;
-    let created_tpl_tables = !owner
-        .query_one(
-            "SELECT to_regclass('public.rule_templates') IS NOT NULL",
-            &[],
-        )
-        .await?
-        .get::<_, bool>(0);
-    if created_tpl_tables {
-        owner
-            .batch_execute(concat!(
-                "BEGIN;",
-                include_str!("../../../tests/conformance/rules/legacy-fixture.sql"),
-                "COMMIT;"
-            ))
-            .await?;
-    }
+    let template_name = format!("final359-tpl-{admin}");
     let template_id: i64 = owner
         .query_one(
             "INSERT INTO rule_templates(name,description,category,conditions,actions,parameters,sort_order) \
-             VALUES($1,'test','organization','{\"match\":\"all\",\"rules\":[]}'::jsonb,'[]'::jsonb,'[]'::jsonb,999) RETURNING id",
-            &[&format!("final359-tpl-{admin}")],
+             VALUES($1,'test','organization','[]'::jsonb,'[]'::jsonb,'[]'::jsonb,999) RETURNING id",
+            &[&template_name],
         )
         .await?
         .get(0);
 
-    let mut created_rule: Option<i64> = None;
     let outcome = std::panic::AssertUnwindSafe(async {
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
         let worker = common::patient_worker(&db.dsn, 4)?;
@@ -502,23 +489,20 @@ async fn rule_template_apply_allows_mailboxless_admin_with_null_mailbox() -> Res
             "{}",
         )
         .await;
+        assert_eq!(status, 400, "{}", String::from_utf8_lossy(&bytes));
+        let problem: setjoin_edge_contract::ProblemDetails = serde_json::from_slice(&bytes)?;
         assert_eq!(
-            status,
-            201,
-            "template instantiate failed: {}",
-            String::from_utf8_lossy(&bytes)
+            problem.detail.as_deref(),
+            Some("a primary mailbox is required")
         );
-        let body: Value = serde_json::from_slice(&bytes)?;
-        let rule_id = body["id"].as_i64().ok_or("missing rule id")?;
-        created_rule = Some(rule_id);
-        let mailbox_id: Option<i64> = owner
-            .query_one("SELECT mailbox_id FROM rules WHERE id = $1", &[&rule_id])
+        let count: i64 = owner
+            .query_one(
+                "SELECT count(*) FROM rules WHERE name=$1",
+                &[&template_name],
+            )
             .await?
             .get(0);
-        assert_eq!(
-            mailbox_id, None,
-            "mailbox-less admin rule must have rules.mailbox_id IS NULL"
-        );
+        assert_eq!(count, 0, "mailboxless instantiation creates no rule");
         let forwarding = r#"{"address":"desk@internal","keepOriginal":false}"#;
         assert_eq!(
             invoke(
@@ -536,7 +520,7 @@ async fn rule_template_apply_allows_mailboxless_admin_with_null_mailbox() -> Res
             invoke(
                 &route,
                 "PATCH",
-                &format!("/api/admin/rules/{rule_id}"),
+                "/api/admin/rules/1",
                 Some(&bearer),
                 r#"{"address":"desk@internal","keepOriginal":false,"observedActions":[]}"#
             )
@@ -544,49 +528,14 @@ async fn rule_template_apply_allows_mailboxless_admin_with_null_mailbox() -> Res
             .0,
             403
         );
-        assert_eq!(
-            invoke(
-                &route,
-                "PUT",
-                &format!("/api/admin/rules/{rule_id}"),
-                Some(&bearer),
-                "{}"
-            )
-            .await
-            .0,
-            404
-        );
-        let transport: bool = owner
-            .query_one(
-                "SELECT is_transport_rule FROM rules WHERE id=$1",
-                &[&rule_id],
-            )
-            .await?
-            .get(0);
-        assert!(
-            !transport,
-            "a mailboxless nontransport rule must remain nontransport"
-        );
-
         Ok::<(), BoxError>(())
     })
     .catch_unwind()
     .await;
 
-    if let Some(rid) = created_rule {
-        let _ = owner
-            .execute("DELETE FROM rules WHERE id = $1", &[&rid])
-            .await;
-    }
-    if created_tpl_tables {
-        let _ = owner
-            .batch_execute("DROP TABLE IF EXISTS public.rule_template_visibility; DROP TABLE IF EXISTS public.rule_templates;")
-            .await;
-    } else {
-        let _ = owner
-            .execute("DELETE FROM rule_templates WHERE id = $1", &[&template_id])
-            .await;
-    }
+    owner
+        .execute("DELETE FROM rule_templates WHERE id=$1", &[&template_id])
+        .await?;
     let _ = owner
         .batch_execute(&format!(
             "BEGIN; SET LOCAL session_replication_role=replica; \
@@ -604,7 +553,7 @@ async fn rule_template_apply_allows_mailboxless_admin_with_null_mailbox() -> Res
 }
 
 #[tokio::test]
-async fn forwarding_editor_requires_unrestricted_pipeline_assignment() -> Result<(), BoxError> {
+async fn organization_rule_routes_require_unrestricted_assignments() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("forwarding-editor-scope") else {
         return Ok(());
@@ -660,8 +609,25 @@ async fn forwarding_editor_requires_unrestricted_pipeline_assignment() -> Result
                 )
                 .await?;
             let (status, headers, _) = invoke(&route, "GET", list_path, Some(&bearer), "").await;
-            assert_eq!(status, 200, "{scope} reader");
-            assert!(!headers.contains_key(capability), "{scope} reader");
+            assert_eq!(status, 403, "{scope} forwarding list");
+            assert!(!headers.contains_key(capability), "{scope} forwarding list");
+            for (method, path, body) in [
+                ("GET", "/api/admin/rules", ""),
+                ("POST", "/api/admin/rules",
+                    r#"{"name":"Transport","isTransportRule":true,"conditions":[],"actions":[]}"#),
+                ("GET", "/api/admin/rules/1", ""),
+                ("POST", "/api/admin/rules/1/test", ""),
+                ("PUT", "/api/admin/rules/1", r#"{"enabled":false}"#),
+                ("DELETE", "/api/admin/rules/1", ""),
+                ("GET", "/api/admin/rule-templates", ""),
+                ("POST", "/api/admin/rules?from_template=1", "{}"),
+            ] {
+                assert_eq!(
+                    invoke(&route, method, path, Some(&bearer), body).await.0,
+                    403,
+                    "{scope} {method} {path}"
+                );
+            }
             assert_eq!(
                 invoke(&route, "POST", list_path, Some(&bearer), r#"{"address":"desk@internal"}"#).await.0,
                 403,
@@ -759,10 +725,7 @@ async fn mailboxless_jmap_http_messages_and_handlers_match_go() -> Result<(), Bo
         .await?;
 
     // Save & enable feature flags needed for booking and caldav.
-    let toggle_keys = [
-        "feature.booking_pages",
-        "feature.caldav",
-    ];
+    let toggle_keys = ["feature.booking_pages", "feature.caldav"];
     let saved_toggles = owner
         .query(
             "SELECT key, enabled FROM feature_toggles WHERE key = ANY($1)",

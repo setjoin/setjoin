@@ -53,9 +53,30 @@ describe('/settings/rules', () => {
 
 	afterEach(() => {
 		clearToasts();
+		vi.useRealTimers();
 		vi.unstubAllGlobals();
 	});
 
+	it('shows live sweep progress beyond two minutes and polls until completion', async () => {
+		api.applyRuleRetro.mockResolvedValue({ actionId: 'sweep-7', status: 'queued' });
+		api.getApplyStatus.mockResolvedValue({ status: 'processing', processed: 200, totalEstimate: 405 });
+		const { unmount } = render(RulesPage);
+		await screen.findByText(sampleRule.name);
+		vi.useFakeTimers();
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply to existing mail' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply now' }));
+		await vi.advanceTimersByTimeAsync(122_500);
+		expect(screen.getByRole('status')).toHaveTextContent('Processed 200 / 405 messages');
+		expect(api.getApplyStatus.mock.calls.length).toBeGreaterThan(48);
+
+		api.getApplyStatus.mockResolvedValue({ status: 'done', processed: 405, totalEstimate: 405 });
+		await vi.advanceTimersByTimeAsync(2_500);
+		expect(screen.getByRole('status')).toHaveTextContent('Applied to 405 message(s).');
+		const calls = api.getApplyStatus.mock.calls.length;
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(api.getApplyStatus).toHaveBeenCalledTimes(calls);
+		unmount();
+	});
 
 	it('lets the owner stop and delete an advanced forward without reauthoring it', async () => {
 		api.listRules.mockResolvedValue([{ ...sampleRule, actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }, { type: 'discard' }] }]);
@@ -63,24 +84,34 @@ describe('/settings/rules', () => {
 		await screen.findByText(sampleRule.name);
 		expect(screen.queryByRole('button', { name: 'Edit rule' })).not.toBeInTheDocument();
 		await fireEvent.click(screen.getByRole('switch'));
-		await waitFor(() => expect(api.updateRule).toHaveBeenCalledWith(7, {
-			name: sampleRule.name, priority: 10, runOn: 'server', enabled: false, stopProcessing: false
-		}));
+		await waitFor(() => expect(api.updateRule).toHaveBeenCalledWith(7, { enabled: false }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
 		await waitFor(() => expect(api.deleteRule).toHaveBeenCalledWith(7));
 		expect(toasts.find(item => item.message === 'Rule deleted')?.actionLabel).toBeUndefined();
 	});
 
-	it('deletes a grouped rule without offering an Undo that personal create would reject', async () => {
-		const group = { operator: 'OR', conditions: sampleRule.conditions };
-		api.listRules.mockResolvedValue([{ ...sampleRule, conditions: group }]);
+	it('shows and restores a nested rule without flattening it into editor rows', async () => {
+		const conditions = {
+			operator: 'OR',
+			conditions: [
+				...sampleRule.conditions,
+				{ operator: 'NOT', conditions: [
+					{ field: 'spam_score', op: 'gt', value: 5.5 },
+					{ field: 'has_attachments', op: 'is_true' }
+				] }
+			]
+		};
+		api.listRules.mockResolvedValue([{ ...sampleRule, conditions }]);
 		render(RulesPage);
 		await screen.findByText(sampleRule.name);
+		expect(screen.getByText(/OR NOT \(Spam score greater than 5\.5\)/, { selector: '.sj-rules-item__summary' })).toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: 'Edit rule' })).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('switch'));
+		await waitFor(() => expect(api.updateRule).toHaveBeenCalledWith(7, { enabled: false }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
-		await waitFor(() => expect(toasts.find(item => item.message === 'Rule deleted')).toBeDefined());
-		expect(api.deleteRule).toHaveBeenCalledWith(7);
-		expect(toasts.find(item => item.message === 'Rule deleted')!.onAction).toBeUndefined();
+		await waitFor(() => expect(toasts.find(item => item.message === 'Rule deleted')?.onAction).toBeTypeOf('function'));
+		await toasts.find(item => item.message === 'Rule deleted')!.onAction!();
+		expect(api.createRule).toHaveBeenCalledWith(expect.objectContaining({ conditions }));
 	});
 
 	it.each([

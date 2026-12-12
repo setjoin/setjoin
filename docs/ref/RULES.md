@@ -20,11 +20,11 @@ two vocabularies.
 
 ## Row shape (schema)
 
-`sql/schema/009_rules.sql` — already live:
+The active schema is defined in `sql/dbschema/V001__baseline.sql` and its forward migrations.
 
 ```sql
 rules (
-  id, user_id, mailbox_id,
+  id, mailbox_id,
   name, enabled,
   priority          INT,       -- lower = runs first
   run_on            'server' | 'client' | 'both',
@@ -36,8 +36,24 @@ rules (
 )
 ```
 
-Indexes: `(mailbox_id, enabled, priority)` for user rules, a partial on
-`(enabled, priority) WHERE is_transport_rule` for admin rules.
+V320 enforces `rules_scope_shape_chk`. Personal rules require a `mailbox_id`.
+Transport rules have a NULL `mailbox_id`. The personal rule index uses
+`(mailbox_id, enabled, priority)` and the partial transport rule index uses
+`(enabled, priority) WHERE is_transport_rule`.
+
+## Built-in templates
+
+V320 repairs the ten system templates in place and preserves their IDs, visibility
+overrides, and configured enabled and sort settings. Instantiation binds declared
+parameters into complete JSON string values. It requires a positive authenticated
+primary mailbox ID and rejects missing required values, invalid email addresses,
+and unresolved placeholders with HTTP 400.
+
+Smart Mute archives and tags mail with the matching List-ID when the supplied
+address is absent from both To and Cc. Forward non-spam only uses a strict score
+below 5.0. Auto-delete spam uses a strict score above 7.0. The forwarding template
+that skips Inbox discards the local copy after queueing when litigation hold
+permits removal.
 
 ## Condition grammar
 

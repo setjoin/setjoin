@@ -4380,10 +4380,11 @@ const zh: Record<string, string> = {
   "rules.applyWindow.all": "全部邮件",
   "rules.applyRun": "立即应用",
   "rules.applyRunning": "正在应用…",
+  "rules.applyProgress": "已处理 {count} / {total} 封邮件",
   "rules.applyQueued": "已加入队列——正在将此规则应用到现有邮件…",
   "rules.applyDone": "已应用到 {count} 封邮件。",
-  "rules.applyTruncated": " 已达上限；再次运行以继续。",
-  "rules.applyStillRunning": "仍在后台运行——请稍后再查看。",
+  "rules.applyTruncated": " 已达到 5,000 封邮件的处理上限。",
+  "rules.applyStillRunning": "仍在应用规则。",
   "rules.applyFailed": "无法将规则应用到现有邮件。",
 
   // ── 共享与委派（规范 2026-06-27 §6/§7）──

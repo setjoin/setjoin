@@ -1,0 +1,218 @@
+-- Rule scope and the execution effects of the repaired system templates.
+BEGIN;
+SELECT plan(42);
+
+SELECT hasnt_column('public', 'rules', 'user_id', 'the legacy user column is gone');
+SELECT hasnt_index('public', 'rules', 'rules_user_idx', 'the legacy user index is gone');
+SELECT ok(NOT EXISTS (SELECT 1 FROM pg_constraint
+                      WHERE conrelid = 'public.rules'::regclass AND conname = 'rules_user_id_fkey'),
+          'the legacy user foreign key is gone');
+SELECT ok(EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public.rules'::regclass
+                    AND conname = 'rules_scope_shape_chk' AND contype = 'c' AND convalidated),
+          'the rule scope constraint is validated');
+SELECT ok(NOT EXISTS (SELECT 1 FROM pg_constraint
+                      WHERE (conrelid = 'public.rules'::regclass
+                             AND conname IN ('rules_transport_no_legacy_user_chk', 'rules_v320_mailbox_user_fkey'))
+                         OR (conrelid = 'public.mailboxes'::regclass AND conname = 'mailboxes_v320_id_user_uniq')),
+          'the temporary preflight constraints are gone');
+SELECT ok((SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid = 'public.rules'::regclass),
+          'rules still enforce FORCE RLS');
+
+SAVEPOINT migration_replay;
+\ir ../dbschema/V320__repair_rule_templates_drop_rules_user_id.sql
+ROLLBACK TO SAVEPOINT migration_replay;
+SELECT is((SELECT count(*) FROM schema_migrations WHERE version = 320), 1::bigint,
+          'V320 is recorded and replays against the post-migration schema');
+
+SELECT mk_account('v320-owner') AS owner_mailbox, mk_account('v320-other') AS other_mailbox \gset
+SELECT user_id AS actor, email AS owner_email,
+       initcap(split_part(email, '@', 1)) || '@' || upper(split_part(email, '@', 2)) AS mixed_case_email
+FROM mailboxes WHERE id = :owner_mailbox \gset
+INSERT INTO public.admin_role_groups(name, permissions)
+VALUES ('v320-template-admin', ARRAY['mail.pipeline']) RETURNING id AS role_id \gset
+INSERT INTO public.admin_role_assignments(user_id, role_group_id, granted_by, eligible)
+VALUES (:actor, :role_id, :actor, false);
+
+
+SELECT throws_ok($$INSERT INTO rules (name, is_transport_rule) VALUES ('Orphan rule', FALSE)$$,
+                 '23514', 'new row for relation "rules" violates check constraint "rules_scope_shape_chk"',
+                 'a personal rule requires a mailbox');
+SELECT throws_ok(format($$INSERT INTO rules (name, mailbox_id, is_transport_rule)
+                           VALUES ('Scoped transport rule', %s, TRUE)$$, :owner_mailbox),
+                 '23514', 'new row for relation "rules" violates check constraint "rules_scope_shape_chk"',
+                 'a transport rule requires a NULL mailbox');
+SELECT throws_ok(format($$SELECT rule_config_template_create(%s, NULL, 'Orphan rule', '[]', '[]')$$, :actor),
+                 'BZ162', 'mailbox_id required for template instantiation', 'the reducer rejects a NULL mailbox');
+SELECT throws_ok(format($$SELECT rule_config_template_create(%s, 0, 'Orphan rule', '[]', '[]')$$, :actor),
+                 'BZ162', 'mailbox_id required for template instantiation', 'the reducer rejects a zero mailbox');
+SELECT throws_ok(format($$SELECT rule_config_template_create(%s, -1, 'Orphan rule', '[]', '[]')$$, :actor),
+                 'BZ162', 'mailbox_id required for template instantiation', 'the reducer rejects a negative mailbox');
+
+INSERT INTO rules (mailbox_id, name) VALUES (:owner_mailbox, 'RLS own rule') RETURNING id AS own_rule \gset
+INSERT INTO rules (mailbox_id, name) VALUES (:other_mailbox, 'RLS foreign rule') RETURNING id AS foreign_rule \gset
+INSERT INTO rules (name, is_transport_rule) VALUES ('RLS transport rule', TRUE) RETURNING id AS transport_rule \gset
+
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = :'actor';
+SET LOCAL app.current_mailbox_id = :'owner_mailbox';
+SELECT is((SELECT array_agg(id) FROM rules WHERE id IN (:own_rule, :foreign_rule, :transport_rule)),
+          ARRAY[:own_rule]::bigint[], 'app sees its own rule while foreign and transport rules are hidden');
+WITH changed AS (UPDATE rules SET enabled = FALSE WHERE id IN (:own_rule, :foreign_rule) RETURNING id)
+SELECT is((SELECT array_agg(id) FROM changed), ARRAY[:own_rule]::bigint[], 'app can update only its own rule');
+WITH removed AS (DELETE FROM rules WHERE id = :foreign_rule RETURNING id)
+SELECT is((SELECT count(*) FROM removed), 0::bigint, 'app cannot delete a foreign rule');
+WITH inserted AS (INSERT INTO rules (mailbox_id, name) VALUES (:owner_mailbox, 'RLS new own rule') RETURNING id)
+SELECT is((SELECT count(*) FROM inserted), 1::bigint, 'app can insert a rule into its own mailbox');
+SELECT throws_ok(format($$INSERT INTO rules (mailbox_id, name) VALUES (%s, 'RLS injected rule')$$, :other_mailbox),
+                 '42501', NULL, 'app cannot insert a rule into a foreign mailbox');
+SELECT throws_ok(format($$UPDATE rules SET mailbox_id = %s WHERE id = %s$$, :other_mailbox, :own_rule),
+                 '42501', NULL, 'app cannot move its rule to a foreign mailbox');
+RESET ROLE;
+SELECT ok((SELECT enabled AND mailbox_id = :other_mailbox FROM rules WHERE id = :foreign_rule),
+          'the foreign rule survives the app writes with its original fields');
+
+-- Bind fixture inputs into the actual seeded programs for the SQL execution tests.
+-- The Rust tests cover validation and single-pass substitution at the HTTP seam.
+CREATE FUNCTION pg_temp.instantiate(p_template rule_templates, p_actor BIGINT, p_mailbox BIGINT, p_inputs JSONB)
+RETURNS BIGINT LANGUAGE plpgsql AS $$
+DECLARE
+    v_key TEXT;
+    v_placeholder TEXT;
+    v_value TEXT;
+    v_conditions TEXT := p_template.conditions::text;
+    v_actions TEXT := p_template.actions::text;
+BEGIN
+    FOR v_key IN SELECT item->>'key' FROM jsonb_array_elements(p_template.parameters) AS item LOOP
+        v_placeholder := to_jsonb('{{' || v_key || '}}')::text;
+        v_value := (p_inputs->v_key)::text;
+        v_conditions := replace(v_conditions, v_placeholder, v_value);
+        v_actions := replace(v_actions, v_placeholder, v_value);
+    END LOOP;
+    RETURN rule_config_template_create(p_actor, p_mailbox, p_template.name, v_conditions::jsonb, v_actions::jsonb);
+END;
+$$;
+
+CREATE TEMP TABLE instantiated_rules (name TEXT PRIMARY KEY, rule_id BIGINT NOT NULL);
+INSERT INTO instantiated_rules
+SELECT t.name, pg_temp.instantiate(t, :actor, :owner_mailbox, jsonb_build_object(
+    'address', 'copy@target.test', 'sender', 'post@source.test', 'list_id', 'news.list.test',
+    'my_address', :'owner_email', 'keyword', 'weekly report', 'label', 'Project news'))
+FROM rule_templates AS t WHERE t.is_system;
+SELECT is((SELECT count(*) FROM instantiated_rules), 10::bigint, 'all ten system templates instantiate');
+
+-- Deliver real mail, then apply exactly the instantiated rule for each case.
+SET LOCAL app.skip_rules = 'true';
+CREATE FUNCTION pg_temp.apply_template(
+    p_name TEXT, p_mailbox BIGINT, p_case TEXT, p_spam REAL DEFAULT 0.0,
+    p_list_id TEXT DEFAULT NULL, p_to JSONB DEFAULT '[]', p_cc JSONB DEFAULT '[]',
+    p_subject TEXT DEFAULT 'Example', p_in_reply_to TEXT DEFAULT NULL, p_archive_label BOOLEAN DEFAULT FALSE
+) RETURNS BIGINT LANGUAGE plpgsql AS $$
+DECLARE
+    v_recipient TEXT;
+    v_message BIGINT;
+    v_rule BIGINT;
+BEGIN
+    SELECT email INTO STRICT v_recipient FROM mailboxes WHERE id = p_mailbox;
+    SELECT rule_id INTO STRICT v_rule FROM instantiated_rules WHERE name = p_name;
+    v_message := deliver('raw/v320/' || p_case, '<' || p_case || '@v320.test>',
+        'post@source.test', 'Sender', v_recipient, p_to, p_cc, '[]', p_subject, p_in_reply_to, NULL,
+        'body', NULL, 50, FALSE, now(), 'pass', 'pass', 'pass', p_spam, NULL, p_list_id => p_list_id);
+    PERFORM 1 FROM messages WHERE id = v_message AND mailbox_id = p_mailbox AND received_at = now();
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'test delivery failed for %', p_case;
+    END IF;
+    IF p_archive_label THEN
+        PERFORM tag_message(v_message, now(), 'Work', p_mailbox, 'user', FALSE);
+    END IF;
+    PERFORM apply_rules(v_message, now(), p_mailbox, 'server', FALSE, v_rule);
+    RETURN v_message;
+END;
+$$;
+
+CREATE FUNCTION pg_temp.forward_recipients(p_case TEXT) RETURNS JSONB LANGUAGE sql AS $$
+    SELECT COALESCE(jsonb_agg(rcpt_addrs ORDER BY id), '[]'::jsonb)
+    FROM outbound_queue WHERE message_id = '<' || p_case || '@v320.test>';
+$$;
+
+CREATE TEMP VIEW template_messages AS
+SELECT m.id, m.is_read, m.held, m.categories,
+       (SELECT t.name FROM message_tags mt JOIN tags t ON t.id = mt.tag_id
+        WHERE mt.message_id = m.id AND mt.received_at = m.received_at AND t.exclusive_group = 'location') AS location,
+       ARRAY(SELECT t.name FROM message_tags mt JOIN tags t ON t.id = mt.tag_id
+             WHERE mt.message_id = m.id AND mt.received_at = m.received_at) AS tags
+FROM messages m WHERE m.received_at = now();
+
+SELECT pg_temp.apply_template('Auto-forward all mail', :owner_mailbox, 'forward-all') AS forward_all \gset
+SELECT is(pg_temp.forward_recipients('forward-all'), '[["copy@target.test"]]'::jsonb, 'forward all queues one copy');
+SELECT is((SELECT location FROM template_messages WHERE id = :forward_all), 'Inbox', 'forward all keeps the local copy');
+
+SELECT pg_temp.apply_template('Forward non-spam only', :owner_mailbox, 'forward-4-9', 4.9);
+SELECT pg_temp.apply_template('Forward non-spam only', :owner_mailbox, 'forward-5-0', 5.0);
+SELECT pg_temp.apply_template('Forward non-spam only', :owner_mailbox, 'forward-5-1', 5.1);
+SELECT is(pg_temp.forward_recipients('forward-4-9'), '[["copy@target.test"]]'::jsonb, 'score 4.9 is forwarded');
+SELECT is(pg_temp.forward_recipients('forward-5-0'), '[]'::jsonb, 'score 5.0 is excluded from non-spam forwarding');
+SELECT is(pg_temp.forward_recipients('forward-5-1'), '[]'::jsonb, 'score 5.1 is excluded from non-spam forwarding');
+
+SELECT pg_temp.apply_template('Forward & keep copy', :owner_mailbox, 'forward-keep') AS forward_keep \gset
+SELECT is(pg_temp.forward_recipients('forward-keep'), '[["copy@target.test"]]'::jsonb, 'forward and keep queues one copy');
+SELECT is((SELECT categories FROM template_messages WHERE id = :forward_keep AND location = 'Inbox'),
+          ARRAY['Forwarded']::text[], 'forward and keep categorizes the retained Inbox copy');
+
+SELECT pg_temp.apply_template('Forward only (skip inbox)', :owner_mailbox, 'forward-only') AS forward_only \gset
+SELECT is(pg_temp.forward_recipients('forward-only'), '[["copy@target.test"]]'::jsonb, 'forward only queues one copy');
+SELECT ok(NOT EXISTS (SELECT 1 FROM template_messages WHERE id = :forward_only), 'forward only discards the local copy');
+UPDATE mailboxes SET litigation_hold = TRUE WHERE id = :owner_mailbox;
+SELECT pg_temp.apply_template('Forward only (skip inbox)', :owner_mailbox, 'forward-held') AS forward_held \gset
+UPDATE mailboxes SET litigation_hold = FALSE WHERE id = :owner_mailbox;
+SELECT is(pg_temp.forward_recipients('forward-held'), '[["copy@target.test"]]'::jsonb, 'forward only still queues under hold');
+SELECT ok((SELECT held AND location = 'Inbox' FROM template_messages WHERE id = :forward_held),
+          'litigation hold preserves the local copy in Inbox');
+
+SELECT pg_temp.apply_template('Smart Mute', :owner_mailbox, 'mute-list', p_list_id => 'news.list.test',
+    p_to => '[{"email":"news@list.test"}]') AS list_mail \gset
+SELECT pg_temp.apply_template('Smart Mute', :owner_mailbox, 'mute-to', p_list_id => 'news.list.test',
+    p_in_reply_to => '<mute-list@v320.test>',
+    p_to => jsonb_build_array(jsonb_build_object('email', :'mixed_case_email'))) AS direct_to \gset
+SELECT pg_temp.apply_template('Smart Mute', :owner_mailbox, 'mute-cc', p_list_id => 'news.list.test',
+    p_in_reply_to => '<mute-list@v320.test>',
+    p_cc => jsonb_build_array(jsonb_build_object('email', :'mixed_case_email'))) AS direct_cc \gset
+SELECT pg_temp.apply_template('Smart Mute', :owner_mailbox, 'mute-unrelated',
+    p_list_id => 'other.news.list.test') AS unrelated \gset
+SELECT ok((SELECT location IS NULL AND 'Muted' = ANY(tags) FROM template_messages WHERE id = :list_mail),
+          'list mail addressed to the list is archived and tagged Muted');
+SELECT ok((SELECT location = 'Inbox' AND 'Muted' <> ALL(tags) FROM template_messages WHERE id = :direct_to),
+          'the same List-ID with the mixed-case user address in To stays in Inbox and unmuted');
+SELECT ok((SELECT location = 'Inbox' AND 'Muted' <> ALL(tags) FROM template_messages WHERE id = :direct_cc),
+          'the same List-ID with the mixed-case user address in Cc stays in Inbox and unmuted');
+SELECT ok((SELECT location = 'Inbox' AND 'Muted' <> ALL(tags) FROM template_messages WHERE id = :unrelated),
+          'a different List-ID that contains the target text stays in Inbox and unmuted');
+
+INSERT INTO tags (mailbox_id, name) VALUES (:owner_mailbox, 'Work');
+SELECT pg_temp.apply_template('Auto-archive from sender', :owner_mailbox, 'archive-sender',
+    p_archive_label => TRUE) AS archive_sender \gset
+SELECT ok((SELECT location IS NULL AND 'Work' = ANY(tags) FROM template_messages WHERE id = :archive_sender),
+          'auto-archive removes the location and keeps the Work label');
+
+SELECT pg_temp.apply_template('Auto-label by sender', :owner_mailbox, 'label-sender') AS label_sender \gset
+SELECT is((SELECT categories FROM template_messages WHERE id = :label_sender),
+          ARRAY['Project news']::text[], 'auto-label adds the bound category');
+
+SELECT pg_temp.apply_template('Move to Trash from sender', :owner_mailbox, 'trash-sender') AS trash_sender \gset
+SELECT is((SELECT location FROM template_messages WHERE id = :trash_sender), 'Trash', 'move to Trash retains the message in Trash');
+
+SELECT pg_temp.apply_template('Auto-delete spam', :owner_mailbox, 'discard-7-0', 7.0) AS spam_boundary \gset
+SELECT pg_temp.apply_template('Auto-delete spam', :owner_mailbox, 'discard-7-1', 7.1) AS spam_high \gset
+SELECT ok(EXISTS (SELECT 1 FROM template_messages WHERE id = :spam_boundary), 'spam score 7.0 is retained');
+SELECT ok(NOT EXISTS (SELECT 1 FROM template_messages WHERE id = :spam_high), 'spam score 7.1 is discarded');
+
+SELECT pg_temp.apply_template('Mark newsletters as read', :owner_mailbox, 'newsletter-match',
+    p_subject => 'Your Weekly Report is ready') AS newsletter \gset
+SELECT pg_temp.apply_template('Mark newsletters as read', :owner_mailbox, 'newsletter-miss',
+    p_subject => 'Your monthly report is ready') AS non_newsletter \gset
+SELECT ok((SELECT is_read AND categories = ARRAY['Project news']::text[] FROM template_messages WHERE id = :newsletter),
+          'a matching newsletter is marked read and gains the bound category');
+SELECT ok((SELECT NOT is_read AND categories = ARRAY[]::text[] AND location = 'Inbox'
+           FROM template_messages WHERE id = :non_newsletter), 'a nonmatching subject is untouched');
+
+SELECT * FROM finish();
+ROLLBACK;

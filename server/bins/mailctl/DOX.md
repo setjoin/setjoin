@@ -285,6 +285,15 @@ the view, both functions and the V313 ledger row. After the fixture removes the
 view, the same command must retire both functions and record V314 exactly once.
 Another apply must report the database is current and preserve both ledger rows.
 
+Run `python3 tests/v321_upgrade.py <mailctl> --database <db>` from the mailctl
+crate against a disposable V318 test database provisioned with its original
+reducers and test fixtures. Set `TEST_DB_DSN` to its non-superuser, NOBYPASSRLS
+owner connection and supply the same database's `DB_APP_DSN` and `DB_WORKER_DSN`.
+The rehearsal verifies the V319 shadow and dependency rollbacks, V320 ownership
+rollbacks, and both replay consistency checks. It applies the embedded
+migrations and creates a personal rule, enqueues a sweep and executes its first
+chunk before replaying the migrations. The fixture database ends at V321.
+
 Bootstrap-oracle teardown reuses backup_oracle.py's bounded fixture reset before
 restoring every saved table, sequence and grant. Each generated drop runs in its
 own psql autocommit, releasing locks before the remaining schema is recreated

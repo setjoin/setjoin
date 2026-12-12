@@ -21,65 +21,64 @@ CREATE OR REPLACE FUNCTION rule_config_update(
 ) RETURNS BOOLEAN AS $$
 DECLARE
     v_before jsonb;
+    v_after jsonb;
+    v_mailbox bigint;
+    v_transport boolean;
 BEGIN
-    SELECT jsonb_build_object('name', name, 'mailbox_id', mailbox_id,
-                              'is_transport_rule', is_transport_rule,
-                              'enabled', enabled, 'priority', priority)
-      INTO v_before
-      FROM rules WHERE id = p_rule_id;
-
-    UPDATE rules SET
-        mailbox_id = COALESCE(p_mailbox_id, mailbox_id),
-        name = COALESCE(NULLIF(p_name,''), name),
-        enabled = COALESCE(p_enabled, enabled),
-        priority = COALESCE(p_priority, priority),
-        run_on = COALESCE(NULLIF(p_run_on,''), run_on),
-        is_transport_rule = CASE
-            WHEN mailbox_id IS NULL AND p_mailbox_id IS NULL THEN TRUE
-            ELSE COALESCE(p_is_transport, is_transport_rule)
-        END,
-        conditions = COALESCE(p_conditions, conditions),
-        actions = COALESCE(p_actions, actions),
-        stop_processing = COALESCE(p_stop, stop_processing),
-        updated_at = now()
-    WHERE id = p_rule_id
-      AND (
-        mailbox_id IN (SELECT id FROM mailboxes WHERE user_id = p_actor)
-        OR (
-          is_transport_rule = TRUE
-          AND mailbox_id IS NULL
-          AND EXISTS (
-            SELECT 1
-              FROM admin_role_assignments ra
-              JOIN admin_role_groups rg ON rg.id = ra.role_group_id
-             WHERE ra.user_id = p_actor
-               AND (ra.expires_at IS NULL OR ra.expires_at > now())
-               AND public.admin_assignment_active(ra.eligible, ra.activated_until)
-               AND rg.domain_scope IS NULL
-               AND ra.domain_override IS NULL
-               AND ('mail.pipeline' = ANY(rg.permissions) OR '*' = ANY(rg.permissions))
+    -- Zero is the protocol adapter's sentinel for an explicitly cleared
+    -- mailbox. SQL NULL remains "omitted" for forwarding and other callers.
+    WITH locked AS MATERIALIZED (
+        SELECT id, name, mailbox_id, is_transport_rule, enabled, priority
+        FROM public.rules
+        WHERE id = p_rule_id
+          AND (
+            mailbox_id IN (SELECT id FROM public.mailboxes WHERE user_id = p_actor)
+            OR (is_transport_rule AND mailbox_id IS NULL AND public.rule_has_global_pipeline(p_actor))
           )
-        )
-      );
-
+        FOR UPDATE
+    )
+    SELECT to_jsonb(locked) - 'id', NULLIF(COALESCE(p_mailbox_id, mailbox_id), 0),
+           COALESCE(p_is_transport, is_transport_rule)
+    INTO v_before, v_mailbox, v_transport FROM locked;
     IF NOT FOUND THEN
-        RETURN FALSE;
+        RETURN false;
     END IF;
 
-    -- WP3 audit coverage: configuration change on an owned rule (core).
-    PERFORM audit_write(
-        p_actor, 'rule_config_update', 'rule', p_rule_id,
-        v_before,
-        jsonb_build_object('name', COALESCE(NULLIF(p_name,''), v_before->>'name'),
-                           'mailbox_id', COALESCE(p_mailbox_id, NULLIF(v_before->>'mailbox_id','null')::bigint),
-                           'is_transport_rule', CASE
-                               WHEN NULLIF(v_before->>'mailbox_id','null') IS NULL AND p_mailbox_id IS NULL THEN TRUE
-                               ELSE COALESCE(p_is_transport, (v_before->>'is_transport_rule')::boolean)
-                           END,
-                           'enabled', COALESCE(p_enabled, (v_before->>'enabled')::boolean),
-                           'priority', COALESCE(p_priority, (v_before->>'priority')::int)),
-        NULL, NULL, 'core');
+    IF v_transport IS DISTINCT FROM (v_mailbox IS NULL) THEN
+        RAISE invalid_text_representation USING MESSAGE = 'mailbox scope does not match rule type';
+    END IF;
+    IF v_transport THEN
+        PERFORM public.rule_template_require_pipeline(p_actor);
+    END IF;
+    IF p_conditions IS NOT NULL THEN
+        PERFORM public.rule_validate_conditions(p_conditions, false);
+    END IF;
+    IF p_actions IS NOT NULL THEN
+        PERFORM public.rule_validate_actions(p_actions, false);
+    END IF;
 
-    RETURN TRUE;
+    UPDATE public.rules r SET
+        mailbox_id = v_mailbox, is_transport_rule = v_transport,
+        name = COALESCE(NULLIF(p_name, ''), r.name),
+        enabled = COALESCE(p_enabled, r.enabled),
+        priority = COALESCE(p_priority, r.priority),
+        run_on = COALESCE(NULLIF(p_run_on, ''), r.run_on),
+        conditions = COALESCE(p_conditions, r.conditions),
+        actions = COALESCE(p_actions, r.actions),
+        stop_processing = COALESCE(p_stop, r.stop_processing),
+        updated_at = now()
+    WHERE r.id = p_rule_id
+      AND (r.mailbox_id IS NULL AND r.is_transport_rule AND public.rule_has_global_pipeline(p_actor)
+           OR r.mailbox_id IN (SELECT id FROM public.mailboxes WHERE user_id = p_actor))
+      AND (NOT v_transport OR public.rule_has_global_pipeline(p_actor))
+    RETURNING jsonb_build_object('name', r.name, 'mailbox_id', r.mailbox_id,
+        'is_transport_rule', r.is_transport_rule, 'enabled', r.enabled, 'priority', r.priority)
+    INTO v_after;
+    IF NOT FOUND THEN
+        RETURN false;
+    END IF;
+    PERFORM public.audit_write(p_actor, 'rule_config_update', 'rule', p_rule_id,
+        v_before, v_after, NULL, NULL, 'core');
+    RETURN true;
 END;
 $$ LANGUAGE plpgsql;

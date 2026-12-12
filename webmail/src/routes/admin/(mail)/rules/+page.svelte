@@ -230,9 +230,7 @@
 		if (toggling.has(r.id)) return;
 		toggling = new Set([...toggling, r.id]);
 		try {
-			const forwardingRule = Array.isArray(r.actions) && r.actions.some(a => a?.type === 'forward_to');
-			const fields = forwardingRule ? { priority: r.priority, runOn: r.runOn, stopProcessing: r.stopProcessing, isTransportRule: r.isTransportRule } : {};
-			await adminRuleUpdate(r.id, { ...fields, enabled: !r.enabled });
+			await adminRuleUpdate(r.id, { enabled: !r.enabled });
 			await refreshRules();
 		} catch (e) {
 			error = parseError(e).message;
@@ -324,7 +322,7 @@
 						{:else if col.key === 'type'}
 							<Badge variant={r.isTransportRule ? 'accent' : 'info'} label={r.isTransportRule ? 'Transport' : 'Mailbox'} />
 						{:else if col.key === 'runOn'}
-							<Badge variant={r.runOn === 'received' ? 'success' : 'warning'} label={r.runOn} />
+							<Badge variant={r.runOn === 'server' ? 'success' : 'warning'} label={r.runOn} />
 						{:else if col.key === 'priority'}
 							{r.priority}
 						{:else if col.key === 'enabled'}
