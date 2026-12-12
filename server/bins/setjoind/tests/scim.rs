@@ -1,4 +1,4 @@
-//! F02 SCIM (#375) frozen-Go oracle, replayed without a Go upstream.
+//! SCIM service, user and group contracts.
 use crate::common;
 use crate::scim_oracle;
 macro_rules! case {

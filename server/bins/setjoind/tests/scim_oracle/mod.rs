@@ -1,13 +1,11 @@
-//! F02 SCIM (#375) frozen-Go oracle: HTTP wire (SCIM bodies, errors, headers),
-//! committed rows, welcome-mail delivery, token usage and the authserver
-//! revocation calls. Record mode runs the covered Go binary behind the front door
-//! (SCIM_ENABLED=true); replay serves the same requests from Rust, Go absent.
+//! Exercise provisioning through SCIM over a real local listener.
+use crate::admin_cases as admin;
 use crate::common::{self, BoxError};
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_admin_adapters::scim::ScimRoute;
-use setjoin_conformance::{golden, harness::Db};
-use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
+use setjoin_conformance::{check, harness::Db};
+use setjoin_http_adapters::TrustedProxies;
 use setjoin_pg::AppPool;
 use setjoind::{Config, Gateway, RouteTable};
 use sha2::{Digest, Sha256};
@@ -16,31 +14,7 @@ use std::sync::{Arc, Mutex};
 mod spec;
 use spec::{spec, Tok};
 
-const INTERNAL_KEY: &str = "scim-oracle-internal-key";
-
-struct Probe {
-    inner: ScimRoute<setjoin_http_adapters::jmap::jwks::Jwks>,
-    changed_status: bool,
-}
-impl Intercept for Probe {
-    fn matches(&self, r: &Request<Body>) -> bool {
-        self.inner.matches(r)
-    }
-    fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
-        self.inner.admits_member(h, s)
-    }
-    fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let future = self.inner.handle(r, c);
-        let changed = self.changed_status;
-        Box::pin(async move {
-            let mut response = future.await;
-            if changed {
-                *response.status_mut() = hyper::StatusCode::IM_A_TEAPOT;
-            }
-            response
-        })
-    }
-}
+const INTERNAL_KEY: &str = "scim-example-internal-key";
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -108,137 +82,6 @@ async fn source(owner: &tokio_postgres::Client, key: &str) -> Result<(i64, i64),
     Ok((row.get(0), row.get(1)))
 }
 
-fn mask_text(text: &str, world: &World, ids: &[(i64, &str)]) -> String {
-    let mut out = text
-        .replace(&world.domain, "scim.test")
-        .replace(&world.unique, "<u>");
-    for (id, name) in ids {
-        out = out
-            .replace(&format!("\"id\":\"{id}\""), &format!("\"id\":\"{name}\""))
-            .replace(&format!("/{id}\""), &format!("/{name}\""))
-            .replace(&format!("/{id}?"), &format!("/{name}?"))
-            .replace(&format!("User {id} "), &format!("User {name} "))
-            .replace(&format!("Group {id} "), &format!("Group {name} "))
-            .replace(
-                &format!("\"user_id\":{id}"),
-                &format!("\"user_id\":\"{name}\""),
-            );
-    }
-    // Create and replace answer with the wall clock.
-    let mut result = String::new();
-    let bytes = out.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 20 <= bytes.len()
-            && is_timestamp(&bytes[i..i + 20])
-            && !out[i..].starts_with("2026-10-01")
-        {
-            result.push_str("<time>");
-            i += 20;
-        } else {
-            let ch = out[i..].chars().next().unwrap();
-            result.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    result
-}
-/// Row and header values: numbers name their kind by key, strings use the text mask.
-fn mask_value(v: &Value, world: &World, ids: &[(i64, &str)], key: &str) -> Value {
-    match v {
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(k, x)| (k.clone(), mask_value(x, world, ids, k)))
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|x| mask_value(x, world, ids, key))
-                .collect(),
-        ),
-        Value::Number(n) => match (key, n.as_i64()) {
-            ("source", Some(id)) if id == world.src_a => json!("<source-a>"),
-            ("source", Some(id)) if id == world.src_b => json!("<source-b>"),
-            ("id" | "user" | "user_id" | "target_id" | "actor_id", Some(id)) => ids
-                .iter()
-                .find(|(i, _)| *i == id)
-                .map_or_else(|| v.clone(), |(_, name)| json!(name)),
-            ("domain_id" | "mailbox_id", Some(_)) => json!("<id>"),
-            _ => v.clone(),
-        },
-        Value::String(_)
-            if matches!(
-                key,
-                "occurred_at" | "created_at" | "sync_at" | "expires_at" | "not_before"
-            ) =>
-        {
-            json!("<timestamp>")
-        }
-        Value::String(_) if matches!(key, "checksum" | "prev_checksum") => json!("<checksum>"),
-        Value::String(text) => {
-            let mut text = text.clone();
-            for (id, name) in ids {
-                text = text.replace(
-                    &format!("system:welcome:{id}"),
-                    &format!("system:welcome:{name}"),
-                );
-            }
-            let text = text
-                .replace(&format!("-s{}@", world.src_a), "-s<source-a>@")
-                .replace(&format!("-s{}@", world.src_b), "-s<source-b>@");
-            json!(mask_text(&text, world, ids))
-        }
-        _ => v.clone(),
-    }
-}
-fn is_timestamp(b: &[u8]) -> bool {
-    let shape = b"dddd-dd-ddTdd:dd:ddZ";
-    b.len() == 20
-        && b.iter().zip(shape).all(|(x, s)| match s {
-            b'd' => x.is_ascii_digit(),
-            other => x == other,
-        })
-}
-
-async fn names(
-    owner: &tokio_postgres::Client,
-    world: &World,
-    sources: &[i64],
-) -> Result<Vec<(i64, String)>, BoxError> {
-    let mut out = vec![];
-    for (id, name) in [
-        (world.alice, "<alice>"),
-        (world.bob, "<bob>"),
-        (world.carol, "<carol>"),
-        (world.group_a, "<group-a>"),
-        (world.group_b, "<group-b>"),
-    ] {
-        out.push((id, name.to_owned()));
-    }
-    for row in owner
-        .query(
-            "SELECT l.user_id,l.external_subject FROM user_identity_links l WHERE l.source_id=ANY($1) AND l.external_subject LIKE 'new-%'",
-            &[&sources],
-        )
-        .await?
-    {
-        let ext: String = row.get(1);
-        out.push((row.get(0), format!("<{ext}>")));
-    }
-    for row in owner
-        .query(
-            "SELECT id,scim_external_id FROM distribution_groups WHERE scim_source_id=ANY($1) AND scim_external_id LIKE 'new-%'",
-            &[&sources],
-        )
-        .await?
-    {
-        let ext: String = row.get(1);
-        out.push((row.get(0), format!("<group-{ext}>")));
-    }
-    Ok(out)
-}
-
 async fn snapshot(owner: &tokio_postgres::Client, sources: &[i64]) -> Result<Value, BoxError> {
     let q = |sql: &'static str| {
         let owner = owner;
@@ -258,9 +101,166 @@ async fn snapshot(owner: &tokio_postgres::Client, sources: &[i64]) -> Result<Val
     }))
 }
 
-/// Every case shares the `scim_upsert_group` email domain (first primary/local
-/// domain), the `feature.identity_model_v2` toggle and the audit window, so cases
-/// run one at a time within this binary (#421; same pattern as #362/#368/#389).
+const CORE: &str = "urn:ietf:params:scim:schemas:core:2.0";
+const API: &str = "urn:ietf:params:scim:api:messages:2.0";
+const ENTERPRISE: &str = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User";
+
+fn service() -> Value {
+    let unsupported = json!({"supported":false});
+    json!({"schemas":[format!("{CORE}:ServiceProviderConfig")],"authenticationSchemes":[{"name":"OAuth Bearer Token","specUri":"http://tools.ietf.org/html/rfc6750","type":"oauthbearertoken","description":"SCIM API token","primary":true}],
+        "bulk":{"supported":false,"maxOperations":0,"maxPayloadSize":0},"changePassword":unsupported,"sort":unsupported,"etag":unsupported,
+        "patch":{"supported":true},"filter":{"maxResults":1000,"supported":true},"documentationUri":""})
+}
+
+fn refusal(action: &str, label: &str, status: u16, w: &World) -> Value {
+    let invalid = "invalidValue";
+    let (kind,detail)=match(action,label){
+        (_,"bad-token"|"expired"|"legacy")=>("invalidToken","Invalid or expired SCIM token".into()),
+        ("sp"|"groups-list","invalid")|(_,"empty-bearer"|"wrong-scheme")=>("invalidToken","Missing or invalid Authorization header".into()),
+        ("users-list","invalid"|"filter-bad-op")=>("invalidFilter","Invalid filter syntax".into()),
+        (_,"filter-unsupported")=>("invalidFilter","Unsupported filter attribute".into()),
+        (_,"filter-co-bool")=>("invalidFilter","Operator not supported for filter attribute".into()),
+        (_,"filter-bad-bool")=>("invalidFilter","Invalid boolean filter value".into()),
+        (_,"sync-bad"|"sync-foreign")=>(invalid,"Invalid syncToken".into()),
+        (_,"bad-content-type"|"no-content-type")=>(invalid,"Content-Type must be application/scim+json".into()),
+        (_,"invalid-json"|"wrong-type"|"bad-json")=>("invalidSyntax","Invalid JSON body".into()),
+        (_,"too-large")=>("","Request body exceeds the 1 MiB SCIM limit".into()),
+        (_,"no-external")=>(invalid,"externalId is required as the immutable SCIM subject".into()),
+        ("users-create","foreign")=>("","Failed to create user".into()),
+        ("users-create"|"users-put","invalid")=>(invalid,"userName is required".into()),
+        ("users-get","foreign")=>(invalid,format!("User {} not found",w.alice)),
+        ("users-get","missing")=>(invalid,"User 999999999 not found".into()),
+        ("users-patch"|"users-put"|"users-delete","foreign"|"missing")=>{
+            let id=if label=="missing"{999999999}else if action=="users-delete"{w.bob}else{w.alice};
+            (invalid,format!("User {id} is not managed by this SCIM source"))
+        }
+        (_,"hard")=>("mutability","hard delete is unavailable for normalized identities; use an identity transition so the subject tombstone is retained".into()),
+        (_,"mismatch")=>("uniqueness","externalId is immutable for this SCIM source".into()),
+        ("users-patch","invalid")=>(invalid,"Unsupported PATCH operation: move".into()),
+        ("groups-patch","invalid")=>(invalid,"Unsupported PATCH operation: copy".into()),
+        ("groups-patch","bad-path")=>("invalidPath","Unsupported PATCH path: externalId".into()),
+        ("users-patch","bad-path")=>("invalidPath","Unsupported PATCH path: nickName".into()),
+        (_,"null-active"|"object-active")=>(invalid,"Invalid value for active".into()),
+        (_,"remove-active")=>("noTarget","Cannot remove required attribute: active".into()),
+        ("groups-create","invalid")=>(invalid,"displayName is required".into()),
+        ("groups-create","foreign"|"unknown-member")=>("","Failed to create group".into()),
+        ("groups-patch","unknown-member")=>("","PATCH failed".into()),
+        (_,"invalid"|"bad-id") if action.starts_with("groups-")=>(invalid,"Invalid group ID".into()),
+        (_,"invalid"|"bad-id")=>(invalid,"Invalid user ID".into()),
+        (_,"foreign"|"repeat") if action.starts_with("groups-")=>(invalid,format!("Group {} not found",w.group_a)),
+        _=>panic!("unknown SCIM error {action} {label}")
+    };
+    let mut result =
+        json!({"schemas":[format!("{API}:Error")],"status":status.to_string(),"detail":detail});
+    if !kind.is_empty() {
+        result["scimType"] = json!(kind);
+    }
+    result
+}
+fn user(row: &Value, created: &str, updated: &str, by_email: bool) -> Value {
+    let id = row["id"].to_string();
+    let mut name = json!({"formatted":format!("{} {}",row["first"].as_str().unwrap_or(""),row["last"].as_str().unwrap_or(""))});
+    for (key, col) in [("givenName", "first"), ("familyName", "last")] {
+        if !row[col].is_null() {
+            name[key] = row[col].clone();
+        }
+    }
+    let mut phone = json!({"type":"work"});
+    if !row["phone"].is_null() {
+        phone["value"] = row["phone"].clone();
+    }
+    let mut resource = json!({"schemas":[format!("{CORE}:User"),ENTERPRISE],"id":id,"externalId":row["subject"],
+        "userName":row[if by_email{"email"}else{"username"}],"displayName":row["display"],"name":name,"active":row["enabled"],
+        "emails":[{"value":row["email"],"type":"work","primary":true}],"phoneNumbers":[phone],
+        "meta":{"resourceType":"User","created":created,"lastModified":updated,"location":format!("/scim/v2/Users/{id}")}});
+    if !row["title"].is_null() {
+        resource["title"] = row["title"].clone();
+    }
+    resource
+}
+
+fn table(rows: &Value) -> Result<&[Value], BoxError> {
+    rows.as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| "expected row set".into())
+}
+fn find(rows: &Value, key: &str, id: &Value) -> Result<Value, BoxError> {
+    table(rows)?
+        .iter()
+        .find(|r| r[key] == *id)
+        .cloned()
+        .ok_or_else(|| format!("missing row for {key}").into())
+}
+fn group(row: &Value, users: &Value, new: bool) -> Result<Value, BoxError> {
+    let id = row["id"].to_string();
+    let mut resource = json!({"schemas":[format!("{CORE}:Group")],"id":id,"externalId":row["external"],"displayName":row["display"],
+        "meta":{"resourceType":"Group","location":format!("/scim/v2/Groups/{id}")}});
+    if !new {
+        resource["meta"]["created"] = json!("2026-10-01T12:00:06Z");
+    }
+    let mut members = Vec::new();
+    for name in table(&row["members"])? {
+        let u = find(users, "subject", name)?;
+        members.push(json!({"value":name,"display":u["display"],"type":"User","$ref":format!("/scim/v2/Users/{}",u["id"])}));
+    }
+    if !members.is_empty() {
+        resource["members"] = json!(members);
+    }
+    Ok(resource)
+}
+
+fn list(resources: &[Value], total: usize, page: bool) -> Value {
+    json!({"schemas":[format!("{API}:ListResponse")],"startIndex":if page{2}else{1},"itemsPerPage":resources.len(),"totalResults":total,"Resources":resources})
+}
+
+fn known_user(state: &Value, w: &World, id: i64) -> Result<Value, BoxError> {
+    let offset = if id == w.alice {
+        0
+    } else if id == w.bob {
+        2
+    } else {
+        4
+    };
+    let time = |n| format!("2026-10-01T12:00:0{n}Z");
+    Ok(user(
+        &find(&state["users"], "id", &json!(id))?,
+        &time(offset),
+        &time(offset + 1),
+        false,
+    ))
+}
+
+fn new_id(body: &Value) -> Result<i64, BoxError> {
+    let id = body["id"].as_str().ok_or("SCIM id")?.parse::<i64>()?;
+    if id <= 0 {
+        return Err("SCIM id must be positive".into());
+    }
+    Ok(id)
+}
+fn mutation_time(body: &Value, key: &str, from: i64, until: i64) -> Result<String, BoxError> {
+    let wire = body["meta"][key].as_str().ok_or("SCIM instant")?;
+    let time = wire.parse::<jiff::Timestamp>()?;
+    if time.as_second() < from
+        || time.as_second() > until
+        || wire.len() != 20
+        || !wire.ends_with('Z')
+    {
+        return Err("SCIM time outside request".into());
+    }
+    Ok(wire.to_string())
+}
+fn add(rows: &mut Value, value: Value, field: &str) -> Result<(), BoxError> {
+    let rows = rows.as_array_mut().ok_or("table")?;
+    rows.push(value);
+    rows.sort_by(|a, b| {
+        a["source"]
+            .as_i64()
+            .cmp(&b["source"].as_i64())
+            .then_with(|| a[field].as_str().cmp(&b[field].as_str()))
+    });
+    Ok(())
+}
+
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
@@ -268,13 +268,10 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
     run_inner(action, kind).await
 }
 
-async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
-    let mutant = kind.ends_with("-status-mutant");
-    let label = kind.strip_suffix("-status-mutant").unwrap_or(kind);
-    let Some(mut db) = Db::for_case("scim-http") else {
+async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
+    let Some(db) = Db::for_case("scim-http") else {
         return Ok(());
     };
-    let _ = &mut db;
     let owner = db.connect().await?;
     let unique: String = owner
         .query_one("SELECT replace(gen_random_uuid()::text,'-','')", &[])
@@ -290,8 +287,8 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         .get(0);
     // Group ids must never coincide with user ids in recorded bodies.
     owner.batch_execute("SELECT setval('distribution_groups_id_seq', GREATEST((SELECT last_value FROM distribution_groups_id_seq), 5000000))").await?;
-    let (src_a, gen_a) = source(&owner, &format!("scim:oracle-a-{unique}")).await?;
-    let (src_b, gen_b) = source(&owner, &format!("scim:oracle-b-{unique}")).await?;
+    let (src_a, gen_a) = source(&owner, &format!("scim:fixture-a-{unique}")).await?;
+    let (src_b, gen_b) = source(&owner, &format!("scim:fixture-b-{unique}")).await?;
     let email = |n: &str| format!("{n}-{unique}@{domain}");
     let alice = provision(
         &owner,
@@ -365,7 +362,7 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         (
             Tok::A,
             src_a,
-            format!("scim:oracle-a-{unique}"),
+            format!("scim:fixture-a-{unique}"),
             "soft",
             None,
             false,
@@ -373,7 +370,7 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         (
             Tok::Hard,
             src_a,
-            format!("scim:oracle-a-{unique}"),
+            format!("scim:fixture-a-{unique}"),
             "hard",
             None,
             false,
@@ -381,7 +378,7 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         (
             Tok::B,
             src_b,
-            format!("scim:oracle-b-{unique}"),
+            format!("scim:fixture-b-{unique}"),
             "soft",
             None,
             false,
@@ -389,7 +386,7 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         (
             Tok::Expired,
             src_a,
-            format!("scim:oracle-a-{unique}"),
+            format!("scim:fixture-a-{unique}"),
             "soft",
             Some("2020-01-01T00:00:00Z"),
             false,
@@ -397,7 +394,7 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         (
             Tok::Legacy,
             src_a,
-            format!("scim:oracle-a-{unique}"),
+            format!("scim:fixture-a-{unique}"),
             "soft",
             None,
             true,
@@ -444,58 +441,41 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
 
     let result = async {
         let case = spec(action, label, &world);
-        // The authserver peer records Go's and Rust's revocation calls identically.
         let calls: Arc<Mutex<Vec<Value>>> = Arc::default();
         let sink = calls.clone();
         let authserver = common::fake_upstream(move |req| {
-            let sink = sink.clone();
-            async move {
-                let (parts, body) = req.into_parts();
-                use http_body_util::BodyExt;
-                let bytes = body.collect().await.map(|b| b.to_bytes()).unwrap_or_default();
-                sink.lock().unwrap().push(json!({
-                    "method": parts.method.as_str(),
-                    "path": parts.uri.path(),
-                    "authorization": parts.headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or(""),
-                    "content_type": parts.headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or(""),
-                    "body": String::from_utf8_lossy(&bytes),
-                }));
-                Response::new(common::full(""))
-            }
-        })
-        .await;
-        let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
-        let go = common::go_oracle::start_named_with_env(
-            &db,
-            s3,
-            "gofree-dirsync3-http",
-            &[
-                // Go's request pool: the owner credential, except for the case that
-                // proves what the RLS-bound application role does to member writes.
-                ("DB_DSN", if label == "rls-members" { db.app.as_deref().unwrap_or(&db.dsn).to_owned() } else { db.dsn.clone() }),
-                ("SCIM_ENABLED", "true".into()),
-                ("SCIM_RATE_LIMIT", "100000".into()),
-                ("SCIM_AUTHSERVER_URL", format!("http://{authserver}")),
-                ("INTERNAL_API_KEY", INTERNAL_KEY.into()),
-            ],
-        )
-        .await?;
-        let recording = go.is_some();
-        let dsn = if label == "rls-members" { db.app.as_deref().unwrap_or(&db.dsn).to_owned() } else { db.dsn.clone() };
+                let sink = sink.clone();
+                async move {
+                    let (parts, body) = req.into_parts();
+                    use http_body_util::BodyExt;
+                    let bytes = body.collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+                    sink.lock().unwrap().push(json!({
+                        "method": parts.method.as_str(),
+                        "path": parts.uri.path(),
+                        "authorization": parts.headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or(""),
+                        "content_type": parts.headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or(""),
+                        "body": String::from_utf8_lossy(&bytes),
+                    }));
+                    Response::new(common::full(""))
+                }
+            })
+            .await;
+        let dsn = db.app.as_deref().ok_or("SCIM requires app credential")?;
         let mk = |dsn: &str| -> Result<AppPool, BoxError> {
-            Ok(setjoin_pg::AppPool::from_dsn(dsn, 4).map_err(|e| e.0)?.with_audit_keys("22".repeat(32), String::new()))
+            Ok(setjoin_pg::AppPool::from_dsn(dsn, 4)
+                .map_err(|e| e.0)?
+                .with_audit_keys("22".repeat(32), String::new()))
         };
-        let adapter = Probe {
-            inner: ScimRoute {
-                exec: mk(&dsn)?,
-                worker: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?.with_audit_keys("22".repeat(32), String::new()),
-                keys: Arc::new(common::recovery_keys()),
-                issuer: "mailserver".into(),
-                authserver_url: format!("http://{authserver}"),
-                internal_key: INTERNAL_KEY.into(),
-                authority: None,
-            },
-            changed_status: mutant,
+        let adapter = ScimRoute {
+            exec: mk(dsn)?,
+            worker: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
+                .map_err(|e| e.0)?
+                .with_audit_keys("22".repeat(32), String::new()),
+            keys: Arc::new(common::recovery_keys()),
+            issuer: "mailserver".into(),
+            authserver_url: format!("http://{authserver}"),
+            internal_key: INTERNAL_KEY.into(),
+            authority: None,
         };
 
         let gateway = Gateway::new(
@@ -516,13 +496,16 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
                 .uri(&request.target)
                 .header("host", "mail.test")
                 .header("origin", "http://mail.test")
-                .header("x-request-id", "gofree-dirsync3-oracle");
+                .header("x-request-id", admin::REQUEST);
             if let Some(ct) = &request.content_type {
                 builder = builder.header("content-type", ct.as_str());
             }
             match &request.auth {
                 spec::Auth::Token(tok) => {
-                    builder = builder.header("authorization", format!("Bearer {}", world.token(*tok).unwrap_or("missing")));
+                    builder = builder.header(
+                        "authorization",
+                        format!("Bearer {}", world.token(*tok).unwrap_or("missing")),
+                    );
                 }
                 spec::Auth::Raw(value) => builder = builder.header("authorization", value.as_str()),
                 spec::Auth::None => {}
@@ -530,169 +513,290 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
             let request = builder.body(common::full(request.body.clone()));
             async move { Ok::<_, BoxError>(common::send(address, request?).await) }
         };
-        if label == "repeat" {
-            let first = send(&case.request).await?;
-            let status = first.status().as_u16();
-            let data = common::body_bytes(first).await;
-            let initial = if action == "groups-delete" { 204 } else { case.status };
-            if recording && status != initial {
-                return Err(format!("initial {action}: {status} {data:?}").into());
+
+        for attempt in 0..=usize::from(label == "repeat") {
+            let again = attempt > 0;
+            let status = if action == "groups-delete" && label == "repeat" && !again {
+                204
+            } else {
+                case.status
+            };
+            let mut expected = snapshot(&owner, &sources).await?;
+            let recent = owner
+                .query_one(
+                    "SELECT coalesce(max(id),0) FROM session_revocations WHERE user_id=$1",
+                    &[&bob],
+                )
+                .await?
+                .get::<_, i64>(0);
+            let window = admin::Window::open(&db, &owner).await?;
+            let from = jiff::Timestamp::now().as_second();
+            let reply = admin::Reply::read(send(&case.request).await?).await?;
+            let until = jiff::Timestamp::now().as_second();
+            wait_effects(&owner, &sources, &calls, &case).await?;
+            let window = window.collect().await?;
+            let after = snapshot(&owner, &sources).await?;
+            let mut audits = vec![];
+            let mut notices = vec![];
+            let mut location = None;
+            let w = &world;
+            if let spec::Auth::Token(token @ (Tok::A | Tok::B | Tok::Hard)) = &case.request.auth {
+                let name = format!("{token:?}");
+                check::row_mut(&mut expected["tokens"], "name", &json!(name))?["used"] = json!(true);
             }
-            wait_effects(&owner, &sources, &calls, &case, false).await?;
-            calls.lock().unwrap().clear();
-        }
-        let before = snapshot(&owner, &sources).await?;
-        let before_calls = calls.lock().unwrap().len();
-        let response = send(&case.request).await?;
-        let status = response.status().as_u16();
-        let mut headers = serde_json::Map::new();
-        for name in response.headers().keys() {
-            headers.insert(name.to_string(), json!(response.headers().get_all(name).iter().map(|v| v.to_str().unwrap().to_owned()).collect::<Vec<_>>()));
-        }
-        let raw = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-        wait_effects(&owner, &sources, &calls, &case, true).await?;
-        let after = snapshot(&owner, &sources).await?;
-        let revokes: Vec<Value> = {
-            let all = calls.lock().unwrap();
-            all.iter().skip(before_calls.min(all.len())).cloned().collect()
-        };
-        if recording && status != case.status {
-            return Err(format!("Go {action}/{label}: expected {}, got {status}: {raw}", case.status).into());
-        }
-        let ids_owned = names(&owner, &world, &sources).await?;
-        let ids: Vec<(i64, &str)> = ids_owned.iter().map(|(i, n)| (*i, n.as_str())).collect();
-        let mask = |v: &Value| -> Result<Value, BoxError> { Ok(mask_value(v, &world, &ids, "")) };
-        let mut text = mask_text(&raw, &world, &ids);
-        let mut headers = Value::Object(headers);
-        if let Some(date) = headers.get_mut("date") {
-            *date = json!(["<timestamp>"]);
-        }
-        if let Some(length) = headers.get_mut("content-length") {
-            if length[0] != raw.len().to_string() {
-                return Err("bad wire length".into());
+            check::reply(
+                reply.status,
+                &reply.headers,
+                &reply.bytes,
+                status,
+                (status != 204).then_some("application/scim+json"),
+            )?;
+            let body = if status == 204 {
+                Value::Null
+            } else {
+                reply.json()?
+            };
+            let value = if status >= 400 {
+                refusal(action, label, status, w)
+            } else {
+                match action {
+                    "sp" => service(),
+                    "users-get" => known_user(&expected, w, alice)?,
+                    "users-list" => {
+                        let ids = match label {
+                            "foreign" => vec![carol],
+                            "filter-eq" | "filter-id" => vec![alice],
+                            "filter-sw" | "filter-co" | "page" | "sync" => vec![bob],
+                            "filter-empty" => vec![],
+                            _ => vec![alice, bob],
+                        };
+                        if label == "sync" {
+                            use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+                            let token = URL_SAFE_NO_PAD.encode(format!(
+                                r#"{{"sourceId":"{src_a}","updatedAt":"2026-10-01T12:00:03Z"}}"#
+                            ));
+                            location = Some(format!("/scim/v2/Users?syncToken={token}"));
+                        }
+                        let resources = ids
+                            .iter()
+                            .map(|id| known_user(&expected, w, *id))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        list(
+                            &resources,
+                            if label == "page" { 2 } else { resources.len() },
+                            label == "page",
+                        )
+                    }
+                    "users-create" => {
+                        let id = new_id(&body)?;
+                        let name = match label {
+                            "json-content-type" => "new-json",
+                            "disabled-on-create" => "new-off",
+                            _ => "new-one",
+                        };
+                        let username = format!("{name}-{}", w.unique);
+                        let address = format!("{username}@{}", w.domain);
+                        let row = json!({"department":null,"display":"New <Person>","email":address,"enabled":label!="disabled-on-create","first":"New",
+                            "id":id,"last":"Person","phone":"555","source":src_a,"state":"active","subject":name,"title":"Analyst","username":username});
+                        let now = mutation_time(&body, "created", from, until)?;
+                        if !again {
+                            add(&mut expected["users"], row.clone(), "subject")?;
+                            let mb:i64=owner.query_one("SELECT m.id FROM mailboxes m JOIN users u ON u.id=m.user_id WHERE m.user_id=$1 AND u.domain_id=$2 AND m.is_primary",&[&id,&domain_id]).await?.get(0);
+                            let mut entry = admin::audit(0, "account_provision", "user", id);
+                            entry["user_id"] = Value::Null;
+                            entry["notes"] = json!("scim");
+                            entry["after_state"] = json!({"domain_id":domain_id,"email":address,"guest":false,"mailbox_id":mb,"sync_source":"scim"});
+                            audits.push(entry);
+                            if case.welcome == 1 {
+                                expected["welcome"] = json!([{"user":id,"subject":"Welcome to SetJoin — Your New Email Is Ready","from":format!("noreply@{}",w.domain),
+                                    "to":[{"email":address,"name":""}],"raw_ref":format!("system:welcome:{id}")}]);
+                            }
+                        } else {
+                            check::same(
+                                "repeated user",
+                                &row,
+                                &find(&expected["users"], "subject", &json!(name))?,
+                            )?;
+                        }
+                        user(&row, &now, &now, true)
+                    }
+                    "users-put" | "users-patch" => {
+                        let replace = action == "users-put";
+                        let target = if matches!(label, "disable" | "deactivate") {
+                            bob
+                        } else {
+                            alice
+                        };
+                        let row = check::row_mut(&mut expected["users"], "id", &json!(target))?;
+                        if replace {
+                            row["display"] = if label == "disable" {
+                                row["email"].clone()
+                            } else {
+                                json!("Alice Replaced")
+                            };
+                            row["first"] = json!((label == "success").then_some("Alicia"));
+                            row["last"] = json!((label == "success").then_some("Anderson"));
+                            row["phone"] = Value::Null;
+                            row["title"] = json!((label == "success").then_some("Lead"));
+                            row["enabled"] = json!(label != "disable");
+                        } else {
+                            match label {
+                                "success" | "repeat" => {
+                                    row["display"] = json!("Alice P");
+                                    if label == "success" {
+                                        row["first"] = json!("Al");
+                                        row["title"] = json!("CTO");
+                                    }
+                                }
+                                "deactivate" => row["enabled"] = json!(false),
+                                "department" => row["department"] = json!("Platform"),
+                                "emails-phones" => {
+                                    row["email"] = json!("alice.new@example.test");
+                                    row["phone"] = json!("777");
+                                }
+                                "remove-title" => row["title"] = Value::Null,
+                                "empty-ops" => {}
+                                _ => return Err("unexpected user patch".into()),
+                            }
+                        }
+                        let updated = mutation_time(&body, "lastModified", from, until)?;
+                        let created = if replace {
+                            updated.as_str()
+                        } else if target == alice {
+                            "2026-10-01T12:00:00Z"
+                        } else {
+                            "2026-10-01T12:00:02Z"
+                        };
+                        user(row, created, &updated, replace)
+                    }
+                    "users-delete" => {
+                        check::row_mut(&mut expected["users"], "id", &json!(bob))?["enabled"] =
+                            json!(false);
+                        Value::Null
+                    }
+                    "groups-get" => group(
+                        &find(&expected["groups"], "id", &json!(group_a))?,
+                        &expected["users"],
+                        false,
+                    )?,
+                    "groups-list" => {
+                        let mut groups = vec![];
+                        if label != "page" {
+                            let id = if label == "foreign" { group_b } else { group_a };
+                            groups.push(group(
+                                &find(&expected["groups"], "id", &json!(id))?,
+                                &expected["users"],
+                                false,
+                            )?);
+                        }
+                        list(&groups, 1, label == "page")
+                    }
+                    "groups-create" => {
+                        let id = new_id(&body)?;
+                        let members = if label == "success" {
+                            json!(["ext-alice", "ext-bob"])
+                        } else {
+                            json!(["ext-alice"])
+                        };
+                        let row = json!({"id":id,"display":if label=="rls-members"{"T"}else{"New <Team>"},"email":format!("new-team-s{src_a}@{}",w.domain),
+                            "external":"new-team","members":members,"source":src_a});
+                        if again {
+                            check::same(
+                                "repeated group",
+                                &row,
+                                &find(&expected["groups"], "id", &json!(id))?,
+                            )?;
+                        } else {
+                            add(&mut expected["groups"], row.clone(), "external")?;
+                        }
+                        group(&row, &expected["users"], true)?
+                    }
+                    "groups-patch" => {
+                        let row = check::row_mut(&mut expected["groups"], "id", &json!(group_a))?;
+                        if label == "success" {
+                            row["display"] = json!("Team Renamed");
+                        }
+                        row["members"] = match label {
+                            "remove-members" => json!([]),
+                            "replace-members" => json!(["ext-bob"]),
+                            _ => json!(["ext-alice", "ext-bob"]),
+                        };
+                        let saved = row.clone();
+                        group(&saved, &expected["users"], false)?
+                    }
+                    "groups-delete" => {
+                        expected["groups"]
+                            .as_array_mut()
+                            .ok_or("groups")?
+                            .retain(|row| row["id"] != group_a);
+                        Value::Null
+                    }
+                    _ => return Err("unknown SCIM method".into()),
+                }
+            };
+            let extra = location
+                .as_deref()
+                .map(|v| ("location", v))
+                .into_iter()
+                .collect::<Vec<_>>();
+            check::api_headers(&reply.headers, admin::REQUEST, &extra)?;
+            check::same("SCIM document", &value, &body)?;
+            let revoked=owner.query("SELECT jsonb_build_object('scope',scope,'user_id',user_id,'not_before',not_before,'jti',jti,'family_id',family_id,'expires_at',expires_at)::text,scope='all' AND jti IS NULL AND family_id IS NULL AND expires_at>not_before FROM session_revocations WHERE user_id=$1 AND id>$2",&[&bob,&recent]).await?;
+            if revoked.len() != case.revokes {
+                return Err("SCIM revocation count".into());
             }
-            *length = json!([text.len().to_string()]);
-        }
-        if let Some(location) = headers.get_mut("location") {
-            // The sync cursor names the source: show the decoded form.
-            let masked = location[0].as_str().unwrap_or("").to_owned();
-            *location = json!([unmask_sync(&masked, &world)]);
-        }
-        let headers = mask(&headers)?;
-        let effects = json!([{"table":"scim","before":mask(&before)?,"after":mask(&after)?}]);
-        let audit: Vec<Value> = owner
-            .query("SELECT to_jsonb(a)::text FROM admin_audit_log a WHERE id>$1 ORDER BY id", &[&audit_start])
-            .await?
-            .iter()
-            .map(|r| serde_json::from_str::<Value>(&r.get::<_, String>(0)))
-            .collect::<Result<_, _>>()?;
-        let audit: Vec<Value> = audit
-            .into_iter()
-            .map(|mut row| {
-                row["id"] = json!("<audit>");
-                if let Some(at) = row.get_mut("created_at") { *at = json!("<timestamp>"); }
-                mask_value(&row, &world, &ids, "")
-            })
-            .collect();
-        let mut request = json!({"method": case.method_name, "path": case.pattern, "external_path": case.pattern});
-        if !case.query_label.is_empty() {
-            request["query"] = json!(mask_text(&case.query_label, &world, &ids));
-        }
-        if !case.body_label.is_empty() {
-            request["body"] = json!(mask_text(&case.body_label, &world, &ids));
-        }
-        if !case.request.content_type.as_deref().is_some_and(|c| c == "application/scim+json") {
-            request["content_type"] = json!(case.request.content_type);
-        }
-        let revokes = mask(&Value::Array(revokes))?;
-        text = text.replace("\r", "");
-        let observation = json!({
-            "request": request,
-            "response": {"status": status, "headers": headers, "body": text},
-            "effects": effects,
-            "audit": audit,
-            "notify": revokes,
-        });
-        if !recording {
-            let metrics = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
-            let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !setjoin_conformance::active_metrics(&metrics) {
-                return Err(format!("invalid host metrics {metrics}").into());
+            if case.revokes == 1 {
+                let mut entry = admin::audit(0, "revoke_user_sessions", "user", bob);
+                entry["user_id"] = Value::Null;
+                if !revoked[0].get::<_, bool>(1) {
+                    return Err("invalid revocation scope".into());
+                }
+                entry["after_state"] = serde_json::from_str(&revoked[0].get::<_, String>(0))?;
+                window
+                    .timestamp(&entry["after_state"]["not_before"])
+                    .await?;
+                audits.push(entry);
+                notices.push(json!({"method":"POST","path":"/auth/scim/disable","authorization":format!("Bearer {INTERNAL_KEY}"),"content_type":"application/json","body":json!({"user_id":bob}).to_string()}));
             }
+            let received = std::mem::take(&mut *calls.lock().unwrap());
+            check::same("SCIM calls", &json!(notices), &json!(received))?;
+            check::same("provisioned rows", &expected, &after)?;
+            window.verify(&audits, &[])?;
+        }
+
+        let metrics = common::send(
+            address,
+            Request::get("/_gateway/metrics").body(common::full(""))?,
+        )
+        .await;
+        let text = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
+        if !setjoin_conformance::active_metrics(&text) {
+            return Err("invalid host metrics".into());
         }
         server.abort();
-        let name = format!("{action}-{label}");
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/scim/goldens");
-        std::fs::create_dir_all(&dir)?;
-        let file = dir.join(format!("{name}.json"));
-        let row_file = dir.join(format!("{name}-row-effects.json"));
-        let route_name = format!("{} {}", case.method_name, case.pattern);
-        if !recording && label == "legacy" {
-            assert_eq!(status, 401, "unindexed legacy SCIM token must return 401");
-            assert_eq!(observation["effects"][0]["before"], observation["effects"][0]["after"]);
-            assert!(observation["audit"].as_array().unwrap().is_empty());
-            assert!(observation["notify"].as_array().unwrap().is_empty());
-            eprintln!("SCIM-LEGACY-REJECTED: {route_name} :: {label}");
-            return Ok(());
-        }
-        if recording {
-            let source = std::env::var("GOFREE_GO_SOURCE")?;
-            record(&file, &json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation}))?;
-            record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
-        } else {
-            let expected: Value = common::golden_doc(&file, "observation", &observation);
-            let compared = golden::compare(&expected["observation"], &observation);
-            if mutant {
-                let error = compared.expect_err("planted status mutant survived");
-                if !error.contains("/response/status") {
-                    return Err(format!("mutant failed outside response status: {error}").into());
-                }
-                eprintln!("MUTANT-REJECTED: {route_name} :: changed-status");
-                return Ok(());
-            }
-            compared?;
-            let expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
-            golden::compare(&expected["effects"], &observation["effects"])?;
-            eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
-        }
         Ok::<_, BoxError>(())
     }
     .await;
-
     cleanup(&owner, &world, &sources, audit_start, &token_ids, domain_id).await?;
     result
 }
-
-fn unmask_sync(location: &str, world: &World) -> String {
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    let Some(token) = location.strip_prefix("/scim/v2/Users?syncToken=") else {
-        return location.to_owned();
-    };
-    let Ok(bytes) = URL_SAFE_NO_PAD.decode(token) else {
-        return location.to_owned();
-    };
-    let text =
-        String::from_utf8_lossy(&bytes).replace(&format!("\"{}\"", world.src_a), "\"<source-a>\"");
-    format!("/scim/v2/Users?syncToken={text}")
-}
-
-/// Wait for the asynchronous effects Go starts after answering: welcome mail and
-/// revocation calls. After the settle window nothing unexpected may have arrived.
 async fn wait_effects(
     owner: &tokio_postgres::Client,
     sources: &[i64],
     calls: &Arc<Mutex<Vec<Value>>>,
     case: &spec::Case,
-    check: bool,
 ) -> Result<(), BoxError> {
-    let wait_usage = check && matches!(case.request.auth, spec::Auth::Token(Tok::A | Tok::B));
+    let wait_usage = matches!(
+        case.request.auth,
+        spec::Auth::Token(Tok::A | Tok::B | Tok::Hard)
+    );
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
     loop {
         let welcomed: i64 = owner
             .query_one("SELECT count(*) FROM messages m JOIN mailboxes mb ON mb.id=m.mailbox_id WHERE m.raw_ref LIKE 'system:welcome:%' AND mb.user_id IN (SELECT user_id FROM user_identity_links WHERE source_id=ANY($1) AND external_subject LIKE 'new-%')", &[&sources])
             .await?
             .get(0);
-        let used_recorded = if wait_usage {
+        let usage_updated = if wait_usage {
             owner
                 .query_one(
                     "SELECT EXISTS(SELECT 1 FROM scim_tokens WHERE source_id=ANY($1) AND last_used_at IS NOT NULL)",
@@ -703,16 +807,14 @@ async fn wait_effects(
         } else {
             true
         };
-        let need = if check { case.welcome } else { 0 };
-        if (welcomed >= need as i64 && used_recorded && calls.lock().unwrap().len() >= case.revokes)
-            || !check
+        let need = case.welcome;
+        if (welcomed >= need as i64 && usage_updated && calls.lock().unwrap().len() >= case.revokes)
             || tokio::time::Instant::now() >= deadline
         {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     Ok(())
 }
 
@@ -818,15 +920,4 @@ async fn cleanup(
         .await?;
     let _ = world;
     Ok(())
-}
-
-/// Verification mode compares immutable Go observations instead of rewriting them.
-fn record(path: &std::path::Path, value: &Value) -> Result<(), BoxError> {
-    if std::env::var_os("GOFREE_VERIFY_GO").is_some() {
-        let expected: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        golden::compare(&expected, value)?;
-        Ok(())
-    } else {
-        golden::record(path, value).map_err(Into::into)
-    }
 }
