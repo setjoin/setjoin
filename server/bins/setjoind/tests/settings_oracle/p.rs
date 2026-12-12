@@ -2,32 +2,16 @@
 //! actor's own mailbox storage totals). Both routes are gated by `requireAuth` only.
 use super::{Req, Seed};
 use crate::common::BoxError;
-use serde_json::{json, Value};
+use serde_json::json;
 use setjoin_conformance::fixture::Account;
 
-/// `(method, inventory pattern)` for an action.
-pub fn route(action: &str) -> (&'static str, &'static str) {
+fn route(action: &str) -> (&'static str, &'static str) {
     match action {
         "profile-update" => ("POST", "/user/profile"),
         "quota-get" => ("GET", "/user/quota"),
         _ => panic!("unknown profile action {action}"),
     }
 }
-
-/// The status Go answers; `None` leaves the recorded status unchecked.
-pub fn wanted(action: &str, label: &str) -> Option<u16> {
-    match (action, label) {
-        (
-            "profile-update",
-            "bad-json" | "array-body" | "wrong-type" | "scalar-body" | "empty-body" | "null-body"
-            | "empty" | "blank" | "nbsp" | "null-name" | "too-long",
-        ) => Some(400),
-        ("profile-update", "nul") | ("quota-get", "overflow") => Some(500),
-        _ => Some(200),
-    }
-}
-
-const EXTRA_KEYS: [&str; 2] = ["x0", "x1"];
 
 /// `(used, quota, enabled)` of the actor's extra mailboxes for a label.
 fn extras(label: &str) -> Vec<(i64, i64, bool)> {
@@ -39,39 +23,6 @@ fn extras(label: &str) -> Vec<(i64, i64, bool)> {
     }
 }
 
-/// Sets the storage figures. Frozen Go's start-up reconciles `used_bytes` from the stored
-/// messages, so this runs again once the Go process is up (and before the first snapshot).
-pub async fn reapply(
-    owner: &tokio_postgres::Client,
-    a: &Account,
-    b: &Account,
-    action: &str,
-    label: &str,
-    seed: &Seed,
-) -> Result<(), BoxError> {
-    if action != "quota-get" {
-        return Ok(());
-    }
-    let set = "UPDATE mailboxes SET used_bytes=$2, quota_bytes=$3, enabled=$4 WHERE id=$1";
-    owner
-        .execute(set, &[&a.mailbox, &1000_i64, &5000_i64, &true])
-        .await?;
-    owner
-        .execute(set, &[&b.mailbox, &777_777_i64, &888_888_i64, &true])
-        .await?;
-    for (n, (used, quota, enabled)) in extras(label).into_iter().enumerate() {
-        owner
-            .execute(set, &[&seed.vars[EXTRA_KEYS[n]], &used, &quota, &enabled])
-            .await?;
-    }
-    if let Some(id) = seed.vars.get("foreign_extra") {
-        owner
-            .execute(set, &[id, &123_456_i64, &654_321_i64, &true])
-            .await?;
-    }
-    Ok(())
-}
-
 const STAMP: &str = "2026-10-01T10:00:00Z";
 
 pub async fn seed(
@@ -81,7 +32,6 @@ pub async fn seed(
     action: &str,
     label: &str,
 ) -> Result<Seed, BoxError> {
-    // Fixed, readable timestamps: a changed row shows up as `<timestamp>`.
     for (user, name) in [(a.user, "Actor Original"), (b.user, "Other Original")] {
         owner
             .execute(
@@ -90,64 +40,51 @@ pub async fn seed(
             )
             .await?;
     }
-    let mut undo = vec![];
-    let mut mailboxes = vec![];
-    let mut vars = std::collections::BTreeMap::new();
     if action == "quota-get" {
-        vars.insert("quota", 1);
-        // Extra mailboxes of the actor: disabled and non-primary ones are summed too.
-        for (n, _) in extras(label).iter().enumerate() {
+        let set="UPDATE mailboxes SET used_bytes=$3, quota_bytes=$4, enabled=TRUE WHERE id=$1 AND user_id=$2";
+        owner
+            .execute(set, &[&a.mailbox, &a.user, &1000_i64, &5000_i64])
+            .await?;
+        owner
+            .execute(set, &[&b.mailbox, &b.user, &777_777_i64, &888_888_i64])
+            .await?;
+        let add="INSERT INTO mailboxes(user_id,domain_id,email,display_name,used_bytes,quota_bytes,enabled) VALUES($1,$2,$3,'Extra',$4,$5,$6)";
+        for (n, (used, quota, enabled)) in extras(label).into_iter().enumerate() {
             let email = format!("profile-extra-{}-{n}@profile-quota.test", a.user);
-            let id: i64 = owner
-                .query_one(
-                    "INSERT INTO mailboxes(user_id,domain_id,email,display_name) VALUES($1,$2,$3,'Extra') RETURNING id",
-                    &[&a.user, &a.domain, &email],
-                )
-                .await?
-                .get(0);
-            vars.insert(EXTRA_KEYS[n], id);
-            mailboxes.push(id);
-        }
-        if !mailboxes.is_empty() {
-            undo.push(format!(
-                "DELETE FROM mailboxes WHERE id IN ({})",
-                mailboxes
-                    .iter()
-                    .map(i64::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ));
+            owner
+                .execute(add, &[&a.user, &a.domain, &email, &used, &quota, &enabled])
+                .await?;
         }
         if label == "foreign" {
-            // A second mailbox of the other tenant: still not the actor's.
             let email = format!("profile-extra-{}-x@profile-quota.test", b.user);
-            let id: i64 = owner
-                .query_one(
-                    "INSERT INTO mailboxes(user_id,domain_id,email,display_name) VALUES($1,$2,$3,'Extra') RETURNING id",
-                    &[&b.user, &b.domain, &email],
+            owner
+                .execute(
+                    add,
+                    &[
+                        &b.user,
+                        &b.domain,
+                        &email,
+                        &123_456_i64,
+                        &654_321_i64,
+                        &true,
+                    ],
                 )
-                .await?
-                .get(0);
-            vars.insert("foreign_extra", id);
-            undo.push(format!("DELETE FROM mailboxes WHERE id={id}"));
+                .await?;
         }
     }
-    vars.insert("actor", a.user);
-    vars.insert("other", b.user);
     Ok(Seed {
-        names: vec![],
-        vars,
+        vars: std::collections::BTreeMap::from([("other", b.user)]),
         extra_users: vec![],
-        undo,
-        text_masks: vec![],
     })
 }
 
 pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
-    let (_, pattern) = route(action);
-    let other = seed.vars.get("other").copied().unwrap_or(0);
+    let (method, pattern) = route(action);
+    let other = seed.vars["other"];
     let query = if label == "ignored-query" {
         "?display_name=Query%20Name&x=%zz"
+    } else if label == "extra-query" {
+        "?display_name=Query%20Name&x=ignored"
     } else {
         ""
     };
@@ -180,6 +117,10 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
             "foreign" => format!(
                 r#"{{"display_name":"Hijack Attempt","user_id":{other},"id":{other},"email":"other@x.test"}}"#
             ),
+            "pair" => r#"{"display_name":"\ud83d\ude00 Smile"}"#.to_owned(),
+            "long-s" => r#"{"di\u017fplay_name":"Name"}"#.to_owned(),
+            "escaped-duplicate" => r#"{"display_name":"A","\u0064isplay_name":"B"}"#.to_owned(),
+            "paragraph" => r#"{"display_name":"A\u2029B"}"#.to_owned(),
             "duplicate" => r#"{"display_name":"First","display_name":"Second"}"#.to_owned(),
             "trailing" => r#"{"display_name":"Trailing"} trailing junk"#.to_owned(),
             "two-values" => r#"{"display_name":"One"}{"display_name":"Two"}"#.to_owned(),
@@ -189,44 +130,63 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
         }
     };
     Req {
+        method,
         path: pattern.to_owned(),
         query: query.into(),
-        recorded_body: body.replace(&format!(":{other}"), ":\"<other>\""),
-        body,
+        body: if label == "malformed-utf8" {
+            b"{\"display_name\":\"broken\xff\"}".to_vec()
+        } else {
+            body.into_bytes()
+        },
     }
 }
 
-pub async fn snapshot(
-    owner: &tokio_postgres::Client,
-    a: &Account,
-    b: &Account,
-    seed: &Seed,
-) -> Result<Value, BoxError> {
-    let mut users = vec![];
-    let mut mailboxes = vec![];
-    for (account, who) in [(a, "actor"), (b, "other")] {
-        let rows = super::rows(
-            owner,
-            &format!(
-                "SELECT jsonb_build_object('display_name',display_name,'updated_at',updated_at)::text FROM users WHERE id={}",
-                account.user
-            ),
-        )
-        .await?;
-        users.push(json!({"who":who,"rows":rows}));
-        let rows = super::rows(
-            owner,
-            &format!(
-                "SELECT jsonb_build_object('used',used_bytes,'quota',quota_bytes,'enabled',enabled)::text FROM mailboxes WHERE user_id={} ORDER BY used_bytes, quota_bytes, id",
-                account.user
-            ),
-        )
-        .await?;
-        mailboxes.push(json!({"who":who,"rows":rows}));
+fn profile_name(label: &str) -> Result<String, (u16, &'static str)> {
+    match label {
+        "success" | "repeat" | "extra-query" => Ok("New Display Name".into()),
+        "pair" => Ok("\u{1f600} Smile".into()),
+        "paragraph" => Ok("A\u{2029}B".into()),
+        "padded" => Ok("Padded Name".into()),
+        "at-limit" => Ok("é".repeat(255)),
+        "limit-padded" => Ok("x".repeat(255)),
+        "unicode-space" => Ok("\u{200b}".into()),
+        "html" => Ok("<b>Tom & \"Jerry\"</b> \u{2028} é".into()),
+        "bad-json" | "array-body" | "scalar-body" | "empty-body" | "null-body" | "wrong-type"
+        | "null-name" | "fold" | "foreign" | "unknown-field" | "malformed-utf8" | "long-s"
+        | "escaped-duplicate" | "duplicate" | "trailing" | "two-values" | "emoji" => {
+            Err((400, "invalid JSON"))
+        }
+        "empty" | "blank" | "nbsp" => Err((400, "display name is required")),
+        "too-long" => Err((400, "display name is too long")),
+        "nul" => Err((500, "failed to update profile")),
+        _ => panic!("unspecified profile case {label}"),
     }
-    let mut out = json!({"users":users});
-    if seed.vars.contains_key("quota") {
-        out["mailboxes"] = json!(mailboxes);
-    }
-    Ok(out)
+}
+
+use super::live::{unique, Case, Changes, Reply};
+use setjoin_conformance::check;
+
+pub(super) fn expected(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxError> {
+    Ok(match case.action {
+        "quota-get" => match case.label {
+            "overflow" => Reply::Problem(500, "database error"),
+            "single" | "zero" => Reply::Json(json!({"quotaBytes":5000,"usedBytes":1000})),
+            "success" | "foreign" | "extra-query" => {
+                Reply::Json(json!({"quotaBytes":25060,"usedBytes":3540}))
+            }
+            _ => return Err("unknown quota case".into()),
+        },
+        "profile-update" => match profile_name(case.label) {
+            Err((code, detail)) => Reply::Problem(code, detail),
+            Ok(name) => {
+                let user =
+                    check::row_mut(&mut changes.rows["users"], "id", &json!(case.actor.user))?;
+                let committed = unique(&case.after["users"], |u| u["id"] == case.actor.user)?;
+                user["display_name"] = json!(name);
+                user["updated_at"] = case.generated(&committed["updated_at"])?;
+                changes.committed("profile.update", Reply::Json(json!({"display_name":name})))
+            }
+        },
+        _ => return Err("unknown profile action".into()),
+    })
 }

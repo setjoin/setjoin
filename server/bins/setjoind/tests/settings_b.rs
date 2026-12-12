@@ -1,25 +1,11 @@
-//! F19 slice `settings-b`: frozen-Go oracle replayed without a Go upstream.
-use crate::common;
-use crate::settings_oracle;
-macro_rules! case {
-    ($name:ident, $action:literal, $kind:literal) => {
-        #[tokio::test]
-        async fn $name() -> Result<(), common::BoxError> {
-            settings_oracle::run("settings-b", $action, $kind, None).await
-        }
-    };
-}
+//! Notification preferences, VIP senders, automatic replies, delegation and offline sync.
+use crate::settings_oracle::case;
 
 case!(notif_get_success, "notif-get", "success");
 case!(notif_get_foreign, "notif-get", "foreign");
 case!(notif_get_dnd, "notif-get", "dnd");
 case!(notif_get_null_cols, "notif-get", "null-cols");
 case!(notif_get_ignored_query, "notif-get", "ignored-query");
-case!(
-    notif_get_success_status_mutant,
-    "notif-get",
-    "success-status-mutant"
-);
 
 case!(notif_put_success, "notif-put", "success");
 case!(notif_put_foreign, "notif-put", "foreign");
@@ -49,21 +35,21 @@ case!(notif_put_no_dnd, "notif-put", "no-dnd");
 case!(notif_put_fold, "notif-put", "fold");
 case!(notif_put_wrong_type, "notif-put", "wrong-type");
 case!(notif_put_trailing, "notif-put", "trailing");
+case!(notif_put_bad_wrapper, "notif-put", "bad-wrapper");
+case!(notif_put_invalid_close, "notif-put", "invalid-close");
+case!(notif_put_bad_policy_value, "notif-put", "bad-policy-value");
+case!(notif_put_bad_chat_value, "notif-put", "bad-chat-value");
+case!(notif_put_bad_dnd_value, "notif-put", "bad-dnd-value");
+case!(notif_put_days_overflow_value, "notif-put", "overflow-value");
+case!(notif_put_bad_mail_value, "notif-put", "bad-mail-value");
+case!(notif_put_unknown, "notif-put", "unknown");
+case!(notif_put_nested_array, "notif-put", "nested-array");
+case!(notif_put_policy_preserve, "notif-put", "policy-preserve");
 case!(notif_put_repeat, "notif-put", "repeat");
-case!(
-    notif_put_success_status_mutant,
-    "notif-put",
-    "success-status-mutant"
-);
 
 case!(vip_get_success, "vip-get", "success");
 case!(vip_get_foreign, "vip-get", "foreign");
 case!(vip_get_ignored_query, "vip-get", "ignored-query");
-case!(
-    vip_get_success_status_mutant,
-    "vip-get",
-    "success-status-mutant"
-);
 
 case!(vip_put_success, "vip-put", "success");
 case!(vip_put_foreign, "vip-put", "foreign");
@@ -80,23 +66,14 @@ case!(vip_put_blank, "vip-put", "blank");
 case!(vip_put_nbsp, "vip-put", "nbsp");
 case!(vip_put_wrong_type, "vip-put", "wrong-type");
 case!(vip_put_bad_json, "vip-put", "bad-json");
+case!(vip_put_extra_field, "vip-put", "extra-field");
 case!(vip_put_repeat, "vip-put", "repeat");
-case!(
-    vip_put_success_status_mutant,
-    "vip-put",
-    "success-status-mutant"
-);
 
 case!(vacation_get_success, "vacation-get", "success");
 case!(vacation_get_foreign, "vacation-get", "foreign");
 case!(vacation_get_null_html, "vacation-get", "null-html");
 case!(vacation_get_no_dates, "vacation-get", "no-dates");
 case!(vacation_get_ignored_query, "vacation-get", "ignored-query");
-case!(
-    vacation_get_success_status_mutant,
-    "vacation-get",
-    "success-status-mutant"
-);
 
 case!(vacation_put_success, "vacation-put", "success");
 case!(vacation_put_foreign, "vacation-put", "foreign");
@@ -119,12 +96,12 @@ case!(vacation_put_long, "vacation-put", "long");
 case!(vacation_put_wrong_type, "vacation-put", "wrong-type");
 case!(vacation_put_null_body, "vacation-put", "null-body");
 case!(vacation_put_bad_json, "vacation-put", "bad-json");
-case!(vacation_put_repeat, "vacation-put", "repeat");
 case!(
-    vacation_put_success_status_mutant,
+    vacation_put_missing_enabled,
     "vacation-put",
-    "success-status-mutant"
+    "missing-enabled"
 );
+case!(vacation_put_repeat, "vacation-put", "repeat");
 
 case!(delegation_get_success, "delegation-get", "success");
 case!(delegation_get_foreign, "delegation-get", "foreign");
@@ -132,11 +109,6 @@ case!(
     delegation_get_ignored_query,
     "delegation-get",
     "ignored-query"
-);
-case!(
-    delegation_get_success_status_mutant,
-    "delegation-get",
-    "success-status-mutant"
 );
 
 case!(delegation_put_success, "delegation-put", "success");
@@ -174,12 +146,13 @@ case!(delegation_put_fold, "delegation-put", "fold");
 case!(delegation_put_null_body, "delegation-put", "null-body");
 case!(delegation_put_bad_json, "delegation-put", "bad-json");
 case!(delegation_put_array_body, "delegation-put", "array-body");
-case!(delegation_put_repeat, "delegation-put", "repeat");
+case!(delegation_put_webmail, "delegation-put", "webmail");
 case!(
-    delegation_put_success_status_mutant,
+    delegation_put_missing_enabled,
     "delegation-put",
-    "success-status-mutant"
+    "missing-enabled"
 );
+case!(delegation_put_repeat, "delegation-put", "repeat");
 
 case!(sync_put_success, "sync-put", "success");
 // sync_put_toggle_off / sync_put_connectivity_off removed (#762): feature.offline_mail and feature.connectivity_aware_sync retired.
@@ -206,8 +179,38 @@ case!(sync_put_opt_out, "sync-put", "opt-out");
 case!(sync_put_fold, "sync-put", "fold");
 case!(sync_put_null_body, "sync-put", "null-body");
 case!(sync_put_repeat, "sync-put", "repeat");
+case!(sync_put_scheduling_only, "sync-put", "scheduling-only");
+case!(sync_put_switch_only, "sync-put", "switch-only");
+case!(sync_put_legacy_no_background, "sync-put", "no-background");
+case!(sync_put_null_window, "sync-put", "null-window");
+case!(sync_put_null_background, "sync-put", "null-background");
+case!(sync_put_at_limit, "sync-put", "at-limit");
+case!(sync_put_over_limit, "sync-put", "over-limit");
+
 case!(
-    sync_put_success_status_mutant,
+    vacation_get_mailbox_read_error,
+    "vacation-get",
+    "mailbox-read-error"
+);
+case!(
+    vacation_put_mailbox_read_error,
+    "vacation-put",
+    "mailbox-read-error"
+);
+case!(
+    sync_put_mailbox_read_error,
     "sync-put",
-    "success-status-mutant"
+    "mailbox-read-error"
+);
+case!(sync_put_device_read_error, "sync-put", "device-read-error");
+case!(sync_put_refresh_error, "sync-put", "refresh-error");
+case!(notif_get_extra_query, "notif-get", "extra-query");
+case!(vip_get_extra_query, "vip-get", "extra-query");
+case!(vacation_get_extra_query, "vacation-get", "extra-query");
+case!(delegation_get_extra_query, "delegation-get", "extra-query");
+case!(delegation_get_read_error, "delegation-get", "read-error");
+case!(
+    delegation_get_missing_worker,
+    "delegation-get",
+    "worker-unavailable"
 );

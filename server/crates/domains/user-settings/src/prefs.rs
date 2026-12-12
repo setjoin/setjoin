@@ -48,8 +48,8 @@ pub async fn notification_get(
         );
         Some(out)
     };
-    let items: Vec<String> = rows.iter().filter_map(render).collect();
-    Ok(done(format!("{{\"preferences\":[{}]}}", items.join(","))))
+    let items = super::render_rows(&rows, render)?;
+    Ok(done(format!("{{\"preferences\":[{}]}}", items)))
 }
 
 #[derive(Default)]
@@ -131,7 +131,7 @@ pub async fn vip_get(
         .first()
         .and_then(|r| r.try_get(0).ok())
         .ok_or_else(invalid)?;
-    let list: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+    let list: Vec<String> = serde_json::from_str(&raw).map_err(|_| invalid())?;
     Ok(done(format!(
         "{{\"senders\":[{}]}}",
         list.iter().map(|t| s(t)).collect::<Vec<_>>().join(",")
@@ -162,15 +162,17 @@ pub async fn vip_put(
 
 // ---- automatic replies ----
 
-pub async fn primary_mailbox(factory: &TxFactory, user: &UserPrincipal) -> Option<i64> {
+pub async fn primary_mailbox(
+    factory: &TxFactory,
+    user: &UserPrincipal,
+) -> Result<Option<i64>, StatementFailure> {
     let uid = user.user().get();
     factory
         .run_user_read_contract(user, &crate::sql::PRIMARY_MAILBOX, &[&uid])
-        .await
-        .ok()?
-        .first()?
-        .try_get(0)
-        .ok()
+        .await?
+        .first()
+        .map(|r| r.try_get(0).map_err(|_| invalid()))
+        .transpose()
 }
 
 pub const VACATION_DEFAULT: &str = "{\"enabled\":false,\"subject\":\"\",\"body_internal\":\"\",\"body_internal_html\":\"\",\"body_external\":\"\",\"body_external_html\":\"\",\"start_date\":null,\"end_date\":null,\"external_audience\":\"all\"}";
@@ -229,7 +231,7 @@ pub fn valid_external_audience(v: &str) -> bool {
     matches!(v, "all" | "contacts" | "none")
 }
 
-/// Go's `SELECT set_vacation(...)` on the caller's primary mailbox.
+/// Save automatic replies under the primary mailbox capability.
 pub async fn vacation_put(
     factory: &TxFactory,
     cap: &MutateCapability,
@@ -287,17 +289,6 @@ pub fn parse_delegation_get(rows: &[Row]) -> Result<String, StatementFailure> {
         opt_text(starts),
         opt_text(ends)
     )))
-}
-
-pub async fn delegation_get(
-    factory: &TxFactory,
-    user: &UserPrincipal,
-) -> Result<String, StatementFailure> {
-    let uid = user.user().get();
-    let rows = factory
-        .run_user_read_contract(user, &crate::sql::DELEGATION_GET, &[&uid])
-        .await?;
-    parse_delegation_get(&rows)
 }
 
 pub async fn delegation_put(

@@ -1,9 +1,7 @@
-//! Consolidated integration test suite `suite_settings` (preserves exact submodule test coverage).
+//! User settings, profile and account behavior over live HTTP and PostgreSQL.
 
-#[allow(dead_code)]
 pub mod common;
-#[allow(dead_code)]
-pub mod settings_oracle;
+mod settings_oracle;
 
 #[path = "settings_a.rs"]
 mod settings_a;

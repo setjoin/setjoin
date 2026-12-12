@@ -4,13 +4,12 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 use super::{Req, Seed};
 use crate::common::BoxError;
-use serde_json::{json, Value};
+use serde_json::json;
 use setjoin_conformance::fixture::Account;
 
 pub const CURRENT_JTI: &str = "settings3-current";
 
-/// `(method, inventory pattern)` for an action.
-pub fn route(action: &str) -> (&'static str, &'static str) {
+fn route(action: &str) -> (&'static str, &'static str) {
     match action {
         "sessions-list" => ("GET", "/user/sessions"),
         "session-revoke" => ("DELETE", "/user/sessions/{id}"),
@@ -20,17 +19,6 @@ pub fn route(action: &str) -> (&'static str, &'static str) {
         "secure-account" => ("POST", "/user/sign-ins/secure-account"),
         "security-score" => ("GET", "/user/security-score"),
         _ => panic!("unknown settings-c action {action}"),
-    }
-}
-
-/// The status Go answers; `None` leaves the recorded status unchecked.
-pub fn wanted(action: &str, label: &str) -> Option<u16> {
-    match (action, label) {
-        (
-            "session-revoke",
-            "foreign" | "foreign-token" | "unknown" | "revoke-all-word" | "repeat",
-        ) => Some(404),
-        _ => Some(200),
     }
 }
 
@@ -116,14 +104,8 @@ pub async fn seed(
     action: &str,
     label: &str,
 ) -> Result<Seed, BoxError> {
-    let mut names: Vec<(&'static str, i64, String)> = vec![];
     let mut vars = std::collections::BTreeMap::new();
-    let mut text_masks = vec![];
     let foreign = label == "foreign";
-    let mut undo = vec![format!(
-        "DELETE FROM sessions WHERE user_id IN ({0},{1}); DELETE FROM login_events WHERE user_id IN ({0},{1}); DELETE FROM device_registry WHERE user_id IN ({0},{1}); DELETE FROM devices WHERE user_id IN ({0},{1}); DELETE FROM oauth_tokens WHERE user_id IN ({0},{1}); DELETE FROM session_revocations WHERE user_id IN ({0},{1})",
-        a.user, b.user
-    )];
     let sessionish = matches!(
         action,
         "sessions-list" | "session-revoke" | "sessions-revoke-all" | "secure-account"
@@ -156,11 +138,6 @@ pub async fn seed(
         )
         .await?;
         vars.insert("o1", o1);
-        names.push(("id", o1, "<other-token>".into()));
-        text_masks.push((
-            format!("\"id\":\"{o1}\""),
-            "\"id\":\"<other-token>\"".into(),
-        ));
         if !foreign {
             web(
                 owner,
@@ -312,9 +289,7 @@ pub async fn seed(
                     issued,
                 )
                 .await?;
-                vars.insert(key_static(key), id);
-                names.push(("id", id, format!("<{key}>")));
-                text_masks.push((format!("\"id\":\"{id}\""), format!("\"id\":\"<{key}>\"")));
+                vars.insert(key, id);
             }
         }
     }
@@ -427,6 +402,11 @@ pub async fn seed(
         }
     }
     if matches!(action, "login-history" | "security-score") {
+        if label == "late-decode" {
+            // The normal monthly partitions cannot hold a non-finite date.
+            // This test-only partition is private to the exclusive case DB.
+            owner.batch_execute(&format!("CREATE TABLE login_events_settings_{} PARTITION OF login_events FOR VALUES FROM (MINVALUE) TO ('0001-01-01 00:00:00+00')",a.user)).await?;
+        }
         let event = "INSERT INTO login_events(user_id,success,occurred_at,source_ip,location,device_name,platform,client,protocol,auth_method,fail_reason,session_id) VALUES($1,$2,now() - $3::text::interval,$4::text::inet,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id";
         let insert = |user: i64,
                       ok: bool,
@@ -541,8 +521,18 @@ pub async fn seed(
                     None,
                 )
                 .await?;
-                for (n, id) in [e1, e2, e3, e4, e5, e6].into_iter().enumerate() {
-                    names.push(("id", id, format!("<event-{}>", n + 1)));
+                vars.extend([
+                    ("e1", e1),
+                    ("e2", e2),
+                    ("e3", e3),
+                    ("e4", e4),
+                    ("e5", e5),
+                    ("e6", e6),
+                ]);
+                if label == "late-decode" {
+                    // PostgreSQL renders a non-finite timestamp as NULL via
+                    // to_char. It sorts last, behind five readable rows.
+                    owner.execute("UPDATE login_events SET occurred_at='-infinity' WHERE user_id=$1 AND id=$2",&[&a.user,&e6]).await?;
                 }
             }
             insert(
@@ -633,40 +623,31 @@ pub async fn seed(
             )
             .await?;
     }
-    vars.insert("actor", a.user);
-    vars.insert("other", b.user);
+    // Force a real rejection after the reducer has changed account rows.
+    // Both checks are limited to the test actor and dropped in cleanup.
+    if label == "audit-refused" {
+        owner.batch_execute(&format!("ALTER TABLE admin_audit_log ADD CONSTRAINT settings_reject_audit_{0} CHECK (user_id IS DISTINCT FROM {0} OR action<>'revoke_user_sessions') NOT VALID",a.user)).await?;
+    }
+    if label == "notify-refused" {
+        owner.batch_execute(&format!("ALTER TABLE notify_intents ADD CONSTRAINT settings_reject_notice_{0} CHECK (CASE WHEN channel='session_revoke' THEN payload::jsonb->>'user_id' IS DISTINCT FROM '{0}' ELSE TRUE END) NOT VALID",a.user)).await?;
+    }
     Ok(Seed {
-        names,
         vars,
         extra_users: vec![],
-        undo: std::mem::take(&mut undo),
-        text_masks,
     })
 }
 
-fn key_static(key: &str) -> &'static str {
-    match key {
-        "ta" => "ta",
-        "ta2" => "ta2",
-        "tb" => "tb",
-        "tc" => "tc",
-        "td" => "td",
-        "te" => "te",
-        "tf" => "tf",
-        "tg" => "tg",
-        _ => "th",
-    }
-}
-
 pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
-    let (_, pattern) = route(action);
-    let var = |k: &str| seed.vars.get(k).copied().unwrap_or(0);
+    let (method, pattern) = route(action);
+    let var = |k: &str| seed.vars[k];
     let mut path = pattern.to_owned();
     let mut query = String::new();
     let mut body = String::new();
     if action == "session-revoke" {
         let id = match label {
-            "success" | "repeat" => "settings3-web2".to_owned(),
+            "success" | "repeat" | "audit-refused" | "notify-refused" => {
+                "settings3-web2".to_owned()
+            }
             "current" => CURRENT_JTI.to_owned(),
             "oauth-family" => var("ta").to_string(),
             "rotated-child" => var("ta2").to_string(),
@@ -683,6 +664,7 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
         path = format!("/user/sessions/{id}");
     }
     match (action, label) {
+        (_, "extra-query") => query = "?x=ignored&n=2".into(),
         (_, "ignored-query") => query = "?limit=-1&x=%zz&outcome=failed".into(),
         ("login-history", "outcome-success") => query = "?outcome=success".into(),
         ("login-history", "outcome-failed") => query = "?outcome=failed".into(),
@@ -702,40 +684,354 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
         _ => {}
     }
     Req {
+        method,
         path,
         query,
-        recorded_body: body.clone(),
-        body,
+        body: body.into_bytes(),
     }
 }
 
-pub async fn snapshot(
-    owner: &tokio_postgres::Client,
-    a: &Account,
-    b: &Account,
-    seed: &Seed,
-) -> Result<Value, BoxError> {
-    let who = |column: &str| {
-        format!(
-            "CASE {column} WHEN {} THEN 'actor' WHEN {} THEN 'other' ELSE {column}::text END",
-            a.user, b.user
-        )
+use super::live::{stamp, unique, Case, Changes, Reply};
+use jiff::Timestamp;
+
+pub(super) fn sessions(case: &Case<'_>, _: &mut Changes) -> Result<Reply, BoxError> {
+    let ids = &case.seed.vars;
+    let list = match case.label {
+        "foreign" => json!([]),
+        "success" | "extra-query" => json!([
+            {"id":CURRENT_JTI,"kind":"web","client_id":"","device":"Firefox <b>","location":"203.0.113.5",
+             "last_used_at":"2026-10-01T10:00:05Z","auth_method":"password","current":true},
+            {"id":ids["ta"].to_string(),"kind":"oauth","client_id":"mobile","device":"","location":"",
+             "last_used_at":"2026-10-01T10:00:04Z","auth_method":"imap","current":false},
+            {"id":"settings3-web2","kind":"web","client_id":"","device":"","location":"",
+             "last_used_at":"2026-10-01T10:00:03Z","auth_method":"webauthn","current":false},
+            {"id":ids["tc"].to_string(),"kind":"oauth","client_id":"Thunderbird","device":"","location":"",
+             "last_used_at":"2026-10-01T10:00:02Z","auth_method":"smtp","current":false},
+            {"id":ids["tb"].to_string(),"kind":"oauth","client_id":"","device":"","location":"",
+             "last_used_at":"2026-10-01T10:00:01Z","auth_method":"","current":false},
+            {"id":ids["th"].to_string(),"kind":"oauth","client_id":"","device":"","location":"",
+             "last_used_at":"2026-10-01T10:00:00Z","auth_method":"","current":false}
+        ]),
+        _ => return Err("unknown sessions request".into()),
     };
-    let label_of = seed
-        .names
+    Ok(Reply::Json(json!({"sessions":list})))
+}
+
+pub(super) fn devices(case: &Case<'_>, _: &mut Changes) -> Result<Reply, BoxError> {
+    let list = match case.label {
+        "foreign" => json!([]),
+        "success" | "extra-query" => json!([
+            {"device_fingerprint":"hash-aaa","device_name":"Pixel & co","platform":"android",
+             "last_seen":"2026-10-01 10:00:09.123456 +0000 UTC","trust_tier":"known",
+             "created_at":"2026-10-01 10:00:01 +0000 UTC","has_active_session":false,"is_current_device":false},
+            {"device_fingerprint":"hash-bbb","device_name":"hash-bbb","platform":"",
+             "last_seen":"2026-10-01 10:00:08 +0000 UTC","trust_tier":"risky",
+             "created_at":"2026-10-01 10:00:02 +0000 UTC","has_active_session":false,"is_current_device":false},
+            {"device_fingerprint":"hash-ccc","device_name":"Agent/2 <x>","platform":"ios",
+             "last_seen":"2026-10-01 10:00:07 +0000 UTC","trust_tier":"managed",
+             "created_at":"2026-10-01 10:00:03.5 +0000 UTC","has_active_session":false,"is_current_device":false}
+        ]),
+        _ => return Err("unknown devices request".into()),
+    };
+    Ok(Reply::Json(json!({"devices":list})))
+}
+
+pub(super) fn history(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxError> {
+    let (indices, total): (&[usize], usize) = match case.label {
+        "empty" | "foreign" => {
+            return Ok(Reply::Json(
+                json!({"failed_distinct":{"count":0,"locations":0,"since":""},"items":[],"total":0}),
+            ))
+        }
+        "late-decode" => return Ok(Reply::Problem(500, "database error")),
+        "outcome-success" | "encoded-outcome" => (&[0, 2, 5], 3),
+        "outcome-failed" | "outcome-other" => (&[1, 3, 4], 3),
+        "limit" => (&[0, 1], 6),
+        "offset" => (&[2, 3], 6),
+        // Total is supplied by the page's window function. An empty page
+        // has no count row. The failure summary still covers the whole week.
+        "offset-past-end" | "range-offset" => (&[], 0),
+        "negative-offset" | "plus-limit" => (&[0, 1, 2], 6),
+        "success" | "extra-query" | "bad-limit" | "big-limit" | "zero-limit" | "range-limit" => {
+            (&[0, 1, 2, 3, 4, 5], 6)
+        }
+        _ => return Err("unknown history request".into()),
+    };
+    let mut all = Vec::new();
+    for (name, ip, location, device, client, method, ok, reason) in [
+        (
+            "e1",
+            "203.0.113.7",
+            "Berlin, DE",
+            "Pixel",
+            "web",
+            "password",
+            true,
+            "",
+        ),
+        (
+            "e2",
+            "203.0.113.8",
+            "Paris",
+            "Laptop",
+            "imap",
+            "password",
+            false,
+            "bad <password>",
+        ),
+        ("e3", "", "", "", "", "", true, ""),
+        (
+            "e4",
+            "2001:db8::7",
+            "Paris",
+            "",
+            "smtp",
+            "app_password",
+            false,
+            "",
+        ),
+        (
+            "e5",
+            "203.0.113.8",
+            "Oslo",
+            "Laptop",
+            "web",
+            "totp",
+            false,
+            "expired code",
+        ),
+        (
+            "e6",
+            "203.0.113.9",
+            "Berlin, DE",
+            "Pixel",
+            "web",
+            "webauthn",
+            true,
+            "",
+        ),
+    ] {
+        let id = case.seed.vars[name];
+        let row = unique(&changes.rows["events"], |r| {
+            r["id"] == id && r["user_id"] == case.actor.user
+        })?;
+        let when = Timestamp::from_second(stamp(&row["occurred_at"])?.as_second())?.to_string();
+        let mut item = json!({"id":id,"occurred_at":when,"source_ip":ip,"location":location,
+            "device_name":device,"platform":"linux","client":client,"protocol":if client.is_empty(){""}else{"http"},
+            "auth_method":method,"success":ok,"current":name=="e1"});
+        if !reason.is_empty() {
+            item["fail_reason"] = json!(reason);
+        }
+        all.push(item);
+    }
+    let items = indices.iter().map(|i| &all[*i]).collect::<Vec<_>>();
+    Ok(Reply::Json(
+        json!({"failed_distinct":{"count":3,"locations":2,"since":all[4]["occurred_at"]},"items":items,"total":total}),
+    ))
+}
+
+pub(super) fn score(case: &Case<'_>, _: &mut Changes) -> Result<Reply, BoxError> {
+    let (score, totp, codes, failures, devices) = match case.label {
+        "success" => (90, true, true, 1, 2),
+        "perfect" => (100, true, true, 0, 2),
+        "baseline" => (50, false, false, 2, 6),
+        "foreign" => (65, false, false, 0, 0),
+        "five" => (65, false, false, 0, 5),
+        "empty-codes" | "totp-only" => (85, true, false, 0, 2),
+        "codes-only" => (80, false, true, 0, 2),
+        "extra-query" => (65, false, false, 0, 2),
+        _ => return Err("unknown score request".into()),
+    };
+    let checks = [
+        if totp {
+            json!({"name":"TOTP enabled","pass":true,"points":20})
+        } else {
+            json!({"action":"Enable two-factor authentication","name":"TOTP enabled","pass":false,"points":0})
+        },
+        if codes {
+            json!({"name":"Backup codes","pass":true,"points":15,"remaining":3})
+        } else {
+            json!({"action":"Generate backup codes","name":"Backup codes","pass":false,"points":0})
+        },
+        if failures == 0 {
+            json!({"name":"No recent failed logins","pass":true,"points":10})
+        } else {
+            json!({"name":"No recent failed logins","pass":false,"points":0,"recent_fails":failures})
+        },
+        if devices == 6 {
+            json!({"action":"Review and remove unused devices","device_count":6,"name":"Device count <= 5","pass":false,"points":0})
+        } else {
+            json!({"device_count":devices,"name":"Device count <= 5","pass":true,"points":5})
+        },
+    ];
+    Ok(Reply::Json(json!({"score":score,"checks":checks})))
+}
+
+use super::live::inserted_id;
+use setjoin_conformance::check;
+
+enum Scope {
+    One(&'static str),
+    Family(&'static str),
+    All,
+}
+
+fn revoke_tokens(case: &Case<'_>, changes: &mut Changes, keys: &[&str]) -> Result<(), BoxError> {
+    let mut at = None;
+    for key in keys {
+        let id = case.seed.vars[key];
+        let row = check::row_mut(&mut changes.rows["tokens"], "id", &json!(id))?;
+        if row["user_id"] != case.actor.user || !row["revoked_at"].is_null() {
+            return Err("unexpected prior token state".into());
+        }
+        let new = unique(&case.after["tokens"], |t| t["id"] == id)?;
+        let when = case.generated(&new["revoked_at"])?;
+        // Each group is changed by one statement in one transaction.
+        if let Some(first) = &at {
+            check::same("revoked timestamp", first, &when)?;
+        }
+        at = Some(when.clone());
+        row["revoked_at"] = when;
+        row["revoked_by"] = json!(case.actor.user);
+    }
+    Ok(())
+}
+
+fn remove_session(case: &Case<'_>, changes: &mut Changes, id: &str) -> Result<(), BoxError> {
+    let rows = changes.rows["sessions"].as_array_mut().ok_or("sessions")?;
+    let old = rows
         .iter()
-        .filter(|n| n.0 == "id")
-        .map(|(_, id, label)| format!("WHEN {id} THEN '{label}'"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let label_of = if label_of.is_empty() {
-        "id::text".to_owned()
-    } else {
-        format!("CASE id {label_of} ELSE id::text END")
+        .position(|s| s["user_id"] == case.actor.user && s["id"] == id)
+        .ok_or("missing account session")?;
+    rows.remove(old);
+    Ok(())
+}
+
+fn assert_revocation(case: &Case<'_>, changes: &mut Changes, which: Scope) -> Result<(), BoxError> {
+    let user = case.actor.user;
+    let (scope, jti, family, reason) = match which {
+        Scope::One(id) => ("jti", Some(id), None, "user_revoke_one"),
+        Scope::Family(family) => ("family", None, Some(family), "user_revoke_one"),
+        Scope::All => ("all", None, None, "user_revoke_all"),
     };
-    let sessions = super::rows(owner, &format!("SELECT jsonb_build_object('who',{},'id',id)::text FROM sessions WHERE user_id IN ({},{}) ORDER BY user_id=0, id", who("user_id"), a.user, b.user)).await?;
-    let tokens = super::rows(owner, &format!("SELECT jsonb_build_object('who',{},'token',{label_of},'revoked',revoked_at IS NOT NULL,'revoked_by',CASE WHEN revoked_by IS NULL THEN NULL ELSE {} END)::text FROM oauth_tokens WHERE user_id IN ({},{}) ORDER BY user_id=0, {label_of}", who("user_id"), who("revoked_by"), a.user, b.user)).await?;
-    let revocations = super::rows(owner, &format!("SELECT jsonb_build_object('who',{},'scope',scope,'jti',jti,'family',family_id,'reason',reason,'created_by',{},'live',expires_at > now())::text FROM session_revocations WHERE user_id IN ({},{}) ORDER BY user_id=0, scope, jti, family_id", who("user_id"), who("created_by"), a.user, b.user)).await?;
-    let users = super::rows(owner, &format!("SELECT jsonb_build_object('who',{},'must_change_password',must_change_password)::text FROM users WHERE id IN ({},{}) ORDER BY id=0, id", who("id"), a.user, b.user)).await?;
-    Ok(json!({"sessions":sessions,"oauth_tokens":tokens,"revocations":revocations,"users":users}))
+    let before = &mut changes.rows["revocations"];
+    let new = unique(&case.after["revocations"], |r| r["user_id"] == user)?;
+    let id = inserted_id(before, new)?;
+    let at = case
+        .intent_time
+        .as_ref()
+        .ok_or("missing revocation intent")?;
+    let expiry = stamp(&new["expires_at"])?;
+    let lifetime = jiff::SignedDuration::from_hours(31 * 24);
+    if !(case.start..=case.end).contains(&expiry.checked_sub(lifetime)?) {
+        return Err("expected a 31-day revocation".into());
+    }
+    let payload = json!({"user_id":user,"scope":scope,"not_before":at,"jti":jti,"family_id":family,"expires_at":new["expires_at"]});
+    let mut row = payload.clone();
+    row["id"] = json!(id);
+    row["reason"] = json!(reason);
+    row["created_by"] = json!(user);
+    row["created_at"] = at.clone();
+    let rows = before.as_array_mut().ok_or("revocations")?;
+    if case.second {
+        // A repeated revoke-all replaces the previous watermark.
+        let old = rows
+            .iter()
+            .position(|r| r["user_id"] == user && r["scope"] == "all")
+            .ok_or("missing earlier revocation")?;
+        rows.remove(old);
+    }
+    rows.push(row);
+    changes.audit = Some(
+        json!({"user_id":user,"ip":null,"action":"revoke_user_sessions","target_type":"user",
+                              "target_id":user,"before_state":null,"after_state":payload,"notes":null}),
+    );
+    changes.event = Some(("session_revoke".into(), payload));
+    Ok(())
+}
+
+fn single(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxError> {
+    let scope = match case.label {
+        "audit-refused" | "notify-refused" => return Ok(Reply::Problem(500, "database error")),
+        "unknown" | "foreign" | "foreign-token" | "revoke-all-word" => None,
+        "repeat" if case.second => None,
+        "success" | "repeat" | "encoded" => Some(Scope::One("settings3-web2")),
+        "current" => Some(Scope::One(CURRENT_JTI)),
+        "oauth-family" | "rotated-child" => Some(Scope::Family(F1)),
+        "app-password" => Some(Scope::Family(F2)),
+        "revoked-token" => Some(Scope::Family(F4)),
+        "oauth-legacy" | "expired-token" => {
+            // Legacy records have no family, so the direct update has
+            // neither a revocation watermark nor a notification.
+            let key = if case.label == "oauth-legacy" {
+                "tb"
+            } else {
+                "tf"
+            };
+            revoke_tokens(case, changes, &[key])?;
+            return Ok(
+                changes.committed("session.revoke", Reply::Json(json!({"status":"revoked"})))
+            );
+        }
+        _ => return Err("unknown single revoke".into()),
+    };
+    let Some(scope) = scope else {
+        return Ok(changes.committed("session.revoke", Reply::Problem(404, "not found")));
+    };
+    match scope {
+        Scope::One(id) => remove_session(case, changes, id)?,
+        Scope::Family(F1) => revoke_tokens(case, changes, &["ta", "ta2"])?,
+        Scope::Family(F2) => revoke_tokens(case, changes, &["tc"])?,
+        Scope::Family(F4) => revoke_tokens(case, changes, &["td"])?,
+        _ => return Err("unknown revoke scope".into()),
+    }
+    assert_revocation(case, changes, scope)?;
+    Ok(changes.committed("session.revoke", Reply::Json(json!({"status":"revoked"}))))
+}
+
+pub(super) fn commands(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxError> {
+    if case.action == "session-revoke" {
+        return single(case, changes);
+    }
+    if !matches!(
+        case.label,
+        "success" | "foreign" | "repeat" | "bad-body" | "extra-query"
+    ) {
+        return Err("unexpected account command".into());
+    }
+    if case.label != "foreign" && !case.second {
+        for id in [CURRENT_JTI, "settings3-web2", "settings3-expired"] {
+            remove_session(case, changes, id)?;
+        }
+        // Include the expired and rotated rows. Preserve the pre-revoked one.
+        revoke_tokens(
+            case,
+            changes,
+            &["ta", "ta2", "tb", "tc", "td", "tf", "tg", "th"],
+        )?;
+    }
+    if case.action == "sessions-revoke-all" {
+        assert_revocation(case, changes, Scope::All)?;
+        return Ok(changes.committed(
+            "sessions.revoke_all",
+            Reply::Json(json!({"status":"revoked-all"})),
+        ));
+    }
+    let user = case.actor.user;
+    let row = check::row_mut(&mut changes.rows["users"], "id", &json!(user))?;
+    row["must_change_password"] = json!(true);
+    let at = case
+        .intent_time
+        .as_ref()
+        .ok_or("missing account notification")?;
+    changes.audit = Some(
+        json!({"user_id":user,"ip":"127.0.0.1","action":"secure_account","target_type":"user",
+                              "target_id":user,"before_state":null,"after_state":null,"notes":"user_self_report"}),
+    );
+    changes.event = Some((
+        "admin:alert".into(),
+        json!({"kind":"secure_account","user_id":user,"actor":user,
+                            "reason":"user_self_report","at":at}),
+    ));
+    Ok(changes.committed("account.secure", Reply::Json(json!({"status":"secured"}))))
 }

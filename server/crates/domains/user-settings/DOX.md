@@ -1,131 +1,119 @@
-# User mail settings and profile (F19, #306..#309)
+# User settings and profile (F19)
 
-All 29 F19 routes are ON; F19 has no workers. `inventory_guard` asserts every F19 route is ON.
+All 29 routes mount under `/api`. The [gateway adapter](../../admin-adapters/src/user_settings.rs)
+admits a member and derives the principal from the verified request. Path IDs, query
+parameters and request fields select targets only. [SQL contracts](src/sql.rs) bind
+the actor or the authorized primary mailbox. Mutations use one receipted statement
+or a reducer for changes spanning multiple statements.
 
-`setjoin-user-settings` depends only on foundation crates (`http-wire`, `authz`, `contracts`, `db`, `pg`)
-and no other family crate. The gateway adapter `crates/admin-adapters/src/user_settings.rs`
-translates HTTP (one `Intercept`, a method/pattern `action()` table); business authority
-stays in reducers or Go's own single statement. Every F19 route is gated by Go's
-`requireAuth` only: the actor comes from the sealed auth context, path ids, query strings
-and bodies name targets and never grant authority, and the verified user sits in the same
-WHERE as every write (R1-R3). A missing or failed token check forwards the untouched request
-to Go. Frozen Go is authoritative (ARCH-029/030). Later slices add modules here and arms to
-the adapter's table; they reuse `scope`, `envelope`, `command`, `done`, `s`, `nano`,
-`go_marshal` and `go_f64` in `lib.rs`.
+| Source | Operations |
+| --- | --- |
+| [Mail preferences](src/settings.rs) (#306) | GET and PUT for `/settings/imap`, `/settings/view`, `/settings/undo-send`, `/settings/newsletter-bundles`. GET `/settings/signatures-list`, PUT `/settings/signatures`, DELETE `/settings/signatures/{id}`. |
+| [User preferences](src/prefs.rs) and [offline sync](src/sync.rs) (#307) | GET and PUT for `/user/notification-preferences`, `/user/vip-senders`, `/user/automatic-replies`, `/user/approval-delegation`. PUT `/user/offline/sync-preferences`. |
+| [Account settings](src/security.rs) (#308) | GET `/user/sessions`, `/user/devices`, `/user/login-history`, `/user/security-score`. DELETE `/user/sessions/{id}`. POST `/user/sessions/revoke-all` and `/user/sign-ins/secure-account`. |
+| [Profile](src/profile.rs) (#309) | POST `/user/profile` and GET `/user/quota`. |
 
-## Slice map (all 29 F19 inventory entries, exactly one slice each)
+## HTTP and database behavior
 
-Guard: `inventory_guard::user_settings_slice_ownership_is_exhaustive_and_disjoint`.
+JSON requests use the shared [wire parser](../../http-wire/DOX.md). Require a single
+complete UTF-8 document within the body limit. Reject duplicate keys, invalid Unicode,
+trailing values and incorrect field types. Closed objects accept exact field names.
+A malformed percent escape in a URL is rejected before dispatch. Successful JSON
+responses end with a newline and preserve ordinary Unicode and literal HTML characters.
+The IMAP, view, newsletter and signature writes return a JSON status acknowledgement
+with the existing `text/plain; charset=utf-8` media type. HTTP errors use RFC 9457
+`application/problem+json`, with an empty `instance` unless the route supplies one.
 
-| Slice | Routes | State |
-| --- | --- | --- |
-| `settings-a` (#306, `src/settings.rs`) | 11: `/settings/imap`, `/settings/view`, `/settings/undo-send`, `/settings/newsletter-bundles` (GET+PUT each), `GET /settings/signatures-list`, `PUT /settings/signatures`, `DELETE /settings/signatures/{id}` | ON |
-| `settings-b` (#307, `src/prefs.rs`, `src/sync.rs`) | 9: `/user/notification-preferences`, `/user/vip-senders`, `/user/automatic-replies`, `/user/approval-delegation` (GET+PUT each), `PUT /user/offline/sync-preferences` | ON |
-| `settings-c` (#308, `src/security.rs`) | 7: `/user/sessions`, `DELETE /user/sessions/{id}`, `POST /user/sessions/revoke-all`, `GET /user/devices`, `GET /user/login-history`, `POST /user/sign-ins/secure-account`, `GET /user/security-score` | ON |
-| `profile` (#309, `src/profile.rs`) | 2: `POST /user/profile`, `GET /user/quota` | ON |
+A failed query, undecodable row or failed transaction end returns an error. A failed
+member admission can return 503 before the settings handler runs. Missing optional
+data uses the defaults described below. Keep transaction outcome handling distinct
+from validation failures. A committed operation can have a response other than 200,
+including a missing target reported by a reducer.
 
-Every route mounts at `/api` (`inventory.rs` lists family 19). The oracle is shared:
-`tests/settings_oracle/mod.rs` owns masking, observation, goldens, planted mutants and cleanup;
-each slice adds a module (`a.rs`) with `route`, `seed`, `request`, `wanted`, `snapshot`,
-`plant_foreign` and a `match slice` arm in `run_inner`/`a_route`, a test target
-`settings_<slice>.rs` and goldens under `tests/conformance/user-settings/goldens/`
-(`<slice>-<action>-<label>.json`, `divergences.json`). The catalog/ON flip script is kept
-outside the tree (`tmp/gofree/settings1/catalog.py`, one `SLICES` entry per slice).
+## Mail preferences
 
-## Slice `settings-a`
+- IMAP uses an upsert. Omitted or null fields take table defaults on insert and
+  preserve existing columns on update (#232). An empty tag list clears tags.
+  An absent row reads as default preferences. A null list member is invalid.
+- View, undo delay and newsletter preferences share `users.view_prefs`. SQL NULL,
+  JSON null and stored non-object documents use read defaults. PUT view replaces
+  the document with an extensible object or an explicit JSON null reset. A supplied
+  `offlineWindow` must be one of `7d`, `30d`, `90d`, `180d`, `365d` or `all`.
+  Keep unknown extension values as JSON, including integers and decimals that
+  would lose precision in a floating-point conversion.
+- PUT undo requires an integer `undoSendDelay`, clamps it to 5 through 30 seconds
+  and calls `rust_settings_undo_delay_put`. GET retains signed integer values,
+  truncates stored fractions and defaults to 5 for nonnumeric or out-of-range data.
+  Newsletter PUT patches only the supplied non-null keys. An empty
+  `optedOutLists` clears the list.
+- Signature writes enforce a 128 KiB body limit, alias and text lengths, the
+  100-signature cap and a `default_for` of `new`, `reply`, `both` or `none`.
+  `is_default` accepts booleans or the exact strings `"true"` and `"false"` (#232).
+  `rust_settings_signature_put` locks the user, checks the cap, clears the previous
+  default and updates the selected alias and roles together. DELETE includes
+  ownership in the predicate and returns 204 or 404.
 
-- `users.view_prefs` is one JSONB document shared by `/settings/view`, `/settings/undo-send`
-  and `/settings/newsletter-bundles`. Go reads it as text and decodes into a Go map, so
-  every number is a `float64` (`go_f64`: `f` format inside 1e-6..1e21, else `e` with Go's
-  exponent shape), objects render in sorted key order (`go_marshal`), and a NULL column, JSON
-  `null`, a non-object document or any read error answers the defaults.
-- `PUT /settings/view` stores the re-marshalled body (`null` stores JSON null, an array or
-  scalar body is Go's 400 `invalid json`); `offlineWindow` must be a string in
-  `7d|30d|90d|180d|365d|all` (400 `invalid offlineWindow`). One `UPDATE`, so one receipted
-  Rust statement. `PUT /settings/newsletter-bundles` is Go's one `view_prefs || patch`
-  statement likewise (patch holds only the given keys). `PUT /settings/imap` is an upsert
-  that applies table defaults on `INSERT` via `COALESCE` while preserving existing columns on
-  `ON CONFLICT DO UPDATE` when fields are omitted or `null` (#232).
-- `PUT /settings/undo-send` is Go's SELECT then UPDATE, so it calls
-  `rust_settings_undo_delay_put` (one transaction; a NULL/null/non-object document is replaced).
-  The delay is clamped to 5..30 and decoded as an `int` (`7.5` or a string is 400).
-  `GET` reads `undoSendDelay` as a finite in-range `i64` (out-of-range/non-finite/other types
-  default to 5, #232).
-- `PUT /settings/signatures` calls `rust_settings_signature_put` (locks the user row `FOR UPDATE`
-  before the 100-row admission, `is_default` clear, upsert and `set_signature_default` role flip
-  in one transaction, #232). Rust still performs Go's count read first so the validation order
-  (alias, lengths, count, `default_for`) matches. `is_default` accepts both JSON booleans and
-  legacy strings (`"true"`/`"false"`, #232). Body cap 128 KiB (400, not 413). `DELETE` is Go's single
-  `DELETE ... WHERE id AND user_id` (204, or 404 `signature not found`).
-- Raw `{"status":"ok"}` replies are written without a Content-Type, so Go sniffs
-  `text/plain; charset=utf-8`; `WriteJSON` replies are `application/json`.
-- Timestamps render in UTC (`nano`), as the other families do.
-- Planted family mutants: `no-tenant-filter` (an extra foreign signature row an unfiltered list
-  would surface) and `double-bump` (a trigger rewriting `view_prefs` a second time). No-audit
-  and no-notify are not applicable: these routes write neither.
+## User preferences and sync
 
-## Slice `settings-b`
+- Notification preferences require a named `preferences` object. An absent, null
+  or empty fingerprint selects the global entry. Supported UUID forms are the
+  hyphenated, compact, URN and properly braced forms. Persist canonical UUIDs.
+  An omitted receipt policy or chat preference preserves the existing value.
+  Times include six fractional digits. A failed row read fails the whole list.
+- VIP reads and writes use the verified user under forced RLS (#235). A missing
+  `vip` flag retains the removal form. Automatic replies use the authorized
+  primary mailbox. A missing setting returns disabled defaults. Require `enabled`
+  for updates, allow null dates to clear the interval and validate the audience.
+- Approval delegation requires `enabled` and `delegate_user_id`. The form may
+  echo `delegate_name` and `delegate_email`. Only the ID selects the delegate.
+  A disabled setting or a zero delegate clears the delegation. The directory
+  join uses the read-only worker contract, constrained by the verified delegator.
+  A missing worker or failed read returns 500. Automatic-reply and delegation
+  reducer validation errors, including invalid dates, return 400 (#235).
+- An offline sync request must resolve the signed device under the authenticated
+  user. Missing or unregistered devices return 404. The 4096-byte body supports
+  `optIn` alone, the three scheduling preferences alone, or a full form with
+  the window and opt-in. A partial form preserves the other controls. The full
+  form defaults an omitted background switch to false. Explicit nulls are invalid.
+  `offline_device_set_preferences` applies the winning policy ceiling and emits
+  `capsChanged` on the primary mailbox tag channel. Both mailbox and user scopes
+  apply. The refreshed `effectiveCapabilities` reports requested choices separately
+  from effective admission and unlock settings. If the refresh fails after commit,
+  the response is 500 and the write and its notification remain committed.
 
-- Every write is Go's whole transaction as one receipted statement: the notification-preferences
-  upsert, or one call of an existing reducer (`vip_sender_set`, `set_vacation`,
-  `set_approval_delegation`). The primary mailbox for automatic replies is taken from the verified
-  user inside the same statement; Go's earlier 404 `mailbox not found` read stays a separate read.
-  Reducer errors map `BZ046`/`BZ047` and SQLSTATE `22007`/`22008` to 400 `invalid
-  automatic-reply settings`, `BZ119` and `22007`/`22008` to 400 `invalid approval-delegation
-  settings` (#235), everything else to 500 `database error`.
-- Notification GET skips a row whose scan fails in Go (a NULL in a plain column) and renders `TIME`
-  as `HH:MM:SS.ffffff`. `device_fingerprint` follows `google/uuid.Parse` (36, `urn:uuid:`, braced
-  with an unchecked closing byte, or 32 hex digits) and is stored canonical lower case.
-- Post-Go fixes (#235, pinned in `divergences.json`): `vip_senders` calls `vip_sender_set` /
-  `vip_senders_list` under the verified user GUC so GET lists the caller's VIP senders and PUT
-  persists/deletes under `setjoin_app` FORCE-RLS. `GET /user/automatic-replies` returns the
-  default disabled settings when no row exists (handling PostgreSQL's all-NULL composite row).
-  `PUT /user/offline/sync-preferences` calls `offline_device_set_preferences` directly under
-  `setjoin_app` (both mailbox and user GUCs are set by `run_mailbox_write_contract_pipelined`),
-  returning 200 `effectiveCapabilities` and emitting `capsChanged` on `tag:<mailbox>`.
-- The sync-preference writer uses the signed device ID and verifies registration under the authenticated user. A body containing only `optIn` preserves the window and scheduling preferences. Sending the three scheduling preferences preserves the window and opt-in. Discovery and the write response expose the stored `syncQoS.requested.optIn` separately from effective admission. The effective policy returned to the client intersects administrator ceilings with the device preferences and approval. Unregistered devices receive 404.
-- No new family mutants: `no-tenant-filter` and `double-bump` stay settings-a's. Oracle labels
-  live in `tests/settings_oracle/b.rs`; the `repeat` case of sync-put starts from Go's 409.
+## Account and profile
 
-## Slice `settings-c`
+- Sessions list unexpired web sessions and eligible OAuth roots in descending
+  activity order. The web session matching the verified token ID is current.
+  Session and history times use UTC RFC 3339 seconds. Device times preserve the
+  UTC suffix and fractional seconds (#468). Login history defaults to a page of
+  50, with maximum limit 200 and maximum offset 1,000,000. A nonempty outcome
+  other than `success` selects failures. The failed-location summary spans the
+  last seven days independently of pagination. All four score reads must succeed.
+- Account commands use `rust_session_revoke_one`, `rust_sessions_revoke_all`
+  and `rust_secure_account_self` with the verified actor. Keep reducer changes,
+  applicable audit entries and `session_revoke` or `admin:alert` notifications in
+  one transaction. A missing single target returns 404. The secure-account
+  operation records the resolved client address and requires a password change.
+- Profile POST accepts only a string `display_name`. Trim Unicode whitespace,
+  require 1 through 255 Unicode scalar values, save the name and update time,
+  and return the trimmed name. A PostgreSQL rejection returns 500. Quota GET
+  totals every mailbox belonging to this user, including disabled mailboxes.
+  A sum outside signed 64-bit range returns 500.
 
-- Writes are Go's whole transaction as one reducer call keyed by the verified user (R3):
-  `rust_session_revoke_one` (web `jti` arm, else the oauth family arm, else the family-less
-  single-token fallback; `not_found` is Go's 404 `not found`), `rust_sessions_revoke_all` and
-  `rust_secure_account_self`. They compose the existing `revoke_user_sessions` / `secure_account`
-  reducers, so denylist rows, audit rows and the `session_revoke` / `admin:alert` notifications are
-  Go's. The secure-account address is the gateway's resolved client IP (`Intercept` context).
-  `DELETE /user/sessions/revoke-all` is the `{id}` route with id `revoke-all` (404).
-- `current` flags the web session whose id equals the token's `jti` (`Authorized::token_id()`).
-- Reads: sessions render `{"sessions":[...]}` (oauth refresh/xoauth2/app_password roots plus
-  unexpired web sessions, newest first, RFC 3339 seconds UTC). Devices and login events run under the
-  user GUC like Go's `RunUserScoped`; a failed devices read answers `{"devices":[]}`. Login history
-  uses `ParseLimitOffset(50, 200)` (offset ceiling 1,000,000, unparsable or out-of-range limit is 50)
-  and any `outcome` other than `""`/`success` lists failures; `from`/`to` are ignored.
-- Accepted divergence (see `divergences.json`): `GET /user/devices` renders `last_seen`/`created_at`
-  with Go's `%v` of a `time.Time` in the Go process's local zone; Rust always renders UTC
-  (`... +0000 UTC`), identical wherever Go runs in UTC.
-- No new family mutants: `no-tenant-filter` and `double-bump` stay settings-a's.
+## Verification
 
-## Slice `profile`
+Run the [settings integration suite](../../../bins/setjoind/tests/suite_settings.rs)
+from `server/` with the repository's isolated PostgreSQL test environment,
+`REQUIRE_DB=1`, the app, direct and worker connections, and an exclusive database
+per test process. Use `cargo test --locked -p setjoin-user-settings` for the
+domain and `cargo test --locked -p setjoind --test suite_settings` for the HTTP
+suite. The parallel lane uses the same suite through its database clone wrapper.
 
-- `POST /user/profile` is Go's one `UPDATE users SET display_name, updated_at = now() WHERE id`
-  (no audit, bump or notify), so one receipted Rust statement with the verified user in the WHERE.
-  Body decode is `json.Decoder` on `{display_name}` (any type error, an array or scalar body or an
-  empty body is 400 `invalid JSON`; `null`, `""` and whitespace-only after Go's `TrimSpace`
-  (Unicode White_Space, same set as Rust `trim`) is 400 `display name is required`; more than 255
-  runes after trimming is 400 `display name is too long`). The reply is the trimmed name,
-  encoded as ordinary JSON. A NUL byte reaches PostgreSQL and yields 500
-  `failed to update profile`. Status-only errors have an empty `instance`.
-- `GET /user/quota` sums `used_bytes`/`quota_bytes` over every mailbox of the verified user
-  (disabled included; other users' mailboxes never) and answers `{"quotaBytes","usedBytes"}`.
-  Go scans the numeric sums into `int64`, so a sum beyond `int64` is its 500 `database error`;
-  Rust reads the sums as text and parses `i64` for the same outcome.
-- Oracle: `tests/settings_oracle/p.rs`. Frozen Go's start-up reconciles `used_bytes` from stored
-  messages, so the oracle re-applies the storage figures (`p::reapply`) once Go is running.
-  The profile cases snapshot only `users`; the quota cases also snapshot `mailboxes`.
-- No new family mutants: `no-tenant-filter` and `double-bump` stay settings-a's, `no-audit` and
-  `no-notify` settings-c's.
-
-The fault, concurrency and host-timezone divergences in the family oracle were
-reviewed by the owner on 2026-11-03 (#468); their recorded baselines stay unchanged.
+Each scenario starts a real gateway and samples both fixture accounts before
+and after every request, including each repeat. Assert status, headers, complete
+body, scoped database rows, operation receipts, audit, queued notifications and
+the events from live listeners. Keep expected outcomes independent of the
+implementation. The isolated failure cases temporarily hide a selected column,
+add a scoped rejecting constraint, or add a partition for a non-finite history
+timestamp. Cleanup restores these resources even when a check fails.
