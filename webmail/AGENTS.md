@@ -45,7 +45,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [Apps launcher (`src/routes/apps/+page.svelte`)](DOX.md#apps-launcher-srcroutesappspagesvelte)
   - [Downloads (`src/routes/downloads/+page.svelte`)](DOX.md#downloads-srcroutesdownloadspagesvelte)
   - [User settings](DOX.md#user-settings)
-  - [Admin console (`src/routes/admin/`)](DOX.md#admin-console-srcroutesadmin)
+  - [Admin console and unsaved Mail Rules / DLP previews (`src/routes/admin/`)](DOX.md#admin-console-srcroutesadmin)
   - [Shared / library (`src/lib/`)](DOX.md#shared--library-srclib)
 - [5. Work Guidance](DOX.md#5-work-guidance)
   - [Architecture review (2026-06-19) — decisions & deferred candidates](DOX.md#architecture-review-2026-06-19--decisions--deferred-candidates)

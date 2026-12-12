@@ -1,0 +1,190 @@
+-- Candidate replay is a public, read-only reducer API. Neither programs nor
+-- messages must exist in a tagged folder for an unsaved draft to match.
+BEGIN;
+SELECT plan(22);
+SELECT count(*) AS baseline FROM public.messages
+ WHERE received_at BETWEEN now() - interval '90 days' AND now()
+   AND NOT is_deleted AND NOT is_draft \gset
+SELECT mk_account('policy-replay') AS mb, mk_account('other-replay') AS other_mb \gset
+SELECT user_id AS actor FROM public.account_scope(:mb) \gset
+SELECT user_id AS other_actor FROM public.account_scope(:other_mb) \gset
+INSERT INTO public.messages(mailbox_id, folder_id, message_id, subject, from_addr,
+    thread_id, raw_ref, received_at, body_text, is_answered, is_flagged)
+SELECT m.mailbox, get_tag_id('Inbox',m.mailbox), '<' || m.subject || '>', m.subject, m.sender,
+       'common', 'raw', now() - m.age, 'private body', m.answered, m.flagged
+  FROM (VALUES
+    (:mb,'Sample A','safe@example.test', interval '0 days', false, true),
+    (:mb,'Parent','other@example.test', interval '91 days', true, false),
+    (:other_mb,'Sample B','safe@example.test', interval '1 day', false, false)
+  ) m(mailbox,subject,sender,age,answered,flagged);
+INSERT INTO public.user_sender_list(user_id,sender,list_type)
+VALUES (:actor,'Safe@example.test','safe');
+INSERT INTO public.rule_applications(mailbox_id,message_id,received_at,rule_id,rescued_at,rescue_kind,sender_hash)
+SELECT :mb,id,received_at,42,now(),'inbox',public.rule_sender_hash(:mb,from_addr)
+  FROM public.messages WHERE mailbox_id=:mb AND subject='Sample A';
+
+SET LOCAL ROLE setjoin_worker;
+SET LOCAL statement_timeout = '2s';
+SELECT public.admin_transport_replay(
+    '{"operator":"AND","conditions":[{"field":"subject","op":"starts_with","value":"sample"}]}',
+    '[{"type":"archive"}]') AS replay \gset
+SELECT is(:'replay'::jsonb - 'sampleMatches' - 'hurtMatches',
+    jsonb_build_object('totalScanned',:baseline+2) || '{"matchCount":2,"hurtCount":1,
+      "hurtBreakdown":{"replied":1,"marked":1,"trusted":1,"rescued":1}}'::jsonb,
+    'one untagged match has all four signals, with no cross-mailbox thread or sender bleed');
+RESET ROLE;
+INSERT INTO public.addressbooks(mailbox_id,name) VALUES (:mb,'Personal') RETURNING id AS ab \gset
+INSERT INTO public.contacts(addressbook_id,vcard_uid,display_name,emails)
+VALUES (:ab,'one','Alice','[{"address":"Contact@example.test"}]');
+INSERT INTO public.messages(mailbox_id,folder_id,message_id,subject,from_addr,thread_id,raw_ref,
+        received_at,reply_parent_id,in_reply_to,sent_at,pinned_at)
+VALUES (:mb,get_tag_id('Sent',:mb),'<reply>','Earlier reply','me@example.test','active','raw',
+        now()-interval '92 days',123,'<initial>',now()-interval '92 days',NULL),
+       (:mb,get_tag_id('Inbox',:mb),'<followup>','Follow-up','contact@example.test','active','raw',
+        now()-interval '90 days',NULL,NULL,NULL,now());
+UPDATE public.messages SET body_text='private body'
+ WHERE mailbox_id=:mb AND subject='Follow-up';
+SET LOCAL ROLE setjoin_worker;
+SELECT public.admin_transport_replay('{"field":"subject","op":"equals","value":"Follow-up"}',
+    '[{"type":"archive"}]') AS followup \gset
+SELECT is(:'followup'::jsonb->'hurtBreakdown',
+    '{"replied":1,"marked":1,"trusted":1,"rescued":0}'::jsonb,
+    'a pinned contact at the lower cutoff inherits a submitted reply outside the sample window');
+
+SELECT is(public.admin_dlp_replay(ARRAY['^(Parent|Follow-up) private body'], '{}', 1::real,
+    '{}', 0, 'block')->>'matchCount','1', 'the DLP sample includes exactly 90 days and excludes older mail');
+SELECT results_eq($$
+    SELECT input.name, (public.admin_transport_replay('{"field":"subject","op":"equals","value":"Sample A"}',
+        jsonb_build_array(input.action))->>'hurtCount')::int
+      FROM (VALUES ('discard','{"type":"discard"}'::jsonb),
+                   ('delete','{"type":"delete"}'),
+                   ('mute','{"type":"mute_thread"}'),
+                   ('folder','{"type":"move_to","params":{"folder":"Updates"}}'),
+                   ('inbox','{"type":"move_to","params":{"role":"Inbox"}}'),
+                   ('mark','{"type":"mark_read"}'),
+                   ('footer','{"type":"append_footer","params":{"text":"private program"}}')) input(name,action)
+    $$, $$VALUES ('discard'::text,1),('delete',1),('mute',1),('folder',1),('inbox',0),('mark',0),('footer',0)$$,
+    'hiding actions warn, returning to Inbox and non-hiding actions stay advisory without warnings');
+
+RESET ROLE;
+SET LOCAL statement_timeout = DEFAULT;
+-- Sender lookups must remain bounded at the replay limit even with a large
+-- address book and many non-matching contacts.
+INSERT INTO public.contacts(addressbook_id,vcard_uid,display_name,emails)
+SELECT :ab, 'other-'||i, 'Other', jsonb_build_array(jsonb_build_object('address',i||'@book.test'))
+  FROM generate_series(1,2500) i;
+ANALYZE public.contacts;
+-- At equal timestamps only the newest 1,000 IDs should reach the matcher.
+INSERT INTO public.messages(mailbox_id,folder_id,message_id,subject,from_addr,thread_id,raw_ref,
+    received_at,body_text,is_flagged)
+SELECT :mb,get_tag_id('Inbox',:mb),'<' || i || '>','Bulk ' || i,'bulk@example.test','batch-' || i,
+    'raw',now(),'private body',true FROM generate_series(1,1001) i;
+SET LOCAL ROLE setjoin_worker;
+SET LOCAL statement_timeout = '2s';
+SELECT public.admin_transport_replay(
+    '{"field":"body","op":"contains","value":"private body"}','[{"type":"delete"}]') AS bulk \gset
+SELECT is(jsonb_build_array(:'bulk'::jsonb->'totalScanned',:'bulk'::jsonb->'matchCount',
+    :'bulk'::jsonb->'hurtCount',jsonb_array_length(:'bulk'::jsonb->'sampleMatches'),
+    jsonb_array_length(:'bulk'::jsonb->'hurtMatches'),:'bulk'::jsonb#>>'{sampleMatches,0,subject}',
+    :'bulk'::jsonb#>>'{hurtMatches,24,subject}',position('private body' IN :'bulk')),
+    '[1000,1000,1000,25,25,"Bulk 1001","Bulk 977",0]'::jsonb,
+    'newest first and 25 headers per sample, with no private content in a body match');
+
+RESET ROLE;
+UPDATE public.messages SET body_html='<p>Regex-987</p>'
+ WHERE mailbox_id=:mb AND subject='Bulk 1001';
+UPDATE public.messages SET body_text='keyword-A keyword-B'
+ WHERE mailbox_id=:mb AND subject='Bulk 1000';
+UPDATE public.messages SET body_text='keyword-B'
+ WHERE mailbox_id=:mb AND subject='Bulk 999';
+INSERT INTO public.blobs(sha256,minio_ref,size_bytes,content_type)
+VALUES (repeat('a',64),'private-object',300,'application/octet-stream');
+INSERT INTO public.message_attachments(message_id,received_at,blob_sha256,filename,content_type,size_bytes)
+SELECT m.id,m.received_at,repeat('a',64),f.filename,'application/octet-stream',f.bytes
+  FROM public.messages m
+  JOIN (VALUES ('Bulk 1001','private.BAT',900),('Bulk 998','private.BAT',10),
+               ('Bulk 997','private.txt',301),('Bulk 996','private.txt',300),
+               ('Bulk 1','private.BAT',1000)) f(subject,filename,bytes) ON m.subject=f.subject
+ WHERE m.mailbox_id=:mb;
+SET LOCAL ROLE setjoin_worker;
+SELECT results_eq(format($$SELECT sender FROM public.rule_trusted_senders(%s,
+    ARRAY[' Safe@Example.test ','contact@example.test','CONTACT@example.test','other@example.test']
+    || ARRAY(SELECT i || '@book.test' FROM generate_series(1,996) i))
+    ORDER BY sender$$,:mb),
+    $$SELECT i || '@book.test' FROM generate_series(1,996) i
+        UNION ALL VALUES ('contact@example.test'::text), ('safe@example.test') ORDER BY 1$$,
+    'worker resolves distinct contacts and safe senders once for the bounded sample');
+SELECT public.admin_dlp_replay(ARRAY['Regex-[0-9]+'],ARRAY['keyword-a','keyword-b','keyword-c'],
+    0.6::real,ARRAY['bat'],300,'quarantine') AS dlp \gset
+SELECT is(:'dlp'::jsonb,
+    '{"totalScanned":1000,"matchCount":4,"hurtCount":4,
+      "hurtBreakdown":{"replied":0,"marked":4,"trusted":0,"rescued":0},
+      "reasons":[{"reasonKind":"regex","matchCount":1,"hurtCount":1},
+                 {"reasonKind":"keywords","matchCount":1,"hurtCount":1},
+                 {"reasonKind":"attachment_type","matchCount":1,"hurtCount":1},
+                 {"reasonKind":"attachment_size","matchCount":1,"hurtCount":1}]}'::jsonb,
+    'DLP reports counts for first reason only, never content, filenames, headers, rule data or samples');
+
+SELECT throws_ok($$SELECT public.admin_dlp_replay(ARRAY['.*','[private-pattern'], '{}',
+    0.7::real,'{}',0,'block')$$, '2201B', 'invalid DLP regular expression',
+    'a malformed later pattern fails even when the first matched, without echoing the pattern');
+SELECT throws_ok($$SELECT public.admin_dlp_replay('{}',ARRAY['one'],1.2::real,'{}',0,'block')$$,
+    '22P02','invalid DLP policy','out-of-range confidence is rejected');
+
+SELECT results_eq($$
+    SELECT a, (result->>'matchCount')::int, (result->>'hurtCount')::int
+      FROM unnest(ARRAY['block','warn','notify_admin']) a
+     CROSS JOIN LATERAL public.admin_dlp_replay(
+         '{}', ARRAY['Keyword-a','keyword-b'], 1::real, '{}', 0, a) result
+    $$, $$VALUES ('block'::text,1,1), ('warn',1,0), ('notify_admin',1,0)$$,
+    'non-blocking DLP actions never warn of hidden mail, while the matching count stays identical');
+SELECT is(public.admin_dlp_replay('{}','{}',0.7::real,ARRAY['unseen'],0,'block')->'reasons',
+    '[]'::jsonb, 'no matches has no fabricated reasons');
+SELECT is(public.admin_transport_replay('{"field":"subject","op":"equals","value":"Bulk 1"}',
+    '[{"type":"archive"}]')->'sampleMatches', '[]'::jsonb, 'the cutoff precedes condition evaluation');
+SELECT throws_ok($$SELECT public.admin_transport_replay(
+    '{"field":"subject","op":"matches_regex","value":"["}', '[]')$$, '2201B', NULL,
+    'transport validates with the same engine as enforcement even on a nonmatching candidate');
+SELECT is(current_setting('statement_timeout'), '2s', 'the outer server deadline is never widened');
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = :'actor';
+SET LOCAL app.current_mailbox_id = :'mb';
+SELECT results_eq(format($$SELECT sender FROM public.rule_trusted_senders(%s,
+    ARRAY[' Safe@Example.test ','contact@example.test','CONTACT@example.test','other@example.test']
+    || ARRAY(SELECT i || '@book.test' FROM generate_series(1,996) i))
+    ORDER BY sender$$,:mb),
+    $$SELECT i || '@book.test' FROM generate_series(1,996) i
+        UNION ALL VALUES ('contact@example.test'::text), ('safe@example.test') ORDER BY 1$$,
+    'application role resolves distinct contacts and safe senders once for the bounded sample');
+SELECT throws_ok($$SELECT public.admin_transport_replay('[]','[]')$$,'42501',NULL,
+    'org-wide transport replay is unavailable to the app credential');
+SELECT throws_ok($$SELECT public.admin_dlp_replay('{}','{}',0.7::real,ARRAY['bat'],0,'block')$$,
+    '42501',NULL,'org-wide DLP replay is unavailable to the app credential');
+SELECT results_eq(format($$SELECT * FROM public.rule_protection(%s, 99, now(),
+    'common','safe@example.test',false,NULL)$$,:mb), $$VALUES (true,false,true,true)$$,
+    'scoped callers can see their own thread, safe sender and previously rescued sender');
+SELECT results_eq(format($$SELECT * FROM public.rule_protection(%s, 99, now(),
+    'common','safe@example.test',false,NULL)$$,:other_mb), $$VALUES (false,false,false,false)$$,
+    'no foreign protection signals are visible under the app credential');
+SELECT is((WITH sample AS MATERIALIZED (
+        SELECT * FROM public.messages WHERE mailbox_id = :mb
+         ORDER BY received_at DESC, id DESC LIMIT 1000
+    ), trusted AS MATERIALIZED (
+        SELECT sender FROM public.rule_trusted_senders(:mb, ARRAY(SELECT DISTINCT from_addr FROM sample))
+    )
+    SELECT count(*) FROM sample m
+    LEFT JOIN trusted t ON t.sender = lower(btrim(m.from_addr))
+    CROSS JOIN LATERAL public.rule_protection(:mb, m.id, m.received_at,
+        m.thread_id, m.from_addr, m.is_flagged, m.pinned_at, t.sender IS NOT NULL) s
+    WHERE s.marked AND NOT s.trusted), 1000::bigint,
+    'application protection handles a full sample alongside a large address book under RLS');
+SET LOCAL app.current_user_id = :'other_actor';
+SET LOCAL app.current_mailbox_id = :'other_mb';
+SELECT results_eq(format($$SELECT * FROM public.rule_protection(%s, 99, now(),
+    'common','safe@example.test',false,NULL)$$,:mb), $$VALUES (false,false,false,false)$$,
+    'another tenant cannot read the protected mailbox’s reply, safe list or rescue history');
+SELECT is((SELECT count(*) FROM public.rule_trusted_senders(:mb,
+    ARRAY['contact@example.test','safe@example.test'])), 0::bigint,
+    'a foreign tenant cannot enumerate contacts or safe senders in the batch path');
+SELECT * FROM finish();
+ROLLBACK;

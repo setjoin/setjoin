@@ -11,7 +11,7 @@ Schema-first TypeSpec definitions that compile to the committed OpenAPI 3.1 base
 - `common/problem.tsp` — RFC 9457 `ProblemDetails` model and error response envelopes.
 - `common/pagination.tsp` — shared cursor and offset pagination query/envelope models.
 - `modules/health.tsp` — `/health`, `/healthz`, `/_gateway/healthz`, `/ready`.
-- `modules/rules.tsp` — `/api/settings/rules-list`, `/api/settings/rules`, `/api/settings/rules/{id}`, `/api/settings/rules/{id}/apply`, `/api/settings/rules/apply/{actionId}`.
+- `modules/rules.tsp` — personal rules, sweeps, templates, admin rule configuration and forwarding, plus unsaved `POST /api/admin/rules/replay` and `POST /api/admin/dlp/replay`. See [preview fields and limits](../../docs/ref/RULES.md#preview-an-unsaved-policy).
 - `modules/delivery.tsp` — `/api/messages/{emailId}/trace`.
 - `modules/offline.tsp` — `/api/offline/size-estimate`, `/api/user/quota`, `/api/settings/view`.
 - `modules/admin.tsp` — admin roles/permissions, Dengbao SoD mode, access reviews, and guest/profile management (`/api/admin/permissions`, `/api/admin/roles*`, `/api/admin/users/{id}/effective-permissions`, `/api/admin/dengbao/sod-mode`, `/api/admin/access-reviews*`, `/api/admin/guests*`, `/api/admin/guest-profiles*`, `/api/admin/guest-profile-domains`).

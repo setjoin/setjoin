@@ -6,6 +6,9 @@
   anti-phish GET `requireMailPerm`, patterns PUT `mail.security`, anti-phish PUT `security.write`, audit list
   `audit.read` (org-wide only: a domain-scoped admin gets the audited 403). `dlp_policies`, `system_config`
   and `link_protect_audit` carry no tenant column.
+- Family 9 owns [unsaved DLP preview](../../rules/DOX.md#admin-policy-replay) at
+  `POST /api/admin/dlp/replay`. Only a global `mail.security` grant can read its
+  aggregate counts. This operation leaves the pattern list and violations unchanged.
 - Patterns: GET lists `is_pattern` rows by `priority,id` (a scoped admin sees global rows and its domain's;
   severity maps `block/quarantine/notify_admin/warn` to `critical/high/medium/low`). PUT refuses a scoped admin
   (403) before decoding, decodes `[]{id,name,regex,severity,enabled}` with Go's folding and null rules (1 MiB),

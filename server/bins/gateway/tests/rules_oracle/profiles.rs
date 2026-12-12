@@ -100,6 +100,17 @@ pub fn request(
     mut path: String,
     mut query: String,
 ) -> (String, String, String) {
+    if action == "admin-test" {
+        let draft = match label {
+            "invalid" => "{",
+            "missing" => "{}",
+            _ => r#"{"conditions":[],"actions":[]}"#,
+        };
+        if label == "encoded-suffix" {
+            path = path.replace("replay", "%72eplay");
+        }
+        return (draft.into(), path, query);
+    }
     let target = if action.starts_with("template-") {
         "961011"
     } else {
@@ -124,10 +135,7 @@ pub fn request(
         "invalid" => {
             if action == "retro-status" {
                 path = path.replace("96100000-0000-4000-8000-000000000001", "bad");
-            } else if method == "DELETE"
-                || action == "admin-test"
-                || (method == "GET" && path.contains(target))
-            {
+            } else if method == "DELETE" || (method == "GET" && path.contains(target)) {
                 path = path.replace(target, "bad");
             } else if method == "GET" {
                 query = "?mailboxId=not-a-number&ignored=bad".into();

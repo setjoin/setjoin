@@ -4133,6 +4133,14 @@
     },
     {
       "method": "POST",
+      "path": "/admin/dlp/replay",
+      "pattern": "POST /admin/dlp/replay",
+      "owner": "gateway",
+      "middleware": "adminLimit > requireAuth > requireMailSecurity > requireOrgWideSurface",
+      "visibility": "admin"
+    },
+    {
+      "method": "POST",
       "path": "/admin/domains",
       "pattern": "POST /admin/domains",
       "owner": "gateway",
@@ -4933,10 +4941,10 @@
     },
     {
       "method": "POST",
-      "path": "/admin/rules/{id}/test",
-      "pattern": "POST /admin/rules/{id}/test",
+      "path": "/admin/rules/replay",
+      "pattern": "POST /admin/rules/replay",
       "owner": "gateway",
-      "middleware": "adminLimit > requireAuth > requireMailPerm > requireOrgWideSurface",
+      "middleware": "adminLimit > requireAuth > requireMailPipeline > requireOrgWideSurface",
       "visibility": "admin"
     },
     {

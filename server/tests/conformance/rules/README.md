@@ -2,15 +2,17 @@
 
 Recorder rules (skipped cases, presets, client IP): `server/DOX.md#frozen-go-recording-workflow`.
 
-Run `cargo test --locked -p setjoin-gateway --test rules -- --test-threads=1`
+Run `cargo test --locked -p setjoin-gateway --test suite_calendar_mail rules:: -- --test-threads=1`
 with `REQUIRE_DB=1`, `TEST_DB_DSN`/`DB_DSN`/`DB_DIRECT_DSN` pointing at an
 owned disposable schema and `DB_APP_DSN` at its request credential. Normal
 replay configures no upstream and asserts both proxy counters remain zero.
 
 `cases.json` describes the authored inputs; `tests/rules_oracle/profiles.rs`
-contains their seeds and request transformations. Expectations come exclusively
-from frozen Go, including ignored input, forbidden ownership, failed dry-runs,
-repeated writes and malformed programs. `divergences.json` is empty: no behaviour divergence is accepted.
+contains their seeds and request transformations. Frozen Go supplies the
+baseline. See `divergences.json` and `edge_expectations.rs` for subsequent
+contract changes. The historical `admin-test` labels now exercise unsaved
+transport replay, including global pipeline authority, audit-before-read,
+bad input, encoded paths and full before/after equality.
 The HTTP observations include exact
 problem bodies, persisted rows, state counters, audits and notification channels.
 Timestamp/actor masks retain distinct owners and never reorder response JSON.

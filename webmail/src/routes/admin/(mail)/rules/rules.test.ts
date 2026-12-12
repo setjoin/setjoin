@@ -27,7 +27,148 @@ describe('admin mail rules and DLP workflows', () => {
 		api.update.mockResolvedValue({}); api.remove.mockResolvedValue({});
 		api.fetch.mockImplementation(async (_path: string, init?: RequestInit) => ({ ok: true, json: async () => init ? [] : [{ name: 'Credit card', regex: '\\d{4}', severity: 'critical', enabled: true }] }));
 	});
-	afterEach(() => resetStores());
+	afterEach(() => { vi.unstubAllGlobals(); resetStores(); });
+
+	it('previews a new transport draft and clears the results when the candidate changes', async () => {
+		const fetch = vi.fn().mockResolvedValue(Response.json({
+			totalScanned: 42, matchCount: 3, hurtCount: 1,
+			hurtBreakdown: { replied: 1, marked: 0, trusted: 0, rescued: 0 },
+			sampleMatches: [{ messageId: 8, fromAddr: 'qa@example.test', subject: 'Announcement', receivedAt: '2026-12-01T14:20:00Z' }],
+			hurtMatches: []
+		}));
+		vi.stubGlobal('fetch', fetch);
+		await renderPage();
+		await fireEvent.click(screen.getByRole('button', { name: 'New transport rule' }));
+		await fireEvent.input(screen.getByLabelText('Rule name'), { target: { value: 'Sort notices' } });
+		const value = screen.getByLabelText('Match text');
+		await fireEvent.input(value, { target: { value: 'Announcement' } });
+		await fireEvent.change(screen.getByLabelText('Rule action'), { target: { value: 'archive' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Preview matches' }));
+		expect(await screen.findByText('3 of 42 messages matched')).toBeInTheDocument();
+		expect(screen.getByText('1 HURT collision')).toBeInTheDocument();
+		expect(screen.getByText('Announcement')).toBeInTheDocument();
+		expect(fetch).toHaveBeenCalledTimes(1);
+		const [url, options] = fetch.mock.calls[0];
+		expect(url).toBe('/api/admin/rules/replay');
+		expect(JSON.parse(options.body)).toEqual({
+			conditions: [{ field: 'subject', op: 'contains', value: 'Announcement' }],
+			actions: [{ type: 'archive' }]
+		});
+		await fireEvent.input(value, { target: { value: 'Updated' } });
+		expect(screen.queryByText('Announcement')).not.toBeInTheDocument();
+		expect(api.update).not.toHaveBeenCalled();
+	});
+
+	it('preserves a nested transport program and permits an explicit save after a warning', async () => {
+		const conditions = { operator: 'NOT', conditions: [{ field: 'subject', op: 'equals', value: 'Receipts' }] };
+		api.list.mockResolvedValue(listResponse([{
+			id: 9, name: 'Mail handling', isTransportRule: true, runOn: 'server', priority: 17, enabled: true,
+			conditions, actions: [{ type: 'delete' }]
+		}]));
+		const fetch = vi.fn().mockResolvedValue(Response.json({
+			totalScanned: 10, matchCount: 8, hurtCount: 2, sampleMatches: [], hurtMatches: [],
+			hurtBreakdown: { replied: 2, marked: 1, trusted: 0, rescued: 0 }
+		}));
+		vi.stubGlobal('fetch', fetch);
+		await renderPage();
+		await fireEvent.click(screen.getByRole('button', { name: 'Edit transport rule' }));
+		const input = screen.getByLabelText('Conditions (JSON)');
+		expect(JSON.parse((input as HTMLTextAreaElement).value)).toEqual(conditions);
+		const changed = { ...conditions, conditions: [{ ...conditions.conditions[0], value: 'Invoices' }] };
+		await fireEvent.input(input, { target: { value: JSON.stringify(changed) } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Preview matches' }));
+		expect(await screen.findByText('2 HURT collisions')).toBeInTheDocument();
+		expect(JSON.parse(fetch.mock.calls[0][1].body).conditions).toEqual(changed);
+		expect(api.update).not.toHaveBeenCalled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Save rule' }));
+		await waitFor(() => expect(api.update).toHaveBeenCalledWith(9, {
+			name: 'Mail handling', conditions: changed, actions: [{ type: 'delete' }]
+		}));
+	});
+
+	it('previews an edited DLP policy as counts only and clears it on errors and tab changes', async () => {
+		const fetch = vi.fn()
+			.mockResolvedValueOnce(Response.json({
+				totalScanned: 50, matchCount: 6, hurtCount: 1,
+				hurtBreakdown: { replied: 0, marked: 1, trusted: 0, rescued: 0 },
+				reasons: [{ reasonKind: 'attachment_type', matchCount: 6, hurtCount: 1 }]
+			}))
+			.mockResolvedValueOnce(Response.json({ status: 400, detail: 'private filename' }, { status: 400 }));
+		vi.stubGlobal('fetch', fetch);
+		await renderPage();
+		await fireEvent.click(screen.getByRole('tab', { name: 'DLP patterns' }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit pattern' }));
+		const regex = screen.getByLabelText('Regex pattern');
+		expect(regex).toHaveValue('\\d{4}');
+		await fireEvent.input(regex, { target: { value: 'invoice' } });
+		await fireEvent.input(screen.getByLabelText('Keywords'), { target: { value: 'one, two' } });
+		await fireEvent.input(screen.getByLabelText('Minimum confidence (%)'), { target: { value: '80' } });
+		await fireEvent.input(screen.getByLabelText('Blocked file extensions'), { target: { value: '.bat, exe' } });
+		await fireEvent.input(screen.getByLabelText('Maximum attachment size (bytes)'), { target: { value: '4096' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Preview matches' }));
+		expect(await screen.findByText('6 of 50 messages matched')).toBeInTheDocument();
+		expect(screen.getByText('Attachment type')).toBeInTheDocument();
+		const [url, options] = fetch.mock.calls[0];
+		expect(url).toBe('/api/admin/dlp/replay');
+		expect(JSON.parse(options.body)).toEqual({
+			regexPatterns: ['invoice'], keywords: ['one', 'two'], minConfidence: 0.8,
+			blockedFileTypes: ['bat', 'exe'], maxAttachmentSize: 4096, action: 'block'
+		});
+		expect(api.fetch.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
+		await fireEvent.click(screen.getByRole('button', { name: 'Preview matches' }));
+		expect(await screen.findByRole('alert')).toHaveTextContent('Preview unavailable');
+		expect(screen.queryByText('6 of 50 messages matched')).not.toBeInTheDocument();
+		expect(screen.queryByText('private filename')).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('tab', { name: 'Mail rules' }));
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+	});
+
+	it('aborts in-flight previews on edits and dismissals, even if responses arrive late', async () => {
+		let finish!: (response: Response) => void;
+		const fetch = vi.fn().mockImplementation(() => new Promise<Response>(resolve => (finish = resolve)));
+		vi.stubGlobal('fetch', fetch);
+		await renderPage();
+		await fireEvent.click(screen.getByRole('button', { name: 'New transport rule' }));
+		const input = screen.getByLabelText('Match text');
+		await fireEvent.input(input, { target: { value: 'first draft' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Preview matches' }));
+		await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+		const first = fetch.mock.calls[0][1].signal as AbortSignal;
+		expect(first.aborted).toBe(false);
+		await fireEvent.input(input, { target: { value: 'second draft' } });
+		expect(first.aborted).toBe(true);
+		finish(Response.json({
+			totalScanned: 1, matchCount: 1, hurtCount: 0, sampleMatches: [], hurtMatches: [],
+			hurtBreakdown: { replied: 0, marked: 0, trusted: 0, rescued: 0 }
+		}));
+		await fireEvent.click(screen.getByRole('button', { name: 'Preview matches' }));
+		await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+		expect(screen.queryByText('1 of 1 messages matched')).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('tab', { name: 'DLP patterns' }));
+		expect(fetch.mock.calls[1][1].signal.aborted).toBe(true);
+		finish(Response.json({ status: 400, detail: 'old draft' }, { status: 400 }));
+		await fireEvent.click(screen.getByRole('tab', { name: 'Mail rules' }));
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+	});
+
+	it('previews a custom transport action before the rule has an ID', async () => {
+		const fetch = vi.fn().mockResolvedValue(Response.json({
+			totalScanned: 5, matchCount: 5, hurtCount: 0, sampleMatches: [], hurtMatches: [],
+			hurtBreakdown: { replied: 0, marked: 0, trusted: 0, rescued: 0 }
+		}));
+		vi.stubGlobal('fetch', fetch);
+		await renderPage();
+		await fireEvent.click(screen.getByRole('button', { name: 'New transport rule' }));
+		await fireEvent.input(screen.getByLabelText('Match text'), { target: { value: 'Existing match' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Edit as JSON' }));
+		const conditions = [{ field: 'subject', op: 'contains', value: 'Existing match' }];
+		expect(JSON.parse((screen.getByLabelText('Conditions (JSON)') as HTMLTextAreaElement).value)).toEqual(conditions);
+		const actions = [{ type: 'append_footer', params: { text: 'Notice' } }];
+		await fireEvent.input(screen.getByLabelText('Actions (JSON)'), { target: { value: JSON.stringify(actions) } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Preview matches' }));
+		expect(await screen.findByText('5 of 5 messages matched')).toBeInTheDocument();
+		expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ conditions, actions });
+	});
 
 	it('toggles and deletes a transport rule through permission-gated actions', async () => {
 		const { container } = await renderPage();
@@ -57,6 +198,7 @@ describe('admin mail rules and DLP workflows', () => {
 		const put = api.fetch.mock.calls.find(([, init]) => init?.method === 'PUT')?.[1] as RequestInit;
 		expect(JSON.parse(String(put.body))).toEqual(expect.arrayContaining([expect.objectContaining({ name: 'SSN', regex: '\\d{3}-\\d{2}' })]));
 
+		await waitFor(() => expect(screen.getByRole('button', { name: 'Remove pattern' })).toBeEnabled());
 		await fireEvent.click(screen.getByRole('button', { name: 'Remove pattern' }));
 		await waitFor(() => expect(api.fetch.mock.calls.filter(([, init]) => init?.method === 'PUT').length).toBeGreaterThan(1));
 	});

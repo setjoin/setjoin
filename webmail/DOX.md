@@ -649,6 +649,19 @@ Capability-gated the same way as mail/calendar/contacts/tasks/drive/chat (the `a
 
 ### Admin console (`src/routes/admin/`)
 
+The Mail Rules page uses `$lib/admin/policy-replay.ts` for typed previews of
+new and edited drafts. Transport admins may use the guided form or retain a
+complete JSON program. New rules start disabled. Existing programs are saved
+only on explicit submission. The DLP editor maps severity to the enforcement
+action and labels keyword, confidence, extension and size inputs as preview-only.
+Its existing save persists the pattern name, regex, severity and enabled state.
+
+The shared panel aborts pending previews and clears results on candidate changes,
+errors or dismissal. HURT warnings are advisory. DLP shows counts only and
+transport samples show headers only. API permissions and bounds are in the
+[policy replay contract](../docs/ref/RULES.md#preview-an-unsaved-policy).
+See [browser coverage](e2e/DOX.md#the-rules-that-keep-the-suite-deterministic).
+
 The mail rules console offers an org-wide pipeline admin a forwarding form for their primary mailbox. Keep original defaults on. The edit form round-trips a single bound forward and its optional discard. Mixed or unbound programs remain inspectable. Personal Settings uses its organize-only editor and allows owners to stop or delete a privileged rule without resubmitting its actions. Delete offers Undo only for programs that personal create can restore, including raw arrays with nested condition objects.
 
 Two-layer access control: (1) rail icon renders only if the user holds the console's permissions; (2) every admin API call is guarded by `RequirePerm` on the gateway — hiding the icon is never the security boundary.

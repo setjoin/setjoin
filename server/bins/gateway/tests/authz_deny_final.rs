@@ -564,7 +564,7 @@ async fn organization_rule_routes_require_unrestricted_assignments() -> Result<(
     let outcome = std::panic::AssertUnwindSafe(async {
         let role: i64 = owner
             .query_one(
-                "INSERT INTO admin_role_groups(name,permissions) VALUES($1,ARRAY['mail.pipeline']) RETURNING id",
+                "INSERT INTO admin_role_groups(name,permissions) VALUES($1,ARRAY['mail.pipeline','mail.security']) RETURNING id",
                 &[&name],
             )
             .await?
@@ -601,6 +601,36 @@ async fn organization_rule_routes_require_unrestricted_assignments() -> Result<(
         let (status, headers, _) = invoke(&route, "GET", list_path, Some(&bearer), "").await;
         assert_eq!(status, 200);
         assert_eq!(headers.get(capability).and_then(|v| v.to_str().ok()), Some("true"));
+        // Both signed and governed grants are present. If the live role
+        // lookup fails, neither request may rely on the signed claims.
+        let signed = format!("Bearer {}", token(account.user, json!({
+            "admin": true, "perms": ["mail.pipeline","mail.security"]
+        })));
+        let timeout = setjoin_pg::Timeouts {
+            statement: std::time::Duration::from_millis(250),
+            ..setjoin_pg::Timeouts::default()
+        };
+        let exec = setjoin_pg::AppPool::from_dsn_with(db.app.as_deref().unwrap_or(&db.dsn), 2, timeout)?;
+        let worker = setjoin_pg::WorkerPool::from_dsn_with(&db.dsn, 2, timeout)?;
+        let fast = RulesRoute {
+            tx_factory: common::tx_factory_with(&exec, &worker),
+            exec,
+            worker,
+            keys: keys(),
+            issuer: ISSUER.into(),
+        };
+        let blocker = db.connect().await?;
+        blocker.batch_execute("BEGIN; LOCK TABLE admin_role_groups IN ACCESS EXCLUSIVE MODE").await?;
+        for path in ["/api/admin/rules/replay", "/api/admin/dlp/replay"] {
+            let (status, _, _) = invoke(&fast, "POST", path, Some(&signed), "{}").await;
+            assert_eq!(status, 503, "{path} PolicyGate must fail before draft validation");
+        }
+        blocker.batch_execute("ROLLBACK").await?;
+        let reads: i64 = owner.query_one(
+            "SELECT count(*) FROM admin_audit_log WHERE user_id=$1 AND action IN (\'rules.admin_replay\',\'dlp.admin_replay\')",
+            &[&account.user],
+        ).await?.get(0);
+        assert_eq!(reads, 0);
         for (scope, id) in [("ou", ou), ("set", set)] {
             owner
                 .execute(
@@ -616,7 +646,8 @@ async fn organization_rule_routes_require_unrestricted_assignments() -> Result<(
                 ("POST", "/api/admin/rules",
                     r#"{"name":"Transport","isTransportRule":true,"conditions":[],"actions":[]}"#),
                 ("GET", "/api/admin/rules/1", ""),
-                ("POST", "/api/admin/rules/1/test", ""),
+                ("POST", "/api/admin/rules/replay", "{}"),
+                ("POST", "/api/admin/dlp/replay", "{}"),
                 ("PUT", "/api/admin/rules/1", r#"{"enabled":false}"#),
                 ("DELETE", "/api/admin/rules/1", ""),
                 ("GET", "/api/admin/rule-templates", ""),

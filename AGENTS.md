@@ -53,7 +53,7 @@ Read [execution and cleanup](docs/guides/TASK_EXECUTION_AND_CLEANUP.md) before b
 
 - `server/AGENTS.md` — canonical Rust server workspace (`setjoin-server`, `setjoin-auth`, `mailctl`, `asrbotd`, `setjoin-updater`): front door, protocols, authz, domain crates, workers, licence policy, conformance gates.
 - `sql/AGENTS.md` — canonical PostgreSQL schema/migrations, PL/pgSQL reducers, RLS, and pgTAP tests (child: `sql/auth/AGENTS.md`).
-- `webmail/AGENTS.md` — SvelteKit webmail SPA, UI primitives, and Playwright E2E suite.
+- `webmail/AGENTS.md` — SvelteKit webmail SPA, Admin Portal policy previews, UI primitives and Playwright E2E suite.
 - `deploy/AGENTS.md` — systemd unit/socket templates, installer/upgrader scripts, lifecycle controller, and monitoring assets.
 - `clients/AGENTS.md` — Electron desktop and shared client Rust crates.
 - `docs/AGENTS.md` — documentation taxonomy and owners.

@@ -17,6 +17,8 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
 
 ## Local contracts
 
+- [Mail policy replay](crates/domains/rules/DOX.md#admin-policy-replay) requires live global grants and audit before an org-wide read. The [PG read handles](crates/pg/DOX.md#capability-handles-recyclingmethodfast-and-1-rtt-pipelining-540) can tighten the local deadline.
+
 - A write is one Rust statement only when the entire transaction is that single statement, with no other write, audit, state bump or notify; otherwise call a reducer owning the transaction. When in doubt use a reducer (ARCH-028, ARCH-031, #243).
 - Family isolation and licence policy: [dependency guards](DOX.md#family-dependency-guards).
 - Time (`jiff`): use `setjoin_contracts::rfc3339::parse_strict` (not `DateTimeParser::parse_pieces`, banned by `server/clippy.toml`), `checked_add`/`checked_sub` on dynamic offsets, and handle pre-1970 negative `subsec_nanosecond()`.

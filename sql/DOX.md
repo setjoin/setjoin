@@ -806,6 +806,28 @@ Mailbox forwarding runs on new arrivals. A single-rule or all-rule historical sw
 - **Rule configuration (#833).** The SECURITY INVOKER personal CRUD reducers bind the authenticated primary mailbox, enforce the 100-rule cap under its row lock and validate the effective program under lock on program edits or when the resulting rule is enabled for server execution. Each mutation writes mailbox audit, advances the Rule entity token and enqueues a sync bell in the same transaction. The gateway delivers these bells to the owner. Retroactive sweep enqueue keeps its own reducer. Transport writes, admin template and visibility writes require a live pipeline assignment without domain, OU or scope-set restrictions and write a core admin audit row atomically. PUT merges supplied values, and system template updates only change availability and ordering. PostgreSQL validates condition operands using the delivery evaluator. The pgTAP proof is `tests/rule_personal_and_template_crud.pg`.
 - **Rule scope (V320, #832).** `dbschema/V320__repair_rule_templates_drop_rules_user_id.sql` locks `mailboxes` before `rules` and validates scope and legacy ownership with table constraints across all rows under FORCE RLS. It drops the legacy user column and its dependent index and foreign key. `rules_scope_shape_chk` requires a mailbox for personal rules and NULL for transport rules. Replay verifies the column retirement and the validated constraint definition. `tests/V320__rule_templates_and_rules_user_id.pg` exercises the schema, app isolation, and all ten built-in programs.
 
+### Policy replay and protection
+
+V323 installs `admin_transport_replay` and `admin_dlp_replay` for
+`setjoin_worker` only. The caller verifies global authority, commits a
+content-free audit and runs a single statement in a separate read-only
+transaction with a two-second local ceiling. Both reducers materialize at
+most 1,000 messages in descending `(received_at,id)` order over 90 days.
+Transport calls the existing validators and condition evaluator. DLP uses
+`dlp_candidate_reason` for the first applicable reason with the same POSIX
+regex, LIKE, keyword threshold and file limits as enforcement. It returns
+only aggregated counts. Neither reducer mutates rules, messages or violations.
+
+`rule_hides_message` classifies actions. The seven-argument `rule_protection`
+reports independent reply, marked, trusted and rescued signals for one message.
+For batches, call `rule_trusted_senders` once per mailbox on its bounded
+candidate addresses, then pass the match as argument eight. Derive this flag
+only from the server-side lookup. The indexed contact key is bounded and
+rechecked in full. Every query binds mailbox ownership, maps user-owned safe
+lists through `account_scope`, and runs as the caller under existing RLS.
+See [the reducer inventory](reducers/README.md#rule-engine) and
+[`admin_policy_replay.pg`](tests/admin_policy_replay.pg).
+
 ### Retroactive rule sweeps
 
 V321 adds `rules_retro_sweeps` with forced mailbox RLS and SELECT-only app access.

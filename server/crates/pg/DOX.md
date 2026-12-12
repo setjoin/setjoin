@@ -401,6 +401,12 @@ with private fields, sealed marker traits, `#[must_use]`, and zero
   `record_audit(&AuditEvent)` runs `audit_write(..., 'core')` in the same tx.
 - `WorkerTx`: constructible only from `WorkerPool` (`worker-pool` feature).
 
+`MailboxTx<ReadOnly>` and `AdminSensitiveRead` expose
+`cap_statement_timeout(Duration)`. This executor-owned operation can only
+shorten the current transaction's statement timeout, with a one-millisecond
+minimum. It preserves any stricter limit and does not change the pooled session.
+Policy replay pairs it with the gateway wall-clock deadline.
+
 ### Typed `SqlContract` execution helpers (#541)
 
 All capability transaction handles (`MailboxTx`, `UserTx`, `AdminReadTx`,

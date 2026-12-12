@@ -5,6 +5,8 @@ pub mod common;
 
 #[path = "acme_deprecation.rs"]
 mod acme_deprecation;
+#[path = "admin_policy_replay.rs"]
+mod admin_policy_replay;
 #[path = "agent_access.rs"]
 mod agent_access;
 #[path = "agent_admin_governance.rs"]

@@ -1307,7 +1307,7 @@
   {
     "action": "admin-test",
     "method": "POST",
-    "path": "/admin/rules/{id}/test",
+    "path": "/admin/rules/replay",
     "label": "success",
     "test": "admin_test_success",
     "kind": "success",
@@ -1316,7 +1316,7 @@
   {
     "action": "admin-test",
     "method": "POST",
-    "path": "/admin/rules/{id}/test",
+    "path": "/admin/rules/replay",
     "label": "foreign",
     "test": "admin_test_foreign",
     "kind": "cross-tenant",
@@ -1325,7 +1325,7 @@
   {
     "action": "admin-test",
     "method": "POST",
-    "path": "/admin/rules/{id}/test",
+    "path": "/admin/rules/replay",
     "label": "invalid",
     "test": "admin_test_invalid",
     "kind": "invalid-input",
@@ -1334,7 +1334,7 @@
   {
     "action": "admin-test",
     "method": "POST",
-    "path": "/admin/rules/{id}/test",
+    "path": "/admin/rules/replay",
     "label": "denied",
     "test": "admin_test_denied",
     "kind": "cross-tenant",
@@ -1343,7 +1343,7 @@
   {
     "action": "admin-test",
     "method": "POST",
-    "path": "/admin/rules/{id}/test",
+    "path": "/admin/rules/replay",
     "label": "missing",
     "test": "admin_test_missing",
     "kind": "missing",
@@ -1352,7 +1352,7 @@
   {
     "action": "admin-test",
     "method": "POST",
-    "path": "/admin/rules/{id}/test",
+    "path": "/admin/rules/replay",
     "label": "transport",
     "test": "admin_test_transport",
     "kind": "transport",
@@ -1361,7 +1361,7 @@
   {
     "action": "admin-test",
     "method": "POST",
-    "path": "/admin/rules/{id}/test",
+    "path": "/admin/rules/replay",
     "label": "encoded-suffix",
     "test": "admin_test_encoded_suffix",
     "kind": "encoded-suffix",
@@ -1370,7 +1370,7 @@
   {
     "action": "admin-test",
     "method": "POST",
-    "path": "/admin/rules/{id}/test",
+    "path": "/admin/rules/replay",
     "label": "read-console",
     "test": "admin_test_read_console",
     "kind": "read-console",

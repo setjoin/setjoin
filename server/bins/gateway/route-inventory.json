@@ -10360,6 +10360,23 @@
     {
       "listener": "gateway",
       "method": "POST",
+      "path": "/admin/dlp/replay",
+      "family": "F09",
+      "slice": "routes",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/crates/edge-contract/src/route_catalog.rs",
+        "server/bins/gateway/src/rules.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": []
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
       "path": "/admin/domains",
       "family": "F08",
       "slice": "terms-remaining",
@@ -12344,14 +12361,14 @@
     {
       "listener": "gateway",
       "method": "POST",
-      "path": "/admin/rules/{id}/test",
+      "path": "/admin/rules/replay",
       "family": "F09",
       "slice": "routes",
       "upstream": "local-rust",
       "state": "ON",
       "sources": [
-        "mailserver/cmd/mailserverd/main.go",
-        "mailserver/cmd/mailserverd/testdata/route_inventory.golden"
+        "server/crates/edge-contract/src/route_catalog.rs",
+        "server/bins/gateway/src/rules.rs"
       ],
       "oracle_commands": [
         ""

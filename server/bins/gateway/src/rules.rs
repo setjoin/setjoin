@@ -8,10 +8,10 @@ use setjoin_authz::{
 };
 use setjoin_edge_contract::{
     generated::{
-        AdminRuleInput, AdminRuleUpdateInput, ApplyRetroRequest, ApplyRetroResult,
-        CreateRuleResponse, ForwardingCreate, ForwardingEdit, InstantiatedRuleResponse,
-        RetroWindowInput, RuleInput, RuleTemplateInput, RuleTemplateUpdateInput,
-        RuleTemplateVisibilityInput, RuleUpdateInput, TemplateBindings,
+        AdminDlpReplayInput, AdminRuleInput, AdminRuleUpdateInput, AdminTransportReplayInput,
+        ApplyRetroRequest, ApplyRetroResult, CreateRuleResponse, ForwardingCreate, ForwardingEdit,
+        InstantiatedRuleResponse, RetroWindowInput, RuleInput, RuleTemplateInput,
+        RuleTemplateUpdateInput, RuleTemplateVisibilityInput, RuleUpdateInput, TemplateBindings,
     },
     routes::{match_score, rule_registrations},
 };
@@ -155,6 +155,13 @@ impl Error {
         }
     }
 
+    fn replay(error: &StatementFailure) -> Self {
+        match error.sqlstate.as_deref() {
+            Some("57014" | "55P03") => Self::unavailable(),
+            _ => Self::statement(error),
+        }
+    }
+
     fn statement(error: &StatementFailure) -> Self {
         // PostgreSQL text may contain program data or catalog details.
         match error.sqlstate.as_deref() {
@@ -193,6 +200,16 @@ type Reply = Result<Response<Body>, Error>;
 impl RuleRequest {
     async fn dispatch(&mut self, auth: &Authorized) -> Reply {
         let path = registered_path(&self.r).ok_or_else(|| Error::missing("route not found"))?;
+        let work = self.dispatch_path(path, auth);
+        if matches!(path, "/admin/rules/replay" | "/admin/dlp/replay") {
+            return tokio::time::timeout(setjoin_rules::REPLAY_TIMEOUT, work)
+                .await
+                .map_err(|_| Error::unavailable())?;
+        }
+        work.await
+    }
+
+    async fn dispatch_path(&mut self, path: &str, auth: &Authorized) -> Reply {
         let client_ip = self.context.identity.client_ip.to_string();
         if path == "/settings/rules/apply/{actionId}" {
             return self.apply_status(auth, &client_ip).await;
@@ -316,9 +333,9 @@ impl RuleRequest {
         user: &UserPrincipal,
         ip: &str,
     ) -> Reply {
-        let required: &[&str] = if matches!(*self.r.method(), Method::GET | Method::HEAD)
-            || path == "/admin/rules/{id}/test"
-        {
+        let required: &[&str] = if path == "/admin/dlp/replay" {
+            &["mail.security"]
+        } else if matches!(*self.r.method(), Method::GET | Method::HEAD) {
             &authority::MAIL_CONSOLE
         } else {
             &authority::PIPELINE
@@ -358,6 +375,31 @@ impl RuleRequest {
             return Err(Error::forbidden("Forbidden"));
         };
 
+        if path == "/admin/dlp/replay" {
+            let draft: AdminDlpReplayInput = self.decode(BODY_CAP).await?;
+            let confidence = draft
+                .min_confidence
+                .as_f64()
+                .filter(|value| (0.0..=1.0).contains(value))
+                .ok_or_else(|| Error::invalid("invalid DLP confidence"))?;
+            let result = setjoin_rules::replay_dlp(&self.tx, &proof, ip, &draft, confidence as f32)
+                .await
+                .map_err(|error| match error.sqlstate.as_deref() {
+                    Some("2201B" | "22P02" | "22021" | "22P05") => {
+                        Error::invalid("invalid DLP policy")
+                    }
+                    _ => Error::replay(&error),
+                })?;
+            return self.json(&result, StatusCode::OK);
+        }
+        if path == "/admin/rules/replay" {
+            let draft: AdminTransportReplayInput = self.decode(BODY_CAP).await?;
+            input::validate_programs(Some(&draft.conditions), Some(&draft.actions), false)?;
+            let result = setjoin_rules::replay_transport(&self.tx, &proof, ip, &draft)
+                .await
+                .map_err(|error| Error::replay(&error))?;
+            return self.json(&result, StatusCode::OK);
+        }
         if path.starts_with("/admin/rule-templates") {
             return self.admin_template(path, user, &proof).await;
         }
@@ -391,10 +433,6 @@ impl RuleRequest {
         match *self.r.method() {
             Method::GET | Method::HEAD => self.found(
                 setjoin_rules::admin_get(&self.tx, &proof, target).await,
-                "rule not found",
-            ),
-            Method::POST => self.found(
-                setjoin_rules::admin_test(&self.tx, &proof, target).await,
                 "rule not found",
             ),
             Method::DELETE => {

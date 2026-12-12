@@ -14,11 +14,14 @@
 	import { extractSafeErrorDetails, parseError } from '$lib/errors';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import {
-		Card, Table, Tabs, Badge, Button, IconButton, Switch, Checkbox, Input, Select,
+		Card, Table, Tabs, Badge, Button, IconButton, Switch, Checkbox, Input,
 		EmptyState, ListSkeleton, showToast,
 		type TableColumn, type TabItem,
 	} from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
+	import DlpEditor from './DlpEditor.svelte';
+	import type { DlpPattern } from '$lib/admin/policy-replay';
+	import TransportEditor from './TransportEditor.svelte';
 
 	type BadgeVariant = 'neutral' | 'success' | 'warning' | 'danger' | 'info' | 'accent';
 
@@ -34,6 +37,8 @@
 	const canForward = $derived(canManageForwarding && /^[1-9][0-9]*$/.test(primary) && !!primaryAccount
 		&& hasPermission($adminPermissions, 'mail.pipeline'));
 	let forwarding = $state(false);
+	let transport = $state<AdminRule | null>();
+	const canEditTransport = $derived(hasPermission($adminPermissions, 'mail.pipeline'));
 	let editingRule = $state<AdminRule | null>(null);
 	let forwardAddress = $state('');
 	let keepOriginal = $state(true);
@@ -82,23 +87,13 @@
 
 	// DLP tab state
 	let tab = $state<'rules' | 'dlp'>('rules');
-	let dlpPatterns = $state<DLPPattern[]>([]);
+	let dlpPatterns = $state<DlpPattern[]>([]);
 	let dlpLoading = $state(false);
 	let dlpError = $state('');
-	let showDlpForm = $state(false);
-	let dlpFormName = $state('');
-	let dlpFormRegex = $state('');
-	let dlpFormSeverity = $state('medium');
-	let dlpFormEnabled = $state(true);
+	const canEditDlp = $derived(hasPermission($adminPermissions, 'mail.security'));
+	let editingPattern = $state<number>();
 	let dlpTestText = $state('');
 	let dlpTestResults = $state<string[]>([]);
-
-	interface DLPPattern {
-		name: string;
-		regex: string;
-		severity: string;
-		enabled: boolean;
-	}
 
 	const TAB_ITEMS: TabItem[] = [
 		{ id: 'rules', label: 'Mail rules' },
@@ -121,13 +116,6 @@
 		{ key: 'severity', label: 'Severity', sortable: false },
 		{ key: 'enabled', label: 'Enabled', sortable: false },
 		{ key: 'actions', label: '', sortable: false },
-	];
-
-	const SEVERITY_OPTIONS = [
-		{ value: 'critical', label: 'Critical — Block' },
-		{ value: 'high', label: 'High — Quarantine' },
-		{ value: 'medium', label: 'Medium — Notify admin' },
-		{ value: 'low', label: 'Low — Warn' },
 	];
 
 	onMount(async () => {
@@ -187,18 +175,13 @@
 		saveDLP();
 	}
 
-	function addDlpPattern() {
-		if (!dlpFormName.trim() || !dlpFormRegex.trim()) return;
-		dlpPatterns = [...dlpPatterns, {
-			name: dlpFormName.trim(),
-			regex: dlpFormRegex.trim(),
-			severity: dlpFormSeverity,
-			enabled: dlpFormEnabled
-		}];
-		dlpFormName = '';
-		dlpFormRegex = '';
-		showDlpForm = false;
-		saveDLP();
+	async function savePattern(index: number, pattern: DlpPattern) {
+		const rows = [...dlpPatterns];
+		if (index < 0) rows.push(pattern);
+		else rows[index] = pattern;
+		const res = await adminFetch('/admin/dlp/patterns', { method: 'PUT', body: JSON.stringify(rows) });
+		if (!res.ok) throw new Error('Pattern update failed');
+		await loadDLP();
 	}
 
 	function testDlpPattern() {
@@ -279,6 +262,13 @@
 {/if}
 
 {#if tab === 'rules'}
+	{#if canEditTransport}
+		{#if transport !== undefined}
+			<TransportEditor rule={transport} close={() => transport = undefined} saved={refreshRules} />
+		{:else}
+			<Button size="sm" onclick={() => transport = null}>{t('policyReplay.newRule')}</Button>
+		{/if}
+	{/if}
 	{#if canForward && !forwarding}
 		<Button size="sm" onclick={() => openForward(null)}>{t('rules.forwardIncoming')}</Button>
 	{/if}
@@ -330,6 +320,9 @@
 						{:else if col.key === 'conditions'}
 							<code class="cond-code">{formatConditions(r.conditions)}</code>
 						{:else if col.key === 'actions'}
+							{#if r.isTransportRule && canEditTransport}
+								<Button size="sm" variant="ghost" disabled={transport !== undefined} onclick={() => transport = r}>{t('policyReplay.editRule')}</Button>
+							{/if}
 							{#if canForward && !r.isTransportRule && String(r.mailboxId) === primary && typeof r.forwardingKeepOriginal === 'boolean'}
 								<Button size="sm" variant="ghost" onclick={() => openForward(r)}>{t('rules.forwardEdit')}</Button>
 							{/if}
@@ -349,20 +342,17 @@
 
 	<Card title="DLP patterns">
 		{#snippet actions()}
-			<Button variant="secondary" size="sm" disabled={!hasPermission($adminPermissions, 'mail.security')} onclick={() => (showDlpForm = !showDlpForm)}>
+			<Button variant="secondary" size="sm" disabled={!canEditDlp || dlpLoading} onclick={() => (editingPattern = -1)}>
 				<Icon name="Plus" size={14} strokeWidth={1.75} />
-				Add pattern
+				{t('policyReplay.addPattern')}
 			</Button>
 		{/snippet}
 		{#snippet children()}
-			{#if showDlpForm}
-				<div class="dlp-form">
-					<div class="dlp-form-field"><Input type="text" placeholder="Pattern name" bind:value={dlpFormName} /></div>
-					<div class="dlp-form-field"><Input type="text" placeholder="Regex pattern" mono={true} bind:value={dlpFormRegex} /></div>
-					<div class="dlp-form-field"><Select options={SEVERITY_OPTIONS} bind:value={dlpFormSeverity} /></div>
-					<Switch checked={dlpFormEnabled} label="Enabled" onchange={(e) => (dlpFormEnabled = (e.target as HTMLInputElement).checked)} />
-					<Button variant="primary" size="sm" disabled={!hasPermission($adminPermissions, 'mail.security')} onclick={addDlpPattern}>Save</Button>
-				</div>
+			{#if editingPattern !== undefined && canEditDlp}
+				{@const index = editingPattern}
+				{#key index}
+					<DlpEditor pattern={dlpPatterns[index]} save={row => savePattern(index, row)} close={() => (editingPattern = undefined)} />
+				{/key}
 			{/if}
 
 			{#if dlpLoading}
@@ -372,7 +362,7 @@
 			{:else}
 				<Table columns={DLP_COLUMNS} rows={dlpRows}>
 					{#snippet cell(row, col)}
-						{@const p = row as unknown as DLPPattern}
+						{@const p = row as unknown as DlpPattern}
 						{@const idx = dlpPatterns.indexOf(p)}
 						{#if col.key === 'name'}
 							{p.name}
@@ -381,9 +371,14 @@
 						{:else if col.key === 'severity'}
 							<Badge variant={severityVariant(p.severity)} label={p.severity} />
 						{:else if col.key === 'enabled'}
-							<Switch checked={p.enabled} onchange={() => toggleDlpPattern(idx)} disabled={!hasPermission($adminPermissions, 'mail.security')} />
+							<Switch checked={p.enabled} onchange={() => toggleDlpPattern(idx)} disabled={!canEditDlp || editingPattern !== undefined} />
 						{:else if col.key === 'actions'}
-							<IconButton label="Remove pattern" variant="ghost" size="sm" disabled={!hasPermission($adminPermissions, 'mail.security')} onclick={() => removeDlpPattern(idx)}>
+							{#if canEditDlp}
+								<IconButton label={t('policyReplay.editPattern')} variant="ghost" size="sm" onclick={() => (editingPattern = idx)}>
+									<Icon name="Pencil" size={14} strokeWidth={1.75} />
+								</IconButton>
+							{/if}
+							<IconButton label="Remove pattern" variant="ghost" size="sm" disabled={!canEditDlp || editingPattern !== undefined} onclick={() => removeDlpPattern(idx)}>
 								<Icon name="Trash2" size={14} strokeWidth={1.75} />
 							</IconButton>
 						{/if}
@@ -449,21 +444,6 @@
 		font-family: var(--font-mono);
 		font-size: var(--text-2xs);
 		color: var(--text-tertiary);
-	}
-
-	.dlp-form {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 10px;
-		align-items: center;
-		padding-bottom: 14px;
-		margin-bottom: 14px;
-		border-bottom: 1px solid var(--border-subtle);
-	}
-
-	.dlp-form-field {
-		flex: 1 1 180px;
-		min-width: 140px;
 	}
 
 	.dlp-test-section {

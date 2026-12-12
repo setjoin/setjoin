@@ -1,0 +1,63 @@
+-- Org scope requires the audited AdminRead transaction on the worker credential.
+-- audit: READ_ONLY
+CREATE OR REPLACE FUNCTION public.admin_transport_replay(p_conditions jsonb, p_actions jsonb)
+RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+DECLARE
+    v_summary jsonb;
+    v_hiding boolean;
+BEGIN
+    PERFORM public.rule_validate_conditions(p_conditions, false);
+    PERFORM public.rule_validate_actions(p_actions, false);
+
+    v_hiding := public.rule_hides_message(p_actions);
+    WITH recent AS MATERIALIZED (
+        SELECT m.id, m.mailbox_id, m.received_at, m.thread_id, m.from_addr,
+               m.is_flagged, m.pinned_at, m.subject, m.body_text, m.list_id, m.to_addrs,
+               m.cc_addrs, m.spam_score, m.size_bytes, m.has_attachments
+          FROM public.messages m
+         WHERE m.received_at BETWEEN now() - interval '90 days' AND now()
+           AND NOT m.is_deleted AND NOT m.is_draft
+         ORDER BY m.received_at DESC, m.id DESC LIMIT 1000
+    ), matched AS MATERIALIZED (
+        SELECT m.id, m.mailbox_id, m.received_at, m.thread_id, m.from_addr,
+               m.is_flagged, m.pinned_at, m.subject
+          FROM recent m WHERE public.rule_conditions_match(m, p_conditions)
+    ), trusted AS MATERIALIZED (
+        SELECT b.mailbox_id, t.sender
+          FROM (SELECT mailbox_id, array_agg(DISTINCT from_addr) AS senders
+                  FROM matched WHERE v_hiding
+                 GROUP BY mailbox_id) b
+         CROSS JOIN LATERAL public.rule_trusted_senders(b.mailbox_id, b.senders) t
+    ), hits AS MATERIALIZED (
+        SELECT m.id, m.received_at, s.*,
+               jsonb_build_object('messageId', m.id,
+                   'receivedAt', to_char(m.received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+                   'fromAddr', left(m.from_addr, 320), 'subject', left(COALESCE(m.subject,''), 998)) AS header,
+               s.replied OR s.marked OR s.trusted OR s.rescued AS hurt
+          FROM matched m
+          LEFT JOIN trusted t ON t.mailbox_id = m.mailbox_id AND t.sender = lower(btrim(m.from_addr))
+          LEFT JOIN LATERAL public.rule_protection(m.mailbox_id, m.id, m.received_at,
+              m.thread_id, m.from_addr, m.is_flagged, m.pinned_at, t.sender IS NOT NULL) s ON v_hiding
+    )
+    SELECT jsonb_build_object(
+        'totalScanned', (SELECT count(*) FROM recent),
+        'matchCount', count(*),
+        'sampleMatches', (SELECT COALESCE(jsonb_agg(h.header ORDER BY h.received_at DESC, h.id DESC), '[]')
+            FROM (SELECT * FROM hits ORDER BY received_at DESC, id DESC LIMIT 25) h),
+        'hurtMatches', (SELECT COALESCE(jsonb_agg(h.header ORDER BY h.received_at DESC, h.id DESC), '[]')
+            FROM (SELECT * FROM hits WHERE hurt ORDER BY received_at DESC, id DESC LIMIT 25) h),
+        'hurtCount', count(*) FILTER (WHERE hurt),
+        'hurtBreakdown', jsonb_build_object(
+            'replied', count(*) FILTER (WHERE replied),
+            'marked', count(*) FILTER (WHERE marked),
+            'trusted', count(*) FILTER (WHERE trusted),
+            'rescued', count(*) FILTER (WHERE rescued)))
+      INTO v_summary FROM hits;
+    RETURN v_summary;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.admin_transport_replay(jsonb,jsonb) FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.admin_transport_replay(jsonb,jsonb) TO setjoin_worker;

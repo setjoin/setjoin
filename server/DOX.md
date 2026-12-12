@@ -1427,8 +1427,8 @@ The account-slot argument every reducer receives is ALWAYS a **mailbox id** (the
 
 **Rules engine**
 - Admin transport rules + per-user rules; OR grouping; stop-processing flag
-- Rule templates with visibility control; test endpoint
-- `/admin/rules`, `/admin/rule-templates`; `user/rules.go`
+- Rule templates with visibility control at `/admin/rule-templates` and rule management at `/admin/rules`.
+- [Unsaved transport and DLP policy previews](crates/domains/rules/DOX.md#admin-policy-replay) require live global grants and commit access audit before reading up to 1,000 messages.
 - End-user own-rule CRUD at `/settings/rules*` (`user/user_rules.go`, non-transport, own-mailbox-scoped)
 - **Apply rule retroactively (#834).** `POST /settings/rules/{id}/apply` accepts a `90d`, `1y` or `all` window and returns 202 with a sweep handle. `GET /settings/rules/apply/{actionId}` reports progress and the initial message estimate. The WorkQueue consumer evaluates at most 200 messages per transaction and 5,000 per sweep. Organize-only execution suppresses forwarding rules and send-time actions. The scheduled-action dispatcher handles outstanding pre-V321 sweeps. See the [rules contract](crates/domains/rules/DOX.md).
 
