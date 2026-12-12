@@ -1,9 +1,18 @@
 # Embedded schema catalog (#354)
 
-Foundation crate containing the canonical `sql/dbschema/V*.sql`
-catalog in ascending numeric version order. `build.rs` embeds the original SQL
-verbatim; no migrated copy or runtime source checkout is required. No database
-connection, domain dependency or side effect belongs here. Callers choose the
-operator credential and execute each migration transaction through setjoin-pg.
-The mailctl direct-database process oracle verifies current, behind, missing
-baseline, apply and owner-credential selection against frozen Go.
+The [SQL tree](../../../sql/AGENTS.md) supplies the migration catalog shared
+by `mailctl schema` and `setjoind`. The build embeds every
+`sql/dbschema/V*.sql` verbatim in ascending numeric version order. It rejects
+redirected migration files so archived definitions cannot enter the catalog.
+The two role-provisioning passes come from `scripts/provision-roles.sql`.
+
+The crate opens no database connections. The CLI applies pending migrations
+through `setjoin-pg` and the server checks the compiled version before binding.
+Installers and disposable database builders load all `sql/reducers/*.sql` with
+`scripts/reload-reducers.sh`. Existing installations receive changed reducer
+definitions through forward migrations.
+
+Run `cargo test --locked -p setjoin-schema` in `server/` to compare embedded
+bytes, migration order and provisioning sections with their source files.
+The `setjoind` test `suite_misc schema_refusal` covers startup against both
+older and newer schema versions.

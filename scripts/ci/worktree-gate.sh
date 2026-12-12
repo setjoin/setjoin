@@ -49,6 +49,5 @@ DB_NAME="$DB" DB_HOST="$DB_HOST" DB_PORT="$DB_PORT" DB_USER="$DB_USER" \
 
 echo "==> 3/3 pgTAP ($DB)"
 pg_prove -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB" "$ROOT/sql/tests/"*.pg
-pg_prove -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB" "$ROOT/sql/auth/tests/"*.pg
 
 echo "==> worktree-gate: green against $DB"

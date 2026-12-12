@@ -1,5 +1,5 @@
 //! Canonical SQL migration catalog and embedded role-provisioning script shared
-//! by standalone server binaries.
+//! by mailctl and setjoind.
 #![forbid(unsafe_code)]
 pub mod feature_registry;
 include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
@@ -14,6 +14,32 @@ pub fn provision_roles_passes() -> (&'static str, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_migrations_match_the_canonical_sql_tree() -> std::io::Result<()> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../sql/dbschema");
+        let files = std::fs::read_dir(&dir)?
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let sql_files = files
+            .iter()
+            .filter(|p| p.extension().is_some_and(|s| s == "sql"));
+        assert_eq!(MIGRATIONS.len(), sql_files.count());
+        assert_eq!(MIGRATIONS[0].1, "V001__baseline.sql");
+        let mut previous = 0;
+        for &(version, name, sql) in MIGRATIONS {
+            assert!(
+                version > previous,
+                "duplicate or unordered migration {name}"
+            );
+            assert!(name.starts_with(&format!("V{version:03}__")), "{name}");
+            let path = dir.join(name);
+            assert!(path.is_file() && !path.is_symlink(), "{name}");
+            assert!(std::fs::read(path)? == sql.as_bytes(), "{name}");
+            previous = version;
+        }
+        Ok(())
+    }
 
     #[test]
     fn provision_roles_sql_splits_cleanly_at_canonical_marker() {

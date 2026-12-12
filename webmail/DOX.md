@@ -21,7 +21,7 @@ This area is the entire browser-side product: user mail client, PIM (calendar/co
 
 **This doc owns:** all SvelteKit routes, lib components, stores, JMAP client, i18n, design tokens, and the UI primitive library (`src/lib/components/ui/`).
 
-**Does not own:** Go gateway handlers, JMAP reducers, PL/pgSQL, auth server endpoints, or the Go middleware that enforces RBAC — those are in `server/AGENTS.md`, `sql/AGENTS.md`, and `sql/auth/AGENTS.md`. Design token sources live in `docs/design/setjoin-design-system/` (working reference only; vendored copies are canonical).
+**Does not own:** Rust gateway handlers, JMAP reducers, PL/pgSQL, auth server endpoints, or the middleware that enforces RBAC — those are in `server/AGENTS.md` and `sql/AGENTS.md`. Design token sources live in `docs/design/setjoin-design-system/` (working reference only; vendored copies are canonical).
 
 ---
 

@@ -33,56 +33,44 @@ source "$(dirname "$0")/../_base.sh"
 export LC_ALL=C
 
 REDUCERS_DIR="$ROOT/sql/reducers"
-AUTH_REDUCERS_DIR="$ROOT/sql/auth/reducers"
 TESTS_DIR="$ROOT/sql/tests"
-AUTH_TESTS_DIR="$ROOT/sql/auth/tests"
 PENDING="$ROOT/scripts/guards/bz-coverage-pending.txt"
 
 _collect_sql_files() {
-  local dir="$1" extra="${2:-}" f
+  local dir="$1" f
   for f in "$dir"/*.sql; do
     [ -f "$f" ] && printf '%s\n' "$f"
   done
-  if [ -n "$extra" ] && [ -d "$extra" ]; then
-    for f in "$extra"/*.sql; do
-      [ -f "$f" ] && printf '%s\n' "$f"
-    done
-  fi
 }
 
 _collect_pg_files() {
-  local dir="$1" extra="${2:-}" f
+  local dir="$1" f
   for f in "$dir"/*.pg; do
     [ -f "$f" ] && printf '%s\n' "$f"
   done
-  if [ -n "$extra" ] && [ -d "$extra" ]; then
-    for f in "$extra"/*.pg; do
-      [ -f "$f" ] && printf '%s\n' "$f"
-    done
-  fi
 }
 
-# used_codes DIR [EXTRA_DIR] — every BZxxx raised via ERRCODE='BZxxx', sorted unique.
+# used_codes DIR — every BZxxx raised via ERRCODE='BZxxx', sorted unique.
 used_codes() {
   local files=() f
-  while IFS= read -r f; do files+=("$f"); done < <(_collect_sql_files "$1" "${2:-}")
+  while IFS= read -r f; do files+=("$f"); done < <(_collect_sql_files "$1")
   [ "${#files[@]}" -gt 0 ] || return 0
   grep -hoE "ERRCODE[[:space:]]*=[[:space:]]*'BZ[0-9]+'" "${files[@]}" 2>/dev/null |
     grep -oE 'BZ[0-9]+' | sort -u
 }
 
-# tested_codes DIR [EXTRA_DIR] — every BZxxx literally mentioned anywhere in *.pg files.
+# tested_codes DIR — every BZxxx literally mentioned anywhere in *.pg files.
 tested_codes() {
   local files=() f
-  while IFS= read -r f; do files+=("$f"); done < <(_collect_pg_files "$1" "${2:-}")
+  while IFS= read -r f; do files+=("$f"); done < <(_collect_pg_files "$1")
   [ "${#files[@]}" -gt 0 ] || return 0
   grep -hoE 'BZ[0-9]+' "${files[@]}" 2>/dev/null | sort -u
 }
 
-# reducer_files_for CODE DIR [EXTRA_DIR] — comma-joined basenames of every reducer raising CODE.
+# reducer_files_for CODE DIR — comma-joined basenames of every reducer raising CODE.
 reducer_files_for() {
   local code="$1" files=() f
-  while IFS= read -r f; do files+=("$f"); done < <(_collect_sql_files "$2" "${3:-}")
+  while IFS= read -r f; do files+=("$f"); done < <(_collect_sql_files "$2")
   [ "${#files[@]}" -gt 0 ] || return 0
   grep -lE "ERRCODE[[:space:]]*=[[:space:]]*'$code'" "${files[@]}" 2>/dev/null |
     xargs -n1 basename 2>/dev/null | sort -u | paste -sd',' -
@@ -99,7 +87,7 @@ pending_codes() {
 # drift. Sets COVERED_COUNT / ALLOWLISTED_COUNT / TOTAL_COUNT as a side effect
 # (reporting only — callers that just want pass/fail can ignore them).
 run_guard() {
-  local rdir="$1" tdir="$2" pfile="$3" ardir="${4:-}" atdir="${5:-}"
+  local rdir="$1" tdir="$2" pfile="$3"
   local used tested pending c is_tested is_pending rc=0
   if [ ! -d "$rdir" ] || [ -z "$(_collect_sql_files "$rdir")" ]; then
     echo "  ✗ no reducer .sql files found under $rdir — refusing vacuous check" >&2
@@ -109,8 +97,8 @@ run_guard() {
     echo "  ✗ no pgTAP .pg files found under $tdir — refusing vacuous check" >&2
     return 1
   fi
-  used="$(used_codes "$rdir" "$ardir")"
-  tested="$(tested_codes "$tdir" "$atdir")"
+  used="$(used_codes "$rdir")"
+  tested="$(tested_codes "$tdir")"
   pending="$(pending_codes "$pfile")"
 
   TOTAL_COUNT=0
@@ -136,7 +124,7 @@ run_guard() {
         ALLOWLISTED_COUNT=$((ALLOWLISTED_COUNT + 1))
       else
         echo "  ✗ $c is raised in a reducer but has no pgTAP assertion and is not ledgered in $pfile" >&2
-        echo "     → add a throws_ok/throws_like assertion for $c in sql/tests/, or add a ledger line: $c<TAB>$(reducer_files_for "$c" "$rdir" "$ardir")" >&2
+        echo "     → add a throws_ok/throws_like assertion for $c in sql/tests/, or add a ledger line: $c<TAB>$(reducer_files_for "$c" "$rdir")" >&2
         rc=1
       fi
     fi
@@ -149,8 +137,8 @@ case "${1:-}" in
   --regen-pending)
     # PENDING = every used code NOT tested, each paired with its raising reducer(s).
     # Coverage debt, honestly re-derived from current state every time this runs.
-    used="$(used_codes "$REDUCERS_DIR" "$AUTH_REDUCERS_DIR")"
-    tested="$(tested_codes "$TESTS_DIR" "$AUTH_TESTS_DIR")"
+    used="$(used_codes "$REDUCERS_DIR")"
+    tested="$(tested_codes "$TESTS_DIR")"
     {
       echo "# bz-coverage-pending.txt — pgTAP coverage-debt ledger (auto-seeded; see check-bz-code-coverage.sh)."
       echo "# Format: BZxxx<TAB>reducer1.sql[,reducer2.sql]"
@@ -161,7 +149,7 @@ case "${1:-}" in
       while IFS= read -r c; do
         [ -n "$c" ] || continue
         grep -qxF "$c" <<<"$tested" && continue
-        printf '%s\t%s\n' "$c" "$(reducer_files_for "$c" "$REDUCERS_DIR" "$AUTH_REDUCERS_DIR")"
+        printf '%s\t%s\n' "$c" "$(reducer_files_for "$c" "$REDUCERS_DIR")"
       done <<<"$used"
     } >"$PENDING.tmp"
     mv "$PENDING.tmp" "$PENDING"
@@ -252,7 +240,7 @@ PG
 esac
 
 echo "==> BZ error-code pgTAP coverage guard"
-if run_guard "$REDUCERS_DIR" "$TESTS_DIR" "$PENDING" "$AUTH_REDUCERS_DIR" "$AUTH_TESTS_DIR"; then
+if run_guard "$REDUCERS_DIR" "$TESTS_DIR" "$PENDING"; then
   echo "    OK — $COVERED_COUNT/$TOTAL_COUNT codes covered by a pgTAP assertion, $ALLOWLISTED_COUNT ledgered pending in $(basename "$PENDING")."
   exit 0
 else

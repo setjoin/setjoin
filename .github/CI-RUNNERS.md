@@ -36,7 +36,7 @@ The same guard enforces this.
 
 ## server-rust lane (GitHub-hosted)
 
-`.github/workflows/server-rust-lane.yml` (its `pgtap` job runs the mailserver/authserver reducer pgTAP suites and its `guards` job runs `scripts/run-guards.sh --known-red scripts/guards-known-red.txt`; both gate `aggregate`) runs only on GitHub-hosted `ubuntu-latest` runners (no
+`.github/workflows/server-rust-lane.yml` (its `pgtap` job runs all `sql/tests/*.pg` suites and its `guards` job runs `scripts/run-guards.sh --known-red scripts/guards-known-red.txt`; both gate `aggregate`) runs only on GitHub-hosted `ubuntu-latest` runners (no
 self-hosted label) and, on the `main` merge queue, runs the FULL lane on `merge_group` and `workflow_dispatch`.
 Each queue entry has its own run. Without batching (the default) every entry runs the full lane on its own commit.
 With `LANE_QUEUE_BATCHING=1` (repo variable) and the ruleset on HEADGREEN, the `queue` job lets the entry with no

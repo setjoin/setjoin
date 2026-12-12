@@ -54,7 +54,7 @@ Beyond the toolchain gate above, Rust server (`server/`) and client (`clients/`)
 - Untrusted-input parser boundaries maintain deterministic `proptest` suites (`src/proptest_test.rs`, fixed seed, `failure_persistence: None`) verified by `scripts/guards/check-proptest-admission.sh`; any surfaced property or `cargo-fuzz` crash reproducer is promoted into a permanent `#[test]` under `mod fuzz_regressions` in the owning crate's `src/proptest_test.rs` (see `server/fuzz/README.md`).
 - Commit `Cargo.lock` and keep `--locked` reproducible builds. Note that `server/fuzz/` is an intentionally standalone `[workspace]` package excluded from `server/Cargo.toml` and `server/deny.toml` so `libfuzzer-sys` never enters the production server dependency graph.
 - Enforce domain-family isolation (`scripts/guards/check-rust-family-isolation.py`) and licence/advisory policy (`cargo deny --locked check`, `server/license-exception-reasons.toml`).
-- Multi-statement business logic belongs in PL/pgSQL reducers (`sql/reducers/`, `sql/auth/reducers/`) per [ARCH-028](../adr/ARCH-028-rust-replaces-go-reducers-stay.md) and [ARCH-031](../adr/ARCH-031-go-is-deleted.md).
+- Multi-statement business logic belongs in PL/pgSQL reducers (`sql/reducers/`) per [ARCH-028](../adr/ARCH-028-rust-replaces-go-reducers-stay.md) and [ARCH-031](../adr/ARCH-031-go-is-deleted.md).
 - Register every new crate or binary in `server/AGENTS.md` or `clients/AGENTS.md`.
 
 ## SQL boundary

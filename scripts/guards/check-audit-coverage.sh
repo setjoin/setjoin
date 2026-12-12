@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # check-audit-coverage.sh — source-derived PL/pgSQL reducer audit-coverage guard.
 #
-# Derives reducer audit classifications directly from sql/reducers/*.sql (and
-# sql/auth/reducers/*.sql when present) without any duplicate TSV catalog:
+# Derives reducer audit classifications directly from sql/reducers/*.sql
+# without any duplicate TSV catalog:
 #   - AUDIT_SINK: audit_write in audit_write.sql (sole sink; unauthorized
 #     direct INSERT INTO admin_audit_log elsewhere fails closed).
 #   - READ_ONLY: functions with zero DML across all overloads (an explicit
@@ -17,32 +17,23 @@
 #
 # Env overrides (self-test harness):
 #   AUDIT_REDUCERS_ROOT       default sql/reducers
-#   AUDIT_AUTH_REDUCERS_ROOT  default sql/auth/reducers (optional if absent)
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-REDUCERS_ROOT_OVERRIDE="${AUDIT_REDUCERS_ROOT+1}"
 REDUCERS_ROOT="${AUDIT_REDUCERS_ROOT:-$ROOT/sql/reducers}"
-AUTH_REDUCERS_ROOT="${AUDIT_AUTH_REDUCERS_ROOT:-$ROOT/sql/auth/reducers}"
 
 if [ ! -d "$REDUCERS_ROOT" ]; then
   echo "audit-coverage guard: reducers root missing: $REDUCERS_ROOT" >&2
   exit 2
 fi
 
-AUTH_ARG=""
-if { [ -z "$REDUCERS_ROOT_OVERRIDE" ] || [ -n "${AUDIT_AUTH_REDUCERS_ROOT:-}" ]; } && [ -d "$AUTH_REDUCERS_ROOT" ]; then
-  AUTH_ARG="$AUTH_REDUCERS_ROOT"
-fi
-
-python3 - "$ROOT" "$REDUCERS_ROOT" "$AUTH_ARG" <<'PYEOF'
+python3 - "$ROOT" "$REDUCERS_ROOT" <<'PYEOF'
 import re
 import sys
 from pathlib import Path
 
 repo_root = Path(sys.argv[1])
 reducers_root = Path(sys.argv[2])
-auth_reducers_root = Path(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else None
 
 problems = []
 die = problems.append
@@ -251,8 +242,6 @@ def extract_file_functions(src: str, fname: str):
 
 
 sql_files = sorted(reducers_root.glob("*.sql"))
-if auth_reducers_root is not None:
-    sql_files.extend(sorted(auth_reducers_root.glob("*.sql")))
 
 if not sql_files:
     die(f"EMPTY-UNIVERSE: no .sql files found under {reducers_root}")

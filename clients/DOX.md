@@ -43,7 +43,7 @@ its scoped Drive bearer, then launches an allowlisted executable with
 `shell:false`. No WOPI/Drive token or renderer-controlled filesystem path is
 passed to the editor. Plain web and mobile do not advertise offline editing.
 
-This doc owns everything under `clients/`. Protocol details, auth-server contract, JMAP method semantics, and server APIs are owned by `server/AGENTS.md`, `sql/AGENTS.md`, and `sql/auth/AGENTS.md`. Rust crates (`guard-core`, `offline-core`, `capability-session`, `desktop-native`, `native-shared`, `setjoin-agent`) are workspace-members of `clients/Cargo.toml` and are consumed by Electron as engine-agnostic native modules via N-API (or optional sidecar); the desktop shell has its own build at `clients/desktop/electron/`.
+This doc owns everything under `clients/`. Protocol details, auth-server contract, JMAP method semantics, and server APIs are owned by `server/AGENTS.md` and `sql/AGENTS.md`. Rust crates (`guard-core`, `offline-core`, `capability-session`, `desktop-native`, `native-shared`, `setjoin-agent`) are workspace-members of `clients/Cargo.toml` and are consumed by Electron as engine-agnostic native modules via N-API (or optional sidecar); the desktop shell has its own build at `clients/desktop/electron/`.
 
 ## Local Contracts
 

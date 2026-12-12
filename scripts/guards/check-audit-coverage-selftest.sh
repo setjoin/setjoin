@@ -276,7 +276,7 @@ $$ LANGUAGE plpgsql;
 SQL
 expect_fire "empty EXEMPT reason fires" "REASON.*empty_reason"
 
-# (14) cross-file duplicate definition fails closed (including same basename across dirs)
+# (14) cross-file duplicate definition fails closed, including verbatim copies.
 reset
 cat >"$SBX/reducers/dup_a.sql" <<'SQL'
 CREATE OR REPLACE FUNCTION dup_fn(p_id bigint) RETURNS void AS $$
@@ -295,25 +295,15 @@ SQL
 expect_fire "cross-file duplicate definition fires" "DUPLICATE-DEFINITION.*dup_fn"
 
 reset
-mkdir -p "$SBX/auth_reducers"
-cat >"$SBX/reducers/same.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION same_base_dup(p_id bigint) RETURNS void AS $$
+cat >"$SBX/reducers/identity.sql" <<'SQL'
+CREATE OR REPLACE FUNCTION identity_dup(p_id bigint) RETURNS void AS $$
 BEGIN
   UPDATE things SET x = 1 WHERE id = p_id;
 END;
 $$ LANGUAGE plpgsql;
 SQL
-cat >"$SBX/auth_reducers/same.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION same_base_dup(p_id text) RETURNS void AS $$
-BEGIN
-  UPDATE things SET x = 2 WHERE name = p_id;
-END;
-$$ LANGUAGE plpgsql;
-SQL
-out_sbd=$(AUDIT_REDUCERS_ROOT="$SBX/reducers" AUDIT_AUTH_REDUCERS_ROOT="$SBX/auth_reducers" bash "$GUARD" 2>&1) && fail "same-basename cross-dir duplicate passed"
-grep -q "DUPLICATE-DEFINITION.*same_base_dup" <<<"$out_sbd" || fail "same-basename cross-dir duplicate not named: $out_sbd"
-rm -rf "$SBX/auth_reducers"
-echo "  ✓ same-basename cross-dir duplicate definition fires"
+cp "$SBX/reducers/identity.sql" "$SBX/reducers/identity_copy.sql"
+expect_fire "verbatim duplicate definition fires" "DUPLICATE-DEFINITION.*identity_dup"
 
 # (15) unparseable body fails closed
 reset
