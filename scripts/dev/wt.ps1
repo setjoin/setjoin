@@ -1,10 +1,11 @@
 <#
 .SYNOPSIS
-Safely create, list, or remove temporary git worktrees on Windows with webmail node_modules junctions.
+Safely create, list, or remove temporary git worktrees on Windows with node_modules junctions.
 
 .DESCRIPTION
-Always unlinks `<worktree>\webmail\node_modules` via `cmd /c rmdir` BEFORE calling
-`git worktree remove`, preventing recursive deletion through a directory junction.
+Unlinks webmail and Edge node_modules junctions before calling git worktree remove.
+Use -ForceCleanupRealNodeModules to remove real dependency directories inside the
+worktree. Use -BaseBranch with -DeleteBranch to check ancestry against an integration branch.
 #>
 [CmdletBinding()]
 param(
@@ -17,7 +18,9 @@ param(
 	[string]$Base = 'HEAD',
 	[string]$Root = 'C:\Setjoin-wt',
 	[string[]]$SparsePaths,
-	[switch]$DeleteBranch
+	[switch]$DeleteBranch,
+	[switch]$ForceCleanupRealNodeModules,
+	[string]$BaseBranch
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,13 +34,42 @@ function Invoke-Git {
 }
 
 function Remove-JunctionSafe {
-	param([string]$LinkPath)
+	param([string]$LinkPath, [string]$WorktreePath)
 	if (-not (Test-Path -LiteralPath $LinkPath)) {
 		return
 	}
 	$item = Get-Item -LiteralPath $LinkPath -Force
+	$worktreeFullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WorktreePath)
+	$worktreePrefix = $worktreeFullPath.TrimEnd([char[]]'\/') + [IO.Path]::DirectorySeparatorChar
+	if (-not $item.PSIsContainer -or -not $item.FullName.StartsWith($worktreePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+		throw "Refusing to clean a path outside the worktree or a path that is not a directory: $LinkPath"
+	}
+	for ($parent = $item.Parent; $null -ne $parent; $parent = $parent.Parent) {
+		if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+			throw "Refusing to clean through reparse point: $($parent.FullName)"
+		}
+	}
 	if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-		throw "Refusing to unlink non-junction directory via rmdir: $LinkPath"
+		if (-not $ForceCleanupRealNodeModules) {
+			throw "Refusing to unlink non-junction directory via rmdir: $LinkPath. Use -ForceCleanupRealNodeModules for a real directory."
+		}
+		# Walk one level at a time so Windows PowerShell never recurses through a nested link.
+		$directories = New-Object 'System.Collections.Generic.Stack[string]'
+		$directories.Push($item.FullName)
+		while ($directories.Count -gt 0) {
+			foreach ($child in Get-ChildItem -LiteralPath ($directories.Pop()) -Force) {
+				if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+					throw "Refusing recursive node_modules cleanup with a nested reparse point: $($child.FullName)"
+				}
+				if ($child.PSIsContainer) {
+					$directories.Push($child.FullName)
+				}
+			}
+		}
+		$LinkPath = $item.FullName
+		Write-Output "Removing real node_modules directory: $LinkPath"
+		Remove-Item -LiteralPath $LinkPath -Recurse -Force
+		return
 	}
 	cmd /c rmdir "$LinkPath" | Out-Null
 	if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $LinkPath)) {
@@ -94,13 +126,21 @@ switch ($Action) {
 	'remove' {
 		if (-not $Name) { throw '-Name is required for -Action remove' }
 		$wtPath = Join-Path $Root $Name
+		if ($DeleteBranch -and $Branch -and $BaseBranch) {
+			& git merge-base --is-ancestor -- "refs/heads/$Branch" $BaseBranch
+			if ($LASTEXITCODE -ne 0) {
+				throw "Refusing to delete '$Branch': could not verify it is an ancestor of '$BaseBranch'."
+			}
+		}
 		if (Test-Path -LiteralPath $wtPath) {
-			Remove-JunctionSafe (Join-Path $wtPath 'webmail\node_modules')
-			Remove-JunctionSafe (Join-Path $wtPath 'contracts\edge\node_modules')
+			Remove-JunctionSafe (Join-Path $wtPath 'webmail\node_modules') $wtPath
+			Remove-JunctionSafe (Join-Path $wtPath 'contracts\edge\node_modules') $wtPath
 			Invoke-Git @('worktree', 'remove', $wtPath)
 		}
 		if ($DeleteBranch -and $Branch) {
-			Invoke-Git @('branch', '-d', $Branch)
+			$deleteFlag = '-d'
+			if ($BaseBranch) { $deleteFlag = '-D' }
+			Invoke-Git @('branch', $deleteFlag, '--', $Branch)
 		}
 		if ((Test-Path -LiteralPath $Root) -and ((Get-ChildItem -LiteralPath $Root -Force | Measure-Object).Count -eq 0)) {
 			Remove-Item -LiteralPath $Root

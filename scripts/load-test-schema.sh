@@ -40,8 +40,8 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DB_HOST="${DB_HOST:-127.0.0.1}"
-DB_PORT="${DB_PORT:-5432}"
+DB_HOST="${DB_HOST:-${PGHOST:-127.0.0.1}}"
+DB_PORT="${DB_PORT:-${PGPORT:-5432}}"
 DB_USER="${DB_USER:-mail}"
 DB_NAME="${DB_NAME:-mailserver_test}"
 
@@ -86,8 +86,12 @@ archive_guard_check_one() {
   local rp
   rp="$(realpath "$1" 2>/dev/null)" || rp=""
   [ -n "$rp" ] || rp="$1"
-  case "$1" in */_archive/*) archive_guard_refuse "$1" ;; esac
-  case "$rp" in */_archive/*) archive_guard_refuse "$rp" ;; esac
+  case "$1" in
+    */_archive/*) archive_guard_refuse "$1" ;;
+  esac
+  case "$rp" in
+    */_archive/*) archive_guard_refuse "$rp" ;;
+  esac
 }
 
 archive_preflight() {
@@ -176,11 +180,10 @@ echo "==> Recreating database: $DB_NAME"
 # (:"db_name" / :'db_name') — the repository rule forbids concatenating input
 # into SQL, and the shell-side name guard (where a lane wires one) is defense
 # in depth, not the rule's satisfaction.
-if ! psql $PG_OPTS -d postgres -v ON_ERROR_STOP=1 -v db_name="$DB_NAME" -v db_user="$DB_USER" </dev/null <<'SQL' >/dev/null
+if ! psql $PG_OPTS -d postgres -v ON_ERROR_STOP=1 -v db_name="$DB_NAME" -v db_user="$DB_USER" </dev/null <<'SQL' >/dev/null; then
 DROP DATABASE IF EXISTS :"db_name" WITH (FORCE);
 CREATE DATABASE :"db_name" OWNER :"db_user" TEMPLATE template0;
 SQL
-then
   echo "    FAIL (postgres connection/recreate failed; verify DB_USER=$DB_USER and PGPASSWORD — pass PG_ALLOW_PROMPT=1 for interactive auth)" >&2
   exit 1
 fi
@@ -225,13 +228,14 @@ if [ "$fail" -eq 0 ]; then
   while IFS= read -r mig; do
     [ -n "$mig" ] || continue
     base="$(basename "$mig")"
-    case "$base" in V001__*) continue ;; esac
+    case "$base" in
+      V001__*) continue ;;
+    esac
     (cd "$MIGRATIONS_ROOT/sql/dbschema" && $PG -f "$base") &&
-      echo "    OK $base" ||
-      {
-        echo "    FAIL ($base — forward migration must load clean)"
-        fail=1
-      }
+      echo "    OK $base" || {
+      echo "    FAIL ($base — forward migration must load clean)"
+      fail=1
+    }
   done < <(LC_ALL=C ls "$MIGRATIONS_ROOT/sql/dbschema"/V[0-9]*__*.sql 2>/dev/null | LC_ALL=C sort)
 fi
 

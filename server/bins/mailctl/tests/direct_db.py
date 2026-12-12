@@ -401,7 +401,9 @@ def run(binary, case):
 def self_test(binary):
     case=next(c for c in cases() if c["name"]=="scim-create")
     expected=json.loads((HERE/"direct-goldens/scim-create.json").read_text())
-    with fixture(case): assert run(binary,case)==expected, "mutant baseline must match Go"
+    with fixture(case):
+        if run(binary, case) != expected:
+            raise RuntimeError("mutant baseline must match Go")
     with tempfile.TemporaryDirectory(prefix="gofree-mctl3-mutant-",dir="/tmp") as root:
         for mutation in ("database","stdout","exit"):
             wrapper=Path(root)/mutation
@@ -412,7 +414,8 @@ def self_test(binary):
             }[mutation]+"sys.exit(p.returncode)\n")
             wrapper.chmod(0o700)
             with fixture(case): actual=run(wrapper,case)
-            assert actual!=expected, mutation+" mutant escaped oracle"
+            if actual == expected:
+                raise RuntimeError(f"{mutation} mutant escaped oracle")
             print("PASS direct DB oracle rejects "+mutation,flush=True)
 
 def verify_v314_upgrade(binary, database_name):
@@ -517,7 +520,8 @@ if __name__ == "__main__":
             if case["args"][0] == "bootstrap-admin":
                 for row in expected["database_effects"]["tables"].get("users", {}).get("added", []):
                     if "webauthn_credentials" in row:
-                        assert row.pop("webauthn_credentials") == [], "nonempty legacy passkey in recorded user"
+                        if row.pop("webauthn_credentials") != []:
+                            raise AssertionError("nonempty legacy passkey in recorded user")
             if case["name"] == "schema-current-human":
                 # Recorded Wave 1.9 (#547) divergence: fail-closed RLS preflight
                 # stderr line when running schema check on superuser TEST_DB_DSN.
