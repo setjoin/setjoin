@@ -841,7 +841,6 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
             limiter: Some(RouteLimit::Admin),
         }),
         registrations: &[
-            ("POST", "/admin/dlp/replay"),
             ("GET", "/admin/rule-templates"),
             ("POST", "/admin/rule-templates"),
             ("DELETE", "/admin/rule-templates/{id}"),
@@ -855,7 +854,6 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
             ("DELETE", "/admin/rules/{id}"),
             ("GET", "/admin/rules/{id}"),
             ("PUT", "/admin/rules/{id}"),
-            ("POST", "/admin/rules/replay"),
         ],
     },
     RouteGroup {
@@ -867,7 +865,22 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
             session: true,
             limiter: Some(RouteLimit::Admin),
         }),
-        registrations: &[("PATCH", "/admin/rules/{id}")],
+        registrations: &[
+            ("PATCH", "/admin/rules/{id}"),
+            ("POST", "/admin/dlp/replay"),
+            ("POST", "/admin/rules/replay"),
+        ],
+    },
+    RouteGroup {
+        scope: Scope::Endpoint,
+        family: 9,
+        target: Target::LocalRust,
+        mount: Mount::Api,
+        middleware: Some(Middleware {
+            session: true,
+            limiter: None,
+        }),
+        registrations: &[("POST", "/settings/rules/replay")],
     },
     RouteGroup {
         scope: Scope::Outer,
@@ -883,7 +896,6 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
             ("POST", "/settings/rules"),
             ("GET", "/settings/rules-list"),
             ("GET", "/settings/rules/apply/{actionId}"),
-            ("POST", "/settings/rules/replay"),
             ("DELETE", "/settings/rules/{id}"),
             ("PUT", "/settings/rules/{id}"),
             ("POST", "/settings/rules/{id}/apply"),

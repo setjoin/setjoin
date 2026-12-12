@@ -81,6 +81,7 @@
 
 	const account = $derived(($user ? authIdentity($user) : '') + '/' + $impersonating);
 	let active: AbortController;
+	let undo: ReturnType<typeof showToast> | undefined;
 	let initial = true;
 	$effect(() => {
 		void account;
@@ -103,6 +104,8 @@
 		return () => {
 			scope.abort();
 			applyRequest?.abort();
+			undo?.dismiss();
+			undo = undefined;
 		};
 	});
 
@@ -198,6 +201,7 @@
 	// apply_rules skips a whole forwarding rule. For other stored programs
 	// apply_action suppresses only the individual send-time actions on a sweep.
 	function sweepActions(r: UserRule): RuleReplayInput['actions'] {
+		if (!r.enabled || (r.runOn !== 'server' && r.runOn !== 'both')) return [];
 		if (!Array.isArray(r.actions) || r.actions.some(a => a?.type === 'forward_to')) return [];
 		return r.actions.filter(a => a && (ACTIONS as readonly string[]).includes(a.type));
 	}
@@ -349,18 +353,19 @@
 				showToast(t('rules.deleted'));
 				return;
 			}
-			showToast(t('rules.deleted'), {
-				actionLabel: t('common.undo'),
-				onAction: async () => {
-					if (signal.aborted) return;
-					// Toast keeps a rejected action available for retry. Do not
-					// discard a newer draft or silently dismiss the user's Undo.
-					if (form || applyDraft || saving || applyBusy || loading || loadFailed || uncertain) {
-						throw new Error(t('rules.undoBusy'));
-					}
-					await persist(() => createRule(snapshot), () => showToast(t('rules.restored')));
-				},
-			});
+			const restore = async () => {
+				if (signal.aborted) return;
+				if (form || applyDraft || saving || applyBusy || loading || loadFailed || uncertain) {
+					// A sweep can outlast a normal toast. Replace it with a
+					// retry that belongs only to this account and this view.
+					undo = showToast(t('rules.undoBusy'), {
+						variant: 'danger', durationMs: 0, actionLabel: t('common.undo'), onAction: restore
+					});
+					return;
+				}
+				await persist(() => createRule(snapshot), () => showToast(t('rules.restored')));
+			};
+			undo = showToast(t('rules.deleted'), { actionLabel: t('common.undo'), onAction: restore });
 		});
 	}
 
