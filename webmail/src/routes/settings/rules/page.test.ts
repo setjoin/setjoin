@@ -4,6 +4,7 @@ import { toasts, clearToasts } from '$lib/components/ui';
 
 const api = vi.hoisted(() => ({
 	listRules: vi.fn(),
+	replayRule: vi.fn(),
 	createRule: vi.fn(),
 	updateRule: vi.fn(),
 	deleteRule: vi.fn(),
@@ -47,6 +48,9 @@ describe('/settings/rules', () => {
 		vi.clearAllMocks();
 		nav.callbacks.length = 0;
 		api.listRules.mockResolvedValue([sampleRule]);
+		api.replayRule.mockResolvedValue({
+			totalScanned: 0, matchCount: 0, sampleMatches: [], hurtCount: 0, hurtMatches: [], suggestedException: null
+		});
 		api.deleteRule.mockResolvedValue(undefined);
 		api.createRule.mockResolvedValue(8);
 	});
@@ -64,6 +68,10 @@ describe('/settings/rules', () => {
 		await screen.findByText(sampleRule.name);
 		vi.useFakeTimers();
 		await fireEvent.click(screen.getByRole('button', { name: 'Apply to existing mail' }));
+		await vi.advanceTimersByTimeAsync(250);
+		expect(api.replayRule).toHaveBeenCalledWith({
+			conditions: sampleRule.conditions, actions: sampleRule.actions
+		}, expect.any(AbortSignal));
 		await fireEvent.click(screen.getByRole('button', { name: 'Apply now' }));
 		await vi.advanceTimersByTimeAsync(122_500);
 		expect(screen.getByRole('status')).toHaveTextContent('Processed 200 / 405 messages');

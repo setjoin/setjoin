@@ -882,6 +882,7 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
             ("POST", "/settings/rules"),
             ("GET", "/settings/rules-list"),
             ("GET", "/settings/rules/apply/{actionId}"),
+            ("POST", "/settings/rules/replay"),
             ("DELETE", "/settings/rules/{id}"),
             ("PUT", "/settings/rules/{id}"),
             ("POST", "/settings/rules/{id}/apply"),

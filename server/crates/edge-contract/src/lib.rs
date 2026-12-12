@@ -88,7 +88,8 @@ mod tests {
     #[test]
     fn all_family_nine_routes_are_contracted() {
         let routes: Vec<_> = crate::routes::rule_registrations().collect();
-        assert_eq!(routes.len(), 22);
+        assert!(routes.contains(&("POST", "/settings/rules/replay")));
+        assert_eq!(routes.len(), 23);
         for (method, path) in routes {
             assert!(CONTRACTED_OPERATIONS.contains(&(method, format!("/api{path}").as_str())));
         }

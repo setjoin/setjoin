@@ -41,7 +41,14 @@ pub fn validate_name(name: Option<&str>, personal: bool) -> Result<(), &'static 
     Ok(())
 }
 
-fn validate_leaf(leaf: &RuleConditionLeaf) -> Result<(), &'static str> {
+fn validate_leaf(leaf: &RuleConditionLeaf, personal: bool) -> Result<(), &'static str> {
+    if leaf.field == "protected" {
+        return if personal && leaf.op == "is_true" && leaf.value.is_none() {
+            Ok(())
+        } else {
+            Err("invalid protected condition")
+        };
+    }
     if !matches!(
         leaf.field.as_str(),
         "list_id"
@@ -97,16 +104,17 @@ fn walk_nodes(
     nodes: &[RuleConditionNode],
     depth: usize,
     entries: &mut usize,
+    personal: bool,
 ) -> Result<(), &'static str> {
     for node in nodes {
         *entries += 1;
         match node {
-            RuleConditionNode::RuleConditionLeaf(leaf) => validate_leaf(leaf)?,
+            RuleConditionNode::RuleConditionLeaf(leaf) => validate_leaf(leaf, personal)?,
             RuleConditionNode::RuleConditionGroup(group) => {
                 if depth > MAX_DEPTH {
                     return Err("rule conditions are nested too deeply");
                 }
-                walk_nodes(&group.conditions, depth + 1, entries)?;
+                walk_nodes(&group.conditions, depth + 1, entries, personal)?;
             }
         }
     }
@@ -122,13 +130,13 @@ pub fn validate_programs(
         let mut entries = 0;
         match conditions {
             RuleConditionProgram::RuleConditionNodeArray(nodes) => {
-                walk_nodes(nodes, 1, &mut entries)?
+                walk_nodes(nodes, 1, &mut entries, personal)?
             }
             RuleConditionProgram::RuleConditionGroup(group) => {
                 entries = 1;
-                walk_nodes(&group.conditions, 2, &mut entries)?;
+                walk_nodes(&group.conditions, 2, &mut entries, personal)?;
             }
-            RuleConditionProgram::RuleConditionLeaf(leaf) => validate_leaf(leaf)?,
+            RuleConditionProgram::RuleConditionLeaf(leaf) => validate_leaf(leaf, personal)?,
         }
         if personal && entries > MAX_ENTRIES {
             return Err("conditions has too many entries");
@@ -246,6 +254,23 @@ mod tests {
         assert!(validate_programs(None, Some(&actions), true).is_err());
         assert!(validate_programs(None, Some(&actions), false).is_ok());
         assert!(validate_name(Some(&"\u{e9}".repeat(101)), true).is_err());
+    }
+
+    #[test]
+    fn protected_conditions_are_computed_only_for_personal_rules() {
+        let validate = |node, personal| {
+            let program = serde_json::from_value(node).unwrap();
+            validate_programs(Some(&program), None, personal)
+        };
+        let exception = json!({"operator":"NOT","conditions":[{"field":"protected","op":"is_true"}]});
+        let mut program = vec![json!({"field":"subject","op":"contains","value":"x"}); 18];
+        program.push(exception.clone());
+        assert!(validate(json!(program), true).is_ok());
+        assert!(validate(json!(program), false).is_err());
+        program.push(json!({"field":"protected","op":"is_true"}));
+        assert!(validate(json!(program), true).is_err());
+        assert!(validate(json!({"field":"protected","op":"is_true","value":false}), true).is_err());
+        assert!(validate(json!({"field":"protected","op":"equals","value":"x"}), true).is_err());
     }
 
     #[test]

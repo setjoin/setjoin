@@ -4496,6 +4496,18 @@ pub struct ProblemDetails {
     pub holder_id: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtectedRuleMatch {
+    #[serde(rename = "messageId")]
+    pub message_id: i64,
+    #[serde(rename = "receivedAt")]
+    pub received_at: String,
+    #[serde(rename = "fromAddr")]
+    pub from_addr: String,
+    pub subject: String,
+    pub reasons: Vec<RuleProtectionReason>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PushStatusRequest {
     pub nonce: String,
@@ -4779,6 +4791,57 @@ pub struct RuleInput {
         deserialize_with = "deserialize_optional_non_null"
     )]
     pub stop_processing: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RuleProtectionReason {
+    #[serde(rename = "replied")]
+    Replied,
+    #[serde(rename = "marked")]
+    Marked,
+    #[serde(rename = "trusted")]
+    Trusted,
+    #[serde(rename = "rescued")]
+    Rescued,
+}
+
+/// Only the proposed personal program is required. The primary mailbox comes from the authenticated user.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleReplayInput {
+    pub conditions: RuleConditionProgram,
+    pub actions: Vec<RuleAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleReplayMatch {
+    #[serde(rename = "messageId")]
+    pub message_id: i64,
+    #[serde(rename = "receivedAt")]
+    pub received_at: String,
+    #[serde(rename = "fromAddr")]
+    pub from_addr: String,
+    pub subject: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleReplayResult {
+    #[serde(rename = "totalScanned")]
+    pub total_scanned: i32,
+    #[serde(rename = "matchCount")]
+    pub match_count: i32,
+    #[serde(rename = "sampleMatches")]
+    pub sample_matches: Vec<RuleReplayMatch>,
+    #[serde(rename = "hurtCount")]
+    pub hurt_count: i32,
+    #[serde(rename = "hurtMatches")]
+    pub hurt_matches: Vec<ProtectedRuleMatch>,
+    #[serde(
+        rename = "suggestedException",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub suggested_exception: Option<RuleConditionGroup>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5616,6 +5679,7 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("POST", "/api/settings/rules"),
     ("GET", "/api/settings/rules-list"),
     ("GET", "/api/settings/rules/apply/{actionId}"),
+    ("POST", "/api/settings/rules/replay"),
     ("PUT", "/api/settings/rules/{id}"),
     ("DELETE", "/api/settings/rules/{id}"),
     ("POST", "/api/settings/rules/{id}/apply"),

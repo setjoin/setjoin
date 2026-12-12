@@ -1,8 +1,12 @@
 -- Validate the stored syntax of every child. Once a group result is decided,
 -- its remaining children need no message lookup, conversion or comparison.
-CREATE OR REPLACE FUNCTION rule_condition_node(
-  p_message RECORD, p_node JSONB, p_compare BOOLEAN
-) RETURNS BOOLEAN AS $$
+-- The optional precomputed protection is derived by a mailbox-scoped batch.
+-- Individual callers derive it lazily, only for a visited protected leaf.
+CREATE OR REPLACE FUNCTION public.rule_condition_node(
+  p_message RECORD, p_node JSONB, p_compare BOOLEAN, p_protected BOOLEAN
+) RETURNS BOOLEAN SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
 DECLARE
   v_field TEXT := p_node->>'field';
   v_op TEXT := p_node->>'op';
@@ -17,6 +21,20 @@ DECLARE
 BEGIN
   IF jsonb_typeof(p_node) IS DISTINCT FROM 'object' THEN
     RAISE invalid_text_representation USING MESSAGE = 'rule group child must be a condition or group';
+  END IF;
+  IF v_field = 'protected' THEN
+    IF p_node <> '{"field":"protected","op":"is_true"}'::jsonb THEN
+      RAISE invalid_text_representation USING MESSAGE = 'invalid protected condition';
+    END IF;
+    IF NOT p_compare THEN
+      RETURN FALSE;
+    END IF;
+    IF p_protected IS NOT NULL THEN
+      RETURN p_protected;
+    END IF;
+    RETURN (SELECT replied OR marked OR trusted OR rescued
+              FROM public.rule_protection(p_message.mailbox_id, p_message.id, p_message.received_at,
+                   p_message.thread_id, p_message.from_addr, p_message.is_flagged, p_message.pinned_at));
   END IF;
   IF p_node ? 'field' THEN
     IF p_node ? 'conditions' OR p_node ? 'operator'
@@ -64,7 +82,7 @@ BEGIN
   v_result := v_operator <> 'OR';
   FOR v_item IN SELECT * FROM jsonb_array_elements(p_node->'conditions') LOOP
     v_compare_child := p_compare AND CASE WHEN v_operator = 'OR' THEN NOT v_result ELSE v_result END;
-    v_child := rule_condition_node(p_message, v_item, v_compare_child);
+    v_child := public.rule_condition_node(p_message, v_item, v_compare_child, p_protected);
     IF v_compare_child THEN
       v_result := CASE WHEN v_operator = 'NOT' THEN NOT v_child ELSE v_child END;
     END IF;
@@ -73,17 +91,38 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql STABLE;
 
+CREATE OR REPLACE FUNCTION rule_condition_node(
+  p_message RECORD, p_node JSONB, p_compare BOOLEAN
+) RETURNS BOOLEAN AS $$
+BEGIN
+  RETURN public.rule_condition_node(p_message, p_node, p_compare, NULL);
+END;
+$$ LANGUAGE plpgsql STABLE;
+
 -- Adapt the persisted flat-array and grouped forms at the common execution and
 -- preview boundary. Only the top level can be a flat implicit conjunction.
-CREATE OR REPLACE FUNCTION rule_conditions_match(p_message RECORD, p_program JSONB) RETURNS BOOL AS $$
+CREATE OR REPLACE FUNCTION public.rule_conditions_match(
+  p_message RECORD, p_program JSONB, p_protected BOOLEAN
+) RETURNS BOOL AS $$
 BEGIN
   CASE jsonb_typeof(p_program)
-    WHEN 'array' THEN RETURN rule_condition_node(p_message, jsonb_build_object('conditions', p_program), TRUE);
-    WHEN 'object' THEN RETURN rule_condition_node(p_message, p_program, TRUE);
+    WHEN 'array' THEN RETURN public.rule_condition_node(p_message, jsonb_build_object('conditions', p_program), TRUE, p_protected);
+    WHEN 'object' THEN RETURN public.rule_condition_node(p_message, p_program, TRUE, p_protected);
     ELSE RETURN FALSE;
   END CASE;
 END;
 $$ LANGUAGE plpgsql STABLE;
+
+CREATE OR REPLACE FUNCTION rule_conditions_match(p_message RECORD, p_program JSONB) RETURNS BOOL AS $$
+BEGIN
+  RETURN public.rule_conditions_match(p_message, p_program, NULL);
+END;
+$$ LANGUAGE plpgsql STABLE;
+
+REVOKE ALL ON FUNCTION public.rule_conditions_match(record,jsonb,boolean),
+  public.rule_condition_node(record,jsonb,boolean,boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.rule_conditions_match(record,jsonb,boolean),
+  public.rule_condition_node(record,jsonb,boolean,boolean) TO setjoin_app, setjoin_worker;
 
 -- Earlier caller bodies evaluate one top-level leaf/group at a time.
 CREATE OR REPLACE FUNCTION eval_conditions(v_msg RECORD, v_conds JSONB) RETURNS BOOL AS $$
@@ -122,6 +161,27 @@ CREATE OR REPLACE FUNCTION public.apply_rules(
   p_organize_only BOOLEAN,
   p_rule_id     BIGINT,
   p_sweep_id    UUID
+) RETURNS VOID LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+BEGIN
+  PERFORM public.apply_rules(p_message_id, p_received_at, p_mailbox_id,
+                             p_side, p_organize_only, p_rule_id, p_sweep_id, NULL);
+END;
+$$;
+
+-- Only a worker may supply the sender membership from its bounded chunk.
+-- Other protection signals are checked against the current message after
+-- earlier actions run, so a higher-priority flag immediately takes effect.
+CREATE OR REPLACE FUNCTION public.apply_rules(
+  p_message_id  BIGINT,
+  p_received_at TIMESTAMPTZ,
+  p_mailbox_id  BIGINT,
+  p_side        TEXT,
+  p_organize_only BOOLEAN,
+  p_rule_id     BIGINT,
+  p_sweep_id    UUID,
+  p_trusted     BOOLEAN
 ) RETURNS VOID SECURITY INVOKER
 SET search_path = pg_catalog, public, pg_temp
 AS $$
@@ -134,7 +194,12 @@ DECLARE
   v_action     JSONB;
   v_claim_id   BIGINT;
   v_acted      BOOLEAN;
+  v_protected  BOOLEAN;
 BEGIN
+  IF p_trusted IS NOT NULL AND NOT public.rls_caller_is_privileged() THEN
+    RAISE insufficient_privilege USING MESSAGE = 'worker required for rule sweep membership';
+  END IF;
+
   -- Bound delivery-path latency here. Retro sweeps use their worker
   -- transaction's timeout for the entire chunk or legacy scheduled action.
   IF NOT p_organize_only THEN
@@ -181,7 +246,13 @@ BEGIN
     ORDER BY r.is_transport_rule DESC, r.priority ASC, r.id ASC
   LOOP
     BEGIN
-      IF rule_conditions_match(v_msg, v_rule.conditions) IS NOT TRUE THEN
+      v_protected := NULL;
+      IF p_trusted IS NOT NULL AND v_rule.conditions @? '$.** ? (@.field == "protected")' THEN
+        SELECT replied OR marked OR trusted OR rescued INTO v_protected
+          FROM public.rule_protection(p_mailbox_id, v_msg.id, v_msg.received_at, v_msg.thread_id,
+              v_msg.from_addr, v_msg.is_flagged, v_msg.pinned_at, p_trusted);
+      END IF;
+      IF public.rule_conditions_match(v_msg, v_rule.conditions, v_protected) IS NOT TRUE THEN
         CONTINUE;
       END IF;
 
@@ -260,3 +331,7 @@ BEGIN
   END LOOP;
 END;
 $$ LANGUAGE plpgsql;
+
+REVOKE ALL ON FUNCTION public.apply_rules(bigint,timestamptz,bigint,text,boolean,bigint,uuid,boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.apply_rules(bigint,timestamptz,bigint,text,boolean,bigint,uuid,boolean)
+  TO setjoin_app, setjoin_worker;

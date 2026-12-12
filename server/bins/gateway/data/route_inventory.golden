@@ -646,6 +646,7 @@ POST /recovery/uploads/{sessionId}/finalize	adminLimit > requireAuth
 POST /recovery/uploads/{sessionId}/items/{itemId}/commit	adminLimit > requireAuth
 POST /report	authLimit > requireAuth
 POST /settings/rules	requireAuth
+POST /settings/rules/replay	requireAuth
 POST /settings/rules/{id}/apply	requireAuth
 POST /settings/sender-control/actions	requireAuth
 POST /settings/senders/never-block	requireAuth
