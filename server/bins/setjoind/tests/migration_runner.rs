@@ -1,4 +1,4 @@
-//! F05 slice `migration`, job runner routes (#431), replayed from frozen-Go goldens.
+//! Native HTTP, worker, provider and persistence contracts for migrations.
 use crate::common;
 use crate::migration_runner_oracle;
 macro_rules! case {
@@ -31,9 +31,14 @@ case!(start_ews_ip, "start", "ews-ip");
 case!(start_m365_no_config, "start", "m365-no-config");
 case!(start_case_keys, "start", "case-keys");
 case!(start_bad_json, "start", "bad-json");
+case!(start_duplicate, "start", "duplicate");
+case!(start_trailing, "start", "trailing");
 case!(start_typed, "start", "typed");
 case!(start_port_float, "start", "port-float");
 case!(start_empty_body, "start", "empty-body");
+case!(start_duplicate_target_key, "start", "duplicate-target-key");
+case!(start_unknown_target_key, "start", "unknown-target-key");
+case!(start_positional_target, "start", "positional-target");
 case!(start_array_body, "start", "array-body");
 case!(start_foreign, "start", "foreign");
 case!(start_denied, "start", "denied");
@@ -80,6 +85,8 @@ case!(resume_repeat, "resume", "repeat");
 case!(resume_foreign, "resume", "foreign");
 case!(resume_denied, "resume", "denied");
 case!(resume_wrong_perm, "resume", "wrong-perm");
+case!(test_connection_at_limit, "test-connection", "at-limit");
+case!(test_connection_over_limit, "test-connection", "over-limit");
 case!(test_connection_success, "test-connection", "success");
 case!(test_connection_login, "test-connection", "login");
 case!(test_connection_bad_login, "test-connection", "bad-login");
@@ -105,29 +112,21 @@ case!(
 );
 case!(test_connection_case_keys, "test-connection", "case-keys");
 case!(test_connection_bad_json, "test-connection", "bad-json");
+case!(test_connection_duplicate, "test-connection", "duplicate");
+case!(test_connection_trailing, "test-connection", "trailing");
 case!(test_connection_typed, "test-connection", "typed");
 case!(test_connection_empty_body, "test-connection", "empty-body");
+case!(test_connection_positional, "test-connection", "positional");
 case!(test_connection_array_body, "test-connection", "array-body");
 case!(test_connection_repeat, "test-connection", "repeat");
 case!(test_connection_foreign, "test-connection", "foreign");
 case!(test_connection_denied, "test-connection", "denied");
 case!(test_connection_wrong_perm, "test-connection", "wrong-perm");
-case!(start_status_mutant, "start", "success-status-mutant");
-case!(cancel_status_mutant, "cancel", "running-status-mutant");
-case!(retry_status_mutant, "retry", "failed-status-mutant");
-case!(pause_status_mutant, "pause", "running-status-mutant");
-case!(resume_status_mutant, "resume", "paused-status-mutant");
-case!(
-    test_connection_status_mutant,
-    "test-connection",
-    "login-status-mutant"
-);
 
 case!(provider_ews_start_success, "start", "ews-success");
 case!(provider_ews_start_repeat, "start", "ews-repeat");
 case!(provider_ews_start_foreign, "start", "ews-foreign");
 case!(provider_ews_start_invalid, "start", "ews-invalid");
-// provider_ews_start_legacy removed (#762): feature.mail_migration_source_identity retired.
 case!(
     provider_ews_test_connection_success,
     "test-connection",
@@ -169,7 +168,6 @@ case!(provider_m365_start_success, "start", "m365-success");
 case!(provider_m365_start_repeat, "start", "m365-repeat");
 case!(provider_m365_start_foreign, "start", "m365-foreign");
 case!(provider_m365_start_invalid, "start", "m365-invalid");
-// provider_m365_start_legacy removed (#762): feature.mail_migration_source_identity retired.
 case!(
     provider_m365_test_connection_success,
     "test-connection",
@@ -239,6 +237,8 @@ case!(provider_callback_no_tenant, "callback", "no-tenant");
 case!(provider_callback_description, "callback", "description");
 case!(provider_callback_head, "callback", "head");
 
+case!(provider_upload_ics_skip, "resume", "upload-ics-skip");
+case!(provider_upload_vcf_skip, "resume", "upload-vcf-skip");
 case!(provider_upload_ics_success, "resume", "upload-ics-success");
 case!(provider_upload_vcf_success, "resume", "upload-vcf-success");
 case!(provider_upload_ics_repeat, "resume", "upload-ics-repeat");
@@ -263,11 +263,6 @@ case!(
     "upload-compound-success"
 );
 case!(provider_ews_contacts_only, "start", "ews-contacts-only");
-case!(
-    provider_callback_status_mutant,
-    "callback",
-    "success-status-mutant"
-);
 
 case!(
     provider_ews_test_connection_negotiate,
@@ -281,4 +276,3 @@ case!(
     "m365-calendar-failure"
 );
 case!(provider_m365_china_start, "start", "m365-china");
-// provider_ews_contacts_legacy removed (#762): feature.mail_migration_source_identity retired.

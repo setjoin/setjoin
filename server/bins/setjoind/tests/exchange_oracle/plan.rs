@@ -3,7 +3,7 @@ use serde_json::json;
 use setjoin_conformance::fixture::{self, Account};
 use tokio_postgres::Client;
 
-pub const BUNDLE: &str = "gofree Exchange bundle\n{\"items\":[1,2,3],\"schema\":\"v1\"}";
+pub const BUNDLE: &str = "Test Exchange bundle\n{\"items\":[1,2,3],\"schema\":\"v1\"}";
 pub const KEY: &str = "ab294000-0000-4000-8000-000000000001";
 pub const PERMS: [&str; 7] = [
     "exchange.assessment.read",
@@ -25,16 +25,11 @@ pub struct Fx {
     pub spec: serde_json::Value,
     pub reason_areas: Vec<String>,
     pub enabled: bool,
-    pub symbols: std::sync::Mutex<Vec<(String, i64, String)>>,
     pub pub_digest: String,
     pub profile: String,
     pub installation: String,
     pub inserted_upgrade: bool,
     pub storage: std::sync::Mutex<Option<std::net::SocketAddr>>,
-    pub objects: std::sync::Mutex<Vec<(String, String)>>,
-    pub crypto_literals: std::sync::Mutex<Vec<(String, String)>>,
-    pub object_digests: std::sync::Mutex<Vec<String>>,
-    pub digests: std::sync::Mutex<Vec<String>>,
 }
 impl Fx {
     pub async fn build(c: &Client, action: &str, kind: &str) -> Result<Self, BoxError> {
@@ -145,7 +140,6 @@ impl Fx {
             spec: serde_json::from_str(&spec)?,
             reason_areas,
             enabled,
-            symbols: std::sync::Mutex::new(Vec::new()),
             profile: if matches!(kind, "smx" | "hybrid") {
                 kind.into()
             } else {
@@ -155,10 +149,6 @@ impl Fx {
             installation,
             inserted_upgrade,
             storage: std::sync::Mutex::new(None),
-            objects: std::sync::Mutex::new(Vec::new()),
-            object_digests: std::sync::Mutex::new(Vec::new()),
-            crypto_literals: std::sync::Mutex::new(Vec::new()),
-            digests: std::sync::Mutex::new(Vec::new()),
         })
     }
     pub async fn remove(&self, c: &Client) -> Result<(), BoxError> {
@@ -206,12 +196,6 @@ impl Fx {
         fixture::remove(c, &self.a).await?;
         fixture::remove(c, &self.b).await?;
         Ok(())
-    }
-    pub fn names(&self, s: &str) -> String {
-        s.replace(&format!("/projects/{}", self.pa), "/projects/<project-a>")
-            .replace(&format!("/projects/{}", self.pb), "/projects/<project-b>")
-            .replace(&format!("/runs/{}", self.ra), "/runs/<run-a>")
-            .replace(&format!("/runs/{}", self.rb), "/runs/<run-b>")
     }
 }
 pub fn permission(action: &str) -> &'static str {
@@ -320,7 +304,14 @@ pub fn plan(action: &str, kind: &str, fx: &Fx) -> Plan {
         method: if kind == "head" { "HEAD" } else { method },
         pattern,
         path,
-        body: if kind == "top-array" {
+        body: if kind == "duplicate" {
+            format!(
+                r#"{{"domainId":{},"name":"first","na\u006de":"second"}}"#,
+                fx.a.domain
+            )
+        } else if kind == "mis-cased" {
+            format!(r#"{{"DomainId":{},"name":"Created Project"}}"#, fx.a.domain)
+        } else if kind == "top-array" {
             "[]".into()
         } else if kind == "top-scalar" {
             "true".into()

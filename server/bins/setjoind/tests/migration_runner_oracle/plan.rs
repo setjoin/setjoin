@@ -3,20 +3,17 @@ use crate::common::BoxError;
 use setjoin_conformance::fixture::{self, Account};
 use tokio_postgres::Client;
 
-pub const MISSING: i64 = 999_999_999;
-/// The host's public address, where the admin connection test may dial (override with
-/// `GOFREE_PUBLIC_IP`; only record mode binds it).
+/// The policy sees a public literal. The dialer connects exclusively to the local peer.
 pub const PUBLIC: &str = "152.42.219.185";
-pub const HOST: &str = "gofree-mbox6-imap.test";
+pub const HOST: &str = "migration-imap.test";
 pub const USER: &str = "alice";
 pub const PASSWORD: &str = "pw";
 
-/// The raw `DB_ENCRYPTION_KEY` both the frozen Go process and the replay use.
 pub fn root() -> String {
     "22".repeat(32)
 }
 
-/// What a case does before the observed request, and how long it waits after it.
+/// What a case needs before the request.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Setup {
     None,
@@ -24,31 +21,18 @@ pub enum Setup {
     Running,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Settle {
-    /// Wait until no job of the case is pending/fetching/importing.
-    Terminal,
-    /// Wait a fixed time (a parked job never settles).
-    Fixed(u64),
-}
-
 pub struct Plan {
     pub method: &'static str,
-    pub pattern: &'static str,
+
     pub path: String,
     pub body: String,
     pub repeat: bool,
     pub setup: Setup,
-    pub settle: Settle,
+
     /// The profile `imap.defaults` the case runs under.
     pub profile: bool,
-    /// Hold the source's fetches until the case releases them.
-    pub stall: bool,
     /// The source accepts this password.
     pub password: &'static str,
-    /// The source listens on the host's public address: the admin connection test dials
-    /// with no private-network policy.
-    pub public: bool,
 }
 
 pub struct Fx {
@@ -59,13 +43,12 @@ pub struct Fx {
     pub j1: i64,
     pub j2: i64,
     pub j3: i64,
-    /// pending (a) with a valid config; paused (b) with a valid config.
+    /// Active fixtures for the target user, each with a valid config.
     pub pending: i64,
     pub paused: i64,
     pub sealed: Vec<u8>,
     pub role: i64,
-    pub a_domain: String,
-    pub b_domain: String,
+
     pub saved: Vec<(String, serde_json::Value, bool)>,
 }
 
@@ -107,14 +90,6 @@ impl Fx {
         use setjoin_mailboxes::migration as m;
         let a = fixture::account(c, "mbox6-admin").await?;
         let b = fixture::account(c, "mbox6-target").await?;
-        let name = |d: i64| async move {
-            Ok::<String, BoxError>(
-                c.query_one("SELECT name FROM domains WHERE id=$1", &[&d])
-                    .await?
-                    .get(0),
-            )
-        };
-        let (a_domain, b_domain) = (name(a.domain).await?, name(b.domain).await?);
         let b_email: String = c
             .query_one("SELECT email FROM users WHERE id=$1", &[&b.user])
             .await?
@@ -183,14 +158,12 @@ impl Fx {
             paused: 0,
             sealed,
             role,
-            a_domain,
-            b_domain,
+
             saved,
         })
     }
 
-    /// The active job a case needs (one per user, the target's): created after the frozen
-    /// Go process started, whose startup recovery fails every paused job in the database.
+    /// Only one active job is allowed per target.
     pub async fn add_active(&mut self, c: &Client, status: &str) -> Result<(), BoxError> {
         let id: i64 = c
             .query_one(
@@ -246,7 +219,7 @@ impl Fx {
             .await?;
         // Imported messages and the tags created for them belong to the fixture mailboxes.
         c.execute(
-            "DELETE FROM message_tags WHERE message_id IN (SELECT id FROM messages WHERE mailbox_id=ANY($1))",
+            "DELETE FROM message_tags t USING messages m WHERE (t.message_id,t.received_at)=(m.id,m.received_at) AND m.mailbox_id=ANY($1)",
             &[&vec![self.a.mailbox, self.b.mailbox]],
         )
         .await?;
@@ -265,61 +238,20 @@ impl Fx {
         fixture::remove(c, &self.b).await?;
         Ok(())
     }
-
-    pub fn ids(&self) -> Vec<(&'static str, i64, String)> {
-        let mut out: Vec<(&'static str, i64, String)> = vec![];
-        for key in ["user_id", "actor_id", "actor_user_id"] {
-            out.push((key, self.a.user, "<admin>".into()));
-            out.push((key, self.b.user, "<target>".into()));
-        }
-        for (id, name) in self.jobs() {
-            out.push(("id", id, name.into()));
-            out.push(("job_id", id, name.into()));
-        }
-        for (id, name) in [
-            (self.a.mailbox, "<mailbox-a>"),
-            (self.b.mailbox, "<mailbox-b>"),
-        ] {
-            out.push(("mailbox", id, name.into()));
-        }
-        out
-    }
-
-    pub fn jobs(&self) -> [(i64, &'static str); 5] {
-        [
-            (self.j1, "<job-completed>"),
-            (self.j2, "<job-failed>"),
-            (self.j3, "<job-cancelled>"),
-            (self.pending, "<job-pending>"),
-            (self.paused, "<job-paused>"),
-        ]
-    }
-
-    /// Domain names and the source's port carry per-run values.
-    pub fn names(&self, text: &str, port: u16) -> String {
-        text.replace(&self.a_domain, "host-a.test")
-            .replace(&self.b_domain, "host-b.test")
-            .replace(&self.b_email, "target@host-b.test")
-            .replace(&format!("\"port\":{port}"), "\"port\":\"<port>\"")
-            .replace(&format!(":{port}"), ":<port>")
-            .replace(PUBLIC, "<public-ip>")
-            .replace(&format!("\"imap_port\":{port}"), "\"imap_port\":\"<port>\"")
-    }
 }
 
-fn base(pattern: &'static str, path: String, body: &str) -> Plan {
+fn base(path: String, body: &str) -> Plan {
     Plan {
         method: "POST",
-        pattern,
+
         path,
         body: body.to_owned(),
         repeat: false,
         setup: Setup::None,
-        settle: Settle::Terminal,
+
         profile: true,
-        stall: false,
+
         password: PASSWORD,
-        public: false,
     }
 }
 
@@ -340,10 +272,9 @@ const ONE_TARGET: &str = r#"[{"source_email":"alice","target_email":"{TARGET}","
 
 /// The request of an (action, label) case. `{ID:<name>}` in a path names a fixture job.
 pub fn plan(action: &str, label: &str) -> Plan {
-    let guarded = matches!(label, "foreign" | "denied" | "wrong-perm");
     match action {
         "start" => {
-            let mut p = base(START, START.into(), &imap_start(ONE_TARGET));
+            let mut p = base(START.into(), &imap_start(ONE_TARGET));
             match label {
                 "success" | "foreign" | "denied" | "wrong-perm" => {}
                 "repeat" => p.repeat = true,
@@ -403,6 +334,8 @@ pub fn plan(action: &str, label: &str) -> Plan {
                         r#"{{"SOURCE_TYPE":"imap","Imap_Host":"{HOST}","IMAP_PORT":{{PORT}},"imap_ssl":false,"unknown":1,"targets":[{{"SOURCE_EMAIL":"alice","Target_Email":"{{TARGET}}","password":"pw"}}]}}"#
                     )
                 }
+                "duplicate" => p.body = p.body.replacen('{', r#"{"source\u005ftype":"imap","#, 1),
+                "trailing" => p.body.push_str(" {}"),
                 "bad-json" => p.body = "{".into(),
                 "typed" => p.body = r#"{"source_type":5}"#.into(),
                 "port-float" => {
@@ -411,11 +344,19 @@ pub fn plan(action: &str, label: &str) -> Plan {
                     )
                 }
                 "empty-body" => p.body = String::new(),
+                "duplicate-target-key" => {
+                    p.body = imap_start(
+                        r#"[{"source_email":"alice","target_email":"{TARGET}","target\u005femail":"{TARGET}","password":"pw"}]"#,
+                    )
+                }
+                "unknown-target-key" => {
+                    p.body = imap_start(
+                        r#"[{"source_email":"alice","target_email":"{TARGET}","other":true,"password":"pw"}]"#,
+                    )
+                }
+                "positional-target" => p.body = imap_start(r#"[["alice","{TARGET}","pw"]]"#),
                 "array-body" => p.body = "[]".into(),
                 other => panic!("no start/{other}"),
-            }
-            if guarded {
-                p.settle = Settle::Fixed(300);
             }
             p
         }
@@ -426,10 +367,9 @@ pub fn plan(action: &str, label: &str) -> Plan {
                     r#""source_type":"imap","host":"{{PUBLIC}}","port":{{PORT}},"ssl":false{extra}"#
                 ))
             };
-            let mut p = base(TEST, TEST.into(), &imap(""));
-            p.public = true;
+            let mut p = base(TEST.into(), &imap(""));
+
             p.profile = false;
-            p.settle = Settle::Fixed(100);
             match label {
                 "success" | "foreign" | "denied" | "wrong-perm" => {}
                 "repeat" => p.repeat = true,
@@ -466,41 +406,35 @@ pub fn plan(action: &str, label: &str) -> Plan {
                         r#""SOURCE_TYPE":"imap","Host":"{PUBLIC}","PORT":{PORT},"ssl":false,"extra":true"#,
                     )
                 }
+                "duplicate" => p.body = p.body.replacen('{', r#"{"source\u005ftype":"imap","#, 1),
+                "trailing" => p.body.push_str(" {}"),
                 "bad-json" => p.body = "{".into(),
                 "typed" => p.body = r#"{"source_type":5}"#.into(),
                 "empty-body" => p.body = String::new(),
+                "at-limit" | "over-limit" => {}
+                "positional" => p.body = r#"["imap","{PUBLIC}",{PORT},false]"#.into(),
                 "array-body" => p.body = "[]".into(),
                 other => panic!("no test-connection/{other}"),
             }
             p
         }
         "cancel" | "retry" | "pause" | "resume" => {
-            let (pattern, _ok) = match action {
-                "cancel" => (CANCEL, "running"),
-                "retry" => (RETRY, "failed"),
-                "pause" => (PAUSE, "running"),
-                _ => (RESUME, "paused"),
+            let pattern = match action {
+                "cancel" => CANCEL,
+                "retry" => RETRY,
+                "pause" => PAUSE,
+                _ => RESUME,
             };
             let id = |name: &str| pattern.replace("{id}", name);
-            let mut p = base(pattern, id("{ID:failed}"), "");
-            p.settle = Settle::Fixed(1500);
+            let mut p = base(id("{ID:failed}"), "");
             match label {
                 "running" => {
                     p.setup = Setup::Running;
-                    p.stall = true;
+
                     p.path = id("{ID:started}");
-                    p.settle = if action == "pause" {
-                        Settle::Fixed(1500)
-                    } else {
-                        Settle::Terminal
-                    };
                 }
                 "failed" | "paused" | "pending" | "completed" | "cancelled" => {
                     p.path = id(&format!("{{ID:{label}}}"));
-                    p.settle = Settle::Terminal;
-                    if label == "failed" || label == "completed" || label == "cancelled" {
-                        p.settle = Settle::Fixed(1000);
-                    }
                 }
                 "missing" => p.path = id("999999999"),
                 "invalid" => p.path = id("abc"),
@@ -515,11 +449,9 @@ pub fn plan(action: &str, label: &str) -> Plan {
                     } else {
                         "{ID:failed}"
                     });
-                    p.settle = Settle::Fixed(1000);
                 }
                 "foreign" | "denied" | "wrong-perm" => {
                     p.path = id("{ID:failed}");
-                    p.settle = Settle::Fixed(300);
                 }
                 other => panic!("no {action}/{other}"),
             }
@@ -552,7 +484,6 @@ pub(super) fn provider_plan(action: &str, label: &str) -> Plan {
     if action == "callback" {
         let pattern = "/admin/migration/m365/callback";
         let mut p = base(
-            pattern,
             format!("{pattern}?state=fixture-state&admin_consent=True&tenant=candidate"),
             "",
         );
@@ -589,7 +520,6 @@ pub(super) fn provider_plan(action: &str, label: &str) -> Plan {
     let (source, kind) = label.split_once('-').unwrap();
     let mut p = if action == "start" {
         base(
-            START,
             START.into(),
             &format!(
                 r#"{{"source_type":"{source}","ews_url":"https://ews.mbox7.test/EWS","ews_username":"service","ews_password":"pw","targets":[{{"source_email":"source@example.test","target_email":"{{TARGET}}","password":"pw"}}]}}"#
@@ -597,7 +527,6 @@ pub(super) fn provider_plan(action: &str, label: &str) -> Plan {
         )
     } else if action == "test-connection" {
         base(
-            TEST,
             TEST.into(),
             &format!(
                 r#"{{"source_type":"{source}","url":"https://ews.mbox7.test/EWS","username":"service","password":"pw"}}"#
