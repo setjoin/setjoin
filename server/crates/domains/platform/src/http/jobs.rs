@@ -6,6 +6,7 @@ use hyper::{Method, Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_http_wire::problem::Problem;
 use setjoin_http_wire::query::{atoi, query_param, query_param_bytes};
+use setjoin_http_wire::response::no_content;
 use setjoin_pg::CommandOutcome;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -268,7 +269,7 @@ pub async fn handle_authorized(
                 return problem(400, "invalid job id");
             };
             match jobs_db::retry_journal(factory, user_principal, admin, job, operation).await {
-                CommandOutcome::Committed(true) => no_content(reply(String::new(), 204)),
+                CommandOutcome::Committed(true) => no_content(c.scheme, id),
                 CommandOutcome::Committed(false) => {
                     problem(404, "row not found or not dead-lettered")
                 }
@@ -293,7 +294,7 @@ pub async fn handle_authorized(
             };
             let ip = c.client_ip.to_string();
             match jobs_db::bulk_retry(factory, admin, job, &ip, operation).await {
-                CommandOutcome::Committed(true) => no_content(reply(String::new(), 204)),
+                CommandOutcome::Committed(true) => no_content(c.scheme, id),
                 CommandOutcome::Committed(false) | CommandOutcome::RolledBack(_) => {
                     problem(409, "job not found or not in error state")
                 }
@@ -330,9 +331,4 @@ pub async fn handle_authorized(
             }
         }
     }
-}
-
-fn no_content(mut response: Response<Body>) -> Response<Body> {
-    response.headers_mut().remove("content-type");
-    response
 }

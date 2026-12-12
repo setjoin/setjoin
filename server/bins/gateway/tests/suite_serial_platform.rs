@@ -56,6 +56,8 @@ mod platform_recovery_admin;
 mod platform_retired;
 #[path = "platform_setup.rs"]
 mod platform_setup;
+#[path = "platform_storage_failures.rs"]
+mod platform_storage_failures;
 #[path = "platform_storage_runtime.rs"]
 mod platform_storage_runtime;
 #[path = "platform_sysconf.rs"]
