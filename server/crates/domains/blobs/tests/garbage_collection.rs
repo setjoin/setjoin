@@ -9,9 +9,13 @@ use setjoin_blobs::{
 };
 use std::{
     collections::BTreeSet,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
+use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 struct Storage {
@@ -23,6 +27,9 @@ impl ObjectStore for Storage {
         Box::pin(async move {
             if self.timeout {
                 return std::future::pending().await;
+            }
+            if key.ends_with("/refused") {
+                return Err("storage refused deletion".into());
             }
             self.staged.lock().unwrap().remove(key);
             Ok(())
@@ -56,12 +63,20 @@ impl ObjectStore for Storage {
 struct State {
     intent_uncertain: bool,
     stale: bool,
+    lease_lost: AtomicBool,
+    cancel_on_delete: Option<CancellationToken>,
     candidates: Vec<String>,
     orphans: Vec<String>,
+    extracted_text: Arc<Mutex<u64>>,
 }
 impl BlobGcStore for State {
     fn verify_worker(&self) -> BoxFuture<'_, Result<(), String>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async {
+            if self.lease_lost.load(Ordering::Relaxed) {
+                return Err("schedule lease lost".into());
+            }
+            Ok(())
+        })
     }
     fn read_config(&self) -> BoxFuture<'_, Result<Option<BlobGcConfigRow>, String>> {
         Box::pin(async { Ok(None) })
@@ -111,7 +126,7 @@ impl BlobGcStore for State {
         })
     }
     fn sweep_orphaned_extracted_text(&self, _: i32, _: i32) -> BoxFuture<'_, Result<u64, String>> {
-        Box::pin(async { Ok(0) })
+        Box::pin(async { Ok(std::mem::take(&mut *self.extracted_text.lock().unwrap())) })
     }
     fn list_orphaned_message_blobs(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
         Box::pin(async { Ok(self.orphans.clone()) })
@@ -137,7 +152,7 @@ impl BlobGcStore for State {
         key: &'a str,
     ) -> BoxFuture<'a, Result<bool, String>> {
         Box::pin(async move {
-            if self.intent_uncertain {
+            if self.intent_uncertain || key.ends_with("/unknown") {
                 return Err("intent commit unknown".into());
             }
             Ok(key.ends_with("/active"))
@@ -149,10 +164,74 @@ impl BlobGcStore for State {
     ) -> BoxFuture<'a, Result<BlobDeleteOutcome, String>> {
         Box::pin(async move {
             if self.stale {
+                self.lease_lost.store(true, Ordering::Relaxed);
                 return Err("schedule lease lost".into());
+            }
+            if let Some(cancel) = &self.cancel_on_delete {
+                cancel.cancel();
             }
             object.delete().await
         })
+    }
+}
+
+#[tokio::test]
+async fn failed_staging_keys_are_reported_after_independent_cleanup() {
+    let refused = "tmp/blob-upload/refused".to_owned();
+    let unknown = "tmp/blob-upload/unknown".to_owned();
+    let store = Arc::new(Storage {
+        staged: Mutex::new(BTreeSet::from([
+            refused.clone(),
+            unknown.clone(),
+            "tmp/blob-upload/unused".to_owned(),
+        ])),
+        timeout: false,
+    });
+    let extracted_text = Arc::new(Mutex::new(1));
+    let state = State {
+        extracted_text: extracted_text.clone(),
+        ..State::default()
+    };
+    let runner = BlobGcRunner::new(state, store.clone()).with_worm_config(Config::Off);
+    let error = runner.tick_with_mode(GcMode::Live).await.unwrap_err();
+    assert_eq!(
+        *store.staged.lock().unwrap(),
+        BTreeSet::from([refused, unknown])
+    );
+    assert_eq!(*extracted_text.lock().unwrap(), 0);
+    assert_eq!(error, "blob GC deferred 2 staging keys");
+}
+
+#[tokio::test]
+async fn losing_the_lease_or_cancelling_during_staging_stops_remaining_cleanup() {
+    for stale in [true, false] {
+        let cancel = CancellationToken::new();
+        let extracted_text = Arc::new(Mutex::new(1));
+        let state = State {
+            stale,
+            cancel_on_delete: (!stale).then(|| cancel.clone()),
+            extracted_text: extracted_text.clone(),
+            ..State::default()
+        };
+        let queue = BTreeSet::from([
+            "tmp/blob-upload/first".to_owned(),
+            "tmp/blob-upload/second".to_owned(),
+        ]);
+        let store = Arc::new(Storage {
+            staged: Mutex::new(queue.clone()),
+            timeout: false,
+        });
+        let runner = BlobGcRunner::new(state, store.clone())
+            .with_worm_config(Config::Off)
+            .with_cancel(cancel.clone());
+        let error = runner.tick_with_mode(GcMode::Live).await.unwrap_err();
+        assert_eq!(*store.staged.lock().unwrap(), queue);
+        assert_eq!(*extracted_text.lock().unwrap(), 1);
+        if stale {
+            assert_eq!(error, "schedule lease lost");
+        } else {
+            assert!(cancel.is_cancelled());
+        }
     }
 }
 

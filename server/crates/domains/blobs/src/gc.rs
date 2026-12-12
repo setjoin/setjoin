@@ -155,7 +155,7 @@ impl BlobGcMetrics {
             ),
             (
                 "setjoin_blob_gc_sweep_s3_errors_total",
-                "Transient S3 errors or timeouts during Tx 2B (row left purging for retry).",
+                "Purge, orphan or staging cleanup failures deferred for retry.",
                 self.sweep_s3_errors_total.load(Ordering::Relaxed),
             ),
             (
@@ -300,7 +300,7 @@ impl<'a> Deletion<'a> {
     }
 }
 
-/// Resume committed purges before claiming newly eligible keys.
+/// Queue committed purges ahead of newly claimed keys for deletion.
 pub struct PurgeBatch {
     pub resume: Vec<String>,
     pub candidates: Vec<String>,
@@ -667,12 +667,18 @@ impl<DB: BlobGcStore, S: ObjectStore> BlobGcRunner<DB, S> {
             summary.s3_errors += orphans.deferred;
         }
         if !self.should_stop(started) && !summary.circuit_breaker_tripped {
-            summary.staging_swept = self.sweep_abandoned_staging(started).await?;
-        }
-        if !self.should_stop(started) && !summary.circuit_breaker_tripped {
-            summary.extracted_text_swept = self
-                .sweep_orphaned_extracted_text(cfg.grace_minutes, cfg.batch_size)
-                .await?;
+            // A staging failure must reach the supervisor without starving
+            // independent text cleanup.
+            let staging = self.sweep_abandoned_staging(started).await;
+            if staging.is_err() && !self.should_stop(started) {
+                self.db.verify_worker().await?;
+            }
+            if !self.should_stop(started) {
+                summary.extracted_text_swept = self
+                    .sweep_orphaned_extracted_text(cfg.grace_minutes, cfg.batch_size)
+                    .await?;
+            }
+            summary.staging_swept = staging?;
         }
 
         Ok(summary)
@@ -746,6 +752,7 @@ impl<DB: BlobGcStore, S: ObjectStore> BlobGcRunner<DB, S> {
         let ttl = i64::try_from(self.staging_ttl.as_secs()).unwrap_or(i64::MAX);
         let cutoff = jiff::Timestamp::now().as_second().saturating_sub(ttl);
         let mut swept = 0u64;
+        let mut deferred = 0u64;
 
         for (key, modified_unix) in entries {
             if self.should_stop(started) {
@@ -755,13 +762,34 @@ impl<DB: BlobGcStore, S: ObjectStore> BlobGcRunner<DB, S> {
             {
                 continue;
             }
-            if self.db.has_active_staging_intent(&key).await? {
-                continue;
+            let deletion = match self.db.has_active_staging_intent(&key).await {
+                Ok(true) => continue,
+                Ok(false) if self.should_stop(started) => break,
+                Ok(false) => self.db.delete_staging(self.deletion(&key)).await,
+                Err(error) => Err(error),
+            };
+            match deletion {
+                Ok(BlobDeleteOutcome::Deleted) => {
+                    swept += 1;
+                    METRICS.staging_swept_total.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(BlobDeleteOutcome::WormLocked403 { .. }) => {}
+                Err(_) => {
+                    deferred += 1;
+                    METRICS
+                        .sweep_s3_errors_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    if self.should_stop(started) {
+                        break;
+                    }
+                    // The host also refuses a delete on lease loss. Confirm
+                    // the worker can continue before attempting another key.
+                    self.db.verify_worker().await?;
+                }
             }
-            if let BlobDeleteOutcome::Deleted = self.db.delete_staging(self.deletion(&key)).await? {
-                swept += 1;
-                METRICS.staging_swept_total.fetch_add(1, Ordering::Relaxed);
-            }
+        }
+        if deferred > 0 {
+            return Err(format!("blob GC deferred {deferred} staging keys"));
         }
         Ok(swept)
     }

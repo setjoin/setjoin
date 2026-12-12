@@ -16,8 +16,9 @@ hold no authoritative state. Tests use loopback fakes and the frozen Go corpus.
   presentation routes (start/source/page/presenter/ready/degrade/recover/revoke/end,
   checkpoint GET, create) and annotation GET/POST (17).
 - `sub-router-c` (#288): local-capture, semantic package/replay, `GET /admin/meet/recordings`,
-  the four asrbot-listener routes (their Rust binary is #356), and the `/meet`,
-  `/meet/`, `/rtc`, `/rtc/` catch-alls (15; the seven real routes are ON, the rest stay Go).
+  the four asrbot-listener routes (owned by `asrbotd`, #356), and the `/meet`,
+  `/meet/`, `/rtc`, `/rtc/` catch-alls (15). The gateway owns the catch-alls
+  and the Meet crate handles RTC upgrades.
 
 `inventory_guard::meet_slice_ownership_is_exhaustive_and_disjoint` pins 7/12/17/15
 and the exact golden keys. The `/rtc` SFU signal proxy stays at its registration

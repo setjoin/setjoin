@@ -1890,10 +1890,10 @@ impl S3Store {
         self.list_object_versions_raw(prefix, None, timeout).await
     }
 
-    /// Lists `(key, max_last_modified_unix)` under `prefix`, enumerating hidden
-    /// versions and delete markers via `list_object_versions_prefix` when the
-    /// backend supports versioning and falling back to `list_with_modified` on
-    /// unversioned gateways (#551).
+    /// Return the newest modification time per key, or zero if any version
+    /// or delete marker lacks a usable timestamp. Staging GC removes the whole
+    /// key, so it needs a known age for every entry, including hidden versions.
+    /// Unversioned gateways use `list_with_modified` (#551).
     pub async fn list_with_modified_including_versions(
         &self,
         prefix: &str,
@@ -1904,14 +1904,17 @@ impl S3Store {
                 let mut by_key: std::collections::BTreeMap<String, i64> =
                     std::collections::BTreeMap::new();
                 for entry in entries {
+                    let modified = entry.last_modified_unix.max(0);
                     by_key
                         .entry(entry.key)
                         .and_modify(|ts| {
-                            if entry.last_modified_unix > *ts {
-                                *ts = entry.last_modified_unix;
-                            }
+                            *ts = if *ts == 0 || modified == 0 {
+                                0
+                            } else {
+                                (*ts).max(modified)
+                            };
                         })
-                        .or_insert(entry.last_modified_unix);
+                        .or_insert(modified);
                 }
                 Ok(by_key.into_iter().collect())
             }
@@ -3468,6 +3471,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(normalize_s3_region(&named.region), "eu-west-1");
+    }
+
+    #[tokio::test]
+    async fn staging_age_requires_every_version_and_marker_in_either_order() {
+        use super::ObjectStore;
+
+        const LIST: &[u8] = br#"<ListVersionsResult>
+            <Version><Key>tmp/a</Key><VersionId>v1</VersionId></Version>
+            <Version><Key>tmp/a</Key><VersionId>v2</VersionId><LastModified>1970-01-01T00:00:01Z</LastModified></Version>
+            <Version><Key>tmp/b</Key><VersionId>v1</VersionId><LastModified>1970-01-01T00:00:01Z</LastModified></Version>
+            <Version><Key>tmp/b</Key><VersionId>v2</VersionId><LastModified>invalid</LastModified></Version>
+            <DeleteMarker><Key>tmp/c</Key><VersionId>m1</VersionId><LastModified>invalid</LastModified></DeleteMarker>
+            <Version><Key>tmp/c</Key><VersionId>v1</VersionId><LastModified>1970-01-01T00:00:01Z</LastModified></Version>
+            <Version><Key>tmp/d</Key><VersionId>v1</VersionId><LastModified>1970-01-01T00:00:01Z</LastModified></Version>
+            <DeleteMarker><Key>tmp/d</Key><VersionId>m1</VersionId></DeleteMarker>
+            <DeleteMarker><Key>tmp/e</Key><VersionId>m1</VersionId><LastModified>1970-01-01T00:00:09Z</LastModified></DeleteMarker>
+            <Version><Key>tmp/e</Key><VersionId>v1</VersionId><LastModified>1970-01-01T00:00:01Z</LastModified></Version>
+        </ListVersionsResult>"#;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = AbortServer(tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let svc = service_fn(|_| async {
+                let body = Full::new(Bytes::from_static(LIST));
+                Ok::<_, std::convert::Infallible>(Response::new(body))
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), svc)
+                .await;
+        }));
+        let store = S3Store::new(&format!("http://{addr}"), "mailblobs", "", "")
+            .unwrap()
+            .with_region("us-east-1".into());
+        let ages = store.list_prefix_with_modified("tmp/").await.unwrap();
+        assert_eq!(
+            ages,
+            [
+                ("tmp/a".to_owned(), 0),
+                ("tmp/b".to_owned(), 0),
+                ("tmp/c".to_owned(), 0),
+                ("tmp/d".to_owned(), 0),
+                ("tmp/e".to_owned(), 9),
+            ]
+        );
     }
 
     #[test]

@@ -196,9 +196,10 @@ Foundation receipts / protected audits and the WORM retry handoff qualification 
 ## Mark-and-Sweep S3 Blob GC (#550 V292, #551 V293)
 
 The supervisor schedules `blob-cleanup` (alias `blob-gc`). `BLOB_GC_MODE`
-overrides `blob_gc_config.mode`. Off skips cleanup, shadow marks only, and
-live resumes purging before claiming new candidates. Invalid WORM settings
-stop the sweep.
+overrides `blob_gc_config.mode`. Off skips cleanup and shadow marks only.
+Live mode queues previously committed purges first, claims new candidates
+and appends successful claims before starting deletion. Invalid WORM
+settings stop the sweep.
 
 The host adapter `bins/gateway/src/blob_gc.rs` commits the claim, then takes
 the digest advisory lock and `FOR UPDATE OF s, b`. A fresh READ COMMITTED
@@ -211,6 +212,9 @@ purging rows retryable. Object Lock refusals restore retention through the
 audited reducer.
 
 Orphan cleanup rechecks roots under lock. Staging cleanup requires a known
-timestamp older than 24 hours and an acknowledged check for pending or
-leased promote work. Unknown commits retain staging for reconciliation.
+timestamp at least 24 hours old for every version and delete marker plus an
+acknowledged check for pending or leased promote work. An uncertain lookup
+or failed delete defers that key for retry. While the lease and time budget
+permit, cleanup continues with other keys and orphaned extracted text before
+reporting the deferred count to the supervisor. Cancellation stops new work.
 See `bins/gateway/tests/blob_mark_and_sweep_gc.rs` and `tests/garbage_collection.rs`.
