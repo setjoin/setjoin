@@ -8552,6 +8552,69 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - Rules
+  /api/settings/rules/replay:
+    post:
+      operationId: RulesOperations_replayRule
+      summary: Preview a personal rule without changing mail or saving the program
+      description: Up to 1,000 newest messages in 90 days, two-second deadline, 64 KiB body. Personal program limits apply.
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Rules.RuleReplayResult'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Rules
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Rules.RuleReplayInput'
   /api/settings/rules/{id}:
     put:
       operationId: RulesOperations_updateRule
@@ -18746,6 +18809,30 @@ components:
           format: int32
         hurtBreakdown:
           $ref: '#/components/schemas/Rules.PolicyHurtBreakdown'
+    Rules.ProtectedRuleMatch:
+      type: object
+      required:
+        - messageId
+        - receivedAt
+        - fromAddr
+        - subject
+        - reasons
+      properties:
+        messageId:
+          type: integer
+          format: int64
+        receivedAt:
+          type: string
+        fromAddr:
+          type: string
+        subject:
+          type: string
+        reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.RuleProtectionReason'
+          minItems: 1
+          maxItems: 4
     Rules.ResolvedRuleTemplate:
       type: object
       required:
@@ -18886,6 +18973,87 @@ components:
           type: boolean
       description: Payload to create a personal mail rule.
       x-setjoin-non-null-optionals: true
+    Rules.RuleProtectionReason:
+      type: string
+      enum:
+        - replied
+        - marked
+        - trusted
+        - rescued
+    Rules.RuleReplayInput:
+      type: object
+      required:
+        - conditions
+        - actions
+      properties:
+        conditions:
+          $ref: '#/components/schemas/Rules.RuleConditionProgram'
+        actions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.RuleAction'
+      description: Only the proposed personal program is required. The primary mailbox comes from the authenticated user.
+      additionalProperties: false
+      x-setjoin-strict: true
+    Rules.RuleReplayMatch:
+      type: object
+      required:
+        - messageId
+        - receivedAt
+        - fromAddr
+        - subject
+      properties:
+        messageId:
+          type: integer
+          format: int64
+        receivedAt:
+          type: string
+        fromAddr:
+          type: string
+        subject:
+          type: string
+    Rules.RuleReplayResult:
+      type: object
+      required:
+        - totalScanned
+        - matchCount
+        - sampleMatches
+        - hurtCount
+        - hurtMatches
+        - suggestedException
+      properties:
+        totalScanned:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 1000
+        matchCount:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 1000
+        sampleMatches:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.RuleReplayMatch'
+          maxItems: 25
+        hurtCount:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 1000
+        hurtMatches:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.ProtectedRuleMatch'
+          maxItems: 25
+        suggestedException:
+          anyOf:
+            - $ref: '#/components/schemas/Rules.RuleConditionGroup'
+            - type: 'null'
+          description: Append this NOT group to the top-level conjunction to exclude currently protected mail. Null when no collision was found.
+      additionalProperties: false
+      x-setjoin-strict: true
     Rules.RuleTemplate:
       type: object
       required:

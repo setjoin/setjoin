@@ -1872,6 +1872,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/settings/rules/replay": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview a personal rule without changing mail or saving the program
+         * @description Up to 1,000 newest messages in 90 days, two-second deadline, 64 KiB body. Personal program limits apply.
+         */
+        post: operations["RulesOperations_replayRule"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/settings/rules/{id}": {
         parameters: {
             query?: never;
@@ -5404,6 +5424,14 @@ export interface components {
             hurtCount: number;
             hurtBreakdown: components["schemas"]["Rules.PolicyHurtBreakdown"];
         };
+        "Rules.ProtectedRuleMatch": {
+            /** Format: int64 */
+            messageId: number;
+            receivedAt: string;
+            fromAddr: string;
+            subject: string;
+            reasons: components["schemas"]["Rules.RuleProtectionReason"][];
+        };
         "Rules.ResolvedRuleTemplate": {
             /** Format: int64 */
             id: number;
@@ -5454,6 +5482,32 @@ export interface components {
             conditions: components["schemas"]["Rules.RuleConditionProgram"];
             actions: components["schemas"]["Rules.RuleAction"][];
             stopProcessing?: boolean;
+        };
+        /** @enum {string} */
+        "Rules.RuleProtectionReason": "replied" | "marked" | "trusted" | "rescued";
+        /** @description Only the proposed personal program is required. The primary mailbox comes from the authenticated user. */
+        "Rules.RuleReplayInput": {
+            conditions: components["schemas"]["Rules.RuleConditionProgram"];
+            actions: components["schemas"]["Rules.RuleAction"][];
+        };
+        "Rules.RuleReplayMatch": {
+            /** Format: int64 */
+            messageId: number;
+            receivedAt: string;
+            fromAddr: string;
+            subject: string;
+        };
+        "Rules.RuleReplayResult": {
+            /** Format: int32 */
+            totalScanned: number;
+            /** Format: int32 */
+            matchCount: number;
+            sampleMatches: components["schemas"]["Rules.RuleReplayMatch"][];
+            /** Format: int32 */
+            hurtCount: number;
+            hurtMatches: components["schemas"]["Rules.ProtectedRuleMatch"][];
+            /** @description Append this NOT group to the top-level conjunction to exclude currently protected mail. Null when no collision was found. */
+            suggestedException: components["schemas"]["Rules.RuleConditionGroup"] | null;
         };
         "Rules.RuleTemplate": {
             /** Format: int64 */
@@ -16445,6 +16499,93 @@ export interface operations {
             };
             /** @description Client error */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    RulesOperations_replayRule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Rules.RuleReplayInput"];
+            };
+        };
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Rules.RuleReplayResult"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

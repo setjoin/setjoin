@@ -169,6 +169,24 @@ pub async fn personal_list(
     Ok(format_rules_json(&rows))
 }
 
+/// Run a candidate against the signed-in owner's mailbox in one read-only snapshot.
+pub async fn replay_personal(
+    factory: &TxFactory,
+    read: &setjoin_authz::principals::ReadCapability,
+    draft: &setjoin_edge_contract::RuleReplayInput,
+) -> Result<setjoin_edge_contract::RuleReplayResult, StatementFailure> {
+    let mailbox = read.mailbox().get();
+    let conditions = input::json(&draft.conditions)?;
+    let actions = input::json(&draft.actions)?;
+    let mut tx = factory.begin_mailbox_read(read).await?;
+    tx.cap_statement_timeout(REPLAY_TIMEOUT).await?;
+    let rows = tx
+        .query_contract(&sql::PERSONAL_REPLAY, &[&mailbox, &conditions, &actions])
+        .await?;
+    tx.finish().await?;
+    serde_json::from_str(&project_text0(rows)?).map_err(|_| invalid())
+}
+
 /// Published limit for clients and checks. The personal create reducer enforces it.
 pub const PERSONAL_RULE_CAP: i64 = 100;
 

@@ -1,15 +1,12 @@
 //! #767. Real login, JMAP writes and committed delivery effects across two tenants.
-use crate::common;
+use crate::{
+    common,
+    rules_session::{connect, start_server, Session},
+};
 use serde_json::{json, Value};
 use setjoin_conformance::fixture::{self, Account};
-use std::{net::SocketAddr, path::Path, process::Command, time::Duration};
-use tokio_postgres::{Client, NoTls};
-
-async fn connect(dsn: &str) -> Client {
-    let (db, connection) = tokio_postgres::connect(dsn, NoTls).await.unwrap();
-    tokio::spawn(connection);
-    db
-}
+use std::time::Duration;
+use tokio_postgres::Client;
 
 async fn archive_rule(db: &Client, a: &Account) -> String {
     assert_ne!(a.user, a.mailbox);
@@ -35,59 +32,7 @@ async fn deliver(db: &Client, email: &str) -> i64 {
     .get(0)
 }
 
-fn start_server(dir: &Path, app_dsn: &str) -> (common::OwnedChild, SocketAddr) {
-    let (notify_path, notify_sock) = common::bind_notify_socket(dir);
-    let addr = common::free_addr();
-    let mut cmd = Command::new(common::setjoind_bin());
-    cmd.env_clear()
-        .arg("--subsystems=http,auth")
-        .env("DB_DSN", app_dsn)
-        .env("DB_DIRECT_DSN", app_dsn)
-        .env("DB_WORKER_DSN", common::worker_db_dsn())
-        .env("CONFIG_PATH", common::temp_config_file(dir))
-        .env("NOTIFY_SOCKET", notify_path)
-        .env("GATEWAY_LISTEN", addr.to_string())
-        .env("JWT_SECRET", common::TEST_JWT_SECRET)
-        .env("JWT_SIGNING_ALG", "ES256")
-        .env("DB_ENCRYPTION_KEY", common::TEST_DB_ENC_KEY)
-        .env("INTERNAL_API_KEY", common::TEST_INTERNAL_KEY);
-    let mut child = common::OwnedChild::spawn(&mut cmd);
-    common::wait_notify(&notify_sock, &mut child, "READY=1", Duration::from_secs(20));
-    (child, addr)
-}
-
-struct Session {
-    client: reqwest::Client,
-    endpoint: String,
-    token: String,
-}
-
 impl Session {
-    async fn login(addr: SocketAddr, email: &str, password: &str) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap();
-        let login: Value = client
-            .post(format!("http://{addr}/auth/login"))
-            .header("content-type", "application/json")
-            .header("sec-fetch-site", "same-origin")
-            .body(json!({"email":email, "password":password}).to_string())
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        Self {
-            client,
-            endpoint: format!("http://{addr}/jmap"),
-            token: login["access_token"].as_str().unwrap().into(),
-        }
-    }
-
     async fn call(&self, method: &str, args: Value) -> Value {
         let body = json!({
             "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"],
@@ -95,7 +40,7 @@ impl Session {
         });
         let response: Value = self
             .client
-            .post(&self.endpoint)
+            .post(format!("{}/jmap", self.base))
             .bearer_auth(&self.token)
             .header("content-type", "application/json")
             .body(body.to_string())
@@ -199,7 +144,7 @@ async fn jmap_returns_and_submitted_replies_rescue_only_live_owned_applications(
     effects(&db, &a, 4, 0).await;
 
     let tmp = tempfile::tempdir().unwrap();
-    let (mut child, addr) = start_server(tmp.path(), &app_dsn);
+    let (mut child, addr) = start_server(tmp.path(), &app_dsn, None);
     let session = Session::login(addr, &email, password).await;
     let account = a.mailbox.to_string();
     let inbox = a.inbox.to_string();

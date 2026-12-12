@@ -79,6 +79,17 @@ pub const PERSONAL_LIST: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const PERSONAL_REPLAY: SqlContract = SqlContract {
+    id: "rules.personal_replay",
+    domain: "rules",
+    sql: "SELECT public.rule_personal_replay($1,$2::text::jsonb,$3::text::jsonb)::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const PERSONAL_CREATE: SqlContract = SqlContract {
     id: "rules.personal_create",
     domain: "rules",
@@ -471,6 +482,7 @@ pub const TEMPLATE_INSTANTIATE: SqlContract = SqlContract {
 // All rules and template contracts are verified against the active schema (V304, #267).
 pub const SQL_CONTRACTS: &[SqlContract] = &[
     PERSONAL_LIST,
+    PERSONAL_REPLAY,
     PERSONAL_CREATE,
     PERSONAL_UPDATE,
     PERSONAL_DELETE,

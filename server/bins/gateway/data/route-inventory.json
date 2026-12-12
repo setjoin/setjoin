@@ -6351,6 +6351,14 @@
     },
     {
       "method": "POST",
+      "path": "/settings/rules/replay",
+      "pattern": "POST /settings/rules/replay",
+      "owner": "gateway",
+      "middleware": "requireAuth",
+      "visibility": "public"
+    },
+    {
+      "method": "POST",
       "path": "/settings/rules/{id}/apply",
       "pattern": "POST /settings/rules/{id}/apply",
       "owner": "gateway",

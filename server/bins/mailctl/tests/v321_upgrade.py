@@ -54,7 +54,7 @@ def check_result(result, failure=None):
 
 def assert_source_parity():
     """Pin superseded history and verify every current reducer against its last delivery."""
-    require(HEAD >= 323 and sorted(MIGRATIONS) == list(range(319, HEAD + 1)))
+    require(HEAD >= 324 and sorted(MIGRATIONS) == list(range(319, HEAD + 1)))
     # V322 replaces V321 rule bodies. V323 supersedes V322 submission writers.
     for version, digest in {
         321: "32fab452d8cdc8ea3f9a09e2ffb0ad2fbdbdda8ce25b58c909f56abe73eb6455",
@@ -66,8 +66,8 @@ def assert_source_parity():
     for version in range(321, HEAD + 1):
         migration = MIGRATIONS[version].read_bytes()
         blocks = list(marker.finditer(migration))
-        if version in (321, 322, 323):
-            require(len(blocks) == {321: 16, 322: 20, 323: 12}[version], version)
+        if version in (321, 322, 323, 324):
+            require(len(blocks) == {321: 16, 322: 20, 323: 12, 324: 6}[version], version)
             require(len({m.groups() for m in blocks}) == len(blocks), version)
         for match in blocks:
             latest[match.groups()] = (migration, match.end())
@@ -269,6 +269,11 @@ class Rehearsal:
             f"SELECT {mailbox},id,'<v321-upgrade@mk.test>','sender@mk.test','v321-upgrade','raw/v321' "
             f"FROM public.tags WHERE mailbox_id={mailbox} AND name='Inbox' RETURNING id", role=WORKER
         ))
+        draft = int(self.sql(
+            "INSERT INTO public.messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,is_draft) "
+            f"SELECT {mailbox},id,'<v324-unsent@mk.test>','sender@mk.test','v324-draft','raw/v324',true "
+            f"FROM public.tags WHERE mailbox_id={mailbox} AND name='Inbox' RETURNING id", role=WORKER
+        ))
         actor_scope = f"SET app.current_user_id='{actor}'; SET app.current_mailbox_id='{mailbox}';"
         rule = int(self.sql(
             f"{actor_scope} SELECT public.rule_personal_create({mailbox},{actor},"
@@ -300,6 +305,11 @@ class Rehearsal:
             == "t"
         )
 
+        require(self.sql(
+            f"SELECT is_draft, is_flagged FROM public.messages WHERE mailbox_id={mailbox} AND id={draft}",
+            role=WORKER,
+        ) == "t|f")
+
         # The pre-upgrade mailbox diverges from its user. Verify the actual
         # app and worker grants after applying only the embedded migrations.
         require(mailbox != actor)
@@ -323,6 +333,47 @@ class Rehearsal:
             f"{actor_scope} SELECT rescue_count, public.rule_was_rescued({mailbox},NULL,NULL,'SENDER@MK.TEST') "
             f"FROM public.rules WHERE mailbox_id={mailbox} AND id={rule}", role=APP
         ) == "1|t")
+
+    def verify_personal_replay(self, mailbox, actor):
+        """The upgraded app role previews the flagged and rescued sweep result."""
+        scope = (
+            f"BEGIN READ ONLY; SET LOCAL app.current_user_id='{actor}'; "
+            f"SET LOCAL app.current_mailbox_id='{mailbox}'; SET LOCAL statement_timeout='2s';"
+        )
+
+        def preview(conditions):
+            actions = json.dumps([{"type": "archive"}])
+            return json.loads(self.sql(
+                f"{scope} SELECT public.rule_personal_replay("
+                f"{mailbox},'{json.dumps(conditions)}','{actions}'); COMMIT", role=APP
+            ))
+
+        sender = {"field": "from_addr", "op": "equals", "value": "sender@mk.test"}
+        result = preview([sender])
+        require(result["matchCount"] == 1 and result["hurtCount"] == 1, result)
+        require(result["hurtMatches"][0]["reasons"] == ["marked", "rescued"], result)
+        exception = result["suggestedException"]
+        require(exception == {"operator": "NOT", "conditions": [{"field": "protected", "op": "is_true"}]})
+        narrowed = preview([sender, exception])
+        require(narrowed["matchCount"] == narrowed["hurtCount"] == 0, narrowed)
+        require(narrowed["suggestedException"] is None, narrowed)
+
+        # Recheck scope-only promotion before and after replay. Even a live
+        # global permission cannot transport an omitted personal condition.
+        self.psql("-c", f"""
+            BEGIN;
+            WITH assigned AS (
+                INSERT INTO public.admin_role_groups(name, permissions)
+                VALUES ('v324-conversion', ARRAY['mail.pipeline']) RETURNING id
+            )
+            INSERT INTO public.admin_role_assignments(user_id, role_group_id, granted_by, eligible)
+            SELECT {actor}, id, {actor}, false FROM assigned;
+            SELECT public.rule_config_update({actor},
+                public.rule_personal_create({mailbox},{actor},'v324-exclusion',false,0,'server',
+                    '{json.dumps([exception])}','[{{"type":"archive"}}]',false),
+                0,NULL,NULL,NULL,NULL,true,NULL,NULL,NULL);
+            ROLLBACK;
+        """, role=WORKER, failure="22P02: invalid rule condition shape, depth or entry count")
 
     def verify_rule_action_outcomes(self):
         mailbox, actor = self.account("v322-actions")
@@ -532,6 +583,7 @@ class Rehearsal:
         sent = self.submit_old_draft(*drafts)
         self.verify_old_drafts(*drafts, sent)
         self.execute_first_chunk(mailbox, actor)
+        self.verify_personal_replay(mailbox, actor)
         self.verify_rule_action_outcomes()
         self.v319_tampered_replay()
         self.v320_tampered_replay()
@@ -540,10 +592,11 @@ class Rehearsal:
         replay_out = self.apply()
         require(replay_out == f"database schema is up to date (version {HEAD})", replay_out)
         require(self.ledger() == applied)
+        self.verify_personal_replay(mailbox, actor)
         self.verify_pre_upgrade_submissions(*historical)
         self.verify_old_drafts(*drafts, sent)
         require(self.sql("SELECT has_schema_privilege('setjoin_worker','public','CREATE')") == "f")
-        print(f"PASS V318 → V{HEAD} owner upgrade, rollback, replay, sweep, return and sender protection")
+        print(f"PASS V318 → V{HEAD} owner upgrade, rollback, replay, sweep, return, sender protection and personal preview")
 
     def v320_worker_drift(self, mailbox, other_actor):
         parsed_db = urllib.parse.unquote(urllib.parse.urlparse(self.superuser_dsn).path.lstrip("/"))

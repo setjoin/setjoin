@@ -26,6 +26,7 @@ Follow the known source path and relevant owner sections; search for unknown ent
 - Work-order/phases: `phases.md`
 - Feature matrix: `features.md`
 - Product positioning and claim gates: `product-positioning.md`
+- [Mail rules and preview limits](ref/RULES.md#preview-a-personal-rule)
 - Reducer errors: `reducer-error-codes.md`
 - Database security: `standards/DATABASE_SECURITY.md`
 - Input validation: `standards/INPUT_VALIDATION.md`

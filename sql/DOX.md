@@ -88,6 +88,7 @@ The parent `server/AGENTS.md` (when it exists) owns the Go gateway packages. The
 
 ### Schema conventions
 
+- V325 keeps existing domain names valid and accepts ASCII-encoded international top-level labels such as `xn--p1ai`. The new form allows 63 bytes per label and 253 bytes overall. Callers supply ASCII labels. The database checks syntax only.
 - The whole schema lives in **`dbschema/V001__baseline.sql`** (one curated `pg_dump`, ARCH-007). New tables/columns are **forward migrations** (`V002+`), never edits to the baseline.
 - **等保三级 SoD (三权分立)** — opt-in `feature_toggles` row `dengbao.sod_mode` (default OFF). `V019__dengbao_sod.sql` adds the `admin_role_groups.sod_class` column (system/security/audit/NULL), seeds the 5 split perm rows + the 3 built-in 等保 presets (系统/安全/审计 管理员, each self-validating against its `PermClasses` allow-list), and installs **`trg_sod_exclusion`** (`sod_exclusion_guard()`) on `admin_role_assignments` — the authoritative hard gate: BEFORE INSERT/UPDATE, no-op while OFF (`COALESCE(enabled,false)`), and under ON RAISES `BZ001` if a principal's unexpired assignments would span ≥2 classes. `V020__perm_split_backfill.sql` idempotently backfills the split keys onto umbrella holders (Super Admin → 27 perms; `audit.export` not backfilled). Reducer **`admin_sod_precheck()`** (`STABLE`, read-only) is the OFF→ON enablement gate: it scans `admin_role_assignments` (the single authority axis), returning one mutually-exclusive violation row per subject (`cross_class`/`unclassified_role`/`super_admin_role` [generic, not id=1]/`unclassifiable_perm`). **The `legacy_admin_role` axis was RETIRED by the RBAC cut-over (`V023__drop_admin_role.sql` dropped `users.admin_role`):** there is no enum to be "legacy" against, so the precheck no longer scans `users.admin_role` and never emits a `legacy_admin_role` row. After the full cut-over (V022 dropped `users.write`/`mail.write` umbrella perms; V023 dropped `users.admin_role`) the catalog is **26 perms / 11 builtins**; Super Admin holds 25 perms (AllPermissions minus `users.impersonate`).
 - Tables use `BIGSERIAL PRIMARY KEY`; partitioned tables (messages, message_tags, message_trace, mailbox_audit_log) partition by `received_at RANGE`.
@@ -808,6 +809,32 @@ Mailbox forwarding runs on new arrivals. A single-rule or all-rule historical sw
 
 ### Policy replay and protection
 
+V324 installs `rule_personal_replay` as a stable invoker query. Bind only the
+authenticated primary mailbox, proposed conditions and actions. The reducer
+checks both actor and mailbox settings against the primary owner and uses
+the same validators and matcher as delivery. The app role runs it inside
+`MailboxTx<ReadOnly>` under a two-second ceiling. Bound the newest sample to
+1,000 messages over 90 days before evaluating conditions. Project body text
+only when a body condition exists. Return at most 25 headers for matches and
+25 for collisions, with each affected message counted once. The query writes
+no mail, rules, audit, trace, notifications or state.
+
+A collision returns a NOT group with the personal-only `protected is_true`
+predicate. It accepts no value. Use the current message, thread, sender and
+rescue signals when evaluating the predicate at delivery and in sweeps. A
+flag set by an earlier rule already applies to subsequent rules. The worker
+batches trusted-address lookup once per chunk of protected conditions.
+`apply_rules` rejects a provided membership bit from the application role.
+See [preview](tests/rule_personal_replay.pg) and
+[delivery and sweep](tests/rule_personal_exclusion.pg) for the app RLS,
+exception, clipping and persistence tests.
+
+On a personal-to-transport conversion, `rule_config_update` checks global
+pipeline authority and validates the effective conditions from the locked
+row. A partial update must replace any personal-only predicate with a valid
+transport program. A rejected conversion changes neither the rule nor its
+audit history. [Scope tests](tests/rules_wave4c.pg) cover both outcomes.
+
 V323 installs `admin_transport_replay` and `admin_dlp_replay` for
 `setjoin_worker` only. The caller verifies global authority, commits a
 content-free audit and runs a single statement in a separate read-only
@@ -869,7 +896,7 @@ See [the reducer inventory](reducers/README.md#rule-engine),
 
 V321 adds `rules_retro_sweeps` with forced mailbox RLS and SELECT-only app access.
 The migration embeds the affected rules and WorkQueue reducer definitions and ACLs
-for `mailctl schema apply`. Keep the latest delivery of each source block byte-aligned with its file in `sql/reducers/`. V322 supersedes the evaluator and both sweep handlers. The worker-owned enqueue reducer binds the actor and mailbox GUCs to the mailbox
+for `mailctl schema apply`. Keep the latest delivery of each source block byte-aligned with its file in `sql/reducers/`. V322 supersedes the evaluator and both sweep handlers. V324 replaces the evaluator and queued worker for protected conditions. The worker-owned enqueue reducer binds the actor and mailbox GUCs to the mailbox
 owner. It locks the mailbox, returns any active duplicate, checks the three-sweep
 limit across both stores and records the sweep, mailbox audit, Rule state and first
 work item together. Legacy `rules_retro` scheduled actions remain readable by
@@ -877,8 +904,13 @@ the app and writable by their worker dispatcher.
 
 `rules_retro_execute_chunk` locks the work item, then the mailbox and sweep, before
 evaluating messages. The cursor orders by descending `(received_at, id)` inside
-the frozen time window. A further candidate after 5,000 processed messages marks
-the sweep truncated. The message effects, cursor, progress, successor and fenced
+the frozen time window. Both queued and legacy sweeps check current
+[submission eligibility](#policy-replay-and-protection) before any action.
+Drafts, pending or undone submissions, tombstones and future messages have
+no effects. A confirmed handoff is eligible even if a draft flag remains.
+[Progress](tests/rule_sweep_eligibility.pg) counts rows inspected, so a
+chunk containing only skipped messages advances without claiming matches.
+A further candidate after 5,000 processed messages marks the sweep truncated. The message effects, cursor, progress, successor and fenced
 completion commit together. A deleted target fails the matching sweep with
 `rule_deleted`. The message estimate reflects enqueue time and can differ from
 the final processed count as messages arrive or are deleted.
@@ -1794,8 +1826,8 @@ a clean slate, and re-invite as reuse of the original guest user id.
 bash scripts/load-test-schema.sh
 pg_prove -d mailserver_test sql/tests/*.pg
 
-# Run Go unit tests for the gateway (which exercises reducers via integration tests):
-cd mailserver && go test ./...
+# Check domain syntax and multilingual search, including the partitioned GIN indexes.
+pg_prove -d mailserver_test sql/tests/054_check_constraints.pg sql/tests/fulltext_search.pg
 
 # Audit: DELETEs without ownership check (expected: no output)
 grep -rn 'DELETE FROM' sql/reducers/ | grep -v 'user_id\|mailbox_id\|account_id\|p_account'

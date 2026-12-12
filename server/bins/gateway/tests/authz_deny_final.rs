@@ -1048,6 +1048,25 @@ async fn mailboxless_jmap_http_messages_and_handlers_match_go() -> Result<(), Bo
         assert!(String::from_utf8_lossy(&bytes).contains("mailbox not found"));
         assert!(String::from_utf8_lossy(&bytes).contains("https://setjoin.com/errors/internal-error"));
 
+        let (status, _, bytes) = invoke(
+            &rules,
+            "POST",
+            "/api/settings/rules/replay",
+            Some(&bearer),
+            r#"{"conditions":[],"actions":[]}"#,
+        )
+        .await;
+        assert_eq!(
+            status,
+            403,
+            "mailboxless preview: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes)?["type"],
+            "https://setjoin.com/errors/forbidden"
+        );
+
         Ok::<(), BoxError>(())
     })
     .catch_unwind()
@@ -1471,6 +1490,22 @@ async fn impersonation_suspended_and_alternative_credential_native_answers() -> 
             status,
             200,
             "suspended mailbox must stay admitted on non-JMAP REST routes: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+
+        // Preview reads mailbox content, so live mailbox suspension must block it.
+        let (status, _, bytes) = invoke(
+            &rules,
+            "POST",
+            "/api/settings/rules/replay",
+            Some(&susp_bearer),
+            r#"{"conditions":[],"actions":[]}"#,
+        )
+        .await;
+        assert_eq!(
+            status,
+            403,
+            "suspended mailbox preview: {}",
             String::from_utf8_lossy(&bytes)
         );
 

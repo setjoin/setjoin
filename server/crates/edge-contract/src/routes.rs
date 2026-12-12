@@ -293,6 +293,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rule_previews_are_native_api_endpoints_with_their_own_budgets() {
+        for (path, limiter) in [
+            ("/settings/rules/replay", None),
+            ("/admin/rules/replay", Some(RouteLimit::Admin)),
+            ("/admin/dlp/replay", Some(RouteLimit::Admin)),
+        ] {
+            let public = match_route("POST", &format!("/api{path}")).expect("mounted preview");
+            let api = match_mux("POST", path, None).expect("API preview");
+            for route in [public, api] {
+                assert_eq!(route.path, path);
+                assert_eq!(route.scope, Scope::Endpoint, "{path}");
+                assert_eq!(route.mount, Mount::Api);
+                assert_eq!(route.target, Target::LocalRust);
+            }
+            let middleware = registrations()
+                .find(|(_, method, pattern)| *method == "POST" && *pattern == path)
+                .and_then(|(group, _, _)| group.middleware);
+            assert_eq!(
+                middleware,
+                Some(Middleware {
+                    session: true,
+                    limiter
+                })
+            );
+        }
+    }
+
+    #[test]
     fn allow_includes_native_methods_and_stays_within_the_selected_router() {
         for (path, app, expected) in [
             (

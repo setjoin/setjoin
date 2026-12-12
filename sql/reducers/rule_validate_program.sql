@@ -36,6 +36,7 @@ BEGIN
         (depth > 8 AND NOT (node ? 'field')) OR jsonb_typeof(node) <> 'object'
         OR CASE WHEN node ? 'field' THEN
             node - ARRAY['field','op','value'] <> '{}'::jsonb
+            OR (NOT p_personal AND node->>'field' = 'protected')
             OR jsonb_typeof(node->'field') IS DISTINCT FROM 'string'
             OR jsonb_typeof(node->'op') IS DISTINCT FROM 'string'
             OR (node ? 'value' AND jsonb_typeof(node->'value') NOT IN ('string','number','boolean'))

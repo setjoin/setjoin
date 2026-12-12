@@ -1,15 +1,17 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
+	import { untrack } from 'svelte';
+	import { authIdentity, impersonating, user } from '$lib/stores/auth';
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
 	import { t } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
+	import { EdgeProblemError } from '$lib/edge/client';
 	import {
 		listRules, createRule, updateRule, deleteRule,
 		applyRuleRetro, getApplyStatus,
-		type UserRule, type RuleInput, type RuleConditionNode, type RunOn, type RetroWindow
+		type UserRule, type RuleInput, type RuleConditionNode, type RuleReplayInput, type RuleConditionGroup, type RuleConditionProgram, type RunOn, type RetroWindow
 	} from '$lib/api/rules';
 	import {
 		Card, Button, IconButton, Input, Select, Switch, Checkbox,
@@ -18,11 +20,13 @@
 	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
 	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 	import Icon from '$lib/components/Icon.svelte';
+	import RulePreview from './RulePreview.svelte';
+	import { exceptionOf, fitsConditions, isException, withException } from './program';
 
 	// ── Rule-engine vocab (mirrors eval_condition + apply_action in rule_engine.sql) ──
-	const FIELDS = ['from_addr', 'subject', 'body', 'spam_score', 'size_bytes', 'has_attachments', 'sender_domain'] as const;
+	const FIELDS = ['from_addr', 'subject', 'body', 'spam_score', 'size_bytes', 'has_attachments', 'sender_domain', 'list_id', 'to_or_cc'] as const;
 	const OPS = ['contains', 'not_contains', 'equals', 'not_equals', 'starts_with', 'gt', 'lt', 'gt_bytes', 'lt_bytes', 'is_true', 'matches_regex', 'in_list'] as const;
-	const ACTIONS = ['move_to', 'flag', 'mark_read', 'categorize', 'delete'] as const;
+	const ACTIONS = ['move_to', 'flag', 'mark_read', 'categorize', 'archive', 'mute_thread', 'delete', 'discard'] as const;
 	const RUN_ON: RunOn[] = ['server', 'client', 'both'];
 
 	// action type → single param key (null = no parameter)
@@ -39,10 +43,10 @@
 		}
 	}
 
-	const fieldOptions = FIELDS.map((f) => ({ value: f, label: t(`rules.field.${f}`) }));
-	const opOptions = OPS.map((o) => ({ value: o, label: t(`rules.op.${o}`) }));
-	const actionOptions = ACTIONS.map((a) => ({ value: a, label: t(`rules.action.${a}`) }));
-	const runOnOptions = RUN_ON.map((r) => ({ value: r, label: t(`rules.runOn.${r}`) }));
+	let fieldOptions = $derived(FIELDS.map((f) => ({ value: f, label: t(`rules.field.${f}`) })));
+	let opOptions = $derived(OPS.map((o) => ({ value: o, label: t(`rules.op.${o}`) })));
+	let actionOptions = $derived(ACTIONS.map((a) => ({ value: a, label: t(`rules.action.${a}`) })));
+	let runOnOptions = $derived(RUN_ON.map((r) => ({ value: r, label: t(`rules.runOn.${r}`) })));
 
 	// ── Form model (a single param string per action row; mapped to params on save) ──
 	type CondRow = { field: string; op: string; value: string };
@@ -55,24 +59,54 @@
 		runOn: string; // Select binds a string; cast to RunOn on save
 		stopProcessing: boolean;
 		conditions: CondRow[];
+		exception: RuleConditionGroup | null;
 		actions: ActionRow[];
 	};
 
 	let rules = $state<UserRule[]>([]);
 	let loading = $state(true);
+	let loadFailed = $state(false);
+	let uncertain = $state(false);
 	let error = $state('');
 	let form = $state<FormModel | null>(null);
 	let formSnapshot = $state<string | null>(null);
 	let saving = $state(false);
+	let previewReady = $state(false);
+	let applyDraft = $state<RuleConditionProgram | null>(null);
 
 	const isDirty = $derived(
-		form !== null && formSnapshot !== null && JSON.stringify(form) !== formSnapshot
+		applyDraft !== null || (form !== null && formSnapshot !== null && JSON.stringify(form) !== formSnapshot)
 	);
 	const unsavedGuard = useUnsavedGuard(() => isDirty);
 
-	onMount(async () => {
-		await load();
-		applyPrefill();
+	const account = $derived(($user ? authIdentity($user) : '') + '/' + $impersonating);
+	let active: AbortController;
+	let undo: ReturnType<typeof showToast> | undefined;
+	let initial = true;
+	$effect(() => {
+		void account;
+		const scope = new AbortController();
+		active = scope;
+		const prefill = initial;
+		initial = false;
+		untrack(() => {
+			cancel();
+			rules = [];
+			saving = false;
+			uncertain = false;
+			applyDraft = null;
+			applyRuleId = null;
+			applyBusy = false;
+			void load().then(() => {
+				if (prefill && !scope.signal.aborted && !form && !loadFailed) applyPrefill();
+			});
+		});
+		return () => {
+			scope.abort();
+			applyRequest?.abort();
+			undo?.dismiss();
+			undo = undefined;
+		};
 	});
 
 	// "Create rule from message" (#4): seed a new draft from the sender/subject
@@ -95,14 +129,21 @@
 	}
 
 	async function load() {
+		const { signal } = active;
 		loading = true;
+		loadFailed = false;
 		error = '';
 		try {
-			rules = await listRules();
-		} catch (e) {
-			error = parseError(e).message;
+			const data = await listRules(signal);
+			if (!signal.aborted) rules = data;
+		} catch {
+			if (!signal.aborted) {
+				rules = [];
+				loadFailed = true;
+				error = t('rules.readFailed');
+			}
 		} finally {
-			loading = false;
+			if (!signal.aborted) loading = false;
 		}
 	}
 
@@ -115,11 +156,13 @@
 			runOn: 'server',
 			stopProcessing: false,
 			conditions: [{ field: 'subject', op: 'contains', value: '' }],
+			exception: null,
 			actions: [{ type: 'move_to', param: '' }]
 		};
 	}
 
 	function startNew() {
+		applyRuleId = null;
 		const next = blankForm();
 		form = next;
 		formSnapshot = JSON.stringify(next);
@@ -130,7 +173,7 @@
 	function flatConditions(r: UserRule): CondRow[] | null {
 		if (!Array.isArray(r.conditions)) return null;
 		const rows: CondRow[] = [];
-		for (const c of r.conditions) {
+		for (const c of exceptionOf(r.conditions) ? r.conditions.slice(0, -1) : r.conditions) {
 			if (!c || typeof c !== 'object' || !('field' in c) || !(FIELDS as readonly string[]).includes(c.field)
 				|| !(OPS as readonly string[]).includes(c.op)
 				|| !Object.keys(c).every(k => ['field', 'op', 'value'].includes(k))
@@ -155,27 +198,25 @@
 			&& !['forward_to', 'redirect', 'bcc', 'add_header', 'append_footer'].includes(a.type));
 	}
 
-	function programEntries(node: RuleConditionNode, depth = 1): number {
-		if (!node || typeof node !== 'object') return Infinity;
-		if ('conditions' in node) {
-			if (depth > 8 || !Array.isArray(node.conditions)) return Infinity;
-			return 1 + node.conditions.reduce((sum, child) => sum + programEntries(child, depth + 1), 0);
-		}
-		return typeof node.field === 'string' && typeof node.op === 'string' ? 1 : Infinity;
+	// apply_rules skips a whole forwarding rule. For other stored programs
+	// apply_action suppresses only the individual send-time actions on a sweep.
+	function sweepActions(r: UserRule): RuleReplayInput['actions'] {
+		if (!r.enabled || (r.runOn !== 'server' && r.runOn !== 'both')) return [];
+		if (!Array.isArray(r.actions) || r.actions.some(a => a?.type === 'forward_to')) return [];
+		return r.actions.filter(a => a && (ACTIONS as readonly string[]).includes(a.type));
 	}
 
 	function restoreInput(r: UserRule): RuleInput | null {
 		const { name, enabled, priority, runOn, stopProcessing, conditions, actions } = r;
 		if (!conditions || !actions || !canAuthorActions(r) || !name.trim()) return null;
 		const bytes = (text: string) => new TextEncoder().encode(text).length;
-		const nodes = Array.isArray(conditions) ? conditions : [conditions];
-		if (bytes(name) > 200 || actions.length > 20
-			|| nodes.reduce((sum, node) => sum + programEntries(node), 0) > 20
-			|| [conditions, actions].some(program => bytes(JSON.stringify(program)) > 16 * 1024)) return null;
+		if (bytes(name) > 200 || actions.length > 20 || !fitsConditions(conditions)
+			|| bytes(JSON.stringify(actions)) > 16 * 1024) return null;
 		return $state.snapshot({ name, enabled, priority, runOn, stopProcessing, conditions, actions });
 	}
 
 	function startEdit(r: UserRule) {
+		applyRuleId = null;
 		const conditions = flatConditions(r);
 		if (!conditions || !canEdit(r)) return;
 		const next: FormModel = {
@@ -186,6 +227,7 @@
 			runOn: r.runOn,
 			stopProcessing: r.stopProcessing,
 			conditions,
+			exception: exceptionOf(r.conditions),
 			actions: (Array.isArray(r.actions) ? r.actions : []).map((a) => {
 				const k = paramKeyFor(a.type);
 				return { type: a.type, param: k ? (a.params?.[k] ?? '') : '' };
@@ -202,6 +244,16 @@
 		error = '';
 	}
 
+	function closeDraft() {
+		cancel();
+		applyRuleId = null;
+		applyDraft = null;
+		if (uncertain) {
+			uncertain = false;
+			void load();
+		}
+	}
+
 	function addCondition() {
 		form?.conditions.push({ field: 'subject', op: 'contains', value: '' });
 	}
@@ -215,82 +267,106 @@
 		form?.actions.splice(i, 1);
 	}
 
+	function previewInput(f: FormModel): RuleReplayInput | null {
+		if (!f.actions.length || f.actions.some(a => paramKeyFor(a.type) && !a.param.trim())) return null;
+		return program(f);
+	}
+
+	function program(f: FormModel): RuleReplayInput {
+		const conditions: RuleConditionNode[] = f.conditions.map(({ field, op, value }) =>
+			op === 'is_true' ? { field, op } : { field, op, value }
+		);
+		return {
+			conditions: f.exception ? withException(conditions, f.exception) : conditions,
+			actions: f.actions.map((a) => {
+				const k = paramKeyFor(a.type);
+				return k ? { type: a.type, params: { [k]: a.param } } : { type: a.type };
+			})
+		};
+	}
+
 	function toInput(f: FormModel): RuleInput {
 		return {
+			...program(f),
 			name: f.name.trim(),
 			enabled: f.enabled,
 			priority: parseInt(f.priority, 10) || 0,
 			runOn: f.runOn as RunOn,
-			// Flat AND list of simple conditions (rule_engine handles this as implicit AND).
-			conditions: f.conditions.map(({ field, op, value }) =>
-				op === 'is_true' ? { field, op } : { field, op, value }
-			),
-			actions: f.actions.map((a) => {
-				const k = paramKeyFor(a.type);
-				return k ? { type: a.type, params: { [k]: a.param } } : { type: a.type };
-			}),
 			stopProcessing: f.stopProcessing
 		};
 	}
 
-	async function save() {
-		if (!form) return;
-		if (!form.name.trim()) { error = t('rules.needName'); return; }
-		if (form.actions.length === 0) { error = t('rules.needAction'); return; }
+	// Serialize writes through the confirming read. A late response (or an old
+	// Undo toast) must never change the next account's editor or rule list.
+	async function persist(write: () => Promise<unknown>, confirmed?: () => void) {
+		const { signal } = active;
+		if (signal.aborted || saving || applyBusy || loading || loadFailed || uncertain) return;
 		saving = true;
 		error = '';
 		try {
-			const input = toInput(form);
-			if (form.id === null) {
-				await createRule(input);
-				showToast(t('rules.created'));
-			} else {
-				await updateRule(form.id, input);
-				showToast(t('rules.updated'));
-			}
-			form = null;
-			formSnapshot = null;
+			await write();
+			if (signal.aborted) return;
+			cancel();
+			applyRuleId = null;
+			applyDraft = null;
 			await load();
+			if (!signal.aborted) confirmed?.();
 		} catch (e) {
-			error = parseError(e).message;
+			if (signal.aborted) return;
+			if (e instanceof EdgeProblemError && e.status >= 400 && e.status < 500) {
+				error = parseError(e).message;
+			} else if (form || applyDraft) {
+				// The server may already have committed a create or update.
+				uncertain = true;
+				error = t('rules.unconfirmed');
+			} else {
+				rules = [];
+				loadFailed = true;
+				error = t('rules.readFailed');
+			}
 		} finally {
-			saving = false;
+			if (!signal.aborted) saving = false;
 		}
 	}
 
+	async function save() {
+		if (!form || saving || uncertain || !previewReady) return;
+		if (!form.name.trim()) { error = t('rules.needName'); return; }
+		if (form.actions.length === 0) { error = t('rules.needAction'); return; }
+		const input = toInput(form);
+		const { id } = form;
+		await persist(
+			() => id === null ? createRule(input) : updateRule(id, input),
+			() => showToast(t(id === null ? 'rules.created' : 'rules.updated'))
+		);
+	}
+
 	async function toggle(r: UserRule) {
-		try {
-			await updateRule(r.id, { enabled: !r.enabled });
-			await load();
-		} catch (e) {
-			error = parseError(e).message;
-		}
+		await persist(() => updateRule(r.id, { enabled: !r.enabled }));
 	}
 
 	async function remove(r: UserRule) {
 		const snapshot = restoreInput(r);
-		try {
-			await deleteRule(r.id);
-			await load();
+		const { signal } = active;
+		await persist(() => deleteRule(r.id), () => {
 			if (!snapshot) {
 				showToast(t('rules.deleted'));
 				return;
 			}
-			showToast(t('rules.deleted'), {
-				actionLabel: t('common.undo'),
-				onAction: async () => {
-					try {
-						await createRule(snapshot);
-						await load();
-						showToast(t('rules.restored'));
-					} catch (e) {
-						error = parseError(e).message;
-					}
-				},
-			});
-		} catch (e) {
-			error = parseError(e).message;
-		}
+			const restore = async () => {
+				if (signal.aborted) return;
+				if (form || applyDraft || saving || applyBusy || loading || loadFailed || uncertain) {
+					// A sweep can outlast a normal toast. Replace it with a
+					// retry that belongs only to this account and this view.
+					undo = showToast(t('rules.undoBusy'), {
+						variant: 'danger', durationMs: 0, actionLabel: t('common.undo'), onAction: restore
+					});
+					return;
+				}
+				await persist(() => createRule(snapshot), () => showToast(t('rules.restored')));
+			};
+			undo = showToast(t('rules.deleted'), { actionLabel: t('common.undo'), onAction: restore });
+		});
 	}
 
 	// ── Apply-to-existing-mail (retro sweep) ──
@@ -300,16 +376,34 @@
 	let applyBusy = $state(false);
 	let applyMsg = $state('');
 	let applyRequest: AbortController | undefined;
-	onDestroy(() => applyRequest?.abort());
 
 	function openApply(r: UserRule) {
 		applyRuleId = applyRuleId === r.id ? null : r.id;
+		applyDraft = null;
 		applyWindow = '90d';
 		applyMsg = '';
 	}
 
+	// Keep the original tree intact. An array is an implicit conjunction and
+	// adds no group depth, even when the stored root is already eight levels deep.
+	function reviewException(r: UserRule, group: RuleConditionGroup | null) {
+		if (!r.conditions || saving || uncertain || applyBusy || (group && !isException(group))) return;
+		if (!!exceptionOf(r.conditions) === !!group) {
+			applyDraft = null;
+			return;
+		}
+		if (group) applyDraft = withException(r.conditions, group);
+		else if (Array.isArray(r.conditions)) applyDraft = r.conditions.slice(0, -1);
+	}
+
+	async function saveException(r: UserRule) {
+		if (!applyDraft || applyRuleId !== r.id || uncertain || !previewReady) return;
+		const conditions = applyDraft;
+		await persist(() => updateRule(r.id, { conditions }), () => showToast(t('rules.updated')));
+	}
+
 	async function runApply(r: UserRule) {
-		if (applyBusy) return;
+		if (applyBusy || saving || uncertain || applyDraft || !previewReady || applyMsg) return;
 		applyRequest = new AbortController();
 		const { signal } = applyRequest;
 		applyBusy = true;
@@ -347,14 +441,17 @@
 		} catch (e) {
 			if (!signal.aborted) applyMsg = parseError(e).message;
 		} finally {
-			applyRequest = undefined;
-			applyBusy = false;
+			if (!signal.aborted) {
+				applyRequest = undefined;
+				applyBusy = false;
+			}
 		}
 	}
 
 	// Human-readable summary (rendered as text).
 	function summarizeCondition(node: RuleConditionNode): string {
 		if (!node || typeof node !== 'object') return '';
+		if (isException(node)) return t('rules.preview.exclude');
 		if ('conditions' in node && Array.isArray(node.conditions)) {
 			const children = node.conditions.map(summarizeCondition);
 			const operator = (node.operator ?? 'AND').toUpperCase();
@@ -392,7 +489,7 @@
 			<p class="sj-rules-subtitle">{t('rules.subtitle')}</p>
 		</div>
 		{#if !form}
-			<Button variant="primary" size="sm" onclick={startNew}>
+			<Button variant="primary" size="sm" onclick={startNew} disabled={saving || loading || loadFailed || applyBusy || !!applyDraft}>
 				<Icon name="Plus" size={14} strokeWidth={1.75} />
 				{t('rules.new')}
 			</Button>
@@ -405,17 +502,17 @@
 
 	{#if form}
 		<Card title={form.id === null ? t('rules.new') : t('rules.edit')}>
-			<div class="sj-rules-form">
+			<fieldset class="sj-rules-form" disabled={saving} aria-label={t('rules.edit')}>
 				<Input label={t('rules.name')} placeholder={t('rules.namePlaceholder')} bind:value={form.name} />
 
 				<div class="sj-rules-section">
 					<span class="sj-rules-label">{t('rules.conditions')}</span>
 					{#each form.conditions as cond, i (i)}
 						<div class="sj-rules-row">
-							<Select options={fieldOptions} bind:value={cond.field} />
-							<Select options={opOptions} bind:value={cond.op} />
+							<Select aria-label={t('rules.preview.field')} options={fieldOptions} bind:value={cond.field} />
+							<Select aria-label={t('rules.preview.op')} options={opOptions} bind:value={cond.op} />
 							{#if cond.op !== 'is_true'}
-								<Input placeholder={t('rules.value')} bind:value={cond.value} />
+								<Input aria-label={t('rules.value')} placeholder={t('rules.value')} bind:value={cond.value} />
 							{/if}
 							<IconButton label={t('rules.removeRow')} variant="ghost" size="sm" onclick={() => removeCondition(i)}>
 								<Icon name="X" size={14} strokeWidth={1.75} />
@@ -433,9 +530,9 @@
 					{#each form.actions as act, i (i)}
 						{@const pk = paramKeyFor(act.type)}
 						<div class="sj-rules-row">
-							<Select options={actionOptions} bind:value={act.type} />
+							<Select aria-label={t('rules.preview.action')} options={actionOptions} bind:value={act.type} />
 							{#if pk}
-								<Input placeholder={t(`rules.actionParam.${act.type}`)} bind:value={act.param} />
+								<Input aria-label={t(`rules.actionParam.${act.type}`)} placeholder={t(`rules.actionParam.${act.type}`)} bind:value={act.param} />
 							{/if}
 							<IconButton label={t('rules.removeRow')} variant="ghost" size="sm" onclick={() => removeAction(i)}>
 								<Icon name="X" size={14} strokeWidth={1.75} />
@@ -456,46 +553,62 @@
 				<Switch label={t('rules.enabled')} checked={form.enabled} onchange={(e) => (form!.enabled = e.currentTarget.checked)} />
 				<Checkbox label={t('rules.stopProcessing')} checked={form.stopProcessing} onchange={(e) => (form!.stopProcessing = e.currentTarget.checked)} />
 
+				<RulePreview bind:ready={previewReady} locked={saving || uncertain} candidate={previewInput(form)} excluded={!!form.exception}
+					onexclude={(group) => { if (form && (!group || isException(group))) form.exception = group; }} />
+
 				<div class="sj-rules-form-footer">
-					<Button variant="ghost" size="sm" onclick={cancel}>{t('rules.cancel')}</Button>
-					<Button variant="primary" size="sm" onclick={save} disabled={saving}>
+					<Button variant="ghost" size="sm" onclick={closeDraft}>{t('rules.cancel')}</Button>
+					<Button variant="primary" size="sm" onclick={save} disabled={saving || uncertain || !previewReady}>
 						{saving ? t('rules.saving') : t('rules.save')}
 					</Button>
 				</div>
-			</div>
+			</fieldset>
 		</Card>
 	{:else if loading}
 		<div class="sj-rules-loading"><Spinner size={20} label={t('rules.loading')} /></div>
+	{:else if loadFailed}
+		<Button variant="secondary" onclick={() => load()}>{t('common.retry')}</Button>
 	{:else if rules.length === 0}
 		<EmptyState title={t('rules.empty')} />
 	{:else}
 		<div class="sj-rules-list">
 			{#each rules as r (r.id)}
+				{@const actions = sweepActions(r)}
 				<div class="sj-rules-entry">
 					<div class="sj-rules-item">
-						<Switch checked={r.enabled} disabled={!r.enabled && !canAuthorActions(r)} onchange={() => toggle(r)} />
+						<Switch checked={r.enabled} disabled={saving || applyBusy || !!applyDraft || (!r.enabled && !canAuthorActions(r))} onchange={() => toggle(r)} />
 						<div class="sj-rules-item__body">
 							<span class="sj-rules-item__name">{r.name}</span>
 							<span class="sj-rules-item__summary">{summarize(r)}</span>
 						</div>
-						<IconButton label={t('rules.applyExisting')} variant="ghost" size="sm" onclick={() => openApply(r)} disabled={applyBusy}>
+						{#if r.conditions && actions.length}
+						<IconButton label={t('rules.applyExisting')} variant="ghost" size="sm" onclick={() => openApply(r)} disabled={saving || applyBusy || !!applyDraft}>
 							<Icon name="RefreshCw" size={14} strokeWidth={1.75} />
 						</IconButton>
+						{/if}
 						{#if canEdit(r)}
-						<IconButton label={t('rules.edit')} variant="ghost" size="sm" onclick={() => startEdit(r)}>
+						<IconButton label={t('rules.edit')} variant="ghost" size="sm" onclick={() => startEdit(r)} disabled={saving || applyBusy || !!applyDraft}>
 							<Icon name="Pencil" size={14} strokeWidth={1.75} />
 						</IconButton>
 						{:else}
 							<details><summary>{t('rules.actions')}</summary><pre>{JSON.stringify({ conditions: r.conditions, actions: r.actions }, null, 2)}</pre></details>
 						{/if}
-						<IconButton label={t('rules.delete')} variant="ghost" size="sm" onclick={() => remove(r)}>
+						<IconButton label={t('rules.delete')} variant="ghost" size="sm" onclick={() => remove(r)} disabled={saving || applyBusy || !!applyDraft}>
 							<Icon name="Trash2" size={14} strokeWidth={1.75} />
 						</IconButton>
 					</div>
 
 					{#if applyRuleId === r.id}
+						{@const conditions = applyDraft ?? r.conditions}
 						<div class="sj-rules-apply">
 							<span class="sj-rules-apply__title">{t('rules.applyExisting')}</span>
+							{#if conditions && actions.length && !applyBusy && !applyMsg}
+								<RulePreview bind:ready={previewReady} locked={saving || uncertain} candidate={{ conditions, actions }}
+									excluded={!!exceptionOf(conditions)} onexclude={canAuthorActions(r) ? group => reviewException(r, group) : undefined} />
+							{/if}
+							{#if applyDraft}
+								<p>{t('rules.preview.beforeSweep')}</p>
+							{:else}
 							<fieldset class="sj-rules-apply__windows">
 								{#each RETRO_WINDOWS as win (win)}
 									<label class="sj-rules-apply__opt">
@@ -504,13 +617,20 @@
 									</label>
 								{/each}
 							</fieldset>
+							{/if}
 							<div class="sj-rules-apply__actions">
-								<Button variant="ghost" size="sm" onclick={() => (applyRuleId = null)} disabled={applyBusy}>
+								<Button variant="ghost" size="sm" onclick={closeDraft} disabled={applyBusy || saving}>
 									{t('rules.cancel')}
 								</Button>
-								<Button variant="primary" size="sm" onclick={() => runApply(r)} disabled={applyBusy}>
-									{applyBusy ? t('rules.applyRunning') : t('rules.applyRun')}
-								</Button>
+								{#if applyDraft}
+									<Button variant="primary" size="sm" onclick={() => saveException(r)} disabled={saving || uncertain || !previewReady}>
+										{saving ? t('rules.saving') : t('rules.save')}
+									</Button>
+								{:else}
+									<Button variant="primary" size="sm" onclick={() => runApply(r)} disabled={applyBusy || uncertain || !previewReady || !!applyMsg}>
+										{applyBusy ? t('rules.applyRunning') : t('rules.applyRun')}
+									</Button>
+								{/if}
 							</div>
 							{#if applyMsg}
 								<p class="sj-rules-apply__msg" role="status">{applyMsg}</p>
@@ -571,6 +691,10 @@
 	}
 
 	.sj-rules-form {
+		min-width: 0;
+		margin: 0;
+		padding: 0;
+		border: 0;
 		display: flex;
 		flex-direction: column;
 		gap: 14px;

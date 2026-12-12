@@ -20,7 +20,13 @@
 
 ## Verification
 
-In `suite_misc`, `rule_rescue` starts the HTTP and auth subsystems against real app and worker credentials. It checks two mailboxes, simultaneous Inbox returns, expired evidence, a submitted reply and scoped sender replay. `workers_standalone` requires a finished sweep and cleanup of expired evidence in an idle mailbox.
+In `suite_misc`, `rule_replay` and `rule_rescue` share the `rules_session`
+HTTP and login fixture. The personal preview case checks divergent
+actor and mailbox IDs, FORCE RLS between two owners, overlapping signals,
+a blocked read with recovery and the saved exception. It compares mail,
+rules, trace, audit and JMAP state around successful and failed previews.
+
+`rule_rescue` starts the HTTP and auth subsystems against real app and worker credentials. It checks two mailboxes, simultaneous Inbox returns, expired evidence, a submitted reply and scoped sender replay. `workers_standalone` requires a finished sweep and cleanup of expired evidence in an idle mailbox.
 
 `agent_access::agent_write_local_and_audit_attribution_end_to_end` selects a
 reply parent over MCP and proves the REST draft endpoint preserves it on an

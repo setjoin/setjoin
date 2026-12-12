@@ -87,6 +87,45 @@ model RuleAction {
   params?: Record<string>;
 }
 
+@doc("Only the proposed personal program is required. The primary mailbox comes from the authenticated user.")
+@extension("x-setjoin-strict", true)
+@extension("additionalProperties", false)
+model RuleReplayInput {
+  conditions: RuleConditionProgram;
+  actions: RuleAction[];
+}
+
+model RuleReplayMatch {
+  messageId: int64;
+  receivedAt: string;
+  fromAddr: string;
+  subject: string;
+}
+
+union RuleProtectionReason {
+  replied: "replied",
+  marked: "marked",
+  trusted: "trusted",
+  rescued: "rescued",
+}
+
+model ProtectedRuleMatch {
+  ...RuleReplayMatch;
+  @minItems(1) @maxItems(4) reasons: RuleProtectionReason[];
+}
+
+@extension("x-setjoin-strict", true)
+@extension("additionalProperties", false)
+model RuleReplayResult {
+  @minValue(0) @maxValue(1000) totalScanned: int32;
+  @minValue(0) @maxValue(1000) matchCount: int32;
+  @maxItems(25) sampleMatches: RuleReplayMatch[];
+  @minValue(0) @maxValue(1000) hurtCount: int32;
+  @maxItems(25) hurtMatches: ProtectedRuleMatch[];
+  @doc("Append this NOT group to the top-level conjunction to exclude currently protected mail. Null when no collision was found.")
+  suggestedException: RuleConditionGroup | null;
+}
+
 @doc("A user-owned personal mail rule.")
 model UserRule {
   id: int64;
@@ -185,6 +224,12 @@ interface RulesOperations {
     | TooManyRequestsProblem
     | InternalServerProblem
     | ServiceUnavailableProblem;
+
+  @post
+  @route("/api/settings/rules/replay")
+  @summary("Preview a personal rule without changing mail or saving the program")
+  @doc("Up to 1,000 newest messages in 90 days, two-second deadline, 64 KiB body. Personal program limits apply.")
+  replayRule(@body body: RuleReplayInput): RulesJson<RuleReplayResult> | RulesWriteErrors;
 
   @post
   @route("/api/settings/rules")
