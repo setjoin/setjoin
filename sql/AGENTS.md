@@ -12,5 +12,6 @@ Owns reducer authority, schema/forward migrations, partitions, RLS and pgTAP. Re
 - [Retroactive rule sweeps](DOX.md#retroactive-rule-sweeps) — caller-bound enqueue, message eligibility, bounded progress, chunk fencing, settlement, and legacy handles.
 - [Work Guidance](DOX.md#work-guidance)
 - [Verification](DOX.md#verification)
+- [Domain names](DOX.md#schema-conventions) — encoded suffixes and DNS label limits.
 - [Rule attribution and rescue](DOX.md#rule-attribution-and-rescue) — admitted actions, owner Inbox returns, draft and approval identity, mailbox-scoped replay and expiry.
 - [Child DOX Index](DOX.md#child-dox-index)

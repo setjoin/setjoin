@@ -9,7 +9,7 @@
 -- not exist" — reverted here to plain GIN + websearch_to_tsquery/ts_rank/
 -- ts_headline; no ParadeDB dependency, no skips.
 BEGIN;
-SELECT plan(15);
+SELECT plan(20);
 
 CREATE TEMP TABLE _acct AS SELECT mk_account('ftstest') AS mb_id;
 
@@ -133,6 +133,28 @@ SELECT lives_ok(
 
 CREATE TEMP TABLE _cjk AS SELECT mk_account('ftscjk') AS mb_id;
 
+-- Check the deployed access method, indexed column and attached partitions.
+-- An index name alone does not prove the partitioned search path is usable.
+SELECT ok(
+  EXISTS (
+    SELECT FROM pg_index i
+    JOIN pg_class c ON c.oid = i.indexrelid
+    JOIN pg_am am ON am.oid = c.relam
+    WHERE i.indrelid = 'public.messages'::regclass
+      AND c.relname = 'messages_' || col || '_idx'
+      AND am.amname = 'gin' AND pg_get_indexdef(c.oid, 1, false) = col
+      AND i.indisvalid AND i.indisready
+      AND NOT EXISTS (
+        SELECT p.relid FROM pg_partition_tree('public.messages') p WHERE p.isleaf
+        EXCEPT
+        SELECT j.indrelid FROM pg_partition_tree(c.oid) t
+        JOIN pg_index j ON j.indexrelid = t.relid
+        WHERE t.isleaf AND j.indisvalid AND j.indisready
+      )
+  ),
+  col || ' has a ready GIN index on every messages partition'
+) FROM unnest(ARRAY['body_tsv', 'subject_tsv']) AS cols(col);
+
 INSERT INTO messages (id, mailbox_id, folder_id, message_id, subject, from_addr, body_text, size_bytes, thread_id, raw_ref, received_at)
 VALUES (960020, (SELECT mb_id FROM _cjk), get_tag_id('Inbox', (SELECT mb_id FROM _cjk)), '<fts20@t>', 'CJK', 'c@ext.com', '你好世界', 100, 'thr-960020', 'raw-960020', now());
 
@@ -145,6 +167,18 @@ SELECT ok(
   (jmap_email_query((SELECT mb_id FROM _cjk), '{"body":"你好"}'::JSONB)->>'total')::INT = 0,
   'CJK: a substring/partial term does NOT match under ''simple'' (documented recall limit of the plain-GIN revert, not a regression from this fix)'
 );
+
+INSERT INTO messages (id, mailbox_id, folder_id, message_id, subject, from_addr, body_text, size_bytes, thread_id, raw_ref, received_at)
+SELECT 960021, mb_id, get_tag_id('Inbox', mb_id), '<fts21@t>', '日本語 索引', 'c@ext.com',
+       '우편함 검색', 100, 'thr-960021', 'raw-960021', now()
+FROM _cjk;
+
+SELECT is((jmap_email_query(mb_id, '{"text":"日本語"}'::jsonb)->>'total')::int, 1,
+          'CJK: full-text search finds the Japanese subject token') FROM _cjk;
+SELECT is((jmap_email_query(mb_id, '{"body":"우편함"}'::jsonb)->>'total')::int, 1,
+          'CJK: body search finds the Korean token') FROM _cjk;
+SELECT is((jmap_email_query(mb_id, '{"body":"日本語"}'::jsonb)->>'total')::int, 0,
+          'CJK: body search excludes a subject-only token') FROM _cjk;
 
 -- =====================================================================
 -- Area 6: no match → zero rows, never an error (the correctness contract:

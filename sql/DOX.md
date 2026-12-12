@@ -88,6 +88,7 @@ The parent `server/AGENTS.md` (when it exists) owns the Go gateway packages. The
 
 ### Schema conventions
 
+- V325 keeps existing domain names valid and accepts ASCII-encoded international top-level labels such as `xn--p1ai`. The new form allows 63 bytes per label and 253 bytes overall. Callers supply ASCII labels. The database checks syntax only.
 - The whole schema lives in **`dbschema/V001__baseline.sql`** (one curated `pg_dump`, ARCH-007). New tables/columns are **forward migrations** (`V002+`), never edits to the baseline.
 - **等保三级 SoD (三权分立)** — opt-in `feature_toggles` row `dengbao.sod_mode` (default OFF). `V019__dengbao_sod.sql` adds the `admin_role_groups.sod_class` column (system/security/audit/NULL), seeds the 5 split perm rows + the 3 built-in 等保 presets (系统/安全/审计 管理员, each self-validating against its `PermClasses` allow-list), and installs **`trg_sod_exclusion`** (`sod_exclusion_guard()`) on `admin_role_assignments` — the authoritative hard gate: BEFORE INSERT/UPDATE, no-op while OFF (`COALESCE(enabled,false)`), and under ON RAISES `BZ001` if a principal's unexpired assignments would span ≥2 classes. `V020__perm_split_backfill.sql` idempotently backfills the split keys onto umbrella holders (Super Admin → 27 perms; `audit.export` not backfilled). Reducer **`admin_sod_precheck()`** (`STABLE`, read-only) is the OFF→ON enablement gate: it scans `admin_role_assignments` (the single authority axis), returning one mutually-exclusive violation row per subject (`cross_class`/`unclassified_role`/`super_admin_role` [generic, not id=1]/`unclassifiable_perm`). **The `legacy_admin_role` axis was RETIRED by the RBAC cut-over (`V023__drop_admin_role.sql` dropped `users.admin_role`):** there is no enum to be "legacy" against, so the precheck no longer scans `users.admin_role` and never emits a `legacy_admin_role` row. After the full cut-over (V022 dropped `users.write`/`mail.write` umbrella perms; V023 dropped `users.admin_role`) the catalog is **26 perms / 11 builtins**; Super Admin holds 25 perms (AllPermissions minus `users.impersonate`).
 - Tables use `BIGSERIAL PRIMARY KEY`; partitioned tables (messages, message_tags, message_trace, mailbox_audit_log) partition by `received_at RANGE`.
@@ -1825,8 +1826,8 @@ a clean slate, and re-invite as reuse of the original guest user id.
 bash scripts/load-test-schema.sh
 pg_prove -d mailserver_test sql/tests/*.pg
 
-# Run Go unit tests for the gateway (which exercises reducers via integration tests):
-cd mailserver && go test ./...
+# Check domain syntax and multilingual search, including the partitioned GIN indexes.
+pg_prove -d mailserver_test sql/tests/054_check_constraints.pg sql/tests/fulltext_search.pg
 
 # Audit: DELETEs without ownership check (expected: no output)
 grep -rn 'DELETE FROM' sql/reducers/ | grep -v 'user_id\|mailbox_id\|account_id\|p_account'
