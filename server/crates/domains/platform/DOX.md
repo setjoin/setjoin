@@ -375,7 +375,10 @@ Snapshots cover quarantine, ledger, messages, tags, tag membership, attachments,
 blobs, mailbox state and JMAP journal, plus audit and both notification channels. The
 harness verifies newly generated message/audit references before normalizing them;
 preexisting fixture identities derive from BEFORE rows, and tied membership rows sort
-canonically. Frozen recordings remain immutable. Quota baseline is the fixture's two
+canonically. For each observed message before and after acceptance,
+`reply_parent_id`, `reply_parent_received_at` and `submission_handed_off`
+must be present and NULL. The harness checks them before comparing all
+legacy fields with the immutable recordings. Quota baseline is the fixture's two
 accounted ten-byte messages, matching Go's startup refresh.
 
 Recovery readiness now includes a process-local feature snapshot. Startup subscribes on

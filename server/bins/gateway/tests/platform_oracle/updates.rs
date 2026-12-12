@@ -219,6 +219,31 @@ fn accept_refs(
     }
 }
 
+// Recovery ingests existing mail. Neither the seed messages nor the accepted
+// artifact can be a composed reply or an outbound submission. Check the current
+// schema on the observed rows before projecting the pre-V322 recording.
+fn recovery_message_effects(snapshot: &mut Value) -> Result<(), BoxError> {
+    let rows = snapshot
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .ok_or("missing recovery message effects")?;
+    for row in rows {
+        let fields = row.as_object_mut().ok_or("invalid recovery message row")?;
+        for column in [
+            "reply_parent_id",
+            "reply_parent_received_at",
+            "submission_handed_off",
+        ] {
+            if fields.remove(column) != Some(Value::Null) {
+                return Err(
+                    format!("missing or non-null messages.{column} in recovery effects").into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 // Project run-specific fixture identities from immutable BEFORE rows. The
 // producer checks newly generated message/audit links before calling this.
 fn accept_recording(value: &mut Value) {
@@ -1899,6 +1924,7 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
         }
         if action=="recovery-accept" {
             for value in [&mut before,&mut after] {
+                recovery_message_effects(value)?;
                 if let Some(rows)=value["mailboxes"].as_array_mut() {for row in rows {if row["domain_id"]==json!(b.domain) {row["domain_id"]=json!("<other-domain>");}}}
                 for (table,rows) in value.as_object_mut().ok_or("accept tables")? { accept_refs(rows,Some(table.as_str()),&tags,message,b.mailbox); }
             }
@@ -2076,4 +2102,41 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
     }
     owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;")).await?;
     result
+}
+
+#[test]
+fn recovery_accept_checks_reply_and_submission_fields_on_every_message() -> Result<(), BoxError> {
+    let row = json!({
+        "id": 42, "raw_ref": "recovered", "reply_parent_id": null,
+        "reply_parent_received_at": null, "submission_handed_off": null,
+    });
+    let mut snapshot = json!({"messages": [row]});
+    recovery_message_effects(&mut snapshot)?;
+    assert_eq!(
+        snapshot,
+        json!({"messages": [{"id":42,"raw_ref":"recovered"}]})
+    );
+
+    for (column, value) in [
+        ("reply_parent_id", json!(1)),
+        ("reply_parent_received_at", json!("2026-10-01T00:00:00Z")),
+        ("submission_handed_off", json!(false)),
+    ] {
+        let mut missing = json!({"messages":[row,row]});
+        assert_eq!(
+            missing["messages"][1]
+                .as_object_mut()
+                .ok_or("test message row")?
+                .remove(column),
+            Some(Value::Null)
+        );
+        let error = recovery_message_effects(&mut missing).unwrap_err();
+        assert!(error.to_string().contains(column));
+
+        let mut unexpected = json!({"messages":[row,row]});
+        unexpected["messages"][1][column] = value;
+        let error = recovery_message_effects(&mut unexpected).unwrap_err();
+        assert!(error.to_string().contains(column));
+    }
+    Ok(())
 }
