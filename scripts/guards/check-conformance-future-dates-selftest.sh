@@ -52,7 +52,7 @@ expect_fail() {
 
 echo "==> check-conformance-future-dates self-test"
 
-# 1. Safe far-future dates (>10y) + markdown/divergences exclusions pass.
+# 1. Safe far-future dates (>10y) + markdown exclusions pass.
 cat >"$TMP/conf/suite/safe.json" <<'JSON'
 {"iso":"2100-01-01T00:00:00Z","ical":"DTSTART:21000102T100000Z\r\nDUE;VALUE=DATE:21000103","rfc":"01 Jan 2100 00:00:00 +0000"}
 JSON
@@ -62,7 +62,9 @@ MD
 cat >"$TMP/conf/suite/divergences.json" <<'JSON'
 [{"sha256":"20310101","date":"2031-01-01"}]
 JSON
-expect_pass "safe 2100 dates + skipped md/divergences pass"
+expect_fail "all JSON fixtures use the same date rules" "suite/divergences.json"
+rm -f "$TMP/conf/suite/divergences.json"
+expect_pass "safe 2100 dates and markdown pass"
 
 # 2. Positive detection: ISO-8601, iCal basic/DATE, RFC 2822 within 10y horizon.
 cat >"$TMP/conf/suite/bad-iso.json" <<'JSON'

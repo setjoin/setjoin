@@ -68,7 +68,6 @@ scripts/guards/check-rls-denial.sh
 scripts/guards/check-schema-determinism.sh
 scripts/guards/check-server-release-build.sh
 scripts/guards/check-server-rust.sh
-scripts/guards/check-test-gate-wiring.sh
 scripts/guards/check-unified-deployment-contracts-selftest.sh
 scripts/guards/check-unified-deployment-contracts.sh
 scripts/guards/check-upgrade-contracts.sh

@@ -114,7 +114,6 @@ jobs:
           SERVER_RUST_STAGES: workspace
           SERVER_RUST_NEXTEST_SELECT: ${{ steps.select.outputs.select }}
           SERVER_RUST_NEXTEST_FILTER: ${{ steps.select.outputs.filter }}
-          LANE_COVERAGE: '0'
           LANE_JOBS: '4'
           GOFREE_AIRGAP_FIXTURE_ROOT: /dev/shm
         run: bash scripts/ci/lane-container.sh bash scripts/ci/server-rust-parallel-lane.sh

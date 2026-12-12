@@ -58,7 +58,7 @@ The default merge evidence is:
   `server/bins/auth/src/proptest_test.rs`);
 - host-runnable Rust workspace unit, integration, multi-connection `tokio::join!`
   reducer concurrency tests (`server/tests/conformance/tests/reducer_concurrency.rs`),
-  and recorded-oracle tests (`REQUIRE_DB=1`) plus client tests in their owning
+  and native protocol and state-transition tests (`REQUIRE_DB=1`) plus client tests in their owning
   lanes;
 - dependency and vulnerability checks according to the existing gate contract.
 
@@ -103,16 +103,15 @@ closed when source maps, `llvm-cov` segments/profiles, or file attribution are
 missing. Webmail maps V8 statement spans back through source maps; Rust maps
 merged `llvm-cov export --format=text` segment or LCOV line hits against changed
 production lines (excluding `#[cfg(test)]` blocks) and evaluates untracked
-`.rs` files in scope. Generated output (`server/crates/edge-contract/src/generated.rs`),
-explicit process-exec compatibility shims (`server/bins/setjoind/src/shim_exec.rs`,
-`server/bins/setjoind/src/bin/setjoin-*-shim.rs`), and test/mutant harnesses
+`.rs` files in scope. Generated output (`server/crates/edge-contract/src/generated.rs`)
+and test harnesses
 require narrow, documented mechanical exclusions (`config/rust-coverage-exclusions.json`,
 `docs/verification/changed-coverage-exclusions.json`) applied before the
 denominator is computed.
 
 LLVM source-based coverage (`-C instrument-coverage` / `llvm-cov`) measures
 executed lines and regions rather than full branch combinations in all builds.
-Critical Rust branches therefore require named behavioral and recorded-oracle
+Critical Rust branches therefore require named behavioral and denial
 cases even when changed-line coverage is high.
 
 PL/pgSQL coverage currently means reducer/requirement/error-path pgTAP evidence,
@@ -187,6 +186,13 @@ and self-tested structural guards rather than static JSON evidence ledgers
   `scripts/dev/e2e-browser-complete.sh`) fail on missing, skipped, failed, or
   flaky-after-retry tests and enforce changed-line coverage directly.
 
+The [Rust lane](../../.github/CI-RUNNERS.md#native-rust-evidence) derives the required
+selectors from the unfiltered archive build. Every planned binary ID and full test
+name must pass exactly once on its assigned shard with a matching profile. A job
+receipt binds the reports to the checkout and current run attempt. Verification
+rejects stale, missing, skipped, retried and duplicate results before coverage
+thresholds are evaluated.
+
 ## Time windows and normalisation
 
 - A test that depends on a wall-clock window (second, minute, TTL, rate-limit bucket) pins or
@@ -217,7 +223,7 @@ configuration with a durable rationale; they are not renewable exception rows.
    (`report-rust-changed-coverage.py`: calibrated `report` mode on manual/nightly
    runs, `enforce` mode on `merge_group`). Structural wiring and executable suite
    gates fail closed locally and in remote CI.
-2. **Retained suite outputs:** Vitest, Rust nextest/adequacy, pgTAP, and Playwright
+2. **Retained suite outputs:** Vitest, Rust nextest JUnit and per-shard LLVM coverage, pgTAP, and Playwright
    emit retained machine reports in CI. Changed-code self-tests cover
    rename/new-path attribution, source-map/file absence, exclusions, thresholds,
    and deleted-only diffs.

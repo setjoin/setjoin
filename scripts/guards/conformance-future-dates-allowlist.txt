@@ -5,66 +5,10 @@
 # Entries are sorted by path.
 # Remove entries when fixtures are deleted or switch to relative or far-future dates.
 # New, duplicate, unsorted, or stale entries fail check-conformance-future-dates.sh.
-calendar/goldens/free-busy-bad-end.json
-calendar/goldens/free-busy-bad-start.json
-calendar/goldens/free-busy-end-day.json
-calendar/goldens/free-busy-missing-end.json
-calendar/goldens/free-busy-missing-start.json
-calendar/goldens/free-busy-reversed.json
-calendar/goldens/public-slots-bad-date.json @ 2026-12-31
-calendar/goldens/public-slots-range.json
-calendar/goldens/public-slots-reversed.json
-calendar/goldens/worker-subscription-sync-tick.json
-compliance/goldens/start-date-from-row-effects.json
-compliance/goldens/start-date-from.json
-compliance/goldens/start-kql-ignores-filters-row-effects.json
-compliance/goldens/start-kql-ignores-filters.json
-compliance/goldens/start-kql-row-effects.json
-compliance/goldens/start-kql.json
-drain/goldens/drive-maint-no-retention.json
-drain/goldens/drive-maint-worm.json
-drain/goldens/mail-workers-webhook-delivery.json @ 2026-12-31
-identity-token/goldens/revoke-client-other-rows.json
-identity-token/goldens/revoke-client-own-rows.json
-identity-token/goldens/revoke-cross-tenant-rows.json
-identity-token/goldens/revoke-internal-other-rows.json
-identity-token/goldens/revoke-invalid-input-rows.json
-identity-token/goldens/revoke-repeat-rows.json
-identity-token/goldens/revoke-success-rows.json
-identity-token/goldens/revoke-unknown-rows.json
-identity-token/goldens/scim-cross-tenant-rows.json
-identity-token/goldens/scim-cross-tenant.json
-identity-token/goldens/scim-external-missing-rows.json
-identity-token/goldens/scim-external-missing.json
-identity-token/goldens/scim-external-rows.json
-identity-token/goldens/scim-external.json
-identity-token/goldens/scim-fault-rows.json
-identity-token/goldens/scim-fault.json
-identity-token/goldens/scim-invalid-input-rows.json
-identity-token/goldens/scim-invalid-input.json
-identity-token/goldens/scim-invalid-type-rows.json
-identity-token/goldens/scim-invalid-type.json
-identity-token/goldens/scim-missing-user-rows.json
-identity-token/goldens/scim-missing-user.json
-identity-token/goldens/scim-negative-user-rows.json
-identity-token/goldens/scim-negative-user.json
-identity-token/goldens/scim-precedence-rows.json
-identity-token/goldens/scim-precedence.json
-identity-token/goldens/scim-repeat-rows.json
-identity-token/goldens/scim-repeat.json
-identity-token/goldens/scim-success-rows.json
-identity-token/goldens/scim-success.json
-retention-audit/goldens/search-date-from.json
 server/bins/auth/tests/token_faults.rs
 server/bins/auth/tests/token_oracle.rs
 server/bins/auth/tests/token_oracle/stores.rs
 server/bins/mailctl/tests/cases-b.json
-server/bins/mailctl/tests/direct-goldens/smime-write-0.json
-server/bins/mailctl/tests/direct-goldens/smime-write-1.json
-server/bins/mailctl/tests/direct-goldens/smime-write-2.json
-server/bins/mailctl/tests/goldens/b-json-role-grant.json
-server/bins/mailctl/tests/goldens/b-quiet-role-grant.json
-server/bins/mailctl/tests/goldens/b-role-grant.json
 server/bins/setjoind/tests/blob_mark_and_sweep_gc.rs
 server/bins/setjoind/tests/calendar_oracle/mod.rs @ 2026-12-31
 server/bins/setjoind/tests/chat_compliance_oracle/mod.rs
