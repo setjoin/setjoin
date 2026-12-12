@@ -1,21 +1,24 @@
-//! Frozen Go at the HTTP seam, including committed rows and S3 I/O.
+//! Live WOPI sessions across HTTPS discovery, storage, and committed Drive revisions.
 use crate::common;
+use crate::common::BoxError;
+use crate::drive_checks::{self as checks, appended, patch, push, Window};
 use crate::fixture as office_fixture;
-use crate::office_go;
 use crate::office_provider;
 use crate::office_s3;
 use futures_util::FutureExt;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
+use setjoin_conformance::check;
 use setjoin_conformance::harness::Db;
 use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
+use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 macro_rules! case {
     ($name:ident,$route:literal,$case:literal) => {
         #[tokio::test]
         async fn $name() -> Result<(), common::BoxError> {
-            run($route, $case, None).await
+            run($route, $case).await
         }
     };
 }
@@ -71,15 +74,14 @@ case!(put_file_invalid_input, "put", "invalid");
 case!(put_file_repeat, "put", "repeat");
 case!(put_file_acl_mode, "put", "acl");
 
-async fn run(route: &str, case: &str, mutation: Option<&str>) -> Result<(), common::BoxError> {
+async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
     let _serial = office_fixture::SERIAL.lock().await;
-    let mutant = mutation.is_some();
     let Some(db) = Db::for_case("office-wopi") else {
         return Ok(());
     };
     let (c, seed) = office_fixture::seed(&db).await?;
     let fault = if case.starts_with("chunk-") {
-        let name = format!("gofree_office1_fault_{}", seed.account.user);
+        let name = format!("office_chunk_fault_{}", seed.account.user);
         let code = match case {
             "chunk-quota" => "BZ148",
             "chunk-forbidden" => "BZ140",
@@ -87,97 +89,524 @@ async fn run(route: &str, case: &str, mutation: Option<&str>) -> Result<(), comm
             "chunk-invalid" => "BZ141",
             _ => "BZ149",
         };
-        c.batch_execute(&format!("CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Office1 planted reducer fault' USING ERRCODE='{code}'; END $$; CREATE TRIGGER {name} BEFORE INSERT OR UPDATE ON drive_upload_claims FOR EACH ROW WHEN (NEW.user_id={}) EXECUTE FUNCTION {name}();",seed.account.user)).await?;
+        c.batch_execute(&format!(
+            "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Office1 planted reducer fault' USING ERRCODE='{code}'; END $$; CREATE TRIGGER {name} BEFORE INSERT OR UPDATE ON drive_upload_claims FOR EACH ROW WHEN (NEW.user_id={}) EXECUTE FUNCTION {name}();",
+            seed.account.user
+        ))
+        .await?;
         Some(name)
     } else {
         None
     };
     let mut victim = None;
-    let mut owned_schema = None;
-    let result=std::panic::AssertUnwindSafe(async{
- let mut target=seed.node.to_string();
- if case=="foreign"{
- let a=setjoin_conformance::fixture::account(&c,"office1-victim").await?;
- let space:i64=c.query_one("SELECT drive_space_create($1,'Office victim','regular')",&[&a.user]).await?.get(0);
- let node:i64=c.query_one("SELECT drive_node_create($1,$2,NULL,'file','victim.docx')",&[&a.user,&space]).await?.get(0);
- let chunk="84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882";
- c.query_one("SELECT drive_chunk_register($1,$2,$3,10)",&[&a.user,&space,&chunk]).await?;
- let manifest=json!([{"sha256":chunk,"size":10}]).to_string();let raw:String=c.query_one("SELECT drive_file_put_version($1,$2,repeat('a',64),10,'application/octet-stream',NULL,$3::text::jsonb,'victim','test')::text",&[&a.user,&node,&manifest]).await?.get(0);let version:Value=serde_json::from_str(&raw)?;let version=version["versionId"].as_i64().ok_or("victim version")?;
- let hash=setjoin_office::token_hash(&format!("office1-victim-token-{}",a.user));c.query_one("SELECT office_launch_begin($1,$2,$3,'office1','victim-device','victim-cohort',$4,3600)",&[&a.user,&node,&version,&hash]).await?;
- target=node.to_string();victim=Some((a,space));
- }else if case=="invalid"&&route!="lock"{target="invalid".into();}
- if case=="proof-missing"{c.batch_execute("UPDATE office_provider_policies SET config=config||'{\"proofMode\":\"required\"}'::jsonb WHERE provider_id='office1'").await?;}
- if case=="feature-off"{c.batch_execute("UPDATE feature_toggles SET enabled=false WHERE key='feature.office_editing'").await?;}
- let provider=if case.starts_with("proof-")&&case!="proof-missing"{Some(office_provider::start_with_document(include_bytes!("../../../tests/conformance/office/provider/discovery-rotation.xml")).await?)}else{None};
- if let Some(provider)=&provider{let config=json!({"proofMode":"required","proofDiscoveryUrl":format!("{}/hosting/discovery",provider.origin),"wopiPublicBaseUrl":if case=="proof-unicode"{"https://mail.test/ᾀß"}else{"https://mail.test"}}).to_string();c.execute("UPDATE office_provider_policies SET config=config||$1::text::jsonb WHERE provider_id='office1'",&[&config]).await?;}
- if case=="acl"{c.execute("UPDATE drive_spaces SET acl_mode='acl' WHERE id=$1",&[&seed.space]).await?;}
- let io=Arc::new(Mutex::new(Vec::<Value>::new()));let observed=io.clone();let tampered=case=="tampered";
- let s3=common::fake_upstream(move|r|{let observed=observed.clone();async move{
- if r.uri().query()==Some("location="){return Response::new(common::full("<LocationConstraint>us-east-1</LocationConstraint>"));}
- let method=r.method().clone();let copy=r.headers().contains_key("x-amz-copy-source");let object=r.uri().path().starts_with("/mailblobs/drive/")||r.uri().path().starts_with("/mailblobs/tmp/upload/");
- let copy_source=r.headers().get("x-amz-copy-source").and_then(|v|v.to_str().ok()).unwrap_or("").to_owned();
- let content_type=r.headers().get("content-type").and_then(|v|v.to_str().ok()).unwrap_or("").to_owned();
- let uri=r.uri().path().to_owned();let(parts,body)=r.into_parts();let bytes=http_body_util::BodyExt::collect(body).await.unwrap().to_bytes();let request=Request::from_parts(parts,());
- if object{
- let signed=office_s3::observe(&request,&bytes).expect("independently valid S3 signature and body");
- observed.lock().unwrap().push(json!({"method":method.as_str(),"key":normalize_key(&uri),"copy_source":normalize_key(&copy_source),"content_type":content_type,"body":signed["body"],"signature_valid":true}));
- }
- if method==hyper::Method::PUT{return Response::builder().header("etag","\"office1\"").body(common::full(if copy{"<CopyObjectResult><LastModified>2026-10-31T00:00:00.000Z</LastModified><ETag>\"office1\"</ETag></CopyObjectResult>"}else{""})).unwrap();}
- if method==hyper::Method::DELETE{return Response::builder().status(204).body(common::full("")).unwrap();}
- Response::builder().header("content-length","10").header("content-type","application/octet-stream").header("last-modified","Sat, 31 Oct 2026 00:00:00 GMT").header("etag","\"office1\"").body(common::full(if method==hyper::Method::HEAD{""}else if tampered{"xxxxxxxxxx"}else{"0123456789"})).unwrap()
- }}).await;
- let oracle=office_go::start(&db,s3).await?;let recording=oracle.is_some();io.lock().unwrap().clear();
- let command_dsn=if mutation==Some("tenant"){let(dsn,schema)=office_fixture::mutant_dsn(&c,&db,"tenant").await?;owned_schema=Some(schema);dsn}else{db.app.as_deref().unwrap_or(&db.dsn).to_owned()};
- let adapter=setjoin_http_adapters::office::OfficeRoute::new(setjoin_pg::AppPool::from_dsn(&command_dsn,4).map_err(|e|e.0)?,Some(Arc::new(setjoin_worker_adapters::recovery_worker::S3Store::new(&format!("http://{s3}"),"mailblobs","test-access","test-secret")?)));
- let adapter=if let Some(provider)=&provider{adapter.with_proof(setjoin_http_adapters::office_provider::ProofVerifier::with_address(office_provider::address(provider)?))}else{adapter};
- let table=if recording{RouteTable::default()}else if mutation==Some("status"){RouteTable::default().with(ChangedStatus(adapter))}else{RouteTable::default().with(adapter)};
-
- let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},table)?;
- let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let task=tokio::spawn(gateway.serve(listener));
- let(mut method,pattern)=match route{"get"=>("GET","/office/wopi/files/{id}/contents"),"lock"=>("POST","/office/wopi/files/{id}"),"put"=>("POST","/office/wopi/files/{id}/contents"),_=>("GET","/office/wopi/files/{id}")};
- if case=="head"{method="HEAD";}
- let external=if case=="escaped-id-slash"{format!("/api/office/wopi/files/{target}%2Fcontents?access_token={}",seed.token)}else if case=="escaped-path"{format!("/api/%6fffice/wopi/files/%3{}{}?access_token={}",&target[..1],&target[1..],seed.token)}else if case=="query-fields"{format!("/api{}?foo=1&access_token=%6f{}&extra=2",pattern.replace("{id}",&target),&seed.token[1..])}else{format!("/api{}?access_token={}",pattern.replace("{id}",&target),seed.token)};
- let before=office_fixture::snapshot(&c,&seed).await?;let mut notifications=db.listen("drive").await?;
- let mut step_rows=Vec::new();let mut responses=Vec::new();let count=if case=="lock-operations"{4}else if matches!(case,"repeat"|"proof-cache"|"unicode-header"){2}else{1};
- for index in 0..count{
- if case=="proof-cache"&&index==1{*provider.as_ref().unwrap().document.lock().unwrap()=b"<invalid/>".to_vec();}
- let lock_value=if matches!(case,"unicode-header"|"lock-operations")&&index==0{"Office1-锁🔒"}else if case=="lock-operations"{"Office1-新锁🔑"}else if route=="lock"&&case=="invalid"{""}else{"office1-lock"};
- let override_value=if case=="lock-operations"{["LOCK","UNLOCK_AND_RELOCK","REFRESH_LOCK","UNLOCK"][index]}else{"LOCK"};
- let mut request=Request::builder().method(method).uri(&external).header("host","mail.test").header("x-request-id",if case=="request-id"{"office1-other-request"}else{"office1-oracle"}).header("x-wopi-override",override_value).header("x-wopi-lock",lock_value).header("x-setjoin-operation-key","office1-save");
- if case=="lock-operations"&&index==1{request=request.header("x-wopi-oldlock","Office1-锁🔒");}
- if provider.is_some(){let(timestamp,proof)=signed_proof(&seed.token,external.strip_prefix("/api").unwrap(),case)?;request=request.header("x-wopi-timestamp",timestamp).header(if matches!(case,"proof-old-header"|"proof-double-old"){"x-wopi-proofold"}else{"x-wopi-proof"},proof);}
- let response=common::send(address,request.body(common::full(if route=="put"{"Office1 save"}else{""}))?).await;
- let status=response.status().as_u16();let headers=response.headers().clone();let bytes=common::body_bytes(response).await;
- let expected=if case=="escaped-id-slash"{400}else if case=="unicode-header"&&index==1{409}else if case=="chunk-quota"{507}else if case=="chunk-forbidden"{403}else if case=="chunk-missing"{404}else if case=="chunk-invalid"{422}else if case=="chunk-conflict"{409}else if case=="tampered"{502}else if matches!(case,"foreign"|"proof-missing"|"proof-double-old"|"proof-stale"|"proof-future"|"proof-corrupt"|"feature-off"){404}else if case=="invalid"{400}else{200};if !mutant&&status!=expected{task.abort();return Err(format!("{route}/{case}: expected {expected}, got {status} {bytes:?}").into());}
- let mut body=if headers.get("content-type").is_some_and(|v|v.to_str().unwrap_or("").contains("json")){serde_json::from_slice::<Value>(&bytes)?}else{String::from_utf8(bytes.to_vec())?.into()};
- if status==200&&route=="info"&&!mutant{if body["OwnerId"]!=seed.space.to_string()||body["UserId"]!=seed.account.user.to_string()||body["Version"]!=seed.version.to_string(){task.abort();return Err("wrong CheckFileInfo ownership/version".into());}body["OwnerId"]="<space>".into();body["UserId"]="<actor>".into();body["Version"]="<base-version>".into();}
- if status==200&&route=="put"{if body.get("headVersionId").is_some()&&body["versionId"]!=body["headVersionId"]{task.abort();return Err("save head differs from saved version".into());}for k in ["versionId","headVersionId"]{if body.get(k).is_none(){continue;}if !body[k].is_i64(){return Err("invalid saved version".into());}body[k]="<saved-version>".into();}}
- if let Some(instance)=body.get_mut("instance"){if instance.as_str().is_some_and(|v|!v.is_empty()){*instance=pattern.replace("{id}",if target=="invalid"{"invalid"}else{"{id}"}).into();}}
- let mut normalized=office_fixture::headers(&headers)?;if let Some(version)=normalized.get_mut("x-wopi-itemversion"){let raw=version.as_str().ok_or("version header")?;let current:i64=c.query_one("SELECT base_version_id FROM office_editor_sessions WHERE space_id=$1",&[&seed.space]).await?.get(0);if raw!=current.to_string(){return Err("wrong WOPI version header".into());}*version=if route=="get"{"<base-version>"}else{"<saved-version>"}.into();}
- responses.push(json!({"status":status,"headers":normalized,"body":body}));
- if case=="lock-operations"{step_rows.push(office_fixture::snapshot(&c,&seed).await?);}
- }
- let after=office_fixture::snapshot(&c,&seed).await?;task.abort();let notify:Vec<Value>=notifications.drain(&c).await?.iter().map(|raw|{let mut v:Value=serde_json::from_str(raw).unwrap();if v["spaceId"]==seed.space{v["spaceId"]="<space>".into();}v}).collect();
- let effects=office_fixture::effects(&before,&after);let audit:Vec<_>=after["drive_audit"].as_array().unwrap().iter().filter(|r|!before["drive_audit"].as_array().unwrap().contains(r)).cloned().collect();
- let mut observation=json!({"request":{"method":method,"path":pattern,"external_path":format!("/api{pattern}"),"query":"access_token=<launch-token>","headers":{"x-wopi-override":"LOCK","x-wopi-lock":if route=="lock"&&case=="invalid"{""}else{"office1-lock"},"x-setjoin-operation-key":"office1-save"},"body":if route=="put"{"Office1 save"}else{""}},"response":responses[0],"responses":responses,"effects":effects,"audit":audit,"notify":notify,"storage":*io.lock().unwrap()});
- if case=="escaped-id-slash"{observation["request"]["external_path"]="/api/office/wopi/files/{id}%2Fcontents".into();}
- if matches!(case,"unicode-header"|"lock-operations"){observation["request"]["headers"]["x-wopi-lock"]="Office1-锁🔒".into();observation["lock_requests"]=if case=="unicode-header"{json!([{"override":"LOCK","value":"Office1-锁🔒"},{"override":"LOCK","value":"office1-lock"}])}else{json!([{"override":"LOCK","value":"Office1-锁🔒"},{"override":"UNLOCK_AND_RELOCK","value":"Office1-新锁🔑","old":"Office1-锁🔒"},{"override":"REFRESH_LOCK","value":"Office1-新锁🔑"},{"override":"UNLOCK","value":"Office1-新锁🔑"}])};}if case=="lock-operations"{observation["step_rows"]=step_rows.into();}
- if case.starts_with("proof-")&&!matches!(case,"proof-valid"|"proof-missing"){observation["provider"]=serde_json::to_value(&*provider.as_ref().unwrap().requests.lock().unwrap())?;}
- office_fixture::compare_or_record(&format!("wopi-{route}-{case}-wire-v{}",if route=="put"{3}else{2}),&format!("{method} {pattern}"),case,&observation,recording,route=="lock"||route=="put")?;
- Ok::<_,common::BoxError>(())
- }).catch_unwind().await.unwrap_or_else(|_|Err("HTTP peer aborted before a complete response".into()));
+    let exercise = async {
+        let mut target = seed.node.to_string();
+        if case == "foreign" {
+            let a = setjoin_conformance::fixture::account(&c, "office1-victim").await?;
+            let space: i64 = c
+                .query_one(
+                    "SELECT drive_space_create($1,'Office victim','regular')",
+                    &[&a.user],
+                )
+                .await?
+                .get(0);
+            let node: i64 = c
+                .query_one(
+                    "SELECT drive_node_create($1,$2,NULL,'file','victim.docx')",
+                    &[&a.user, &space],
+                )
+                .await?
+                .get(0);
+            let chunk = "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882";
+            c.query_one(
+                "SELECT drive_chunk_register($1,$2,$3,10)",
+                &[&a.user, &space, &chunk],
+            )
+            .await?;
+            let manifest = json!([{"sha256":chunk,"size":10}]).to_string();
+            let raw: String = c
+                .query_one(
+                    "SELECT drive_file_put_version($1,$2,repeat('a',64),10,'application/octet-stream',NULL,$3::text::jsonb,'victim','test')::text",
+                    &[&a.user, &node, &manifest],
+                )
+                .await?
+                .get(0);
+            let version: Value = serde_json::from_str(&raw)?;
+            let version = version["versionId"].as_i64().ok_or("victim version")?;
+            let hash = setjoin_office::token_hash(&format!("office1-victim-token-{}", a.user));
+            c.query_one(
+                "SELECT office_launch_begin($1,$2,$3,'office1','victim-device','victim-cohort',$4,3600)",
+                &[&a.user, &node, &version, &hash],
+            )
+            .await?;
+            target = node.to_string();
+            victim = Some((a, space));
+        } else if case == "invalid" && route != "lock" {
+            target = "invalid".into();
+        }
+        if case == "proof-missing" {
+            c.batch_execute(
+                "UPDATE office_provider_policies SET config=config||'{\"proofMode\":\"required\"}'::jsonb WHERE provider_id='office1'",
+            )
+            .await?;
+        }
+        if case == "feature-off" {
+            c.batch_execute(
+                "UPDATE feature_toggles SET enabled=false WHERE key='feature.office_editing'",
+            )
+            .await?;
+        }
+        let provider = if case.starts_with("proof-") && case != "proof-missing" {
+            Some(
+                office_provider::start_with_document(include_bytes!(
+                    "../../../tests/conformance/office/provider/discovery-rotation.xml"
+                ))
+                .await?,
+            )
+        } else {
+            None
+        };
+        if let Some(provider) = &provider {
+            let config = json!({"proofMode":"required","proofDiscoveryUrl":format!("{}/hosting/discovery",provider.origin),"wopiPublicBaseUrl":if case=="proof-unicode"{"https://mail.test/ᾀß"}else{"https://mail.test"}})
+                .to_string();
+            c.execute(
+                "UPDATE office_provider_policies SET config=config||$1::text::jsonb WHERE provider_id='office1'",
+                &[&config],
+            )
+            .await?;
+        }
+        if case == "acl" {
+            c.execute(
+                "UPDATE drive_spaces SET acl_mode='acl' WHERE id=$1",
+                &[&seed.space],
+            )
+            .await?;
+        }
+        let io = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let observed = io.clone();
+        let tampered = case == "tampered";
+        let s3 = common::fake_upstream(move |r| {
+            let observed = observed.clone();
+            async move {
+                if r.uri().query() == Some("location=") {
+                    return Response::new(common::full("<LocationConstraint>us-east-1</LocationConstraint>"));
+                }
+                let method = r.method().clone();
+                let copy = r.headers().contains_key("x-amz-copy-source");
+                let copy_source = r.headers().get("x-amz-copy-source").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+                let content_type = r.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+                let uri = r.uri().path().to_owned();
+                let (parts, body) = r.into_parts();
+                let bytes = http_body_util::BodyExt::collect(body).await.unwrap().to_bytes();
+                let request = Request::from_parts(parts, ());
+                {
+                    let signed = office_s3::observe(&request, &bytes).expect("independently valid S3 signature and body");
+                    observed
+                        .lock()
+                        .unwrap()
+                        .push(json!({"method":method.as_str(),"key":uri,"copy_source":copy_source,"content_type":content_type,"body":signed["body"],"signature_valid":true}));
+                }
+                if method == hyper::Method::PUT {
+                    return Response::builder()
+                        .header("etag", "\"office1\"")
+                        .body(common::full(if copy {
+                            "<CopyObjectResult><LastModified>2026-10-31T00:00:00.000Z</LastModified><ETag>\"office1\"</ETag></CopyObjectResult>"
+                        } else {
+                            ""
+                        }))
+                        .unwrap();
+                }
+                if method == hyper::Method::DELETE {
+                    return Response::builder().status(204).body(common::full("")).unwrap();
+                }
+                Response::builder()
+                    .header("content-length", "10")
+                    .header("content-type", "application/octet-stream")
+                    .header("last-modified", "Sat, 31 Oct 2026 00:00:00 GMT")
+                    .header("etag", "\"office1\"")
+                    .body(common::full(if method == hyper::Method::HEAD {
+                        ""
+                    } else if tampered {
+                        "xxxxxxxxxx"
+                    } else {
+                        "0123456789"
+                    }))
+                    .unwrap()
+            }
+        })
+        .await;
+        let command_dsn = db.app.as_deref().ok_or("Office app pool required")?;
+        let adapter = setjoin_http_adapters::office::OfficeRoute::new(
+            common::patient_exec(command_dsn, 4)?,
+            Some(Arc::new(
+                setjoin_worker_adapters::recovery_worker::S3Store::new(
+                    &format!("http://{s3}"),
+                    "mailblobs",
+                    "test-access",
+                    "test-secret",
+                )?,
+            )),
+        );
+        let adapter = if let Some(provider) = &provider {
+            adapter.with_proof(
+                setjoin_http_adapters::office_provider::ProofVerifier::with_address(
+                    office_provider::address(provider)?,
+                ),
+            )
+        } else {
+            adapter
+        };
+        let table = RouteTable::default().with(adapter);
+        let gateway = Gateway::new(
+            Config {
+                trusted_proxies: TrustedProxies::parse("")?,
+                upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
+                edge_limit: None,
+            },
+            table,
+        )?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let task = tokio::spawn(gateway.serve(listener));
+        let (mut method, pattern) = match route {
+            "get" => ("GET", "/office/wopi/files/{id}/contents"),
+            "lock" => ("POST", "/office/wopi/files/{id}"),
+            "put" => ("POST", "/office/wopi/files/{id}/contents"),
+            _ => ("GET", "/office/wopi/files/{id}"),
+        };
+        if case == "head" {
+            method = "HEAD";
+        }
+        let external = if case == "escaped-id-slash" {
+            format!(
+                "/api/office/wopi/files/{target}%2Fcontents?access_token={}",
+                seed.token
+            )
+        } else if case == "escaped-path" {
+            format!(
+                "/api/%6fffice/wopi/files/%3{}{}?access_token={}",
+                &target[..1],
+                &target[1..],
+                seed.token
+            )
+        } else if case == "query-fields" {
+            format!(
+                "/api{}?foo=1&access_token=%6f{}&extra=2",
+                pattern.replace("{id}", &target),
+                &seed.token[1..]
+            )
+        } else {
+            format!(
+                "/api{}?access_token={}",
+                pattern.replace("{id}", &target),
+                seed.token
+            )
+        };
+        let mut before = office_fixture::snapshot(&c, &seed).await?;
+        let untouched = if let Some((a, space)) = &victim {
+            Some(office_fixture::scoped(&c, a.user, *space).await?)
+        } else {
+            None
+        };
+        let mut provider_notices = db.listen("office_provider_changed").await?;
+        let mut notifications = db.listen("drive").await?;
+        let mut temps = std::collections::BTreeSet::new();
+        let request_id = if case == "request-id" {
+            "office1-other-request"
+        } else {
+            "office1-wopi"
+        };
+        let path = pattern.replace("{id}", &target);
+        let count = if case == "lock-operations" {
+            4
+        } else if matches!(case, "repeat" | "proof-cache" | "unicode-header") {
+            2
+        } else {
+            1
+        };
+        for index in 0..count {
+            if case == "proof-cache" && index == 1 {
+                *provider.as_ref().unwrap().document.lock().unwrap() = b"<invalid/>".to_vec();
+            }
+            let lock_value = if matches!(case, "unicode-header" | "lock-operations") && index == 0 {
+                "Office1-锁🔒"
+            } else if case == "lock-operations" {
+                "Office1-新锁🔑"
+            } else if route == "lock" && case == "invalid" {
+                ""
+            } else {
+                "office1-lock"
+            };
+            let override_value = if case == "lock-operations" {
+                ["LOCK", "UNLOCK_AND_RELOCK", "REFRESH_LOCK", "UNLOCK"][index]
+            } else {
+                "LOCK"
+            };
+            let mut request = Request::builder()
+                .method(method)
+                .uri(&external)
+                .header("host", "mail.test")
+                .header("x-request-id", request_id)
+                .header("x-wopi-override", override_value)
+                .header("x-wopi-lock", lock_value)
+                .header("x-setjoin-operation-key", "office1-save");
+            if case == "lock-operations" && index == 1 {
+                request = request.header("x-wopi-oldlock", "Office1-锁🔒");
+            }
+            if provider.is_some() {
+                let (timestamp, proof) =
+                    signed_proof(&seed.token, external.strip_prefix("/api").unwrap(), case)?;
+                request = request.header("x-wopi-timestamp", timestamp).header(
+                    if matches!(case, "proof-old-header" | "proof-double-old") {
+                        "x-wopi-proofold"
+                    } else {
+                        "x-wopi-proof"
+                    },
+                    proof,
+                );
+            }
+            let start = checks::clock(&c).await?;
+            let response = common::send(
+                address,
+                request.body(common::full(if route == "put" {
+                    "Office1 save"
+                } else {
+                    ""
+                }))?,
+            )
+            .await;
+            let window = Window {
+                start,
+                end: checks::clock(&c).await?,
+            };
+            let after = office_fixture::snapshot(&c, &seed).await?;
+            let mut wanted = before.clone();
+            let mut notice = json!([]);
+            let mut storage = vec![];
+            let mut language = false;
+            let mut problem = match case {
+                "feature-off" => Some((404, check::problem(404, "", "not found"))),
+                "invalid" if route == "lock" => {
+                    Some((400, check::problem(400, "", "X-WOPI-Lock is required")))
+                }
+                "invalid" | "escaped-id-slash" => {
+                    Some((400, check::problem(400, "", "invalid WOPI file id")))
+                }
+                "foreign" => {
+                    let mut p = check::problem(404, &path, "notFound");
+                    p["code"] = json!("BZ321");
+                    p["type"] = json!("https://setjoin.com/problems/office/not-found");
+                    language = true;
+                    Some((404, p))
+                }
+                "proof-missing" | "proof-double-old" | "proof-stale" | "proof-future"
+                | "proof-corrupt" => Some((404, check::problem(404, "", "file not found"))),
+                _ => None,
+            };
+            let observed = std::mem::take(&mut *io.lock().unwrap());
+            if problem.is_none() && route == "put" {
+                let sha = digest(b"Office1 save");
+                let key = observed
+                    .first()
+                    .and_then(|event| event["key"].as_str())
+                    .ok_or("missing staged upload")?;
+                let suffix = key
+                    .strip_prefix("/mailblobs/tmp/upload/")
+                    .ok_or("unexpected staging path")?;
+                assert!(
+                    suffix.len() == 32
+                        && suffix
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                );
+                assert!(temps.insert(key.to_string()), "stage keys must be unique");
+                let empty = json!({"sha256":digest(b""),"length":0});
+                storage.push(io_event(
+                    "PUT",
+                    key,
+                    "",
+                    "application/octet-stream",
+                    json!({"sha256":sha,"length":12}),
+                ));
+                storage.push(io_event(
+                    "PUT",
+                    &format!("/mailblobs/drive/g/{sha}"),
+                    key.trim_start_matches('/'),
+                    "",
+                    empty,
+                ));
+                storage.push(io_event("DELETE", key, "", "", json!("")));
+                if case.starts_with("chunk-") {
+                    let (status, detail) = match case {
+                        "chunk-quota" => (507, "overQuota"),
+                        "chunk-forbidden" => (403, "forbidden"),
+                        "chunk-missing" => (404, "notFound"),
+                        "chunk-invalid" => (422, "unprocessable"),
+                        "chunk-conflict" => (409, "conflict"),
+                        _ => return Err("unknown chunk failure".into()),
+                    };
+                    language = true;
+                    problem = Some((status, check::problem(status, &path, detail)));
+                }
+            }
+            if let Some((status, expected)) = problem {
+                let extra = if language {
+                    vec![("content-language", "en")]
+                } else {
+                    vec![]
+                };
+                checks::json_reply(response, request_id, status, &extra, &expected).await?;
+            } else {
+                match route {
+                    "info" => {
+                        let body = json!({"BaseFileName":"proposal.docx","OwnerId":seed.space.to_string(),"Size":10,"UserId":seed.account.user.to_string(),"UserFriendlyName":"Setjoin user","Version":seed.version.to_string(),"SupportsLocks":true,"SupportsUpdate":true,"UserCanWrite":true,"ReadOnly":false});
+                        checks::json_reply(response, request_id, 200, &[], &body).await?;
+                    }
+                    "get" => {
+                        storage.push(io_event(
+                            "GET",
+                            &format!("/mailblobs/drive/g/{}", digest(b"0123456789")),
+                            "",
+                            "",
+                            json!(""),
+                        ));
+                        let status = response.status().as_u16();
+                        let h = response.headers().clone();
+                        let bytes = common::body_bytes(response).await;
+                        if case == "tampered" {
+                            check::reply(
+                                status,
+                                &h,
+                                &bytes,
+                                502,
+                                Some("text/plain; charset=utf-8"),
+                            )?;
+                            assert_eq!(bytes.as_ref(), b"bad gateway\n");
+                            httpdate::parse_http_date(h["date"].to_str()?)?;
+                            assert_eq!(h.len(), 3, "gateway error headers");
+                        } else {
+                            assert_eq!(status, 200);
+                            check::header(&h, "content-length", Some("10"))?;
+                            check::header(&h, "content-type", Some("application/octet-stream"))?;
+                            check::api_headers(
+                                &h,
+                                request_id,
+                                &[("x-wopi-itemversion", &seed.version.to_string())],
+                            )?;
+                            if case == "head" {
+                                assert!(bytes.is_empty());
+                            } else {
+                                assert_eq!(bytes.as_ref(), b"0123456789");
+                            }
+                        }
+                    }
+                    "lock" => {
+                        let conflict = case == "unicode-header" && index == 1;
+                        let status = response.status().as_u16();
+                        let h = response.headers().clone();
+                        let bytes = common::body_bytes(response).await;
+                        check::reply(status, &h, &bytes, if conflict { 409 } else { 200 }, None)?;
+                        assert!(bytes.is_empty());
+                        if conflict {
+                            check::api_headers(
+                                &h,
+                                request_id,
+                                &[
+                                    ("x-wopi-lock", "Office1-锁🔒"),
+                                    (
+                                        "x-wopi-lockfailurereason",
+                                        "The file is locked by another editor session",
+                                    ),
+                                ],
+                            )?;
+                        } else {
+                            check::api_headers(&h, request_id, &[])?;
+                            lock(&mut wanted, &after, window, override_value, lock_value)?;
+                        }
+                    }
+                    "put" => {
+                        let (version, body) = if index == 0 {
+                            let (version, event) = save(&mut wanted, &after, window, &seed)?;
+                            notice = json!([event]);
+                            (
+                                version,
+                                json!({"versionId":version,"conflict":false,"branchId":null,"headVersionId":version,"wormPending":false,"replayed":false,"responseClass":"accepted"}),
+                            )
+                        } else {
+                            // Staging precedes idempotency lookup. A retry refreshes its claim,
+                            // but the receipt must point at the single committed version.
+                            let claim = appended(&before, &after, "claims")?;
+                            let time = window.time(claim, "claimed_at")?;
+                            push(
+                                &mut wanted,
+                                "claims",
+                                json!({"scope_key":"g","sha256":digest(b"Office1 save"),"user_id":seed.account.user,"claimed_at":time}),
+                            )?;
+                            let version = before["receipts"][0]["result_version_id"]
+                                .as_i64()
+                                .ok_or("saved version")?;
+                            (
+                                version,
+                                json!({"versionId":version,"branchId":null,"conflict":false,"replayed":true}),
+                            )
+                        };
+                        checks::json_reply(
+                            response,
+                            request_id,
+                            200,
+                            &[("x-wopi-itemversion", &version.to_string())],
+                            &body,
+                        )
+                        .await?;
+                    }
+                    _ => return Err("unknown WOPI request".into()),
+                }
+            }
+            check::same("S3 operations", &json!(storage), &json!(observed))?;
+            if let Some(peer) = &provider {
+                let expected = if matches!(case, "proof-stale" | "proof-future") {
+                    json!([])
+                } else {
+                    json!([{"method":"GET","path":"/hosting/discovery","accept":""}])
+                };
+                check::same(
+                    "proof discovery",
+                    &expected,
+                    &json!(*peer.requests.lock().unwrap()),
+                )?;
+            }
+            check::same("WOPI state", &wanted, &after)?;
+            if let (Some((a, space)), Some(untouched)) = (&victim, &untouched) {
+                check::same(
+                    "other Office workspace",
+                    untouched,
+                    &office_fixture::scoped(&c, a.user, *space).await?,
+                )?;
+            }
+            check::same(
+                "WOPI change notifications",
+                &notice,
+                &checks::notices(&notifications.drain(&c).await?)?,
+            )?;
+            assert!(provider_notices.drain(&c).await?.is_empty());
+            before = after;
+        }
+        task.abort();
+        let _ = task.await;
+        Ok::<_, BoxError>(())
+    };
+    let result = std::panic::AssertUnwindSafe(exercise).catch_unwind().await;
     if let Some(name) = fault {
         c.batch_execute(&format!("DROP FUNCTION {name}() CASCADE"))
-            .await?;
-    }
-    if let Some(schema) = owned_schema {
-        c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
             .await?;
     }
     if let Some((a, space)) = victim {
         c.execute("DELETE FROM drive_nodes WHERE space_id=$1", &[&space])
             .await?;
-        c.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM drive_audit_log WHERE space_id={space}; COMMIT;")).await?;
+        c.batch_execute(&format!(
+            "BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM drive_audit_log WHERE space_id={space}; COMMIT;"
+        ))
+        .await?;
         c.execute("DELETE FROM drive_spaces WHERE id=$1", &[&space])
             .await?;
         common::remove_blob_account(&c, &a).await?;
@@ -189,34 +618,140 @@ async fn run(route: &str, case: &str, mutation: Option<&str>) -> Result<(), comm
         .await?;
     }
     office_fixture::cleanup(&c, &seed).await?;
-    result
+    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
-fn normalize_key(raw: &str) -> String {
-    let raw = raw.trim_start_matches('/');
-    if let Some((prefix, temp)) = raw.split_once("tmp/upload/") {
-        if temp.len() == 32 && temp.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return format!("{prefix}tmp/upload/<temporary>");
-        }
-    }
-    raw.into()
+
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
 }
-struct ChangedStatus(setjoin_http_adapters::office::OfficeRoute);
-impl setjoin_http_adapters::Intercept for ChangedStatus {
-    fn matches(&self, r: &Request<setjoin_http_adapters::Body>) -> bool {
-        self.0.matches(r)
+fn io_event(method: &str, key: &str, copy: &str, mime: &str, body: Value) -> Value {
+    json!({"method":method,"key":key,"copy_source":copy,"content_type":mime,"body":body,"signature_valid":true})
+}
+
+fn lock(
+    wanted: &mut Value,
+    after: &Value,
+    window: Window,
+    operation: &str,
+    value: &str,
+) -> Result<(), BoxError> {
+    if operation == "UNLOCK" {
+        wanted["locks"] = json!([]);
+        return Ok(());
     }
-    fn handle(
-        &self,
-        r: Request<setjoin_http_adapters::Body>,
-        c: setjoin_http_adapters::RequestContext,
-    ) -> setjoin_http_adapters::BoxFuture<Response<setjoin_http_adapters::Body>> {
-        let future = self.0.handle(r, c);
-        Box::pin(async move {
-            let mut response = future.await;
-            *response.status_mut() = hyper::StatusCode::CREATED;
-            response
-        })
+    let new = &after["locks"][0];
+    let time = window.time(new, "updated_at")?;
+    let expires = window.expires(new, "expires_at", &time, 1800)?;
+    let session = &mut wanted["sessions"][0];
+    if operation == "UNLOCK_AND_RELOCK" {
+        let epoch = session["lock_epoch"].as_i64().ok_or("session lock epoch")?;
+        session["lock_epoch"] = json!(epoch + 1);
+        session["updated_at"] = time.clone();
     }
+    wanted["locks"] = json!([{"session_id":session["id"],"space_id":session["space_id"],"file_node_id":session["file_node_id"],"opaque_lock_hash":digest(value.as_bytes()),"opaque_lock_value":value,"fence_generation":session["fence_generation"],"lock_epoch":session["lock_epoch"],"expires_at":expires,"updated_at":time}]);
+    Ok(())
+}
+
+fn save(
+    wanted: &mut Value,
+    after: &Value,
+    window: Window,
+    seed: &office_fixture::Seed,
+) -> Result<(i64, Value), BoxError> {
+    let sha = digest(b"Office1 save");
+    let size = 12;
+    let node = seed.node;
+    let space = seed.space;
+    let user = seed.account.user;
+    let new = appended(wanted, after, "versions")?;
+    let version = new["id"].as_i64().ok_or("missing saved version")?;
+    let time = window.time(new, "created_at")?;
+    let receipt = appended(wanted, after, "receipts")?;
+    let session = wanted["sessions"][0]["id"].clone();
+    patch(
+        &mut wanted["sessions"][0],
+        json!({"base_version_id":version,"updated_at":time}),
+    )?;
+    push(
+        wanted,
+        "receipts",
+        json!({"id":receipt["id"],"session_id":session,"space_id":space,"file_node_id":node,"provider_id":"office1","operation_key":"office1-save","expected_base_id":seed.version,"content_sha256":sha,"result_version_id":version,"result_branch_id":null,"response_class":"accepted","rejection_facts":{},"created_at":time}),
+    )?;
+    push(
+        wanted,
+        "versions",
+        json!({"id":version,"file_node_id":node,"space_id":space,"parent_version_id":seed.version,"conflict_of":null,"content_sha256":sha,"size_bytes":size,"chunk_size":4194304,"content_type":"application/octet-stream","author_user_id":user,"device_label":"office:office1","note":"Office save via office1","preview_sha256":null,"preview_status":"none","created_at":time,"merged_from_version_id":null,"branch_id":null}),
+    )?;
+    push(
+        wanted,
+        "version_chunks",
+        json!({"version_id":version,"stream":"content","ordinal":0,"scope_key":"g","chunk_sha256":sha}),
+    )?;
+    let chunk = checks::rows(after, "chunks")?
+        .iter()
+        .find(|r| r["sha256"] == sha)
+        .ok_or("new chunk")?;
+    let staged = window.time(chunk, "created_at")?;
+    assert!(
+        staged.as_str().unwrap().parse::<jiff::Timestamp>()?
+            <= time.as_str().unwrap().parse::<jiff::Timestamp>()?
+    );
+    push(
+        wanted,
+        "chunks",
+        json!({"scope_key":"g","sha256":sha,"size_bytes":size,"ref_count":1,"storage_ref":format!("drive/g/{sha}"),"retain_until":null,"created_at":staged,"worm_applied_until":null,"worm_pending":false}),
+    )?;
+    wanted["chunks"]
+        .as_array_mut()
+        .unwrap()
+        .sort_by(|a, b| a["sha256"].as_str().cmp(&b["sha256"].as_str()));
+    patch(
+        &mut wanted["files"][0],
+        json!({"head_version_id":version,"size_bytes":size}),
+    )?;
+    let seq = wanted["spaces"][0]["change_seq"]
+        .as_i64()
+        .ok_or("space sequence")?
+        + 1;
+    let used = wanted["spaces"][0]["used_bytes"]
+        .as_i64()
+        .ok_or("used bytes")?
+        + size;
+    patch(
+        &mut wanted["spaces"][0],
+        json!({"change_seq":seq,"used_bytes":used}),
+    )?;
+    push(
+        wanted,
+        "changes",
+        json!({"space_id":space,"seq":seq,"node_id":node,"op":"update","at":time}),
+    )?;
+    for (action, kind, target, facts) in [
+        (
+            "version.create",
+            "version",
+            version,
+            json!({"fileNodeId":node,"sha256":sha,"size":size,"conflict":false,"branchId":null}),
+        ),
+        (
+            "office.save",
+            "file",
+            node,
+            json!({"sessionId":session,"providerId":"office1","versionId":version.to_string(),"branchId":null,"responseClass":"accepted"}),
+        ),
+    ] {
+        let id = checks::rows(wanted, "drive_audit")?
+            .last()
+            .and_then(|r| r["id"].as_i64())
+            .ok_or("audit sequence")?
+            + 1;
+        push(
+            wanted,
+            "drive_audit",
+            json!({"space_id":space,"id":id,"occurred_at":time,"user_id":user,"ip":null,"action":action,"target_type":kind,"target_id":target,"before_state":null,"after_state":facts,"notes":null}),
+        )?;
+    }
+    Ok((version, json!({"spaceId":space,"seq":seq})))
 }
 
 fn signed_proof(token: &str, uri: &str, case: &str) -> Result<(String, String), common::BoxError> {
@@ -270,54 +805,4 @@ fn signed_proof(token: &str, uri: &str, case: &str) -> Result<(String, String), 
         signature[0] ^= 1;
     }
     Ok((ticks.to_string(), STANDARD.encode(signature)))
-}
-
-macro_rules! mutant {
-    ($name:ident,$route:literal,$pattern:literal,$method:literal) => {
-        #[tokio::test]
-        async fn $name() -> Result<(), common::BoxError> {
-            let error = run($route, "success", Some("status"))
-                .await
-                .expect_err("changed HTTP status must fail the Go golden");
-            assert!(error.to_string().contains("/response/status"), "{error}");
-            eprintln!(
-                "MUTANT-REJECTED: {} {} :: changed-status",
-                $method, $pattern
-            );
-            Ok(())
-        }
-    };
-}
-mutant!(
-    info_oracle_rejects_changed_status,
-    "info",
-    "/office/wopi/files/{id}",
-    "GET"
-);
-mutant!(
-    get_oracle_rejects_changed_status,
-    "get",
-    "/office/wopi/files/{id}/contents",
-    "GET"
-);
-mutant!(
-    lock_oracle_rejects_changed_status,
-    "lock",
-    "/office/wopi/files/{id}",
-    "POST"
-);
-mutant!(
-    put_oracle_rejects_changed_status,
-    "put",
-    "/office/wopi/files/{id}/contents",
-    "POST"
-);
-#[tokio::test]
-async fn family_oracle_rejects_no_tenant_filter() -> Result<(), common::BoxError> {
-    let error = run("info", "foreign", Some("tenant"))
-        .await
-        .expect_err("a removed SQL file predicate must fail the cross-tenant golden");
-    assert!(error.to_string().contains("/response/status"), "{error}");
-    eprintln!("MUTANT-REJECTED: GET /office/wopi/files/{{id}} :: no-tenant-filter");
-    Ok(())
 }

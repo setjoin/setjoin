@@ -635,19 +635,14 @@ integrity so the standalone CLI's dump/restore does not inherit orphan rows.
 
 ## Drive sub-router B (#275)
 
-F14's `/drive/*` registrations retain their external `/api` mount when an
-inventory override selects Go, including the deferred native-token route.
-`drive_b_dispatch` exercises 28 native registrations with Go unset, both
-rollback switches, exact forwarded requests and F14 counters. Native-token
-issuance remains forwarded pending identity #331's shared Postgres signer.
-The [Drive contract](crates/domains/drive/DOX.md#sub-router-b-275) and
-[recorded seams](tests/conformance/drive-b/CASES.md) own the route details.
+The [Drive contract](crates/domains/drive/DOX.md#sub-router-b-275) covers the
+`/api/drive` mount. `drive_b_dispatch` exercises 28 registrations and the
+separate native-token route using the identity signer. `suite_drive` checks
+complete request objects, per-ref checkouts, audit, quota and notifications
+through the running HTTP adapter and the constrained application role.
 
-Drive's missing-object oracle also covers the proxy's committed-head contract:
-`proxy::CommitHeaders` yields once before polling an upstream body, so an
-immediately ready body error cannot erase Go's already committed HTTP status
-and Content-Length. The byte stream still fails and stays unbuffered.
-`drive_b_stream_failure` proves this using a real truncated TCP response.
+The content stream preserves committed status and Content-Length when a
+storage read fails. `drive_b_stream_failure` exercises a truncated TCP response.
 
 ## Guests F11 (#272)
 

@@ -21,7 +21,7 @@ use std::{
 };
 
 #[tokio::test]
-async fn executable_serves_all_seven_golden_routes_without_go() -> Result<(), BoxError> {
+async fn executable_serves_all_seven_routes_natively() -> Result<(), BoxError> {
     run(HttpStartup::Native, true, false).await
 }
 #[tokio::test]
@@ -32,14 +32,14 @@ async fn invalid_connection_capacity_refuses_startup() -> Result<(), BoxError> {
 async fn invalid_proxy_configuration_refuses_startup() -> Result<(), BoxError> {
     run(HttpStartup::BadProxy, true, false).await
 }
-/// Go's third gate leg: LiveKit not provisioned answers 503 before any reducer.
+/// An unconfigured LiveKit endpoint returns 503 before the reducer runs.
 #[tokio::test]
 async fn executable_without_livekit_answers_service_unavailable() -> Result<(), BoxError> {
     run(HttpStartup::Native, false, false).await
 }
-/// Go's RequireApp denial and audit are native with Go absent (#406).
+/// RequireApp denies the request and writes an audit entry (#406).
 #[tokio::test]
-async fn executable_denies_entitlement_without_go() -> Result<(), BoxError> {
+async fn executable_denies_entitlement_natively() -> Result<(), BoxError> {
     run(HttpStartup::Native, true, true).await
 }
 
@@ -101,7 +101,7 @@ async fn run(startup: HttpStartup, livekit: bool, denied: bool) -> Result<(), Bo
     let result = std::panic::AssertUnwindSafe(async {
         let hits = Arc::new(AtomicUsize::new(0));
         let observed = hits.clone();
-        let go = common::fake_upstream(move |mut request| {
+        let auth_probe = common::fake_upstream(move |mut request| {
             let observed = observed.clone();
             async move {
                 observed.fetch_add(1, Ordering::SeqCst);
@@ -143,7 +143,7 @@ async fn run(startup: HttpStartup, livekit: bool, denied: bool) -> Result<(), Bo
         for (key, value) in [
             ("GATEWAY_LISTEN", address.to_string()),
 
-            ("AUTHSERVER_URL", format!("http://{go}")),
+            ("AUTHSERVER_URL", format!("http://{auth_probe}")),
             ("DB_DSN", db.app_dsn().to_owned()),
             ("DB_WORKER_DSN", db.worker_dsn().to_owned()),
             ("DB_DIRECT_DSN", db.direct.clone()),

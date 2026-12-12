@@ -18,9 +18,6 @@ pub mod drive_wire_2;
 #[path = "common/office_fixture.rs"]
 pub mod fixture;
 #[allow(dead_code)]
-#[path = "common/office_go.rs"]
-pub mod office_go;
-#[allow(dead_code)]
 #[path = "common/office_provider.rs"]
 pub mod office_provider;
 #[allow(dead_code)]
@@ -29,6 +26,11 @@ pub mod office_s3;
 #[allow(dead_code)]
 #[path = "common/drive_b_s3.rs"]
 pub mod storage_wire;
+
+#[path = "common/drive_checks.rs"]
+mod drive_checks;
+#[path = "common/drive_effects.rs"]
+mod drive_effects;
 
 #[path = "drive_b_recorded.rs"]
 mod drive_b_recorded;

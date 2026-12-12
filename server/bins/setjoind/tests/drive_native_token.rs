@@ -1,12 +1,12 @@
-//! #333 native Drive credential: actual front door, frozen Go wire authority.
+//! Native Drive response and renewal contracts at the gateway.
 use crate::common;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use common::BoxError;
 use http_body_util::BodyExt;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
-use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
+use setjoin_conformance::{check, fixture, harness::Db};
+use setjoin_http_adapters::{Intercept, TrustedProxies};
 use setjoind::{Gateway, RouteTable};
 use std::sync::Arc;
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -24,26 +24,6 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.task.abort();
-    }
-}
-struct StatusMutant<R>(R);
-impl<R: Intercept> Intercept for StatusMutant<R> {
-    fn requires_session(&self, r: &Request<Body>) -> bool {
-        self.0.requires_session(r)
-    }
-    fn matches(&self, r: &Request<Body>) -> bool {
-        self.0.matches(r)
-    }
-    fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
-        self.0.admits_member(h, s)
-    }
-    fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let f = self.0.handle(r, c);
-        Box::pin(async move {
-            let mut r = f.await;
-            *r.status_mut() = hyper::StatusCode::from_u16(599).unwrap();
-            r
-        })
     }
 }
 struct NativeFixture {
@@ -103,13 +83,8 @@ impl NativeFixture {
         .with_policy_gate(gate)
     }
 
-    fn routes(&self, mutant: bool) -> RouteTable {
-        let route = self.token_route(None);
-        let routes = if mutant {
-            RouteTable::default().with(StatusMutant(route))
-        } else {
-            RouteTable::default().with(route)
-        };
+    fn routes(&self) -> RouteTable {
+        let routes = RouteTable::default().with(self.token_route(None));
         routes.with(setjoin_http_adapters::drive::core::CoreRoute {
             tx_factory: common::tx_factory(&self.exec, Some(&self.worker)),
             exec: self.exec.clone(),
@@ -121,7 +96,7 @@ impl NativeFixture {
     }
 }
 
-async fn start(upstream: Option<std::net::SocketAddr>, routes: RouteTable) -> Server {
+async fn start(routes: RouteTable) -> Server {
     let gateway = Gateway::new(
         setjoind::Config {
             trusted_proxies: TrustedProxies::parse("").unwrap(),
@@ -135,7 +110,6 @@ async fn start(upstream: Option<std::net::SocketAddr>, routes: RouteTable) -> Se
         routes,
     )
     .unwrap();
-    let gateway = crate::common::with_auth_probe(gateway, upstream);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -148,24 +122,6 @@ async fn start(upstream: Option<std::net::SocketAddr>, routes: RouteTable) -> Se
         task,
     }
 }
-#[allow(dead_code)]
-async fn wire(
-    addr: std::net::SocketAddr,
-    path: &str,
-    token: &str,
-    payload: &str,
-) -> Result<(u16, Value, String), BoxError> {
-    wire_method(addr, "POST", path, token, payload).await
-}
-async fn wire_method(
-    addr: std::net::SocketAddr,
-    method: &str,
-    path: &str,
-    token: &str,
-    payload: &str,
-) -> Result<(u16, Value, String), BoxError> {
-    wire_case(addr, method, path, token, payload, "").await
-}
 async fn wire_case(
     addr: std::net::SocketAddr,
     method: &str,
@@ -173,10 +129,11 @@ async fn wire_case(
     token: &str,
     payload: &str,
     kind: &str,
-) -> Result<(u16, Value, String), BoxError> {
+) -> Result<String, BoxError> {
     let mut request = Request::builder()
         .method(method)
         .uri(path)
+        .header("x-request-id", "drive-native")
         .header("host", "mail.idlogin3.test")
         .header(
             "origin",
@@ -196,36 +153,69 @@ async fn wire_case(
     }
     let response = common::send(addr, request.body(common::full(payload.to_owned()))?).await;
     let status = response.status().as_u16();
-    let mut headers = serde_json::Map::new();
-    for name in [
-        "content-type",
-        "cache-control",
-        "www-authenticate",
-        "x-content-type-options",
-    ] {
-        if let Some(v) = response.headers().get(name) {
-            headers.insert(name.into(), json!(v.to_str()?));
+    let h = response.headers().clone();
+    let bytes = common::body_bytes(response).await;
+    let mut extra = vec![];
+    let refusal = match kind {
+        "usage-path" => {
+            extra.push(("content-language", "en"));
+            Some((
+                400,
+                check::problem(400, "/drive/spaces/bad/tree", "invalid space id"),
+            ))
         }
+        "csrf" => {
+            let mut p = check::problem(403, "", "CSRF validation failed");
+            p["title"] = json!("csrf_failed");
+            Some((403, p))
+        }
+        "revoked" => {
+            let mut p = check::problem(401, "", "Session has been revoked. Sign in again.");
+            p["title"] = json!("session_revoked");
+            Some((401, p))
+        }
+        "device" | "empty-device" => Some((
+            403,
+            check::problem(
+                403,
+                "",
+                "native tokens are unavailable to device-bound sessions",
+            ),
+        )),
+        "expired" | "wrong-type" | "reset-token" | "force-change" | "invalid-token"
+        | "other-scope" | "basic-disabled" => {
+            extra.push(("www-authenticate", "Negotiate, Bearer realm=\"mailserver\""));
+            Some((401, check::problem(401, "", "Unauthorized")))
+        }
+        _ => None,
+    };
+    if let Some((wanted, problem)) = refusal {
+        check::reply(status, &h, &bytes, wanted, Some("application/problem+json"))?;
+        check::api_headers(&h, "drive-native", &extra)?;
+        check::same("Drive response", &problem, &serde_json::from_slice(&bytes)?)?;
+    } else {
+        check::reply(status, &h, &bytes, 200, Some("application/json"))?;
+        check::header(&h, "cache-control", Some("no-store"))?;
+        check::header(&h, "x-content-type-options", Some("nosniff"))?;
+        httpdate::parse_http_date(h["date"].to_str()?)?;
+        assert_eq!(h.len(), 5, "Drive response fields");
+        assert!(serde_json::from_slice::<Value>(&bytes)?["token"].is_string());
     }
-    let raw = String::from_utf8(response.into_body().collect().await?.to_bytes().to_vec())?;
-    Ok((status, json!(headers), raw))
+    Ok(String::from_utf8(bytes.to_vec())?)
 }
 fn observe(
-    raw: &mut String,
+    raw: &str,
     secret: &str,
     user: i64,
     email: &str,
     source: &Value,
     now: i64,
     source_expiry: i64,
-    label: &str,
-) -> Result<(Option<Value>, Option<Value>), BoxError> {
-    let mut issued = None;
-    let mut header = None;
-    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+) -> Result<(), BoxError> {
+    if let Ok(v) = serde_json::from_str::<Value>(raw) {
         if let Some(token) = v["token"].as_str() {
             let verifier = setjoin_authz::profile_jwt::ProfileKeys::drive_native(secret.as_bytes());
-            let mut c = Value::Object(
+            let c = Value::Object(
                 verifier
                     .validate(token, "mailserver", "mailserver-gateway", now as f64, true)
                     .ok_or("invalid scoped token signature")?,
@@ -250,31 +240,41 @@ fn observe(
             if expires.parse::<jiff::Timestamp>()?.as_second() != expiry {
                 return Err("wire expiry disagrees with token".into());
             }
-            *raw = raw
-                .replace(token, "<verified-scoped-token>")
-                .replace(expires, "<timestamp>");
-            c["uid"] = json!(label);
-            c["email"] = json!(if label == "<foreign>" {
-                "foreign@idlogin3.test"
-            } else {
-                "actor@idlogin3.test"
-            });
-            c["iat"] = json!("<timestamp>");
-            if c.get("act").is_some() {
-                c["act"] = json!("<acting-admin>");
+            let mut expected = json!({"uid":user,"email":email,"typ":"access","scp":"drive","iss":"mailserver","aud":["mailserver-gateway"],"iat":iat,"exp":expiry});
+            for key in ["act", "jti", "fam", "acct"] {
+                if let Some(value) = source.get(key) {
+                    expected[key] = value.clone();
+                }
             }
-            c["exp"] = json!(if expiry == source_expiry {
-                "<source-expiry>"
-            } else {
-                "<12-hour-cap>"
-            });
-            issued = Some(c);
-            header = Some(h);
+            check::same("Drive claims", &expected, &c)?;
+            check::same(
+                "Drive header",
+                &json!({"alg":"HS256","kid":"mailserver-drive-native-1","typ":"JWT"}),
+                &h,
+            )?;
+            let expires = jiff::Timestamp::from_second(expiry)?.to_string();
+            let expected = format!(
+                "{{\"token\":{},\"expiresAt\":{}}}\n",
+                json!(token),
+                json!(expires)
+            );
+            if raw != expected {
+                return Err("unexpected native response or expiry".into());
+            }
         }
     }
-    Ok((issued, header))
+    Ok(())
 }
-async fn run(kind: &str, mutant: bool) -> Result<(), BoxError> {
+
+// Compare complete, ordered row sets without transferring signing material to the test process.
+async fn persisted(c: &tokio_postgres::Client, users: &[i64]) -> Result<Vec<u8>, BoxError> {
+    Ok(c.query_one("SELECT digest(jsonb_build_array(
+        (SELECT jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)) FROM sessions t WHERE user_id=ANY($1)),
+        (SELECT jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)) FROM oauth_tokens t WHERE user_id=ANY($1)),
+        (SELECT jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)) FROM signing_keys t)
+    )::text,'sha256')",&[&users]).await?.get(0))
+}
+async fn run(kind: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("IDLOGIN3-Drive").expect("assigned DB required");
     let c = db.connect().await?;
@@ -289,16 +289,15 @@ async fn run(kind: &str, mutant: bool) -> Result<(), BoxError> {
         .query_one("SELECT email FROM users WHERE id=$1", &[&a.user])
         .await?
         .get(0);
-    let (source_user, source_email, label) = if kind == "cross-tenant" {
+    let (source_user, source_email) = if kind == "cross-tenant" {
         (
             b.user,
             c.query_one("SELECT email FROM users WHERE id=$1", &[&b.user])
                 .await?
                 .get::<_, String>(0),
-            "<foreign>",
         )
     } else {
-        (a.user, email.clone(), "<actor>")
+        (a.user, email.clone())
     };
     if kind == "revoked" {
         c.execute("INSERT INTO session_revocations(user_id,scope,jti,reason,not_before,expires_at) VALUES($1,'jti','idlogin3-drive-source','fixture',now(),now()+interval '1 hour')",&[&a.user]).await?;
@@ -328,17 +327,6 @@ async fn run(kind: &str, mutant: bool) -> Result<(), BoxError> {
         "../../../tests/conformance/identity-login/keys.json"
     ))?;
     let secret = f["secret"].as_str().unwrap();
-    let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
-    let go = common::go_oracle::start_unscoped_with_env(
-        &db,
-        s3,
-        "gofree-idlogin3-drive",
-        &[("JWT_SECRET", secret.to_owned())],
-    )
-    .await?;
-    if mutant && go.is_some() {
-        return Err("mutants cannot record".into());
-    }
     let jwks = common::fake_upstream(|_| async {
         Response::builder()
             .header("content-type", "application/json")
@@ -355,11 +343,7 @@ async fn run(kind: &str, mutant: bool) -> Result<(), BoxError> {
             )),
     );
     let native_fixture = NativeFixture::new(&db, keys.clone(), secret).await?;
-    let server = start(
-        go.as_ref().map(|g| g.address),
-        native_fixture.routes(mutant),
-    )
-    .await;
+    let server = start(native_fixture.routes()).await;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs() as i64;
@@ -401,46 +385,85 @@ async fn run(kind: &str, mutant: bool) -> Result<(), BoxError> {
         json!({"user_id":if kind=="cross-tenant"{a.user}else{b.user},"lifetime":99999999})
             .to_string()
     };
-    let result=async{
-  if kind=="interchange" {
-    // The first credential is always minted by Rust, including Go recording.
-    let native=start(None,native_fixture.routes(false)).await;
-    let(_,_,mut raw)=wire(native.addr,"/api/drive/native-token",&token,&payload).await?;
-    token=serde_json::from_str::<Value>(&raw)?["token"].as_str().ok_or("Rust mint missing token")?.to_owned();
-    observe(&mut raw,secret,source_user,&source_email,&claims,now,source_expiry,label)?;
-    native.close().await;
-  }
-  let before=c.query_one("SELECT (SELECT count(*) FROM sessions WHERE user_id=ANY($1::bigint[])),(SELECT count(*) FROM oauth_tokens WHERE user_id=ANY($1::bigint[])),(SELECT jsonb_agg(to_jsonb(k))::text FROM signing_keys k)",&[&vec![a.user,b.user]]).await?;
-  let first=if kind=="renewal" {
-    let(status,headers,mut raw)=wire_case(server.addr,"POST","/api/drive/native-token",&token,&payload,kind).await?;
-    token=serde_json::from_str::<Value>(&raw)?["token"].as_str().ok_or("first mint missing token")?.to_owned();
-    let(c,h)=observe(&mut raw,secret,source_user,&source_email,&claims,now,source_expiry,label)?;
-    Some(json!({"response":{"status":status,"headers":headers,"body":raw},"issued_claims":c,"issued_header":h}))
-  }else{None};
-  let(status,headers,mut raw)=wire_case(server.addr,"POST","/api/drive/native-token",&token,&payload,kind).await?;
-  let usage=if kind=="usage" {
-    let scoped=serde_json::from_str::<Value>(&raw)?["token"].as_str().ok_or("missing minted credential")?.to_owned();
-    let(status,headers,body)=wire_method(server.addr,"GET","/api/drive/spaces/bad/tree",&scoped,"").await?;
-    let outside=if go.is_some(){wire_method(server.addr,"GET","/api/user/quota",&scoped,"").await?.0<400}else{setjoin_authz::token::verify(&scoped,"mailserver",now as f64,&*keys).await.is_some()};
-    Some(json!({"drive_response":{"status":status,"headers":headers,"body":body},"outside_scope_admitted":outside}))
-  }else{None};
-  let (issued,header)=observe(&mut raw,secret,source_user,&source_email,&claims,now,source_expiry,label)?;
-  if !mutant && kind=="success" && status!=200{return Err(format!("Go/native tracer returned {status}: {raw}").into());}
-  let after=c.query_one("SELECT (SELECT count(*) FROM sessions WHERE user_id=ANY($1::bigint[])),(SELECT count(*) FROM oauth_tokens WHERE user_id=ANY($1::bigint[])),(SELECT jsonb_agg(to_jsonb(k))::text FROM signing_keys k)",&[&vec![a.user,b.user]]).await?;
-  for index in 0..2 {if before.get::<_,i64>(index)!=after.get::<_,i64>(index){return Err("mint changed session/token rows".into());}}
-  if before.get::<_,Option<String>>(2)!=after.get::<_,Option<String>>(2){return Err("mint rotated signing keys".into());}
-  let mut doc=json!({"format":1,"go_source":"d431c0ecdbb362809c3fdba781a395712612bf61","route":"POST /drive/native-token","case":format!("drive-native-{kind}"),"observation":{"request":{"method":"POST","path":"/drive/native-token","body":payload.replace(&format!("\"user_id\":{}",b.user),"\"user_id\":\"<foreign>\"").replace(&format!("\"user_id\":{}",a.user),"\"user_id\":\"<actor>\"")},"response":{"status":status,"headers":headers,"body":raw},"effects":[],"audit":[],"notify":[]}});
-  if let Some(usage)=usage{doc["observation"]["usage"]=usage;}
-  if let Some(first)=first{doc["observation"]["first_mint"]=first;}
-  if let Some(c)=issued{doc["observation"]["issued_claims"]=c;doc["observation"]["issued_header"]=header.unwrap();}
-  let file=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/conformance/identity-token/goldens/drive-native-{kind}.json"));
-  if go.is_some()&&!file.exists(){golden::record(&file,&doc)?;}
-  let expected:Value=if kind=="actor"{common::security_expected(file.parent().unwrap().parent().unwrap(),&file,&doc)}else{serde_json::from_str(&std::fs::read_to_string(file)?)?};if mutant{let error=golden::compare(&expected,&doc).err().ok_or("status mutant survived")?;if !error.contains("/observation/response/status"){return Err(format!("wrong mutant rejection: {error}").into());}println!("MUTANT-REJECTED: POST /drive/native-token :: status");}else{golden::compare(&expected,&doc)?;}
-  if go.is_none(){let response=common::send(server.addr,Request::builder().uri("/_gateway/metrics").body(common::full(""))?).await;let text=String::from_utf8(common::body_bytes(response).await.to_vec())?;if !setjoin_conformance::active_metrics(&text){return Err("invalid host metrics".into());}}
-  println!("GOLDEN-REPLAY: POST /drive/native-token :: drive-native-{kind}");Ok::<(),BoxError>(())
- }.await;
+    use futures_util::FutureExt;
+    let result = std::panic::AssertUnwindSafe(async {
+        let users = [a.user, b.user];
+        let before = persisted(&c, &users).await?;
+        let mut changes = db.listen("drive").await?;
+        let verify = |raw: &str| {
+            observe(
+                raw,
+                secret,
+                source_user,
+                &source_email,
+                &claims,
+                now,
+                source_expiry,
+            )
+        };
+        let path = "/api/drive/native-token";
+        if matches!(kind, "interchange" | "renewal") {
+            let issuer = if kind == "interchange" {
+                Some(start(native_fixture.routes()).await)
+            } else {
+                None
+            };
+            let addr = issuer.as_ref().map_or(server.addr, |s| s.addr);
+            let first = wire_case(addr, "POST", path, &token, &payload, kind).await?;
+            verify(&first)?;
+            token = serde_json::from_str::<Value>(&first)?["token"]
+                .as_str()
+                .ok_or("missing first response")?
+                .to_owned();
+            if let Some(peer) = issuer {
+                peer.close().await;
+            }
+            assert!(
+                before == persisted(&c, &users).await?,
+                "unexpected initial state change"
+            );
+        }
+        let raw = wire_case(server.addr, "POST", path, &token, &payload, kind).await?;
+        verify(&raw)?;
+        if kind == "usage" {
+            let scoped = serde_json::from_str::<Value>(&raw)?["token"]
+                .as_str()
+                .ok_or("missing minted credential")?
+                .to_owned();
+            wire_case(
+                server.addr,
+                "GET",
+                "/api/drive/spaces/bad/tree",
+                &scoped,
+                "",
+                "usage-path",
+            )
+            .await?;
+            assert!(
+                setjoin_authz::token::verify(&scoped, "mailserver", now as f64, &*keys)
+                    .await
+                    .is_none()
+            );
+        }
+        assert!(
+            before == persisted(&c, &users).await?,
+            "unexpected persisted state change"
+        );
+        assert!(changes.drain(&c).await?.is_empty());
+        let response = common::send(
+            server.addr,
+            Request::builder()
+                .uri("/_gateway/metrics")
+                .body(common::full(""))?,
+        )
+        .await;
+        let text = String::from_utf8(common::body_bytes(response).await.to_vec())?;
+        assert!(setjoin_conformance::active_metrics(&text));
+        Ok::<(), BoxError>(())
+    })
+    .catch_unwind()
+    .await;
     server.close().await;
-    drop(go);
     if let Some(on) = flag {
         c.execute(
             "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.drive'",
@@ -473,108 +496,104 @@ async fn run(kind: &str, mutant: bool) -> Result<(), BoxError> {
     }
     fixture::remove(&c, &a).await?;
     fixture::remove(&c, &b).await?;
-    result
+    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 #[tokio::test]
 async fn drive_native_success() {
-    run("success", false).await.unwrap();
+    run("success").await.unwrap();
 }
 
 #[tokio::test]
 async fn drive_native_renewal() {
-    run("renewal", false).await.unwrap();
+    run("renewal").await.unwrap();
 }
 
 #[tokio::test]
 async fn drive_native_usage() {
-    run("usage", false).await.unwrap();
+    run("usage").await.unwrap();
 }
 
 #[tokio::test]
-async fn drive_native_status_mutant() {
-    run("success", true).await.unwrap();
-}
-#[tokio::test]
 async fn drive_native_cross_tenant() {
-    run("cross-tenant", false).await.unwrap();
+    run("cross-tenant").await.unwrap();
 }
 #[tokio::test]
 async fn drive_native_invalid_input() {
-    run("invalid-input", false).await.unwrap();
+    run("invalid-input").await.unwrap();
 }
 #[tokio::test]
 async fn drive_native_twelve_hour() {
-    run("twelve-hour", false).await.unwrap();
+    run("twelve-hour").await.unwrap();
 }
 #[tokio::test]
 async fn drive_native_expired() {
-    run("expired", false).await.unwrap();
+    run("expired").await.unwrap();
 }
 #[tokio::test]
 async fn drive_native_wrong_type() {
-    run("wrong-type", false).await.unwrap();
+    run("wrong-type").await.unwrap();
 }
 #[tokio::test]
 async fn drive_native_reset_token() {
-    run("reset-token", false).await.unwrap();
+    run("reset-token").await.unwrap();
 }
 #[tokio::test]
 async fn drive_native_force_change() {
-    run("force-change", false).await.unwrap();
+    run("force-change").await.unwrap();
 }
 #[tokio::test]
 async fn drive_native_invalid_token() {
-    run("invalid-token", false).await.unwrap();
+    run("invalid-token").await.unwrap();
 }
 #[tokio::test]
 async fn drive_native_cookie() {
-    run("cookie", false).await.unwrap();
+    run("cookie").await.unwrap();
 }
 #[tokio::test]
 async fn drive_native_device() {
-    run("device", false).await.unwrap();
+    run("device").await.unwrap();
 }
 #[tokio::test]
 async fn drive_native_empty_device() {
-    run("empty-device", false).await.unwrap();
+    run("empty-device").await.unwrap();
 }
 #[tokio::test]
 async fn drive_native_actor() {
-    run("actor", false).await.unwrap();
+    run("actor").await.unwrap();
 }
 #[tokio::test]
 async fn drive_native_no_iat() {
-    run("no-iat", false).await.unwrap();
+    run("no-iat").await.unwrap();
 }
 #[tokio::test]
 async fn drive_native_no_family() {
-    run("no-family", false).await.unwrap();
+    run("no-family").await.unwrap();
 }
 #[tokio::test]
 async fn drive_native_no_jti() {
-    run("no-jti", false).await.unwrap();
+    run("no-jti").await.unwrap();
 }
 #[tokio::test]
 async fn drive_native_other_scope() {
-    run("other-scope", false).await.unwrap();
+    run("other-scope").await.unwrap();
 }
 #[tokio::test]
 async fn drive_native_revoked() {
-    run("revoked", false).await.unwrap();
+    run("revoked").await.unwrap();
 }
 #[tokio::test]
 async fn drive_native_csrf() {
-    run("csrf", false).await.unwrap();
+    run("csrf").await.unwrap();
 }
 
 #[tokio::test]
 async fn drive_native_interchange() {
-    run("interchange", false).await.unwrap();
+    run("interchange").await.unwrap();
 }
 
 #[tokio::test]
 async fn drive_native_basic_disabled() {
-    run("basic-disabled", false).await.unwrap();
+    run("basic-disabled").await.unwrap();
 }
 
 mod basic_tests {
@@ -1003,30 +1022,30 @@ mod basic_tests {
                 server.close().await;
             }
 
-            // Negotiate handled natively (401 with challenge, zero Go forwards when Kerberos disabled)
-            let go_hits = Arc::new(AtomicUsize::new(0));
-            let hits = go_hits.clone();
-            let go = common::fake_upstream(move |_| {
+            // Negotiate handled natively (401 with challenge, zero fallback calls when Kerberos disabled)
+            let fallback_hits = Arc::new(AtomicUsize::new(0));
+            let hits = fallback_hits.clone();
+            let fallback = common::fake_upstream(move |_| {
                 let hits = hits.clone();
                 async move {
                     hits.fetch_add(1, Ordering::SeqCst);
                     Response::builder()
                         .status(218)
-                        .body(common::full("go-negotiate"))
+                        .body(common::full("unexpected negotiation"))
                         .unwrap()
                 }
             })
             .await;
             let threat = MockThreat::new(ThreatAction::Allow, std::time::Duration::ZERO);
             let route = native_fixture.token_route(Some(threat.clone()));
-            let server = start_native(Some(go), RouteTable::default().with(route)).await;
+            let server = start_native(Some(fallback), RouteTable::default().with(route)).await;
             let (status, www, _) = send_auth(server.addr, Some("Negotiate YII=")).await?;
             assert_eq!(status, 401);
             assert_eq!(
                 www.as_deref(),
                 Some("Negotiate, Bearer realm=\"mailserver\"")
             );
-            assert_eq!(go_hits.load(Ordering::SeqCst), 0);
+            assert_eq!(fallback_hits.load(Ordering::SeqCst), 0);
             assert!(threat.intercepts.lock().unwrap().is_empty());
             server.close().await;
             Ok(())

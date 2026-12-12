@@ -6,6 +6,9 @@ pub mod common;
 #[path = "common/meet_peripherals.rs"]
 pub mod peripherals;
 
+#[path = "common/meet_checks.rs"]
+mod meet_checks;
+
 #[path = "meet_a_recorded.rs"]
 mod meet_a_recorded;
 #[path = "meet_b_recorded.rs"]

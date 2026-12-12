@@ -1,21 +1,17 @@
-//! #410: the `/rtc` and `/rtc/` SFU signal proxy recorded from frozen Go.
-//! Recording runs the frozen binary behind an empty route table with a fake
-//! LiveKit signal peer on Go's hard-coded `127.0.0.1:7880`; replay serves the
-//! same sessions natively against the same peer on an ephemeral port. A case
-//! observes both ends: what the SFU received (request line, headers, body,
-//! frames, close code) and what the client saw (upgrade answer, frames, close
-//! code, plain answers, redirects, 502). The SFU is a fake peripheral: it
-//! decides authentication (a bad or foreign token is answered 401/403 by it).
+//! The signal proxy must preserve both ends of each HTTP or WebSocket session.
+//! The loopback SFU owns room admission, frame responses and server closes.
 use crate::common;
 #[path = "common/meet_fixture.rs"]
 mod meet_fixture;
 use common::BoxError;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
 use hyper::body::{Bytes, Frame, Incoming};
+use hyper::HeaderMap;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
+use setjoin_conformance::check;
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_http_adapters::{rtc::RtcRoute, TrustedProxies};
 use setjoind::{Config, Gateway, RouteTable};
@@ -26,17 +22,19 @@ use tokio_tungstenite::tungstenite::{protocol::Role, Message};
 use tokio_tungstenite::WebSocketStream;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-type Sfu = Arc<Mutex<Vec<Value>>>;
+#[derive(Default)]
+struct Transcript {
+    messages: Mutex<Vec<Value>>,
+    closed: tokio::sync::Notify,
+}
+type Sfu = Arc<Transcript>;
 type SfuBody = BoxBody<Bytes, Infallible>;
-
-const KEY: &str = "meet5-key";
-const SECRET: &str = "meet5-secret-meet5-secret-meet5-secret";
 
 macro_rules! cases {
     ($($name:ident = $case:literal;)*) => {$(
         #[tokio::test]
         async fn $name() -> Result<(), BoxError> {
-            run($case, Mutant::None).await
+            run($case).await
         }
     )*};
 }
@@ -62,41 +60,6 @@ cases! {
     sub_head = "sub-head";
     sub_upgrade_mismatch = "sub-upgrade-mismatch";
     sub_member_cookie = "sub-member-cookie";
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Mutant {
-    None,
-    /// The proxy strips one path segment too many (`/rtc/rtc/v1` -> `/v1`).
-    OverStrip,
-    /// The proxy answers a plain request with a changed status.
-    Status,
-}
-
-#[tokio::test]
-async fn planted_overstrip_mutant_fails_the_golden() -> Result<(), BoxError> {
-    let failure = run("sub-ws-session", Mutant::OverStrip).await;
-    assert!(
-        failure.is_err(),
-        "a proxy that strips an extra path segment must not match the Go recording"
-    );
-    println!("MUTANT-REJECTED: * /rtc/ :: mutant"); // strips an extra path segment
-    Ok(())
-}
-
-#[tokio::test]
-async fn planted_status_mutant_fails_the_golden() -> Result<(), BoxError> {
-    let failure = run("bare-plain-get", Mutant::Status).await;
-    assert!(
-        failure.is_err(),
-        "a proxy that changes the answer status must not match the Go recording"
-    );
-    println!("MUTANT-REJECTED: * /rtc :: mutant"); // changes the answer status
-    Ok(())
-}
-
-fn sub(case: &str) -> bool {
-    case.starts_with("sub-")
 }
 
 /// The request path a case sends through the front door.
@@ -139,22 +102,8 @@ fn websocket(case: &str) -> bool {
     )
 }
 
-fn mask(value: &str) -> String {
-    let mut out = String::new();
-    let mut rest = value;
-    while let Some(at) = rest.find("127.0.0.1:") {
-        out.push_str(&rest[..at]);
-        out.push_str("<sfu>");
-        rest = &rest[at + 10..];
-        rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
-    }
-    out.push_str(rest);
-    out
-}
-
-/// The fake SFU signal peer. `bind` is Go's fixed port when recording.
-async fn sfu(bind: &str, events: Sfu) -> Result<SocketAddr, BoxError> {
-    let listener = tokio::net::TcpListener::bind(bind).await?;
+async fn sfu(events: Sfu) -> Result<SocketAddr, BoxError> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     tokio::spawn(async move {
         loop {
@@ -198,18 +147,8 @@ async fn peer(mut req: Request<Incoming>, events: Sfu) -> Response<SfuBody> {
     for (k, v) in req.headers() {
         let name = k.as_str();
         let value = v.to_str().unwrap_or("<binary>");
-        let value = match name {
-            "host" => mask(value),
-            "sec-websocket-key" => "<key>".to_owned(),
-            "cookie" => "access_token=<jwt>".to_owned(),
-            _ => value.to_owned(),
-        };
         let slot = headers.entry(name.to_owned()).or_insert(json!([]));
         slot.as_array_mut().unwrap().push(json!(value));
-    }
-    // Frozen Go's own startup polls the SFU's twirp API; that is not /rtc traffic.
-    if path.starts_with("/twirp/") {
-        return full(200, &[("content-type", "application/protobuf")], b"");
     }
     let wants_upgrade = req.headers().contains_key("upgrade");
     let method = req.method().to_string();
@@ -227,12 +166,16 @@ async fn peer(mut req: Request<Incoming>, events: Sfu) -> Response<SfuBody> {
     let body = req.into_body().collect().await.unwrap().to_bytes();
     let note = |extra: Value| {
         let mut entry = json!({"method":method,"target":target,"headers":headers,
-            "body":String::from_utf8_lossy(&body)});
+            "body":body.to_vec()});
         entry
             .as_object_mut()
             .unwrap()
             .extend(extra.as_object().cloned().unwrap_or_default());
-        events.lock().unwrap().push(json!({"request":entry}));
+        events
+            .messages
+            .lock()
+            .unwrap()
+            .push(json!({"request":entry}));
     };
     let token = query
         .split('&')
@@ -291,7 +234,10 @@ async fn peer(mut req: Request<Incoming>, events: Sfu) -> Response<SfuBody> {
                     }
                     Message::Frame(_) => continue,
                 };
-                events.lock().unwrap().push(json!({"sfu_received": seen}));
+                events.messages.lock().unwrap().push(seen);
+                if matches!(&msg, Message::Close(_)) {
+                    events.closed.notify_one();
+                }
                 match msg {
                     Message::Text(t) if t.as_str() == "ping-me" => {
                         let _ = ws.send(Message::Ping(vec![9, 9].into())).await;
@@ -412,39 +358,148 @@ async fn plain(
         b = b.header(*k, *v);
     }
     let resp = common::send(addr, b.body(common::full(body))?).await;
-    observe(resp).await
+    let (parts, body) = resp.into_parts();
+    verify_http(
+        case,
+        parts.status.as_u16(),
+        parts.headers,
+        &body.collect().await?.to_bytes(),
+    )?;
+    Ok(json!([]))
 }
 
-async fn observe(resp: Response<Incoming>) -> Result<Value, BoxError> {
-    let status = resp.status().as_u16();
-    let headers = filtered(resp.headers(), status == 101);
-    let bytes = resp.into_body().collect().await?.to_bytes();
-    Ok(json!({"status":status,"headers":headers,"body":String::from_utf8_lossy(&bytes)}))
-}
-
-fn filtered(h: &hyper::HeaderMap, keep_connection: bool) -> Value {
-    let mut out = serde_json::Map::new();
-    for (k, v) in h {
-        let name = k.as_str();
-        if matches!(
-            name,
-            "date" | "content-length" | "transfer-encoding" | "sec-websocket-accept"
-        ) || (!keep_connection && name == "connection")
-        {
-            continue;
+fn verify_http(case: &str, code: u16, mut headers: HeaderMap, body: &[u8]) -> Result<(), BoxError> {
+    const TEXT: &str = "text/plain; charset=utf-8";
+    const JSON: &str = "application/json";
+    let mut extra = vec![];
+    let (status, content, expected) = match case {
+        "bare-ws-bad-token" => (401, Some(TEXT), b"invalid token\n".to_vec()),
+        "bare-other-room" => (403, Some(TEXT), b"permission denied\n".to_vec()),
+        "bare-upstream-down" | "sub-upgrade-mismatch" => (502, None, vec![]),
+        "sub-unclean-redirect" => {
+            let location = "/rtc/rtc/v1?access_token=good";
+            extra.push(("location", location));
+            (
+                307,
+                Some("text/html; charset=utf-8"),
+                format!("<a href=\"{location}\">Temporary Redirect</a>.\n\n").into_bytes(),
+            )
         }
-        let slot = out.entry(name.to_owned()).or_insert(json!([]));
-        slot.as_array_mut()
-            .unwrap()
-            .push(json!(v.to_str().unwrap_or("<binary>")));
+        "sub-gzip-client" | "sub-gzip-decoded" => {
+            let msg = b"compressed signal answer";
+            if case == "sub-gzip-client" {
+                use std::io::Read;
+                extra.push(("content-encoding", "gzip"));
+                let mut plain = vec![];
+                flate2::read::GzDecoder::new(body).read_to_end(&mut plain)?;
+                assert_eq!(plain, msg);
+                check::reply(code, &headers, body, 200, Some(TEXT))?;
+                check::api_headers(&headers, "meet5-rtc", &extra)?;
+                return Ok(());
+            }
+            (200, Some(TEXT), msg.to_vec())
+        }
+        "sub-response-headers" => {
+            let values = |name: &str| {
+                headers
+                    .get_all(name)
+                    .iter()
+                    .map(|s| s.to_str().unwrap())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(values("set-cookie"), ["a=1; Path=/", "b=2; Path=/"]);
+            assert_eq!(values("x-content-type-options"), ["nosniff", "sfu-value"]);
+            headers.remove("set-cookie");
+            headers.insert("x-content-type-options", "nosniff".parse()?);
+            extra.extend([("x-sfu-node", "node-2"), ("location", "/elsewhere")]);
+            (200, Some(JSON), b"{}".to_vec())
+        }
+        "sub-chunked" => {
+            extra.push(("transfer-encoding", "chunked"));
+            check::header(&headers, "content-length", None)?;
+            (200, Some(TEXT), b"one,two,three".to_vec())
+        }
+        "bare-plain-get"
+        | "bare-post-body"
+        | "sub-head"
+        | "sub-spoofed-headers"
+        | "sub-escaped-path"
+        | "sub-validate-denied"
+        | "sub-other-room" => {
+            extra.push(("x-sfu-node", "node-3"));
+            let path = match case {
+                "bare-plain-get" | "bare-post-body" => "/",
+                "sub-escaped-path" => "/rtc/a%20b/c%21",
+                "sub-validate-denied" | "sub-other-room" => "/rtc/validate",
+                _ => "/echo",
+            };
+            let entity = serde_json::to_vec(&json!({"path":path}))?;
+            if case == "sub-head" {
+                check::header(&headers, "content-length", Some(&entity.len().to_string()))?;
+            }
+            (
+                200,
+                Some(JSON),
+                if case == "sub-head" { vec![] } else { entity },
+            )
+        }
+        _ => return Err(format!("unexpected HTTP response in {case}").into()),
+    };
+    assert_eq!(code, status, "{case}");
+    assert_eq!(body, expected, "{case}");
+    check::header(&headers, "content-type", content)?;
+    if !matches!(case, "sub-chunked" | "sub-head") {
+        check::reply(code, &headers, body, status, content)?;
     }
-    Value::Object(out)
+    check::api_headers(&headers, "meet5-rtc", &extra)?;
+    Ok(())
+}
+
+fn signal_frames(server_close: bool) -> (Vec<Value>, Vec<Value>) {
+    if server_close {
+        let close = json!({"close":{"code":4000,"reason":"sfu says bye"}});
+        return (
+            vec![close.clone()],
+            vec![json!({"text":"hello from sfu"}), close],
+        );
+    }
+    let close = json!({"close":{"code":1000,"reason":"client done"}});
+    (
+        vec![
+            json!({"text":"hello"}),
+            json!({"binary":[1,2,3]}),
+            json!({"text":"ping-me"}),
+            json!({"pong":[9,9]}),
+            close.clone(),
+        ],
+        vec![
+            json!({"text":"echo:hello"}),
+            json!({"binary":[3,2,1]}),
+            json!({"ping":[9,9]}),
+            close,
+        ],
+    )
+}
+
+fn verify_frames(server_close: bool, sent: &[Value], received: &[Value]) -> Result<(), String> {
+    let (up, down) = signal_frames(server_close);
+    check::same("SFU frames", &json!(up), &json!(sent))?;
+    check::same("client frames", &json!(down), &json!(received))
 }
 
 /// One WebSocket session through the front door.
-async fn session(addr: SocketAddr, case: &str, extra: &[(&str, &str)]) -> Result<Value, BoxError> {
+async fn session(
+    addr: SocketAddr,
+    case: &str,
+    extra: &[(&str, &str)],
+    client_key: &mut Option<String>,
+) -> Result<Value, BoxError> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let mut request = format!("ws://mail.test{}", target(case)).into_client_request()?;
+    let key = request.headers()["sec-websocket-key"].to_str()?.to_owned();
+    let expected_accept =
+        tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+    *client_key = Some(key);
     {
         let h = request.headers_mut();
         h.insert("origin", "http://mail.test".parse()?);
@@ -466,18 +521,36 @@ async fn session(addr: SocketAddr, case: &str, extra: &[(&str, &str)]) -> Result
     let (mut ws, response) = match handshake {
         Ok(pair) => pair,
         Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
-            let body = response
-                .body()
-                .as_ref()
-                .map(|b| String::from_utf8_lossy(b).into_owned())
-                .unwrap_or_default();
-            return Ok(
-                json!({"handshake":"refused","status":response.status().as_u16(),
-                "headers":filtered(response.headers(), false),"body":body}),
-            );
+            let (parts, body) = response.into_parts();
+            verify_http(
+                case,
+                parts.status.as_u16(),
+                parts.headers,
+                body.as_deref().unwrap_or_default(),
+            )?;
+            return Ok(json!([]));
         }
-        Err(other) => return Ok(json!({"handshake":"failed","error":format!("{other}")})),
+        Err(other) => return Err(other.into()),
     };
+    assert_eq!(response.status(), 101);
+    let mut headers = response.into_parts().0.headers;
+    check::header(&headers, "cache-control", None)?;
+    check::header(&headers, "content-type", None)?;
+    check::header(&headers, "content-length", None)?;
+    check::header(&headers, "sec-websocket-accept", Some(&expected_accept))?;
+    headers.remove("sec-websocket-accept");
+    // An upgraded stream omits the HTTP body cache directive; check the common fields too.
+    headers.insert("cache-control", "no-store".parse()?);
+    check::api_headers(
+        &headers,
+        "meet5-rtc",
+        &[
+            ("connection", "upgrade"),
+            ("upgrade", "websocket"),
+            ("sec-websocket-protocol", "livekit"),
+            ("x-sfu-node", "node-1"),
+        ],
+    )?;
     let mut seen = Vec::new();
     let mut script: Vec<Message> = vec![
         Message::Text("hello".into()),
@@ -507,11 +580,14 @@ async fn session(addr: SocketAddr, case: &str, extra: &[(&str, &str)]) -> Result
                 expect = expect.saturating_sub(1);
             }
             Ok(Some(Ok(Message::Ping(p)))) => {
+                // Flush tungstenite's queued pong before sending our close frame.
+                ws.flush().await?;
                 seen.push(json!({"ping":p.to_vec()}));
                 expect = expect.saturating_sub(1);
             }
             Ok(Some(Ok(Message::Pong(p)))) => seen.push(json!({"pong":p.to_vec()})),
             Ok(Some(Ok(Message::Close(c)))) => {
+                let _ = ws.flush().await;
                 seen.push(json!({"close":c.map(|c| json!({"code":u16::from(c.code),"reason":c.reason.as_str()}))}));
                 break;
             }
@@ -540,16 +616,77 @@ async fn session(addr: SocketAddr, case: &str, extra: &[(&str, &str)]) -> Result
             .await?;
         }
     }
-    Ok(json!({"handshake":"ok","status":response.status().as_u16(),
-        "headers":filtered(response.headers(), true),"frames":seen}))
+    Ok(json!(seen))
 }
 
-async fn run(case: &'static str, mutant: Mutant) -> Result<(), BoxError> {
-    let _serial = SERIAL.lock().await;
-    let recording = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-    if mutant != Mutant::None && recording {
-        return Err("cannot record a planted mutant".into());
+fn verify_peer(
+    case: &str,
+    addr: SocketAddr,
+    cookie: &str,
+    events: &[Value],
+    client: &Value,
+    client_key: Option<&str>,
+) -> Result<(), BoxError> {
+    let frames = client.as_array().ok_or("expected a frame list")?;
+    if matches!(case, "sub-unclean-redirect" | "bare-upstream-down") {
+        assert!(events.is_empty() && frames.is_empty());
+        return Ok(());
     }
+    let (request, upstream) = events.split_first().ok_or("missing SFU request")?;
+    let mut h = json!({"host":[addr.to_string()],"x-forwarded-host":["mail.test"],"x-forwarded-for":["127.0.0.1"],"x-forwarded-proto":["http"],"x-request-id":["meet5-rtc"]});
+    if case != "sub-head" {
+        h["accept-encoding"] = json!(["gzip"]);
+    }
+    let (method, body) = match case {
+        "bare-post-body" => {
+            h["content-type"] = json!(["text/plain"]);
+            h["content-length"] = json!(["signal body".len().to_string()]);
+            ("POST", b"signal body".to_vec())
+        }
+        "sub-head" => ("HEAD", vec![]),
+        _ => ("GET", vec![]),
+    };
+    if case == "sub-spoofed-headers" {
+        h["user-agent"] = json!(["meet5/1"]);
+        h["x-custom"] = json!(["kept"]);
+    }
+    if websocket(case) {
+        h["connection"] = json!(["Upgrade"]);
+        h["upgrade"] = json!(["websocket"]);
+        h["sec-websocket-protocol"] = json!(["livekit"]);
+        h["origin"] = json!(["http://mail.test"]);
+        h["sec-websocket-version"] = json!(["13"]);
+        h["sec-websocket-key"] = json!([client_key.ok_or("upgrade key")?]);
+        if case == "sub-member-cookie" {
+            h["cookie"] = json!([cookie]);
+        }
+    }
+    let dest = match case {
+        "sub-escaped-path" => "/rtc/a%20b/c%21?x=1&y=%20".to_owned(),
+        _ => {
+            let bare = target(case).strip_prefix("/rtc").ok_or("RTC mount")?;
+            if bare.starts_with('/') {
+                bare.to_owned()
+            } else {
+                format!("/{bare}")
+            }
+        }
+    };
+    let wanted = json!({"request":{"method":method,"target":dest,"headers":h,"body":body}});
+    check::same("SFU request", &wanted, request)?;
+    if matches!(
+        case,
+        "bare-ws-session" | "bare-server-close" | "sub-ws-session" | "sub-member-cookie"
+    ) {
+        verify_frames(case == "bare-server-close", upstream, frames)?;
+    } else {
+        assert!(upstream.is_empty() && frames.is_empty());
+    }
+    Ok(())
+}
+
+async fn run(case: &'static str) -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("meet5-rtc") else {
         return Ok(());
     };
@@ -564,49 +701,18 @@ async fn run(case: &'static str, mutant: Mutant) -> Result<(), BoxError> {
         drop(l);
         a
     } else {
-        sfu(
-            if recording {
-                "127.0.0.1:7880"
-            } else {
-                "127.0.0.1:0"
-            },
-            events.clone(),
-        )
-        .await?
+        sfu(events.clone()).await?
     };
     let result = std::panic::AssertUnwindSafe(async {
-        let go_env: Vec<(&str, String)> = vec![
-            ("LIVEKIT_API_KEY", KEY.into()),
-            ("LIVEKIT_API_SECRET", SECRET.into()),
-            ("LIVEKIT_URL", "ws://127.0.0.1:7880".into()),
-        ];
-        let unused =
-            common::fake_upstream(|_| async { Response::new(common::full("unused")) }).await;
-        let oracle = common::go_oracle::start_named_with_env(
-            &Db {
-                dsn: db.dsn.clone(),
-                direct: db.direct.clone(),
-                app: db.app.clone(),
-                worker: db.worker.clone(),
-            },
-            unused,
-            "gofree-meet5",
-            &go_env,
-        )
-        .await?;
-        let routes = if oracle.is_some() {
-            RouteTable::default()
-        } else {
-            let exec = patient(db.app.as_deref().unwrap_or(&db.dsn))?;
-            let route = RtcRoute::new(
-                exec,
-                Arc::new(common::recovery_keys()),
-                "mailserver".into(),
-                true,
-                sfu_addr,
-            );
-            RouteTable::default().with(Mutated(route, mutant))
-        };
+        let exec = patient(db.app.as_deref().ok_or("RTC app pool required")?)?;
+        let route = RtcRoute::new(
+            exec,
+            Arc::new(common::recovery_keys()),
+            "mailserver".into(),
+            true,
+            sfu_addr,
+        );
+        let routes = RouteTable::default().with(route);
         let gateway = Gateway::new(
             Config {
                 trusted_proxies: TrustedProxies::parse("")?,
@@ -622,6 +728,7 @@ async fn run(case: &'static str, mutant: Mutant) -> Result<(), BoxError> {
             "access_token={}",
             meet_fixture::token(member.user, "meet5-rtc")
         );
+        let mut client_key = None;
         let client = match case {
             "bare-post-body" => {
                 plain(
@@ -658,44 +765,35 @@ async fn run(case: &'static str, mutant: Mutant) -> Result<(), BoxError> {
                 )
                 .await?
             }
-            "sub-member-cookie" => session(addr, case, &[("cookie", &cookie)]).await?,
-            c if websocket(c) => session(addr, c, &[]).await?,
+            "sub-member-cookie" => {
+                session(addr, case, &[("cookie", &cookie)], &mut client_key).await?
+            }
+            c if websocket(c) => session(addr, c, &[], &mut client_key).await?,
             _ => plain(addr, "GET", case, &[], "").await?,
         };
+        if matches!(
+            case,
+            "bare-ws-session" | "bare-server-close" | "sub-ws-session" | "sub-member-cookie"
+        ) {
+            tokio::time::timeout(std::time::Duration::from_secs(5), events.closed.notified())
+                .await?;
+        }
         server.abort();
         let _ = server.await;
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let upstream = events.lock().unwrap().clone();
-        let observation = json!({
-            "request": {"method": "*", "path": if sub(case) { "/rtc/" } else { "/rtc" },
-                        "actual": target(case)},
-            "response": {"status": client.get("status").cloned().unwrap_or(json!(0))},
-            "client": client,
-            "sfu": upstream,
-            "effects": {}, "audit": [], "notify": [],
-        });
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../tests/conformance/meet/goldens/rtc-{case}.json"
-        ));
-        let label = format!("* {}", if sub(case) { "/rtc/" } else { "/rtc" });
-        if recording {
-            setjoin_conformance::golden::record(
-                &path,
-                &json!({"format":1,"route":label,"case":format!("rtc-{case}"),
-                    "go_source":std::env::var("GOFREE_GO_SOURCE")?,
-                    "normalization":["SFU host masked; websocket key masked"],
-                    "observation":observation}),
-            )?;
-        } else {
-            let expected: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-            setjoin_conformance::golden::compare(&expected["observation"], &observation)?;
-            println!("GOLDEN-REPLAY: {label} :: rtc-{case}");
-        }
-        Ok::<_, BoxError>(())
+        let upstream = events.messages.lock().unwrap().clone();
+        verify_peer(
+            case,
+            sfu_addr,
+            &cookie,
+            &upstream,
+            &client,
+            client_key.as_deref(),
+        )
     })
+    .catch_unwind()
     .await;
     fixture::remove(&c, &member).await?;
-    result
+    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 fn patient(dsn: &str) -> Result<setjoin_pg::AppPool, BoxError> {
@@ -713,31 +811,14 @@ fn patient(dsn: &str) -> Result<setjoin_pg::AppPool, BoxError> {
     .with_audit_keys("22".repeat(32), String::new()))
 }
 
-/// Runs the real adapter; the planted mutant over-strips the request path.
-struct Mutated<K: setjoin_authz::token::KeySource + 'static>(RtcRoute<K>, Mutant);
-impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept for Mutated<K> {
-    fn matches(&self, r: &Request<setjoin_http_adapters::Body>) -> bool {
-        self.0.matches(r)
-    }
-    fn handle(
-        &self,
-        mut r: Request<setjoin_http_adapters::Body>,
-        c: setjoin_http_adapters::RequestContext,
-    ) -> setjoin_http_adapters::BoxFuture<Response<setjoin_http_adapters::Body>> {
-        if self.1 == Mutant::OverStrip {
-            if let Some(rest) = r.uri().path().strip_prefix("/rtc/rtc") {
-                let query = r.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
-                *r.uri_mut() = format!("/rtc{rest}{query}").parse().unwrap();
-            }
-        }
-        let reply = self.0.handle(r, c);
-        let status = self.1 == Mutant::Status;
-        Box::pin(async move {
-            let mut reply = reply.await;
-            if status {
-                *reply.status_mut() = hyper::StatusCode::from_u16(599).unwrap();
-            }
-            reply
-        })
-    }
+#[test]
+fn signal_transcript_requires_the_exact_frame_order_and_close() {
+    let (sent, received) = signal_frames(false);
+    assert_eq!(sent.len(), 5);
+    assert_eq!(received.len(), 4);
+    let mut swapped = sent.clone();
+    swapped.swap(1, 2);
+    assert!(verify_frames(false, &swapped, &received).is_err());
+    assert!(verify_frames(false, &sent, &received[..3]).is_err());
+    assert!(verify_frames(false, &sent, &received).is_ok());
 }
