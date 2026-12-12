@@ -5,6 +5,8 @@ pub mod common;
 
 #[path = "acme_deprecation.rs"]
 mod acme_deprecation;
+#[path = "admin_policy_replay.rs"]
+mod admin_policy_replay;
 #[path = "agent_access.rs"]
 mod agent_access;
 #[path = "agent_admin_governance.rs"]
@@ -21,6 +23,8 @@ mod edge_contract_conformance;
 mod graceful_shutdown;
 #[path = "listen_hub_multiplex.rs"]
 mod listen_hub_multiplex;
+#[path = "rule_rescue.rs"]
+mod rule_rescue;
 #[path = "schema_refusal.rs"]
 mod schema_refusal;
 #[path = "shims.rs"]

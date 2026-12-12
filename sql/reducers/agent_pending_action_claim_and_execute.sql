@@ -189,8 +189,7 @@ BEGIN
         v_draft_id BIGINT := NULLIF(btrim(COALESCE(v_payload->>'draftId', '')), '')::BIGINT;
         v_expected_snap TEXT := NULLIF(btrim(COALESCE(v_payload->>'draftSnapshotSha256', '')), '');
         v_draft_msg public.messages%ROWTYPE;
-        v_draft_attachments JSONB := '[]'::jsonb;
-        v_live_snap TEXT;
+        v_live_snap JSONB;
         v_from_addr TEXT;
         v_to JSONB;
         v_cc JSONB;
@@ -240,37 +239,15 @@ BEGIN
               USING ERRCODE = 'BZ330', HINT = '{"type":"spam_or_quarantined_excluded"}';
           END IF;
 
-          SELECT COALESCE(
-            jsonb_agg(
-              jsonb_build_object(
-                'blobSha256', ma.blob_sha256,
-                'filename', COALESCE(ma.filename, ''),
-                'contentType', COALESCE(ma.content_type, ''),
-                'sizeBytes', ma.size_bytes
-              )
-              ORDER BY COALESCE(ma.filename, ''), COALESCE(ma.content_type, ''), ma.blob_sha256, ma.size_bytes
-            ),
-            '[]'::jsonb
-          )
-            INTO v_draft_attachments
-            FROM public.message_attachments ma
-           WHERE ma.message_id = v_draft_msg.id
-             AND ma.received_at = v_draft_msg.received_at;
-
-          v_live_snap := encode(sha256(convert_to(
-            public.audit_canon(jsonb_build_object(
-              'fromAddr', COALESCE(v_draft_msg.from_addr, ''),
-              'to', COALESCE(v_draft_msg.to_addrs, '[]'::jsonb),
-              'cc', COALESCE(v_draft_msg.cc_addrs, '[]'::jsonb),
-              'bcc', COALESCE(v_draft_msg.bcc_addrs, '[]'::jsonb),
-              'subject', COALESCE(v_draft_msg.subject, ''),
-              'bodyText', COALESCE(v_draft_msg.body_text, ''),
-              'attachments', v_draft_attachments
-            )),
-            'UTF8'
-          )), 'hex');
-
-          IF v_expected_snap IS NULL OR v_live_snap <> v_expected_snap THEN
+          -- Reuse the staging digest under the draft lock. An unavailable
+          -- snapshot must fail closed just like an altered one. Compare the
+          -- staged wire headers too. Before V322 the digest omitted them, so
+          -- clearing a reply could otherwise match an ordinary draft digest.
+          v_live_snap := public.agent_pending_action_draft_snapshot(p_user_id, v_mb_id, v_draft_id);
+          IF v_expected_snap IS NULL OR
+             v_payload->>'inReplyTo' IS DISTINCT FROM v_draft_msg.in_reply_to OR
+             v_payload->>'references' IS DISTINCT FROM v_draft_msg.references_hdr OR
+             v_live_snap->>'draftSnapshotSha256' IS DISTINCT FROM v_expected_snap THEN
             RAISE EXCEPTION 'draft_modified_after_staging'
               USING ERRCODE = 'BZ331', HINT = '{"type":"draft_modified_after_staging"}';
           END IF;
@@ -286,7 +263,7 @@ BEGIN
           v_references := v_draft_msg.references_hdr;
           v_body_text := COALESCE(v_draft_msg.body_text, '');
           v_size_bytes := v_draft_msg.size_bytes;
-          v_has_att := (v_draft_msg.has_attachments OR jsonb_array_length(v_draft_attachments) > 0);
+          v_has_att := (v_draft_msg.has_attachments OR jsonb_array_length(v_live_snap->'attachments') > 0);
           v_src_id := v_draft_msg.id;
           v_src_rec := v_draft_msg.received_at;
         ELSE

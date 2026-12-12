@@ -2,7 +2,11 @@
 //! LiveKit SFU, Egress and ASR sidecars are peripherals and never stored here.
 #![forbid(unsafe_code)]
 
+pub mod http;
+pub mod livekit;
+pub mod rtc;
 pub mod sql;
+pub mod worker;
 pub use sql::SQL_CONTRACTS;
 
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};

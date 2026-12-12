@@ -2854,6 +2854,7 @@ async fn agent_write_local_and_audit_attribution_end_to_end() {
                     "name": "mail_upsert_draft",
                     "arguments": {
                         "draft_id": draft_id_str,
+                        "in_reply_to": inbox_msg_id.to_string(),
                         "subject": "Agent Draft 723 Updated",
                         "body_text": "AGENT_DRAFT_BODY_SECRET_723_V2"
                     }
@@ -2868,6 +2869,33 @@ async fn agent_write_local_and_audit_attribution_end_to_end() {
         .await
         .unwrap();
     assert_eq!(draft_mcp_update["result"]["isError"], false);
+
+    // A text edit preserves the parent selected through MCP. An explicit
+    // empty reference detaches the draft and restores its original thread.
+    for (change, expected_thread) in [
+        (
+            json!({"draftId": draft_id_str, "subject": "Still a reply"}),
+            json!(format!("th723-in-{nonce}")),
+        ),
+        (
+            json!({"draftId": draft_id_str, "inReplyTo": ""}),
+            draft_json["threadId"].clone(),
+        ),
+    ] {
+        let edited = client
+            .post(format!("{base}/api/v1/agent/mail/drafts"))
+            .header("authorization", format!("Bearer {alice_write_sja}"))
+            .header("content-type", "application/json")
+            .body(change.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(edited.status(), 200);
+        assert_eq!(
+            edited.json::<Value>().await.unwrap()["threadId"],
+            expected_thread
+        );
+    }
 
     // Delegated mailbox: denied without allow_delegated_mailboxes, allowed with it.
     let deleg_denied = client

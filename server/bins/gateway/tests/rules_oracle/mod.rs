@@ -53,7 +53,7 @@ pub fn route(action: &str) -> (&'static str, &'static str) {
         "admin-create" => ("POST", "/admin/rules"),
         "admin-update" => ("PUT", "/admin/rules/{id}"),
         "admin-delete" => ("DELETE", "/admin/rules/{id}"),
-        "admin-test" => ("POST", "/admin/rules/{id}/test"),
+        "admin-test" => ("POST", "/admin/rules/replay"),
         "template-list" => ("GET", "/admin/rule-templates"),
         "template-get" => ("GET", "/admin/rule-templates/{id}"),
         "template-resolve" => ("GET", "/admin/rule-templates/{id}/resolve"),
@@ -233,7 +233,7 @@ async fn run_at(
             if receipt {
                 let mut expected:Value=serde_json::from_slice(&std::fs::read(path)?)?;
                 let mut observation = observation;
-                normalize_issue267_expected(action, label, &mut expected, &mut observation);
+                normalize_issue267_expected(action, label, &mut expected);
                 edge_expectations::apply(action, label, &instance, &mut expected, &mut observation)?;
                 for field in ["effects","audit","notify"] {golden::compare(&expected["observation"][field],&observation[field])?;}
             } else {
@@ -268,7 +268,7 @@ async fn run_at(
             let mut expected:Value=serde_json::from_slice(&std::fs::read(path)?)?;
             if rows.exists(){let rows:Value=serde_json::from_slice(&std::fs::read(rows)?)?;golden::compare(&expected["observation"]["effects"],&rows["effects"])?;}
             let mut observation = observation;
-            normalize_issue267_expected(action, label, &mut expected, &mut observation);
+            normalize_issue267_expected(action, label, &mut expected);
                 edge_expectations::apply(action, label, &instance, &mut expected, &mut observation)?;
             let compared=golden::compare(&expected["observation"],&observation);
             if fault==Some("no-tenant-filter"){
@@ -427,58 +427,9 @@ async fn retro_sweeps(
 
 /// #267 divergences (tests/conformance/rules/divergences.json): keep frozen-Go goldens
 /// immutable and adjust in-memory expectations to assert the fixed behavior.
-fn normalize_issue267_expected(
-    action: &str,
-    label: &str,
-    expected: &mut Value,
-    observation: &mut Value,
-) {
+fn normalize_issue267_expected(action: &str, label: &str, expected: &mut Value) {
     let obs = &mut expected["observation"];
     match (action, label) {
-        // D-267-2: POST /admin/rules/{id}/test now runs rule_dry_run and returns 200.
-        ("admin-test", "success" | "transport" | "encoded-suffix" | "read-console") => {
-            let rule_id = if label == "transport" { 961003 } else { 961001 };
-            // Per-test DBs seed 2 messages for actor `a` and 2 for `b` (4 across transport).
-            let expected_matches = if label == "transport" { 4 } else { 2 };
-            // Mask dynamic messageId sequence values in observed dry-run body.
-            if let Some(raw_body) = observation["response"]["body"].as_str() {
-                if let Ok(mut parsed) = serde_json::from_str::<Value>(raw_body) {
-                    if let Some(matches) = parsed["matches"].as_array_mut() {
-                        for m in matches {
-                            if m["messageId"].as_i64().is_some_and(|id| id > 0) {
-                                m["messageId"] = json!("<message>");
-                            }
-                        }
-                    }
-                    let masked = format!("{}\n", serde_json::to_string(&parsed).unwrap());
-                    observation["response"]["body"] = json!(masked);
-                    observation["response"]["headers"]["content-length"] =
-                        json!([masked.len().to_string()]);
-                }
-            }
-            let match_item = json!({
-                "fromAddr": "oracle@example.test",
-                "messageId": "<message>",
-                "receivedAt": "<timestamp>",
-                "subject": "oracle",
-                "wouldMatch": true
-            });
-            let matches: Vec<Value> = (0..expected_matches).map(|_| match_item.clone()).collect();
-            let body = format!(
-                "{}\n",
-                serde_json::to_string(&json!({
-                    "actions": [],
-                    "conditions": [],
-                    "matches": matches,
-                    "ruleId": rule_id
-                }))
-                .unwrap()
-            );
-            obs["response"]["status"] = json!(200);
-            obs["response"]["body"] = json!(body);
-            obs["response"]["headers"]["content-type"] = json!(["application/json"]);
-            obs["response"]["headers"]["content-length"] = json!([body.len().to_string()]);
-        }
         // D-267-3: NULL-mailbox transport rules are mutable/deletable by org-wide mail.pipeline admin.
         ("admin-update", "transport") => {
             obs["response"]["status"] = json!(204);

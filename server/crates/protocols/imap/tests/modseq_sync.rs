@@ -916,8 +916,75 @@ async fn run_edge_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
         "EXPUNGE after unseen concurrent JMAP flag update must emit * VANISHED but omit [HIGHESTMODSEQ]: {exp_concurrent}"
     );
 
+    verify_rule_rescue(owner, &mut conn).await;
     let _ = send_cmd(&mut conn, "e18 LOGOUT\r\n", "e18").await;
     drop(conn);
     stop.send(true).unwrap();
     task.await.unwrap().unwrap();
+}
+
+// #767. A real IMAP self-MOVE swaps the membership but never leaves Inbox.
+async fn verify_rule_rescue(owner: &tokio_postgres::Client, conn: &mut TcpStream) {
+    owner.execute(
+        "INSERT INTO rules(mailbox_id,name,actions) VALUES ($1,'read','[{\"type\":\"mark_read\"}]')",
+        &[&MAILBOX_ID],
+    ).await.unwrap();
+    let id = deliver_msg(
+        owner,
+        "raw-767",
+        "<self@modseq554.test>",
+        "alice@ext.test",
+        "Order",
+        "Details",
+    )
+    .await;
+    let uid = || async {
+        owner
+            .query_one(
+                "SELECT mt.imap_uid FROM message_tags mt JOIN tags t ON t.id=mt.tag_id
+             WHERE t.mailbox_id=$1 AND mt.message_id=$2 AND mt.is_primary",
+                &[&MAILBOX_ID, &id],
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+    let rescued = || async {
+        owner.query_one(
+            "SELECT rescued_at IS NOT NULL FROM rule_applications WHERE mailbox_id=$1 AND message_id=$2",
+            &[&MAILBOX_ID,&id],
+        ).await.unwrap().get::<_,bool>(0)
+    };
+    let same = send_cmd(
+        conn,
+        &format!("r1 UID MOVE {} INBOX\r\n", uid().await),
+        "r1",
+    )
+    .await;
+    assert!(same.contains("r1 OK MOVE completed"), "{same}");
+    assert!(!rescued().await, "self-MOVE is not a return");
+    let away = send_cmd(
+        conn,
+        &format!("r2 UID MOVE {} Trash\r\n", uid().await),
+        "r2",
+    )
+    .await;
+    assert!(away.contains("r2 OK MOVE completed"), "{away}");
+    assert!(
+        !rescued().await,
+        "moving to Trash leaves the application unrescued"
+    );
+    let select = send_cmd(conn, "r3 SELECT Trash\r\n", "r3").await;
+    assert!(select.contains("r3 OK"), "{select}");
+    let back = send_cmd(
+        conn,
+        &format!("r4 UID MOVE {} INBOX\r\n", uid().await),
+        "r4",
+    )
+    .await;
+    assert!(back.contains("r4 OK MOVE completed"), "{back}");
+    assert!(
+        rescued().await,
+        "user MOVE back into Inbox rescues the original message"
+    );
 }

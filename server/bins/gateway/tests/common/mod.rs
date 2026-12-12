@@ -36,6 +36,19 @@ use tokio::net::TcpListener;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+/// Frozen pre-V322 fixtures never compose a reply. Assert both new fields
+/// are present and NULL before comparing every legacy column byte-for-byte.
+pub fn legacy_message_row(raw: &str) -> Result<serde_json::Value, BoxError> {
+    let mut row: serde_json::Value = serde_json::from_str(raw)?;
+    let fields = row.as_object_mut().ok_or("invalid message row")?;
+    for field in ["reply_parent_id", "reply_parent_received_at"] {
+        if fields.remove(field) != Some(serde_json::Value::Null) {
+            return Err(format!("missing or non-null {field} in a non-reply fixture").into());
+        }
+    }
+    Ok(row)
+}
+
 /// Load the assigned worker database's session revocations before admitting test requests.
 pub async fn loaded_denylist(
     db: &setjoin_conformance::harness::Db,

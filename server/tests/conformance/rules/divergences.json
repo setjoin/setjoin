@@ -43,7 +43,7 @@
     "issue": "#267",
     "reviewed": true,
     "reviewer": "wave4c (#267)",
-    "reason": "Issue #267: POST /admin/rules/{id}/test runs rule_dry_run(p_rule_id) and returns 200 with dry-run match results instead of failing with SQLSTATE 42601."
+    "reason": "Issue #267 corrected the saved rule dry-run. Issue #769 supersedes that operation with POST /admin/rules/replay. The active cases use an unsaved draft, enforce global mail.pipeline, check the core read audit and retain the frozen effects and status mutant."
   },
   {
     "id": "D-267-3",

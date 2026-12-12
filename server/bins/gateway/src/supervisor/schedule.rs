@@ -30,6 +30,53 @@ pub const DEFAULT_CLAIM_LIMIT: i32 = 4;
 /// Default scheduler poll interval.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Locks must be bounded below the idle timeout of a delete transaction.
+/// Hold the schedule row only across an individual destructive operation.
+/// Heartbeats and a successor claim can run between objects.
+#[derive(Clone)]
+pub(crate) struct ScheduledLease {
+    task: &'static str,
+    owner: String,
+    token: i64,
+}
+
+impl ScheduledLease {
+    pub(crate) fn new(
+        task: &'static str,
+        owner: &str,
+        row: &setjoin_workqueue::ScheduleRow,
+    ) -> Result<Self, String> {
+        if row.task_name != task || !row.enabled || row.lease_owner.as_deref() != Some(owner) {
+            return Err(format!("{task}: invalid worker schedule claim"));
+        }
+        Ok(Self {
+            task,
+            owner: owner.to_owned(),
+            token: row.fencing_token,
+        })
+    }
+
+    pub(crate) async fn check(&self, tx: &mut setjoin_pg::WorkerTx) -> Result<(), String> {
+        let rows = tx
+            .query(
+                "SELECT 1 FROM public.worker_schedules \
+             WHERE task_name = $1 AND fencing_token = $2 AND lease_owner = $3 \
+               AND enabled AND lease_expires_at > clock_timestamp() FOR SHARE",
+                &[
+                    (&self.task, Type::TEXT),
+                    (&self.token, Type::INT8),
+                    (&self.owner, Type::TEXT),
+                ],
+            )
+            .await
+            .map_err(|err| err.message)?;
+        if rows.is_empty() {
+            return Err(format!("{}: worker schedule lease lost", self.task));
+        }
+        Ok(())
+    }
+}
+
 /// Whether to complete the current schedule or leave it due for handover.
 pub enum CallbackOutcome {
     Completed,
@@ -157,10 +204,11 @@ pub fn recovery_cleanup_scheduled_task<S: crate::recovery_worker::ObjectStore + 
     store: Arc<S>,
     schedule_tz: &str,
 ) -> ScheduledTask {
-    let handler: ScheduleCallback = Arc::new(move |task_ctx, _row, cancel| {
+    let handler: ScheduleCallback = Arc::new(move |task_ctx, row, cancel| {
         let store = store.clone();
         Box::pin(async move {
-            crate::recovery_worker::run_supervised_tick_with_pool(&task_ctx.pool, store, cancel)
+            let lease = ScheduledLease::new(crate::recovery_worker::NAME, &task_ctx.node_id, &row)?;
+            crate::recovery_worker::run_claimed_tick(&task_ctx.pool, store, cancel, lease)
                 .await
                 .map(|()| CallbackOutcome::Completed)
         })
@@ -208,9 +256,22 @@ pub fn catalog_tasks(schedule_tz: &str) -> Vec<ScheduledTask> {
 
 /// Wave 2+ native supervised maintenance tasks outside the frozen Go 31-task
 /// `cron_catalog::CATALOG` (`#552` `scope_revocations` + `#553` `chat_changes`
-/// retention; `prune-changes-journal` remains owned by `cron_catalog::CATALOG`).
+/// retention, and #767 rule attribution expiry).
 pub fn wave2_maintenance_tasks(schedule_tz: &str) -> Vec<ScheduledTask> {
     vec![
+        ScheduledTask {
+            spec: ScheduleSpec {
+                task_name: "prune-rule-applications".to_owned(),
+                schedule_spec: "@every 1m".to_owned(),
+                timeout_secs: 30,
+                schedule_tz: schedule_tz.to_owned(),
+                credential: ScheduleCredential::Worker,
+            },
+            handler: ScheduleHandler::Sql {
+                sql: "SELECT public.prune_rule_applications(5000)",
+                credential: ScheduleCredential::Worker,
+            },
+        },
         ScheduledTask {
             spec: ScheduleSpec {
                 task_name: "prune-scope-revocations".to_owned(),
@@ -988,7 +1049,11 @@ mod tests {
         let wave2_names: Vec<&str> = wave2.iter().map(|t| t.spec.task_name.as_str()).collect();
         assert_eq!(
             wave2_names,
-            vec!["prune-scope-revocations", "prune-chat-changes"]
+            vec![
+                "prune-rule-applications",
+                "prune-scope-revocations",
+                "prune-chat-changes"
+            ]
         );
         let catalog_names: std::collections::HashSet<&str> =
             tasks.iter().map(|t| t.spec.task_name.as_str()).collect();

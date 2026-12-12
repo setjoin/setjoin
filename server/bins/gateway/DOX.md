@@ -37,6 +37,12 @@ Explicit `chat-unfurl-reap` and `mail-recovery-cleanup` entries run hourly on th
 supervisor's worker pool. Task failures during shutdown grace and a deadline that interrupts supervisor settlement propagate to the process exit status. The work-queue promoter takes precedence for
 `dispatch-scheduled-actions` when active.
 
+The leased maintenance schedule also registers `prune-rule-applications`
+every minute on the worker credential, including on a workers-only host.
+The SQL reducer removes at most 5,000 expired rows per pass and skips
+locked rows. Its deadline is 30 seconds. The [replay predicate](../../../sql/DOX.md#rule-attribution-and-rescue)
+enforces the 168-hour cutoff independently of physical cleanup.
+
 The supervisor starts `RulesRetroWorker` on every worker-bearing process with a
 verified worker pool, including `setjoind --subsystems=workers`. It claims one
 `rules.retro_chunk` lease at a time, heartbeats the claim and runs the fenced SQL
@@ -225,7 +231,11 @@ real Dispatcher through the `webhook_unguarded_export.go.txt` overlay file (`GoT
 verified under the seeded secrets), `tests/webhook_dispatch.rs`, `tests/webhook_workers_startup.rs`.
 Record: `GOFREE_RECORD_DRAIN=all GOFREE_GO_SOURCE=<sha>`.
 
-## Meet leftovers (#410)
+## Meet host adapters (#410, #683)
+
+The [Meet crate](../../crates/domains/meet/DOX.md) owns HTTP, LiveKit, RTC
+and worker orchestration. `src/meet.rs` retains gateway admission, the
+verified factory and implementations of the public database operations.
 
 - **`/rtc`, `/rtc/`** (plus `/api/rtc`, `/api/rtc/` alias, `src/rtc.rs`, F13, ON): reverse proxy to the
   LiveKit SFU signal upstream derived from `LIVEKIT_URL` (defaulting to `SFU_SIGNAL` `127.0.0.1:7880`
@@ -239,8 +249,9 @@ Record: `GOFREE_RECORD_DRAIN=all GOFREE_GO_SOURCE=<sha>`.
   `PolicyGate::check_optional_guest_belt` (active guests follow `guest_allowlist`; disallowed or off-program
   guests answer 404, inactive guests 401, unavailable state 503; unauthenticated or invalid JWTs
   proxy to the SFU for LiveKit token validation). The gateway catchall owns the `/meet` and `/meet/` fallbacks (#416).
-- **`meet-reconcile`** (`src/meet_worker.rs`): `RUST_WORKERS_ON=meet-reconcile` with
-  `GO_WORKERS_OFF=meet-reconcile` (startup refuses otherwise); worker credential, 60 s tick.
+- **`meet-reconcile`** (`src/meet_worker.rs`) binds the domain worker to
+  `WorkerSupervisor`, the dedicated worker credential, S3 and cancellation.
+  `RUST_WORKERS_ON=meet-reconcile` opts in to the 60-second tick.
   Legs and gates are Go's (`mailserver/internal/meet/worker*.go`): unconditional drains
   (recording reconcile, ingest, staging reaper, semantic sweep and exports, Drive-History,
   lease expiry) then, when `feature.meet` and LiveKit are on, lobby expiry, `ListRooms`,
@@ -303,6 +314,12 @@ have shared effects (row deletes, S3 deletes and puts): never leave both copies 
 
 ## Blob cleanup worker (#411, Wave 2.4 #551)
 
+The [Blobs crate](../../crates/domains/blobs/DOX.md) owns F16 HTTP, S3,
+retention, recovery and GC orchestration. The host binds authenticated
+principals to request adapters and the dedicated worker credential to
+maintenance adapters. The supervisor holds a current schedule lease through
+each bounded object deletion, including terminal recovery chunks.
+
 `RUST_WORKERS_ON=blob-cleanup` (alias `blob-gc`, `src/blob_cleanup.rs` + `src/blob_gc.rs`)
 runs as a distributed `WorkerSupervisor` periodic schedule (`@every 300s`,
 `timeout_secs = 300`, `safe_to_release = false`, decoupled from `cron_specs`) on
@@ -320,7 +337,8 @@ items, never aborting mid-Tx 2B):
 - **orphaned_message_blobs:** inline text is dequeued; legacy bare 64-hex rows
   present in `public.blobs` are dequeued for Mark-and-Sweep ownership; prefixed
   keys (`inbound/*`, `blobs/*`, `dmarc/*`) acquire `pg_advisory_xact_lock`,
-  re-check all 5 `raw_ref` tables, delete via `delete_blob_checked`, and dequeue.
+  re-check all raw references including active recovery quarantine, delete via
+  `delete_blob_checked`, and dequeue.
 - **abandoned `tmp/blob-upload/*` sweep:** removes staging objects older than 24h
   not referenced by any pending/leased `blob.promote_recover` or `blob.promote_verify`
   work item.
@@ -540,8 +558,10 @@ mailbox-scoped `size_bytes` update) before `jmap_email_submission_set`. Go
 error-branch reachability is recorded in the
 [JMAP harness](../../tests/conformance/jmap/README.md).
 
-F09 Rules (#329, #833) mounts 22 EdgeContract operations through the native
-route catalog. The gateway applies write-body limits and RFC 9457 responses.
+F09 Rules (#329, #833, #769) mounts 23 EdgeContract operations through the native
+route catalog. The gateway applies body limits and RFC 9457 responses.
+Unsaved transport and DLP replay require global `mail.pipeline` and
+`mail.security` respectively, audited reads and a two-second deadline.
 The sync hub delivers Rule wakeups to primary mailbox owners.
 [Family contract](../../crates/domains/rules/DOX.md).
 
@@ -1159,7 +1179,9 @@ and WebSocket under `urn:setjoin:params:jmap:mail` with `Gate::Personal` and no 
 `email_template_*`), preserving JSONB inner key order and Go HTML escaping (`raw_map`).
 `QuickStep/get` calls `quick_step_list`; `QuickStep/set` dispatches `quick_step_delete`
 (`destroy: true`) or `quick_step_set`; `QuickStep/apply` runs `ScopedQuery::QuickStepApply`
-and maps a missing/foreign message (`null`) to `notFound` (`message not found`). Oracle
+and maps a missing/foreign message (`null`) to `notFound` (`message not found`).
+Only an owner macro that starts outside Inbox and finishes inside it records
+a [rule rescue](../../../sql/DOX.md#rule-attribution-and-rescue). Oracle
 cases and mutants live in `tests/jmap_family_376.rs` and fragment
 `tests/conformance/route-catalog.d/jmap-376.json` (`no-tenant-filter` on `quick_step_list`).
 
@@ -1234,7 +1256,13 @@ TOTP refusal, and `PolicyGate::admit_with_denied_user` (`Proof::kerberos`). Test
 
 ## Mark-and-Sweep S3 Blob GC (`src/blob_gc.rs`, #550)
 
-`src/blob_gc.rs` implements the `off|shadow|live` Mark-and-Sweep S3 Blob GC worker (`BLOB_GC_MODE` env override > worker-only `blob_gc_config.mode`, default `off`), fail-closed `BYPASSRLS` and `WORM_MODE` checks, Audit V3 `app.audit_hmac_key` propagation via the transaction preamble on `WorkerPool`, Shadow zero-deletion reconciliation (`blob_gc_shadow_reconcile`), and Live Two-Transaction Sweep (Tx 2A `blob_gc_claim_purging` + Tx 2B on a pooled worker transaction with `8s` idle-in-tx timeout, per-`sha256` advisory lock, `<= 4s` bounded HTTP S3 DELETE, concurrency 1, circuit breaker, and graceful S3 403 Object Lock reversion). `src/blob_cleanup.rs` samples `GcMode` once per tick, drops its connection before invoking `BlobGcWorker::tick_with_mode`, runs Shadow before legacy cleanup, and disables legacy `process_cleanup_queue`/`retry_failed_reaps` while fencing bare 64-hex keys under `live`. Canonical S3 uploaders (`blobs.rs`, `jmap/upload.rs`, `chat_unfurl.rs`, `recovery.rs`, `platform_storage.rs`, `jmap/smime_outbound.rs`, `mailbox_io.rs`, `migration_runner/mod.rs`) serialize via `blob_gc_reactivate` / `blob_gc_register_and_reactivate`. See [blobs DOX](../../crates/domains/blobs/DOX.md) and `tests/blob_mark_and_sweep_gc.rs`.
+The [Blobs GC contract](../../crates/domains/blobs/DOX.md#mark-and-sweep-s3-blob-gc-550-v292-551-v293)
+describes mode selection, retries and lock ordering. `src/blob_gc.rs` owns
+the worker transactions, including the fresh READ COMMITTED root check
+after blocking and the audit preamble for Object Lock deferral. The
+supervisor checks its schedule owner, fencing token and expiry before a
+destructive action. Tests in `tests/blob_mark_and_sweep_gc.rs` cover a
+takeover while waiting for row locks.
 
 ## Scope-keyed `SyncWakeupHub` and live `scope_revoked` detachment (#552)
 

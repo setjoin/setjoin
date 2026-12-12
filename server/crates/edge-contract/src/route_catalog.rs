@@ -841,6 +841,7 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
             limiter: Some(RouteLimit::Admin),
         }),
         registrations: &[
+            ("POST", "/admin/dlp/replay"),
             ("GET", "/admin/rule-templates"),
             ("POST", "/admin/rule-templates"),
             ("DELETE", "/admin/rule-templates/{id}"),
@@ -854,7 +855,7 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
             ("DELETE", "/admin/rules/{id}"),
             ("GET", "/admin/rules/{id}"),
             ("PUT", "/admin/rules/{id}"),
-            ("POST", "/admin/rules/{id}/test"),
+            ("POST", "/admin/rules/replay"),
         ],
     },
     RouteGroup {

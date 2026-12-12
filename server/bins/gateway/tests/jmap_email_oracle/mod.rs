@@ -474,7 +474,7 @@ async fn rows(c: &Client, fx: &Fx, a: &Account) -> Result<Rows, BoxError> {
     {
         messages.insert(
             name_of(&fx.names, row.get(0)),
-            serde_json::from_str(&row.get::<_, String>(1))?,
+            crate::common::legacy_message_row(&row.get::<_, String>(1))?,
         );
     }
     tables.insert("messages".into(), messages);
@@ -1572,11 +1572,25 @@ async fn execute(
             } else {
                 document["observation"].clone()
             };
+        // A repeated cancellation still answers twice. V323 makes the
+        // second attempt a no-op, so the final effects, journal, counters
+        // and notifications must match exactly one successful cancellation.
+        let single_cancel = spec.case == "submission-cancel-repeat";
+        if single_cancel {
+            let once: Value = serde_json::from_slice(&std::fs::read(
+                path.with_file_name("submission-cancel.json"),
+            )?)?;
+            for field in ["effects", "notify"] {
+                expected_observation[field] = once["observation"][field].clone();
+            }
+        }
         if let Some(foreign_rows) = expected_observation
             .get_mut("foreign_effects")
             .and_then(|fe| fe.get_mut("rows"))
         {
             *foreign_rows = strip_retired_blob_effects(foreign_rows.take());
+            // A local recipient or recall notice is never the sender's copy.
+            expect_submission_state(None, foreign_rows);
         }
         let mut actual_observation = observed.clone();
         normalize_wave27_observation(
@@ -1603,12 +1617,16 @@ async fn execute(
                         .into(),
                 );
             }
-            let expected_effects =
-                if !use_baseline_for_recall_mutant && common::is_pinned(&row_path) {
-                    common::golden_doc(&row_path, "effects", &row_effects)["effects"].clone()
-                } else {
-                    row_document["effects"].clone()
-                };
+            let expected_effects = if single_cancel {
+                let once: Value = serde_json::from_slice(&std::fs::read(
+                    row_path.with_file_name("submission-cancel-row-effects.json"),
+                )?)?;
+                once["effects"].clone()
+            } else if !use_baseline_for_recall_mutant && common::is_pinned(&row_path) {
+                common::golden_doc(&row_path, "effects", &row_effects)["effects"].clone()
+            } else {
+                row_document["effects"].clone()
+            };
             let mut expected_effects = strip_retired_blob_effects(expected_effects);
             let mut actual_effects = row_effects.clone();
             normalize_wave27_row_effects_pair(
@@ -1763,7 +1781,50 @@ pub(crate) fn normalize_wave27_row_effects(val: &mut Value) {
     *arr = out;
 }
 
+// Pin the new server-only field on expected rows. Compare the complete
+// observed diff, including changes to this field and the commit-loss path.
+fn expect_submission_state(case: Option<&str>, expected: &mut Value) {
+    let rows = expected.as_array_mut().expect("message effects are a list");
+    for row in rows.iter_mut().filter(|row| row["table"] == "messages") {
+        match row["change"].as_str() {
+            Some("delete") => row["before"]["submission_handed_off"] = Value::Null,
+            Some("insert") => {
+                let outcome = match (case, row["row"].as_str()) {
+                    (
+                        Some(
+                            "submission-set-external"
+                            | "submission-set-local"
+                            | "submission-set-patch",
+                        ),
+                        Some("<new-message-1>"),
+                    ) => json!(true),
+                    (Some("submission-set-undo-window"), Some("<new-message-1>")) => json!(false),
+                    _ => Value::Null,
+                };
+                row["after"]["submission_handed_off"] = outcome;
+            }
+            Some("update")
+                if row["row"] == "<inbox-only>"
+                    && matches!(
+                        case,
+                        Some(
+                            "submission-set"
+                                | "submission-set-repeat"
+                                | "submission-undo"
+                                | "submission-undo-repeat"
+                                | "submission-undo-shared-id"
+                        )
+                    ) =>
+            {
+                row["columns"]["submission_handed_off"] = json!({"before":null,"after":false});
+            }
+            _ => {}
+        }
+    }
+}
+
 fn normalize_wave27_row_effects_pair(case: &str, expected: &mut Value, actual: &mut Value) {
+    expect_submission_state(Some(case), expected);
     normalize_wave27_row_effects(expected);
     normalize_wave27_row_effects(actual);
 

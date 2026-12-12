@@ -155,6 +155,7 @@ async fn run_case(executable: bool, protected: bool) {
             }
         }).await.map_err(|_| "startup must run an immediate cleanup tick")??;
     } else {
+        stale_cleanup_must_not_remove(&worker_dsn, &owner, store.clone()).await?;
         RecoveryCleanup::new(WorkerPool::from_dsn(&worker_dsn, 4).map_err(|e| e.0)?, store.clone())
             .tick()
             .await?;
@@ -200,4 +201,56 @@ async fn run_case(executable: bool, protected: bool) {
     };
     let expected: serde_json::Value = serde_json::from_str(golden).unwrap();
     assert_eq!(actual, expected);
+}
+
+async fn stale_cleanup_must_not_remove(
+    worker_dsn: &str,
+    owner: &tokio_postgres::Client,
+    store: Arc<Store>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use setjoin_gateway::supervisor::{
+        schedule::{recovery_cleanup_scheduled_task, ScheduleHandler},
+        SupervisorConfig, WorkerSupervisor,
+    };
+    let supervisor =
+        WorkerSupervisor::boot(SupervisorConfig::new(worker_dsn).with_node_id("recovery-worker"))
+            .await?;
+    let ctx = supervisor.ctx().clone();
+    let task = recovery_cleanup_scheduled_task(store.clone(), "UTC");
+    let ScheduleHandler::Callback { handler, .. } = task.handler else {
+        return Err("not a callback".into());
+    };
+    let schedule = &ctx.schedule_store;
+    let name = task.spec.task_name.clone();
+    schedule.register(&task.spec).await?;
+    owner.execute(
+        "UPDATE public.worker_schedules SET next_due_at = now() - interval '1 second' WHERE task_name = $1",
+        &[&name],
+    ).await?;
+    let stale = schedule
+        .claim(std::slice::from_ref(&name), &ctx.node_id, 30, 1)
+        .await?
+        .pop()
+        .ok_or("no claim")?;
+    assert!(
+        schedule
+            .release(&name, stale.fencing_token, &ctx.node_id)
+            .await?
+    );
+    let result = handler(
+        ctx.clone(),
+        stale,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    supervisor.shutdown().await?;
+    assert!(
+        store.0.lock().unwrap().is_empty(),
+        "released lease deleted quarantine bytes"
+    );
+    assert!(
+        result.is_err(),
+        "a released callback must report lease loss"
+    );
+    Ok(())
 }

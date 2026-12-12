@@ -1,0 +1,389 @@
+-- #767. Exact reply identity across creation, submission and deferred handoff.
+BEGIN;
+SELECT plan(53);
+SELECT mk_account('reply-owner') AS mb, mk_account('reply-other') AS other_mb \gset
+SELECT user_id AS actor, email AS addr FROM mailboxes WHERE id=:mb \gset
+
+CREATE FUNCTION pg_temp.receive(p_mb bigint, p_header text)
+RETURNS bigint LANGUAGE sql AS $$
+    SELECT deliver('raw-reply', p_header, 'customer@shop.test', 'Customer',
+        (SELECT email FROM mailboxes WHERE id=p_mb), '[]', '[]', '[]', 'order',
+        NULL, NULL, 'body', NULL, 100, FALSE, now(), 'pass', 'pass', 'pass', 0.0, NULL)
+$$;
+CREATE FUNCTION pg_temp.draft(p_mb bigint, p_from text, p_parent jsonb)
+RETURNS bigint LANGUAGE sql AS $$
+    SELECT (jmap_email_set_create(p_mb, jsonb_build_object('reply', jsonb_build_object(
+        'mailboxIds', jsonb_build_object(get_tag_id('Drafts',p_mb)::text,true),
+        'from', jsonb_build_array(jsonb_build_object('email',p_from)),
+        'to', '[{"email":"customer@shop.test"}]'::jsonb,
+        'subject', 'Re: order', 'inReplyTo', p_parent,
+        'bodyValues', '{"text":{"value":"Reply","partId":"text"}}'::jsonb
+    )))->'created'->'reply'->>'id')::bigint
+$$;
+
+INSERT INTO rules(mailbox_id,name,actions) VALUES (:mb, 'archive', '[{"type":"archive"}]')
+RETURNING id AS rule_id \gset
+SELECT pg_temp.receive(:mb, '<ambiguous@shop.test>') AS parent \gset
+SELECT pg_temp.receive(:mb, '<ambiguous@shop.test>') AS duplicate \gset
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_mailbox_id = :'mb';
+SET LOCAL app.current_user_id = :'actor';
+SELECT pg_temp.draft(:mb, :'addr', to_jsonb(:'parent'::text)) AS draft \gset
+SELECT results_eq(
+    format('SELECT in_reply_to, reply_parent_id, reply_parent_received_at=now(),
+            (SELECT rescue_count FROM rules WHERE mailbox_id=%s AND id=%s)
+            FROM messages WHERE mailbox_id=%s AND id=%s', :mb, :rule_id, :mb, :draft),
+    format('VALUES (%L::text, %s::bigint, true, 0::bigint)', '<ambiguous@shop.test>', :parent),
+    'quick reply records the exact local parent on the draft and waits for a successful submission');
+RESET ROLE;
+
+CREATE FUNCTION pg_temp.submit(p_mb bigint, p_actor bigint, p_draft bigint, p_options jsonb DEFAULT '{}')
+RETURNS jsonb LANGUAGE sql AS $$
+    SELECT jmap_email_submission_set(p_mb, p_actor, jsonb_build_object('sub',
+        jsonb_build_object('emailId', p_draft::text) || p_options))
+$$;
+SET LOCAL ROLE setjoin_worker;
+SELECT pg_temp.submit(:mb, :actor, :draft) AS sent \gset
+RESET ROLE;
+SELECT ok(:'sent'::jsonb->'created' ? 'sub' AND
+    (SELECT rescue_kind='reply' FROM rule_applications WHERE mailbox_id=:mb AND message_id=:parent)
+    AND (SELECT rescued_at IS NULL FROM rule_applications WHERE mailbox_id=:mb AND message_id=:duplicate)
+    AND (SELECT rescue_count=1 FROM rules WHERE mailbox_id=:mb AND id=:rule_id),
+    'only the submitted reply’s exact local parent is rescued, even with a duplicate Message-ID');
+
+SELECT pg_temp.receive(:mb, '<scheduled@shop.test>') AS scheduled_parent \gset
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.draft(:mb, :'addr', '["scheduled@shop.test"]') AS scheduled_draft \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT pg_temp.submit(:mb, :actor, :scheduled_draft, jsonb_build_object('sendAt',now()+interval '1 hour'));
+SELECT is(rule_was_rescued(:mb, :scheduled_parent, now(), NULL), false,
+    'a scheduled submission is not yet a reply');
+UPDATE scheduled_actions SET fire_at=now() WHERE mailbox_id=:mb AND action_kind='send'
+    AND payload->>'message_id'=:'scheduled_draft';
+SELECT scheduled_action_send(a) FROM scheduled_actions a WHERE mailbox_id=:mb AND action_kind='send'
+    AND payload->>'message_id'=:'scheduled_draft';
+SELECT is(rule_was_rescued(:mb, :scheduled_parent, now(), NULL), true,
+    'a scheduled JMAP reply counts when the handler accepts the outbound message');
+RESET ROLE;
+
+SELECT pg_temp.receive(:mb, '<undo@shop.test>') AS undo_parent \gset
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.draft(:mb, :'addr', to_jsonb(:'undo_parent'::text)) AS undo_draft \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT (pg_temp.submit(:mb, :actor, :undo_draft, '{"onSendUndoWindowSeconds":5}')
+        ->'created'->'sub'->>'id')::bigint AS undo_sent \gset
+SELECT is(rule_was_rescued(:mb, :undo_parent, now(), NULL), false,
+    'the Webmail undo window defers rescue until submission becomes irrevocable');
+UPDATE outbound_queue SET next_attempt_at=now() WHERE mailbox_id=:mb AND message_pk=:undo_sent;
+SELECT drain_outbound_queue(true);
+SELECT is(rule_was_rescued(:mb, :undo_parent, now(), NULL), true,
+    'releasing an undoable reply records its exact parent');
+RESET ROLE;
+
+-- ForceRetry is also a first release, even before the undo timer expires.
+SELECT pg_temp.receive(:mb, '<early@shop.test>') AS early_parent \gset
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.draft(:mb, :'addr', to_jsonb(:'early_parent'::text)) AS early_draft \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT (pg_temp.submit(:mb, :actor, :early_draft, '{"onSendUndoWindowSeconds":60}')
+        #>>'{created,sub,id}')::bigint AS early_sent \gset
+SELECT id AS queue_id FROM outbound_queue WHERE mailbox_id=:mb AND message_pk=:early_sent
+    AND status='deferred' AND attempt_count=0 AND next_attempt_at>now() \gset
+SELECT rescue_count AS before_retry FROM rules WHERE mailbox_id=:mb AND id=:rule_id \gset
+SELECT is(rust_mailsec_queue_retry(:queue_id),true,'the worker releases a deferred first attempt early');
+SELECT throws_ok(format('SELECT public.undo_send(%s,%s)',:mb,:early_sent),
+    'BZ022','Undo window has expired','a forced release closes undo immediately');
+SELECT ok(rule_was_rescued(:mb,:early_parent,now(),NULL)
+    AND (SELECT rescue_count=:before_retry+1 FROM rules WHERE mailbox_id=:mb AND id=:rule_id),
+    'early release rescues the exact parent immediately');
+UPDATE outbound_queue SET status='deferred',attempt_count=1,next_attempt_at=now()+interval '1 hour'
+ WHERE mailbox_id=:mb AND message_pk=:early_sent;
+SELECT rust_mailsec_queue_retry(:queue_id);
+DELETE FROM outbound_queue WHERE mailbox_id=:mb AND message_pk=:early_sent;
+SET LOCAL ROLE setjoin_app;
+SELECT ok((SELECT rule_replay_eligible(m.mailbox_id,m.id,m.received_at,m.is_draft,m.scheduled_at,m.submission_handed_off)
+    FROM messages m WHERE m.mailbox_id=:mb AND m.id=:early_sent)
+    AND (SELECT rescue_count=:before_retry+1 FROM rules WHERE mailbox_id=:mb AND id=:rule_id),
+    'early release stays eligible after queue cleanup and retry never rescues twice');
+RESET ROLE;
+
+SELECT pg_temp.receive(:mb, '<smtp@shop.test>') AS smtp_parent \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT smtp_submission_send(:actor, :mb, 'raw/smtp', '<reply@shop.test>', :'addr',
+    '[{"email":"customer@shop.test"}]', '[]', '[]', 'Re: order', '<smtp@shop.test>', NULL,
+    'Reply', NULL, 100, false, NULL, '["customer@shop.test"]');
+SELECT is(rule_was_rescued(:mb, :smtp_parent, now(), NULL), true,
+    'an authenticated SMTP submission with a unique In-Reply-To rescues the parent');
+RESET ROLE;
+
+SELECT pg_temp.receive(:mb, '<held@shop.test>') AS held_parent \gset
+SELECT user_id AS approver FROM account_scope(:other_mb) \gset
+UPDATE feature_toggles SET enabled=true WHERE key='approval.mail_external';
+INSERT INTO approval_policies(consumer_type,name,priority,conditions,requires_approval,approver_spec)
+VALUES ('mail.external_send','hold-replies',10,'{"external":true}',true,
+        jsonb_build_object('kind','named','user_id',:approver));
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.draft(:mb, :'addr', to_jsonb(:'held_parent'::text)) AS held_draft \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT is((pg_temp.submit(:mb, :actor, :held_draft)->'created'->'sub'->>'heldForApproval')::bool,
+    true, 'approval policy holds this reply');
+SELECT is(rule_was_rescued(:mb, :held_parent, now(), NULL), false, 'a hold is not a rescue');
+SET LOCAL app.mail_approval_request_id = '0';
+SELECT is(mail_external_approval_decide(
+    (SELECT id FROM approval_requests WHERE requester_user_id=:actor AND status='pending'),
+    :approver,'approve','ok'), 'applied', 'approval releases the held reply');
+SELECT is(rule_was_rescued(:mb, :held_parent, now(), NULL), true, 'release rescues the exact draft parent');
+SELECT is(current_setting('app.mail_approval_request_id',true),'0',
+    'approval scopes its own request to one replay and restores the previous context');
+SET LOCAL app.mail_approval_request_id = '';
+SELECT pg_temp.receive(:mb,'<replaced@shop.test>') AS gone \gset
+SELECT * FROM smtp_submission_send(:actor,:mb,'raw-replace','<held-reply@shop.test>',:'addr',
+    '[{"email":"customer@shop.test"}]','[]','[]','Re: order','<replaced@shop.test>',NULL,
+    'Reply',NULL,100,false,NULL,'["customer@shop.test"]');
+DELETE FROM messages WHERE mailbox_id=:mb AND id=:gone;
+SELECT pg_temp.receive(:mb,'<replaced@shop.test>') AS replacement \gset
+SELECT mail_external_approval_decide(
+    (SELECT id FROM approval_requests WHERE requester_user_id=:actor AND status='pending'),
+    :approver,'approve','ok') AS released \gset
+SELECT ok(:'released'='applied' AND NOT rule_was_rescued(:mb,:replacement,now(),NULL)
+    AND (SELECT reply_parent_id IS NULL AND reply_parent_received_at IS NULL FROM messages
+         WHERE mailbox_id=:mb AND message_id='<held-reply@shop.test>'),
+    'approval cannot rebind a held SMTP reply to a later copy of the same wire Message-ID');
+
+-- A draft can disappear while the request is pending. A duplicate header
+-- remains safe when the original submission identified the exact local id.
+SELECT pg_temp.receive(:mb,'<held-duplicate@shop.test>') AS chosen \gset
+SELECT pg_temp.receive(:mb,'<held-duplicate@shop.test>') AS unchosen \gset
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.draft(:mb,:'addr',to_jsonb(:'chosen'::text)) AS gone_draft \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT pg_temp.submit(:mb,:actor,:gone_draft);
+SELECT id AS request FROM approval_requests WHERE requester_user_id=:actor AND status='pending' \gset
+SELECT delete_draft_message(:gone_draft,now(),:mb);
+SELECT mail_external_approval_decide(:request,:approver,'approve','ok');
+SELECT ok(rule_was_rescued(:mb,:chosen,now(),NULL) AND NOT rule_was_rescued(:mb,:unchosen,now(),NULL)
+    AND NOT EXISTS (SELECT 1 FROM messages WHERE mailbox_id=:mb AND id=:gone_draft),
+    'the approved JMAP reply retains its exact parent after removal of the source draft');
+SELECT throws_ok(format('SELECT mail_external_approval_decide(%s,%s,''approve'',''again'')',:request,:approver),
+    'BZ108',NULL,'an applied reply cannot be approved twice');
+
+CREATE FUNCTION pg_temp.hold_smtp(p_mb bigint,p_actor bigint,p_header text)
+RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE
+    v_id bigint;
+BEGIN
+    PERFORM smtp_submission_send(p_actor,p_mb,'raw-held','<reply-'||p_header||'>',
+        (SELECT email FROM mailboxes WHERE id=p_mb),
+        '[{"email":"customer@shop.test"}]','[]','[]','Re: order',p_header,NULL,
+        'Reply',NULL,100,false,NULL,'["customer@shop.test"]');
+    SELECT id INTO STRICT v_id FROM approval_requests WHERE requester_user_id=p_actor
+        AND consumer_type='mail.external_send' AND status='pending';
+    RETURN v_id;
+END;
+$$;
+
+SELECT pg_temp.receive(:mb,'<held-first@shop.test>') AS first_copy \gset
+SELECT pg_temp.hold_smtp(:mb,:actor,'held-first@shop.test') AS request \gset
+SELECT pg_temp.receive(:mb,'<held-first@shop.test>') AS second_copy \gset
+SELECT mail_external_approval_decide(:request,:approver,'approve','ok');
+SELECT ok(rule_was_rescued(:mb,:first_copy,now(),NULL) AND NOT rule_was_rescued(:mb,:second_copy,now(),NULL),
+    'a new duplicate does not displace the sole parent present at SMTP submission');
+
+SELECT pg_temp.hold_smtp(:mb,:actor,'held-first@shop.test') AS request \gset
+DELETE FROM messages WHERE mailbox_id=:mb AND id=:first_copy;
+SELECT mail_external_approval_decide(:request,:approver,'approve','ok');
+SELECT is(rule_was_rescued(:mb,:second_copy,now(),NULL),false,
+    'approval does not resolve a formerly ambiguous SMTP header after one duplicate disappears');
+SELECT pg_temp.hold_smtp(:mb,:actor,'late@shop.test') AS request \gset
+SELECT pg_temp.receive(:mb,'<late@shop.test>') AS late \gset
+SELECT mail_external_approval_decide(:request,:approver,'approve','ok');
+SELECT is(rule_was_rescued(:mb,:late,now(),NULL),false,
+    'an initially missing SMTP parent remains unresolved at approval');
+SELECT pg_temp.hold_smtp(:mb,:actor,'late@shop.test') AS legacy \gset
+UPDATE approval_requests SET payload=payload-'reply_parent'
+ WHERE id=:legacy AND requester_user_id=:actor AND consumer_type='mail.external_send';
+SELECT mail_external_approval_decide(:legacy,:approver,'approve','ok') AS legacy_result \gset
+SELECT ok(:'legacy_result'='applied' AND NOT rule_was_rescued(:mb,:late,now(),NULL),
+    'approval of a pre-upgrade hold without a snapshot sends without resolving a new parent');
+SELECT pg_temp.hold_smtp(:mb,:actor,'late@shop.test') AS request \gset
+SELECT is(mail_external_approval_decide(:request,:approver,'deny','declined'),'denied',
+    'the approver may reject a pending SMTP reply');
+SELECT is(rule_was_rescued(:mb,:late,now(),NULL),false,'a denied reply cannot rescue a message');
+SELECT pg_temp.hold_smtp(:mb,:actor,'late@shop.test') AS request \gset
+SET LOCAL ROLE setjoin_app;
+SELECT is(approval_request_cancel(:request,:actor),'cancelled','the owner can withdraw the approval request');
+SET LOCAL ROLE setjoin_worker;
+SELECT ok(NOT rule_was_rescued(:mb,:late,now(),NULL)
+    AND NULLIF(current_setting('app.mail_approval_request_id',true),'') IS NULL,
+    'cancellation leaves no rescue or replay context');
+RESET ROLE;
+UPDATE feature_toggles SET enabled=false WHERE key='approval.mail_external';
+
+SELECT pg_temp.receive(:mb, '<cancel@shop.test>') AS cancel_parent \gset
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.draft(:mb, :'addr', to_jsonb(:'cancel_parent'::text)) AS cancel_draft \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT pg_temp.submit(:mb, :actor, :cancel_draft, jsonb_build_object('sendAt',now()+interval '1 hour'));
+SELECT is((message_cancel(:mb, :cancel_draft)->>'cancelled')::boolean,true,'pending scheduled reply cancelled');
+SELECT is(rule_was_rescued(:mb,:cancel_parent,now(),NULL),false,'cancelled scheduled reply never counts');
+
+SELECT pg_temp.submit(:mb,:actor,:cancel_draft,jsonb_build_object('sendAt',now()+interval '2 hours'));
+UPDATE scheduled_actions SET fire_at=now() WHERE mailbox_id=:mb AND action_kind='send'
+    AND status='pending' AND payload->>'message_id'=:'cancel_draft';
+DELETE FROM messages WHERE mailbox_id=:mb AND id=:cancel_draft;
+SELECT is((SELECT scheduled_action_send(a) FROM scheduled_actions a
+            WHERE a.mailbox_id=:mb AND a.action_kind='send' AND a.status='pending'
+              AND a.payload->>'message_id'=:'cancel_draft'),
+    '{"status":"permanent_fail","note":"scheduled message not found"}'::jsonb,
+    'a due action fails specifically because the scheduled draft disappeared');
+SELECT is(rule_was_rescued(:mb,:cancel_parent,now(),NULL),false,'failed scheduled reply never counts');
+RESET ROLE;
+
+SELECT pg_temp.receive(:mb, '<quota@shop.test>') AS quota_parent \gset
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.draft(:mb, :'addr', to_jsonb(:'quota_parent'::text)) AS quota_draft \gset
+SET LOCAL ROLE setjoin_worker;
+UPDATE mailboxes SET sending_quota_reset_at=CURRENT_DATE, sending_sent_today=sending_quota_day WHERE id=:mb;
+SELECT is(pg_temp.submit(:mb,:actor,:quota_draft)#>>'{notCreated,sub,type}','overQuota',
+    'failed send reports the original quota error');
+SELECT is(rule_was_rescued(:mb,:quota_parent,now(),NULL),false,'a failed send leaves no rescue');
+UPDATE mailboxes SET sending_sent_today=0 WHERE id=:mb;
+SELECT (pg_temp.submit(:mb, :actor, :quota_draft, '{"onSendUndoWindowSeconds":60}')
+        ->'created'->'sub'->>'id')::bigint AS quota_sent \gset
+SELECT is((undo_send(:mb,:quota_sent)->>'undone')::boolean,true,'undo cancels the retried submission');
+SELECT drain_outbound_queue(true);
+SELECT is(rule_was_rescued(:mb,:quota_parent,now(),NULL),false,'undo before release leaves no rescue');
+RESET ROLE;
+
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.draft(:mb, :'addr', '["ambiguous@shop.test"]') AS ambiguous_draft \gset
+SELECT is((SELECT reply_parent_id FROM messages WHERE mailbox_id=:mb AND id=:ambiguous_draft),
+    NULL::bigint, 'an ambiguous RFC Message-ID never picks an arbitrary parent');
+SELECT jmap_email_set_update(:mb, jsonb_build_object(:'duplicate', '{"keywords/$answered":true}'::jsonb));
+SELECT ok((SELECT is_answered FROM messages WHERE mailbox_id=:mb AND id=:duplicate)
+    AND NOT rule_was_rescued(:mb,:duplicate,now(),NULL), 'an imported answered flag has no submission');
+SET LOCAL ROLE setjoin_worker;
+SELECT ok(pg_temp.submit(:mb,:actor,:ambiguous_draft)->'created' ? 'sub',
+    'ambiguity does not prevent sending');
+SELECT is(rule_was_rescued(:mb,:duplicate,now(),NULL),false,'ambiguous reply cannot rescue the duplicate');
+RESET ROLE;
+
+SELECT pg_temp.receive(:other_mb,'<foreign@shop.test>') AS foreign_parent \gset
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.draft(:mb, :'addr', to_jsonb(:'foreign_parent'::text)) AS foreign_draft \gset
+SELECT is((SELECT reply_parent_id FROM messages WHERE mailbox_id=:mb AND id=:foreign_draft),
+    NULL::bigint,'a foreign local id cannot establish a parent');
+
+SELECT pg_temp.draft(:mb, :'addr', to_jsonb(:'duplicate'::text)) AS wrong_draft \gset
+RESET ROLE;
+UPDATE messages SET reply_parent_received_at=now()-interval '1 microsecond'
+ WHERE mailbox_id=:mb AND id=:wrong_draft;
+SET LOCAL ROLE setjoin_worker;
+SELECT ok(pg_temp.submit(:mb,:actor,:wrong_draft)->'created' ? 'sub', 'stale reference still sends');
+SELECT is(rule_was_rescued(:mb,:duplicate,now(),NULL),false,
+    'a stale parent timestamp cannot match by local id or Message-ID alone');
+RESET ROLE;
+
+SELECT pg_temp.receive(:mb,'<angle@shop.test>') AS angle \gset
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.draft(:mb, :'addr','["<<angle@shop.test>>"]') AS bad_header \gset
+SELECT is((SELECT reply_parent_id FROM messages WHERE id=:bad_header AND mailbox_id=:mb),
+    NULL::bigint,'malformed nested angle brackets cannot become a valid local parent');
+RESET ROLE;
+
+SELECT pg_temp.receive(:mb,'<old@shop.test>') AS old_parent \gset
+SELECT pg_temp.receive(:mb,'<new@shop.test>') AS new_parent \gset
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.draft(:mb,:'addr',to_jsonb(:'old_parent'::text)) AS edited \gset
+SET LOCAL app.current_agent_grant_id = '303';
+SELECT agent_mail_upsert_draft(:mb,:actor,:edited,
+    jsonb_build_object('inReplyTo',:'new_parent','reply_parent_id',:old_parent)) AS edit \gset
+SET LOCAL app.current_agent_grant_id = '';
+SET LOCAL ROLE setjoin_worker;
+SELECT (pg_temp.submit(:mb,:actor,:edited)#>>'{created,sub,id}')::bigint AS edited_sent \gset
+SELECT ok(:'edit'::jsonb->>'threadId'='new@shop.test'
+    AND (SELECT in_reply_to='<new@shop.test>' AND thread_id='new@shop.test'
+                AND reply_parent_id=:new_parent AND reply_parent_received_at=now()
+                AND position(E'\r\nIn-Reply-To: <new@shop.test>\r\n' IN raw_ref)>0
+         FROM messages WHERE mailbox_id=:mb AND id=:edited_sent)
+    AND rule_was_rescued(:mb,:new_parent,now(),NULL) AND NOT rule_was_rescued(:mb,:old_parent,now(),NULL),
+    'an owner sending an agent-retargeted draft replies only to the new wire and local parent');
+RESET ROLE;
+
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.draft(:mb,:'addr',to_jsonb(:'duplicate'::text)) AS kept \gset
+SELECT pg_temp.draft(:mb,:'addr',to_jsonb(:'old_parent'::text)) AS cleared \gset
+SELECT pg_temp.draft(:mb,:'addr',to_jsonb(:'old_parent'::text)) AS invalid_edit \gset
+SET LOCAL app.current_agent_grant_id = '303';
+SELECT agent_mail_upsert_draft(:mb,:actor,:kept,'{"bodyText":"Updated"}');
+SELECT ok((SELECT in_reply_to='<ambiguous@shop.test>' AND reply_parent_id=:duplicate
+               AND reply_parent_received_at=now() AND thread_id='ambiguous@shop.test'
+               AND position(E'\r\nIn-Reply-To: <ambiguous@shop.test>\r\n' IN raw_ref)>0
+          FROM messages WHERE mailbox_id=:mb AND id=:kept),
+    'a body edit keeps the exact id and timestamp even when the wire Message-ID is ambiguous');
+SELECT agent_mail_upsert_draft(:mb,:actor,:cleared,'{"inReplyTo":""}');
+SELECT agent_mail_upsert_draft(:mb,:actor,:invalid_edit,'{"inReplyTo":"<ambiguous@shop.test>"}');
+SELECT ok((SELECT count(*)=2 FROM messages WHERE mailbox_id=:mb AND id IN (:cleared,:invalid_edit)
+           AND reply_parent_id IS NULL AND reply_parent_received_at IS NULL AND in_reply_to IS NULL
+           AND thread_id=trim(both '<>' FROM message_id) AND position('In-Reply-To:' IN raw_ref)=0),
+    'cleared and ambiguous references remove stale parent metadata, thread and wire header');
+SELECT agent_mail_upsert_draft(:mb,:actor,:invalid_edit,jsonb_build_object('inReplyTo',:'old_parent'));
+SELECT agent_mail_upsert_draft(:mb,:actor,:invalid_edit,jsonb_build_object('inReplyTo',:'foreign_parent'));
+SELECT ok((SELECT reply_parent_id IS NULL AND reply_parent_received_at IS NULL AND in_reply_to IS NULL
+                AND position('In-Reply-To:' IN raw_ref)=0 FROM messages WHERE mailbox_id=:mb AND id=:invalid_edit),
+    'a local id from a different mailbox cannot select a parent or keep the preceding one');
+SET LOCAL app.current_agent_grant_id = '';
+SET LOCAL ROLE setjoin_worker;
+SELECT pg_temp.submit(:mb,:actor,:cleared) AS detached \gset
+SELECT ok(:'detached'::jsonb->'created' ? 'sub'
+    AND NOT rule_was_rescued(:mb,:old_parent,now(),NULL),
+    'owner submission of a detached draft cannot rescue its previous parent');
+SELECT pg_temp.submit(:mb,:actor,:kept,jsonb_build_object('sendAt',now()+interval '1 hour'));
+SELECT pg_temp.submit(:mb,:actor,:invalid_edit,jsonb_build_object('sendAt',now()+interval '1 hour'));
+SELECT ok(NOT rule_was_rescued(:mb,:duplicate,now(),NULL) AND NOT rule_was_rescued(:mb,:old_parent,now(),NULL),
+    'scheduling edited drafts is not a rescue');
+UPDATE scheduled_actions SET fire_at=now() WHERE mailbox_id=:mb AND action_kind='send'
+    AND payload->>'message_id' IN (:'kept',:'invalid_edit');
+SELECT scheduled_action_send(a) FROM scheduled_actions a WHERE mailbox_id=:mb AND action_kind='send'
+    AND payload->>'message_id' IN (:'kept',:'invalid_edit');
+SELECT ok(rule_was_rescued(:mb,:duplicate,now(),NULL) AND NOT rule_was_rescued(:mb,:old_parent,now(),NULL)
+    AND (SELECT count(*)=2 FROM outbound_queue_hot WHERE mailbox_id=:mb AND message_id IN
+         (SELECT message_id FROM messages WHERE mailbox_id=:mb AND id IN (:kept,:invalid_edit))),
+    'scheduled release counts only the preserved exact parent even though both drafts were sent');
+
+-- Inconsistent stored metadata must not turn the draft's own header into
+-- proof that the referenced parent has that header.
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.draft(:mb,:'addr',to_jsonb(:'old_parent'::text)) AS stale_draft \gset
+SET LOCAL ROLE setjoin_worker;
+UPDATE messages SET reply_parent_id=:old_parent, in_reply_to='<new@shop.test>'
+ WHERE mailbox_id=:mb AND id=:stale_draft;
+SELECT pg_temp.submit(:mb,:actor,:stale_draft) AS stale_submission \gset
+SELECT ok(:'stale_submission'::jsonb->'created' ? 'sub' AND NOT rule_was_rescued(:mb,:old_parent,now(),NULL),
+    'a draft header that differs from the exact local parent still sends without a false rescue');
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.draft(:mb,:'addr',to_jsonb(:'old_parent'::text)) AS stale_scheduled \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT pg_temp.submit(:mb,:actor,:stale_scheduled,jsonb_build_object('sendAt',now()+interval '1 hour'));
+UPDATE messages SET in_reply_to=NULL WHERE mailbox_id=:mb AND id=:stale_scheduled;
+UPDATE scheduled_actions SET fire_at=now() WHERE mailbox_id=:mb AND action_kind='send'
+    AND payload->>'message_id'=:'stale_scheduled';
+SELECT scheduled_action_send(a) AS handoff FROM scheduled_actions a WHERE mailbox_id=:mb AND action_kind='send'
+    AND payload->>'message_id'=:'stale_scheduled' \gset
+SELECT ok(:'handoff'::jsonb->>'status'='ok' AND NOT rule_was_rescued(:mb,:old_parent,now(),NULL),
+    'scheduled handoff ignores stale local metadata after the wire reference is cleared');
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.draft(:mb,:'addr',to_jsonb(:'old_parent'::text)) AS stale_undo \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT (pg_temp.submit(:mb,:actor,:stale_undo,'{"onSendUndoWindowSeconds":60}')#>>'{created,sub,id}')::bigint
+    AS stale_sent \gset
+UPDATE messages SET in_reply_to=NULL WHERE mailbox_id=:mb AND id=:stale_sent;
+UPDATE outbound_queue SET next_attempt_at=now() WHERE mailbox_id=:mb AND message_pk=:stale_sent;
+SELECT drain_outbound_queue(true);
+SELECT ok(EXISTS (SELECT 1 FROM outbound_queue WHERE mailbox_id=:mb AND message_pk=:stale_sent AND status='pending')
+    AND NOT rule_was_rescued(:mb,:old_parent,now(),NULL),
+    'undo-window release also verifies the parent against the submitted reference');
+RESET ROLE;
+
+SELECT * FROM finish();
+ROLLBACK;

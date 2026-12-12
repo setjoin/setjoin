@@ -10,12 +10,15 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
 - `Cargo.toml` — workspace (resolver 2, edition 2021, `rust-version` 1.97.1):
   - `bins/` (`gateway` -> `setjoin-server`, `auth` -> `setjoin-auth`, `setjoind`, `mailctl`, `asrbot` -> `asrbotd`, `updater` -> `setjoin-updater`, `release` -> `setjoin-release`).
   - `crates/` (foundations `authz`, `contracts`, `http-wire`, `db`, `pg`, `pg-mint`, `schema`, `sql-catalog`, `config-secret`, `boot`, `threat`, `tls`, `push`, `backup`, `workqueue`, `search`, `edge-contract`, `release-format`, `mime`, `spam`, `certificates`, `calendar-format`; `domains/*`; `protocols/*`).
+  - [Blobs](crates/domains/blobs/DOX.md) owns HTTP, S3, recovery and GC. [Meet](crates/domains/meet/DOX.md) owns HTTP, RTC, LiveKit and reconciliation. The host binds verified identities, worker credentials and supervision.
   - `tests/conformance` and `tests/sql-contracts` — DB-backed parity/golden harness and disposable-Postgres SQL verifier (`DOX.md#conformance-harness-contract`).
 - `fuzz/` — standalone libFuzzer parser harness (excluded from main workspace); see [fuzz/README.md](fuzz/README.md).
 - `tools/bench-mark-read/` — standalone benchmark package; see [benchmark details](DOX.md#benchmark-details).
 - Full per-crate/per-binary ownership catalog and companion `DOX.md` links: [DOX.md](DOX.md#workspace-layout-and-crate-ownership).
 
 ## Local contracts
+
+- [Mail policy replay](crates/domains/rules/DOX.md#admin-policy-replay) requires live global grants and audit before an org-wide read. The [PG read handles](crates/pg/DOX.md#capability-handles-recyclingmethodfast-and-1-rtt-pipelining-540) can tighten the local deadline.
 
 - A write is one Rust statement only when the entire transaction is that single statement, with no other write, audit, state bump or notify; otherwise call a reducer owning the transaction. When in doubt use a reducer (ARCH-028, ARCH-031, #243).
 - Family isolation and licence policy: [dependency guards](DOX.md#family-dependency-guards).
@@ -46,4 +49,5 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
 - Runtime cron, blob GC and recovery use supervisor schedule leases and the dedicated worker pool.
 - `crates/pg/tests/workers.rs` and `bins/gateway/tests/workers.rs` cover cron/interval scheduling, locks, cancellation, and denylist oracle.
 - Conformance, JMAP DB tests, guard self-test, gateway coverage, RP07/stalled-read, and image qualification: [DOX.md](DOX.md#conformance-and-jmap-db-tests), [DOX.md](DOX.md#verification-detail), [DOX.md](DOX.md#manual-evidence-and-image-qualification).
+- [Rule application evidence](../sql/DOX.md#rule-attribution-and-rescue) spans the gateway worker scheduler, JMAP, IMAP, [agent draft edits](crates/domains/agent/DOX.md#reply-drafts) and submission. The [setjoind checks](bins/setjoind/DOX.md#verification) exercise account isolation, retries and idle cleanup.
 - `bins/gateway/tests/jmap_db.rs` verifies shared authz ignores request-supplied identity/scope and enforces guest belts.

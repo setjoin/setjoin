@@ -566,26 +566,12 @@ pub(super) fn smime_trust_listener(
     Ok(Some(Arc::new(SmimeTrustListener::new(cache, direct))))
 }
 
-/// `RUST_WORKERS_ON=meet-reconcile` takes Go's `meet-reconcile` (#410): room,
-/// egress, recording, semantic, Drive-History and captions convergence. It
-/// writes to the database, calls LiveKit/Egress/the ASR bot and moves objects,
-/// so two copies would double every effect: Go must be off first. Worker
-/// credential (cross-tenant sweeps) with the audit keys on the session.
-pub(super) fn meet_reconcile_worker() -> Result<Option<crate::meet_worker::MeetReconcile>, String> {
-    use crate::meet_worker::NAME;
-    if !listed("RUST_WORKERS_ON", NAME) {
-        return Ok(None);
-    }
-    let pool = worker_pool(2)?.with_audit_keys(
-        std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
-        std::env::var("AUDIT_HMAC_KEY").unwrap_or_default(),
-    );
-    let store = crate::recovery_worker::S3Store::from_env()?;
-    Ok(Some(crate::meet_worker::MeetReconcile::new(
-        pool,
-        crate::meet_livekit::LiveKit::from_env(),
-        Some(store),
-    )))
+/// Resolve storage before starting supervised recording and room reconciliation.
+/// The supervisor supplies the preflighted worker credential and audit keys.
+pub(super) fn meet_reconcile_store() -> Result<Option<crate::recovery_worker::S3Store>, String> {
+    listed("RUST_WORKERS_ON", crate::meet_worker::NAME)
+        .then(crate::recovery_worker::S3Store::from_env)
+        .transpose()
 }
 
 /// `RUST_WORKERS_ON=dmarc-report` takes Go's `dmarc-report` (#324): the daily DMARC aggregate
@@ -981,7 +967,7 @@ mod tests {
         assert!(secevents_worker().is_ok());
         assert!(tls_rpt_worker().is_ok());
         assert!(subscription_sync().is_ok());
-        assert!(meet_reconcile_worker().is_ok());
+        assert!(meet_reconcile_store().unwrap().is_some());
         assert!(push_drain_worker().is_ok());
         let _ = notify_drain_worker(false);
         let _ = drive_maintenance_worker();

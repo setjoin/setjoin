@@ -266,11 +266,29 @@ pub const ADMIN_DELETE: SqlContract = SqlContract {
     audit: SqlAuditPosture::ReducerWritesCoreAudit,
 };
 
-pub const ADMIN_TEST_DRY_RUN: SqlContract = SqlContract {
-    id: "rules.admin_test_dry_run",
+pub const ADMIN_TRANSPORT_REPLAY: SqlContract = SqlContract {
+    id: "rules.admin_transport_replay",
     domain: "rules",
-    sql: "SELECT rule_dry_run($1)::text",
-    params: &[Type::INT8],
+    sql: "SELECT public.admin_transport_replay($1::text::jsonb,$2::text::jsonb)::text",
+    params: &[Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::AdminRead,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const ADMIN_DLP_REPLAY: SqlContract = SqlContract {
+    id: "rules.admin_dlp_replay",
+    domain: "rules",
+    sql: "SELECT public.admin_dlp_replay($1,$2,$3,$4,$5,$6)::text",
+    params: &[
+        Type::TEXT_ARRAY,
+        Type::TEXT_ARRAY,
+        Type::FLOAT4,
+        Type::TEXT_ARRAY,
+        Type::INT8,
+        Type::TEXT,
+    ],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::AdminRead,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -466,7 +484,8 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     ADMIN_FORWARDING_SAVE,
     ADMIN_UPDATE,
     ADMIN_DELETE,
-    ADMIN_TEST_DRY_RUN,
+    ADMIN_TRANSPORT_REPLAY,
+    ADMIN_DLP_REPLAY,
     AUTHORITY_RESOLVE,
     AUTHORITY_DENIED_AUDIT,
     TEMPLATE_LIST_ADMIN,

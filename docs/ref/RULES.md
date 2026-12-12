@@ -217,17 +217,31 @@ OS-level mail category colour). Clients MUST NOT attempt server-side
 actions — `move_to`, `flag`, etc. round-trip through JMAP even if they
 appear in `both` rules, so server state remains authoritative.
 
-## Preview a saved rule
+## Preview an unsaved policy
 
-`POST /api/admin/rules/{id}/test` calls `rule_dry_run(p_rule_id)` in a
-read-only admin transaction. The reducer evaluates the
-stored condition tree against up to 20 recent tagged messages from the past
-seven days, newest first. A mailbox-scoped rule samples that mailbox. A
-transport rule without a mailbox samples across mailboxes.
+In Admin Portal → Mail Rules, preview a draft before saving or enabling it.
+The previous saved-rule test URL has been retired. Each preview requires a
+current organization-wide grant and a committed access audit. The server
+checks the newest 1,000 messages across mailboxes from the last 90 days,
+including untagged archived mail and excluding drafts and deleted messages.
+Requests are capped at 64 KiB. A two-second timeout returns 503 with no partial results.
 
-The response includes `ruleId`, `conditions`, `actions` and a `matches` array.
-Each sampled message contributes its `messageId`, `receivedAt`, `fromAddr`,
-`subject` and `wouldMatch` result. Preview leaves the messages untouched.
+| POST operation | Global grant | Draft and output |
+| --- | --- | --- |
+| `/api/admin/rules/replay` | `mail.pipeline` | Supply `conditions` and `actions`. Each of `sampleMatches` and `hurtMatches` contains up to 25 header records with `messageId`, `receivedAt`, `fromAddr` and `subject`. |
+| `/api/admin/dlp/replay` | `mail.security` | Supply `regexPatterns`, `keywords`, `minConfidence` (0–1), `blockedFileTypes`, `maxAttachmentSize` (bytes, zero disables the cap) and `action`. The `reasons` array groups counts by the first matching `reasonKind` of `regex`, `keywords`, `attachment_type` or `attachment_size`. No headers, matched text or filenames are returned. |
+
+Both responses include `totalScanned`, `matchCount`, `hurtCount` and
+`hurtBreakdown`. A HURT collision is a match that could hide important mail
+in a replied thread, marked with a flag or pin, from a safe sender or contact,
+or previously rescued by message or sender. The four breakdown counts can
+overlap. Each message contributes at most one collision. For DLP only
+`block` and `quarantine` count as hiding, while `warn` and `notify_admin`
+still report matches.
+
+Previews leave stored rules, patterns and messages unchanged. The DLP pattern
+editor saves the name, regex, severity and enabled state. Extra keyword and
+attachment criteria apply to the preview only. See the [EdgeContract definitions](../../contracts/edge/modules/rules.tsp).
 
 ## Open questions
 

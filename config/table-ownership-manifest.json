@@ -3251,6 +3251,13 @@
       "rls_posture": "not_applicable",
       "read_contracts": []
     },
+    "rule_applications": {
+      "owner": "rules",
+      "security_class": "mailbox_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "mailbox_id",
+      "read_contracts": []
+    },
     "rules": {
       "owner": "rules",
       "security_class": "mailbox_scoped",

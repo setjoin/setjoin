@@ -25,3 +25,10 @@ ID generation, bare and instance problems and reducer errors. An unknown
 commit returns HTTP 503 and the operation ID for receipt lookup.
 
 Gateway response builders apply the listener security headers, request ID and cache policy. On HTTP/1, GET responses up to 2048 bytes carry Content-Length and larger responses use chunked transfer. HEAD responses suppress the body. The separate replacement-body helper keeps fixed-length framing.
+
+The `wire` feature exports `range::{preconditions, parse_ranges}`. Callers check
+authority and set representation validators before evaluating a request.
+The helpers distinguish malformed from disjoint ranges, apply validators before
+ranges and require strong entity tags for If-Range. Callers open the selected
+bytes only after those checks. The query-only build keeps HTTP and date
+dependencies optional.

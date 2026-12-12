@@ -1,6 +1,6 @@
 # Rules and rule templates (F09, #329, #833, #834)
 
-Family 9 has 22 EdgeContract operations mounted at API paths from the compiled
+Family 9 has 23 EdgeContract operations mounted at API paths from the compiled
 route catalog. The gateway decodes generated DTOs and returns RFC 9457 errors.
 Rule and template writes, including retroactive apply, have a 64 KiB streaming body cap. Overflow returns a 413 Problem Details response. Personal programs
 have a separate 16 KiB per-program cap, 20 conditions and 20 actions, and
@@ -29,9 +29,30 @@ Admin rule routes require a global live MAIL_CONSOLE or PIPELINE grant. Domain,
 OU and scope-set assignments cannot authorize these routes. The rule_config
 reducers recheck the global pipeline grant for transport writes and retain actor containment
 and audit in the write transaction. Admin PUT merges supplied values and a null
-mailbox clears the binding when the effective rule is a transport rule. Admin
-dry-run uses the worker transaction and tests up to 20 recent messages from the
-last seven days under a five-second statement timeout.
+mailbox clears the binding when the effective rule is a transport rule.
+
+## Admin policy replay
+
+`POST /api/admin/rules/replay` accepts unsaved conditions and actions with a
+global `mail.pipeline` grant. `POST /api/admin/dlp/replay` accepts an unsaved
+DLP candidate with global `mail.security`. The saved-ID test route was retired
+in #769. Both requests have a 64 KiB cap and a two-second deadline.
+
+After PolicyGate admission, resolve live grants and obtain a global permission
+proof. `TxFactory.run_admin_sensitive_read_with` first commits a core audit
+(`rules.admin_replay` or `dlp.admin_replay`, target `mail_policy`, actor and IP).
+Only then may `AdminSensitiveRead` issue one AdminRead contract in a separate
+worker READ ONLY transaction. Limit the statement to two seconds even on
+widened pools. A timeout returns 503 without partial counts. No policy, message
+text, file name or matched value belongs in diagnostics or audit.
+
+V323 evaluates at most the newest 1,000 nondeleted, nondraft messages from the
+past 90 days before filtering. Only transport responses contain header samples.
+DLP returns aggregate first-reason counts. See the [wire contract](../../../../docs/ref/RULES.md#preview-an-unsaved-policy).
+The live test in `bins/setjoind/tests/admin_policy_replay.rs` checks real HTTP,
+audit failures, blocked reads, revocation and recovery.
+
+## Admin forwarding and templates
 
 The forwarding list returns forwardingKeepOriginal only for losslessly editable
 programs. The x-setjoin-manage-forwarding header requires an unrestricted
@@ -53,6 +74,16 @@ takes the same mailbox lock and applies the same 100-rule cap as personal create
 The transaction records core admin audit, mailbox audit, the Rule token increment
 and the owner's sync bell. V320 enforces
 the persisted personal and transport scope shape and repairs the built-in programs.
+
+For protected replay, call `public.rule_was_rescued(mailbox_id, message_id, received_at, from_addr)`
+inside the authenticated mailbox transaction. It matches the exact local message
+or a normalized sender for 168 hours from each application. A program with
+only suppressed actions leaves no attribution. Each match and
+rescue advances Rule state, sync intent and mailbox audit with its own data.
+The [SQL contract](../../../../sql/DOX.md#rule-attribution-and-rescue) describes
+retention after deletion, retries and cleanup. The legacy rule oracle also
+requires zero match and rescue counts and NULL last-match times on its
+unapplied configuration fixtures.
 
 Gateway tests include the legacy oracle with explicit #833 wire and #834
 enqueue-effect expectations,

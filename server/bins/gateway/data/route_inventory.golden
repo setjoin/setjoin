@@ -452,6 +452,7 @@ POST /admin/departments/assign-user	adminLimit > requireAuth > requireUsersCreat
 POST /admin/deploy/cancel	adminLimit > requireAuth > requireSystemUpgrade
 POST /admin/deploy/start	adminLimit > requireAuth > requireSystemUpgrade
 POST /admin/devices/{id}/{action}	adminLimit > requireAuth > requireMamWrite
+POST /admin/dlp/replay	adminLimit > requireAuth > requireMailSecurity > requireOrgWideSurface
 POST /admin/domains	adminLimit > requireAuth > requireDomainsWrite
 POST /admin/ediscovery/cases	adminLimit > requireAuth > requireComplianceWrite > requireOrgWideSurface
 POST /admin/ediscovery/cases/associate	adminLimit > requireAuth > requireComplianceWrite > requireOrgWideSurface
@@ -552,7 +553,7 @@ POST /admin/roles/{id}/members:bulk	adminLimit > requireAuth > requireRolesManag
 POST /admin/rule-templates	adminLimit > requireAuth > requireMailPipeline
 POST /admin/rule-templates/{id}/visibility	adminLimit > requireAuth > requireMailPipeline
 POST /admin/rules	adminLimit > requireAuth > requireMailPipeline > requireOrgWideSurface
-POST /admin/rules/{id}/test	adminLimit > requireAuth > requireMailPerm > requireOrgWideSurface
+POST /admin/rules/replay	adminLimit > requireAuth > requireMailPipeline > requireOrgWideSurface
 POST /admin/scope-sets	adminLimit > requireAuth > requireScopeSetsManage > requireReason(scope_sets.manage)
 POST /admin/scope-sets/{id}/members	adminLimit > requireAuth > requireScopeSetsManage > requireReason(scope_sets.manage)
 POST /admin/sharing/defaults	adminLimit > requireAuth > requireSharingManage > requireReason(sharing.manage)
