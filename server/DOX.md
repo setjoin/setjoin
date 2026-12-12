@@ -820,7 +820,7 @@ See `retired-docs:verification/2026-08-10-mail-platform-modernization.md`.
 3. GeoIP DB download (fail-open)
 4. Config atomic pointer + SIGHUP hot-reload goroutine
 5. PgBouncer pool (`DB_DSN`) + database-schema-version guard: refuse to start if `MAX(schema_migrations.version)` is behind the version the binary ships. Expected version is **derived** from the embedded `V<NNN>__*.sql` in `sql/dbschema/` (`dbschema.ExpectedVersion()`) — no constant to bump. The loud error names the pending files + `mailctl schema apply`.
-5a. Worker + owner pools (native-RLS W1b, INERT): `DB_WORKER_DSN` → `setjoin_worker` (BYPASSRLS) pool for cross-tenant carve-outs (the cron worker today), `DB_OWNER_DSN` → `setjoin_owner` pool for partition DDL. Both **default to `DB_DSN`** when unset — and when equal/unset they ALIAS the main pool (no second connection opened, no extra `defer Close`), so connection count is identical to today. Never `SET ROLE` on a shared pool.
+5a. The [boot preflight](crates/boot/DOX.md#wave-19-release-n1-fail-closed-posture-547) requires a separate `DB_WORKER_DSN` for cross-tenant work. Partition DDL uses the optional `DB_OWNER_DSN` and is skipped on runtime units without that credential. Never `SET ROLE` on a shared pool.
 6. Direct connection (`DB_DIRECT_DSN`) — LISTEN/NOTIFY only
 7. MinIO/SeaweedFS client init
 8. Monthly partition creation (`startup.EnsureMonthlyPartitions`, on the owner pool — new partitions are owner-owned; a thin `SELECT create_monthly_partitions(1)` — the catalog-derived reducer is the ONE owner of the month-partitioned table set, shared with the cron 25th task)
@@ -1730,7 +1730,7 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
 - `bins/updater` (`setjoin-updater`, #358–#359) — privileged updater/recovery process; [contract](bins/updater/DOX.md), [security divergences](bins/updater/SECURITY.md).
 - `crates/threat` (`setjoin-threat`, #202) — shared auth runtime, protocol admission and fallible HTTP IP-rule lookup; [contract](crates/threat/DOX.md).
 - `crates/http-wire` (`setjoin-http-wire`, #681) — shared HTTP response framing, Problem bodies, Go JSON encoding and bounded request decoding, query handling and HTML escaping. [Contract](crates/http-wire/DOX.md).
-- `crates/boot` (`setjoin-boot`, #415) — pre-listener startup checks; [contract](crates/boot/DOX.md).
+  - `crates/boot` (`setjoin-boot`, #415/#681) — host configuration, private auth paths, pre-listener checks and notification drain. See the [boot contract](crates/boot/DOX.md).
 - Shared mailbox mail-read grants (#419): [authz contract](crates/authz/DOX.md#mailbox-mail-read-grants-419).
 - Mailserver-local F21 self-service (#494): [identity contract](crates/domains/identity/SELF_SERVICE.md).
 - Shared Go UUID identifiers (#455): [contracts](crates/contracts/DOX.md#go-uuid-identifiers-455).

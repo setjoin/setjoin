@@ -531,6 +531,9 @@ async fn handle(
     // Gateway traffic, including both auth upstreams, has mailserver's outer CSRF.
     let auth_listener = shared.inventory.auth_only();
     let auth_target = route.map_or(auth_path, |r| r.target == inventory::Target::RustAuth);
+    // Inspect the original URI before any mount stripping or SPA redirect.
+    let blocked_auth =
+        !auth_listener && setjoin_boot::AuthPath::blocked_on_gateway(req.uri().path(), auth_target);
     let request_context = |identity| RequestContext {
         identity,
         #[cfg(any(test, feature = "recorded-routes"))]
@@ -582,7 +585,7 @@ async fn handle(
                 }
             }
             // ServeMux canonicalization precedes buildRootDispatch's belt.
-            if shared.routes.catchall && shared.inventory.root_on() {
+            if !blocked_auth && shared.routes.catchall && shared.inventory.root_on() {
                 let ctx = request_context(identity.clone());
                 if let Some(response) = catchall::root_redirect(&req, &ctx) {
                     return response;
@@ -698,6 +701,9 @@ async fn handle(
         }
         csrf_verified = true;
     }
+    if blocked_auth {
+        return proxy::status(StatusCode::NOT_FOUND, "404 page not found\n");
+    }
     if shared.routes.catchall && shared.inventory.root_on() {
         let ctx = request_context(identity.clone());
         if let Some(reply) = catchall::root_redirect(&req, &ctx) {
@@ -732,9 +738,6 @@ async fn handle(
                     && inventory::Inventory::is_pinned_and_mounted(r)
             }) {
                 strip_api_prefix(&mut req);
-            }
-            if !auth_listener && is_internal_only_auth_path(req.uri().path()) {
-                return proxy::status(StatusCode::NOT_FOUND, "404 page not found\n");
             }
             if let Some(authority) = &shared.auth_authority {
                 let meta = setjoin_authz::auth_authority::AuthRequestMeta {
@@ -855,49 +858,6 @@ fn strip_api_prefix(req: &mut Request<Body>) {
     {
         *req.uri_mut() = stripped;
     }
-}
-
-fn is_internal_only_auth_path(raw: &str) -> bool {
-    let mut decoded = Vec::with_capacity(raw.len());
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = |b: u8| match b {
-                b'0'..=b'9' => Some(b - b'0'),
-                b'a'..=b'f' => Some(b - b'a' + 10),
-                b'A'..=b'F' => Some(b - b'A' + 10),
-                _ => None,
-            };
-            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                decoded.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        decoded.push(bytes[i]);
-        i += 1;
-    }
-    let decoded = String::from_utf8_lossy(&decoded);
-    let mut collapsed = String::with_capacity(decoded.len());
-    let mut prev_slash = false;
-    for ch in decoded.chars() {
-        if ch == '/' {
-            if !prev_slash {
-                collapsed.push('/');
-            }
-            prev_slash = true;
-        } else {
-            collapsed.push(ch);
-            prev_slash = false;
-        }
-    }
-    while collapsed.len() > 1 && collapsed.ends_with('/') {
-        collapsed.pop();
-    }
-    collapsed.eq_ignore_ascii_case("/auth/scim/disable")
-        || collapsed.eq_ignore_ascii_case("/auth/agent/token")
-        || collapsed.eq_ignore_ascii_case("/admin/reload")
 }
 
 fn csrf_denial(req: &Request<Body>, identity: &ClientIdentity) -> Option<Response<Body>> {

@@ -7,6 +7,7 @@ pub mod common;
 mod catchall_recorded;
 #[path = "gateway_config_runtime.rs"]
 mod gateway_config_runtime;
+mod public_auth;
 #[path = "static2_health.rs"]
 mod static2_health;
 #[path = "static_recorded.rs"]

@@ -826,7 +826,8 @@ registered in `tests/conformance/authz-deny/divergences.json`.
 `GET /admin/switches` and `PUT /admin/switches/{key}`. The standalone gateway validates
 an HTTP route-inventory override before starting workers or probing sidecars.
 
-`src/configuration` owns the operator configuration seam: frozen Go's defaults,
+`src/configuration` exposes [boot's HostConfig](../../crates/boot/DOX.md#host-configuration)
+as `Settings`. The loader applies frozen Go's defaults,
 optional `SETJOIN_CONFIG` YAML, then overrides only for existing keys using
 Go's first-underscore/double-underscore transform and unique conventional-name
 fallback. `config.env` is supplied by systemd as the process environment, as in

@@ -3,9 +3,10 @@
 The standalone auth process runs the [boot notification drain](../../crates/boot/DOX.md#notification-intent-drain) with its immediate first poll and cancellation-aware worker transaction.
 
 Thin HTTP process over the F21 `setjoin-identity` crate and shared authz key
-custody. `Config::from_env` reads SETJOIN_CONFIG YAML then environment overrides.
+custody. `Config::from_env` reads operator settings through the
+[boot configuration loader](../../crates/boot/DOX.md#host-configuration).
 DB_DSN is the request pool; no worker/direct credentials are substituted.
-DB_WORKER_DSN (YAML db.worker_dsn), defaulting to DB_DSN, backs cross-tenant
+The separate DB_WORKER_DSN (YAML db.worker_dsn) backs cross-tenant
 revocation reconciliation and the Threat Gate's bounded worker pools
 (`WorkerPools::from_dsns`, `check` = 8 / `record` = 2); startup refuses to
 boot if the worker credential lacks lockout/spray privileges (`bins/auth/src/main.rs`). Startup
@@ -37,8 +38,8 @@ alone supplies identity. Force-password-change returns a five-minute restricted
 JWT and no session. Ordinary login commits the refresh family first, then Go's
 independent best-effort logs/session row, cookie and response. Password-policy
 and JWKS endpoints are public; their cross-tenant corpus cases prove that caller
-identity does not alter public data. Problem bodies use the shared gateway
-encoder; CSRF uses its distinct frozen middleware map projection.
+identity does not alter public data. Problem bodies use the shared
+[HTTP wire encoder](../../crates/http-wire/DOX.md). CSRF uses its distinct frozen middleware map projection.
 
 Tests: `cargo test -p setjoin-auth --test http_recorded --test startup`, strict
 DB env and one test thread. Key format/interchangeability tests live in authz.
@@ -107,7 +108,9 @@ complete store/audit/notify oracle also injects an OAuth write failure and
 suppresses app_notify as a live planted mutant, restoring fixtures before
 reporting any comparison error.
 
-`POST /admin/reload` and SIGHUP share atomic publication of the live internal
+`POST /admin/reload` on direct auth uses the same internal-key gate. On the
+public listener the gateway owns the [reload alias](../gateway/DOX.md#gateway-configuration-414).
+Direct auth reload and SIGHUP share atomic publication of the live internal
 API key. All four gates observe that generation. Signing keys, pools, threat
 settings and SSO options remain startup-bound; the HTTP report names them as
 restart-required. `reload_process` starts the actual binary, rotates the key
