@@ -102,7 +102,7 @@ pub fn smime_cert_matches_key(cert_der: &[u8], key_der: &[u8]) -> bool {
     cert_pub.public_eq(&priv_key)
 }
 
-/// Frozen Go's whole upload transaction: one owned upsert. The key is encrypted
+/// Upload is one owned upsert. The key is encrypted
 /// by pgcrypto under the executor's trusted configuration GUC, never a body key.
 #[allow(clippy::too_many_arguments)]
 pub async fn user_certificate_store(
@@ -279,7 +279,7 @@ pub async fn recipient_certificates(
         .collect()
 }
 
-/// Single owned dedup upsert; Go preserves original PEM/dates/first_seen on conflict.
+/// Single owned dedup upsert. Preserve original PEM/dates/first_seen on conflict.
 #[allow(clippy::too_many_arguments)]
 pub async fn recipient_certificate_store(
     factory: &TxFactory,
@@ -428,59 +428,66 @@ pub async fn migration_history_delete(
         .await
 }
 
-/// Frozen self-service start accepts any owned mailbox, including non-primary.
-pub async fn migration_mailbox(factory: &TxFactory, principal: &UserPrincipal) -> Option<i64> {
+async fn migration_id(
+    factory: &TxFactory,
+    principal: &UserPrincipal,
+    statement: &'static setjoin_pg::SqlContract,
+) -> Result<Option<i64>, StatementFailure> {
     let user = principal.user().get();
-    factory
-        .run_user_read_contract(principal, &sql::SELF_SERVICE_L210, &[&user])
-        .await
-        .ok()?
-        .first()?
-        .try_get(0)
-        .ok()
+    let rows = factory
+        .run_user_read_contract(principal, statement, &[&user])
+        .await?;
+    rows.first()
+        .map(|row| {
+            row.try_get(0).map_err(|_| StatementFailure {
+                sqlstate: None,
+                hint: None,
+                message: "invalid migration identifier".into(),
+            })
+        })
+        .transpose()
 }
 
-/// Control lookup errors project as no job, matching frozen Go's QueryRow.
-pub async fn migration_cancel_job(factory: &TxFactory, principal: &UserPrincipal) -> Option<i64> {
-    let user = principal.user().get();
-    factory
-        .run_user_read_contract(principal, &sql::SELF_SERVICE_L216, &[&user])
-        .await
-        .ok()?
-        .first()?
-        .try_get(0)
-        .ok()
+/// A self-service migration may target any owned mailbox.
+pub async fn migration_mailbox(
+    factory: &TxFactory,
+    principal: &UserPrincipal,
+) -> Result<Option<i64>, StatementFailure> {
+    migration_id(factory, principal, &sql::SELF_SERVICE_L210).await
 }
 
-pub async fn migration_pause_job(factory: &TxFactory, principal: &UserPrincipal) -> Option<i64> {
-    let user = principal.user().get();
-    factory
-        .run_user_read_contract(principal, &sql::SELF_SERVICE_L221, &[&user])
-        .await
-        .ok()?
-        .first()?
-        .try_get(0)
-        .ok()
+pub async fn migration_cancel_job(
+    factory: &TxFactory,
+    principal: &UserPrincipal,
+) -> Result<Option<i64>, StatementFailure> {
+    migration_id(factory, principal, &sql::SELF_SERVICE_L216).await
 }
 
-pub async fn migration_paused_job(factory: &TxFactory, principal: &UserPrincipal) -> Option<i64> {
-    let user = principal.user().get();
-    factory
-        .run_user_read_contract(principal, &sql::SELF_SERVICE_L226, &[&user])
-        .await
-        .ok()?
-        .first()?
-        .try_get(0)
-        .ok()
+pub async fn migration_pause_job(
+    factory: &TxFactory,
+    principal: &UserPrincipal,
+) -> Result<Option<i64>, StatementFailure> {
+    migration_id(factory, principal, &sql::SELF_SERVICE_L221).await
+}
+
+pub async fn migration_paused_job(
+    factory: &TxFactory,
+    principal: &UserPrincipal,
+) -> Result<Option<i64>, StatementFailure> {
+    migration_id(factory, principal, &sql::SELF_SERVICE_L226).await
 }
 
 /// Upload accepts any job phase, but only an actor-owned job.
-pub async fn migration_job_owned(factory: &TxFactory, principal: &UserPrincipal, job: i64) -> bool {
+pub async fn migration_job_owned(
+    factory: &TxFactory,
+    principal: &UserPrincipal,
+    job: i64,
+) -> Result<bool, StatementFailure> {
     let user = principal.user().get();
     factory
         .run_user_read_contract(principal, &sql::SELF_SERVICE_L232, &[&user, &job])
         .await
-        .is_ok_and(|rows| !rows.is_empty())
+        .map(|rows| !rows.is_empty())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -520,7 +527,7 @@ pub async fn migration_job_insert(
         .await
 }
 
-/// Go's per-user webhook subscription ceiling (`maxUserWebhookSubscriptions`).
+/// Per-user webhook subscription ceiling.
 pub const MAX_WEBHOOK_SUBSCRIPTIONS_PER_USER: i64 = 20;
 
 /// `requireWebhookCap` count: the caller's own rows, read on the request pool
@@ -573,7 +580,10 @@ pub async fn webhooks(
         };
         values.push(object(&[
             ("id", json!(row.try_get::<_, i64>(0).map_err(|_| bad())?)),
-            ("url", json!(row.try_get::<_, String>(1).map_err(|_| bad())?)),
+            (
+                "url",
+                json!(row.try_get::<_, String>(1).map_err(|_| bad())?),
+            ),
             ("eventTypes", types),
             (
                 "scope",
@@ -596,7 +606,7 @@ pub async fn webhooks(
     Ok(format!("[{}]\n", values.join(",")))
 }
 
-/// Go's whole webhook-create transaction via the owning webhook reducer.
+/// Create a webhook via the owning webhook reducer.
 #[allow(clippy::too_many_arguments)]
 pub async fn webhook_create(
     factory: &TxFactory,
@@ -704,7 +714,7 @@ pub async fn app_passwords(
     Ok(format!("[{}]\n", values.join(",")))
 }
 
-/// Go's one-statement app-password creation. The plaintext is released only
+/// One-statement app-password creation. The plaintext is released only
 /// after explicit COMMIT; the database stores its SHA-256 digest and owner.
 /// Outer Err is entropy failure, before any database write.
 #[allow(clippy::result_unit_err)]
@@ -754,7 +764,7 @@ pub async fn app_password_create(
 }
 
 /// Soft-revoke only a live credential owned by the authenticated user.
-/// A committed no-op is Go's 404; an uncertain transaction is never success.
+/// A committed no-op returns 404. Never report an uncertain outcome as success.
 pub async fn app_password_revoke(
     factory: &TxFactory,
     principal: &UserPrincipal,
@@ -868,8 +878,7 @@ pub fn format_org_chart(managers: &str, reports: &str, user: &str) -> String {
     )
 }
 
-/// Compose warnings are advisory. Preserve Go's warning-group order, duplicate
-/// recipients, per-user preference, dates-only OOO seam and swallowed read errors.
+/// Group warnings deterministically. A failed read must not hide a warning.
 pub async fn mailtips(
     factory: &TxFactory,
     principal: &UserPrincipal,
@@ -877,11 +886,11 @@ pub async fn mailtips(
     recipients: &str,
     from: &str,
     delegate_send_as_allowed: bool,
-) -> String {
-    use std::collections::{HashMap, HashSet};
+) -> Result<String, StatementFailure> {
+    use std::collections::{BTreeMap, HashSet};
     let mut warnings = Vec::new();
     if recipients.is_empty() && from.is_empty() {
-        return "{\"warnings\":[]}\n".into();
+        return Ok("{\"warnings\":[]}\n".into());
     }
     let clean = recipients
         .split(',')
@@ -893,18 +902,21 @@ pub async fn mailtips(
     }
     if !clean.is_empty() {
         let user = principal.user().get();
-        let external = advisory_enabled(factory, "feature.external_sender_warn")
-            .await
-            .unwrap_or(false)
+        let invalid = || StatementFailure {
+            sqlstate: None,
+            hint: None,
+            message: "invalid mailtip row".into(),
+        };
+        let external = advisory_enabled(factory, "feature.external_sender_warn").await?
             && factory
                 .run_user_read_contract(principal, &sql::SELF_SERVICE_L609, &[&user])
-                .await
-                .ok()
-                .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, bool>(0).ok()))
-                .unwrap_or(false);
+                .await?
+                .first()
+                .ok_or_else(invalid)?
+                .try_get::<_, bool>(0)
+                .map_err(|_| invalid())?;
         if external {
-            // Go ranges a map: ordering between distinct domains is unspecified.
-            let mut groups = HashMap::<String, Vec<&str>>::new();
+            let mut groups = BTreeMap::<String, Vec<&str>>::new();
             for recipient in &clean {
                 if let Some((_, domain)) = recipient.split_once('@') {
                     groups
@@ -917,11 +929,10 @@ pub async fn mailtips(
                 let names = groups.keys().cloned().collect::<Vec<_>>();
                 let local = factory
                     .run_public_read_contract(&sql::SELF_SERVICE_L631, &[&names])
-                    .await
-                    .unwrap_or_default()
+                    .await?
                     .iter()
-                    .filter_map(|r| r.try_get::<_, String>(0).ok())
-                    .collect::<HashSet<_>>();
+                    .map(|r| r.try_get::<_, String>(0).map_err(|_| invalid()))
+                    .collect::<Result<HashSet<_>, _>>()?;
                 for (domain, recipients) in groups {
                     if !local.contains(&domain) {
                         for recipient in recipients {
@@ -933,30 +944,28 @@ pub async fn mailtips(
         }
         if let Some((mailbox, cap)) = mailbox_read {
             let emails = json!(clean).to_string();
-            if let Ok(rows) = factory
+            let rows = factory
                 .run_mailbox_read_contract(cap, &sql::SELF_SERVICE_L653, &[&mailbox, &emails])
-                .await
-            {
-                if let Some(raw) = rows.first().and_then(|r| r.try_get::<_, String>(0).ok()) {
-                    #[derive(serde::Deserialize)]
-                    struct Ooo {
-                        #[serde(default)]
-                        email: Option<String>,
-                        until: Option<String>,
-                    }
-                    if let Ok(rows) = serde_json::from_str::<Vec<Ooo>>(&raw) {
-                        for row in rows {
-                            warnings.push(json!({"type":"ooo","recipient":row.email.unwrap_or_default(),"until":row.until}));
-                        }
-                    }
-                }
+                .await?;
+            let raw = rows
+                .first()
+                .ok_or_else(invalid)?
+                .try_get::<_, String>(0)
+                .map_err(|_| invalid())?;
+            #[derive(serde::Deserialize)]
+            struct Ooo {
+                email: String,
+                until: Option<String>,
+            }
+            for row in serde_json::from_str::<Vec<Ooo>>(&raw).map_err(|_| invalid())? {
+                warnings.push(json!({"type":"ooo","recipient":row.email,"until":row.until}));
             }
         }
     }
     if !from.is_empty() && !delegate_send_as_allowed && from != principal.audit_meta().email {
         warnings.push(json!({"type":"no_send_as","message":format!("You don't have permission to send as {from}"),"from":from}));
     }
-    object(&[("warnings", json!(warnings))]) + "\n"
+    Ok(object(&[("warnings", json!(warnings))]) + "\n")
 }
 
 /// Mailbox-keyed MDN publication. Policy, message ownership, deduplication and

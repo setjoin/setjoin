@@ -449,10 +449,11 @@ Verified SAML ACS, the one non-parity feature here (#546, owner decision on #534
 
 `self_service` owns the verified-user database boundary for mailserver-only F21
 registrations. The HTTP adapter is `crates/admin-adapters/src/identity_self_service.rs`;
-its routes must not be mistaken for authserver aliases. Recorded qualification
-controls ON state, per registration, in the route inventory and catalog.
-[Transaction map and parity details](SELF_SERVICE.md);
-[HTTP/effect recording and replay](../../../tests/conformance/identity-self-service/README.md).
+the setjoind router owns these paths. See the [transaction and HTTP contract](SELF_SERVICE.md).
+Run `suite_admin::identity_self_service` against disposable PostgreSQL to
+check response fields and headers, scoped rows, operation receipts, audit,
+notifications and storage calls. Keep the credential and mail fixtures
+under `tests/conformance/identity-self-service/fixtures`.
 
 ## Guest invitation acceptance (#342)
 

@@ -7,17 +7,8 @@ use setjoin_authz::token::KeySource;
 use setjoin_pg::{AppPool, CommandOutcome, Rejection, WorkerPool};
 use std::sync::Arc;
 
-/// Owner-approved security fix 2026-11-05 (#547): every self-service JSON body (test-imap,
-/// migration start, webhook, app password, read receipt) is read through this cap. Frozen Go's
-/// decoders had none.
+/// Limit self-service JSON commands other than the compose draft (#547).
 pub const BODY_CAP: usize = 1 << 20;
-pub(crate) fn body_cap() -> usize {
-    if setjoin_contracts::mutants::on("self-service-body-uncapped") {
-        usize::MAX
-    } else {
-        BODY_CAP
-    }
-}
 
 /// Resolves a webhook URL's host at registration (#547). Delivery still dials through
 /// `PublicOnly`; this refuses a name that points inside before it is stored.
@@ -43,9 +34,6 @@ impl HostResolver for SystemResolver {
 /// A name must resolve, and every address it resolves to must be public; a literal IP was
 /// already judged by `valid_public_http`.
 async fn resolves_public(resolver: &dyn HostResolver, url: &str) -> bool {
-    if setjoin_contracts::mutants::on("webhook-register-no-dns") {
-        return true;
-    }
     let Ok(host) = setjoin_authz::go_url::parse_url_host(url) else {
         return false;
     };
@@ -64,7 +52,7 @@ pub struct IdentitySelfServiceRoute<K: KeySource + 'static> {
     pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
-    /// Go-compatible webhook secret custody, shared with the delivery runtime.
+    /// Webhook secret custody, shared with the delivery runtime.
     pub webhook_codec: setjoin_platform::webhook_secret::SecretCodec,
     pub migration_runner: Option<crate::migration::Runner>,
     /// Registration-time DNS check for webhook URLs (#547).
@@ -106,6 +94,32 @@ struct DlpBody {
     text: String,
     #[serde(rename = "bodyHtml")]
     html: String,
+}
+
+async fn worker_row(
+    worker: &WorkerPool,
+    statement: &'static setjoin_pg::SqlContract,
+    params: &[setjoin_pg::Param<'_>],
+) -> Result<setjoin_pg::Row, ()> {
+    let mut rows = worker
+        .run_read_only_pipelined(None, None, statement.sql, params)
+        .await
+        .map_err(|_| ())?;
+    if rows.len() != 1 {
+        return Err(());
+    }
+    rows.pop().ok_or(())
+}
+
+async fn chart_json(
+    worker: &WorkerPool,
+    statement: &'static setjoin_pg::SqlContract,
+    params: &[setjoin_pg::Param<'_>],
+) -> Result<String, ()> {
+    worker_row(worker, statement, params)
+        .await?
+        .try_get(0)
+        .map_err(|_| ())
 }
 
 impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
@@ -195,11 +209,9 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
                     .await;
             }
             if crate::routes::path_score("/auth/me/webhooks/{id}", r.uri().path()).is_some() {
-                // Frozen Go ignores ParseInt's error (including saturation).
-                let target = crate::admin_identity_input::atoi(&crate::mailboxes::segment(
-                    r.uri().path(),
-                    4,
-                ));
+                let Ok(target) = crate::mailboxes::segment(r.uri().path(), 4).parse::<i64>() else {
+                    return c.problem(400, "invalid id", &id);
+                };
                 return match setjoin_identity::self_service::webhook_delete(
                     &factory, &principal, target, operation,
                 )
@@ -231,7 +243,7 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
                         Ok(_) => {}
                     }
                     let Ok(input) =
-                        crate::admin_identity_input::first::<WebhookBody>(&mut r, body_cap()).await
+                        crate::admin_identity_input::first::<WebhookBody>(&mut r, BODY_CAP).await
                     else {
                         return c.problem(400, "url and eventTypes required", &id);
                     };
@@ -302,12 +314,13 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
             }
             if crate::routes::path_score("/auth/me/read-receipt", r.uri().path()).is_some() {
                 let Ok(input) =
-                    crate::admin_identity_input::first::<ReadReceiptBody>(&mut r, body_cap()).await
+                    crate::admin_identity_input::first::<ReadReceiptBody>(&mut r, BODY_CAP).await
                 else {
                     return c.problem(400, "invalid body", &id);
                 };
-                // ParseInt's ignored range error saturates a positive overflow.
-                let message = crate::admin_identity_input::atoi(&input.message);
+                let Ok(message) = input.message.parse::<i64>() else {
+                    return c.problem(400, "invalid messageId", &id);
+                };
                 if message <= 0 {
                     return c.problem(400, "invalid messageId", &id);
                 }
@@ -341,35 +354,40 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
                 let recipients =
                     crate::admin_identity_input::query(r.uri(), "recipients").unwrap_or_default();
                 let from = crate::admin_identity_input::query(r.uri(), "from").unwrap_or_default();
-                let mb = factory
+                let mb = match factory
                     .mint_primary_mailbox_from_authorized(&auth, &client_ip)
                     .await
-                    .ok();
-                let read_cap = mb.as_ref().and_then(|m| m.require_read().ok());
-                let mb_pair = match (&mb, &read_cap) {
-                    (Some(m), Some(cap)) => Some((m.mailbox().get(), cap)),
-                    _ => None,
+                {
+                    Ok(m) => Some(m),
+                    Err(_) if auth.context().mailbox_id() == 0 => None,
+                    Err(_) => return c.problem(500, "database error", &id),
                 };
-                let delegate_send_as_allowed = if !from.is_empty() {
-                    let user_id = principal.user().get();
-                    worker
-                        .run_read_only_pipelined(
-                            None,
-                            None,
-                            setjoin_identity::sql::SELF_SERVICE_L678.sql,
-                            &[
-                                (&user_id, setjoin_pg::Type::INT8),
-                                (&from, setjoin_pg::Type::TEXT),
-                            ],
-                        )
-                        .await
-                        .ok()
-                        .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, bool>(0).ok()))
-                        .unwrap_or(false)
-                } else {
+                let Ok(read_cap) = mb.as_ref().map(|m| m.require_read()).transpose() else {
+                    return c.problem(500, "database error", &id);
+                };
+                let mb_pair = mb
+                    .as_ref()
+                    .zip(read_cap.as_ref())
+                    .map(|(m, cap)| (m.mailbox().get(), cap));
+                let delegate_send_as_allowed = if from.is_empty() {
                     false
+                } else {
+                    let user_id = principal.user().get();
+                    let Ok(allowed) = worker_row(
+                        &worker,
+                        &setjoin_identity::sql::SELF_SERVICE_L678,
+                        &[
+                            (&user_id, setjoin_pg::Type::INT8),
+                            (&from, setjoin_pg::Type::TEXT),
+                        ],
+                    )
+                    .await
+                    .and_then(|r| r.try_get::<_, bool>(0).map_err(|_| ())) else {
+                        return c.problem(500, "database error", &id);
+                    };
+                    allowed
                 };
-                let body = setjoin_identity::self_service::mailtips(
+                let Ok(body) = setjoin_identity::self_service::mailtips(
                     &factory,
                     &principal,
                     mb_pair,
@@ -377,7 +395,10 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
                     &from,
                     delegate_send_as_allowed,
                 )
-                .await;
+                .await
+                else {
+                    return c.problem(500, "database error", &id);
+                };
                 return crate::jmap::reply::response(body, c.identity.proto, id);
             }
             if crate::routes::path_score("/auth/me/org-chart", r.uri().path()).is_some() {
@@ -393,15 +414,7 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
                     {
                         return c.problem(403, "users.read permission required", &id);
                     }
-                    // fmt.Sscanf(%d) accepts leading space and a decimal prefix.
-                    let raw = raw.trim_start_matches(|ch: char| ch != '\n' && ch.is_whitespace());
-                    let offset = usize::from(raw.starts_with(['+', '-']));
-                    let end = offset
-                        + raw.as_bytes()[offset..]
-                            .iter()
-                            .take_while(|b| b.is_ascii_digit())
-                            .count();
-                    let Ok(parsed) = raw[..end].parse::<i64>() else {
+                    let Ok(parsed) = raw.parse::<i64>() else {
                         return c.problem(400, "invalid userId", &id);
                     };
                     target = parsed;
@@ -412,53 +425,32 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
                     (&actor_id, setjoin_pg::Type::INT8),
                     (&target, setjoin_pg::Type::INT8),
                 ];
-                let allowed = worker
-                    .run_read_only_pipelined(
-                        None,
-                        None,
-                        setjoin_identity::sql::SELF_SERVICE_L552.sql,
-                        params,
-                    )
-                    .await
-                    .ok()
-                    .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, bool>(0).ok()))
-                    .unwrap_or(false);
+                let Ok(allowed) =
+                    worker_row(&worker, &setjoin_identity::sql::SELF_SERVICE_L552, params)
+                        .await
+                        .and_then(|r| r.try_get::<_, bool>(0).map_err(|_| ()))
+                else {
+                    return c.problem(500, "database error", &id);
+                };
                 if !allowed {
                     return c.problem(403, "cannot view org chart for users in other domains", &id);
                 }
-                let managers = worker
-                    .run_read_only_pipelined(
-                        None,
-                        None,
-                        setjoin_identity::sql::SELF_SERVICE_L559.sql,
-                        params,
-                    )
-                    .await
-                    .ok()
-                    .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, String>(0).ok()))
-                    .unwrap_or_else(|| "[]".into());
-                let reports = worker
-                    .run_read_only_pipelined(
-                        None,
-                        None,
-                        setjoin_identity::sql::SELF_SERVICE_L560.sql,
-                        params,
-                    )
-                    .await
-                    .ok()
-                    .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, String>(0).ok()))
-                    .unwrap_or_else(|| "[]".into());
-                let user_json = worker
-                    .run_read_only_pipelined(
-                        None,
-                        None,
-                        setjoin_identity::sql::SELF_SERVICE_L561.sql,
-                        params,
-                    )
-                    .await
-                    .ok()
-                    .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, String>(0).ok()))
-                    .unwrap_or_else(|| "null".into());
+                let Ok((managers, reports, user_json)) = async {
+                    let managers =
+                        chart_json(&worker, &setjoin_identity::sql::SELF_SERVICE_L559, params)
+                            .await?;
+                    let reports =
+                        chart_json(&worker, &setjoin_identity::sql::SELF_SERVICE_L560, params)
+                            .await?;
+                    let user =
+                        chart_json(&worker, &setjoin_identity::sql::SELF_SERVICE_L561, params)
+                            .await?;
+                    Ok::<_, ()>((managers, reports, user))
+                }
+                .await
+                else {
+                    return c.problem(500, "database error", &id);
+                };
                 let body = setjoin_identity::self_service::format_org_chart(
                     &managers, &reports, &user_json,
                 );
@@ -530,7 +522,7 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
             }
             if r.method() == Method::POST {
                 let Ok(input) =
-                    crate::admin_identity_input::first::<AppCreateBody>(&mut r, body_cap()).await
+                    crate::admin_identity_input::first::<AppCreateBody>(&mut r, BODY_CAP).await
                 else {
                     return c.problem(400, "name is required", &id);
                 };

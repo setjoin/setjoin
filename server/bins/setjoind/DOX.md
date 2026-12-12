@@ -1106,45 +1106,17 @@ The HTTPS activation fixture honors `GOFREE_RESOURCE_PREFIX` for its owned direc
 and gateway executable; its default namespace and assertions are unchanged.
 F08 storage execution and joined task lifetime (#459): [Platform storage](../../crates/domains/platform/storage.DOX.md).
 
-## Mailserver-local identity self-service (#494)
+## Mailserver-local identity self-service (#494, #760)
 
-`identity_self_service` serves qualified mailserver-only F21 registrations
-locally, using verified user context. It never forwards a matched shape to Go.
-Authserver remains a distinct process. [Contract and transaction map](../../crates/domains/identity/SELF_SERVICE.md).
+Serve the F21 self-service registrations locally. The
+[identity transaction contract](../../crates/domains/identity/SELF_SERVICE.md)
+covers command limits, admission, receipts, scoped SQL, job signals and
+S/MIME. Run `suite_admin::identity_self_service` with the PostgreSQL
+lane wrapper. Migration tests exercise the shared runner with local
+IMAP and object-store peers, including storage failures.
 
-The #494 migration adapter is `identity_migration.rs`, composed after the same
-verified-session admission. Owned status/history SQL stays in identity; existing
-migration worker and config custody are composed in the gateway.
-SMTP inbound FTRL and the spam dashboard share the process-local `setjoin-spam`
-store gauges (#526); [model and batch contract](../../crates/spam/DOX.md).
-
-Calendar byte parsing uses the shared [calendar-format foundation](../../crates/calendar-format/DOX.md); SMTP and calendar HTTP/workers share Go parsing without a family dependency (#526).
-
-SMTP6 wires deployment ClamAV, CAPE timeout/failure mode, anti-phish domain/name/cache
-settings and pre-derived link-protect keys (`SMTP_LINK_PROTECT_KEY`/`_KEY_PREVIOUS`/`_VERSION`, never `JWT_SECRET`; `link_protect::TokenKeys::from_derived_env`) into the same native pipeline as
-the toggle-ON Go replays. The shared live gate drives FTRL batch posture logging at
-startup and on flips; this process-local observer stops with the runtime. Installer
-SMTP sockets default ON on fresh and legacy upgrades; explicit empty addresses remain
-operator disables. `scripts/deploy/test-smtp-systemd.py` qualifies actual rendered units,
-Go-free enabled delivery and condemnation, capabilities, restart and posture logs.
-
-F21 cancellation replay (#494) also pins the existing runner's ICS/VCF I/O
-lifetime: upload phases subscribe to the job cancellation signal, drop the pending
-upload future on cancellation and use the same reducer finalizer. The actor's
-HTTP control remains admission only; no second request-side writer is added.
-
-F21 multipart migration input uses `Orchestrator::store_upload` after an
-actor-owned job lookup, with a 64 MiB total body bound. It keeps Go's ordered raw
-ICS/VCF PUTs and ignored-error200 sizes; [self-service contract](../../crates/domains/identity/SELF_SERVICE.md) and signed S3 effect replays document partial persistence.
-
-All eight exact migration registrations use the existing mailbox-less user proof
-when the actor has zero owned mailboxes; other self-service admission stays strict.
-IMAP testing reuses the shared DNS-policy connector under a 30-second total deadline,
-rejects caller private exceptions and returns Go's sanitized result without a job.
-The HTTP oracle and mixed-answer connector test pin the outbound boundary.
-
-Owner-approved security fixes 2026-11-05 (#547, `tests/secfix13.rs`, `scripts/dev/test-secfix13-mutants.py`):
-every self-service JSON body (test-imap, migration start, webhook, app password, read receipt)
+Owner-approved security fixes 2026-11-05 (#547, `tests/secfix13.rs`):
+Each self-service command (test-imap, migration start, webhook, app password, read receipt)
 is capped at 1 MiB (`identity_self_service::BODY_CAP`, 400 over it); `tls_mode` `none` is refused
 (400) on test-imap, and an IMAP start allows only `tls` or `starttls` (an omitted mode would inherit
 `imap.defaults`'s); the runner also refuses `none` for any job that is not `self_service: false`

@@ -67,8 +67,8 @@ async fn parse_form(r: &mut Request<Body>, cap: usize) -> Result<Form, ()> {
     if crate::mail_security_smime::bad_query(query) {
         return Err(());
     }
-    // Go's FormValue gives the first query value precedence over multipart
-    // fields. Keep bytes so invalid UTF-8 gets Go's later store failure.
+    // Give the first query value precedence over multipart
+    // fields. Validate text before passing it to the store.
     for pair in query.split('&') {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
         let decode = |text: &str| {
@@ -168,7 +168,7 @@ pub(crate) async fn handle(
             let fingerprint = setjoin_mail_security::smime::fingerprint(&pem_bytes);
             let (Ok(cert), Ok(label)) = (String::from_utf8(cert), String::from_utf8(form.label))
             else {
-                return c.problem(500, "failed to store certificate", &id);
+                return c.problem(400, "failed to parse form", &id);
             };
             return match db::recipient_certificate_store(
                 factory,
@@ -328,7 +328,7 @@ pub(crate) async fn handle(
             String::from_utf8(key),
             String::from_utf8(form.label),
         ) else {
-            return c.problem(500, "failed to store certificate", &id);
+            return c.problem(400, "failed to parse form", &id);
         };
         let label = label.trim();
         let label = if label.is_empty() { "default" } else { label };

@@ -84,24 +84,14 @@ impl EwsInput {
 /// fall through to `imap.defaults`' (possibly `none`) at run time.
 const PLAINTEXT: &str = "plaintext IMAP (tls_mode none) is not allowed; use tls or starttls";
 const TLS_REQUIRED: &str = "tls_mode must be tls or starttls";
-fn plaintext(mode: &str) -> bool {
-    mode == "none" && !setjoin_contracts::mutants::on("self-service-allows-plaintext-imap")
-}
 fn start_refusal(mode: &str) -> Option<&'static str> {
-    if plaintext(mode) {
-        return Some(PLAINTEXT);
+    match mode {
+        "tls" | "starttls" => None,
+        "none" => Some(PLAINTEXT),
+        _ => Some(TLS_REQUIRED),
     }
-    if matches!(mode, "tls" | "starttls")
-        || setjoin_contracts::mutants::on("self-service-allows-empty-tls-mode")
-    {
-        return None;
-    }
-    Some(if mode == "none" {
-        PLAINTEXT
-    } else {
-        TLS_REQUIRED
-    })
 }
+
 const PRIVATE_POLICY:&str="migration private-network policy is administrator-owned; per-job privateHosts/privateCIDRs are not accepted";
 
 pub(crate) fn matches(r: &Request<Body>) -> bool {
@@ -171,7 +161,7 @@ pub(crate) async fn handle(
     {
         let Ok(input) = crate::admin_identity_input::first::<ImapInput>(
             &mut r,
-            crate::identity_self_service::body_cap(),
+            crate::identity_self_service::BODY_CAP,
         )
         .await
         else {
@@ -180,7 +170,7 @@ pub(crate) async fn handle(
         if !input.hosts.is_empty() || !input.cidrs.is_empty() {
             return c.problem(400, PRIVATE_POLICY, &id);
         }
-        if plaintext(&input.tls) {
+        if input.tls == "none" {
             return c.problem(400, PLAINTEXT, &id);
         }
         let Some(runner) = runner else {
@@ -223,7 +213,12 @@ pub(crate) async fn handle(
         let Some(job) = job else {
             return c.problem(400, "invalid job_id", &id);
         };
-        if !setjoin_identity::self_service::migration_job_owned(factory, principal, job).await {
+        let Ok(owned) =
+            setjoin_identity::self_service::migration_job_owned(factory, principal, job).await
+        else {
+            return c.problem(500, "database error", &id);
+        };
+        if !owned {
             return c.problem(404, "migration job not found", &id);
         }
         let Ok((ics, vcf)) = upload_form(&mut r).await else {
@@ -256,9 +251,12 @@ pub(crate) async fn handle(
     if r.method() == Method::POST
         && crate::routes::path_score("/auth/me/migration/pause", r.uri().path()).is_some()
     {
-        let Some(job) =
+        let Ok(target) =
             setjoin_identity::self_service::migration_pause_job(factory, principal).await
         else {
+            return c.problem(500, "database error", &id);
+        };
+        let Some(job) = target else {
             return c.problem(404, "no active migration job", &id);
         };
         let Some(runner) = runner else {
@@ -275,9 +273,12 @@ pub(crate) async fn handle(
     if r.method() == Method::POST
         && crate::routes::path_score("/auth/me/migration/cancel", r.uri().path()).is_some()
     {
-        let Some(job) =
+        let Ok(target) =
             setjoin_identity::self_service::migration_cancel_job(factory, principal).await
         else {
+            return c.problem(500, "database error", &id);
+        };
+        let Some(job) = target else {
             return c.problem(404, "no active migration job", &id);
         };
         let Some(runner) = runner else {
@@ -291,9 +292,12 @@ pub(crate) async fn handle(
     if r.method() == Method::POST
         && crate::routes::path_score("/auth/me/migration/resume", r.uri().path()).is_some()
     {
-        let Some(job) =
+        let Ok(target) =
             setjoin_identity::self_service::migration_paused_job(factory, principal).await
         else {
+            return c.problem(500, "database error", &id);
+        };
+        let Some(job) = target else {
             return c.problem(404, "no paused migration job", &id);
         };
         let Some(runner) = runner else {
@@ -311,7 +315,7 @@ pub(crate) async fn handle(
         let fail = |status, message| c.problem(status, message, &id);
         let Ok(input) = crate::admin_identity_input::first::<StartInput>(
             &mut r,
-            crate::identity_self_service::body_cap(),
+            crate::identity_self_service::BODY_CAP,
         )
         .await
         else {
@@ -376,9 +380,12 @@ pub(crate) async fn handle(
                 return fail(500, "internal error");
             };
             config = Some(sealed);
-            let Some(owned) =
+            let Ok(target) =
                 setjoin_identity::self_service::migration_mailbox(factory, principal).await
             else {
+                return c.problem(500, "database error", &id);
+            };
+            let Some(owned) = target else {
                 return fail(400, "no mailbox found for user");
             };
             mailbox = owned;
@@ -401,9 +408,12 @@ pub(crate) async fn handle(
                     "unsupported sourceType; must be ews or a combination of imap, ics, vcf",
                 );
             }
-            let Some(owned) =
+            let Ok(target) =
                 setjoin_identity::self_service::migration_mailbox(factory, principal).await
             else {
+                return c.problem(500, "database error", &id);
+            };
+            let Some(owned) = target else {
                 return fail(400, "no mailbox found for user");
             };
             mailbox = owned;
