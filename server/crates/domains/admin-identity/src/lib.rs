@@ -150,6 +150,66 @@ pub async fn console_denied(
         .await
 }
 
+/// Result of enforcing an absent reason header. A refusal is durable only
+/// after the audit statement has committed.
+pub enum ReasonFailure {
+    Read,
+    Required,
+    Audit,
+    Unknown(OperationId),
+}
+
+pub async fn check_missing_reason(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+    user: &UserPrincipal,
+    ip: &str,
+    permission: &str,
+    operation: [u8; 16],
+) -> Result<(), ReasonFailure> {
+    let (area, _) = permission.split_once('.').ok_or(ReasonFailure::Read)?;
+    let policy = factory
+        .run_admin_read_contract(admin, &sql::REASON_REQUIRED_AREA, &[&area])
+        .await
+        .map_err(|_| ReasonFailure::Read)?;
+    let [row] = policy.as_slice() else {
+        return Err(ReasonFailure::Read);
+    };
+    if !row.try_get::<_, bool>(0).map_err(|_| ReasonFailure::Read)? {
+        return Ok(());
+    }
+    let actor = user.user().get();
+    let env = envelope(
+        user.user(),
+        user.generation(),
+        operation,
+        &format!("{ip}:{permission}"),
+    );
+    let result = factory
+        .run_user_write_contract_pipelined(
+            user,
+            &env,
+            deadline(),
+            &sql::MISSING_REASON_AUDIT,
+            &[&actor, &ip, &permission],
+            Some(ReceiptCommand {
+                family: FAMILY,
+                command: "reason_missing",
+            }),
+            // audit_write returns void. Only the row count is meaningful here.
+            |rows| match rows.len() {
+                1 => Ok(()),
+                _ => Err(invalid()),
+            },
+        )
+        .await;
+    Err(match result {
+        CommandOutcome::Committed(()) => ReasonFailure::Required,
+        CommandOutcome::RolledBack(_) => ReasonFailure::Audit,
+        CommandOutcome::Unknown { operation } => ReasonFailure::Unknown(operation),
+    })
+}
+
 pub(crate) fn s(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
 }

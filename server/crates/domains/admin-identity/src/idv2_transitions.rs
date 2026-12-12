@@ -61,9 +61,10 @@ pub async fn read(
     let rows = factory
         .run_admin_read_contract(admin, &sql::IDV2_TRANSITION_READ, &[&actor, &transition])
         .await?;
-    Ok(rows
-        .first()
-        .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten()))
+    rows.first()
+        .ok_or_else(super::invalid)?
+        .try_get::<_, Option<String>>(0)
+        .map_err(|_| super::invalid())
 }
 
 /// `GET .../transitions/{id}/report`: returns `(body_json, stable_etag_hex)` where the ETag
@@ -79,15 +80,12 @@ pub async fn report(
         .run_admin_read_contract(admin, &sql::IDV2_TRANSITION_REPORT, &[&transition, &actor])
         .await
         .map_err(|_| failed("identity transition report failed"))?;
+    let invalid = || failed("identity transition report failed");
     let Some(row) = rows.first() else {
         return Ok(None);
     };
-    let Some(body) = row.try_get::<_, Option<String>>(0).ok().flatten() else {
-        return Ok(None);
-    };
-    let Some(stable) = row.try_get::<_, Option<String>>(1).ok().flatten() else {
-        return Ok(None);
-    };
+    let body = row.try_get::<_, String>(0).map_err(|_| invalid())?;
+    let stable = row.try_get::<_, String>(1).map_err(|_| invalid())?;
     let etag = Sha256::digest(stable.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))

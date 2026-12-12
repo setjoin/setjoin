@@ -1,15 +1,14 @@
-//! Write half of the `idv2-sources` oracle: source lifecycle, job cancel and conflict
-//! decision. The fixture is the read oracle's; this module builds the request, runs it
-//! (twice for `repeat`), and observes the wire, the rows the reducers changed
-//! (before/after) and the notifications they sent.
+//! Write contracts for lifecycle, job cancellation and conflict decisions.
 use super::{
-    admin_token, mask_text, masked, record, scrub_instants, ALPHA_KEY, BETA_KEY, C1, C2, C3,
-    GAMMA_KEY, J_DONE, J_OTHER, J_RUNNING, J_UPGRADE, MISSING_UUID,
+    admin_token, ALPHA_KEY, BETA_KEY, C1, C2, C3, GAMMA_KEY, J_DONE, J_OTHER, J_RUNNING, J_UPGRADE,
+    MISSING_UUID,
 };
+use crate::common::admin_cases as admin;
 use crate::common::{self, BoxError};
 use hyper::Request;
 use serde_json::{json, Value};
-use setjoin_conformance::{golden, harness::Db};
+use setjoin_conformance::check;
+use setjoin_conformance::harness::Db;
 
 pub const DELTA_KEY: &str = "admin7-delta";
 const IDEM: &str = "95300000-0000-4000-8000-000000000001";
@@ -26,17 +25,14 @@ pub fn is_write(action: &str) -> bool {
 pub struct Ctx<'a> {
     pub codec: &'a setjoin_config_secret::ConfigSecretCodec,
     pub address: std::net::SocketAddr,
-    pub recording: bool,
     pub db: &'a Db,
     pub owner: &'a tokio_postgres::Client,
-    pub users: &'a [(i64, &'a str)],
-    pub names: &'a dyn Fn(&str) -> String,
+    pub other: i64,
+    pub third: i64,
     pub admin: i64,
     pub other_domain: i64,
     pub action: &'a str,
     pub label: &'a str,
-    pub mutant: bool,
-    pub fault: Option<&'a str>,
 }
 
 pub fn route(action: &str) -> (&'static str, &'static str) {
@@ -134,19 +130,13 @@ async fn snapshot(
             Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| json!("<not json>")),
             Err(_) => json!("<undecryptable>"),
         };
-        let port = super::write2::PROBE_PORT.load(std::sync::atomic::Ordering::SeqCst);
-        let plain = if port == 0 {
-            plain
-        } else {
-            serde_json::from_str(&plain.to_string().replace(&format!("\"port\":{port}"), "\"port\":\"<probe-port>\""))?
-        };
         envelopes.push(json!({"key": key, "key_version": row.get::<_, i64>(1), "plaintext": plain}));
     }
     let mut out = json!({
         "envelopes": envelopes,
         "sources": rows(c, "SELECT jsonb_build_object('key',source_key,'state',state,'generation',generation,'mapping_version',mapping_version,'updated_by',updated_by,'config_key_version',config_key_version)::text FROM identity_sources WHERE source_key LIKE 'admin7-%' ORDER BY source_key").await?,
-        "events": rows(c, "SELECT jsonb_build_object('action',e.action,'reason',e.reason,'actor_user_id',e.actor_user_id,'user_id',e.user_id,'source',s.source_key,'has_link',e.link_id IS NOT NULL,'generation',e.metadata->'generation')::text FROM identity_link_events e JOIN identity_sources s ON s.id=e.source_id WHERE s.source_key LIKE 'admin7-%' AND e.action NOT IN ('link_activated','source_created','link_detached') ORDER BY e.id").await?,
-        "operations": rows(c, "SELECT jsonb_build_object('key',o.idempotency_key,'source',s.source_key,'actor_user_id',o.actor_user_id,'operation',o.operation,'result',o.result-'sourceId')::text FROM identity_source_operations o JOIN identity_sources s ON s.id=o.source_id WHERE s.source_key LIKE 'admin7-%' ORDER BY o.idempotency_key").await?,
+        "events": rows(c, "SELECT jsonb_build_object('action',e.action,'reason',e.reason,'actor_user_id',e.actor_user_id,'user_id',e.user_id,'source',s.source_key,'has_link',e.link_id IS NOT NULL,'generation',e.metadata->'generation')::text FROM identity_link_events e JOIN identity_sources s ON s.id=e.source_id WHERE s.source_key LIKE 'admin7-%' ORDER BY e.id").await?,
+        "operations": rows(c, "SELECT jsonb_build_object('key',o.idempotency_key,'source',s.source_key,'actor_user_id',o.actor_user_id,'operation',o.operation,'result',o.result)::text FROM identity_source_operations o JOIN identity_sources s ON s.id=o.source_id WHERE s.source_key LIKE 'admin7-%' ORDER BY o.idempotency_key").await?,
         "candidates": rows(c, "SELECT jsonb_build_object('id',id,'status',status,'generation',generation,'decided_by',decided_by,'reason',decision_reason,'decided',decided_at IS NOT NULL)::text FROM identity_match_candidates WHERE id::text LIKE '95000000-%' ORDER BY id").await?,
         "decisions": rows(c, "SELECT jsonb_build_object('candidate',candidate_id,'decision',decision,'reason',reason,'decided_by',decided_by,'has_person',person_id IS NOT NULL,'has_link',link_id IS NOT NULL)::text FROM identity_match_decisions WHERE candidate_id::text LIKE '95000000-%' ORDER BY occurred_at,id").await?,
         "links": rows(c, "SELECT jsonb_build_object('user_id',l.user_id,'source',s.source_key,'state',l.state,'subject',l.external_subject)::text FROM user_identity_links l JOIN identity_sources s ON s.id=l.source_id WHERE s.source_key LIKE 'admin7-%' ORDER BY s.source_key,l.external_subject").await?,
@@ -168,11 +158,9 @@ pub struct Plan {
     pub path: String,
     pub headers: Vec<(String, String)>,
     pub body: String,
-    pub shown_body: String,
     pub repeat: bool,
     /// Headers added to the second request of a `repeat`.
     pub repeat_headers: Vec<(String, String)>,
-    pub wanted: u16,
 }
 
 fn plan(c: &Ctx<'_>) -> Plan {
@@ -187,7 +175,6 @@ fn plan(c: &Ctx<'_>) -> Plan {
         ("x-audit-reason".into(), REASON.into()),
         ("idempotency-key".into(), IDEM.into()),
     ];
-    let mut wanted = if action == "decision" { 200 } else { 202 };
     let mut repeat = false;
     let target = match (action, label) {
         (_, "missing-source") => "admin7-nothing".to_string(),
@@ -257,95 +244,56 @@ fn plan(c: &Ctx<'_>) -> Plan {
     } else {
         String::new()
     };
-    let mut shown = body.clone();
-    if label == "soft-link" {
-        shown = shown.replace(&c.admin.to_string(), "<admin>");
-    }
-    let mut set_wanted = |w: u16| wanted = w;
     match label {
         "repeat" => repeat = true,
-        "scoped" => set_wanted(if action == "decision" { 200 } else { 403 }),
-        "denied" => set_wanted(403),
         "bad-json" => {
             body = "{\"expectedGeneration\":".into();
-            shown = body.clone();
-            set_wanted(400)
         }
         "unknown-field" => {
             body = body.replacen('{', "{\"extra\":1,", 1);
-            shown = body.clone();
-            set_wanted(400)
         }
         "typed" => {
             body = body.replace(&format!("\"{generation}\""), &generation);
-            shown = body.clone();
-            set_wanted(400)
         }
         "trailing" => {
             body.push_str(" {}");
-            shown = body.clone();
-            set_wanted(400)
         }
         "null-body" => {
             body = "null".into();
-            shown = body.clone();
-            set_wanted(400)
         }
         "oversize" => {
-            shown = format!("{{\"reason\":\"<70000 x>\"}}");
             body = format!("{{\"reason\":\"{}\"}}", "x".repeat(70000));
-            set_wanted(413)
         }
         "bad-generation" => {
             body = body.replace(&format!("\"{generation}\""), "\"0\"");
-            shown = body.clone();
-            set_wanted(400)
         }
         "no-if-match" => {
             headers.retain(|(k, _)| k != "if-match");
-            set_wanted(412)
         }
         "key-mismatch" => {
             headers.retain(|(k, _)| k != "idempotency-key");
             headers.push(("idempotency-key".into(), IDEM_OTHER.into()));
-            set_wanted(400)
         }
         "bad-key" => {
             headers.retain(|(k, _)| k != "idempotency-key");
             headers.push(("idempotency-key".into(), "not-a-uuid".into()));
             body = body.replace(IDEM, "not-a-uuid");
-            shown = body.clone();
-            set_wanted(400)
         }
         "reason-mismatch" => {
             headers.retain(|(k, _)| k != "x-audit-reason");
             headers.push(("x-audit-reason".into(), "another reason".into()));
-            set_wanted(400)
         }
-        "reason-required" => {
+        "reason-required" | "policy-error" | "audit-error" => {
             headers.retain(|(k, _)| k != "x-audit-reason");
-            set_wanted(400)
         }
-        "stale" | "illegal" | "idem-reuse" => set_wanted(409),
-        "missing-source" | "bad-source-key" => set_wanted(400),
         "etag-match" => {
             headers.push(("if-none-match".into(), "\"4\"".into()));
-            set_wanted(304)
         }
-        "other-actor" | "missing" | "foreign" => set_wanted(404),
-        "bad-id" | "bad-conflict-id" | "bad-decision" | "link-no-person" | "person-on-reject"
-        | "bad-person" | "bad-person-zero" => set_wanted(400),
-        "kind-denied" | "no-user" => set_wanted(403),
-        "soft-link" => set_wanted(422),
         _ => {}
     }
     if action == "cancel" {
         body.clear();
-        shown.clear();
         headers.retain(|(k, _)| k == "content-type" || k == "if-none-match");
-        if label == "etag-match" {
-            set_wanted(304)
-        }
     }
     let path = pattern
         .replace("{sourceKey}", &target)
@@ -355,15 +303,11 @@ fn plan(c: &Ctx<'_>) -> Plan {
         path,
         headers,
         body,
-        shown_body: shown,
         repeat,
         repeat_headers: vec![],
-        wanted,
     }
 }
 
-/// Runs one case; a planted family fault (`no-notify`) replaces `app_notify` with a no-op
-/// for the case only and must make the golden comparison fail.
 pub async fn case(c: Ctx<'_>) -> Result<(), BoxError> {
     // The mint-authority record is seeded configuration: put it back after every case.
     let saved: Option<(String, bool, Option<String>)> = c
@@ -375,7 +319,28 @@ pub async fn case(c: Ctx<'_>) -> Result<(), BoxError> {
         .await?
         .first()
         .map(|r| (r.get(0), r.get(1), r.get(2)));
-    let result = case_faulted(Ctx { ..c }).await;
+
+    // Only the disposable suite database sees these failures. Restore the
+    // contract before checking the result, including on assertion failures.
+    let failure = match c.label {
+   "policy-error" => Some(("ALTER TABLE audit_policy RENAME COLUMN reason_required_areas TO fixture_unavailable_areas",
+                            "ALTER TABLE audit_policy RENAME COLUMN fixture_unavailable_areas TO reason_required_areas")),
+   "audit-error" => Some(("ALTER TABLE admin_audit_log ADD CONSTRAINT fixture_missing_reason CHECK (action <> 'sensitive_action.reason_missing') NOT VALID",
+                          "ALTER TABLE admin_audit_log DROP CONSTRAINT fixture_missing_reason")),
+   _ => None
+ };
+    if let Some((break_query, _)) = failure {
+        c.owner.batch_execute(break_query).await?;
+    }
+    let result = case_inner(Ctx { ..c }).await;
+    if let Some((_, restore)) = failure {
+        c.owner.batch_execute(restore).await?;
+    }
+
+    // Cleanup of per-case policy changes.
+    if matches!(c.label, "reason-required" | "audit-error") {
+        c.owner.batch_execute("UPDATE audit_policy SET reason_required_areas = array_remove(reason_required_areas,'identity') WHERE id=1").await?;
+    }
     c.owner
         .execute(
             "DELETE FROM system_config WHERE key='sso_admin_role_grant_authority'",
@@ -390,34 +355,12 @@ pub async fn case(c: Ctx<'_>) -> Result<(), BoxError> {
     result
 }
 
-async fn case_faulted(c: Ctx<'_>) -> Result<(), BoxError> {
-    if c.recording && c.fault.is_some() {
-        return Ok(());
-    }
-    if c.fault != Some("no-notify") {
-        return case_inner(c).await;
-    }
-    let saved: String = c
-        .owner
-        .query_one(
-            "SELECT pg_get_functiondef('public.app_notify(text,text)'::regprocedure)",
-            &[],
-        )
-        .await?
-        .get(0);
-    c.owner.batch_execute("CREATE OR REPLACE FUNCTION public.app_notify(p_channel text, p_payload text) RETURNS void LANGUAGE plpgsql AS $$ BEGIN NULL; END; $$").await?;
-    let result = case_inner(Ctx { ..c }).await;
-    c.owner.batch_execute(&saved).await?;
-    result
-}
-
 async fn case_inner(c: Ctx<'_>) -> Result<(), BoxError> {
     let p = plan(&c);
-    let (_, pattern) = route(c.action);
     let method = p.method;
     // Per-case database setup.
     match (c.action, c.label) {
-        (_, "reason-required") => {
+        (_, "reason-required" | "audit-error") => {
             c.owner.batch_execute("UPDATE audit_policy SET reason_required_areas = reason_required_areas || ARRAY['identity']::text[] WHERE id=1 AND NOT ('identity'=ANY(reason_required_areas))").await?;
         }
         ("pause", "idem-reuse") => {
@@ -432,18 +375,6 @@ async fn case_inner(c: Ctx<'_>) -> Result<(), BoxError> {
     super::write2::mapping_fixtures(c.owner, c.action).await?;
 
     let mut notify_listener = c.db.listen("config_changed").await?;
-    let before = snapshot(
-        c.owner,
-        c.codec,
-        c.action == "mappings-put",
-        super::write2::is_write(c.action),
-    )
-    .await?;
-    let audit_from: i64 = c
-        .owner
-        .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
-        .await?
-        .get(0);
     let send = |extra: Vec<(String, String)>| {
         let token = admin_token(c.admin);
         let uri = format!("/api{}", p.path);
@@ -456,7 +387,7 @@ async fn case_inner(c: Ctx<'_>) -> Result<(), BoxError> {
                 .uri(uri)
                 .header("host", "mail.test")
                 .header("origin", "http://mail.test")
-                .header("x-request-id", "gofree-admin7-oracle")
+                .header("x-request-id", admin::REQUEST)
                 .header("authorization", format!("Bearer {token}"));
             for (k, v) in headers {
                 request = request.header(k, v);
@@ -464,182 +395,530 @@ async fn case_inner(c: Ctx<'_>) -> Result<(), BoxError> {
             Ok::<_, BoxError>(common::send(c.address, request.body(common::full(body))?).await)
         }
     };
-    let (mut first_status, mut first_text) = (None, None);
-    if p.repeat {
-        let first = send(vec![]).await?;
-        first_status = Some(first.status().as_u16());
-        first_text = Some(String::from_utf8(common::body_bytes(first).await.to_vec())?);
-    }
-    let response = send(p.repeat_headers.clone()).await?;
-    let status = response.status().as_u16();
-    let mut headers = serde_json::Map::new();
-    for name in response.headers().keys() {
-        headers.insert(
-            name.to_string(),
-            json!(response
-                .headers()
-                .get_all(name)
-                .iter()
-                .map(|v| v.to_str().unwrap().to_owned())
-                .collect::<Vec<_>>()),
-        );
-    }
-    let raw = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-    if c.recording && status != p.wanted {
-        return Err(format!(
-            "Go {}/{}: expected {}, got {status}: {raw}",
-            c.action, c.label, p.wanted
+    let mut prior = receipts(c.owner).await?;
+    let state = || snapshot(c.owner, c.codec, c.action == "mappings-put", true);
+    for index in 0..=usize::from(p.repeat) {
+        let again = index == 1;
+        let mut expected = state().await?;
+        let window = admin::Window::open(c.db, c.owner).await?;
+        let response = admin::Reply::read(
+            send(if again {
+                p.repeat_headers.clone()
+            } else {
+                vec![]
+            })
+            .await?,
         )
-        .into());
+        .await?;
+        let window = window.collect().await?;
+        let after = state().await?;
+        let mut notes = vec![];
+        let mut audits = vec![];
+        let mut commands = vec![];
+        if let Some(problem) = refusal(&c, &p, again) {
+            if problem["detail"] == "Forbidden" {
+                let perm = if c.action == "cancel" {
+                    "audit.export|system.upgrade&identity.write"
+                } else {
+                    "identity.write"
+                };
+                let perm = if c.label == "scoped" {
+                    format!(
+                        "{} (domain-scoped principal; org-wide-only surface, domain={})",
+                        perm.replace('&', "|"),
+                        c.other_domain
+                    )
+                } else {
+                    perm.to_owned()
+                };
+                audits.push(admin::denied(&p.path, &perm));
+                commands.push("console.denied")
+            }
+            if c.label == "reason-required" {
+                audits.push(json!({"user_id":c.admin,"action":"sensitive_action.reason_missing","ip":"127.0.0.1","target_type":"","target_id":null,"before_state":null,"after_state":null,"notes":"identity.write"}));
+                commands.push("reason_missing")
+            }
+            response.problem(&problem)?;
+            if matches!(
+                c.label,
+                "unknown-role"
+                    | "role-perm-missing"
+                    | "role-no-manage"
+                    | "oidc-missing"
+                    | "saml-missing"
+                    | "invalid-type"
+            ) {
+                commands.push("idv2.group_mappings.put")
+            }
+            if c.action == "decision" && matches!(c.label, "foreign" | "missing" | "no-user") {
+                commands.push("idv2.conflict.decide")
+            }
+            if c.action == "cancel" && matches!(c.label, "missing" | "other-actor" | "kind-denied")
+            {
+                commands.push("identity_job_cancel")
+            }
+        } else {
+            match c.action {
+                "plan" => preview(&p, c.label, &response)?,
+                "cancel" => {
+                    cancel(c.label, &mut expected, &response)?;
+                    commands.push("identity_job_cancel")
+                }
+                "decision" => {
+                    decide(&c, &mut expected, &response, again)?;
+                    commands.push("idv2.conflict.decide")
+                }
+                "mappings-put" => {
+                    response.empty(204)?;
+                    mappings(&c, &p, &mut expected, &after, &window, &mut notes).await?;
+                    commands.push("idv2.group_mappings.put")
+                }
+                _ => {
+                    source(&c, &p, again, &mut expected, &mut notes, &response).await?;
+                    if !notes.is_empty() || again {
+                        commands.push(match c.action {
+                            "secret-set" | "secret-rotate" => "identity_source_secret_set",
+                            "create" | "put" => "identity_source_config_apply",
+                            _ => "identity_source_lifecycle",
+                        })
+                    }
+                }
+            }
+        }
+        window.verify(&audits, &[])?;
+        check::same("write state", &expected, &after)?;
+        let notified: Vec<Value> = notify_listener
+            .drain(c.owner)
+            .await?
+            .iter()
+            .map(|s| serde_json::from_str(s))
+            .collect::<Result<_, _>>()?;
+        check::same("config_changed", &json!(notes), &json!(notified))?;
+        let receipts = receipts(c.owner).await?;
+        let mut observed: Vec<_> = receipts
+            .iter()
+            .filter(|(id, _)| !prior.contains_key(*id))
+            .map(|(_, command)| command.as_str())
+            .collect();
+        observed.sort();
+        commands.sort();
+        if observed != commands {
+            return Err(format!("expected receipt commands {commands:?}, got {observed:?}").into());
+        }
+        prior = receipts;
     }
-    let after = snapshot(
-        c.owner,
-        c.codec,
-        c.action == "mappings-put",
-        super::write2::is_write(c.action),
+    let metrics = common::send(
+        c.address,
+        Request::get("/_gateway/metrics").body(common::full(""))?,
     )
-    .await?;
-    let notify_raw = notify_listener.drain(c.owner).await?;
-    let mut audit: Vec<Value> = c
-        .owner
-        .query(
-            "SELECT to_jsonb(a)::text FROM admin_audit_log a WHERE id>$1 ORDER BY id",
-            &[&audit_from],
-        )
-        .await?
-        .iter()
-        .map(|r| serde_json::from_str(&r.get::<_, String>(0)))
-        .collect::<Result<_, _>>()?;
-    for row in &mut audit {
-        if row["id"].as_i64().is_none_or(|n| n <= 0) {
-            return Err("invalid audit id".into());
-        }
-        row["id"] = json!("<audit>");
-        for key in ["checksum", "prev_checksum"] {
-            if row[key].as_str().is_some_and(|s| !s.is_empty()) {
-                row[key] = json!("<checksum>");
-            }
-        }
-        let shown = masked(row.clone(), c.users, c.names)?;
-        *row = serde_json::from_str(
-            &shown
-                .to_string()
-                .replace(&format!("domain={}", c.other_domain), "domain=<scope>"),
-        )?;
-    }
-    let mut notify = Vec::new();
-    for event in notify_raw {
-        let payload: Value = serde_json::from_str(&event)?;
-        let mut payload = masked(payload, c.users, c.names)?;
-        // The notified source row id is sequence-issued.
-        if let Some(object) = payload.as_object_mut() {
-            for key in ["key", "source_id"] {
-                if object.contains_key(key) {
-                    object.insert(key.to_string(), json!("<source>"));
-                }
-            }
-        }
-        notify.push(json!({"channel":"config_changed","payload":payload}));
-    }
-    let wire_etag = headers.get("etag").cloned();
-    if let Some(date) = headers.get_mut("date") {
-        *date = json!(["<timestamp>"]);
-    }
-    if let Some(tag) = headers.get_mut("etag") {
-        // Source and decision writes version by generation, a job cancel by the body hash.
-        if tag[0].as_str().is_some_and(|t| t.len() == 66) {
-            *tag = json!(["<etag>"]);
-        }
-    }
-    let _ = wire_etag;
-    let volatile = |raw: &str| -> String {
-        let mut text = scrub_instants(&mask_text(&(c.names)(raw), c.users));
-        // Source row ids in the reducer's result are sequence-issued.
-        for marker in ["\"sourceId\":\"", "\"sourceId\": \""] {
-            if let Some(at) = text.find(marker) {
-                let from = at + marker.len();
-                if let Some(len) = text[from..].find('"') {
-                    text.replace_range(from..from + len, "<source-id>");
-                }
-            }
-        }
-        text
-    };
-    let text = volatile(&raw);
-    if let Some(length) = headers.get_mut("content-length") {
-        if length[0] != raw.len().to_string() {
-            return Err("bad wire length".into());
-        }
-        *length = json!([text.len().to_string()]);
-    }
-    let (before, after) = (
-        masked(before, c.users, c.names)?,
-        masked(after, c.users, c.names)?,
-    );
-    let effects = json!([{"table":"identity","before":before,"after":after}]);
-    let mut request =
-        json!({"method":method,"path":pattern,"external_path":format!("/api{pattern}")});
-    let shown_headers: Vec<&str> = p.headers.iter().map(|(k, _)| k.as_str()).collect();
-    request["headers"] = json!(shown_headers);
-    if !p.shown_body.is_empty() {
-        request["body"] = json!((c.names)(&p.shown_body));
-    }
-    let mut observation = json!({"request":request,"response":{"status":status,"headers":headers,"body":text},"effects":effects,"audit":audit,"notify":notify});
-    if let (Some(s), Some(t)) = (first_status, first_text) {
-        observation["first"] = json!({"status": s, "body": volatile(&t)});
-    }
-    // Cleanup of per-case policy changes.
-    if c.label == "reason-required" {
-        c.owner.batch_execute("UPDATE audit_policy SET reason_required_areas = array_remove(reason_required_areas,'identity') WHERE id=1").await?;
-    }
-    if !c.recording {
-        let metrics = common::send(
-            c.address,
-            Request::get("/_gateway/metrics").body(common::full(""))?,
-        )
-        .await;
-        let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-        if !setjoin_conformance::active_metrics(&metrics) {
-            return Err(format!("invalid host metrics {metrics}").into());
-        }
-    }
-    let name = format!("{}-{}", c.action, c.label);
-    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/conformance/admin-identity/goldens");
-    std::fs::create_dir_all(&dir)?;
-    let file = dir.join(format!("idv2-{name}.json"));
-    let row_file = dir.join(format!("idv2-{name}-row-effects.json"));
-    let route_name = format!("{method} {pattern}");
-    if c.recording {
-        let source = std::env::var("GOFREE_GO_SOURCE")?;
-        record(
-            &file,
-            &json!({"format":1,"route":route_name,"case":c.label,"go_source":source,"observation":observation}),
-        )?;
-        record(
-            &row_file,
-            &json!({"format":1,"route":route_name,"case":format!("{}-row-effects", c.label),"go_source":source,"effects":observation["effects"]}),
-        )?;
-    } else {
-        let expected: Value = common::golden_doc(&file, "observation", &observation);
-        let compared = golden::compare(&expected["observation"], &observation);
-        if c.mutant {
-            let error = compared.err().ok_or("planted status mutant survived")?;
-            if !error.contains("/response/status") {
-                return Err(format!("mutant failed outside response status: {error}").into());
-            }
-            eprintln!("MUTANT-REJECTED: {route_name} :: changed-status");
-            return Ok(());
-        }
-        if let Some(fault) = c.fault {
-            compared.err().ok_or("planted family fault survived")?;
-            eprintln!("MUTANT-REJECTED: {route_name} :: {fault}");
-            return Ok(());
-        }
-        compared?;
-        let expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
-        golden::compare(&expected["effects"], &observation["effects"])?;
-        eprintln!("GOLDEN-REPLAY: {route_name} :: {}", c.label);
+    .await;
+    if !setjoin_conformance::active_metrics(&String::from_utf8(
+        common::body_bytes(metrics).await.to_vec(),
+    )?) {
+        return Err("invalid host metrics".into());
     }
     Ok(())
+}
+pub async fn receipts(
+    db: &tokio_postgres::Client,
+) -> Result<std::collections::BTreeMap<String, String>, BoxError> {
+    Ok(db
+        .query(
+            "SELECT operation_id::text,command FROM rust_operation_receipts WHERE family='F01'",
+            &[],
+        )
+        .await?
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect())
+}
+fn refusal(c: &Ctx<'_>, p: &Plan, again: bool) -> Option<Value> {
+    let (a, l) = (c.action, c.label);
+    let classified = |status, code, reason| {
+        let mut error = admin::reducer(status, &p.path, code, reason);
+        let tip = match (a, l) {
+            ("decision", "stale") => "refresh the conflict before deciding",
+            ("decision", "soft-link") => {
+                "supply immutable proof or choose create, reject, or defer"
+            }
+            ("put", "not-draft") => {
+                "pause or retire through the explicit lifecycle; retired sources are terminal"
+            }
+            _ => return Some(error),
+        };
+        error["remediation"] = json!(tip);
+        Some(error)
+    };
+    let (status, detail) = match (a, l) {
+        (_, "denied") | ("cancel", "scoped") => (403, "Forbidden"),
+        ("decision", "scoped") => return None,
+        (_, "scoped" | "no-user") => (
+            403,
+            "source-wide identity operations require a live unscoped permission grant",
+        ),
+        (_, "key-mismatch") => (
+            400,
+            "body idempotencyKey must exactly match Idempotency-Key",
+        ),
+        (_, "reason-mismatch") => (400, "body reason must exactly match X-Audit-Reason"),
+        (_, "reason-required") => (400, "reason_required"),
+        (_, "policy-error") => (500, "reason policy read failed"),
+        (_, "audit-error") => (500, "reason audit failed"),
+        ("pause", "bad-key") | (_, "bad-idem") => (400, "invalid Idempotency-Key"),
+        ("secret-set" | "secret-rotate", "oversize") => {
+            (413, "identity source secret exceeds 65536 bytes")
+        }
+        (_, "oversize") => (413, "identity request body exceeds 65536 bytes"),
+        ("dry-run", "stale") | ("dry-run", "repeat") if again || l == "stale" => {
+            (412, "identity source generation is stale")
+        }
+        ("put" | "secret-set" | "secret-rotate", "stale") | (_, "no-if-match") => {
+            (412, "If-Match must be the strong current generation ETag")
+        }
+        ("put" | "secret-set" | "secret-rotate", "repeat") if again => {
+            (412, "If-Match must be the strong current generation ETag")
+        }
+        (_, "stale") => return classified(409, "BZ229", "conflict"),
+        (_, "illegal" | "not-draft") => return classified(409, "BZ238", "conflict"),
+        (_, "idem-reuse") => return classified(409, "BZ240", "conflict"),
+        ("create", "repeat") if again => return classified(409, "BZ240", "conflict"),
+        ("pause", "missing-source") => return classified(400, "BZ228", "invalidArguments"),
+        (_, "missing-source") => (404, "identity source not found"),
+        (_, "bad-source-key") => (400, "invalid identity source key"),
+        (_, "bad-generation") => (400, "invalid expectedGeneration"),
+        ("cancel", "bad-id") => (400, "invalid identity job id"),
+        ("cancel", "kind-denied") => (403, "identity job permission is no longer held"),
+        ("cancel", "other-actor" | "missing") => (404, "identity job not found"),
+        ("decision", "bad-conflict-id") => (400, "invalid conflict id"),
+        ("decision", "bad-decision" | "bad-json") => (400, "invalid identity conflict decision"),
+        ("decision", "bad-person" | "bad-person-zero") => (400, "invalid personId"),
+        ("decision", "link-no-person" | "person-on-reject") => {
+            (400, "personId is required only for link decisions")
+        }
+        ("decision", "foreign" | "missing") => (404, "identity conflict not found"),
+        ("decision", "soft-link") => return classified(422, "BZ231", "unprocessable"),
+        ("mappings-put", v) => match v {
+            "control-char" => (
+                400,
+                "SSO group mapping entry 0 contains a control character",
+            ),
+            "long-group" => (400, "SSO group mapping entry 0 exceeds 1024 bytes"),
+            "empty-group" => (400, "SSO group mapping entry 0 has an empty IdP group"),
+            "too-many" => (400, "SSO group mapping has 101 entries; maximum is 100"),
+            "invalid-type" => (400, "invalid provider type"),
+            "unknown-role" => (400, "unknown admin role label: root"),
+            "role-perm-missing" => (
+                403,
+                "cannot map a role granting a permission you do not hold: domains.read",
+            ),
+            "role-no-manage" => (
+                403,
+                "roles.manage required to map IdP groups to admin roles",
+            ),
+            "oidc-missing" | "saml-missing" => (404, "provider not found"),
+            "bad-json" | "bad-type" | "not-array" | "null-body" | "trailing" | "folded"
+            | "duplicate" => (400, "invalid JSON"),
+            _ => return None,
+        },
+        ("secret-set" | "secret-rotate", "bad-media") => (
+            415,
+            "identity source secrets require application/octet-stream",
+        ),
+        (_, "not-configured") => (
+            409,
+            "cannot rotate an identity source secret that is not configured",
+        ),
+        (_, "bad-key") => (400, "invalid identity source secret path"),
+        (_, "bad-name") => (400, "secret name is not valid for this source kind"),
+        (_, "empty") => (400, "identity source secret must be non-empty"),
+        (_, "invalid-doc") => (409, "stored identity source document is invalid"),
+        ("dry-run", "bad-json") => (400, "invalid identity source dry-run request"),
+        ("create" | "put", "bad-json" | "unknown-field") => {
+            (400, "invalid identity source apply request")
+        }
+        (_, "bad-json" | "unknown-field" | "trailing" | "typed" | "null-body") => {
+            (400, "invalid identity source lifecycle request")
+        }
+        (_, "bad-ad-subject") => (
+            400,
+            "AD subjectAttribute must be objectGUID or msDS-ConsistencyGuid",
+        ),
+        (_, "if-match-new") => (412, "new identity source must not send If-Match"),
+        (_, "doc-missing") => (400, "identity source document must be 1..65536 bytes"),
+        (_, "bad-endpoint") => (
+            400,
+            "identity source endpoint requires bounded host, port, and tls",
+        ),
+        (_, "spec-no-type") => (400, "identity source spec.type is required"),
+        (_, "bad-metadata") => (400, "invalid identity source metadata"),
+        (_, "path-mismatch") => (400, "path sourceKey must match document metadata.sourceKey"),
+        (_, "bad-api-version") => (400, "unsupported identity source apiVersion or kind"),
+        (_, "bad-capability") => (400, r#"unsupported identity source capability "fly""#),
+        (_, "spec-unknown-field") => (400, r#"unsupported identity source spec field "endpoint""#),
+        (_, "unknown-type") => (400, "unsupported identity source type"),
+        (_, "unknown-field-doc") => (400, "invalid identity source document"),
+        (_, v) if v.starts_with("doc-") => (400, "invalid identity source document"),
+        _ => return None,
+    };
+    Some(check::problem(status, "", detail))
+}
+
+fn append(list: &mut Value, value: Value) -> Result<(), BoxError> {
+    list.as_array_mut()
+        .ok_or("expected array of rows")?
+        .push(value);
+    Ok(())
+}
+fn digest(reply: &admin::Reply, status: u16, value: &Value) -> Result<(), BoxError> {
+    use sha2::{Digest, Sha256};
+    let tag = format!("\"{:x}\"", Sha256::digest(&reply.bytes));
+    reply.with_headers(status, value, &[("etag", &tag)])
+}
+fn cancel(l: &str, state: &mut Value, reply: &admin::Reply) -> Result<(), BoxError> {
+    let (id, name, next, terminal, requested) = match l {
+        "terminal" => (J_DONE, "completed", "wait", true, false),
+        "running-job" => (J_RUNNING, "running", "wait for current batch", false, true),
+        _ => (J_RUNNING, "cancelled", "none", true, true),
+    };
+    *check::row_mut(&mut state["jobs"], "id", &json!(id))? = json!({"id":id,"state":name,"next_action":next,"terminal":terminal,"cancel_requested":requested});
+    digest(
+        reply,
+        202,
+        &json!({"jobId":id,"snapshotId":id,"kind":"diagnostics","sourceKey":ALPHA_KEY,"state":name,"nextAction":next,"terminal":terminal,"cancelRequested":requested,"progress":{"failed":0,"processed":7},"createdAt":"2026-10-01T00:00:00+00:00","expiresAt":"2026-10-07T00:00:00+00:00"}),
+    )
+}
+fn decide(
+    c: &Ctx<'_>,
+    state: &mut Value,
+    reply: &admin::Reply,
+    again: bool,
+) -> Result<(), BoxError> {
+    let (decision, status) = if c.label == "defer" {
+        ("defer", "deferred")
+    } else {
+        ("reject", "rejected")
+    };
+    let person = c.other;
+    if !again {
+        *check::row_mut(&mut state["candidates"], "id", &json!(C1))? = json!({"decided":true,"decided_by":c.admin,"generation":3,"id":C1,"reason":REASON,"status":status});
+        append(
+            &mut state["decisions"],
+            json!({"candidate":C1,"decided_by":c.admin,"decision":decision,"has_link":false,"has_person":true,"reason":REASON}),
+        )?;
+        append(
+            &mut state["events"],
+            json!({"action":"conflict_decided","actor_user_id":c.admin,"generation":null,"has_link":false,"reason":REASON,"source":ALPHA_KEY,"user_id":person}),
+        )?;
+    }
+    reply.with_headers(200,&json!({"id":C1,"state":status,"linkId":null,"personId":person.to_string(),"replayed":again,"generation":"3"}),&[("etag","\"3\"")])
+}
+async fn mappings(
+    c: &Ctx<'_>,
+    p: &Plan,
+    state: &mut Value,
+    after: &Value,
+    window: &admin::Window<'_>,
+    notify: &mut Vec<Value>,
+) -> Result<(), BoxError> {
+    let mappings: Value = serde_json::from_str(&p.body)?;
+    if c.label == "oidc" {
+        let key = "oidc_provider_admin7a_config";
+        check::row_mut(&mut state["oidc"], "key", &json!(key))?["value"]["group_mappings"] =
+            mappings;
+        notify.push(json!({"key":key,"operation":"update","encrypted":false}));
+    } else {
+        check::row_mut(&mut state["saml"], "idp", &json!("admin7-idp-a"))?["group_mappings"] =
+            mappings;
+        notify.push(json!({"key":"saml_sp","operation":"update"}));
+        if c.label == "with-role" {
+            let timestamp = after["authority"][0]["value"]["auditor"]["authorized_at"]
+                .as_str()
+                .ok_or("role grant time")?;
+            if !window.db.query_one("SELECT $1::text::timestamptz BETWEEN date_trunc('second',$2::text::timestamptz) AND clock_timestamp() AND $1::text=to_char($1::text::timestamptz AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",&[&timestamp,&window.started]).await?.get::<_,bool>(0){return Err("invalid authorization time".into())}
+            state["authority"][0]["value"]["auditor"] = json!({"authorized_at":timestamp,"authorized_by":c.admin,"authorized_perms":["audit.read","reports.read"]});
+            notify.push(json!({"key":"sso_admin_role_grant_authority","operation":"update","encrypted":false}));
+        }
+    }
+    Ok(())
+}
+fn preview(p: &Plan, label: &str, reply: &admin::Reply) -> Result<(), BoxError> {
+    let desired: Value = serde_json::from_str(&p.body)?;
+    let body = match label {
+        "success" => {
+            json!({"sourceKey":"admin7-new","create":true,"changed":true,"desired":desired,"operations":["create_draft"]})
+        }
+        "changed" => {
+            json!({"sourceKey":ALPHA_KEY,"create":false,"changed":true,"currentGeneration":"3","desired":desired,"operations":["update_draft_config","increment_generation"]})
+        }
+        "unchanged" => {
+            json!({"sourceKey":ALPHA_KEY,"create":false,"changed":false,"currentGeneration":"3","desired":desired,"operations":[]})
+        }
+        _ => return Err("unhandled plan".into()),
+    };
+    digest(reply, 200, &body)
+}
+fn probe(label: &str) -> Value {
+    let (key, transport, secret, blockers) = match label {
+        "blockers" => (
+            GAMMA_KEY,
+            "not_required",
+            json!({"bearerToken":false}),
+            vec!["secret_missing:bearerToken"],
+        ),
+        "probe-bad-password" => (
+            BETA_KEY,
+            "reachable",
+            json!({"bindPassword":true}),
+            vec!["credential_rejected"],
+        ),
+        "probe-bad-secret" => (
+            BETA_KEY,
+            "failed",
+            json!({"bindPassword":true}),
+            vec!["runtime_configuration_invalid"],
+        ),
+        "probe-down" | "probe-search-failure" => (
+            BETA_KEY,
+            "failed",
+            json!({"bindPassword":true}),
+            vec!["directory_probe_failed"],
+        ),
+        "probe-ad" => (
+            "admin7-probead",
+            "reachable",
+            json!({"bindPassword":true}),
+            vec![],
+        ),
+        "probe-reachable" => (BETA_KEY, "reachable", json!({"bindPassword":true}), vec![]),
+        _ => (
+            GAMMA_KEY,
+            "not_required",
+            json!({"bearerToken":true}),
+            vec![],
+        ),
+    };
+    json!({"sourceKey":key,"transport":transport,"secretConfigured":secret,"personWrites":0,"valid":blockers.is_empty(),"blockers":blockers})
+}
+async fn source(
+    c: &Ctx<'_>,
+    p: &Plan,
+    again: bool,
+    state: &mut Value,
+    notify: &mut Vec<Value>,
+    reply: &admin::Reply,
+) -> Result<(), BoxError> {
+    let (a, l) = (c.action, c.label);
+    let test = probe(l);
+    if a == "dry-run" && test["valid"] == false {
+        return digest(reply, 200, &test);
+    }
+    let (key, g, status, op, event, http) = match (a, l) {
+        ("pause", _) => (ALPHA_KEY, 4, "paused", a, "source_paused", 202),
+        ("resume", _) => (BETA_KEY, 6, "active", a, "source_resumed", 202),
+        ("retire", _) => (GAMMA_KEY, 2, "retired", a, "source_retired", 202),
+        ("activate", _) => (DELTA_KEY, 3, "active", a, "source_activated", 202),
+        ("create", "exists") | ("put", _) => {
+            (GAMMA_KEY, 2, "draft", "apply", "source_updated", 200)
+        }
+        ("create", _) => ("admin7-new", 1, "draft", "apply", "source_created", 201),
+        ("secret-set", "set-gamma") => (
+            GAMMA_KEY,
+            2,
+            "draft",
+            "set_secret",
+            "source_secret_set",
+            202,
+        ),
+        ("secret-set", _) => (
+            BETA_KEY,
+            6,
+            "paused",
+            "set_secret",
+            "source_secret_set",
+            202,
+        ),
+        ("secret-rotate", _) => (
+            BETA_KEY,
+            6,
+            "paused",
+            "rotate_secret",
+            "source_secret_rotated",
+            202,
+        ),
+        ("dry-run", _) => (
+            test["sourceKey"].as_str().ok_or("probe key")?,
+            2,
+            "validated",
+            "validate",
+            "source_validated",
+            202,
+        ),
+        _ => return Err("unhandled source action".into()),
+    };
+    let id: i64 = c
+        .owner
+        .query_one(
+            "SELECT id FROM identity_sources WHERE source_key=$1",
+            &[&key],
+        )
+        .await?
+        .get(0);
+    let mut result = json!({"generation":g.to_string(),"sourceKey":key,"state":status,"sourceId":id.to_string()});
+    if !again {
+        if g == 1 {
+            append(
+                &mut state["sources"],
+                json!({"key":key,"mapping_version":1,"config_key_version":1}),
+            )?;
+            append(
+                &mut state["envelopes"],
+                json!({"key":key,"key_version":1,"plaintext":{"secrets":{}}}),
+            )?;
+        }
+        let row = check::row_mut(&mut state["sources"], "key", &json!(key))?;
+        row["state"] = json!(status);
+        row["generation"] = json!(g);
+        row["updated_by"] = json!(c.admin);
+        if op == "apply" {
+            row["mapping_version"] = json!(1);
+            let body: Value = serde_json::from_str(&p.body)?;
+            check::row_mut(&mut state["envelopes"], "key", &json!(key))?["plaintext"]["document"] =
+                body["document"].clone();
+        }
+        if a.starts_with("secret-") {
+            let name = if key == GAMMA_KEY {
+                "bearerToken"
+            } else {
+                "bindPassword"
+            };
+            use base64::{engine::general_purpose::STANDARD, Engine};
+            check::row_mut(&mut state["envelopes"], "key", &json!(key))?["plaintext"]["secrets"]
+                [name] = json!(STANDARD.encode(&p.body));
+            result["secretName"] = json!(name);
+            result["secretConfigured"] = json!(true);
+        }
+        append(
+            &mut state["events"],
+            json!({"action":event,"actor_user_id":c.admin,"generation":g,"has_link":false,"reason":REASON,"source":key,"user_id":null}),
+        )?;
+        append(
+            &mut state["operations"],
+            json!({"actor_user_id":c.admin,"key":IDEM,"operation":op,"source":key,"result":result}),
+        )?;
+        notify.push(json!({"key":format!("identity.source.{id}"),"source_id":id,"generation":g}));
+    }
+    result["replayed"] = json!(again);
+    if a == "dry-run" {
+        result
+            .as_object_mut()
+            .ok_or("source result")?
+            .extend(test.as_object().ok_or("probe body")?.clone());
+    }
+    let tag = format!("\"{g}\"");
+    let location = format!("/api/admin/identity/v2/sources/{key}");
+    let mut extra = vec![("etag", tag.as_str())];
+    if http == 202 && !a.starts_with("secret-") {
+        extra.push(("location", location.as_str()))
+    }
+    reply.with_headers(http, &result, &extra)
 }

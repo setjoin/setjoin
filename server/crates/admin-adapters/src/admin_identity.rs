@@ -1,8 +1,4 @@
-//! F01 slice `users` HTTP adapter: the database-backed user reads, alias,
-//! quota and app-access writes. User lifecycle (create, update, delete,
-//! password, import), secure-account, sign-ins and app-password revocation stay
-//! with Go: see the crate DOX for the slice map. The `roles` slice (role groups,
-//! memberships, permission catalog, effective permissions) lives in `roles.rs`.
+//! Administration routes for users, roles, memberships and permissions.
 mod roles;
 use crate::admin_identity_input as input;
 use crate::problems::{problem, reducer};
@@ -252,19 +248,22 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                 return c.problem(403, "Forbidden", &id);
             };
             if roles::is_write(what)
-                && setjoin_admin_identity::roles::reason_required(&factory, &admin_proof).await
                 && r.headers()
                     .get("x-audit-reason")
                     .is_none_or(|v| v.as_bytes().is_empty())
             {
-                setjoin_admin_identity::roles::missing_reason(
+                if let Err(failure) = setjoin_admin_identity::check_missing_reason(
                     &factory,
+                    &admin_proof,
                     &user_principal,
                     &ip,
+                    "roles.manage",
                     operation,
                 )
-                .await;
-                return c.problem(400, "reason_required", &id);
+                .await
+                {
+                    return crate::admin_identity::reason_problem(failure, &c, &id);
+                }
             }
             if matches!(
                 what,
@@ -693,4 +692,18 @@ fn internal_problem(path: &str, c: &RequestContext, id: &str) -> Response<Body> 
 }
 fn no_content(c: &RequestContext, id: &str) -> Response<Body> {
     setjoin_http_wire::response::no_content(c.identity.proto, id)
+}
+
+pub(crate) fn reason_problem(
+    failure: setjoin_admin_identity::ReasonFailure,
+    c: &RequestContext,
+    id: &str,
+) -> Response<Body> {
+    use setjoin_admin_identity::ReasonFailure;
+    match failure {
+        ReasonFailure::Required => c.problem(400, "reason_required", id),
+        ReasonFailure::Read => c.problem(500, "reason policy read failed", id),
+        ReasonFailure::Audit => c.problem(500, "reason audit failed", id),
+        ReasonFailure::Unknown(op) => crate::admin_identity_v2::unknown_outcome(op, c, id),
+    }
 }

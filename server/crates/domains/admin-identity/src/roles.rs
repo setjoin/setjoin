@@ -523,43 +523,6 @@ pub async fn users_all_in_domain(
         .ok_or_else(invalid)
 }
 
-/// Go's `RequireReason`: whether `roles` is a reason-required audit area.
-pub async fn reason_required(factory: &TxFactory, admin: &AdminPermissionProof) -> bool {
-    let area = "roles";
-    factory
-        .run_admin_read_contract(admin, &sql::REASON_REQUIRED_AREA, &[&area])
-        .await
-        .ok()
-        .and_then(|r| r.first().and_then(|r| r.try_get::<_, bool>(0).ok()))
-        .unwrap_or(false)
-}
-
-/// The durable `sensitive_action.reason_missing` row Go writes before its 400.
-pub async fn missing_reason(
-    factory: &TxFactory,
-    user: &UserPrincipal,
-    ip: &str,
-    operation: [u8; 16],
-) {
-    let actor = user.user().get();
-    let perm = "roles.manage";
-    let env = envelope(user.user(), user.generation(), operation, ip);
-    let _ = factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &sql::MISSING_REASON_AUDIT,
-            &[&actor, &ip, &perm],
-            Some(ReceiptCommand {
-                family: FAMILY,
-                command: "reason_missing",
-            }),
-            |rows| count_one(&rows).map(|_| ()),
-        )
-        .await;
-}
-
 /// Go's `mapProtectionErr` audit: autocommit, so it survives the rollback.
 pub async fn protection_denied(
     factory: &TxFactory,

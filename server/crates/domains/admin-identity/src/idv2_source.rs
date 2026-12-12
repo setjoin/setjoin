@@ -1,14 +1,12 @@
-//! Admin identity (F01) slice `idv2-sources`: the identity source document (validation
-//! and canonical form, as Go's `validateIdentitySourceDocument`) and the receipted
-//! reducer calls that store it or one of its secrets. The stored document and the
-//! secrets live in one sealed envelope (`setjoin-config-secret`); the reducers only
-//! ever see ciphertext.
+//! Validate source documents and persist their configurations and secrets
+//! in one sealed envelope. Reducers only receive the ciphertext.
 use super::idv2::{compact, valid_source_key};
-use super::idv2_writes::{members, BODY_MAX};
+use super::idv2_writes::BODY_MAX;
 use super::{deadline, envelope, invalid, s, sql, FAMILY};
 use serde_json::value::RawValue;
 use serde_json::Value;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
+use setjoin_http_wire::input::{parse_json, Object};
 use setjoin_pg::{CommandOutcome, ReceiptCommand, StatementFailure};
 use std::collections::BTreeMap;
 
@@ -17,13 +15,13 @@ pub struct Document {
     pub key: String,
     pub display_name: String,
     pub source_type: String,
-    /// The canonical (compact, HTML-escaped) JSON Go stores and compares.
+    /// Compact source JSON used for planning and storage.
     pub canonical: String,
 }
 
 pub enum Validation {
     Valid(Document),
-    /// Go's 400 detail.
+    /// A client-facing validation error.
     Refuse(String),
 }
 
@@ -31,7 +29,6 @@ fn refuse(text: &str) -> Validation {
     Validation::Refuse(text.to_owned())
 }
 
-/// Go's `boundedIdentityText`.
 pub fn bounded(value: &str, max: usize) -> bool {
     !value.is_empty()
         && value == value.trim()
@@ -98,14 +95,8 @@ fn allowed_fields(kind: &str) -> Option<&'static [&'static str]> {
     })
 }
 
-/// `json.Unmarshal(raw, &string)` of an optional raw member: `None` is a decode error.
 fn string_of<T: AsRef<RawValue>>(raw: Option<T>) -> Option<String> {
-    match raw {
-        None => None,
-        Some(raw) => serde_json::from_str::<Option<String>>(raw.as_ref().get())
-            .ok()
-            .map(Option::unwrap_or_default),
-    }
+    serde_json::from_str(raw?.as_ref().get()).ok()
 }
 
 fn validate_kind(kind: &str, spec: &BTreeMap<String, Box<RawValue>>) -> Result<(), String> {
@@ -159,164 +150,72 @@ fn validate_kind(kind: &str, spec: &BTreeMap<String, Box<RawValue>>) -> Result<(
             "immutableSubject",
         ];
         if let Some(key) = capabilities.keys().find(|k| !allowed.contains(&k.as_str())) {
-            return Err(format!(
-                "unsupported identity source capability {}",
-                s(key)
-            ));
+            return Err(format!("unsupported identity source capability {}", s(key)));
         }
     }
     Ok(())
 }
 
-/// Go's `validateIdentityEndpoint`: strict `{host, port, tls}`.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Endpoint {
+    host: String,
+    port: u16,
+    tls: String,
+}
 fn validate_endpoint<T: AsRef<RawValue>>(raw: Option<T>) -> Result<(), String> {
     const FAIL: &str = "identity source endpoint requires bounded host, port, and tls";
-    let raw = raw.ok_or(FAIL)?;
-    let Ok(Some(object)) =
-        serde_json::from_str::<Option<BTreeMap<String, Box<RawValue>>>>(raw.as_ref().get())
-    else {
-        // `null` decodes to the zero struct, which fails the bounds below as well.
-        return Err(FAIL.into());
-    };
-    let (mut host, mut port, mut tls) = (String::new(), 0i64, String::new());
-    for (name, value) in &object {
-        match name.as_str() {
-            "host" => host = string_of(Some(value)).ok_or(FAIL)?,
-            "tls" => tls = string_of(Some(value)).ok_or(FAIL)?,
-            "port" => {
-                let text = value.get();
-                if text != "null" {
-                    port = text.parse::<i64>().map_err(|_| FAIL.to_owned())?;
-                }
-            }
-            _ => return Err(FAIL.into()),
-        }
-    }
-    if !bounded(&host, 253) || !(1..=65535).contains(&port) || (tls != "ldaps" && tls != "starttls")
+    let Object(endpoint): Object<Endpoint> =
+        serde_json::from_str(raw.ok_or(FAIL)?.as_ref().get()).map_err(|_| FAIL)?;
+    if !bounded(&endpoint.host, 253)
+        || endpoint.port == 0
+        || !matches!(endpoint.tls.as_str(), "ldaps" | "starttls")
     {
         return Err(FAIL.into());
     }
     Ok(())
 }
 
-/// The JSON type name `encoding/json` uses in its decode errors, from a value's first byte.
-fn json_kind(raw: &str) -> &'static str {
-    match raw.trim_start().as_bytes().first() {
-        Some(b'{') => "object",
-        Some(b'[') => "array",
-        Some(b'"') => "string",
-        Some(b't' | b'f') => "bool",
-        Some(b'n') => "null",
-        _ => "number",
-    }
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Source {
+    api_version: String,
+    kind: String,
+    metadata: Object<Metadata>,
+    spec: Box<RawValue>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Metadata {
+    source_key: String,
+    display_name: String,
 }
 
-/// Go's `validateIdentitySourceDocument` over the raw document value.
+/// Check the entire document before retaining the type-specific spec.
 pub fn validate(raw: &str) -> Validation {
     if raw.is_empty() || raw.len() > BODY_MAX {
         return refuse("identity source document must be 1..65536 bytes");
     }
-    // Go's `json.Decoder` keeps the FIRST decode error of the document, so each
-    // branch below answers the moment it meets one: an unknown field, or a value of
-    // the wrong JSON type (`json: cannot unmarshal <kind> into Go ...`).
-    let mismatch = |kind: &str, place: &str, target: &str| {
-        Validation::Refuse(format!(
-            "invalid identity source document: json: cannot unmarshal {kind} into Go {place}of type {target}"
-        ))
+    let Ok(Object(source)) = parse_json::<Object<Source>>(raw.as_bytes()) else {
+        return refuse("invalid identity source document");
     };
-    let mut api_version = String::new();
-    let mut kind = String::new();
-    let (mut key, mut display) = (String::new(), String::new());
-    let mut spec_raw: Option<Box<RawValue>> = None;
-    match json_kind(raw) {
-        "null" => {}
-        "object" => {
-            let Some(pairs) = members(raw) else {
-                return refuse("invalid identity source document: invalid JSON");
-            };
-            for (name, value) in pairs {
-                let text_of = |value: &RawValue, field: &str| {
-                    if value.get() == "null" {
-                        return Ok(String::new());
-                    }
-                    serde_json::from_str::<String>(value.get()).map_err(|_| {
-                        mismatch(
-                            json_kind(value.get()),
-                            &format!("struct field identitySourceDocument.{field} "),
-                            "string",
-                        )
-                    })
-                };
-                match name.as_str() {
-                    "apiVersion" => match text_of(&value, "apiVersion") {
-                        Ok(v) => api_version = v,
-                        Err(refusal) => return refusal,
-                    },
-                    "kind" => match text_of(&value, "kind") {
-                        Ok(v) => kind = v,
-                        Err(refusal) => return refusal,
-                    },
-                    "metadata" => {
-                        if value.get() == "null" {
-                            continue;
-                        }
-                        if json_kind(value.get()) != "object" {
-                            return mismatch(
-                                json_kind(value.get()),
-                                "struct field identitySourceDocument.metadata ",
-                                "admin.identitySourceMetadata",
-                            );
-                        }
-                        let Some(pairs) = members(value.get()) else {
-                            return refuse("invalid identity source document: invalid JSON");
-                        };
-                        for (name, value) in pairs {
-                            let (slot, field) = match name.as_str() {
-                                "sourceKey" => (&mut key, "sourceKey"),
-                                "displayName" => (&mut display, "displayName"),
-                                _ => {
-                                    return Validation::Refuse(format!(
-                                        "invalid identity source document: json: unknown field {}",
-                                        s(&name)
-                                    ))
-                                }
-                            };
-                            if value.get() == "null" {
-                                continue;
-                            }
-                            match serde_json::from_str::<String>(value.get()) {
-                                Ok(v) => *slot = v,
-                                Err(_) => {
-                                    return mismatch(
-                                        json_kind(value.get()),
-                                        &format!(
-                                            "struct field identitySourceMetadata.metadata.{field} "
-                                        ),
-                                        "string",
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    "spec" => spec_raw = Some(value),
-                    _ => {
-                        return Validation::Refuse(format!(
-                            "invalid identity source document: json: unknown field {}",
-                            s(&name)
-                        ))
-                    }
-                }
-            }
-        }
-        other => return mismatch(other, "value ", "admin.identitySourceDocument"),
-    }
+    let Metadata {
+        source_key: key,
+        display_name: display,
+    } = source.metadata.0;
+    let Source {
+        api_version,
+        kind,
+        spec: spec_raw,
+        ..
+    } = source;
     if api_version != "setjoin.io/v1" || kind != "IdentitySource" {
         return refuse("unsupported identity source apiVersion or kind");
     }
     if !valid_source_key(&key) || !bounded(&display, 128) {
         return refuse("invalid identity source metadata");
     }
-    let spec_text = spec_raw.as_ref().map(|r| r.get()).unwrap_or("");
+    let spec_text = spec_raw.get();
     let spec: BTreeMap<String, Box<RawValue>> =
         match serde_json::from_str::<Option<BTreeMap<String, Box<RawValue>>>>(spec_text) {
             Ok(Some(map)) => map,
@@ -360,7 +259,7 @@ pub fn capabilities(kind: &str) -> String {
     )
 }
 
-/// The sealed plaintext: `{"document":<canonical>,"secrets":{...}}` as `json.Marshal` writes it.
+/// The sealed plaintext: `{"document":<canonical>,"secrets":{...}}`.
 pub fn stored_plaintext(document: &str, secrets: &BTreeMap<String, String>) -> String {
     let items: Vec<String> = secrets
         .iter()
@@ -390,7 +289,7 @@ pub struct Apply<'a> {
     pub reason: &'a str,
 }
 
-/// `POST /sources` and `PUT /sources/{key}`: Go's single `identity_source_config_apply`.
+/// `POST /sources` and `PUT /sources/{key}`: one call to `identity_source_config_apply`.
 pub async fn apply(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -510,7 +409,7 @@ pub struct RuntimeConfig {
     pub password: String,
 }
 
-/// Go's `DecodeIdentitySourceRuntime`: open the sealed envelope, revalidate the
+/// Open the sealed envelope, revalidate the
 /// stored document with the same validator plan/apply uses, and project the
 /// connector fields plus the base64 `bindPassword`. Any failure keeps the source
 /// out of the runtime; the text is only ever logged.
@@ -596,44 +495,27 @@ mod tests {
     use super::{validate, Validation};
 
     #[test]
-    fn lone_surrogate_is_refused_without_forward() {
+    fn malformed_documents_are_refused_before_decoding_raw_policy_fields() {
+        let valid = r#"{"apiVersion":"setjoin.io/v1","kind":"IdentitySource","metadata":{"sourceKey":"s1","displayName":"S1"},"spec":{"type":"local","passwordPolicy":{"minLength":13}}}"#;
+        assert!(matches!(validate(valid), Validation::Valid(_)));
         for raw in [
-            r#"{"\uD800":1}"#,
-            r#"{"metadata":{"\uD800":1}}"#,
-            r#"{"apiVersion":"\uD800"}"#,
+            r#"{"\uD800":1}"#.to_string(),
+            r#"{"metadata":{"\uD800":1}}"#.into(),
+            r#"{"apiVersion":"\uD800"}"#.into(),
+            r#"{"apiVersion":1e999}"#.into(),
+            valid.replace(":13", ":1e999"),
+            valid.replace(":13", r#":5,"minLength":7"#),
+            valid.replace("apiVersion", "ApiVersion"),
+            valid.replace("sourceKey", "sourcekey"),
+            valid.replace("S1", r#"\uDFFF"#),
+            valid.replace("S1", r#"S1","bogus":"x"#),
         ] {
-            match validate(raw) {
-                Validation::Refuse(msg) => {
-                    assert!(
-                        msg.starts_with("invalid identity source document:"),
-                        "unexpected refusal for {raw}: {msg}"
-                    );
-                }
-                Validation::Valid(_) => panic!("expected refusal for {raw}"),
-            }
+            assert!(
+                matches!(validate(&raw),Validation::Refuse(msg) if msg=="invalid identity source document"),
+                "malformed source accepted or inconsistent refusal"
+            );
         }
     }
-
-    #[test]
-    fn out_of_f64_range_number_is_answered_without_forward() {
-        match validate(r#"{"apiVersion":1e999}"#) {
-            Validation::Refuse(msg) => assert!(
-                msg.contains("cannot unmarshal number into Go struct field identitySourceDocument.apiVersion of type string"),
-                "{msg}"
-            ),
-            Validation::Valid(_) => panic!("expected refusal for 1e999 apiVersion"),
-        }
-
-        let valid = r#"{"apiVersion":"setjoin.io/v1","kind":"IdentitySource","metadata":{"sourceKey":"s1","displayName":"S1"},"spec":{"type":"local","passwordPolicy":{"minLength":1e999}}}"#;
-        match validate(valid) {
-            Validation::Valid(doc) => {
-                assert_eq!(doc.key, "s1");
-                assert!(doc.canonical.contains("1e999"), "{}", doc.canonical);
-            }
-            Validation::Refuse(msg) => panic!("unexpected refusal: {msg}"),
-        }
-    }
-
     #[test]
     fn unsupported_spec_fields_and_capabilities_fail_in_deterministic_sorted_order() {
         let spec_a = r#"{"apiVersion":"setjoin.io/v1","kind":"IdentitySource","metadata":{"sourceKey":"s1","displayName":"S1"},"spec":{"type":"local","zebra":1,"alpha":2}}"#;

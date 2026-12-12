@@ -1,48 +1,19 @@
-//! F01 slice `idv2-sources`, read half: frozen-Go oracle for the identity v2 list and
-//! detail routes (sources, people, conflicts, events). Record mode runs the covered Go
-//! binary behind the front door; replay serves the same requests from Rust with no Go
-//! upstream. Reads change no rows, so an observation is the wire plus the audit rows a
-//! denial writes.
-//!
-//! Parallel safety: cases share the fixed `admin7-*` sources, the F01 receipts and the
-//! admin audit window, so each holds `SERIAL` for its whole run.
+//! Native HTTP fixture for identity administration.
+mod read;
+use crate::common::admin_cases as admin;
 use crate::common::{self, BoxError};
 pub mod trans;
 pub mod write;
 pub mod write2;
-use hyper::{Request, Response};
+use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_admin_adapters::admin_identity_v2::AdminIdentityV2Route;
-use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
+use setjoin_conformance::{fixture, harness::Db};
+use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
 
 pub static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-struct Probe {
-    inner: AdminIdentityV2Route<setjoin_http_adapters::jmap::jwks::Jwks>,
-    changed_status: bool,
-}
-impl Intercept for Probe {
-    fn matches(&self, r: &Request<Body>) -> bool {
-        self.inner.matches(r)
-    }
-    fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
-        self.inner.admits_member(h, s)
-    }
-    fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let future = self.inner.handle(r, c);
-        let changed = self.changed_status;
-        Box::pin(async move {
-            let mut response = future.await;
-            if changed {
-                *response.status_mut() = hyper::StatusCode::IM_A_TEAPOT;
-            }
-            response
-        })
-    }
-}
 
 fn admin_token(user: i64) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -120,132 +91,6 @@ fn plain(action: &str) -> bool {
     )
 }
 
-fn timestamp_like(s: &str) -> bool {
-    let b = s.as_bytes();
-    s.len() >= 19
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && (b[10] == b'T' || b[10] == b' ')
-        && b[13] == b':'
-}
-
-/// Run-specific ids named by the key that carries them, in a rendered JSON text
-/// (compact from Go's encoder or spaced from jsonb).
-fn mask_text(text: &str, users: &[(i64, &str)]) -> String {
-    let mut out = text.to_owned();
-    for (id, name) in users {
-        for key in ["userId", "personId", "decidedBy", "actorUserId"] {
-            for sep in [":", ": "] {
-                out = out.replace(
-                    &format!("\"{key}\"{sep}\"{id}\""),
-                    &format!("\"{key}\"{sep}\"{name}\""),
-                );
-            }
-        }
-    }
-    // Sequence-issued ids (events, decisions, links) differ per run.
-    let mut result = String::with_capacity(out.len());
-    let mut rest = out.as_str();
-    while let Some(at) = rest.find('"') {
-        result.push_str(&rest[..at + 1]);
-        rest = &rest[at + 1..];
-        let Some(end) = rest.find('"') else { break };
-        let key = &rest[..end];
-        let after = &rest[end + 1..];
-        result.push_str(key);
-        result.push('"');
-        rest = after;
-        if matches!(key, "id" | "linkId") {
-            let trimmed = rest.trim_start_matches([':', ' ']);
-            if let Some(body) = trimmed.strip_prefix('"') {
-                if let Some(close) = body.find('"') {
-                    let value = &body[..close];
-                    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
-                        let skipped = rest.len() - trimmed.len();
-                        result.push_str(&rest[..skipped]);
-                        result.push_str("\"<n>\"");
-                        rest = &body[close + 1..];
-                    }
-                }
-            }
-        }
-    }
-    result.push_str(rest);
-    result
-}
-
-/// Replace every opaque cursor with its readable, volatile-free form.
-fn mask_cursors(text: &str) -> String {
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    let marker = "\"nextCursor\":\"";
-    let Some(start) = text.find(marker) else {
-        return text.to_owned();
-    };
-    let from = start + marker.len();
-    let Some(len) = text[from..].find('"') else {
-        return text.to_owned();
-    };
-    let decoded = URL_SAFE_NO_PAD
-        .decode(&text[from..from + len])
-        .expect("cursor");
-    let mut cursor: Value = serde_json::from_slice(&decoded).expect("cursor json");
-    cursor["expires"] = json!("<expires>");
-    cursor["binding"] = json!("<binding>");
-    if cursor["number"].is_number() {
-        cursor["number"] = json!("<n>");
-    }
-    let readable = format!("<cursor {}>", cursor);
-    let mut out = text.to_owned();
-    out.replace_range(from..from + len, &readable.replace('"', "'"));
-    out
-}
-
-fn mask(v: &mut Value, users: &[(i64, &str)]) {
-    match v {
-        Value::Object(map) => {
-            for (k, x) in map.iter_mut() {
-                if let Some(n) = x.as_i64() {
-                    let user = matches!(
-                        k.as_str(),
-                        "user_id"
-                            | "actor_id"
-                            | "actor"
-                            | "granted_by"
-                            | "created_by"
-                            | "decided_by"
-                            | "updated_by"
-                            | "actor_user_id"
-                            | "authorized_by"
-                    );
-                    if user {
-                        if let Some((_, name)) = users.iter().find(|(i, _)| *i == n) {
-                            *x = json!(name);
-                        }
-                    }
-                } else {
-                    mask(x, users);
-                }
-            }
-        }
-        Value::Array(xs) => xs.iter_mut().for_each(|x| mask(x, users)),
-        Value::String(s) => {
-            if timestamp_like(s) {
-                *s = "<timestamp>".into();
-            }
-        }
-        _ => {}
-    }
-}
-fn masked(
-    mut v: Value,
-    users: &[(i64, &str)],
-    names: &dyn Fn(&str) -> String,
-) -> Result<Value, BoxError> {
-    v = serde_json::from_str(&names(&v.to_string()))?;
-    mask(&mut v, users);
-    Ok(v)
-}
-
 async fn clean(owner: &tokio_postgres::Client) -> Result<(), BoxError> {
     owner
         .batch_execute(
@@ -276,11 +121,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
     run_inner(action, kind).await
 }
 
-async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
-    let mutant = kind.ends_with("-status-mutant");
-    let fault = kind.strip_suffix("-no-notify-fault").map(|_| "no-notify");
-    let label = kind.strip_suffix("-status-mutant").unwrap_or(kind);
-    let label = label.strip_suffix("-no-notify-fault").unwrap_or(label);
+async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
     let Some(db) = Db::for_case("admin7-http") else {
         return Ok(());
     };
@@ -304,18 +145,6 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         (domain_of(a.domain).await?, "host-a.test"),
         (domain_of(b.domain).await?, "host-b.test"),
         (domain_of(t.domain).await?, "host-t.test"),
-    ];
-    let names = |text: &str| {
-        let mut out = text.to_owned();
-        for (domain, name) in &domain_names {
-            out = out.replace(domain.as_str(), name);
-        }
-        out
-    };
-    let users: Vec<(i64, &str)> = vec![
-        (a.user, "<admin>"),
-        (b.user, "<other>"),
-        (t.user, "<third>"),
     ];
     // The governing role: users.read (and audit.read), global or narrowed to the other domain.
     let permissions: Vec<&str> = match label {
@@ -573,6 +402,14 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
             )
             .await?;
     }
+    if action == "mappings" && label != "malformed" {
+        owner.batch_execute(r#"UPDATE saml_sp_registrations SET group_mappings='[{"idp_group":"eng <&>","distribution_group_id":5,"admin_role":"auditor","department_id":9},{"idp_group":"ops"}]' WHERE idp_entity_id='admin7-idp-a';
+ UPDATE saml_sp_registrations SET group_mappings='[]' WHERE idp_entity_id='admin7-idp-c';
+ DELETE FROM system_config WHERE key IN ('oidc_provider_admin7c_config','oidc_provider_admin7d_config','oidc_provider_admin7e_config')"#).await?;
+        if label == "bad-oidc" {
+            owner.batch_execute(r#"UPDATE system_config SET value='{"name":"admin7-oidc-b","group_mappings":[null]}' WHERE key='oidc_provider_admin7b_config'"#).await?;
+        }
+    }
     let audit_start: i64 = owner
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
@@ -586,40 +423,64 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         .iter()
         .map(|r| r.get::<_, String>(0))
         .collect::<Vec<_>>();
+    let db_fault = action == "mappings" && label == "db-error";
+    if db_fault {
+        owner
+            .batch_execute(
+                "ALTER TABLE saml_sp_registrations RENAME TO fixture_missing_registrations",
+            )
+            .await?;
+    }
     let result = async {
-        let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
+
         // `probe-*` dry runs reach a fake directory (#400); both sides trust its test CA.
         let _directory = if write2::is_probe(action, label) {
             write2::start_probe_directory(label).await?
         } else {
             None
         };
-        let go = common::go_oracle::start_named(&db, s3, None, "gofree-admin7-http").await?;
-        let recording = go.is_some();
         let patient = std::time::Duration::from_secs(30);
-        let timeouts = || setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient };
+        let timeouts = || setjoin_pg::Timeouts {
+            pool_wait: patient,
+            create: patient,
+            statement: patient,
+        };
         // CAE is exercised on the real request credential (#405), without a private toggle view.
-        let exec_dsn=db.app.as_deref().unwrap_or(&db.dsn).to_owned();
+        let exec_dsn = db.app.as_deref().unwrap_or(&db.dsn).to_owned();
         let exec = setjoin_pg::AppPool::from_dsn_with(&exec_dsn, 4, timeouts())
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
-        let worker = setjoin_pg::WorkerPool::from_dsn_with(&db.dsn, 4, timeouts())
+        let worker = setjoin_pg::WorkerPool::from_dsn_with(db.worker_dsn(), 4, timeouts())
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
         let rt_worker = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?;
         let gate = Arc::new(
             setjoin_authz::policy_gate::PolicyGate::from_tx_factory(
-                setjoin_authz::principals::TxFactory::without_listener(exec.clone(), Some(rt_worker.admin_pool())),
+                setjoin_authz::principals::TxFactory::without_listener(
+                    exec.clone(),
+                    Some(rt_worker.admin_pool()),
+                ),
                 Arc::new(common::recovery_keys()),
                 "mailserver",
             )
             .with_denylist(common::loaded_denylist(&db).await?)
-            .with_guest_allowlist(Arc::new(setjoin_http_adapters::http_gate::GatewayGuestAllowlist)),
+            .with_guest_allowlist(Arc::new(
+                setjoin_http_adapters::http_gate::GatewayGuestAllowlist,
+            )),
         );
         gate.engine().initialize().await;
-        let adapter = Probe {
-            inner: AdminIdentityV2Route { tx_factory: crate::common::tx_factory_with(&exec, &worker), exec, worker, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into(), secrets: setjoin_admin_adapters::admin_identity_v2::SourceSecrets::new(secret_env).with_probe(Arc::new(setjoin_admin_adapters::directory_sync::DirectoryProbe(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4)?))) },
-            changed_status: mutant,
+        let adapter = AdminIdentityV2Route {
+            tx_factory: crate::common::tx_factory_with(&exec, &worker),
+            exec,
+            worker,
+            keys: Arc::new(common::recovery_keys()),
+            issuer: "mailserver".into(),
+            secrets: setjoin_admin_adapters::admin_identity_v2::SourceSecrets::new(secret_env)
+                .with_probe(Arc::new(
+                    setjoin_admin_adapters::directory_sync::DirectoryProbe(
+                        setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4)?,
+                    ),
+                )),
         };
 
         let gateway = Gateway::new(
@@ -637,24 +498,26 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         let server = tokio::spawn(gateway.serve(listener));
         if trans::handles(action) {
             let codec_source = setjoin_config_secret::keyring_from_lookup(
-                &owner.query_one("SELECT value #>> '{}' FROM system_config WHERE key='identity.deployment_id'", &[]).await?.get::<_, String>(0),
+                &owner
+                    .query_one(
+                        "SELECT value #>> '{}' FROM system_config WHERE key='identity.deployment_id'",
+                        &[],
+                    )
+                    .await?
+                    .get::<_, String>(0),
                 secret_env,
             )?;
             let codec = setjoin_config_secret::ConfigSecretCodec::new(codec_source)?;
             let outcome = trans::case(write::Ctx {
                 codec: &codec,
                 address,
-                recording,
                 db: &db,
                 owner: &owner,
-                users: &users,
-                names: &names,
+                other:b.user,third:t.user,
                 admin: a.user,
                 other_domain: b.domain,
                 action,
                 label,
-                mutant,
-                fault,
             })
             .await;
             server.abort();
@@ -662,24 +525,26 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         }
         if write::is_write(action) {
             let codec_source = setjoin_config_secret::keyring_from_lookup(
-                &owner.query_one("SELECT value #>> '{}' FROM system_config WHERE key='identity.deployment_id'", &[]).await?.get::<_, String>(0),
+                &owner
+                    .query_one(
+                        "SELECT value #>> '{}' FROM system_config WHERE key='identity.deployment_id'",
+                        &[],
+                    )
+                    .await?
+                    .get::<_, String>(0),
                 secret_env,
             )?;
             let codec = setjoin_config_secret::ConfigSecretCodec::new(codec_source)?;
             let outcome = write::case(write::Ctx {
                 codec: &codec,
                 address,
-                recording,
                 db: &db,
                 owner: &owner,
-                users: &users,
-                names: &names,
+                other:b.user,third:t.user,
                 admin: a.user,
                 other_domain: b.domain,
                 action,
                 label,
-                mutant,
-                fault,
             })
             .await;
             server.abort();
@@ -723,44 +588,149 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
             ("conflict", _) => C1.to_string(),
             _ => String::new(),
         };
-        let path = pattern.replace("{id}", &id_part).replace("{sourceKey}", &id_part);
+        let path = pattern
+            .replace("{id}", &id_part)
+            .replace("{sourceKey}", &id_part);
         // The default filter confines every list to the fixture rows.
-        let narrow = match action { "sources" => "admin7-alpha", "people" => "admin7-other", "conflicts" => "composite", _ => "link_" };
-        let one = match action { "sources" => "admin7-beta", "people" => "admin7-admin", "conflicts" => "admin7-x", _ => "admin7-beta" };
-        let enc = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+        let narrow = match action {
+            "sources" => "admin7-alpha",
+            "people" => "admin7-other",
+            "conflicts" => "composite",
+            _ => "link_",
+        };
+        let one = match action {
+            "sources" => "admin7-beta",
+            "people" => "admin7-admin",
+            "conflicts" => "admin7-x",
+            _ => "admin7-beta",
+        };
+        let enc = |s: &str| {
+            s.bytes()
+                .map(|b| {
+                    if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' {
+                        (b as char).to_string()
+                    } else {
+                        format!("%{b:02X}")
+                    }
+                })
+                .collect::<String>()
+        };
         let query_for = |extra: &str| -> String {
-            if detail { return String::new(); }
+            if detail {
+                return String::new();
+            }
             format!("?filter={}{}", enc("admin7"), extra)
         };
-        let q = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| format!("&{k}={}", enc(v))).collect::<String>();
-        let state_value = match action { "sources" => "active", "people" => "disabled", _ => "deferred" };
+        let q = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| format!("&{k}={}", enc(v)))
+                .collect::<String>()
+        };
+        let state_value = match action {
+            "sources" => "active",
+            "people" => "disabled",
+            _ => "deferred",
+        };
         let mut headers_in: Vec<(String, String)> = vec![];
         let send_raw = |uri: String, extra: Vec<(String, String)>| {
-            let non_admin = false;
-            let token = if non_admin { common::recovery_token(a.user) } else { admin_token(a.user) };
+            let token = admin_token(a.user);
             async move {
-                let mut request = Request::builder().method("GET").uri(uri).header("host", "mail.test").header("origin", "http://mail.test").header("x-request-id", "gofree-admin7-oracle").header("authorization", format!("Bearer {token}"));
-                for (k, v) in extra { request = request.header(k, v); }
+                let mut request = Request::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .header("host", "mail.test")
+                    .header("origin", "http://mail.test")
+                    .header("x-request-id", admin::REQUEST)
+                    .header("authorization", format!("Bearer {token}"));
+                for (k, v) in extra {
+                    request = request.header(k, v);
+                }
                 Ok::<_, BoxError>(common::send(address, request.body(common::full(""))?).await)
             }
         };
         let uri = |query: &str| format!("/api{path}{query}");
-        // A cursor minted by this very route for the same filters (limit 1, two or more rows exist).
+
+        let fixture = read::Read {
+            db: &owner,
+            actor: a.user,
+            other: b.user,
+            third: t.user,
+            domains: &domain_names,
+            scope: b.domain,
+            link: link_b,
+        };
+        let snapshot = || async {
+            Ok::<String,BoxError>(owner.query_one("SELECT jsonb_build_object(
+     'sources',(SELECT jsonb_agg(s ORDER BY id) FROM identity_sources s WHERE source_key LIKE 'admin7-%'),
+     'candidates',(SELECT jsonb_agg(c ORDER BY id) FROM identity_match_candidates c WHERE external_subject LIKE 'admin7-%'),
+     'links',(SELECT jsonb_agg(l ORDER BY id) FROM user_identity_links l WHERE external_subject LIKE 'admin7-%'),
+     'events',(SELECT jsonb_agg(e ORDER BY id) FROM identity_link_events e WHERE correlation_id::text LIKE '96000000-%'),
+     'jobs',(SELECT jsonb_agg(j ORDER BY id) FROM identity_jobs j WHERE id::text LIKE '95100000-%'),
+     'users',(SELECT jsonb_agg(u ORDER BY id) FROM users u WHERE id IN ($1,$2,$3)))::text",&[&a.user,&b.user,&t.user]).await?.get(0))
+        };
+        let before = snapshot().await?;
+        let mut config = db.listen("config_changed").await?;
+        let checked_get =
+            |url: String, extra: Vec<(String, String)>, case: &'static str, tag: Option<String>| {
+                let owner = &owner;
+                let db = &db;
+                let fixture = &fixture;
+                let path = &path;
+                async move {
+                    let win = admin::Window::open(db, owner).await?;
+                    let began = read::now();
+                    let response = admin::Reply::read(send_raw(url, extra).await?).await?;
+                    let win = win.collect().await?;
+                    fixture
+                        .verify(
+                            &response,
+                            action,
+                            if case.is_empty() { label } else { case },
+                            path,
+                            began,
+                            &win,
+                            tag.as_deref(),
+                        )
+                        .await?;
+                    Ok::<_, BoxError>(response)
+                }
+            };
         let first_cursor = || async {
-            let response = send_raw(uri(&query_for("&limit=1")), vec![]).await?;
-            let body = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-            let value: Value = serde_json::from_str(&body)?;
-            Ok::<String, BoxError>(value["nextCursor"].as_str().ok_or_else(|| format!("no nextCursor in {body}"))?.to_owned())
+            let reply = checked_get(uri(&query_for("&limit=1")), vec![], "limit", None).await?;
+            Ok::<String, BoxError>(
+                reply.json()?["nextCursor"]
+                    .as_str()
+                    .ok_or("missing next cursor")?
+                    .to_owned(),
+            )
         };
         let rewrite_cursor = |cursor: &str, expires: i64| {
             use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-            let mut v: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(cursor).unwrap()).unwrap();
+            let mut v: Value =
+                serde_json::from_slice(&URL_SAFE_NO_PAD.decode(cursor).unwrap()).unwrap();
             v["expires"] = json!(expires);
             URL_SAFE_NO_PAD.encode(v.to_string())
         };
-        let raw_cursor = |text: &str| { use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine}; URL_SAFE_NO_PAD.encode(text) };
+        let raw_cursor = |text: &str| {
+            use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+            URL_SAFE_NO_PAD.encode(text)
+        };
         let query = match label {
-            "success" | "foreign" | "scoped" | "denied" | "etag-match" | "etag-miss" | "etag-star" => query_for(""),
+            "cursor-duplicate" | "cursor-folded" | "cursor-noncanonical" => {
+                use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+                let c = first_cursor().await?;
+                let text = String::from_utf8(URL_SAFE_NO_PAD.decode(&c)?)?;
+                let encoded = match label {
+                    "cursor-folded" => raw_cursor(&text.replace("\"resource\":", "\"Resource\":")),
+                    "cursor-duplicate" => raw_cursor(&text.replacen('{', r#"{"v":1,"#, 1)),
+                    _ => format!("{}%0A", &c),
+                };
+                query_for(&format!("&limit=1&cursor={encoded}"))
+            }
+            "malformed" | "db-error" | "bad-oidc" | "success" | "foreign" | "scoped" | "denied" | "etag-match" | "etag-miss" | "etag-star" => {
+                query_for("")
+            }
             "filter" => query_for("").replace("filter=admin7", &format!("filter={}", enc(narrow))),
             "state" => query_for(&q(&[("state", state_value)])),
             "source" => query_for(&q(&[("source", one)])),
@@ -768,7 +738,10 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
             "limit" => query_for("&limit=1"),
             "limit-max" => query_for("&limit=500"),
             "limit-plus" => query_for("&limit=%2B2"),
-            "page2" => { let c = first_cursor().await?; query_for(&format!("&limit=1&cursor={c}")) }
+            "page2" => {
+                let c = first_cursor().await?;
+                query_for(&format!("&limit=1&cursor={c}"))
+            }
             "bad-limit" => query_for("&limit=0"),
             "bad-limit-text" => query_for("&limit=abc"),
             "over-limit" => query_for("&limit=501"),
@@ -788,15 +761,48 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
             "long-source" => query_for(&format!("&source=a{}", "b".repeat(64))),
             "semicolon" => query_for("&limit=1;limit=2"),
             "bad-cursor" => query_for("&cursor=!!"),
-            "cursor-mismatch" => { let c = first_cursor().await?; query_for(&format!("&limit=1&source=admin7-alpha&cursor={c}")) }
-            "cursor-expired" => { let c = first_cursor().await?; query_for(&format!("&limit=1&cursor={}", rewrite_cursor(&c, 1))) }
+            "cursor-mismatch" => {
+                let c = first_cursor().await?;
+                query_for(&format!("&limit=1&source=admin7-alpha&cursor={c}"))
+            }
+            "cursor-expired" => {
+                let c = first_cursor().await?;
+                query_for(&format!("&limit=1&cursor={}", rewrite_cursor(&c, 1)))
+            }
             "cursor-shape" => query_for(&format!("&cursor={}", raw_cursor("{\"v\":1,\"bogus\":1}"))),
             "cursor-trailing" => query_for(&format!("&cursor={}", raw_cursor("{\"v\":1} x"))),
             "cursor-empty" => query_for(&format!("&cursor={}", raw_cursor("{}"))),
             "cursor-null" => query_for(&format!("&cursor={}", raw_cursor("null"))),
-            "cursor-version" => { let c = first_cursor().await?; use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine}; let mut v: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&c)?)?; v["v"] = json!(2); query_for(&format!("&limit=1&cursor={}", URL_SAFE_NO_PAD.encode(v.to_string()))) }
-            "cursor-fields" => { let c = first_cursor().await?; use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine}; let mut v: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&c)?)?; match action { "sources" => v["text"] = json!(""), "people" => v["number"] = json!(0), _ => { v["time"] = json!("not-a-time"); v["number"] = json!(1); v["id"] = json!("x"); } } query_for(&format!("&limit=1&cursor={}", URL_SAFE_NO_PAD.encode(v.to_string()))) }
-            "bad-id" | "nil-id" | "missing" | "zero-id" | "soft" | "rejected" | "uppercase" | "compact" => String::new(),
+            "cursor-version" => {
+                let c = first_cursor().await?;
+                use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+                let mut v: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&c)?)?;
+                v["v"] = json!(2);
+                query_for(&format!(
+                    "&limit=1&cursor={}",
+                    URL_SAFE_NO_PAD.encode(v.to_string())
+                ))
+            }
+            "cursor-fields" => {
+                let c = first_cursor().await?;
+                use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+                let mut v: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&c)?)?;
+                match action {
+                    "sources" => v["text"] = json!(""),
+                    "people" => v["number"] = json!(0),
+                    _ => {
+                        v["time"] = json!("not-a-time");
+                        v["number"] = json!(1);
+                        v["id"] = json!("x");
+                    }
+                }
+                query_for(&format!(
+                    "&limit=1&cursor={}",
+                    URL_SAFE_NO_PAD.encode(v.to_string())
+                ))
+            }
+            "bad-id" | "nil-id" | "missing" | "zero-id" | "soft" | "rejected" | "uppercase"
+            | "compact" => String::new(),
             "page" => "?after=1&limit=1".into(),
             "page-limit" => "?limit=2".into(),
             "after-end" => "?after=3".into(),
@@ -805,175 +811,66 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
             "bad-limit-job" => "?limit=0".into(),
             "over-limit-job" => "?limit=501".into(),
             "bad-limit-job-text" => "?limit=abc".into(),
-            "running" | "other-actor" | "kind-denied" | "bad-key" | "with-secrets" | "draft" | "unknown-field" | "corrupt" | "no-envelope" => String::new(),
+            "running" | "other-actor" | "kind-denied" | "bad-key" | "with-secrets" | "draft"
+            | "unknown-field" | "corrupt" | "no-envelope" => String::new(),
             _ => return Err(format!("unknown label {label}").into()),
         };
-        if label == "etag-match" || label == "etag-star" || label == "etag-miss" {
-            let first = send_raw(uri(&query), vec![]).await?;
-            let etag = first.headers().get("etag").ok_or("no etag")?.to_str()?.to_owned();
-            headers_in.push(("if-none-match".into(), match label { "etag-match" => format!("\"nope\", {etag}"), "etag-star" => "*".into(), _ => "\"nope\"".into() }));
-        }
-        let last: i64 = owner.query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[]).await?.get(0);
-        let response = send_raw(uri(&query), headers_in.clone()).await?;
-        let status = response.status().as_u16();
-        let mut headers = serde_json::Map::new();
-        for name in response.headers().keys() {
-            headers.insert(name.to_string(), json!(response.headers().get_all(name).iter().map(|v| v.to_str().unwrap().to_owned()).collect::<Vec<_>>()));
-        }
-        let raw = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-        let mut audit: Vec<Value> = owner.query("SELECT to_jsonb(a)::text FROM admin_audit_log a WHERE id>$1 ORDER BY id", &[&last]).await?.iter().map(|r| serde_json::from_str(&r.get::<_, String>(0))).collect::<Result<_, _>>()?;
-        for row in &mut audit {
-            if row["id"].as_i64().is_none_or(|n| n <= 0) { return Err("invalid audit id".into()); }
-            row["id"] = json!("<audit>");
-            for key in ["checksum", "prev_checksum"] {
-                if row[key].as_str().is_some_and(|s| !s.is_empty()) { row[key] = json!("<checksum>"); }
-            }
-            let mut shown = masked(row.clone(), &users, &names)?;
-            shown = serde_json::from_str(&shown.to_string().replace(&format!("domain={}", b.domain), "domain=<scope>").replace(&format!("/people/{}", b.user), "/people/<other>"))?;
-            *row = shown;
-        }
-        let second_half = matches!(action, "mappings" | "inventory" | "export" | "job" | "results" | "source" | "source-export");
-        let wanted = if second_half { match label {
-            "denied" | "scoped" | "kind-denied" => 403,
-            "bad-id" | "nil-id" | "bad-after" | "bad-after-text" | "bad-limit-job" | "over-limit-job" | "bad-limit-job-text" | "bad-key" => 400,
-            "missing" | "other-actor" => 404,
-            "etag-match" | "etag-star" => 304,
-            "corrupt" | "unknown-field" => 500,
-            _ => 200,
-        } } else { match (action, label) {
-            (_, "denied") | ("events", "scoped" | "foreign") => 403,
-            (_, "non-utf8-filter") => 500,
-            (_, "non-utf8-source" | "non-utf8-state" | "non-utf8-cursor" | "non-utf8-name" | "non-utf8-limit" | "non-utf8-sort") => 400,
-            (_, "bad-limit" | "bad-limit-text" | "over-limit" | "bad-sort" | "unknown-param" | "repeated" | "bad-state" | "long-filter" | "bad-source" | "long-source" | "bad-cursor" | "cursor-mismatch" | "cursor-shape" | "cursor-trailing" | "cursor-version" | "cursor-fields" | "bad-id" | "nil-id" | "zero-id") => 400,
-            ("events", "state") => 400,
-            (_, "cursor-empty" | "cursor-null") => 400,
-            (_, "cursor-expired") => 410,
-            ("person", "missing" | "foreign") | ("conflict", "missing" | "foreign") => 404,
-            (_, "etag-match" | "etag-star") => 304,
-            _ => 200,
-        } };
-        if recording && status != wanted {
-            return Err(format!("Go {action}/{label}: expected {wanted}, got {status}: {raw}").into());
-        }
-        // Volatile text: user ids by key, sequence ids, cursors, instants taken from now().
-        let mut text = mask_cursors(&mask_text(&names(&raw), &users));
-        text = text.replace(&format!("domain={}", b.domain), "domain=<scope>");
-        text = scrub_instants(&text);
-        let wire_etag = headers.get("etag").cloned().unwrap_or(Value::Null);
-        if let Some(date) = headers.get_mut("date") { *date = json!(["<timestamp>"]); }
-        if let Some(tag) = headers.get_mut("etag") {
-            if tag[0].as_str().is_none_or(|t| t.len() != 66) { return Err("bad etag".into()); }
-            *tag = json!(["<etag>"]);
-        }
-        if let Some(length) = headers.get_mut("content-length") {
-            if length[0] != raw.len().to_string() { return Err("bad wire length".into()); }
-            *length = json!([text.len().to_string()]);
-        }
-        if action == "export" && status == 200 {
-            // The digest, the strong ETag and the embedded `sha256` follow the (volatile)
-            // body; check them against the wire body, then mask the run-specific values.
-            use base64::Engine as _;
-            use sha2::Digest as _;
-            let sum = sha2::Sha256::digest(raw.as_bytes());
-            let hex: String = sum.iter().map(|b| format!("{b:02x}")).collect();
-            if headers["digest"][0] != format!("sha-256={}", base64::engine::general_purpose::STANDARD.encode(sum))
-                || wire_etag[0] != format!("\"{hex}\"")
-            {
-                return Err(format!("export digest or etag does not follow the body: {:?} {:?} {hex}", headers["digest"], wire_etag).into());
-            }
-            headers.insert("digest".into(), json!(["<digest>"]));
-            // The schema version advances with the repository while the frozen recording stays
-            // immutable: the wire value must equal the database's, then both sides are masked.
-            let database: i64 = owner.query_one("SELECT max(version)::bigint FROM schema_migrations", &[]).await?.get(0);
-            let wire = serde_json::from_str::<Value>(&text)?["schemaVersion"].as_i64();
-            if wire != Some(database) {
-                return Err(format!("export schemaVersion {wire:?} != database {database}").into());
-            }
-            let at = text.find("\"sha256\": \"").ok_or("export sha256 field")? + 11;
-            text.replace_range(at..at + 64, "<sha256>");
-        }
-        if action == "inventory" && status == 200 {
-            let report: Value = serde_json::from_str(&text)?;
-            let count = |sql: &'static str| {
-                let owner = &owner;
-                async move { Ok::<i64, BoxError>(owner.query_one(sql, &[]).await?.get(0)) }
-            };
-            let expected = json!({
-                "people": {
-                    "total": count("SELECT count(*) FROM users").await?,
-                    "enabled": count("SELECT count(*) FROM users WHERE enabled").await?,
-                    "disabled": count("SELECT count(*) FROM users WHERE NOT enabled").await?,
-                    "guests": count("SELECT count(*) FROM guest_accounts").await?,
-                    "members": count("SELECT count(*) FROM users u WHERE NOT EXISTS (SELECT 1 FROM guest_accounts g WHERE g.user_id=u.id)").await?,
+
+        let mut first_tag = None;
+        if matches!(label, "etag-match" | "etag-star" | "etag-miss") {
+            let first = checked_get(uri(&query), vec![], "success", None).await?;
+            let tag = first
+                .headers
+                .get("etag")
+                .ok_or("missing ETag")?
+                .to_str()?
+                .to_string();
+            headers_in.push((
+                "if-none-match".into(),
+                match label {
+                    "etag-match" => format!("\"nope\", {tag}"),
+                    "etag-star" => "*".into(),
+                    _ => "\"nope\"".into(),
                 },
-                "mailboxes": {
-                    "shared": count("SELECT count(*) FROM mailboxes WHERE user_id IS NULL AND resource_type IS NULL").await?,
-                    "resources": count("SELECT count(*) FROM mailboxes WHERE user_id IS NULL AND resource_type IS NOT NULL").await?,
-                },
-            });
-            for (section, fields) in expected.as_object().unwrap() {
-                for (field, value) in fields.as_object().unwrap() {
-                    if report[section][field] != *value {
-                        return Err(format!("inventory {section}.{field}: {} != database {value}", report[section][field]).into());
-                    }
-                }
-            }
-            // Whole-database counts differ per run; their order and names are kept.
-            let mut masked = String::new();
-            let mut rest = text.as_str();
-            while let Some(at) = rest.find("\":") {
-                masked.push_str(&rest[..at + 2]);
-                rest = &rest[at + 2..];
-                let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-                if digits > 0 && !masked.ends_with("\"schemaVersion\":") {
-                    masked.push_str("\"<n>\"");
-                    rest = &rest[digits..];
-                }
-            }
-            masked.push_str(rest);
-            text = masked;
+            ));
+            first_tag = Some(tag);
         }
-        let mut request = json!({"method":"GET","path":pattern,"external_path":format!("/api{pattern}")});
-        if !query.is_empty() {
-            let shown = match query.find("cursor=") {
-                Some(at) if !matches!(label, "bad-cursor" | "cursor-shape" | "cursor-trailing" | "cursor-empty" | "cursor-null") => format!("{}cursor=<cursor>", &query[..at]),
-                _ => query.clone(),
-            };
-            request["query"] = json!(shown);
-        }
-        if !headers_in.is_empty() { request["headers"] = json!(["if-none-match"]); }
-        let observation = json!({"request":request,"response":{"status":status,"headers":headers,"body":text},"effects":[],"audit":audit,"notify":[]});
-        if !recording {
-            let metrics = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
-            let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !setjoin_conformance::active_metrics(&metrics) {
-                return Err(format!("invalid host metrics {metrics}").into());
+        checked_get(uri(&query), headers_in, "", first_tag).await?;
+        let commands:Vec<_>=owner.query("SELECT command FROM rust_operation_receipts WHERE family='F01' AND operation_id::text<>ALL($1::text[])",&[&receipts]).await?.into_iter().map(|r|r.get::<_,String>(0)).collect();
+        let audited = label == "denied"
+            || label == "scoped" && matches!(action, "export" | "events" | "job" | "results");
+        if commands
+            != if audited {
+                vec!["console.denied"]
+            } else {
+                vec![]
             }
+        {
+            return Err("unexpected GET receipts".into());
+        }
+        if !config.drain(&owner).await?.is_empty() || before != snapshot().await? {
+            return Err("identity GET changed durable state or published a configuration event".into());
+        }
+        let metrics = common::send(
+            address,
+            Request::get("/_gateway/metrics").body(common::full(""))?,
+        )
+        .await;
+        let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
+        if !setjoin_conformance::active_metrics(&metrics) {
+            return Err(format!("invalid host metrics {metrics}").into());
         }
         server.abort();
-        let name = format!("{action}-{label}");
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/admin-identity/goldens");
-        std::fs::create_dir_all(&dir)?;
-        let file = dir.join(format!("idv2-{name}.json"));
-        let route_name = format!("GET {pattern}");
-        if recording {
-            let source = std::env::var("GOFREE_GO_SOURCE")?;
-            record(&file, &json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation}))?;
-        } else {
-            let expected: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
-            let compared = golden::compare(&mask_schema_version(expected["observation"].clone()), &mask_schema_version(observation.clone()));
-            if mutant {
-                let error = compared.err().ok_or("planted status mutant survived")?;
-                if !error.contains("/response/status") { return Err(format!("mutant failed outside response status: {error}").into()); }
-                eprintln!("MUTANT-REJECTED: {route_name} :: changed-status");
-                return Ok(());
-            }
-            compared?;
-            eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
-        }
         Ok::<_, BoxError>(())
     }
     .await;
+    if db_fault {
+        owner
+            .batch_execute(
+                "ALTER TABLE fixture_missing_registrations RENAME TO saml_sp_registrations",
+            )
+            .await?;
+    }
     // Cleanup runs on every path and touches only this case's rows.
     clean(&owner).await?;
     owner.execute("DELETE FROM rust_operation_receipts WHERE family='F01' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
@@ -1001,65 +898,4 @@ fn pattern_sort(action: &str) -> &'static str {
         "conflicts" => "-createdAt",
         _ => "-occurredAt",
     }
-}
-
-/// Instants taken from `now()` (user creation, last login) differ per run; the
-/// fixtures use only 2026-10-0x and 2100 instants.
-fn scrub_instants(text: &str) -> String {
-    let b = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < b.len() {
-        let looks = i + 19 <= b.len()
-            && b[i..i + 4].iter().all(u8::is_ascii_digit)
-            && b[i + 4] == b'-'
-            && b[i + 7] == b'-'
-            && b[i + 10] == b'T'
-            && b[i + 13] == b':'
-            && b[i + 16] == b':'
-            && text.is_char_boundary(i);
-        if looks {
-            let mut end = i + 19;
-            while end < b.len()
-                && (b[end].is_ascii_digit() || matches!(b[end], b'.' | b'Z' | b'+' | b'-' | b':'))
-            {
-                end += 1;
-            }
-            let stamp = &text[i..end];
-            if stamp.starts_with("2026-10-0") || stamp.starts_with("2100-") {
-                out.push_str(stamp);
-            } else {
-                out.push_str("<timestamp>");
-            }
-            i = end;
-        } else {
-            let ch = text[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
-/// Verification mode compares immutable Go observations instead of rewriting them.
-fn record(path: &std::path::Path, value: &Value) -> Result<(), BoxError> {
-    if std::env::var_os("GOFREE_VERIFY_GO").is_some() {
-        let expected: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        golden::compare(&expected, value)?;
-        Ok(())
-    } else {
-        golden::record(path, value).map_err(Into::into)
-    }
-}
-
-/// Masks the numeric `schemaVersion` of an export body (see the check beside the export branch).
-fn mask_schema_version(mut observation: Value) -> Value {
-    let pattern = regex::Regex::new(r#""schemaVersion"\s*:\s*[0-9]+"#).unwrap();
-    if let Some(body) = observation["response"]["body"].as_str() {
-        let masked = pattern
-            .replace(body, "\"schemaVersion\": <schema-version>")
-            .into_owned();
-        observation["response"]["body"] = json!(masked);
-    }
-    observation
 }

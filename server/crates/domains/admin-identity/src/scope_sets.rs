@@ -1,6 +1,6 @@
 //! Admin identity (F01) slice `scope-sets`: named governed scope containers.
-use super::{count as _count, deadline, done, envelope, invalid, s, sql, FAMILY};
-use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
+use super::{deadline, done, envelope, invalid, s, sql, FAMILY};
+use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_pg::{CommandOutcome, ReceiptCommand, Rejection, Row, StatementFailure};
 
 /// `scope_sets.manage`: the only gate of every route in this slice.
@@ -108,43 +108,6 @@ pub async fn get(
         "{{\"members\":[{}],\"set\":{set}}}",
         out.join(",")
     ))))
-}
-
-/// Go's `RequireReason`: whether `scope_sets` is a reason-required audit area.
-pub async fn reason_required(factory: &TxFactory, admin: &AdminPermissionProof) -> bool {
-    let area = "scope_sets";
-    factory
-        .run_admin_read_contract(admin, &sql::REASON_REQUIRED_AREA, &[&area])
-        .await
-        .ok()
-        .and_then(|r| r.first().and_then(|r| r.try_get::<_, bool>(0).ok()))
-        .unwrap_or(false)
-}
-
-/// The durable `sensitive_action.reason_missing` row Go writes before its 400.
-pub async fn missing_reason(
-    factory: &TxFactory,
-    user: &UserPrincipal,
-    ip: &str,
-    operation: [u8; 16],
-) {
-    let actor = user.user().get();
-    let perm = "scope_sets.manage";
-    let env = envelope(user.user(), user.generation(), operation, ip);
-    let _ = factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &sql::MISSING_REASON_AUDIT,
-            &[&actor, &ip, &perm],
-            Some(ReceiptCommand {
-                family: FAMILY,
-                command: "reason_missing",
-            }),
-            |rows| _count(&rows).map(|_| ()),
-        )
-        .await;
 }
 
 fn verdict(rows: &[Row], success: &[u64]) -> Result<u16, StatementFailure> {

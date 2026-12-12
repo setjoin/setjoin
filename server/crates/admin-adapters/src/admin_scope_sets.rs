@@ -164,13 +164,22 @@ impl<K: KeySource + 'static> Intercept for AdminScopeSetsRoute<K> {
                 return c.problem(403, "Forbidden", &id);
             };
             if !matches!(what, Action::List | Action::Get)
-                && db::reason_required(&factory, &admin_proof).await
                 && r.headers()
                     .get("x-audit-reason")
                     .is_none_or(|v| v.as_bytes().is_empty())
             {
-                db::missing_reason(&factory, &user_principal, &ip, operation).await;
-                return c.problem(400, "reason_required", &id);
+                if let Err(failure) = setjoin_admin_identity::check_missing_reason(
+                    &factory,
+                    &admin_proof,
+                    &user_principal,
+                    &ip,
+                    "scope_sets.manage",
+                    operation,
+                )
+                .await
+                {
+                    return crate::admin_identity::reason_problem(failure, &c, &id);
+                }
             }
             let head = r.method() == Method::HEAD;
             let reply = |body: String| {

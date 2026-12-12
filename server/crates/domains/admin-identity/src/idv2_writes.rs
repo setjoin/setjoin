@@ -84,48 +84,6 @@ pub fn valid_reason(reason: &str) -> bool {
         && reason.chars().all(|c| c >= '\u{20}' && c != '\u{7f}')
 }
 
-/// Go's `RequireReason(identity.write)`: whether `identity` is a reason-required area.
-pub async fn reason_required(factory: &TxFactory, admin: &AdminPermissionProof) -> bool {
-    let area = "identity";
-    factory
-        .run_admin_read_contract(admin, &sql::REASON_REQUIRED_AREA, &[&area])
-        .await
-        .ok()
-        .and_then(|r| r.first().and_then(|r| r.try_get::<_, bool>(0).ok()))
-        .unwrap_or(false)
-}
-
-/// The durable `sensitive_action.reason_missing` row Go writes before its 400.
-pub async fn missing_reason(
-    factory: &TxFactory,
-    user: &UserPrincipal,
-    ip: &str,
-    operation: [u8; 16],
-) {
-    let actor = user.user().get();
-    let perm = "identity.write";
-    let env = envelope(user.user(), user.generation(), operation, ip);
-    let _ = factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &sql::MISSING_REASON_AUDIT,
-            &[&actor, &ip, &perm],
-            Some(ReceiptCommand {
-                family: FAMILY,
-                command: "reason_missing",
-            }),
-            |rows| {
-                rows.first()
-                    .and_then(|r| r.try_get::<_, i64>(0).ok())
-                    .map(|_| ())
-                    .ok_or_else(invalid)
-            },
-        )
-        .await;
-}
-
 pub(crate) fn command(name: &'static str) -> ReceiptCommand {
     ReceiptCommand {
         family: FAMILY,

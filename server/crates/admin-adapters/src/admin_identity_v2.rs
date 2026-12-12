@@ -1,8 +1,5 @@
-//! F01 slice `idv2-sources` HTTP adapter, read half: the identity v2 list and detail
-//! routes (sources, people, conflicts, events). Each route keeps Go's gate order
-//! (live permission, audited bare 403), list option checks, ETag handling and bare
-//! problem documents. Reads run on the worker executor, as Go's `workerPool` does.
-//! See the crate DOX for the contract.
+//! Identity lists, sources, jobs and transition routes. Check the actor
+//! and audit policy before dispatch, then project only committed results.
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use setjoin_admin_identity::idv2 as db;
@@ -25,11 +22,10 @@ pub struct AdminIdentityV2Route<K: KeySource + 'static> {
     pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
-/// Go's identity connector secret codec, built once from the process configuration
-/// and the `identity.deployment_id` row (Go builds it at startup).
+/// Configuration lookup for the deployment-scoped identity connector codec.
 type EnvLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-/// Go's `sourceProbe` (#400): the directory transport probe a dry run of an AD
+/// Directory transport probe used by a dry run of an AD
 /// or LDAP source makes. `Err(true)` is a rejected bind password, `Err(false)`
 /// any other failure.
 pub trait SourceProbe: Send + Sync {
@@ -494,13 +490,23 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                             | transitions::Op::RollbackPreview
                             | transitions::Op::Retry
                     ))
-            ) && wr::reason_required(&factory, &admin_proof).await
-                && r.headers()
-                    .get("x-audit-reason")
-                    .is_none_or(|v| v.as_bytes().is_empty())
+            ) && r
+                .headers()
+                .get("x-audit-reason")
+                .is_none_or(|v| v.as_bytes().is_empty())
             {
-                wr::missing_reason(&factory, &user_principal, &ip, operation).await;
-                return c.problem(400, "reason_required", &id);
+                if let Err(failure) = setjoin_admin_identity::check_missing_reason(
+                    &factory,
+                    &admin_proof,
+                    &user_principal,
+                    &ip,
+                    "identity.write",
+                    operation,
+                )
+                .await
+                {
+                    return crate::admin_identity::reason_problem(failure, &c, &id);
+                }
             }
             let user = actor.user_id();
             let now = std::time::SystemTime::now()
@@ -530,7 +536,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
             // Responses that are not an ETagged list or detail document.
             match what {
                 Action::GroupMappings => {
-                    let body = ops::group_mappings(&factory, &admin_proof).await;
+                    let Ok(body) = ops::group_mappings(&factory, &admin_proof).await else {
+                        return c.problem(500, "identity mappings unavailable", &id);
+                    };
                     return json_reply(body, &c, &id);
                 }
                 Action::Inventory => {
@@ -643,7 +651,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                     }
                     let mut after = 0i64;
                     let mut limit = 100i32;
-                    let pairs = db::query_first(&query);
+                    let Ok(pairs) = db::query_first(&query) else {
+                        return c.problem(400, "invalid identity query", &id);
+                    };
                     if let Some(value) = pairs.get("after").filter(|v| !v.is_empty()) {
                         match value.parse::<i64>() {
                             Ok(n) if n >= 0 => after = n,
@@ -772,24 +782,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                             return unknown_outcome(operation, &c, &id)
                         }
                     };
-                    let generation = serde_json::from_str::<serde_json::Value>(&raw)
-                        .ok()
-                        .and_then(|v| {
-                            let object = v.as_object()?;
-                            let member = object.get("generation").or_else(|| {
-                                object
-                                    .iter()
-                                    .find(|(k, _)| k.eq_ignore_ascii_case("generation"))
-                                    .map(|(_, v)| v)
-                            });
-                            match member {
-                                Some(serde_json::Value::String(g)) if !g.is_empty() => {
-                                    Some(g.clone())
-                                }
-                                _ => None,
-                            }
-                        });
-                    let Some(generation) = generation else {
+                    let Some(generation) = positive_generation(&raw, "generation") else {
                         return c.problem(
                             500,
                             "identity source lifecycle returned invalid result",
@@ -819,7 +812,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         return c.problem(403, refused, &id);
                     }
                     let (provider_type, provider_id) = (segment(&path, 5), segment(&path, 6));
-                    let bytes = setjoin_http_wire::input::read_body(&mut r, 1 << 20).await.ok();
+                    let bytes = setjoin_http_wire::input::read_body(&mut r, 1 << 20)
+                        .await
+                        .ok();
                     let Some(list) = bytes.and_then(|b| wr::decode_group_mappings(&b)) else {
                         return c.problem(400, "invalid JSON", &id);
                     };
@@ -1639,22 +1634,7 @@ fn finish_generation(
         CommandOutcome::RolledBack(e) => return rejection(&e, failed, go_path, c, id),
         CommandOutcome::Unknown { operation } => return unknown_outcome(operation, c, id),
     };
-    let generation = serde_json::from_str::<serde_json::Value>(&raw)
-        .ok()
-        .and_then(|v| {
-            let object = v.as_object()?;
-            let member = object.get("generation").or_else(|| {
-                object
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("generation"))
-                    .map(|(_, v)| v)
-            });
-            match member {
-                Some(serde_json::Value::String(g)) if !g.is_empty() => Some(g.clone()),
-                _ => None,
-            }
-        });
-    let Some(generation) = generation else {
+    let Some(generation) = positive_generation(&raw, "generation") else {
         return c.problem(500, invalid, id);
     };
     raw_json_as(
@@ -1882,4 +1862,12 @@ pub(crate) fn raw_json_as(
         *response.status_mut() = hyper::StatusCode::from_u16(status).expect("status");
     }
     response
+}
+
+/// Use only canonical positive decimal generations for strong ETags.
+fn positive_generation(raw: &str, key: &str) -> Option<String> {
+    let value: serde_json::Value = setjoin_http_wire::input::parse_json(raw.as_bytes()).ok()?;
+    let generation = value.as_object()?.get(key)?.as_str()?;
+    let number = generation.parse::<i64>().ok()?;
+    (number > 0 && generation == number.to_string()).then(|| generation.to_owned())
 }

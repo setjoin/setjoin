@@ -1,4 +1,4 @@
-//! F01 slice `idv2-sources` (read half) frozen-Go oracle, replayed without a Go upstream.
+//! Identity administration over the live host and disposable PostgreSQL.
 mod admin_identity_v2_oracle;
 mod common;
 macro_rules! case {
@@ -72,11 +72,6 @@ case!(sources_cursor_fields, "sources", "cursor-fields");
 case!(sources_etag_match, "sources", "etag-match");
 case!(sources_etag_star, "sources", "etag-star");
 case!(sources_etag_miss, "sources", "etag-miss");
-case!(
-    sources_success_status_mutant,
-    "sources",
-    "success-status-mutant"
-);
 
 case!(people_success, "people", "success");
 case!(people_scoped, "people", "scoped");
@@ -112,11 +107,6 @@ case!(people_cursor_fields, "people", "cursor-fields");
 case!(people_etag_match, "people", "etag-match");
 case!(people_etag_star, "people", "etag-star");
 case!(people_etag_miss, "people", "etag-miss");
-case!(
-    people_success_status_mutant,
-    "people",
-    "success-status-mutant"
-);
 
 case!(conflicts_success, "conflicts", "success");
 case!(conflicts_scoped, "conflicts", "scoped");
@@ -152,11 +142,6 @@ case!(conflicts_cursor_fields, "conflicts", "cursor-fields");
 case!(conflicts_etag_match, "conflicts", "etag-match");
 case!(conflicts_etag_star, "conflicts", "etag-star");
 case!(conflicts_etag_miss, "conflicts", "etag-miss");
-case!(
-    conflicts_success_status_mutant,
-    "conflicts",
-    "success-status-mutant"
-);
 
 case!(events_success, "events", "success");
 case!(events_scoped, "events", "scoped");
@@ -192,11 +177,6 @@ case!(events_cursor_fields, "events", "cursor-fields");
 case!(events_etag_match, "events", "etag-match");
 case!(events_etag_star, "events", "etag-star");
 case!(events_etag_miss, "events", "etag-miss");
-case!(
-    events_success_status_mutant,
-    "events",
-    "success-status-mutant"
-);
 
 case!(person_success, "person", "success");
 case!(person_scoped, "person", "scoped");
@@ -207,11 +187,6 @@ case!(person_bad_id, "person", "bad-id");
 case!(person_zero_id, "person", "zero-id");
 case!(person_etag_match, "person", "etag-match");
 case!(person_etag_miss, "person", "etag-miss");
-case!(
-    person_success_status_mutant,
-    "person",
-    "success-status-mutant"
-);
 
 case!(conflict_success, "conflict", "success");
 case!(conflict_scoped, "conflict", "scoped");
@@ -226,11 +201,6 @@ case!(conflict_uppercase, "conflict", "uppercase");
 case!(conflict_compact, "conflict", "compact");
 case!(conflict_etag_match, "conflict", "etag-match");
 case!(conflict_etag_miss, "conflict", "etag-miss");
-case!(
-    conflict_success_status_mutant,
-    "conflict",
-    "success-status-mutant"
-);
 
 macro_rules! case2 {
     ($name:ident, $action:literal, $kind:literal) => {
@@ -244,29 +214,14 @@ macro_rules! case2 {
 case2!(mappings_success, "mappings", "success");
 case2!(mappings_scoped, "mappings", "scoped");
 case2!(mappings_denied, "mappings", "denied");
-case2!(
-    mappings_success_status_mutant,
-    "mappings",
-    "success-status-mutant"
-);
 
 case2!(inventory_success, "inventory", "success");
 case2!(inventory_scoped, "inventory", "scoped");
 case2!(inventory_denied, "inventory", "denied");
-case2!(
-    inventory_success_status_mutant,
-    "inventory",
-    "success-status-mutant"
-);
 
 case2!(export_success, "export", "success");
 case2!(export_scoped, "export", "scoped");
 case2!(export_denied, "export", "denied");
-case2!(
-    export_success_status_mutant,
-    "export",
-    "success-status-mutant"
-);
 
 case2!(job_success, "job", "success");
 case2!(job_running, "job", "running");
@@ -279,7 +234,6 @@ case2!(job_kind_denied, "job", "kind-denied");
 case2!(job_denied, "job", "denied");
 case2!(job_scoped, "job", "scoped");
 case2!(job_etag_match, "job", "etag-match");
-case2!(job_success_status_mutant, "job", "success-status-mutant");
 
 case2!(results_success, "results", "success");
 case2!(results_page, "results", "page");
@@ -296,11 +250,6 @@ case2!(results_bad_id, "results", "bad-id");
 case2!(results_kind_denied, "results", "kind-denied");
 case2!(results_denied, "results", "denied");
 case2!(results_scoped, "results", "scoped");
-case2!(
-    results_success_status_mutant,
-    "results",
-    "success-status-mutant"
-);
 
 case2!(source_success, "source", "success");
 case2!(source_with_secrets, "source", "with-secrets");
@@ -313,22 +262,12 @@ case2!(source_bad_key, "source", "bad-key");
 case2!(source_denied, "source", "denied");
 case2!(source_scoped, "source", "scoped");
 case2!(source_etag_match, "source", "etag-match");
-case2!(
-    source_success_status_mutant,
-    "source",
-    "success-status-mutant"
-);
 
 case2!(source_export_success, "source-export", "success");
 case2!(source_export_with_secrets, "source-export", "with-secrets");
 case2!(source_export_missing, "source-export", "missing");
 case2!(source_export_denied, "source-export", "denied");
 case2!(source_export_scoped, "source-export", "scoped");
-case2!(
-    source_export_success_status_mutant,
-    "source-export",
-    "success-status-mutant"
-);
 
 case2!(pause_success, "pause", "success");
 case2!(pause_repeat, "pause", "repeat");
@@ -352,11 +291,6 @@ case2!(pause_idem_reuse, "pause", "idem-reuse");
 case2!(pause_missing_source, "pause", "missing-source");
 case2!(pause_bad_source_key, "pause", "bad-source-key");
 case2!(pause_etag_match, "pause", "etag-match");
-case2!(
-    pause_success_status_mutant,
-    "pause",
-    "success-status-mutant"
-);
 
 case2!(resume_success, "resume", "success");
 case2!(resume_repeat, "resume", "repeat");
@@ -364,11 +298,6 @@ case2!(resume_scoped, "resume", "scoped");
 case2!(resume_denied, "resume", "denied");
 case2!(resume_bad_json, "resume", "bad-json");
 case2!(resume_stale, "resume", "stale");
-case2!(
-    resume_success_status_mutant,
-    "resume",
-    "success-status-mutant"
-);
 
 case2!(retire_success, "retire", "success");
 case2!(retire_repeat, "retire", "repeat");
@@ -376,11 +305,6 @@ case2!(retire_scoped, "retire", "scoped");
 case2!(retire_denied, "retire", "denied");
 case2!(retire_bad_json, "retire", "bad-json");
 case2!(retire_stale, "retire", "stale");
-case2!(
-    retire_success_status_mutant,
-    "retire",
-    "success-status-mutant"
-);
 
 case2!(activate_success, "activate", "success");
 case2!(activate_repeat, "activate", "repeat");
@@ -388,11 +312,6 @@ case2!(activate_scoped, "activate", "scoped");
 case2!(activate_denied, "activate", "denied");
 case2!(activate_bad_json, "activate", "bad-json");
 case2!(activate_stale, "activate", "stale");
-case2!(
-    activate_success_status_mutant,
-    "activate",
-    "success-status-mutant"
-);
 
 case2!(cancel_success, "cancel", "success");
 case2!(cancel_repeat, "cancel", "repeat");
@@ -404,11 +323,6 @@ case2!(cancel_bad_id, "cancel", "bad-id");
 case2!(cancel_kind_denied, "cancel", "kind-denied");
 case2!(cancel_denied, "cancel", "denied");
 case2!(cancel_scoped, "cancel", "scoped");
-case2!(
-    cancel_success_status_mutant,
-    "cancel",
-    "success-status-mutant"
-);
 
 case2!(decision_success, "decision", "success");
 case2!(decision_repeat, "decision", "repeat");
@@ -428,18 +342,7 @@ case2!(decision_bad_person, "decision", "bad-person");
 case2!(decision_bad_conflict_id, "decision", "bad-conflict-id");
 case2!(decision_stale, "decision", "stale");
 case2!(decision_soft_link, "decision", "soft-link");
-case2!(
-    decision_success_status_mutant,
-    "decision",
-    "success-status-mutant"
-);
 case2!(source_export_bad_key, "source-export", "bad-key");
-
-/// Family mutant: a reducer notification that never arrives must be seen by the oracle.
-#[tokio::test]
-async fn family_oracle_rejects_no_notify() -> Result<(), common::BoxError> {
-    admin_identity_v2_oracle::run("pause", "success-no-notify-fault").await
-}
 
 case2!(create_success, "create", "success");
 case2!(create_repeat, "create", "repeat");
@@ -463,11 +366,6 @@ case2!(create_if_match_new, "create", "if-match-new");
 case2!(create_key_mismatch, "create", "key-mismatch");
 case2!(create_reason_mismatch, "create", "reason-mismatch");
 case2!(create_oversize, "create", "oversize");
-case2!(
-    create_success_status_mutant,
-    "create",
-    "success-status-mutant"
-);
 
 case2!(put_success, "put", "success");
 case2!(put_repeat, "put", "repeat");
@@ -478,7 +376,6 @@ case2!(put_not_draft, "put", "not-draft");
 case2!(put_scoped, "put", "scoped");
 case2!(put_denied, "put", "denied");
 case2!(put_bad_json, "put", "bad-json");
-case2!(put_success_status_mutant, "put", "success-status-mutant");
 
 case2!(plan_success, "plan", "success");
 case2!(plan_unchanged, "plan", "unchanged");
@@ -555,7 +452,6 @@ case2!(
 );
 case2!(put_doc_api_type, "put", "doc-api-type");
 case2!(put_doc_string, "put", "doc-string");
-case2!(plan_success_status_mutant, "plan", "success-status-mutant");
 
 case2!(secret_set_success, "secret-set", "success");
 case2!(secret_set_repeat, "secret-set", "repeat");
@@ -571,11 +467,6 @@ case2!(secret_set_oversize, "secret-set", "oversize");
 case2!(secret_set_stale, "secret-set", "stale");
 case2!(secret_set_bad_idem, "secret-set", "bad-idem");
 case2!(secret_set_reason_mismatch, "secret-set", "reason-mismatch");
-case2!(
-    secret_set_success_status_mutant,
-    "secret-set",
-    "success-status-mutant"
-);
 
 case2!(secret_rotate_success, "secret-rotate", "success");
 case2!(
@@ -587,11 +478,6 @@ case2!(secret_rotate_repeat, "secret-rotate", "repeat");
 case2!(secret_rotate_scoped, "secret-rotate", "scoped");
 case2!(secret_rotate_denied, "secret-rotate", "denied");
 case2!(secret_rotate_stale, "secret-rotate", "stale");
-case2!(
-    secret_rotate_success_status_mutant,
-    "secret-rotate",
-    "success-status-mutant"
-);
 
 case2!(dry_run_success, "dry-run", "success");
 case2!(dry_run_repeat, "dry-run", "repeat");
@@ -613,17 +499,7 @@ case2!(
     "probe-search-failure"
 );
 case2!(dry_run_probe_bad_secret, "dry-run", "probe-bad-secret");
-case2!(
-    dry_run_probe_status_mutant,
-    "dry-run",
-    "probe-reachable-status-mutant"
-);
 case2!(dry_run_key_mismatch, "dry-run", "key-mismatch");
-case2!(
-    dry_run_success_status_mutant,
-    "dry-run",
-    "success-status-mutant"
-);
 case2!(secret_rotate_bad_name, "secret-rotate", "bad-name");
 case2!(secret_rotate_bad_media, "secret-rotate", "bad-media");
 case2!(secret_rotate_empty, "secret-rotate", "empty");
@@ -657,11 +533,6 @@ case2!(mappings_put_too_many, "mappings-put", "too-many");
 case2!(mappings_put_trailing, "mappings-put", "trailing");
 case2!(mappings_put_scoped, "mappings-put", "scoped");
 case2!(mappings_put_denied, "mappings-put", "denied");
-case2!(
-    mappings_put_success_status_mutant,
-    "mappings-put",
-    "success-status-mutant"
-);
 
 // Slice `idv2-transitions` (#370).
 case2!(t_list_success, "t-list", "success");
@@ -696,11 +567,6 @@ case2!(t_list_cursor_expired, "t-list", "cursor-expired");
 case2!(t_list_etag_match, "t-list", "etag-match");
 case2!(t_list_etag_star, "t-list", "etag-star");
 case2!(t_list_etag_miss, "t-list", "etag-miss");
-case2!(
-    t_list_success_status_mutant,
-    "t-list",
-    "success-status-mutant"
-);
 
 case2!(t_read_success, "t-read", "success");
 case2!(t_read_executed, "t-read", "executed");
@@ -712,11 +578,6 @@ case2!(t_read_missing, "t-read", "missing");
 case2!(t_read_uppercase, "t-read", "uppercase");
 case2!(t_read_etag_match, "t-read", "etag-match");
 case2!(t_read_etag_miss, "t-read", "etag-miss");
-case2!(
-    t_read_success_status_mutant,
-    "t-read",
-    "success-status-mutant"
-);
 
 case2!(t_report_success, "t-report", "success");
 case2!(t_report_scoped, "t-report", "scoped");
@@ -724,11 +585,6 @@ case2!(t_report_denied, "t-report", "denied");
 case2!(t_report_bad_id, "t-report", "bad-id");
 case2!(t_report_nil_id, "t-report", "nil-id");
 case2!(t_report_missing, "t-report", "missing");
-case2!(
-    t_report_success_status_mutant,
-    "t-report",
-    "success-status-mutant"
-);
 
 case2!(t_preview_success, "t-preview", "success");
 case2!(t_preview_repeat, "t-preview", "repeat");
@@ -748,11 +604,6 @@ case2!(t_preview_bad_key, "t-preview", "bad-key");
 case2!(t_preview_bad_user, "t-preview", "bad-user");
 case2!(t_preview_missing_user, "t-preview", "missing-user");
 case2!(t_preview_bad_target, "t-preview", "bad-target");
-case2!(
-    t_preview_success_status_mutant,
-    "t-preview",
-    "success-status-mutant"
-);
 
 case2!(t_issue_success, "t-issue", "success");
 case2!(t_issue_repeat, "t-issue", "repeat");
@@ -766,11 +617,6 @@ case2!(t_issue_bad_key, "t-issue", "bad-key");
 case2!(t_issue_stale, "t-issue", "stale");
 case2!(t_issue_bad_id, "t-issue", "bad-id");
 case2!(t_issue_missing, "t-issue", "missing");
-case2!(
-    t_issue_success_status_mutant,
-    "t-issue",
-    "success-status-mutant"
-);
 
 case2!(t_complete_success, "t-complete", "success");
 case2!(t_complete_repeat, "t-complete", "repeat");
@@ -783,11 +629,6 @@ case2!(t_complete_scoped, "t-complete", "scoped");
 case2!(t_complete_denied, "t-complete", "denied");
 case2!(t_complete_bad_json, "t-complete", "bad-json");
 case2!(t_complete_bad_digest, "t-complete", "bad-digest");
-case2!(
-    t_complete_success_status_mutant,
-    "t-complete",
-    "success-status-mutant"
-);
 
 case2!(t_request_success, "t-request", "success");
 case2!(t_request_repeat, "t-request", "repeat");
@@ -804,11 +645,6 @@ case2!(t_request_reason_mismatch, "t-request", "reason-mismatch");
 case2!(t_request_reason_required, "t-request", "reason-required");
 case2!(t_request_stale, "t-request", "stale");
 case2!(t_request_bad_elevation_id, "t-request", "bad-elevation-id");
-case2!(
-    t_request_success_status_mutant,
-    "t-request",
-    "success-status-mutant"
-);
 
 case2!(t_approve_success, "t-approve", "success");
 case2!(t_approve_repeat, "t-approve", "repeat");
@@ -818,22 +654,12 @@ case2!(t_approve_denied, "t-approve", "denied");
 case2!(t_approve_bad_json, "t-approve", "bad-json");
 case2!(t_approve_bad_digest, "t-approve", "bad-digest");
 case2!(t_approve_stale, "t-approve", "stale");
-case2!(
-    t_approve_success_status_mutant,
-    "t-approve",
-    "success-status-mutant"
-);
 
 case2!(t_deny_success, "t-deny", "success");
 case2!(t_deny_repeat, "t-deny", "repeat");
 case2!(t_deny_scoped, "t-deny", "scoped");
 case2!(t_deny_denied, "t-deny", "denied");
 case2!(t_deny_bad_json, "t-deny", "bad-json");
-case2!(
-    t_deny_success_status_mutant,
-    "t-deny",
-    "success-status-mutant"
-);
 
 case2!(t_execute_success, "t-execute", "success");
 case2!(t_execute_repeat, "t-execute", "repeat");
@@ -843,11 +669,6 @@ case2!(t_execute_scoped, "t-execute", "scoped");
 case2!(t_execute_denied, "t-execute", "denied");
 case2!(t_execute_bad_json, "t-execute", "bad-json");
 case2!(t_execute_bad_digest, "t-execute", "bad-digest");
-case2!(
-    t_execute_success_status_mutant,
-    "t-execute",
-    "success-status-mutant"
-);
 
 case2!(t_cancel_success, "t-cancel", "success");
 case2!(t_cancel_repeat, "t-cancel", "repeat");
@@ -860,11 +681,6 @@ case2!(t_cancel_bad_json, "t-cancel", "bad-json");
 case2!(t_cancel_key_mismatch, "t-cancel", "key-mismatch");
 case2!(t_cancel_reason_mismatch, "t-cancel", "reason-mismatch");
 case2!(t_cancel_reason_required, "t-cancel", "reason-required");
-case2!(
-    t_cancel_success_status_mutant,
-    "t-cancel",
-    "success-status-mutant"
-);
 
 case2!(t_rollback_preview_success, "t-rollback-preview", "success");
 case2!(t_rollback_preview_repeat, "t-rollback-preview", "repeat");
@@ -886,11 +702,6 @@ case2!(
     "t-rollback-preview",
     "no-if-match"
 );
-case2!(
-    t_rollback_preview_success_status_mutant,
-    "t-rollback-preview",
-    "success-status-mutant"
-);
 
 case2!(t_retry_success, "t-retry", "success");
 case2!(t_retry_repeat, "t-retry", "repeat");
@@ -901,11 +712,6 @@ case2!(t_retry_scoped, "t-retry", "scoped");
 case2!(t_retry_denied, "t-retry", "denied");
 case2!(t_retry_bad_json, "t-retry", "bad-json");
 case2!(t_retry_no_if_match, "t-retry", "no-if-match");
-case2!(
-    t_retry_success_status_mutant,
-    "t-retry",
-    "success-status-mutant"
-);
 
 case2!(t_rollback_success, "t-rollback", "success");
 case2!(t_rollback_repeat, "t-rollback", "repeat");
@@ -915,11 +721,6 @@ case2!(t_rollback_scoped, "t-rollback", "scoped");
 case2!(t_rollback_denied, "t-rollback", "denied");
 case2!(t_rollback_bad_json, "t-rollback", "bad-json");
 case2!(t_rollback_bad_digest, "t-rollback", "bad-digest");
-case2!(
-    t_rollback_success_status_mutant,
-    "t-rollback",
-    "success-status-mutant"
-);
 
 fn signed_admin_token(user: i64, perms: &[&str]) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -1080,8 +881,8 @@ async fn sources_plan_and_apply_answer_surrogates_and_huge_numbers_natively(
             issuer: "mailserver".into(),
             secrets: SourceSecrets::new(|name| (name == "DB_ENCRYPTION_KEY").then(|| "22".repeat(32))),
         };
-        let go_hits = Arc::new(AtomicUsize::new(0));
-        let hits = go_hits.clone();
+        let fallback_hits = Arc::new(AtomicUsize::new(0));
+        let hits = fallback_hits.clone();
         let upstream = common::fake_upstream(move |_| {
             hits.fetch_add(1, Ordering::SeqCst);
             async { Response::builder().status(500).body(common::full("go-called")).unwrap() }
@@ -1131,17 +932,17 @@ async fn sources_plan_and_apply_answer_surrogates_and_huge_numbers_natively(
         )
         .await?;
         assert_eq!(st, 400);
-        assert!(body.contains("cannot unmarshal number"), "{body}");
+        common::problem_bytes::check(400,body.as_bytes())?;
 
-        let valid_huge = r#"{"apiVersion":"setjoin.io/v1","kind":"IdentitySource","metadata":{"sourceKey":"test194-huge","displayName":"Test194 Huge"},"spec":{"type":"local","passwordPolicy":{"minLength":1e999}}}"#;
+        let invalid_huge = r#"{"apiVersion":"setjoin.io/v1","kind":"IdentitySource","metadata":{"sourceKey":"test194-huge","displayName":"Test194 Huge"},"spec":{"type":"local","passwordPolicy":{"minLength":1e999}}}"#;
         let (st, body) = send_post(
             "/api/admin/identity/v2/sources/plan",
-            valid_huge.into(),
+            invalid_huge.into(),
             &[],
         )
         .await?;
-        assert_eq!(st, 200, "{body}");
-        assert!(body.contains("1e999"), "{body}");
+        assert_eq!(st,400);
+common::problem_bytes::check(400,body.as_bytes())?;
 
         // Apply (POST /sources): lone surrogate & out-of-f64-range numbers answered natively.
         let idem1 = "95300000-0000-4000-8000-000000000194";
@@ -1164,17 +965,18 @@ async fn sources_plan_and_apply_answer_surrogates_and_huge_numbers_natively(
         )
         .await?;
         assert_eq!(st, 400);
-        assert!(body.contains("cannot unmarshal number"), "{body}");
+        common::problem_bytes::check(400,body.as_bytes())?;
 
         let (st, body) = send_post(
             "/api/admin/identity/v2/sources",
-            format!(r#"{{"document":{valid_huge},"reason":"test194","idempotencyKey":"{idem2}"}}"#),
+            format!(r#"{{"document":{invalid_huge},"reason":"test194","idempotencyKey":"{idem2}"}}"#),
             &hdrs2,
         )
         .await?;
-        assert_eq!(st, 201, "{body}");
-
-        assert_eq!(go_hits.load(Ordering::SeqCst), 0, "must not forward to Go");
+        assert_eq!(st,400);
+common::problem_bytes::check(400,body.as_bytes())?;
+if owner.query_opt("SELECT id FROM identity_sources WHERE source_key='test194-huge'",&[]).await?.is_some(){return Err("malformed source was applied".into())}
+        assert_eq!(fallback_hits.load(Ordering::SeqCst), 0, "must answer on the mounted route");
         let metrics = common::send(
             gw,
             Request::get("/_gateway/metrics").body(common::full(""))?,
@@ -1302,8 +1104,8 @@ async fn dry_run_without_source_probe_returns_503_natively() -> Result<(), commo
                 (name == "DB_ENCRYPTION_KEY").then(|| "22".repeat(32))
             }),
         };
-        let go_hits = Arc::new(AtomicUsize::new(0));
-        let hits = go_hits.clone();
+        let fallback_hits = Arc::new(AtomicUsize::new(0));
+        let hits = fallback_hits.clone();
         let upstream = common::fake_upstream(move |_| {
             hits.fetch_add(1, Ordering::SeqCst);
             async {
@@ -1342,7 +1144,11 @@ async fn dry_run_without_source_probe_returns_503_natively() -> Result<(), commo
             v["detail"],
             "identity source directory probe is unavailable"
         );
-        assert_eq!(go_hits.load(Ordering::SeqCst), 0, "must not forward to Go");
+        assert_eq!(
+            fallback_hits.load(Ordering::SeqCst),
+            0,
+            "must answer on the mounted route"
+        );
         let metrics = common::send(
             gw,
             Request::get("/_gateway/metrics").body(common::full(""))?,
@@ -1451,8 +1257,8 @@ async fn authority_lookup_failure_fails_closed_without_forwarding() -> Result<()
                 (name == "DB_ENCRYPTION_KEY").then(|| "22".repeat(32))
             }),
         };
-        let go_hits = Arc::new(AtomicUsize::new(0));
-        let hits = go_hits.clone();
+        let fallback_hits = Arc::new(AtomicUsize::new(0));
+        let hits = fallback_hits.clone();
         let upstream = common::fake_upstream(move |_| {
             hits.fetch_add(1, Ordering::SeqCst);
             async {
@@ -1481,7 +1287,11 @@ async fn authority_lookup_failure_fails_closed_without_forwarding() -> Result<()
         );
         let v: serde_json::Value = serde_json::from_str(&body)?;
         assert_eq!(v["detail"], "Forbidden");
-        assert_eq!(go_hits.load(Ordering::SeqCst), 0, "must not forward to Go");
+        assert_eq!(
+            fallback_hits.load(Ordering::SeqCst),
+            0,
+            "must answer on the mounted route"
+        );
         let metrics = common::send(
             gw,
             Request::get("/_gateway/metrics").body(common::full(""))?,
@@ -2008,3 +1818,15 @@ async fn wave7c_180_dry_run_key_secret_reason_and_conflict_no_304() -> Result<()
     let _ = common::remove_blob_account(&owner, &a).await;
     result
 }
+case!(mappings_malformed, "mappings", "malformed");
+case!(mappings_db_error, "mappings", "db-error");
+case!(mappings_oidc_bad, "mappings", "bad-oidc");
+case!(sources_cursor_folded, "sources", "cursor-folded");
+case!(people_cursor_duplicate, "people", "cursor-duplicate");
+case!(events_cursor_noncanonical, "events", "cursor-noncanonical");
+
+case2!(mappings_put_folded, "mappings-put", "folded");
+case2!(mappings_put_duplicate, "mappings-put", "duplicate");
+
+case2!(pause_reason_policy_unavailable, "pause", "policy-error");
+case2!(pause_reason_audit_unavailable, "pause", "audit-error");

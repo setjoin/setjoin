@@ -296,14 +296,22 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                 return c.problem(403, "Forbidden", &id);
             };
             if let Some(perm) = reason_perm(what) {
-                let area = perm.split('.').next().unwrap_or("");
-                if up::reason_required(&factory, &admin_proof, area).await
-                    && r.headers()
-                        .get("x-audit-reason")
-                        .is_none_or(|v| v.as_bytes().is_empty())
+                if r.headers()
+                    .get("x-audit-reason")
+                    .is_none_or(|v| v.as_bytes().is_empty())
                 {
-                    up::missing_reason(&factory, &user_principal, &ip, perm, operation).await;
-                    return c.problem(400, "reason_required", &id);
+                    if let Err(failure) = setjoin_admin_identity::check_missing_reason(
+                        &factory,
+                        &admin_proof,
+                        &user_principal,
+                        &ip,
+                        perm,
+                        operation,
+                    )
+                    .await
+                    {
+                        return crate::admin_identity::reason_problem(failure, &c, &id);
+                    }
                 }
             }
             // `requireUnscopedIdentityAdmin(perms...)`: every permission live and global,
@@ -350,7 +358,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                     }
                 }
                 Action::Shadow => {
-                    let pairs = db::query_first(&query);
+                    let Ok(pairs) = db::query_first(&query) else {
+                        return c.problem(400, "invalid identity query", &id);
+                    };
                     let key = pairs
                         .get("sourceKey")
                         .map(|k| k.trim().to_owned())
@@ -376,7 +386,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                     if let Some(detail) = unscoped(&["identity.write"]) {
                         return c.problem(403, detail, &id);
                     }
-                    let pairs = db::query_first(&query);
+                    let Ok(pairs) = db::query_first(&query) else {
+                        return c.problem(400, "invalid identity query", &id);
+                    };
                     let key = pairs
                         .get("source")
                         .map(|k| k.trim().to_owned())
