@@ -10367,12 +10367,22 @@
       "state": "ON",
       "sources": [
         "server/crates/edge-contract/src/route_catalog.rs",
-        "server/bins/gateway/src/rules.rs"
+        "server/bins/gateway/src/rules.rs",
+        "server/crates/domains/rules/src/lib.rs"
       ],
       "oracle_commands": [
         ""
       ],
-      "oracle_mutators": []
+      "oracle_mutators": [],
+      "origin": "rust-native",
+      "native_contract": {
+        "kind": "unsaved",
+        "replay": {
+          "package": "setjoin-gateway",
+          "target": "suite_calendar_mail",
+          "test": "rules::edge_contract_rule_writes"
+        }
+      }
     },
     {
       "listener": "gateway",
@@ -12368,12 +12378,22 @@
       "state": "ON",
       "sources": [
         "server/crates/edge-contract/src/route_catalog.rs",
-        "server/bins/gateway/src/rules.rs"
+        "server/bins/gateway/src/rules.rs",
+        "server/crates/domains/rules/src/lib.rs"
       ],
       "oracle_commands": [
         ""
       ],
-      "oracle_mutators": []
+      "oracle_mutators": [],
+      "origin": "rust-native",
+      "native_contract": {
+        "kind": "unsaved",
+        "replay": {
+          "package": "setjoin-gateway",
+          "target": "suite_calendar_mail",
+          "test": "rules::edge_contract_rule_writes"
+        }
+      }
     },
     {
       "listener": "gateway",

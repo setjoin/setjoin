@@ -13,6 +13,10 @@ baseline. See `divergences.json` and `edge_expectations.rs` for subsequent
 contract changes. The historical `admin-test` labels now exercise unsaved
 transport replay, including global pipeline authority, audit-before-read,
 bad input, encoded paths and full before/after equality.
+Both new preview endpoints also run through `rules::edge_contract_rule_writes`.
+That test sends unsaved candidates to the live listener, checks scoped denials
+and bad inputs, decodes both Edge responses and checks the matched message
+stays in Inbox. Historical recordings retain their original route names.
 The HTTP observations include exact
 problem bodies, persisted rows, state counters, audits and notification channels.
 Timestamp/actor masks retain distinct owners and never reorder response JSON.
