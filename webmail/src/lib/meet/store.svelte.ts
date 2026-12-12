@@ -536,14 +536,10 @@ export class MeetStore implements MeetActionHost {
 			if (this.meeting && evt.meetingId === this.meeting.meetingId) {
 				const identity = evt.payload?.identity;
 				if (typeof identity === 'string') {
-					// sheetParticipants (the template-only room.participants
-					// projection) lived in MeetApp; the equivalent fallback name
-					// read directly off `room.participants` here (p.name || identity,
-					// the same displayName derivation) — no need to duplicate the
-					// derived array itself for this one lookup.
 					const name =
-						this.meeting.attendance.find((a) => a.identity === identity)?.displayName ??
-						this.room?.participants.find((p) => p.identity === identity)?.name ??
+						this.meeting.attendance.find((a) => a.identity === identity)?.displayName ||
+						this.room?.memberName(identity) ||
+						this.bannedMembers[identity] ||
 						identity;
 					this.bannedMembers = { ...this.bannedMembers, [identity]: name };
 				}

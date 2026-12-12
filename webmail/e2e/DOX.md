@@ -118,8 +118,10 @@ authority flow: two headless Chromium members + a guest context, fake
 media, against a live SFU-provisioned stack) is `MEET_LIVE_UI=1`-gated and
 SKIPS in an ordinary run — the default e2e stack has no LiveKit sidecar.
 It launches its own Chromium instances (fake-media flags), needs
-`feature.meet` ON + seeded users + a reachable `psql`, and takes
+both `feature.meet` and `meet.guest_access` enabled, seeded users and a reachable `psql`. It takes
 `MEET_LIVE_UI_BASE`/`MEET_LIVE_UI_DSN`/`MEET_LIVE_UI_EVIDENCE` overrides.
+Only the disposable `E2E_MEET_LIVE=1` stack enables both switches. It rejects
+an occupied container name and stops only the container ID it started.
 The complete front door provisions `livekit/livekit-server:v1.13.5` using
 `fixtures/livekit.e2e.yaml`; callers do not pre-provision an SFU.
 First run 2026-07-16 (linux-ci-host) found 7 real product bugs — see
@@ -168,7 +170,8 @@ order. Run it only through `bash scripts/verify-all.sh onboarding`, which uses
 `playwright.onboarding.config.ts` without the ordinary seeded login setup
 projects. It first proves that the browser surface is read-only and every former
 public setup mutation is 404, then invokes the built local `mailctl
-bootstrap-admin` against the owner DSN with the password on stdin. After that
+bootstrap-admin` against the owner DSN with the password on stdin. The test waits for the open status probe before invoking the CLI, then checks
+the retired probe's GET 404 and the login form at the root URL. After
 atomic local bootstrap, the instance is intentionally terminally initialized
 for the rest of the login journey.
 The onboarding project retries up to twice only under `CI`, matching the main

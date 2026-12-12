@@ -1,27 +1,38 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { typedFetch } from '$lib/http';
+	import { ProblemError, problemFromResponse, typedFetch } from '$lib/http';
 
 	let status = $state<'checking' | 'waiting' | 'unavailable'>('checking');
 
 	$effect(() => {
 		let stopped = false;
+		let observedSetup = false;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const controller = new AbortController();
 		const check = async () => {
 			try {
 				const data = await typedFetch<{ initialized?: boolean }>('/setup/status', {
 					loginRedirect: null,
+					onError: problemFromResponse,
 					signal: controller.signal
 				});
-				if (data.initialized) {
-					window.location.replace('/auth/login');
+				if (stopped) return;
+				if (data.initialized === true) {
+					window.location.replace('/');
 					return;
 				}
-				if (!stopped) status = 'waiting';
-			} catch {
-				if (!stopped) status = 'unavailable';
+				if (data.initialized === false) observedSetup = true;
+				status = data.initialized === false ? 'waiting' : 'unavailable';
+			} catch (error) {
+				if (stopped) return;
+				// The instance retires the probe after local bootstrap. Ask the root
+				// route to choose between sign-in and setup only after seeing it open.
+				if (observedSetup && error instanceof ProblemError && error.status === 404) {
+					window.location.replace('/');
+					return;
+				}
+				status = 'unavailable';
 			}
 			if (!stopped) timer = setTimeout(check, 2000);
 		};

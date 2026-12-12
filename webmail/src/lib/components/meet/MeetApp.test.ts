@@ -1605,7 +1605,7 @@ describe('MeetApp — kicked (B1 live-gate ledger fix 1)', () => {
 // the "Make co-host" button already uses, surfaced via the participant_kicked
 // push (the one live signal available — meeting_get projects no bannedAt).
 describe('MeetApp — banned/re-admit (B1 live-gate ledger fix 2)', () => {
-	it('a participant_kicked push adds a Re-admit row (resolved name, never the raw identity), and Re-admit calls setRole', async () => {
+	it.each([false, true])('a kick keeps the Re-admit name and identity when LiveKit disconnects first = %s', async (disconnectedFirst) => {
 		const m = meeting({ meetingId: 310, slug: 'readmit-1', myRole: 'host' });
 		join.mockResolvedValue({ token: 'tok', wsPath: '/rtc', expiresAt: 'later', meeting: m, recordingActive: false });
 		setRole.mockResolvedValue(undefined);
@@ -1621,6 +1621,10 @@ describe('MeetApp — banned/re-admit (B1 live-gate ledger fix 2)', () => {
 			audioTrackPublications: new Map(),
 		});
 		roomState.lastRoom!.emit('participantConnected');
+		if (disconnectedFirst) {
+			roomState.lastRoom!.remoteParticipants.delete('u:2');
+			roomState.lastRoom!.emit('participantDisconnected');
+		}
 
 		capturedHandler!({
 			'@type': 'MeetEvent',
@@ -1629,9 +1633,8 @@ describe('MeetApp — banned/re-admit (B1 live-gate ledger fix 2)', () => {
 
 		await fireEvent.click(screen.getByLabelText('Participants'));
 		await vi.waitFor(() => expect(screen.getByText('Removed from this meeting')).toBeTruthy());
-		// resolved display name renders (never the raw 'u:2' identity) — Bob
-		// appears both in the live roster row above and the new banned row.
-		expect(screen.getAllByText('Bob').length).toBeGreaterThanOrEqual(1);
+		const removed = screen.getByText('Re-admit').closest('li');
+		expect(removed).toHaveTextContent('Bob');
 		expect(screen.queryByText('u:2')).toBeNull();
 
 		await fireEvent.click(screen.getByText('Re-admit'));
