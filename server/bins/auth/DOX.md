@@ -41,7 +41,7 @@ and JWKS endpoints are public; their cross-tenant corpus cases prove that caller
 identity does not alter public data. Problem bodies use the shared
 [HTTP wire encoder](../../crates/http-wire/DOX.md). CSRF uses its distinct frozen middleware map projection.
 
-Tests: `cargo test -p setjoin-auth --test http_recorded --test startup`, strict
+Tests: `cargo test -p setjoin-auth --test suite_misc -- http_recorded:: startup:: --test-threads=1`, strict
 DB env and one test thread. Key format/interchangeability tests live in authz.
 The F21 frozen-Go HTTP corpus and recorder are in `tests/conformance/identity-login`.
 Direct-auth login recordings/replays use only auth-listener inventory rows (#516),

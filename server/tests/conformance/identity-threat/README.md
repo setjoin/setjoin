@@ -1,6 +1,6 @@
 # HTTP threat admission oracle (#349a)
 
-`setjoin-auth --test threat_oracle` drives the auth listener directly. While recording it talks to
+`cargo test -p setjoin-auth --test suite_serial_auth_1 threat_oracle::` drives the auth listener directly. While recording it talks to
 the frozen Go authserverd (`GOFREE_RECORD_UPSTREAM`); on replay it talks to the native server
 with no Go upstream (a forward would answer the owner 503 and fail the contract).
 Routes: POST /auth/login, /auth/refresh and /auth/forgot-password/{begin,verify,reset}.

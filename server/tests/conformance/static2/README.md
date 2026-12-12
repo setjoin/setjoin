@@ -15,8 +15,8 @@ Run from `server` with the assigned disposable DB/app/worker DSNs and
 `REQUIRE_DB=1`:
 
 ```sh
-cargo test --locked -p setjoind --test static2_discovery -- --test-threads=1
-cargo test --locked -p setjoind --test static2_health -- --test-threads=1
+cargo test --locked -p setjoind --test suite_serial_platform -- static2_discovery:: --test-threads=1
+cargo test --locked -p setjoind --test suite_static_misc -- static2_health:: --test-threads=1
 cargo test --locked -p setjoind --test suite_serial_drain -- health_alerts_recorded:: --test-threads=1
 ```
 

@@ -9,7 +9,7 @@ Go authserver at the document's source revision; existing files are never
 rewritten from Rust. `GOFREE_RECORD_UPSTREAM=http://127.0.0.1:<recorder>` selects
 recording; ordinary replay unsets it and both Go upstreams.
 
-Run `cargo test --locked -p setjoin-auth --test oidc_oracle -- --test-threads=1`
+Run `cargo test --locked -p setjoin-auth --test suite_auth_catalog -- oidc_oracle:: --test-threads=1`
 with REQUIRE_DB=1 and the assigned owner TEST_DB_DSN, constrained DB_APP_DSN,
 request DB_DSN and listener DB_DIRECT_DSN. The fixture uses the existing Identity
 advisory lock and installs the shared recorded first-party key. Public endpoints
@@ -53,5 +53,5 @@ security fixes of 2026-11-05 deliberately change and names the authored
 expectation under `security/` that replay compares instead. The Go captures stay
 untouched. Cases that differ only by `Cache-Control: no-store` / `Pragma: no-cache`
 on `/oauth/token` are listed too. Regenerate expectations for review with
-`SECFIX7_WRITE_SECURITY=1 cargo test -p setjoin-auth --test oidc_oracle -- --skip status_mutant --test-threads=1`,
+`SECFIX7_WRITE_SECURITY=1 cargo test -p setjoin-auth --test suite_auth_catalog -- oidc_oracle:: --skip status_mutant --test-threads=1`,
 then fix each entry's `reason`.

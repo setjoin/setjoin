@@ -2,7 +2,7 @@
 
 Recorder rules (skipped cases, presets, client IP): `server/DOX.md#frozen-go-recording-workflow`.
 
-`setjoin-auth --test guest_invite_oracle` drives the real front door for
+`cargo test -p setjoin-auth --test suite_auth_catalog guest_invite_oracle::` drives the real front door for
 `GET`/`POST /auth/guest-invite/accept`; the auth listener and the gateway alias
 share these replays. Gateway-layer cases (cross-site Origin, guest bearer,
 spoofed X-Forwarded-For) pass through the Rust gateway in both modes.

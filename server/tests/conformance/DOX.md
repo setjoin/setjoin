@@ -81,7 +81,7 @@ SMTP inbound socket/storage and signed webhook recording (#348): [protocol contr
 
 F21 login/key-custody recordings (#112): [identity-login](identity-login/README.md).
 
-F21 token/chain and native Drive issuance (#333): `identity-token/` (front-door `setjoin-auth --test token_oracle`).
+F21 token/chain and native Drive issuance (#333): `identity-token/` (front-door `cargo test -p setjoin-auth --test suite_serial_auth_1 token_oracle::`).
 The #333 [token oracle contract](identity-token/README.md) also covers direct
 chain LISTEN/reconnect admission, SIGHUP boot-mount stability and native Drive
 interchange. Worker recording uses a test overlay; shipped Go stays frozen.
@@ -90,7 +90,7 @@ F21 established-session/refresh HTTP and revocation effects (#332): [oracle](ide
 F21 directory connector slice A (#337): [census and replay](identity-login/README.md#directory-connector-slice-a-337).
 F21 device trust accept side (#341) routes policy and check-in to `rust-auth`.
 The [identity-device corpus](identity-device/README.md) has 17 policy and 32
-check-in observations (`setjoin-auth --test device_oracle`). Event insert
+check-in observations (`cargo test -p setjoin-auth --test suite_auth_catalog device_oracle::`). Event insert
 failure and replay refusal are covered by `--test device_faults`.
 
 TLS/ALPN session recordings, Go-compatible tickets and reviewed ACME P-256 divergence (#413): [tlsfront](tlsfront/README.md).

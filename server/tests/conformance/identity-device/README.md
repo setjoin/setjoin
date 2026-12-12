@@ -1,6 +1,6 @@
 # Device trust accept side (#341)
 
-`setjoin-auth --test device_oracle` records frozen authserverd's
+`cargo test -p setjoin-auth --test suite_auth_catalog device_oracle::` records frozen authserverd's
 `GET /device/policy` (17 cases) and `POST /device/checkin` (32 cases, each with
 before/after `-rows.json`) through the real front door (auth-only inventory,
 no outer gateway CSRF) and replays with both Go upstreams unset; every replay

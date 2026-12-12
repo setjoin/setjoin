@@ -2,7 +2,7 @@
 
 Recorder rules (skipped cases, presets, client IP): `server/DOX.md#frozen-go-recording-workflow`.
 
-`setjoin-gateway --test caldav` records the real frozen Go handler through the
+`cargo test -p setjoind --test caldav` records the real frozen Go handler through the
 front door and replays its immutable observations against native Rust with no
 Go upstream. Each case owns two accounts with divergent user/mailbox ids and
 observes HTTP bytes, both accounts' rows, audit and NOTIFY. Run with the assigned

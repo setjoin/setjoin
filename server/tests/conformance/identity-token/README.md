@@ -2,7 +2,7 @@
 
 Recorder rules (skipped cases, presets, client IP): `server/DOX.md#frozen-go-recording-workflow`.
 
-`setjoin-auth --test token_oracle` records frozen Go through an actual front
+`cargo test -p setjoin-auth --test suite_serial_auth_1 token_oracle::` records frozen Go through an actual front
 door, then replays with both Go upstreams unset. Use REQUIRE_DB=1, assigned
 TEST_DB_DSN/DB_DSN/DB_DIRECT_DSN/DB_APP_DSN and `--test-threads=1`. The full
 fixture holds #331's `gofree-idlogin1-oracle` advisory lock.
