@@ -84,10 +84,40 @@ then a ~10 s gate job `aggregate`, the ruleset's required check, is red unless b
 when no `server/` file other than `*.md` changed. Otherwise `scripts/ci/precheck-integration.py plan` selects test targets
 (rule in its docstring, fixtures in `selftest`, which runs first in the job): every `tests/*.rs` target of each changed
 package and of its normal/build reverse dependents when there are at most 5 of them; for `setjoind` and
-`setjoin-auth` only targets whose test file changed or names a changed test helper or golden, or whose name matches a
+`setjoin-auth` only targets whose test file changed or names a changed test helper or fixture, or whose name matches a
 changed path (soft caps 30 and 20: over the cap, only changed or referencing test files run);
 nothing for `server/Cargo.toml`, `Cargo.lock` or `rust-toolchain*` changes. It runs them through
 `scripts/ci/server-rust-parallel-lane.sh` with `SERVER_RUST_STAGES=workspace` and `SERVER_RUST_NEXTEST_SELECT` on the lane
 Postgres (`REQUIRE_DB=1`, skip markers, ignored and zero tests red), restoring the `lane` cargo cache
-without saving. The test step is capped at 30 minutes (job 45; an auth-domain selection of ~2000 tests needs ~5 min build + ~16 min tests + teardown); hitting the cap is red. Anything not selected, doc tests,
-replays, mutants and coverage stay with the merge queue's full lane.
+without saving. The integration test step is capped at 30 minutes (job 45; an auth-domain selection of ~2000 tests needs ~5 min build + ~16 min tests + teardown); hitting the cap is red. The merge queue runs every workspace test, documentation tests, the standalone benchmark
+and changed-line coverage. A filtered PR result cannot qualify a full run.
+
+## Native Rust evidence
+
+The build job archives the instrumented workspace and publishes its unfiltered nextest
+list. The planner checks all binary IDs, test names, ignored flags, filter statuses and
+counts. It assigns each full selector to one nonempty shard in stable SHA-256 order.
+A manual dispatch can select 1–12 shards (8 by default) and the default concurrency is
+four tests per shard. A manual filter runs only the debug job.
+
+Each shard executes its generated filter against the archive on a dedicated PostgreSQL 17
+host. Test processes receive separate database clones or reset slots. Generated serial
+groups protect fixed ports, shared volumes and container names. The guard verifies
+the nextest run ID, successful libtest output, exact JUnit membership and totals.
+Unassigned tests in nextest's filtered summary are expected. An ignored, failed, skipped,
+duplicated or retried assignment fails the lane. The coverage wrapper publishes one
+sparse profile for every passing selector. The exporter requires the exact profile set
+and all archived executable paths before merging profiles and validating LLVM segments.
+
+The roots job also runs a two-shard smoke test with a planted missing case using the
+pinned nextest image. The aggregate recomputes assignments from the downloaded list,
+checks completion and log evidence for roots and each shard, and verifies JUnit and
+coverage digests against the source SHA, run and attempt. Rerun all jobs together
+because partial reruns mix attempts. The aggregate checks Rust changed-line coverage
+only after verifying those exports. Merge groups enforce 90% overall and 95% on
+critical paths. Nightly and manual full lanes report the same measures. Missing
+coverage fails every full run.
+
+GitHub retains the archive for one day, debug output for seven days, and the list,
+roots, shard and pgTAP artifacts for 14 days. The combined `lane-results-<sha>`
+artifact retains the list, job evidence and changed-line report for 30 days.

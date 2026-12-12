@@ -11,8 +11,8 @@ fi
 if [ "$MODE" != "marketplace" ]; then
     if [ "$MODE" = "link-protect-local" ]; then
         echo "=== Running local link-protect token-flow contract (no external Safe Browsing credentials) ==="
-        (cd "$ROOT/server" && \
-            cargo test --locked -p setjoin-smtp --test suite_misc -- enabled_link_protection_matches_frozen_go)
+        bash "$ROOT/scripts/ci/quick-check-tests.sh" suite setjoin-smtp suite_misc \
+            --exact session::enabled_link_protection_rewrites_and_delivers
     else
         bash "$ROOT/deploy/test.sh" "$MODE"
     fi

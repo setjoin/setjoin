@@ -1134,6 +1134,7 @@ class RustChangedCoverageTests(unittest.TestCase):
             self.assertEqual(doc["files"][0]["missedLines"], [11, 12, 13, 14])
 
     def test_export_rust_shard_coverage_end_to_end(self):
+        import hashlib
         import os
 
         exporter = ROOT / "scripts/ci/export-rust-shard-coverage.py"
@@ -1183,6 +1184,7 @@ class RustChangedCoverageTests(unittest.TestCase):
             )
             prof_dir = tmp / "shard-profs"
             prof_dir.mkdir()
+            profile = hashlib.sha256(b"setjoin-mime|t").hexdigest()[:32] + ".profdata"
             subprocess.run(
                 [
                     str(tools / "llvm-profdata"),
@@ -1190,12 +1192,34 @@ class RustChangedCoverageTests(unittest.TestCase):
                     "-sparse",
                     str(raw),
                     "-o",
-                    str(prof_dir / "c1.profdata"),
+                    str(prof_dir / profile),
                 ],
                 check=True,
             )
             binaries_json = tmp / "binaries.json"
-            binaries_json.write_text(json.dumps({"setjoin-mime::lib": str(binp)}))
+            binaries_json.write_text(json.dumps({"setjoin-mime": str(binp)}))
+            listing = tmp / "lane-list.json"
+            listing.write_text(
+                json.dumps(
+                    {
+                        "test-count": 1,
+                        "rust-suites": {
+                            "setjoin-mime": {
+                                "binary-id": "setjoin-mime",
+                                "binary-path": str(binp),
+                                "status": "listed",
+                                "testcases": {
+                                    "t": {
+                                        "kind": "test",
+                                        "ignored": False,
+                                        "filter-match": {"status": "matches"},
+                                    }
+                                },
+                            }
+                        },
+                    }
+                )
+            )
             out_json = tmp / "rust-coverage.json"
             res = subprocess.run(
                 [
@@ -1203,6 +1227,10 @@ class RustChangedCoverageTests(unittest.TestCase):
                     str(exporter),
                     "--prof-dir",
                     str(prof_dir),
+                    "--lane-list",
+                    str(listing),
+                    "--shard",
+                    "1/1",
                     "--binaries",
                     str(binaries_json),
                     "--output",
@@ -1230,6 +1258,10 @@ class RustChangedCoverageTests(unittest.TestCase):
                     str(exporter),
                     "--prof-dir",
                     str(empty_dir),
+                    "--lane-list",
+                    str(listing),
+                    "--shard",
+                    "1/1",
                     "--binaries",
                     str(binaries_json),
                     "--output",

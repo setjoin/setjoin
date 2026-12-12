@@ -42,7 +42,21 @@ RFC2822_RE = re.compile(
 RFC2822_MONTHS = {
     name: number
     for number, name in enumerate(
-        "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(), 1
+        [
+            "Jan",
+            "Feb",
+            "Mar",
+            "Apr",
+            "May",
+            "Jun",
+            "Jul",
+            "Aug",
+            "Sep",
+            "Oct",
+            "Nov",
+            "Dec",
+        ],
+        1,
     )
 }
 
@@ -130,7 +144,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--today",
         default=os.environ.get(
-            "CONFORMANCE_FUTURE_DATES_TODAY", dt.date.today().isoformat()
+            "CONFORMANCE_FUTURE_DATES_TODAY",
+            dt.datetime.now(dt.timezone.utc).date().isoformat(),
         ),
         help="Override current date (YYYY-MM-DD) for deterministic tests",
     )
@@ -165,7 +180,9 @@ def main(argv: list[str] | None = None) -> int:
     deadline = today.replace(year=end_year, day=end_day)
     window = f"{today}..{deadline}"
 
-    allowlist, errors = load_allowlist(args.allowlist or args.repo_root / ALLOWLIST_PATH)
+    allowlist, errors = load_allowlist(
+        args.allowlist or args.repo_root / ALLOWLIST_PATH
+    )
 
     # Preserve the existing conformance keys. Rust test keys are repo-relative.
     scan_roots = [(root, root)]
@@ -184,8 +201,6 @@ def main(argv: list[str] | None = None) -> int:
             if not path.is_file():
                 continue
             if "__pycache__" in path.parts or path.suffix in {".md", ".pyc"}:
-                continue
-            if path.name == "divergences.json":
                 continue
             scanned += 1
             rel = path.relative_to(key_root).as_posix()
