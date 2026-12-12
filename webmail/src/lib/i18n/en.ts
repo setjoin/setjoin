@@ -4634,6 +4634,8 @@ const en: Record<string, string> = {
   "rules.updated": "Rule saved",
   "rules.deleted": "Rule deleted",
   "rules.restored": "Rule restored",
+  "rules.undoBusy": "Finish the current change, then try Undo again.",
+  "rules.preview.organizeOnly": "This sweep only organizes mail. You can’t edit rules with delivery actions here.",
   "rules.needName": "Enter a name.",
   "rules.needAction": "Add at least one action.",
   "rules.and": "and",

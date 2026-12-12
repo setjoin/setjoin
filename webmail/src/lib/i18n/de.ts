@@ -4785,6 +4785,8 @@ const de: Record<string, string> = {
   "rules.updated": "Regel gespeichert",
   "rules.deleted": "Regel gelöscht",
   "rules.restored": "Regel wiederhergestellt",
+  "rules.undoBusy": "Schließen Sie die aktuelle Änderung ab und versuchen Sie es dann erneut mit „Rückgängig“.",
+  "rules.preview.organizeOnly": "Dieser Durchlauf sortiert nur E-Mails. Regeln mit Zustellaktionen können Sie hier nicht bearbeiten.",
   "rules.needName": "Bitte einen Namen eingeben.",
   "rules.needAction": "Mindestens eine Aktion hinzufügen.",
   "rules.and": "und",

@@ -195,6 +195,13 @@
 			&& !['forward_to', 'redirect', 'bcc', 'add_header', 'append_footer'].includes(a.type));
 	}
 
+	// apply_rules skips a whole forwarding rule. For other stored programs
+	// apply_action suppresses only the individual send-time actions on a sweep.
+	function sweepActions(r: UserRule): RuleReplayInput['actions'] {
+		if (!Array.isArray(r.actions) || r.actions.some(a => a?.type === 'forward_to')) return [];
+		return r.actions.filter(a => a && (ACTIONS as readonly string[]).includes(a.type));
+	}
+
 	function restoreInput(r: UserRule): RuleInput | null {
 		const { name, enabled, priority, runOn, stopProcessing, conditions, actions } = r;
 		if (!conditions || !actions || !canAuthorActions(r) || !name.trim()) return null;
@@ -345,7 +352,12 @@
 			showToast(t('rules.deleted'), {
 				actionLabel: t('common.undo'),
 				onAction: async () => {
-					if (signal.aborted || form || applyDraft) return;
+					if (signal.aborted) return;
+					// Toast keeps a rejected action available for retry. Do not
+					// discard a newer draft or silently dismiss the user's Undo.
+					if (form || applyDraft || saving || applyBusy || loading || loadFailed || uncertain) {
+						throw new Error(t('rules.undoBusy'));
+					}
 					await persist(() => createRule(snapshot), () => showToast(t('rules.restored')));
 				},
 			});
@@ -556,6 +568,7 @@
 	{:else}
 		<div class="sj-rules-list">
 			{#each rules as r (r.id)}
+				{@const actions = sweepActions(r)}
 				<div class="sj-rules-entry">
 					<div class="sj-rules-item">
 						<Switch checked={r.enabled} disabled={saving || applyBusy || !!applyDraft || (!r.enabled && !canAuthorActions(r))} onchange={() => toggle(r)} />
@@ -563,7 +576,7 @@
 							<span class="sj-rules-item__name">{r.name}</span>
 							<span class="sj-rules-item__summary">{summarize(r)}</span>
 						</div>
-						{#if r.conditions && canAuthorActions(r)}
+						{#if r.conditions && actions.length}
 						<IconButton label={t('rules.applyExisting')} variant="ghost" size="sm" onclick={() => openApply(r)} disabled={saving || applyBusy || !!applyDraft}>
 							<Icon name="RefreshCw" size={14} strokeWidth={1.75} />
 						</IconButton>
@@ -584,9 +597,9 @@
 						{@const conditions = applyDraft ?? r.conditions}
 						<div class="sj-rules-apply">
 							<span class="sj-rules-apply__title">{t('rules.applyExisting')}</span>
-							{#if conditions && r.actions && canAuthorActions(r) && !applyBusy && !applyMsg}
-								<RulePreview bind:ready={previewReady} locked={saving || uncertain} candidate={{ conditions, actions: r.actions }}
-									excluded={!!exceptionOf(conditions)} onexclude={group => reviewException(r, group)} />
+							{#if conditions && actions.length && !applyBusy && !applyMsg}
+								<RulePreview bind:ready={previewReady} locked={saving || uncertain} candidate={{ conditions, actions }}
+									excluded={!!exceptionOf(conditions)} onexclude={canAuthorActions(r) ? group => reviewException(r, group) : undefined} />
 							{/if}
 							{#if applyDraft}
 								<p>{t('rules.preview.beforeSweep')}</p>

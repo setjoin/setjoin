@@ -663,6 +663,9 @@ A failed list read disables writes and provides Retry.
 without changing nested groups. A saved exception reopens as a pressed button.
 For a sweep, narrowing saves only the revised conditions. Reopen the panel to
 run the saved rule. A sweep polls until it settles or the view is dismissed.
+Preview only the organizing actions of mixed rules. Omit rules that forward
+mail or have no organizing actions. A blocked Undo must report the conflict
+and keep the original action available for retry without losing a draft.
 The preview always covers up to 1,000 messages in 90 days, independent of
 the chosen execution window. Use the [browser journey](e2e/rule-replay.spec.ts)
 and `src/routes/settings/rules/replay.test.ts` to verify the behavior.

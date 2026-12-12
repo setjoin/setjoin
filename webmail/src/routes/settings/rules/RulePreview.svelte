@@ -13,7 +13,7 @@
 		ready: boolean;
 		excluded: boolean;
 		locked: boolean;
-		onexclude: (group: RuleConditionGroup | null) => void;
+		onexclude?: (group: RuleConditionGroup | null) => void;
 	} = $props();
 	let result = $state.raw<RuleReplayResult | null>(null);
 	let failed = $state(false);
@@ -70,10 +70,12 @@
 			{t('rules.preview.loading')}
 		{/if}
 	</div>
-	{#if excluded || result?.suggestedException}
+	{#if !onexclude}
+		<p>{t('rules.preview.organizeOnly')}</p>
+	{:else if excluded || result?.suggestedException}
 		<div>
 			<Button variant="secondary" aria-pressed={excluded} disabled={overLimit || locked}
-				onclick={() => onexclude(excluded ? null : result?.suggestedException ?? null)}>
+				onclick={() => onexclude?.(excluded ? null : result?.suggestedException ?? null)}>
 				{#if excluded}<Icon name="CheckCircle" size={16} strokeWidth={1.75} />{/if}
 				{t('rules.preview.exclude')}
 			</Button>

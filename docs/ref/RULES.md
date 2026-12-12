@@ -117,7 +117,7 @@ header still evaluates to false and participates normally in a NOT group.
 | type | params | Behaviour |
 |---|---|---|
 | `move_to` | `{folder: "..."}` OR `{role: "inbox|sent|drafts|..."}` | Calls `set_message_location()` — replaces all location-group tags, trigger enforces exclusivity |
-| `archive` | — | Removes the location tag from the matched message. Other labels and snooze times survive. A repeated archive leaves state unchanged. The API accepts this action in a saved rule. The Webmail picker currently omits it. |
+| `archive` | — | Choose **Archive** in Webmail to remove the location tag. Other labels and snooze times survive. A repeated archive leaves state unchanged. |
 | `mute_thread` | — | Removes the location tag from the matched message and adds the `Muted` tag (`added_by = 'rule'`) idempotently so future thread replies auto-archive via delivery's muted-thread gate unless To/Cc addresses the recipient. |
 | `mark_read` | — | Sets `is_read = TRUE`, decrements unread count on ALL tags via trigger |
 | `delete` | — | Calls `set_message_location('Trash')` — trigger removes current location |
@@ -225,7 +225,16 @@ rule. The preview shows matches and warns if the action would hide protected
 messages. **Apply to existing mail** previews the saved program before a
 sweep. The preview covers up to 1,000 recent messages from the last 90 days,
 even when the selected sweep window extends further. Archived mail counts
-even if it has no labels.
+even if it has no labels. Previews and sweeps skip deleted messages, unsent
+drafts and pending or cancelled submissions. A retained sent copy counts
+after confirmed handoff. Sweep progress counts messages inspected, including
+those skipped.
+
+When a rule has both delivery and organizing actions, the sweep preview shows
+the effect of the organizing actions only. For example, a rule that adds a
+header and archives a message will only archive it during a sweep. Rules with
+delivery actions cannot be edited here, so the preview shows warnings without
+offering **Exclude protected**. Forwarding rules are skipped in full.
 
 **Exclude protected** adds a condition that skips replied-to threads,
 flagged or pinned messages, safe senders, personal contacts, and messages
