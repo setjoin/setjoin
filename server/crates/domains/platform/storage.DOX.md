@@ -16,12 +16,14 @@ OU/set-confined holder gets the bare 403 and a `console.denied` row. Reads keep 
 The sealed actor binds request transactions and operation receipts. Background
 maintenance uses a dedicated worker credential.
 
-Each request write is one receipted statement because each Go transaction is that
-single statement: scan admission, blob reimport and reimport-count update. There
-is no new audit row, notification or reducer. Reconciliation deliberately keeps
-Go's separate commits and best-effort errors, so one failed blob does not undo
-successful earlier imports. An unknown COMMIT returns the opaque operation for
-lookup and never claims success.
+Reconciliation commits reactivation, reimport and the final count separately.
+A known rollback for one blob leaves earlier successful imports intact.
+The S3 staging key and the `F08` receipt for `storage.reactivate_blob_v2` use the
+same operation ID. The receipt commits with the GC state and any delayed
+`blob.promote_verify` job. An unknown commit stops reconciliation before any
+further imports or count update. HTTP returns 503 and the affected
+`X-Operation-ID` for lookup under the verified actor. Keep the staged copy
+available because the verification job may have committed.
 
 Status derives the master address from shared S3 configuration, replacing an
 explicit S3 port with 9333. The master client has Go's 30-second timeout and
@@ -31,10 +33,13 @@ legacy map topology and modern SeaweedFS `DataCenters` arrays are projected (#32
 
 DR admission detaches from the request and starts one two-hour task. It loads
 all blob keys, walks the bucket, saves progress every 1,000 objects, reports
-remaining keys as missing, and compares refcounts with attachment counts. SQL
-counter values are explicitly bigint at the driver boundary. S3 listing errors
-and DB cursor errors fail the scan (`status='failed'`) rather than completing
-partially (#321). Reconcile requires completed status, HEADs only nonempty orphan
+remaining keys as missing, and compares the live catalog with GC state. SQL
+counter values are explicitly bigint at the driver boundary. S3 listing errors,
+DB cursor errors and failed progress writes stop the scan. The worker clears
+each batch of details only after its update commits. The final details and
+`completed` status commit together. On failure the worker marks a still-running
+scan `failed`, preserving earlier checkpoints for inspection. An operator can
+start a fresh scan. Reconcile requires completed status, HEADs only nonempty orphan
 keys, defaults empty content type to application/octet-stream, and skips counting
 already-present blobs (`reactivated == true`) as reimported (#321).
 
@@ -46,7 +51,10 @@ interrupted scan can retain its running row, as frozen Go does. HTTP inventory
 ownership prevents Go from admitting a second copy of these on-demand jobs.
 
 The gateway's `--test suite_serial_platform` includes `platform_storage_runtime`
-and the nine-route `platform_jobs_storage` regressions. Use the documented disposable DSNs,
+and the nine-route `platform_jobs_storage` regressions. Native
+`platform_storage_failures` tests lose the PostgreSQL connection before and after
+reactivation commits, check receipt lookup and staging, and inject failed
+checkpoints and final commits during scans and migrations. Use the documented disposable DSNs,
 `REQUIRE_DB=1` and `--test-threads=1`. The shared Platform runner records the real
 covered Go process behind the front door, fake S3 and (for status) master on
 127.0.0.1:9333. Replay needs no Go upstream and asserts F08 proxy count zero.
@@ -69,7 +77,10 @@ foundation store (including `backup_s3` over HTTP via the seekable `TempFile`, #
 The source size and SHA-256 must match the catalog before a target write.
 After the write, failed read-back verification attempts to remove the bad
 copy. Either failure withholds cutover. `total_blobs` tracks all catalog rows attempted, separate from
-`migrated` (#321). Errors are enumerated in logs, never written to `error_message`.
+`migrated` (#321). A checkpoint or final progress write must update one row
+and commit successfully. Failure stops the backfill, withholds cutover and
+leaves previously verified target copies available to a new migration.
+Errors are enumerated in logs, never written to `error_message`.
 Success rests at `cutover`, awaiting operator config cutover + restart (live
 dual-write and runtime driver hot-swap remain unimplemented).
 

@@ -215,7 +215,7 @@ impl StorageRuntimeStore for GatewayStorageRuntimeStore {
         counts: [i64; 4],
         details: &'a [Value],
         complete: bool,
-    ) -> BoxFuture<'a, ()> {
+    ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(scan_progress(&self.0, id, counts, details, complete))
     }
     fn migration_rows<'a>(
@@ -265,7 +265,7 @@ impl StorageRuntimeStore for GatewayStorageRuntimeStore {
         migrated: i64,
         total: i64,
         last_key: Option<&'a str>,
-    ) -> BoxFuture<'a, ()> {
+    ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(migration_progress(&self.0, id, migrated, total, last_key))
     }
     fn migration_orphans(&self) -> BoxFuture<'_, Result<Vec<(i64, String)>, String>> {
@@ -393,7 +393,7 @@ async fn scan_failed(pool: &setjoin_pg::WorkerPool, id: i64) {
     if let Ok(mut tx) = pool.begin_read_write().await {
         match tx
             .execute(
-                "UPDATE storage_dr_scans SET status='failed',completed_at=now() WHERE id=$1",
+                "UPDATE storage_dr_scans SET status='failed',completed_at=now() WHERE id=$1 AND status='running'",
                 &[(&id, setjoin_pg::Type::INT8)],
             )
             .await
@@ -419,7 +419,7 @@ async fn scan_progress(
     counts: [i64; 4],
     details: &[serde_json::Value],
     complete: bool,
-) {
+) -> Result<(), String> {
     let [total, orphaned, missing, drift] = counts;
     let mut params: Vec<setjoin_pg::Param<'_>> = vec![
         (&total, setjoin_pg::Type::INT8),
@@ -431,7 +431,7 @@ async fn scan_progress(
     let text = if details.is_empty() {
         "null".into()
     } else {
-        serde_json::to_string(details).unwrap_or_else(|_| "[]".into())
+        serde_json::to_string(details).map_err(|e| e.to_string())?
     };
     let sql = if complete {
         params.push((&text, setjoin_pg::Type::TEXT));
@@ -442,19 +442,28 @@ async fn scan_progress(
         params.push((&text, setjoin_pg::Type::TEXT));
         "UPDATE storage_dr_scans SET total_scanned=$1,orphaned_count=$2,missing_count=$3,refcount_drift_count=$4,details=COALESCE(details,'[]'::jsonb)||$6::jsonb WHERE id=$5"
     };
-    match pool.begin_read_write().await {
-        Ok(mut tx) => match tx.execute(sql, &params).await {
-            Ok(_) => {
-                if let Err(e) = tx.commit().await {
-                    eprintln!("storage scan {id} progress commit failed: {}", e.message);
-                }
-            }
-            Err(e) => {
-                let _ = tx.rollback().await;
-                eprintln!("storage scan {id} progress failed: {}", e.message);
-            }
-        },
-        Err(e) => eprintln!("storage scan {id} progress failed: {}", e.message),
+    persist_progress(pool, sql, &params)
+        .await
+        .inspect_err(|error| {
+            eprintln!("storage scan {id} progress failed: {error}");
+        })
+}
+
+async fn persist_progress(
+    pool: &WorkerPool,
+    sql: &'static str,
+    params: &[setjoin_pg::Param<'_>],
+) -> Result<(), String> {
+    let mut tx = pool.begin_read_write().await.map_err(|e| e.message)?;
+    match tx.execute(sql, params).await {
+        Ok(1) => tx.commit().await.map_err(|e| e.message),
+        result => {
+            let _ = tx.rollback().await;
+            Err(match result {
+                Ok(count) => format!("progress update affected {count} rows"),
+                Err(error) => error.message,
+            })
+        }
     }
 }
 
@@ -493,47 +502,19 @@ async fn migration_progress(
     migrated: i64,
     total: i64,
     last: Option<&str>,
-) {
-    let Ok(mut tx) = pool.begin_read_write().await else {
-        eprintln!("storage migration {id} progress failed: pool unavailable");
-        return;
-    };
-    let result = if let Some(key) = last {
-        tx.execute(
-            "UPDATE storage_migrations SET migrated=$1,total_blobs=$2,last_key=$3 WHERE id=$4",
-            &[
-                (&migrated, setjoin_pg::Type::INT8),
-                (&total, setjoin_pg::Type::INT8),
-                (&key, setjoin_pg::Type::TEXT),
-                (&id, setjoin_pg::Type::INT8),
-            ],
-        )
-        .await
-    } else {
-        tx.execute(
-            "UPDATE storage_migrations SET migrated=$1,total_blobs=$2 WHERE id=$3",
-            &[
-                (&migrated, setjoin_pg::Type::INT8),
-                (&total, setjoin_pg::Type::INT8),
-                (&id, setjoin_pg::Type::INT8),
-            ],
-        )
-        .await
-    };
-    match result {
-        Ok(_) => {
-            if let Err(error) = tx.commit().await {
-                eprintln!(
-                    "storage migration {id} progress commit failed: {}",
-                    error.message
-                );
-            }
-        }
-        Err(error) => {
-            let _ = tx.rollback().await;
-            eprintln!("storage migration {id} progress failed: {}", error.message);
-        }
-    }
+) -> Result<(), String> {
+    persist_progress(
+        pool,
+        "UPDATE storage_migrations SET migrated=$1,total_blobs=$2,last_key=COALESCE($3,last_key) WHERE id=$4",
+        &[
+            (&migrated, setjoin_pg::Type::INT8),
+            (&total, setjoin_pg::Type::INT8),
+            (&last, setjoin_pg::Type::TEXT),
+            (&id, setjoin_pg::Type::INT8),
+        ],
+    )
+    .await
+    .inspect_err(|error| eprintln!("storage migration {id} progress failed: {error}"))
 }
 
 async fn migration_orphans(pool: &setjoin_pg::WorkerPool) -> Result<Vec<(i64, String)>, String> {

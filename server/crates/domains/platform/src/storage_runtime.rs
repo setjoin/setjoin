@@ -91,7 +91,7 @@ pub trait StorageRuntimeStore: Send + Sync {
         counts: [i64; 4],
         details: &'a [Value],
         complete: bool,
-    ) -> BoxFuture<'a, ()>;
+    ) -> BoxFuture<'a, Result<(), String>>;
     fn migration_rows<'a>(
         &'a self,
         stop: &'a CancellationToken,
@@ -108,7 +108,7 @@ pub trait StorageRuntimeStore: Send + Sync {
         migrated: i64,
         total: i64,
         last_key: Option<&'a str>,
-    ) -> BoxFuture<'a, ()>;
+    ) -> BoxFuture<'a, Result<(), String>>;
     fn migration_orphans(&self) -> BoxFuture<'_, Result<Vec<(i64, String)>, String>>;
 }
 
@@ -335,7 +335,7 @@ impl StorageRuntime {
                 let Ok(staging_key) = self.objects.stage_reactivation(sha, op).await else {
                     continue;
                 };
-                let Ok(raw) = crate::storage::reactivate_blob_v2(
+                let raw = match crate::storage::reactivate_blob_v2(
                     factory,
                     user,
                     op,
@@ -343,8 +343,13 @@ impl StorageRuntime {
                     Some(staging_key.as_str()),
                 )
                 .await
-                else {
-                    continue;
+                {
+                    CommandOutcome::Committed(raw) => raw,
+                    CommandOutcome::RolledBack(_) => continue,
+                    // A committed verification job may still need this staging key.
+                    CommandOutcome::Unknown { operation } => {
+                        return Err(StorageFailure::Unknown(operation))
+                    }
                 };
                 let parsed = serde_json::from_str::<Value>(&raw).ok();
                 already_present = parsed
@@ -515,41 +520,36 @@ impl StorageRuntime {
         let (stop, _, mut completion) = self.register("scan", id);
         let runtime = self.clone();
         tokio::spawn(async move {
+            let run = async {
+                if runtime.scan(db.as_ref(), id).await.is_ok() {
+                    completion.outcome = "completed";
+                } else {
+                    db.scan_failed(id).await;
+                }
+            };
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => {},
-                result = tokio::time::timeout(Duration::from_secs(2 * 60 * 60), runtime.scan(db.as_ref(),id)) => {
-                    if matches!(result, Ok(true)) {
-                        completion.outcome = "completed";
-                    }
-                }
+                _ = tokio::time::timeout(Duration::from_secs(2 * 60 * 60), run) => {}
             }
             drop(completion);
         });
         Ok(format!("{{\"id\":{id}}}\n"))
     }
 
-    async fn scan(&self, db: &dyn StorageRuntimeStore, id: i64) -> bool {
-        let Ok(mut keys) = db.scan_keys().await else {
-            db.scan_failed(id).await;
-            return false;
-        };
+    async fn scan(&self, db: &dyn StorageRuntimeStore, id: i64) -> Result<(), String> {
+        let mut keys = db.scan_keys().await?;
         let mut counts = [0i64; 4];
         let mut details = vec![];
         let mut token = None;
         loop {
-            let Ok(ObjectPage {
+            let ObjectPage {
                 contents,
                 next_token,
                 code,
-            }) = self.objects.list_page(token).await
-            else {
-                db.scan_failed(id).await;
-                return false;
-            };
+            } = self.objects.list_page(token).await?;
             if code != 200 {
-                db.scan_failed(id).await;
-                return false;
+                return Err(format!("storage listing returned HTTP {code}"));
             }
             for (key, size) in contents {
                 counts[0] += 1;
@@ -558,7 +558,7 @@ impl StorageRuntime {
                     details.push(json!({"sha256": key, "issue": "orphaned", "size": size}));
                 }
                 if counts[0] % 1000 == 0 {
-                    db.scan_progress(id, counts, &details, false).await;
+                    db.scan_progress(id, counts, &details, false).await?;
                     details.clear();
                 }
             }
@@ -571,15 +571,11 @@ impl StorageRuntime {
             counts[2] += 1;
             details.push(json!({"sha256": sha, "issue": "missing"}));
         }
-        let Ok(rows) = db.scan_drift().await else {
-            db.scan_failed(id).await;
-            return false;
-        };
         for RefcountDrift {
             sha,
             expected,
             actual,
-        } in rows
+        } in db.scan_drift().await?
         {
             counts[3] += 1;
             details.push(json!({
@@ -589,8 +585,7 @@ impl StorageRuntime {
                 "refCountActual": actual,
             }));
         }
-        db.scan_progress(id, counts, &details, true).await;
-        true
+        db.scan_progress(id, counts, &details, true).await
     }
 
     pub async fn recover(&self) {
@@ -757,7 +752,7 @@ impl StorageRuntime {
         db.migration_rows(stop, &mut run).await?;
         // Record all catalog records seen, including the ones that failed.
         db.migration_progress(id, run.migrated, run.total, None)
-            .await;
+            .await?;
         Ok(run.failed)
     }
 
@@ -962,7 +957,7 @@ impl MigrationVisitor for Backfill<'_> {
                     if self.migrated % 1000 == 0 && !stop.is_cancelled() {
                         self.db
                             .migration_progress(id, self.migrated, self.total, Some(&sha))
-                            .await;
+                            .await?;
                     }
                 }
                 Err(error) => {
