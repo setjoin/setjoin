@@ -6,6 +6,12 @@ import { render, fireEvent, screen } from '@testing-library/svelte/svelte5';
 import Switch from './Switch.svelte';
 
 describe('Switch', () => {
+	it('names a compact table switch without duplicating its row label visually', () => {
+		render(Switch, { props: { 'aria-label': 'Account enabled for Robin', disabled: true } });
+		expect(screen.getByRole('switch', { name: 'Account enabled for Robin' })).toBeDisabled();
+		expect(screen.queryByText('Account enabled for Robin')).toBeNull();
+	});
+
 	it('exposes role switch with aria-checked in sync', async () => {
 		render(Switch, { props: { label: 'IMAP' } });
 		const input = screen.getByRole('switch');

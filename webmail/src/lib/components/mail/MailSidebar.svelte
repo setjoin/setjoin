@@ -428,7 +428,7 @@
 		font-weight: 600;
 		letter-spacing: var(--tracking-caps);
 		text-transform: uppercase;
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 
 	.sj-mail-sidebar :global(.sj-mail-sidebar__compose-wrap) {

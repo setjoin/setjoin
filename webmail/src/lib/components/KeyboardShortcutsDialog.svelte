@@ -49,7 +49,7 @@
 	});
 </script>
 
-<Dialog {open} title={t('shortcuts.title')} wide onClose={() => onclose?.()}>
+<Dialog {open} title={t('shortcuts.title')} wide focusableBody onClose={() => onclose?.()}>
 	<p class="shortcuts-intro">{t('shortcuts.subtitle')}</p>
 	<div class="shortcuts-grid">
 		{#each visibleCategories as category (category)}

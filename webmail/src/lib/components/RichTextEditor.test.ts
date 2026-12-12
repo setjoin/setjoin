@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import RichTextEditor from './RichTextEditor.svelte';
+import { switchLocale } from '$lib/i18n';
 
 // TipTap/ProseMirror uses browser APIs not available in jsdom.
 // Provide minimal stubs so the Editor constructor doesn't crash.
@@ -38,6 +39,18 @@ beforeEach(() => {
 });
 
 describe('RichTextEditor', () => {
+	it('updates the editor name when the language changes without replacing the draft', async () => {
+		render(RichTextEditor, { content: '<p>Draft</p>' });
+		const body = await screen.findByRole('textbox', { name: 'Message' });
+		try {
+			await switchLocale('zh');
+			expect(screen.getByRole('textbox', { name: '内容' })).toBe(body);
+			expect(body).toHaveTextContent('Draft');
+		} finally {
+			await switchLocale('en');
+		}
+	});
+
 	it('renders the editor with initial HTML content', async () => {
 		const { container } = render(RichTextEditor, {
 			content: '<p>Hello <strong>World</strong></p>',

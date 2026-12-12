@@ -75,6 +75,8 @@
 		inlineUploads = [],
 	}: Props = $props();
 
+	const uid = $props.id();
+	const labelId = `${uid}-message-body`;
 	let editorEl = $state<HTMLDivElement>();
 	let editor = $state<Editor | null>(null);
 
@@ -234,6 +236,8 @@
 			editorProps: {
 				attributes: {
 					class: 'tiptap-editor',
+					'aria-labelledby': labelId,
+					'aria-multiline': 'true',
 				},
 				handlePaste: (_view, event) => {
 					const clipboardData = event.clipboardData;
@@ -397,6 +401,7 @@
 	}
 </script>
 
+<span id={labelId} hidden>{t('compose.body')}</span>
 <div bind:this={editorEl} class="rich-text-editor"></div>
 
 <!-- WAVE-5 #2: inline body image upload overlay — `position: fixed`, tracked over

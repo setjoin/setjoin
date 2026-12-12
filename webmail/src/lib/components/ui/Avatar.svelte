@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { avatarHue, avatarInitials } from './avatarHash';
+	import { AVATAR_HUES, avatarHue, avatarInitials } from './avatarHash';
 	import { LOCAL_PRESENCE_META, resolveLocalPresence, type LocalPresence } from './presence';
 	import PresenceBadge from './PresenceBadge.svelte';
 	import { t } from '$lib/i18n';
@@ -45,6 +45,7 @@
 
 <span
 	class="avatar"
+	class:avatar--indigo={bg === AVATAR_HUES[7]}
 	title={name}
 	role={accessibleLabel ? 'img' : undefined}
 	aria-label={accessibleLabel}
@@ -72,8 +73,11 @@
 		border-radius: var(--radius-full);
 		font-family: var(--font-sans);
 		font-weight: var(--weight-semibold);
-		color: var(--text-inverse);
+		color: var(--avatar-initials);
 		user-select: none;
+	}
+	.avatar--indigo {
+		color: var(--text-inverse);
 	}
 	.avatar__circle {
 		display: inline-flex;

@@ -10,6 +10,7 @@
 		title,
 		titleHtmlAttr,
 		wide = false,
+		focusableBody = false,
 		onClose,
 		children,
 		footer
@@ -21,6 +22,8 @@
 		 *  Omit (default) to keep the heading undecorated — preserves existing caller behaviour. */
 		titleHtmlAttr?: string;
 		wide?: boolean;
+		/** Enable keyboard scrolling of read-only content without adding a tab stop to forms. */
+		focusableBody?: boolean;
 		onClose?: () => void;
 		children: Snippet;
 		footer?: Snippet;
@@ -55,7 +58,14 @@
 					</button>
 				{/if}
 			</div>
-			<div class="sj-dialog__body">{@render children()}</div>
+			<!-- A scroll region without focusable children needs its own keyboard target. -->
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<div
+				class="sj-dialog__body"
+				role={focusableBody ? 'region' : undefined}
+				aria-labelledby={focusableBody ? titleId : undefined}
+				tabindex={focusableBody ? 0 : undefined}
+			>{@render children()}</div>
 			{#if footer}
 				<div class="sj-dialog__footer">{@render footer()}</div>
 			{/if}
@@ -140,6 +150,10 @@
 		min-height: 0;
 		overflow-wrap: anywhere;
 	}
+	.sj-dialog__body:focus-visible {
+		outline: none;
+		box-shadow: var(--focus-ring);
+	}
 	.sj-dialog__footer {
 		display: flex;
 		justify-content: flex-end;
@@ -197,6 +211,10 @@
 		.sj-dialog__close:focus-visible {
 			outline: 2px solid Highlight;
 			outline-offset: 2px;
+		}
+		.sj-dialog__body:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: -2px;
 		}
 		.sj-dialog__footer {
 			border-top-color: ButtonBorder;

@@ -1656,8 +1656,13 @@
 	/* #13: informational caption under the From row when From ≠ own (sending as
 	   or on behalf of a shared mailbox). */
 	.cp-from-caption { color: var(--text-caption); font-size: var(--text-xs); margin: -6px 0 4px 74px; }
-	.cp-reveal-btns { position: absolute; right: 0; display: flex; gap: 8px; }
-	.cp-reveal-btn { border: none; background: none; color: var(--text-accent); font-size: var(--text-xs); cursor: pointer; border-radius: var(--radius-sm); }
+	.cp-reveal-btns { display: flex; gap: var(--space-2); }
+	.cp-field:has(.cp-reveal-btns) .cp-input { min-width: 0; }
+	.cp-reveal-btn { min-width: var(--space-6); min-height: var(--space-6); border: none; background: none; color: var(--text-accent); font-size: var(--text-xs); cursor: pointer; border-radius: var(--radius-sm); }
+
+	@media (max-width: 767px), (pointer: coarse) {
+		.cp-reveal-btn { min-width: var(--touch-target-min); min-height: var(--touch-target-min); }
+	}
 	.cp-reveal-btn:hover { text-decoration: underline; }
 	.cp-reveal-btn:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 

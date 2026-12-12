@@ -306,7 +306,8 @@ test.describe('Accessibility basics (admin routes) @admin', () => {
       await expect(page.locator('main [aria-busy="true"]')).toHaveCount(0, { timeout: 15000 });
 
       await expectAccessible(page, `admin ${route.path} (forced-colors)`);
-      const focusTarget = page.locator('main button, main input, main select, main a').first();
+      // The mobile hamburger is mounted but hidden at desktop widths.
+      const focusTarget = page.locator('main :is(button, input, select, a):visible').first();
       await expect(focusTarget).toBeVisible();
       await expectVisibleFocusOutline(page, focusTarget);
     });
