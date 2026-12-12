@@ -480,7 +480,6 @@ mod tests {
     use super::*;
 
     const GOLDEN: &str = include_str!("../../../../../../bins/setjoind/data/jmap_methods.golden");
-    const INVENTORY: &str = include_str!("../../../../../../bins/setjoind/route-inventory.json");
 
     fn run_answer<'a>(_: &'a Cx<'a>) -> Reply<'a> {
         Box::pin(async {
@@ -708,8 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn registry_matches_frozen_go() {
-        // Delete with Go (#142).
+    fn registry_owns_each_family_method_and_agrees_with_websocket_metadata() {
         let golden: BTreeMap<&str, Vec<&str>> = GOLDEN
             .lines()
             .filter(|line| !line.trim().is_empty())
@@ -720,15 +718,6 @@ mod tests {
             })
             .collect();
         assert!(golden.contains_key("Reminder/get"));
-        let inventory: Value = serde_json::from_str(INVENTORY).expect("route inventory");
-        let native: BTreeSet<&str> = inventory["routes"]
-            .as_array()
-            .expect("routes")
-            .iter()
-            .filter(|route| route["method"] == "POST" && route["path"] == "/jmap")
-            .flat_map(|route| route["oracle_commands"].as_array().into_iter().flatten())
-            .filter_map(Value::as_str)
-            .collect();
         let mut seen = BTreeSet::new();
         for method in registered() {
             assert!(seen.insert(method.name), "{} registered twice", method.name);
@@ -748,8 +737,11 @@ mod tests {
                 method.name
             );
             assert!(
-                !native.contains(method.name),
-                "{} is already claimed by an older classifier",
+                matches!(
+                    crate::http::claim_call(method.name, "{}", "c", None),
+                    Some(crate::http::Claimed::Family(call)) if call.method.name == method.name
+                ),
+                "{} is shadowed by another classifier",
                 method.name
             );
             assert_eq!(

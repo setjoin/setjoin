@@ -3,7 +3,7 @@
 > **RETIRED (Release N+1 / #560):** Built-in ACME (`setjoin-acme`, including
 > DNS-01, HTTP-01, and TLS-ALPN-01) was deprecated in Release N (`#559`) and
 > **removed in Release N+1 (`#560`)**. Leaving any `TLS_AUTOCERT_*` /
-> `TLS_DNS_*` / `ACME_*` variable set causes `setjoind` / `setjoin-server` to
+> `TLS_DNS_*` / `ACME_*` variable set causes `setjoind` to
 > refuse startup fail-closed. Migrate to an edge TLS/ACME terminator (Caddy or
 > certbot with DNS-01 plugins) exporting PEM files to `TLS_CERT` / `TLS_KEY`
 > via `deploy/scripts/export-edge-pem.sh` (hot-reloaded

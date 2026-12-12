@@ -434,9 +434,9 @@ revocation and end-session, including their front-door aliases.
 `federation-rp` (#340) owns OIDC login/callback/link and the mixed front-door
 `/auth/oidc/` subtree; a more specific completion registration selects the OP.
 `federation-saml` (#341) owns SAML metadata/login/ACS/link and the shared
-identity-link list/delete at its closing audit. Unported shapes retain these
-named owners. `scripts/dev/test-identity-federation-slices.py` verifies the complete
-public inventory; the inventory guard checks the source-derived assignments.
+identity-link list/delete. The `route_ownership` module of `setjoind`'s
+`suite_misc` checks all 39 federation registrations on the public and auth
+listeners, including GET and POST completion.
 
 OIDC OP profile and key custody (#339): [OIDC.md](OIDC.md).
 

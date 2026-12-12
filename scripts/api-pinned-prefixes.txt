@@ -1,14 +1,12 @@
 # Pinned URL-root prefixes — the ONLY surfaces served outside /api.
-# Everything else registered on the gateway mux is JSON API, canonically
-# served under /api (cmd/mailserverd/main.go mounts the API mux via
-# StripPrefix; apiPinnedPrefixes in main.go MUST match this file —
-# check-api-namespace.sh enforces the sync).
+# setjoind reads native mounts from EdgeContract. The webmail namespace
+# guard and service worker use this client allowlist for public root paths.
 #
 # A prefix belongs here ONLY if the outside world pins it:
 #   protocol (RFC/spec-fixed), IdP/OAuth-registered redirect URIs,
 #   links embedded in already-sent email, pre-auth bootstrap (installer/DR),
 #   ops probes, or the /api namespace itself.
-/auth	# authserver proxy — SAML/OIDC/WebAuthn callbacks are IdP-registered
+/auth	# auth service — SAML/OIDC/WebAuthn callbacks are IdP-registered
 /jmap	# JMAP protocol surface (RFC 8620) + ws/download/upload
 /.well-known	# jmap session + setjoin autodiscovery
 /caldav	# CalDAV protocol clients

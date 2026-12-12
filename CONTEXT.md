@@ -293,14 +293,14 @@ Before extracting a "shared" abstraction from N call sites, **measure the actual
 
 ## Offline vault / biometric unlock (ARCH-016, 2026-07-08)
 - **Offline vault key** — the random 32-byte key that encrypts the local SQLCipher mail cache. Held WRAPPED in the OS keystore/TPM (Model M), NOT derived from a user passphrase. Distinct from the account password.
-- **Account password / login** — the credential (or WebAuthn/Kerberos-SSO) that authenticates to the mail SERVER. Governed by `setjoin-auth` + the self-service forgot-password flow. Unrelated to the offline vault key.
+- **Account password / login** — the credential (or WebAuthn/Kerberos SSO) that authenticates to the mail server. The auth subsystem of `setjoind` handles login and self-service password reset. The offline vault key is separate.
 - **Device-unlock tier** — offline key released automatically while the OS user is logged in / device unlocked (Outlook-style, default, no prompt).
 - **Biometric app-lock tier** — offline key gated behind a biometric gesture (opt-in; `feature.biometric_unlock`).
 - **Vault passphrase** — DEPRECATED; Model M has no user passphrase anywhere on the client. guard-core's `self.key` (the single key behind TOTP seeds, the ECDH push key, AND the offline store key) is now **born random and held wrapped in the OS keystore** (`new_with_keystore()`), not derived from a passphrase. An optional passphrase tier is a future add for zero-knowledge customers, not the default.
 
 ## Subsystem (setjoind)
 
-A selectable runtime unit of the unified `setjoind` server binary (`--subsystems=...`, default `all`). The four coarse subsystems are **`http`** (webmail/JMAP/DAV/Drive/Chat/Meet/Admin HTTP surface), **`auth`** (identity/IdP/OIDC/SAML/MFA/SCIM routes and JWT signing-key custody), **`protocols`** (SMTP, IMAP, LDAP, and Federation listeners), and **`workers`** (background cron, outbox, and drain execution). `mailctl` and optional `asrbotd` are separate binaries, not subsystems of `setjoind` ([ARCH-042](docs/adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md) retires `setjoin-updater` and standalone `setjoin-server`/`setjoin-auth` shims).
+A selectable runtime unit of the unified `setjoind` server binary (`--subsystems=...`, default `all`). The four coarse subsystems are **`http`** (webmail/JMAP/DAV/Drive/Chat/Meet/Admin HTTP surface), **`auth`** (identity/IdP/OIDC/SAML/MFA/SCIM routes and JWT signing-key custody), **`protocols`** (SMTP, IMAP, LDAP, and Federation listeners), and **`workers`** (background cron, outbox, and drain execution). `mailctl` and optional `asrbotd` are separate binaries, not subsystems of `setjoind` ([ARCH-042](docs/adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md) retires `setjoin-updater`).
 
 - _Avoid_: **role** (collides with RBAC `admin_roles`, `role_groups`, and `mailbox_roles`), **service** or **microservice** (implies separate deployments by default).
 

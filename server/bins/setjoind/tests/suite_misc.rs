@@ -106,8 +106,8 @@ mod http_lifecycle;
 mod identity_source_startup;
 #[path = "imap_activation.rs"]
 mod imap_activation;
-#[path = "inventory_guard.rs"]
-mod inventory_guard;
+#[path = "route_ownership.rs"]
+mod route_ownership;
 #[path = "jmap_batch_delegate.rs"]
 mod jmap_batch_delegate;
 #[path = "jmap_db.rs"]

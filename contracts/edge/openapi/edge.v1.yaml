@@ -14,6 +14,7 @@ tags:
   - name: AdminMailSecurity
   - name: AdminSwitches
   - name: Auth
+  - name: Chat
   - name: Drive
   - name: Sharing
   - name: Agent
@@ -3958,6 +3959,92 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - AdminRoles
+  /api/chat/channels/{id}/changes:
+    get:
+      operationId: ChatApi_changes
+      description: Page through visible changes in sequence order. A stale cursor requires a fresh channel snapshot.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: since
+          in: query
+          required: false
+          description: Last seen sequence, default zero.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+          explode: false
+        - name: limit
+          in: query
+          required: false
+          description: Page size, default 200. The server caps it at 1000.
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Chat.ChannelChanges'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Chat.ChannelResync'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Chat
   /api/drive/acl-grants/{id}:
     delete:
       operationId: DriveApi_revokeNodeGrant
@@ -11626,6 +11713,69 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Auth.MfaReauthRequest'
+  /auth/oidc/op/complete:
+    post:
+      operationId: AuthApi_completeOidcAuthorization
+      description: Submit the signed-in user's confirmation and continue at the authorization callback. The encoded form is limited to 8192 bytes.
+      parameters: []
+      responses:
+        '302':
+          description: Redirection
+          headers:
+            Location:
+              required: true
+              schema:
+                type: string
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Auth
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/Auth.OidcCompletionForm'
   /auth/password-policy:
     get:
       operationId: AuthApi_getPasswordPolicy
@@ -15831,6 +15981,18 @@ components:
         expires_in:
           type: integer
           format: int64
+    Auth.OidcCompletionForm:
+      type: object
+      required:
+        - id
+        - csrf
+      properties:
+        id:
+          type: string
+          description: Pending authorization request ID, up to 256 UTF-8 bytes.
+        csrf:
+          type: string
+          description: Token from the confirmation form, bound to this request and browser session.
     Auth.PasskeyCredential:
       type: object
       required:
@@ -16145,6 +16307,70 @@ components:
           $ref: '#/components/schemas/Auth.WebAuthnAttestationPayload'
         reauth_token:
           type: string
+    Chat.ChannelChange:
+      type: object
+      required:
+        - seq
+        - op
+        - messageId
+      properties:
+        seq:
+          type: integer
+          format: int64
+        op:
+          $ref: '#/components/schemas/Chat.ChannelChangeKind'
+        messageId:
+          anyOf:
+            - type: integer
+              format: int64
+            - type: 'null'
+        message:
+          type: object
+          additionalProperties: {}
+          description: Visible message projection. Absent when the message has been removed.
+    Chat.ChannelChangeKind:
+      type: string
+      enum:
+        - created
+        - updated
+        - destroyed
+        - pinned
+        - unpinned
+        - resync
+    Chat.ChannelChanges:
+      type: object
+      required:
+        - channelId
+        - oldState
+        - newState
+        - hasMoreChanges
+        - changes
+        - tombstoneFloorExceeded
+      properties:
+        channelId:
+          type: integer
+          format: int64
+        oldState:
+          type: string
+        newState:
+          type: string
+        hasMoreChanges:
+          type: boolean
+        changes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Chat.ChannelChange'
+        tombstoneFloorExceeded:
+          type: boolean
+    Chat.ChannelResync:
+      type: object
+      required:
+        - type
+      properties:
+        type:
+          type: string
+          enum:
+            - cannotCalculateChanges
     Common.CursorPageMeta:
       type: object
       required:

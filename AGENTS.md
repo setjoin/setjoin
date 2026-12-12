@@ -1,6 +1,6 @@
 # Setjoin
 
-Self-hosted productivity suite: Rust server (`setjoin-server`, `setjoin-auth`, `mailctl`, `asrbotd`, `setjoin-updater`), PL/pgSQL reducers, SvelteKit UI, native clients, and collaboration sidecars (Go deleted in `#142`, [ARCH-031](docs/adr/ARCH-031-go-is-deleted.md)). `AGENTS.md` is canonical; `CLAUDE.md` is its symlink.
+Self-hosted productivity suite: Rust server (`setjoind`, `mailctl`, `asrbotd`, `setjoin-updater`), PL/pgSQL reducers, SvelteKit UI, native clients, and collaboration sidecars (Go deleted in `#142`, [ARCH-031](docs/adr/ARCH-031-go-is-deleted.md)). `AGENTS.md` is canonical; `CLAUDE.md` is its symlink.
 
 ## DOX contract
 
@@ -14,7 +14,7 @@ Budgets: root ≤10,000 bytes, child ≤16,000, chain ≤32,000 (`scripts/guards
 
 ## Architecture invariants
 
-- **Logic where data lives:** PL/pgSQL reducers in `sql/reducers/` and `sql/auth/reducers/` own business logic. Rust (`server/`, primary server binary `setjoin-server`) is the canonical protocol and orchestration layer after Go deletion (Go-free spec #25, [ARCH-028](docs/adr/ARCH-028-rust-replaces-go-reducers-stay.md), [ARCH-031](docs/adr/ARCH-031-go-is-deleted.md)). Rust calls reducers instead of reimplementing multi-statement logic; mutators commit data, state bumps, audit, and `pg_notify` in one transaction.
+- **Logic where data lives:** PL/pgSQL reducers in `sql/reducers/` and `sql/auth/reducers/` own business logic. Rust (`server/`, primary server binary `setjoind`) is the canonical protocol and orchestration layer after Go deletion (Go-free spec #25, [ARCH-028](docs/adr/ARCH-028-rust-replaces-go-reducers-stay.md), [ARCH-031](docs/adr/ARCH-031-go-is-deleted.md)). Rust calls reducers instead of reimplementing multi-statement logic; mutators commit data, state bumps, audit, and `pg_notify` in one transaction.
 - **Connections:** `DB_DSN` is the PgBouncer request pool (`setjoin_app`, `NOSUPERUSER NOBYPASSRLS`, owns nothing — enforced fail-closed at startup in Release N+1 `#547`); `DB_DIRECT_DSN` is `LISTEN/NOTIFY` only; `DB_WORKER_DSN` (`setjoin_worker`, `BYPASSRLS`, distinct from `DB_DSN`) serves explicit cross-tenant workers; `DB_OWNER_DSN` owns partitions/DDL (never loaded by production runtime units per DEPLOY-004). Split privileges by credential; keep `SET ROLE` off shared pools. Startup/drain: `server/AGENTS.md` and `deploy/AGENTS.md`.
 - **Storage:** attachments are SHA-256 content-addressed in SeaweedFS/S3; blob lifecycle is owned by Mark-and-Sweep GC (`V292`/`V293`, `config/blob-reference-manifest.json`, `blobs.ref_count` retired).
 - **Tags:** Gmail-style multi-label tags; `location` and `snooze` are exclusive groups; Archive removes `location`.
@@ -51,7 +51,7 @@ Read [execution and cleanup](docs/guides/TASK_EXECUTION_AND_CLEANUP.md) before b
 
 ## Child DOX Index
 
-- `server/AGENTS.md` — canonical Rust server workspace (`setjoind`, `setjoin-server`, `setjoin-auth`, `mailctl`, `asrbotd`, `setjoin-updater`) covering shared boot configuration, [Edge routing](server/crates/edge-contract/DOX.md), protocols, authz, [agent drafts](server/crates/domains/agent/DOX.md), domain HTTP handlers and adapters, [personal rule preview](server/crates/domains/rules/DOX.md#personal-rule-preview), supervised workers, rule attribution cleanup, licence policy and conformance gates.
+- `server/AGENTS.md` — canonical Rust server workspace (`setjoind`, `mailctl`, `asrbotd`, `setjoin-updater`) covering shared boot configuration, [Edge routing](server/crates/edge-contract/DOX.md), protocols, authz, [agent drafts](server/crates/domains/agent/DOX.md), domain HTTP handlers and adapters, [personal rule preview](server/crates/domains/rules/DOX.md#personal-rule-preview), supervised workers, rule attribution cleanup, licence policy and conformance gates.
 - `sql/AGENTS.md` — canonical PostgreSQL schema/migrations, PL/pgSQL reducers, [rule attribution and rescue](sql/DOX.md#rule-attribution-and-rescue), [policy replay](sql/DOX.md#policy-replay-and-protection), RLS, and pgTAP tests (child: `sql/auth/AGENTS.md`).
 - `webmail/AGENTS.md` — SvelteKit webmail SPA, Settings rule previews and exclusions, Admin Portal policy previews, UI primitives and Playwright E2E suite.
 - `deploy/AGENTS.md` — systemd unit/socket templates, installer/upgrader scripts, lifecycle controller, and monitoring assets.

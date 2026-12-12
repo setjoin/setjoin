@@ -41,8 +41,6 @@ pub mod cert_monitor;
 pub mod oidc_namespace;
 pub mod http_limits;
 pub mod imap_runtime;
-#[cfg(any(test, feature = "recorded-routes"))]
-pub mod inventory;
 pub mod routes;
 pub mod runtime;
 pub mod smtp_runtime;

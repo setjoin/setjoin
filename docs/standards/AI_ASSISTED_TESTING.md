@@ -245,7 +245,7 @@ without blocking pull requests or `merge_group`:
    caught, missed, timeout, and unviable mutants.
 3. **Stateful OpenAPI fuzzing (`schemathesis`):** bounded runs against
    `contracts/edge/openapi/edge.v1.yaml` on a disposable `postgres:17` +
-   `setjoin-auth` + `setjoin-server` stack verifying status-code, content-type,
+   `setjoind` stack verifying status-code, content-type,
    5xx-freedom, and response-schema conformance.
 4. **Synthetic-volume PostgreSQL `EXPLAIN` audit (`scripts/ci/explain-audit.py`):**
    seeds synthetic rows (`ANALYZE`) into a disposable PostgreSQL 17 database and

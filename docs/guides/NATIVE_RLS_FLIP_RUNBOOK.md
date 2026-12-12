@@ -1,8 +1,8 @@
 # Native-RLS Runbook (Release N+1 Fail-Closed Baseline)
 
 Database-enforced tenant isolation is **mandatory and fail-closed** in
-Release N+1 (`#547`). `setjoin-server` and `setjoin-auth` unconditionally
-refuse to start (exit `1`) before binding any listener whenever the runtime
+Release N+1 (`#547`). `setjoind` unconditionally
+refuses to start (exit `1`) before binding any listener whenever the runtime
 PostgreSQL role, PostgreSQL version, RLS table posture, or ARCH-018 scope
 helpers fail verification.
 
@@ -23,10 +23,10 @@ Starting in **Release N+1** (`#547`):
 - **PostgreSQL version floor (CVE-2026-14666):** PostgreSQL must be **`>= 17.11`**
   (on the 17.x branch) or **`>= 18.6`** (on 18.x+). PG `< 17.11` and `18.0–18.5`
   are **refused fail-closed** across `mailctl`, `setjoin-updater`,
-  `setjoin-server`, `setjoin-auth`, `install.sh`, and `upgrade.sh`.
+  `setjoind`, `install.sh`, and `upgrade.sh`.
 - **Unconditional fail-closed startup (`FailClosedReleaseNPlus1`):**
-  - Zero production bypass flags exist. `setjoin-server` and `setjoin-auth`
-    refuse to start (exit `1`) on any violation: superuser or `BYPASSRLS`
+  - Zero production bypass flags exist. `setjoind`
+    refuses to start (exit `1`) on any violation: superuser or `BYPASSRLS`
     runtime `DB_DSN`, direct or inherited (`pg_has_role(..., 'MEMBER')`)
     ownership of any `FORCE ROW LEVEL SECURITY` table, shared `DB_DSN` /
     `DB_WORKER_DSN` (or explicitly shared `DB_OWNER_DSN`), vulnerable PG
@@ -172,7 +172,7 @@ Do not proceed unless every one of these is true:
 6. **Verify fail-closed refusal and clean recovery.** In staging, verify
    `mailctl schema preflight` exits `0` before upgrading to Release N+1.
    Pointing `DB_DSN` at a superuser or owner credential is no longer a valid
-   rollback posture — `setjoin-server` and `setjoin-auth` refuse to start
+   rollback posture — `setjoind` refuses to start
    (exit `1`) until `DB_DSN` uses `setjoin_app` and `DB_WORKER_DSN` uses
    `setjoin_worker`. If a Release N+1 upgrade needs to be reverted to an older
    binary, use the binary/release rollback procedure in `UPGRADE_RECOVERY.md`

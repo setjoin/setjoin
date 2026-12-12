@@ -132,16 +132,15 @@ pub async fn capture_device_proof_body(r: &mut Request<Body>) -> Option<Vec<u8>>
 }
 
 pub fn protected(r: &Request<Body>) -> bool {
-    let path = r
-        .uri()
-        .path()
-        .strip_prefix("/api/")
-        .map(|s| format!("/{s}"))
-        .unwrap_or_else(|| r.uri().path().to_owned());
-    setjoin_edge_contract::routes::registrations().any(|(group, method, pattern)| {
+    use setjoin_edge_contract::routes::{registrations, RequestPath};
+    let request = RequestPath::new(r.uri().path());
+    registrations().any(|(group, method, pattern)| {
+        let Some((candidate, _)) = request.candidate(group.mount, group.scope, pattern) else {
+            return false;
+        };
         group.middleware.is_some_and(|policy| policy.session)
             && setjoin_edge_contract::routes::method_score(method, r.method().as_str()).is_some()
-            && crate::routes::path_score(pattern, &path).is_some()
+            && crate::routes::path_score(pattern, candidate).is_some()
     })
 }
 
