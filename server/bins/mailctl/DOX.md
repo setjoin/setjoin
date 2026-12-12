@@ -304,7 +304,9 @@ draft with a success patch that retains the source counts just its new Sent
 copy. The app and both worker previews recheck these outcomes after migration
 replay. V324 also previews the flagged and rescued message as its owner in a
 read-only transaction and applies its returned exception before and after
-replay. Check all five V324 reducer blocks. The final ledger must
+replay. A leased sweep must leave a pending draft untouched. A transport
+conversion that retains the personal exception must fail, even with a global
+pipeline grant. Check all six V324 reducer blocks. The final ledger must
 reach the highest contiguous migration and remain unchanged on replay.
 Digests pin V321 and V322 history. Each current reducer is compared
 byte-for-byte with its latest `-- Source:` block in the forward migrations.

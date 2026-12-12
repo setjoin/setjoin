@@ -828,6 +828,12 @@ See [preview](tests/rule_personal_replay.pg) and
 [delivery and sweep](tests/rule_personal_exclusion.pg) for the app RLS,
 exception, clipping and persistence tests.
 
+On a personal-to-transport conversion, `rule_config_update` checks global
+pipeline authority and validates the effective conditions from the locked
+row. A partial update must replace any personal-only predicate with a valid
+transport program. A rejected conversion changes neither the rule nor its
+audit history. [Scope tests](tests/rules_wave4c.pg) cover both outcomes.
+
 V323 installs `admin_transport_replay` and `admin_dlp_replay` for
 `setjoin_worker` only. The caller verifies global authority, commits a
 content-free audit and runs a single statement in a separate read-only
@@ -897,8 +903,13 @@ the app and writable by their worker dispatcher.
 
 `rules_retro_execute_chunk` locks the work item, then the mailbox and sweep, before
 evaluating messages. The cursor orders by descending `(received_at, id)` inside
-the frozen time window. A further candidate after 5,000 processed messages marks
-the sweep truncated. The message effects, cursor, progress, successor and fenced
+the frozen time window. Both queued and legacy sweeps check current
+[submission eligibility](#policy-replay-and-protection) before any action.
+Drafts, pending or undone submissions, tombstones and future messages have
+no effects. A confirmed handoff is eligible even if a draft flag remains.
+[Progress](tests/rule_sweep_eligibility.pg) counts rows inspected, so a
+chunk containing only skipped messages advances without claiming matches.
+A further candidate after 5,000 processed messages marks the sweep truncated. The message effects, cursor, progress, successor and fenced
 completion commit together. A deleted target fails the matching sweep with
 `rule_deleted`. The message estimate reflects enqueue time and can differ from
 the final processed count as messages arrive or are deleted.

@@ -363,6 +363,25 @@ pub async fn run() -> Result<(), BoxError> {
         ).await?.get(0);
         assert_eq!(audit_count, 3, "create, edit and disable each audit once");
 
+        // A scope-only conversion must validate the locked personal program.
+        let protected = json!([{"operator":"NOT","conditions":[{"field":"protected","op":"is_true"}]}]);
+        let local = personal.json("POST", "/api/settings/rules", json!({
+            "name":transport_name, "enabled":false, "conditions":protected, "actions":[{"type":"archive"}]
+        })).await?;
+        assert_eq!(local.status, StatusCode::CREATED, "{}", local.body);
+        let promotion = format!("/api/admin/rules/{}", local.body["id"]);
+        let mut convert = json!({"mailboxId":null,"isTransportRule":true});
+        admin.json("PUT", &promotion, convert.clone()).await?.problem(400)?;
+        let unchanged = admin.send("GET", &promotion, common::full("")).await?;
+        assert_eq!(unchanged.body["mailboxId"], account.mailbox);
+        assert_eq!(unchanged.body["conditions"], protected);
+        convert["conditions"] = json!([{"field":"subject","op":"contains","value":"orders"}]);
+        assert_eq!(admin.json("PUT", &promotion, convert.clone()).await?.status, StatusCode::NO_CONTENT);
+        let promoted = admin.send("GET", &promotion, common::full("")).await?;
+        assert!(promoted.body.get("mailboxId").is_none());
+        assert_eq!(promoted.body["conditions"], convert["conditions"]);
+        assert_eq!(admin.send("DELETE", &promotion, common::full("")).await?.status, StatusCode::NO_CONTENT);
+
         let transport = admin.json("POST", "/api/admin/rules", json!({
             "name":transport_name,"isTransportRule":true,"enabled":true,"priority":7,
             "conditions":{"field":"size_bytes","op":"gt_bytes","value":123},"actions":[{"type":"flag"}]

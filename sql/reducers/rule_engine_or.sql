@@ -227,6 +227,14 @@ BEGIN
   IF NOT FOUND THEN
     RETURN;
   END IF;
+  -- Check current eligibility here for WorkQueue and legacy sweeps alike.
+  -- Their cursors count inspected rows, so even a full chunk of drafts still
+  -- advances within the same bounded budget without actions or attribution.
+  IF p_organize_only AND (v_msg.is_deleted OR v_msg.received_at > now()
+      OR NOT public.rule_replay_eligible(p_mailbox_id, v_msg.id, v_msg.received_at,
+          v_msg.is_draft, v_msg.scheduled_at, v_msg.submission_handed_off)) THEN
+    RETURN;
+  END IF;
   v_orig_msgid := v_msg.message_id;
   v_orig_from  := v_msg.from_addr;
 

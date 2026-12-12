@@ -232,6 +232,14 @@ BEGIN
   IF NOT FOUND THEN
     RETURN;
   END IF;
+  -- Check current eligibility here for WorkQueue and legacy sweeps alike.
+  -- Their cursors count inspected rows, so even a full chunk of drafts still
+  -- advances within the same bounded budget without actions or attribution.
+  IF p_organize_only AND (v_msg.is_deleted OR v_msg.received_at > now()
+      OR NOT public.rule_replay_eligible(p_mailbox_id, v_msg.id, v_msg.received_at,
+          v_msg.is_draft, v_msg.scheduled_at, v_msg.submission_handed_off)) THEN
+    RETURN;
+  END IF;
   v_orig_msgid := v_msg.message_id;
   v_orig_from  := v_msg.from_addr;
 
@@ -870,6 +878,99 @@ GRANT EXECUTE ON FUNCTION
     public.rules_retro_dead_letter(jsonb,text),
     public.rules_retro_reopen(jsonb)
 TO setjoin_worker;
+
+-- Source: sql/reducers/rule_config_update.sql
+-- rule_config_update.sql — mail-rule configuration update (WP3: the write
+-- moved out of internal/user/rules.go's raw UPDATE; the actor-containment
+-- predicate stays IN the mutation (R3, no check-then-mutate). Execution stays
+-- in rule_engine.sql, EXEMPT.
+--
+-- Returns TRUE when the row was found and updated, FALSE when the actor has no
+-- such rule (the handler maps FALSE to 404, preserving the API outcome).
+
+CREATE OR REPLACE FUNCTION rule_config_update(
+    p_actor         BIGINT,
+    p_rule_id       BIGINT,
+    p_mailbox_id    BIGINT,
+    p_name          TEXT,
+    p_enabled       BOOLEAN,
+    p_priority      INT,
+    p_run_on        TEXT,
+    p_is_transport  BOOLEAN,
+    p_conditions    JSONB,
+    p_actions       JSONB,
+    p_stop          BOOLEAN
+) RETURNS BOOLEAN AS $$
+DECLARE
+    v_before jsonb;
+    v_after jsonb;
+    v_mailbox bigint;
+    v_transport boolean;
+    v_was_personal boolean;
+    v_conditions jsonb;
+BEGIN
+    -- Zero is the protocol adapter's sentinel for an explicitly cleared
+    -- mailbox. SQL NULL remains "omitted" for forwarding and other callers.
+    WITH locked AS MATERIALIZED (
+        SELECT name, mailbox_id, is_transport_rule, enabled, priority, conditions
+        FROM public.rules
+        WHERE id = p_rule_id
+          AND (
+            mailbox_id IN (SELECT id FROM public.mailboxes WHERE user_id = p_actor)
+            OR (is_transport_rule AND mailbox_id IS NULL AND public.rule_has_global_pipeline(p_actor))
+          )
+        FOR UPDATE
+    )
+    SELECT jsonb_build_object('name', name, 'mailbox_id', mailbox_id,
+               'is_transport_rule', is_transport_rule, 'enabled', enabled, 'priority', priority),
+           NULLIF(COALESCE(p_mailbox_id, mailbox_id), 0),
+           COALESCE(p_is_transport, is_transport_rule), NOT is_transport_rule,
+           COALESCE(p_conditions, conditions)
+    INTO v_before, v_mailbox, v_transport, v_was_personal, v_conditions FROM locked;
+    IF NOT FOUND THEN
+        RETURN false;
+    END IF;
+
+    IF v_transport IS DISTINCT FROM (v_mailbox IS NULL) THEN
+        RAISE invalid_text_representation USING MESSAGE = 'mailbox scope does not match rule type';
+    END IF;
+    IF v_transport THEN
+        PERFORM public.rule_template_require_pipeline(p_actor);
+    END IF;
+    -- A scope-only conversion retains the locked program. Personal protected
+    -- leaves cannot be promoted into a transport rule by omitting conditions.
+    IF p_conditions IS NOT NULL OR (v_transport AND v_was_personal) THEN
+        PERFORM public.rule_validate_conditions(v_conditions, false);
+    END IF;
+    IF p_actions IS NOT NULL THEN
+        PERFORM public.rule_validate_actions(p_actions, false);
+    END IF;
+
+    UPDATE public.rules r SET
+        mailbox_id = v_mailbox, is_transport_rule = v_transport,
+        name = COALESCE(NULLIF(p_name, ''), r.name),
+        enabled = COALESCE(p_enabled, r.enabled),
+        priority = COALESCE(p_priority, r.priority),
+        run_on = COALESCE(NULLIF(p_run_on, ''), r.run_on),
+        conditions = v_conditions,
+        actions = COALESCE(p_actions, r.actions),
+        stop_processing = COALESCE(p_stop, r.stop_processing),
+        updated_at = now()
+    WHERE r.id = p_rule_id
+      AND (r.mailbox_id IS NULL AND r.is_transport_rule AND public.rule_has_global_pipeline(p_actor)
+           OR r.mailbox_id IN (SELECT id FROM public.mailboxes WHERE user_id = p_actor))
+      AND (NOT v_transport OR public.rule_has_global_pipeline(p_actor))
+    RETURNING jsonb_build_object('name', r.name, 'mailbox_id', r.mailbox_id,
+        'is_transport_rule', r.is_transport_rule, 'enabled', r.enabled, 'priority', r.priority)
+    INTO v_after;
+    IF NOT FOUND THEN
+        RETURN false;
+    END IF;
+    PERFORM public.audit_write(p_actor, 'rule_config_update', 'rule', p_rule_id,
+        v_before, v_after, NULL, NULL, 'core');
+    RETURN true;
+END;
+$$ LANGUAGE plpgsql;
 
 INSERT INTO public.schema_migrations(version, applied_at) VALUES (324, now())
     ON CONFLICT (version) DO NOTHING;

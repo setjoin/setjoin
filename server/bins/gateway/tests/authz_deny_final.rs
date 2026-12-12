@@ -1046,6 +1046,7 @@ async fn mailboxless_jmap_http_messages_and_handlers_match_go() -> Result<(), Bo
         .await;
         assert_eq!(status, 500, "rules apply: {}", String::from_utf8_lossy(&bytes));
         assert!(String::from_utf8_lossy(&bytes).contains("mailbox not found"));
+        assert!(String::from_utf8_lossy(&bytes).contains("https://setjoin.com/errors/internal-error"));
 
         let (status, _, bytes) = invoke(
             &rules,

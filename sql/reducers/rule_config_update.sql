@@ -24,11 +24,13 @@ DECLARE
     v_after jsonb;
     v_mailbox bigint;
     v_transport boolean;
+    v_was_personal boolean;
+    v_conditions jsonb;
 BEGIN
     -- Zero is the protocol adapter's sentinel for an explicitly cleared
     -- mailbox. SQL NULL remains "omitted" for forwarding and other callers.
     WITH locked AS MATERIALIZED (
-        SELECT id, name, mailbox_id, is_transport_rule, enabled, priority
+        SELECT name, mailbox_id, is_transport_rule, enabled, priority, conditions
         FROM public.rules
         WHERE id = p_rule_id
           AND (
@@ -37,9 +39,12 @@ BEGIN
           )
         FOR UPDATE
     )
-    SELECT to_jsonb(locked) - 'id', NULLIF(COALESCE(p_mailbox_id, mailbox_id), 0),
-           COALESCE(p_is_transport, is_transport_rule)
-    INTO v_before, v_mailbox, v_transport FROM locked;
+    SELECT jsonb_build_object('name', name, 'mailbox_id', mailbox_id,
+               'is_transport_rule', is_transport_rule, 'enabled', enabled, 'priority', priority),
+           NULLIF(COALESCE(p_mailbox_id, mailbox_id), 0),
+           COALESCE(p_is_transport, is_transport_rule), NOT is_transport_rule,
+           COALESCE(p_conditions, conditions)
+    INTO v_before, v_mailbox, v_transport, v_was_personal, v_conditions FROM locked;
     IF NOT FOUND THEN
         RETURN false;
     END IF;
@@ -50,8 +55,10 @@ BEGIN
     IF v_transport THEN
         PERFORM public.rule_template_require_pipeline(p_actor);
     END IF;
-    IF p_conditions IS NOT NULL THEN
-        PERFORM public.rule_validate_conditions(p_conditions, false);
+    -- A scope-only conversion retains the locked program. Personal protected
+    -- leaves cannot be promoted into a transport rule by omitting conditions.
+    IF p_conditions IS NOT NULL OR (v_transport AND v_was_personal) THEN
+        PERFORM public.rule_validate_conditions(v_conditions, false);
     END IF;
     IF p_actions IS NOT NULL THEN
         PERFORM public.rule_validate_actions(p_actions, false);
@@ -63,7 +70,7 @@ BEGIN
         enabled = COALESCE(p_enabled, r.enabled),
         priority = COALESCE(p_priority, r.priority),
         run_on = COALESCE(NULLIF(p_run_on, ''), r.run_on),
-        conditions = COALESCE(p_conditions, r.conditions),
+        conditions = v_conditions,
         actions = COALESCE(p_actions, r.actions),
         stop_processing = COALESCE(p_stop, r.stop_processing),
         updated_at = now()
