@@ -365,9 +365,9 @@ async fn update_devices_are_confined_to_the_callers_reach() -> Result<(), BoxErr
             Ok(value["total_devices"].as_i64().ok_or("total_devices")?)
         };
         let all: i64 = owner.query_one("SELECT count(*) FROM devices", &[]).await?.get(0);
-        let scoped_summary = total(&setjoin_platform::updates::summary(&factory, &admin, scoped.user).await)?;
+        let scoped_summary = total(&setjoin_platform::updates::summary(&factory, &admin, scoped.user).await.map_err(|e| e.message)?)?;
         assert_eq!(scoped_summary, 1, "a domain-scoped admin counted other tenants' devices");
-        let global_summary = total(&setjoin_platform::updates::summary(&factory, &admin, 0).await)?;
+        let global_summary = total(&setjoin_platform::updates::summary(&factory, &admin, 0).await.map_err(|e| e.message)?)?;
         assert_eq!(global_summary, all);
         let listed = setjoin_platform::updates::devices(&factory, &admin, scoped.user, 50, 0).await.map_err(|e| e.message)?;
         assert!(listed.contains("secfix6-s"), "{listed}");

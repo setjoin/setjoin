@@ -1,6 +1,56 @@
 //! Client updates and the retired maintenance endpoints.
 use super::*;
 
+// #760: a failed read must not look like an empty or partial fleet or history.
+// Install faults only for the HTTP request in this case's disposable database.
+pub(super) fn read_fault(action: &str, label: &str) -> Option<(&'static str, &'static str)> {
+    match (action, label) {
+        ("updates-history", "late-failure") => Some((
+            "ALTER TABLE upgrade_history RENAME TO test_updates_history;
+             CREATE VIEW upgrade_history WITH (security_invoker=true) AS
+                SELECT id, from_version, to_version, mode, ddl_classification, status,
+                       started_at, completed_at, downtime_ms,
+                       CASE WHEN id = 9201 THEN (1 / (id - 9201))::text
+                            ELSE error_message END AS error_message
+                FROM test_updates_history ORDER BY started_at DESC;
+             GRANT SELECT ON upgrade_history TO setjoin_worker",
+            "DROP VIEW upgrade_history; ALTER TABLE test_updates_history RENAME TO upgrade_history",
+        )),
+        ("updates-history", "missing-version") => Some((
+            "ALTER TABLE upgrade_history RENAME COLUMN from_version TO stored_version;
+             ALTER TABLE upgrade_history ADD COLUMN from_version text
+                 GENERATED ALWAYS AS (NULLIF(stored_version, 'v1')) STORED",
+            "ALTER TABLE upgrade_history DROP COLUMN from_version;
+             ALTER TABLE upgrade_history RENAME COLUMN stored_version TO from_version",
+        )),
+        ("updates-history", "bad-downtime") => Some((
+            "ALTER TABLE upgrade_history RENAME COLUMN downtime_ms TO stored_ms;
+             ALTER TABLE upgrade_history ADD COLUMN downtime_ms text DEFAULT 'unknown'",
+            "ALTER TABLE upgrade_history DROP COLUMN downtime_ms;
+             ALTER TABLE upgrade_history RENAME COLUMN stored_ms TO downtime_ms",
+        )),
+        ("updates-summary" | "updates-devices", "missing-fleet") => Some((
+            "ALTER TABLE devices RENAME TO test_unavailable_devices",
+            "ALTER TABLE test_unavailable_devices RENAME TO devices",
+        )),
+        ("updates-summary", "missing-version") => Some((
+            "ALTER TABLE devices RENAME COLUMN app_version TO stored_version",
+            "ALTER TABLE devices RENAME COLUMN stored_version TO app_version",
+        )),
+        ("updates-summary", "missing-platform") => Some((
+            "ALTER TABLE devices RENAME COLUMN platform TO stored_platform",
+            "ALTER TABLE devices RENAME COLUMN stored_platform TO platform",
+        )),
+        ("updates-summary" | "updates-devices", "bad-platform") => Some((
+            "ALTER TABLE devices RENAME COLUMN platform TO stored_platform;
+             ALTER TABLE devices ADD COLUMN platform bytea DEFAULT 'binary'",
+            "ALTER TABLE devices DROP COLUMN platform;
+             ALTER TABLE devices RENAME COLUMN stored_platform TO platform",
+        )),
+        _ => None,
+    }
+}
+
 impl Attempt<'_> {
     pub(super) fn retired(&self) -> Result<(), BoxError> {
         let (kind, title, detail) = if self.action.starts_with("retired-upgrade-") {
@@ -40,25 +90,61 @@ impl Attempt<'_> {
         state: &mut Value,
         effects: &mut Effects,
     ) -> Result<(), BoxError> {
+        if read_fault(self.action, self.label).is_some() {
+            let problem = check::problem(500, "", "database error");
+            if self.case.method == "HEAD" {
+                let mut get = serde_json::to_vec(&problem)?;
+                get.push(b'\n');
+                check::reply(
+                    self.reply.status,
+                    &self.reply.headers,
+                    &get,
+                    500,
+                    Some("application/problem+json"),
+                )?;
+                check::api_headers(&self.reply.headers, admin::REQUEST, &[])?;
+                if !self.reply.bytes.is_empty() {
+                    return Err("HEAD returned a database error body".into());
+                }
+                return Ok(());
+            }
+            return self.reply.problem(&problem);
+        }
         match (self.action, self.label) {
             (
                 "updates-push",
                 "bad-json"
                 | "bad-type"
                 | "bad-float"
+                | "null-id"
+                | "zero-id"
+                | "negative-id"
+                | "id-overflow"
+                | "null-ids"
+                | "null-version"
+                | "null-message"
+                | "nul-version"
+                | "nul-message"
+                | "ambiguous-key"
+                | "actor-key"
+                | "positional"
+                | "too-large"
                 | "null-body"
                 | "array-body"
                 | "empty-body"
                 | "folded"
+                | "folded-only"
+                | "unknown-key"
                 | "duplicate-device-ids"
                 | "escaped-duplicate"
                 | "trailing"
                 | "bad-surrogate"
                 | "bad-utf8",
             ) => self.reply.problem(&check::problem(400, "", "invalid JSON")),
-            ("updates-push", "missing" | "empty-ids" | "folded-only") => self
-                .reply
-                .problem(&check::problem(400, "", "device_ids is required")),
+            ("updates-push", "missing" | "empty-ids") => {
+                self.reply
+                    .problem(&check::problem(400, "", "device_ids is required"))
+            }
             ("updates-history", label) => {
                 let ids: &[i64] = match label {
                     "empty" => &[],
@@ -148,9 +234,10 @@ impl Attempt<'_> {
                     &json!({"devices":devices,"limit":limit,"offset":offset}),
                 )
             }
-            ("updates-push", "success" | "durable" | "unknown-key" | "scoped" | "repeat") => {
-                self.enqueued(state, effects).await
-            }
+            (
+                "updates-push",
+                "success" | "durable" | "scoped" | "repeat" | "ids-only" | "at-limit",
+            ) => self.enqueued(state, effects).await,
             _ => Err("unhandled client case".into()),
         }
     }
