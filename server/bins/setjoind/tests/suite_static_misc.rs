@@ -2,13 +2,14 @@
 
 #[allow(dead_code)]
 pub mod common;
+use common::mux_oracle::reply;
 
-#[path = "catchall_recorded.rs"]
-mod catchall_recorded;
+#[path = "catchall_routes.rs"]
+mod catchall_routes;
 #[path = "gateway_config_runtime.rs"]
 mod gateway_config_runtime;
 mod public_auth;
 #[path = "static2_health.rs"]
 mod static2_health;
-#[path = "static_recorded.rs"]
-mod static_recorded;
+#[path = "static_assets.rs"]
+mod static_assets;

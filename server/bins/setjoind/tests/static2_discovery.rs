@@ -10,12 +10,11 @@ use hickory_resolver::proto::{
 };
 use hyper::{Request, Response};
 use serde_json::{json, Value};
-use setjoin_conformance::{fixture, golden, harness::Db};
+use setjoin_conformance::{check, fixture, harness::Db};
 use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
 use std::{
     net::{Ipv4Addr, SocketAddr},
-    path::PathBuf,
     sync::{Arc, Mutex},
 };
 use tokio::{
@@ -28,10 +27,11 @@ use tokio_rustls::{
 };
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-const DNS: &str = "127.0.0.82:53";
-const PEER: &str = "127.0.0.83:443";
+const DNS: &str = "127.0.0.82:0";
+const PEER: &str = "127.0.0.83:0";
 
 struct Zone {
+    address: SocketAddr,
     task: JoinHandle<()>,
     seen: Arc<Mutex<Vec<String>>>,
 }
@@ -43,6 +43,7 @@ impl Drop for Zone {
 impl Zone {
     async fn start(case: &str) -> Result<Self, BoxError> {
         let socket = UdpSocket::bind(DNS).await?;
+        let address = socket.local_addr()?;
         let seen = Arc::new(Mutex::new(vec![]));
         let log = seen.clone();
         let case = case.to_owned();
@@ -105,16 +106,15 @@ impl Zone {
                 }
             }
         });
-        Ok(Self { task, seen })
-    }
-}
-struct Files(PathBuf);
-impl Drop for Files {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        Ok(Self {
+            address,
+            task,
+            seen,
+        })
     }
 }
 struct Peer {
+    address: SocketAddr,
     task: JoinHandle<()>,
     seen: Arc<Mutex<Vec<Value>>>,
     ca: Vec<u8>,
@@ -126,11 +126,10 @@ impl Drop for Peer {
     }
 }
 impl Peer {
-    async fn start(files: &Files, case: &str) -> Result<Self, BoxError> {
+    async fn start(case: &str) -> Result<Self, BoxError> {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["peer.static2.test".into()])?;
         let ca = cert.pem().into_bytes();
-        std::fs::write(files.0.join("ca.pem"), &ca)?;
         let config =
             rustls::ServerConfig::builder_with_provider(setjoin_tls::standard_server_provider())
                 .with_safe_default_protocol_versions()?
@@ -141,6 +140,7 @@ impl Peer {
                 )?;
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let listener = TcpListener::bind(PEER).await?;
+        let address = listener.local_addr()?;
         let seen = Arc::new(Mutex::new(vec![]));
         let log = seen.clone();
         let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -159,7 +159,11 @@ impl Peer {
                             let (seen, case) = (seen.clone(), case.clone());
                             async move {
                                 seen.lock().unwrap().push(json!({"method":r.method().as_str(),"path":r.uri().path(),"host":r.headers().get("host").and_then(|h|h.to_str().ok()).unwrap_or("")}));
-                                let body = match case.as_str() { "no-jmap" => r#"{"features":["mail"]}"#.to_owned(), "oversize" => format!(r#"{{"padding":"{}","features":["jmap"]}}"#, "a".repeat(65536)), _ => r#"{"login_field":"email","login_domain_hint":"corp<&>.test","features":["jmap","calendar"]}"#.to_owned() };
+                                let body = match case.as_str() {
+                                "no-jmap" => r#"{"features":["mail"]}"#.to_owned(),
+                                "oversize" => format!(r#"{{"padding":"{}","features":["jmap"]}}"#, "a".repeat(65536)),
+                                _ => r#"{"login_field":"email","login_domain_hint":"corp<&>.test","features":["jmap","calendar"]}"#.to_owned(),
+                            };
                                 let body = if case == "compressed" {
                                     use std::io::Write;
                                     let mut encoder = flate2::write::GzEncoder::new(
@@ -193,6 +197,7 @@ impl Peer {
             }
         });
         Ok(Self {
+            address,
             task,
             seen,
             ca,
@@ -202,117 +207,83 @@ impl Peer {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn discovery_srv_matches_frozen_go() -> Result<(), BoxError> {
+async fn discovery_srv_through_local_dns_and_tls() -> Result<(), BoxError> {
     run("srv").await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn discovery_mx_matches_frozen_go() -> Result<(), BoxError> {
+async fn discovery_mx_through_local_dns_and_tls() -> Result<(), BoxError> {
     run("mx").await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn discovery_private_matches_frozen_go() -> Result<(), BoxError> {
+async fn discovery_private_through_local_dns_and_tls() -> Result<(), BoxError> {
     run("private").await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn discovery_numeric_matches_frozen_go() -> Result<(), BoxError> {
+async fn discovery_numeric_through_local_dns_and_tls() -> Result<(), BoxError> {
     run("numeric").await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn discovery_no_jmap_matches_frozen_go() -> Result<(), BoxError> {
+async fn discovery_no_jmap_through_local_dns_and_tls() -> Result<(), BoxError> {
     run("no-jmap").await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn discovery_oversize_matches_frozen_go() -> Result<(), BoxError> {
+async fn discovery_oversize_through_local_dns_and_tls() -> Result<(), BoxError> {
     run("oversize").await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn discovery_redirect_matches_frozen_go() -> Result<(), BoxError> {
+async fn discovery_redirect_through_local_dns_and_tls() -> Result<(), BoxError> {
     run("redirect").await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn discovery_cache_matches_frozen_go() -> Result<(), BoxError> {
+async fn discovery_cache_through_local_dns_and_tls() -> Result<(), BoxError> {
     run("cache").await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn discovery_compressed_matches_frozen_go() -> Result<(), BoxError> {
+async fn discovery_compressed_through_local_dns_and_tls() -> Result<(), BoxError> {
     run("compressed").await
 }
 
 async fn run(name: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("static2-discovery") else {
-        return Ok(());
-    };
+    let db = Db::for_case("static2-discovery").ok_or("missing disposable test database")?;
     let owner = db.connect().await?;
-    let record = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-    let config: String = owner
-        .query_one(
-            "SELECT coalesce(jsonb_agg(to_jsonb(s)),'[]'::jsonb)::text FROM system_config s",
-            &[],
-        )
-        .await?
-        .get(0);
     let actor = fixture::account(&owner, "static2-discover").await?;
-    let result = observe(&db, name, record).await;
-    if record {
-        owner
-            .batch_execute("BEGIN; DELETE FROM system_config")
-            .await?;
-        owner.execute("INSERT INTO system_config SELECT r.* FROM jsonb_populate_recordset(NULL::system_config,$1::text::jsonb) r",&[&config]).await?;
-        owner.batch_execute("COMMIT").await?;
+    let result = async {
+        let before = fixture::snapshot(&owner, actor.mailbox).await?;
+        let floor: i64 = owner.query_one("SELECT coalesce(max(id),0) FROM admin_audit_log", &[]).await?.get(0);
+        let mut alerts = db.listen("admin:alert").await?;
+        observe(&db, name).await?;
+        let audits: i64 = owner.query_one("SELECT count(*) FROM admin_audit_log WHERE id>$1 AND (user_id IS NULL OR user_id=$2)", &[&floor, &actor.user]).await?.get(0);
+        if audits != 0 || !alerts.drain(&owner).await?.is_empty() || fixture::snapshot(&owner, actor.mailbox).await? != before {
+            return Err("discovery changed the account, audit or alerts".into());
+        }
+        Ok::<_, BoxError>(())
     }
+    .await;
     fixture::remove(&owner, &actor).await?;
     result
 }
 
-async fn observe(db: &Db, name: &str, record: bool) -> Result<(), BoxError> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
-        .canonicalize()?;
-    let folder = root.join(format!(
-        "test-results/gofree-static2/discovery-{name}-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(folder.parent().expect("discovery artifact parent"))?;
-    std::fs::create_dir(&folder)?;
-    let files = Files(folder);
-    std::fs::write(
-        files.0.join("resolv.conf"),
-        "nameserver 127.0.0.82\noptions timeout:1 attempts:1 ndots:1\n",
-    )?;
+async fn observe(db: &Db, name: &str) -> Result<(), BoxError> {
     let zone = Zone::start(name).await?;
-    let peer = Peer::start(&files, name).await?;
-    let s3=common::fake_upstream(|_|async{Response::builder().header("content-type","application/xml").body(common::full("<ListMultipartUploadsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>mailblobs</Bucket><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>")).unwrap()}).await;
-    let oracle = if record {
-        std::env::set_var("GOFREE_ORACLE_RESOLV_CONF", files.0.join("resolv.conf"));
-        let dir = files.0.file_name().unwrap().to_str().unwrap();
-        std::env::set_var("GOFREE_ORACLE_EXTRA_ENV",format!("SSL_CERT_FILE=/evidence/{dir}/ca.pem\nGOFREE_STATIC2_PEER={PEER}\nGODEBUG=netdns=go"));
-        let result = common::go_oracle::start_named(db, s3, None, "gofree-static2-discovery").await;
-        std::env::remove_var("GOFREE_ORACLE_RESOLV_CONF");
-        std::env::remove_var("GOFREE_ORACLE_EXTRA_ENV");
-        result?
-    } else {
-        None
-    };
-    let table = if record {
-        RouteTable::default()
-    } else {
+    let peer = Peer::start(name).await?;
+    let table = {
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 2)?;
         use hickory_resolver::{
             config::{LookupIpStrategy, NameServerConfig, ResolverConfig},
             net::runtime::TokioRuntimeProvider,
         };
-        let mut server = NameServerConfig::udp("127.0.0.82".parse()?);
+        let mut server = NameServerConfig::udp(zone.address.ip());
         for connection in &mut server.connections {
-            connection.port = 53;
+            connection.port = zone.address.port();
         }
         let mut resolver = hickory_resolver::Resolver::builder_with_config(
             ResolverConfig::from_name_servers(vec![server]),
@@ -323,7 +294,7 @@ async fn observe(db: &Db, name: &str, record: bool) -> Result<(), BoxError> {
         let discovery = setjoin_http_adapters::discovery::Discovery::for_tests(
             resolver.build()?,
             "peer.static2.test",
-            PEER.parse::<SocketAddr>()?,
+            peer.address,
             &peer.ca,
         )?;
         RouteTable::default().with(setjoin_http_adapters::surface::SurfaceRoute {
@@ -349,78 +320,59 @@ async fn observe(db: &Db, name: &str, record: bool) -> Result<(), BoxError> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let task = tokio::spawn(gateway.serve(listener));
-    zone.seen.lock().unwrap().clear();
-    peer.seen.lock().unwrap().clear();
-    let response = common::send(
-        address,
-        Request::builder()
-            .uri(format!("/api/discover?domain={name}.static2.test"))
-            .header("host", "mail.test")
-            .header("x-request-id", format!("static2-{name}"))
-            .body(common::full(""))?,
-    )
-    .await;
-    let status = response.status().as_u16();
-    let content_type = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_owned();
-    let body = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-    if name == "cache" {
-        let response = common::send(
-            address,
-            Request::builder()
-                .uri(format!("/api/discover?domain={name}.static2.test"))
-                .body(common::full(""))?,
-        )
-        .await;
-        assert_eq!(response.status().as_u16(), status);
-        assert_eq!(common::body_bytes(response).await.as_ref(), body.as_bytes());
+    let outcome = async {
+        let found = match name {
+            "srv" | "cache" | "compressed" => Some("srv"),
+            "mx" => Some("mx"),
+            "private" | "numeric" | "oversize" | "no-jmap" | "redirect" => None,
+            _ => return Err("unrecognized discovery case".into()),
+        };
+        let domain = format!("{name}.static2.test");
+        let expected = match found {
+            Some(via) => json!({"url":"https://peer.static2.test:443","login_field":"email","login_domain_hint":"corp<&>.test","discovered_via":via}),
+            None => check::problem(404, "", &format!("no server found for domain {domain}")),
+        };
+        for index in 0..if name == "cache" { 2 } else { 1 } {
+            let id = format!("static2-{name}-{index}");
+            let response = common::send(address, Request::get(format!("/api/discover?domain={domain}")).header("host", "mail.test").header("x-request-id", &id).body(common::full(""))?).await;
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            let bytes = common::body_bytes_unchecked(response).await;
+            let (expected_status, media) = if found.is_some() { (200, "application/json") } else { (404, "application/problem+json") };
+            check::reply(status, &headers, &bytes, expected_status, Some(media))?;
+            check::api_headers(&headers, &id, &[])?;
+            if found.is_none() {
+                common::problem_bytes::check(status, &bytes)?;
+            }
+            check::same("discovery response", &expected, &setjoin_http_wire::input::parse_json(&bytes)?)?;
+        }
+        let mut dns = zone.seen.lock().unwrap().clone();
+        dns.sort();
+        let mut queries = vec![format!("SRV:_jmap._tcp.{domain}.")];
+        if found != Some("srv") {
+            queries.insert(0, format!("MX:{domain}."));
+        }
+        if dns != queries {
+            return Err(format!("unexpected DNS queries for {name}: {dns:?}").into());
+        }
+        let requests = if matches!(name, "private" | "numeric") {
+            json!([])
+        } else {
+            json!([{"method":"GET","path":"/.well-known/setjoin","host":"peer.static2.test:443"}])
+        };
+        if peer.accepts.load(std::sync::atomic::Ordering::SeqCst) != requests.as_array().unwrap().len() {
+            return Err("wrong number of peer connections".into());
+        }
+        check::same("peer calls", &requests, &Value::Array(peer.seen.lock().unwrap().clone()))?;
+        let response = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
+        let metrics = String::from_utf8(common::body_bytes(response).await.to_vec())?;
+        if !setjoin_conformance::active_metrics(&metrics) {
+            return Err("gateway metrics missing".into());
+        }
+        Ok::<_, BoxError>(())
     }
-    let metrics = common::send(
-        address,
-        Request::builder()
-            .uri("/_gateway/metrics")
-            .body(common::full(""))?,
-    )
     .await;
-    let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
     task.abort();
     let _ = task.await;
-    drop(oracle);
-    let mut dns = zone.seen.lock().unwrap().clone();
-    dns.sort();
-    let mut observation = json!({"request":{"method":"GET","path":"/api/discover"},"response":{"status":status,"headers":{"content-type":content_type},"body_text":body},"effects":{},"audit":[],"notify":[],"dns":dns,"peer":peer.seen.lock().unwrap().clone()});
-    if !matches!(name, "srv" | "mx") {
-        observation["tcp_accepts"] = json!(peer.accepts.load(std::sync::atomic::Ordering::SeqCst));
-    }
-    let path = root.join(format!(
-        "server/tests/conformance/static2/discovery-{name}.json"
-    ));
-    if record {
-        if status
-            != if matches!(name, "srv" | "mx" | "cache" | "compressed") {
-                200
-            } else {
-                404
-            }
-        {
-            return Err(format!("expected live Go discovery success, got {observation}").into());
-        }
-        golden::record(
-            &path,
-            &json!({"format":1,"route":"GET /api/discover","case":name,"go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observation}),
-        )?;
-    } else {
-        let expected: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        golden::compare(&expected["observation"], &observation)?;
-        if !setjoin_conformance::active_metrics(&metrics) {
-            return Err(format!("invalid host metrics {metrics}").into());
-        }
-        println!("GOLDEN-REPLAY: GET /api/discover :: {name}");
-    }
-    let _ = &peer.ca;
-    Ok(())
+    outcome
 }
