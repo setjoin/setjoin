@@ -496,6 +496,36 @@ pub struct AdminCreatedIdResponse {
     pub id: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminDlpReplayInput {
+    #[serde(rename = "regexPatterns")]
+    pub regex_patterns: Vec<String>,
+    pub keywords: Vec<String>,
+    #[serde(rename = "minConfidence")]
+    pub min_confidence: serde_json::Value,
+    #[serde(rename = "blockedFileTypes")]
+    pub blocked_file_types: Vec<String>,
+    #[serde(rename = "maxAttachmentSize")]
+    pub max_attachment_size: i64,
+    pub action: DlpReplayAction,
+}
+
+/// Counts grouped by first matching reason. No samples, text or filenames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminDlpReplayResult {
+    #[serde(rename = "totalScanned")]
+    pub total_scanned: i32,
+    #[serde(rename = "matchCount")]
+    pub match_count: i32,
+    #[serde(rename = "hurtCount")]
+    pub hurt_count: i32,
+    #[serde(rename = "hurtBreakdown")]
+    pub hurt_breakdown: PolicyHurtBreakdown,
+    pub reasons: Vec<DlpReplayReason>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminRole {
     pub id: i64,
@@ -702,19 +732,6 @@ pub struct AdminRuleMatch {
     #[serde(rename = "fromAddr")]
     pub from_addr: String,
     pub subject: String,
-    #[serde(rename = "wouldMatch")]
-    pub would_match: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AdminRuleTestResult {
-    #[serde(rename = "ruleId")]
-    pub rule_id: i64,
-    #[serde(deserialize_with = "deserialize_required_nullable")]
-    pub conditions: Option<RuleConditionProgram>,
-    #[serde(deserialize_with = "deserialize_required_nullable")]
-    pub actions: Option<Vec<RuleAction>>,
-    pub matches: Vec<AdminRuleMatch>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -807,6 +824,30 @@ pub struct AdminSwitch {
     #[serde(rename = "confirmationRequired")]
     pub confirmation_required: bool,
     pub sidecars: Vec<SwitchSidecar>,
+}
+
+/// Unsaved org-wide transport rule, evaluated without executing any actions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminTransportReplayInput {
+    pub conditions: RuleConditionProgram,
+    pub actions: Vec<RuleAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminTransportReplayResult {
+    #[serde(rename = "totalScanned")]
+    pub total_scanned: i32,
+    #[serde(rename = "matchCount")]
+    pub match_count: i32,
+    #[serde(rename = "hurtCount")]
+    pub hurt_count: i32,
+    #[serde(rename = "hurtBreakdown")]
+    pub hurt_breakdown: PolicyHurtBreakdown,
+    #[serde(rename = "sampleMatches")]
+    pub sample_matches: Vec<AdminRuleMatch>,
+    #[serde(rename = "hurtMatches")]
+    pub hurt_matches: Vec<AdminRuleMatch>,
 }
 
 /// Metadata-only Agent Access audit entry (zero message/file body content).
@@ -2292,6 +2333,40 @@ pub struct DeliveryRecipient {
     )]
     pub last_smtp_text: Option<String>,
     pub attempts: Vec<DeliveryAttempt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DlpReasonKind {
+    #[serde(rename = "regex")]
+    Regex,
+    #[serde(rename = "keywords")]
+    Keywords,
+    #[serde(rename = "attachment_type")]
+    AttachmentType,
+    #[serde(rename = "attachment_size")]
+    AttachmentSize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DlpReplayAction {
+    #[serde(rename = "block")]
+    Block,
+    #[serde(rename = "quarantine")]
+    Quarantine,
+    #[serde(rename = "warn")]
+    Warn,
+    #[serde(rename = "notify_admin")]
+    NotifyAdmin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DlpReplayReason {
+    #[serde(rename = "reasonKind")]
+    pub reason_kind: DlpReasonKind,
+    #[serde(rename = "matchCount")]
+    pub match_count: i32,
+    #[serde(rename = "hurtCount")]
+    pub hurt_count: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4432,6 +4507,26 @@ pub struct PermissionCatalogEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyHurtBreakdown {
+    pub replied: i32,
+    pub marked: i32,
+    pub trusted: i32,
+    pub rescued: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyReplayCounts {
+    #[serde(rename = "totalScanned")]
+    pub total_scanned: i32,
+    #[serde(rename = "matchCount")]
+    pub match_count: i32,
+    #[serde(rename = "hurtCount")]
+    pub hurt_count: i32,
+    #[serde(rename = "hurtBreakdown")]
+    pub hurt_breakdown: PolicyHurtBreakdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PossessionTotpRequest {
     pub operation: MfaReauthOperation,
     pub code: String,
@@ -5559,6 +5654,7 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("PUT", "/api/admin/agent/policy"),
     ("GET", "/api/admin/dengbao/sod-mode"),
     ("PUT", "/api/admin/dengbao/sod-mode"),
+    ("POST", "/api/admin/dlp/replay"),
     ("GET", "/api/admin/guest-profile-domains"),
     ("GET", "/api/admin/guest-profiles"),
     ("POST", "/api/admin/guest-profiles"),
@@ -5597,11 +5693,11 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("POST", "/api/admin/rule-templates/{id}/visibility"),
     ("GET", "/api/admin/rules"),
     ("POST", "/api/admin/rules"),
+    ("POST", "/api/admin/rules/replay"),
     ("GET", "/api/admin/rules/{id}"),
     ("PUT", "/api/admin/rules/{id}"),
     ("DELETE", "/api/admin/rules/{id}"),
     ("PATCH", "/api/admin/rules/{id}"),
-    ("POST", "/api/admin/rules/{id}/test"),
     ("GET", "/api/admin/switches"),
     ("PUT", "/api/admin/switches/{key}"),
     ("GET", "/api/admin/users/{id}/effective-permissions"),

@@ -66,6 +66,84 @@ impl Session {
     }
 }
 
+async fn check_unsaved_previews(
+    db: &tokio_postgres::Client,
+    mailbox: i64,
+    admin: &Session,
+    scoped: &Session,
+) -> Result<(), BoxError> {
+    use setjoin_edge_contract::{AdminDlpReplayResult, AdminTransportReplayResult, DlpReasonKind};
+
+    let subject = format!("preview-{mailbox}");
+    let marker = format!("private-body-{mailbox}");
+    let id: i64 = db
+        .query_one(
+            "INSERT INTO public.messages
+                 (mailbox_id, folder_id, message_id, subject, from_addr, thread_id,
+                  raw_ref, body_text, is_flagged, received_at)
+             VALUES ($1, get_tag_id('Inbox',$1), $2, $2, 'sender@preview.test', $2,
+                     'raw', $3, true, now()) RETURNING id",
+            &[&mailbox, &subject, &marker],
+        )
+        .await?
+        .get(0);
+
+    let rules = "/api/admin/rules/replay";
+    let transport = json!({
+        "conditions": [{"field":"subject","op":"equals","value":subject}],
+        "actions": [{"type":"discard"}]
+    });
+    scoped
+        .json("POST", rules, transport.clone())
+        .await?
+        .problem(403)?;
+    admin.json("POST", rules, json!({})).await?.problem(400)?;
+    let answer = admin.json("POST", rules, transport).await?;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert!(!answer.body.to_string().contains(&marker));
+    let transport: AdminTransportReplayResult = serde_json::from_value(answer.body)?;
+    assert_eq!((transport.match_count, transport.hurt_count), (1, 1));
+    assert_eq!(transport.hurt_breakdown.marked, 1);
+    assert_eq!(transport.sample_matches.len(), 1);
+    assert_eq!(transport.sample_matches[0].message_id, id);
+    assert_eq!(transport.sample_matches[0].subject, subject);
+
+    let dlp = "/api/admin/dlp/replay";
+    let policy = json!({
+        "regexPatterns": [], "keywords": [marker], "minConfidence": 0.5,
+        "blockedFileTypes": [], "maxAttachmentSize": 0, "action": "block"
+    });
+    scoped
+        .json("POST", dlp, policy.clone())
+        .await?
+        .problem(403)?;
+    admin.json("POST", dlp, json!({})).await?.problem(400)?;
+    let answer = admin.json("POST", dlp, policy).await?;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    let counts: AdminDlpReplayResult = serde_json::from_value(answer.body)?;
+    assert_eq!((counts.match_count, counts.hurt_count), (1, 1));
+    assert_eq!(counts.hurt_breakdown.marked, 1);
+    assert_eq!(counts.reasons.len(), 1);
+    assert_eq!(counts.reasons[0].reason_kind, DlpReasonKind::Keywords);
+    assert_eq!(counts.reasons[0].match_count, 1);
+    assert_eq!(counts.reasons[0].hurt_count, 1);
+
+    let unchanged = db
+        .execute(
+            "DELETE FROM public.messages WHERE mailbox_id=$1 AND id=$2 AND body_text=$3
+                 AND is_flagged AND NOT is_deleted AND folder_id=get_tag_id('Inbox',$1)",
+            &[&mailbox, &id, &marker],
+        )
+        .await?;
+    assert_eq!(
+        unchanged, 1,
+        "previews must leave the matched message in place"
+    );
+    println!("RUST-CONTRACT: POST /admin/rules/replay :: unsaved");
+    println!("RUST-CONTRACT: POST /admin/dlp/replay :: unsaved");
+    Ok(())
+}
+
 pub async fn run() -> Result<(), BoxError> {
     let _serial = super::SERIAL.lock().await;
     let Some(db) = Db::for_case("rules833-cutover") else {
@@ -303,6 +381,11 @@ pub async fn run() -> Result<(), BoxError> {
         assert_eq!(item.body["enabled"], false);
         assert_eq!(item.body["sortOrder"], 0);
         assert_eq!(admin.send("DELETE", &target, common::full("")).await?.status, StatusCode::NO_CONTENT);
+        owner.execute(
+            "UPDATE public.admin_role_groups SET permissions=ARRAY['mail.pipeline','mail.security']
+             WHERE name IN ($1,$2)", &[&roles[0], &roles[1]],
+        ).await?;
+        check_unsaved_previews(&owner, account.mailbox, &admin, &scoped_admin).await?;
         Ok::<(), BoxError>(())
     }).catch_unwind().await;
 

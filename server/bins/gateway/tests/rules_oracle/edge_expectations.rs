@@ -42,7 +42,9 @@ pub fn apply(
         project_retro_workqueue(&mut expected["effects"][0])?;
     }
 
-    if let Some((status, kind, detail)) = rejected(action, label) {
+    if action == "admin-test" {
+        replay_expectation(label, instance, expected, observed)?;
+    } else if let Some((status, kind, detail)) = rejected(action, label) {
         problem(&mut expected["response"], status, kind, detail, instance);
         expected["effects"][0]["after"] = expected["effects"][0]["before"].clone();
         expected["audit"] = if status == 403 {
@@ -106,6 +108,89 @@ pub fn apply(
             }
             response["body"] = json!(canonical);
         }
+    }
+    Ok(())
+}
+
+// #769 replaces the saved-id operation. Preserve the frozen before/after
+// images, notification assertions, wire framing and status-mutant checks.
+fn replay_expectation(
+    label: &str,
+    instance: &str,
+    expected: &mut Value,
+    observed: &mut Value,
+) -> Result<(), BoxError> {
+    assert_eq!(instance, "/admin/rules/replay");
+    expected["request"] = json!({
+        "method":"POST", "path":instance,
+        "body": match label {
+            "invalid" => "{",
+            "missing" => "{}",
+            _ => r#"{"conditions":[],"actions":[]}"#,
+        },
+    });
+    let response = &mut expected["response"];
+    match label {
+        "foreign" | "denied" | "read-console" => {
+            problem(response, 403, "forbidden", "Forbidden", instance);
+            let permission = if label == "foreign" {
+                "org-wide-only surface (domain-scoped principal; domain=<scope-domain>)"
+            } else {
+                "mail.pipeline"
+            };
+            expected["audit"] = json!([audit(
+                "console.denied",
+                "console",
+                Value::Null,
+                Value::Null,
+                json!({"actor":"x@test","missingPermission":permission,"target":instance}),
+                Value::Null,
+                json!(instance)
+            )]);
+        }
+        "invalid" | "missing" => {
+            problem(response, 400, "invalid-json", "invalid JSON", instance);
+            expected["audit"] = json!([]);
+        }
+        "success" | "transport" | "encoded-suffix" => {
+            let mut actual: Value = serde_json::from_str(
+                observed["response"]["body"]
+                    .as_str()
+                    .ok_or("missing transport replay")?,
+            )?;
+            let matches = actual["sampleMatches"]
+                .as_array_mut()
+                .ok_or("missing replay samples")?;
+            let mut ids = std::collections::BTreeSet::new();
+            for row in matches {
+                let id = row["messageId"].as_i64().ok_or("missing sample id")?;
+                assert!(id > 0 && ids.insert(id), "positive, distinct message IDs");
+                row["messageId"] = json!("<message>");
+            }
+            observed["response"]["body"] = json!(format!("{actual}\n"));
+            let header = json!({"fromAddr":"oracle@example.test","messageId":"<message>",
+                "receivedAt":"<timestamp>","subject":"oracle"});
+            let result = json!({
+                "totalScanned":4, "matchCount":4, "hurtCount":0,
+                "hurtBreakdown":{"replied":0,"marked":0,"trusted":0,"rescued":0},
+                "sampleMatches":vec![header;4],"hurtMatches":[]
+            });
+            response["status"] = json!(200);
+            response["body"] = json!(format!("{result}\n"));
+            response["headers"]["content-type"] = json!(["application/json"]);
+            let mut row = audit(
+                "rules.admin_replay",
+                "mail_policy",
+                Value::Null,
+                json!("<actor>"),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            );
+            row["ip"] = json!("127.0.0.1");
+            expected["audit"] = json!([row]);
+        }
+        _ => return Err(format!("missing transport replay expectation for {label}").into()),
     }
     Ok(())
 }

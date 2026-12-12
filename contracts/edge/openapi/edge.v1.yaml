@@ -1153,6 +1153,68 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Admin.SodModeSetRequest'
+  /api/admin/dlp/replay:
+    post:
+      operationId: AdminRulesOperations_replayAdminDlpPolicy
+      description: Global mail.security only. Audit before reading the same bounded 90-day sample. Maximum request size is 64 KiB. Patterns and terms are limited to 1,000 characters each.
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Rules.AdminDlpReplayResult'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Rules
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Rules.AdminDlpReplayInput'
   /api/admin/guest-profile-domains:
     get:
       operationId: AdminGuestsApi_listGuestProfileDomains
@@ -3413,6 +3475,68 @@ paths:
               anyOf:
                 - $ref: '#/components/schemas/Rules.AdminRuleCreateBody'
                 - type: 'null'
+  /api/admin/rules/replay:
+    post:
+      operationId: AdminRulesOperations_replayAdminTransportRule
+      description: Global mail.pipeline only. Audit before reading the 1,000 most recent messages in 90 days under a two-second deadline. Maximum request size is 64 KiB.
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Rules.AdminTransportReplayResult'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Rules
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Rules.AdminTransportReplayInput'
   /api/admin/rules/{id}:
     get:
       operationId: AdminRulesOperations_getAdminRule
@@ -3679,67 +3803,6 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Rules.ForwardingEdit'
-  /api/admin/rules/{id}/test:
-    post:
-      operationId: AdminRulesOperations_testAdminRule
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema:
-            type: integer
-            format: int64
-      responses:
-        '200':
-          description: The request has succeeded.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Rules.AdminRuleTestResult'
-        '400':
-          description: The server could not understand the request due to invalid syntax.
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Common.ProblemDetails'
-        '401':
-          description: Access is unauthorized.
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Common.ProblemDetails'
-        '403':
-          description: Access is forbidden.
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Common.ProblemDetails'
-        '404':
-          description: The server cannot find the requested resource.
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Common.ProblemDetails'
-        '429':
-          description: Client error
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Common.ProblemDetails'
-        '500':
-          description: Server error
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Common.ProblemDetails'
-        '503':
-          description: Service unavailable.
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Common.ProblemDetails'
-      tags:
-        - Rules
   /api/admin/switches:
     get:
       operationId: AdminSwitchesApi_listSwitches
@@ -18329,6 +18392,73 @@ components:
             - type: 'null'
       additionalProperties: {}
       description: User view preferences JSON document (preserves additional sibling preference keys and explicit nulls).
+    Rules.AdminDlpReplayInput:
+      type: object
+      required:
+        - regexPatterns
+        - keywords
+        - minConfidence
+        - blockedFileTypes
+        - maxAttachmentSize
+        - action
+      properties:
+        regexPatterns:
+          type: array
+          items:
+            type: string
+          maxItems: 20
+        keywords:
+          type: array
+          items:
+            type: string
+          maxItems: 100
+        minConfidence:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+        blockedFileTypes:
+          type: array
+          items:
+            type: string
+          maxItems: 100
+        maxAttachmentSize:
+          type: integer
+          format: int64
+          minimum: 0
+        action:
+          $ref: '#/components/schemas/Rules.DlpReplayAction'
+      additionalProperties: false
+      x-setjoin-strict: true
+    Rules.AdminDlpReplayResult:
+      type: object
+      required:
+        - totalScanned
+        - matchCount
+        - hurtCount
+        - hurtBreakdown
+        - reasons
+      properties:
+        totalScanned:
+          type: integer
+          format: int32
+          maximum: 1000
+        matchCount:
+          type: integer
+          format: int32
+        hurtCount:
+          type: integer
+          format: int32
+        hurtBreakdown:
+          $ref: '#/components/schemas/Rules.PolicyHurtBreakdown'
+        reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.DlpReplayReason'
+          maxItems: 4
+      description: Counts grouped by first matching reason. No samples, text or filenames.
+      additionalProperties: false
+      x-setjoin-strict: true
     Rules.AdminRule:
       type: object
       required:
@@ -18429,7 +18559,6 @@ components:
         - receivedAt
         - fromAddr
         - subject
-        - wouldMatch
       properties:
         messageId:
           type: integer
@@ -18440,33 +18569,6 @@ components:
           type: string
         subject:
           type: string
-        wouldMatch:
-          type: boolean
-    Rules.AdminRuleTestResult:
-      type: object
-      required:
-        - ruleId
-        - conditions
-        - actions
-        - matches
-      properties:
-        ruleId:
-          type: integer
-          format: int64
-        conditions:
-          anyOf:
-            - $ref: '#/components/schemas/Rules.RuleConditionProgram'
-            - type: 'null'
-        actions:
-          anyOf:
-            - type: array
-              items:
-                $ref: '#/components/schemas/Rules.RuleAction'
-            - type: 'null'
-        matches:
-          type: array
-          items:
-            $ref: '#/components/schemas/Rules.AdminRuleMatch'
     Rules.AdminRuleUpdateInput:
       type: object
       properties:
@@ -18497,6 +18599,53 @@ components:
         isTransportRule:
           type: boolean
       x-setjoin-non-null-optionals: true
+    Rules.AdminTransportReplayInput:
+      type: object
+      required:
+        - conditions
+        - actions
+      properties:
+        conditions:
+          $ref: '#/components/schemas/Rules.RuleConditionProgram'
+        actions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.RuleAction'
+      description: Unsaved org-wide transport rule, evaluated without executing any actions.
+      additionalProperties: false
+      x-setjoin-strict: true
+    Rules.AdminTransportReplayResult:
+      type: object
+      required:
+        - totalScanned
+        - matchCount
+        - hurtCount
+        - hurtBreakdown
+        - sampleMatches
+        - hurtMatches
+      properties:
+        totalScanned:
+          type: integer
+          format: int32
+          maximum: 1000
+        matchCount:
+          type: integer
+          format: int32
+        hurtCount:
+          type: integer
+          format: int32
+        hurtBreakdown:
+          $ref: '#/components/schemas/Rules.PolicyHurtBreakdown'
+        sampleMatches:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.AdminRuleMatch'
+          maxItems: 25
+        hurtMatches:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.AdminRuleMatch'
+          maxItems: 25
     Rules.ApplyJobStatus:
       type: string
       enum:
@@ -18547,6 +18696,35 @@ components:
           type: integer
           format: int64
       description: Identifier of a newly created rule.
+    Rules.DlpReasonKind:
+      type: string
+      enum:
+        - regex
+        - keywords
+        - attachment_type
+        - attachment_size
+    Rules.DlpReplayAction:
+      type: string
+      enum:
+        - block
+        - quarantine
+        - warn
+        - notify_admin
+    Rules.DlpReplayReason:
+      type: object
+      required:
+        - reasonKind
+        - matchCount
+        - hurtCount
+      properties:
+        reasonKind:
+          $ref: '#/components/schemas/Rules.DlpReasonKind'
+        matchCount:
+          type: integer
+          format: int32
+        hurtCount:
+          type: integer
+          format: int32
     Rules.ForwardingCreate:
       type: object
       required:
@@ -18591,6 +18769,46 @@ components:
           type: string
         category:
           type: string
+    Rules.PolicyHurtBreakdown:
+      type: object
+      required:
+        - replied
+        - marked
+        - trusted
+        - rescued
+      properties:
+        replied:
+          type: integer
+          format: int32
+        marked:
+          type: integer
+          format: int32
+        trusted:
+          type: integer
+          format: int32
+        rescued:
+          type: integer
+          format: int32
+    Rules.PolicyReplayCounts:
+      type: object
+      required:
+        - totalScanned
+        - matchCount
+        - hurtCount
+        - hurtBreakdown
+      properties:
+        totalScanned:
+          type: integer
+          format: int32
+          maximum: 1000
+        matchCount:
+          type: integer
+          format: int32
+        hurtCount:
+          type: integer
+          format: int32
+        hurtBreakdown:
+          $ref: '#/components/schemas/Rules.PolicyHurtBreakdown'
     Rules.ProtectedRuleMatch:
       type: object
       required:

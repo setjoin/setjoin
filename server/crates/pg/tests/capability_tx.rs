@@ -707,6 +707,63 @@ impl ToSql for SyntheticFailingToSql {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn replay_timeout_is_local_and_can_only_shorten_a_read_deadline() {
+    let Some(fx) = setup_fixture("replay_timeout").await else {
+        return;
+    };
+    let pool = AppPool::from_dsn_with(
+        &fx.app_dsn,
+        1,
+        Timeouts {
+            statement: Duration::from_secs(15),
+            ..Timeouts::default()
+        },
+    )
+    .unwrap()
+    .with_audit_keys("enc-key-540".into(), "hmac-key-540".into());
+    let actor = ActorId::new(fx.user_a).unwrap();
+    let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
+        actor,
+        MailboxId::new(fx.mailbox_a).unwrap(),
+        Generation(1),
+    );
+    let admin = mint::admin(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
+    let sql =
+        "SELECT current_setting('statement_timeout'), current_setting('transaction_read_only')";
+    let mut tx = pool.begin_mailbox_read(&mb).await.unwrap();
+    tx.cap_statement_timeout(Duration::from_secs(2))
+        .await
+        .unwrap();
+    tx.cap_statement_timeout(Duration::from_secs(7))
+        .await
+        .unwrap();
+    let rows = tx.query(sql, &[]).await.unwrap();
+    assert_eq!(rows[0].get::<_, String>(0), "2s");
+    assert_eq!(rows[0].get::<_, String>(1), "on");
+    tx.finish().await.unwrap();
+
+    let audit = AuditEvent::new("test.replay_timeout", "mail_policy").unwrap();
+    let rows = pool
+        .run_admin_sensitive_read_with(&admin, &audit, async |tx| {
+            assert_eq!(tx.query(sql, &[]).await?[0].get::<_, String>(0), "15s");
+            tx.cap_statement_timeout(Duration::from_millis(500)).await?;
+            tx.cap_statement_timeout(Duration::from_secs(2)).await?;
+            tx.query(sql, &[]).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(rows[0].get::<_, String>(0), "500ms");
+    assert_eq!(rows[0].get::<_, String>(1), "on");
+    let after = pool
+        .run_mailbox_read_pipelined(&mb, sql, &[])
+        .await
+        .unwrap();
+    assert_eq!(after[0].get::<_, String>(0), "15s");
+    fx.cleanup().await;
+}
+
+#[tokio::test]
 async fn mailbox_read_only_enforces_25006_and_supports_divergent_actor_owner() {
     let Some(fx) = setup_fixture("mailbox_read_only_enforces_25006").await else {
         return;

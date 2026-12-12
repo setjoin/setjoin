@@ -278,6 +278,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/dlp/replay": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Global mail.security only. Audit before reading the same bounded 90-day sample. Maximum request size is 64 KiB. Patterns and terms are limited to 1,000 characters each. */
+        post: operations["AdminRulesOperations_replayAdminDlpPolicy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/guest-profile-domains": {
         parameters: {
             query?: never;
@@ -707,6 +724,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/rules/replay": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Global mail.pipeline only. Audit before reading the 1,000 most recent messages in 90 days under a two-second deadline. Maximum request size is 64 KiB. */
+        post: operations["AdminRulesOperations_replayAdminTransportRule"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/rules/{id}": {
         parameters: {
             query?: never;
@@ -722,22 +756,6 @@ export interface paths {
         head?: never;
         /** Change a forwarding destination or local copy preference */
         patch: operations["AdminForwardingOperations_editForwarding"];
-        trace?: never;
-    };
-    "/api/admin/rules/{id}/test": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["AdminRulesOperations_testAdminRule"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
         trace?: never;
     };
     "/api/admin/switches": {
@@ -5244,6 +5262,27 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        "Rules.AdminDlpReplayInput": {
+            regexPatterns: string[];
+            keywords: string[];
+            /** Format: double */
+            minConfidence: number;
+            blockedFileTypes: string[];
+            /** Format: int64 */
+            maxAttachmentSize: number;
+            action: components["schemas"]["Rules.DlpReplayAction"];
+        };
+        /** @description Counts grouped by first matching reason. No samples, text or filenames. */
+        "Rules.AdminDlpReplayResult": {
+            /** Format: int32 */
+            totalScanned: number;
+            /** Format: int32 */
+            matchCount: number;
+            /** Format: int32 */
+            hurtCount: number;
+            hurtBreakdown: components["schemas"]["Rules.PolicyHurtBreakdown"];
+            reasons: components["schemas"]["Rules.DlpReplayReason"][];
+        };
         "Rules.AdminRule": {
             /** Format: int64 */
             id: number;
@@ -5282,14 +5321,6 @@ export interface components {
             receivedAt: string;
             fromAddr: string;
             subject: string;
-            wouldMatch: boolean;
-        };
-        "Rules.AdminRuleTestResult": {
-            /** Format: int64 */
-            ruleId: number;
-            conditions: components["schemas"]["Rules.RuleConditionProgram"] | null;
-            actions: components["schemas"]["Rules.RuleAction"][] | null;
-            matches: components["schemas"]["Rules.AdminRuleMatch"][];
         };
         "Rules.AdminRuleUpdateInput": {
             name?: string;
@@ -5302,6 +5333,22 @@ export interface components {
             stopProcessing?: boolean;
             mailboxId?: number | null;
             isTransportRule?: boolean;
+        };
+        /** @description Unsaved org-wide transport rule, evaluated without executing any actions. */
+        "Rules.AdminTransportReplayInput": {
+            conditions: components["schemas"]["Rules.RuleConditionProgram"];
+            actions: components["schemas"]["Rules.RuleAction"][];
+        };
+        "Rules.AdminTransportReplayResult": {
+            /** Format: int32 */
+            totalScanned: number;
+            /** Format: int32 */
+            matchCount: number;
+            /** Format: int32 */
+            hurtCount: number;
+            hurtBreakdown: components["schemas"]["Rules.PolicyHurtBreakdown"];
+            sampleMatches: components["schemas"]["Rules.AdminRuleMatch"][];
+            hurtMatches: components["schemas"]["Rules.AdminRuleMatch"][];
         };
         /**
          * @description Execution status of a retroactive rule sweep job.
@@ -5331,6 +5378,17 @@ export interface components {
             /** Format: int64 */
             id: number;
         };
+        /** @enum {string} */
+        "Rules.DlpReasonKind": "regex" | "keywords" | "attachment_type" | "attachment_size";
+        /** @enum {string} */
+        "Rules.DlpReplayAction": "block" | "quarantine" | "warn" | "notify_admin";
+        "Rules.DlpReplayReason": {
+            reasonKind: components["schemas"]["Rules.DlpReasonKind"];
+            /** Format: int32 */
+            matchCount: number;
+            /** Format: int32 */
+            hurtCount: number;
+        };
         "Rules.ForwardingCreate": {
             address: string;
             keepOriginal?: boolean;
@@ -5346,6 +5404,25 @@ export interface components {
             id: number;
             name: string;
             category: string;
+        };
+        "Rules.PolicyHurtBreakdown": {
+            /** Format: int32 */
+            replied: number;
+            /** Format: int32 */
+            marked: number;
+            /** Format: int32 */
+            trusted: number;
+            /** Format: int32 */
+            rescued: number;
+        };
+        "Rules.PolicyReplayCounts": {
+            /** Format: int32 */
+            totalScanned: number;
+            /** Format: int32 */
+            matchCount: number;
+            /** Format: int32 */
+            hurtCount: number;
+            hurtBreakdown: components["schemas"]["Rules.PolicyHurtBreakdown"];
         };
         "Rules.ProtectedRuleMatch": {
             /** Format: int64 */
@@ -6907,6 +6984,93 @@ export interface operations {
             503: {
                 headers: {
                     "X-Operation-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AdminRulesOperations_replayAdminDlpPolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Rules.AdminDlpReplayInput"];
+            };
+        };
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Rules.AdminDlpReplayResult"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {
@@ -9872,6 +10036,93 @@ export interface operations {
             };
         };
     };
+    AdminRulesOperations_replayAdminTransportRule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Rules.AdminTransportReplayInput"];
+            };
+        };
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Rules.AdminTransportReplayResult"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
     AdminRulesOperations_getAdminRule: {
         parameters: {
             query?: never;
@@ -10214,91 +10465,6 @@ export interface operations {
             };
             /** @description Client error */
             413: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
-                };
-            };
-            /** @description Client error */
-            429: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
-                };
-            };
-            /** @description Server error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
-                };
-            };
-            /** @description Service unavailable. */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
-                };
-            };
-        };
-    };
-    AdminRulesOperations_testAdminRule: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: number;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description The request has succeeded. */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Rules.AdminRuleTestResult"];
-                };
-            };
-            /** @description The server could not understand the request due to invalid syntax. */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
-                };
-            };
-            /** @description Access is unauthorized. */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
-                };
-            };
-            /** @description Access is forbidden. */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
-                };
-            };
-            /** @description The server cannot find the requested resource. */
-            404: {
                 headers: {
                     [name: string]: unknown;
                 };

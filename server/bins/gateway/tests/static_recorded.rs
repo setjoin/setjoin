@@ -1072,12 +1072,12 @@ async fn observe_and_compare(
     if case.method == "GET" && expected["observation"]["response"]["status"] == 200 {
         let manifest = match case.route {
             "GET /api/openapi.full.json" => Some((
-                455656,
-                "1c8722f80bc1fc1c913aa60a5e889b90b1e7221ae2631bc1f14ec48ea917cecd",
+                456316,
+                "564d3cb231e71a952b536b27320204acf9aa2ccb3933b9f9f56b40f381f3b376",
             )),
             "GET /api/openapi.full.yaml" => Some((
-                554376,
-                "e9226506559cb3ec60f7b996a2e57799512fe08e310320d97a5d2eb24b950aff",
+                555150,
+                "893dd60976c92b3de3804e6e50850fc6390185aacbbbc18ee8c599c66203300f",
             )),
             "GET /api/openapi.json" => Some((
                 151492,

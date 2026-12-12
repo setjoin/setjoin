@@ -375,6 +375,10 @@ BEGIN
         ('public.search_purge_evict_trg_fn()'),
         -- #299 (V302): webauthn_login_replays retention pruner stays strictly worker-only.
         ('public.rust_identity_webauthn_replays_prune(integer)'),
+        -- #769: historical admin policy replay uses an audited org-wide read.
+        ('public.admin_transport_replay(jsonb,jsonb)'),
+        ('public.admin_dlp_replay(text[],text[],real,text[],bigint,text)'),
+        ('public.dlp_candidate_reason(text[],text[],real,text[],bigint,text,text,text,jsonb)'),
         -- #763: switch readiness and the audited switch writer use the admin transaction credential.
         ('public.admin_switch_readiness()'),
         ('public.admin_switch_update(bigint,text,boolean,text,text,boolean)'),

@@ -546,8 +546,10 @@ mailbox-scoped `size_bytes` update) before `jmap_email_submission_set`. Go
 error-branch reachability is recorded in the
 [JMAP harness](../../tests/conformance/jmap/README.md).
 
-F09 Rules (#329, #833) mounts 22 EdgeContract operations through the native
-route catalog. The gateway applies write-body limits and RFC 9457 responses.
+F09 Rules (#329, #833, #769) mounts 23 EdgeContract operations through the native
+route catalog. The gateway applies body limits and RFC 9457 responses.
+Unsaved transport and DLP replay require global `mail.pipeline` and
+`mail.security` respectively, audited reads and a two-second deadline.
 The sync hub delivers Rule wakeups to primary mailbox owners.
 [Family contract](../../crates/domains/rules/DOX.md).
 

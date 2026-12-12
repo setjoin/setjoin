@@ -345,7 +345,7 @@ BEGIN
     thread_id, raw_ref, sent_at,
     is_read, imap_uid,
     priority, sensitivity, read_receipt_requested, delivery_receipt_requested,
-    scheduled_at,
+    scheduled_at, submission_handed_off,
     crypto_type,
     held, received_at
   )
@@ -367,7 +367,7 @@ BEGIN
     TRUE,   -- sent messages are pre-read
     next_imap_uid_for_tag(v_sent_folder),
     0, NULL, FALSE, FALSE,
-    p_send_at,
+    p_send_at, FALSE,
     -- SP1: mark the encrypted-at-rest Sent copy so decrypt-on-read fires for the
     -- sender's own copy (encrypt-to-self). Same flag that nulled the body above.
     CASE WHEN p_is_encrypted THEN 'smime-encrypted' ELSE NULL END,
@@ -522,9 +522,15 @@ BEGIN
           (p_message_id, p_from_addr, v_external_rcpts, p_raw_ref, 'deferred', p_send_at, p_mailbox_id, v_message_id);
       END IF;
     END IF;
-    IF v_parent_id IS NOT NULL AND cardinality(v_rcpts) > 0 AND
+    -- The Sent copy is provisional until every recipient is handed off.
+    -- A local-only send has no undoable queue row, even with a future date.
+    IF cardinality(v_rcpts) > 0 AND
        (p_send_at IS NULL OR p_send_at <= now() OR cardinality(v_external_rcpts) = 0) THEN
-      PERFORM public.rule_rescue(p_mailbox_id, v_parent_id, v_parent_at, 'reply', p_user_id);
+      UPDATE public.messages SET submission_handed_off = true
+       WHERE mailbox_id = p_mailbox_id AND id = v_message_id AND received_at = now();
+      IF v_parent_id IS NOT NULL THEN
+        PERFORM public.rule_rescue(p_mailbox_id, v_parent_id, v_parent_at, 'reply', p_user_id);
+      END IF;
     END IF;
   END;
 

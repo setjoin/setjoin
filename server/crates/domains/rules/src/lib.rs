@@ -26,7 +26,9 @@ use setjoin_contracts::{
     ids::{Digest, Generation, OperationId},
 };
 use setjoin_edge_contract::generated::{
-    AdminRuleInput, AdminRuleUpdateInput, RuleInput, RuleUpdateInput,
+    AdminDlpReplayInput, AdminDlpReplayResult, AdminRuleInput, AdminRuleUpdateInput,
+    AdminTransportReplayInput, AdminTransportReplayResult, DlpReplayAction, RuleInput,
+    RuleUpdateInput,
 };
 use setjoin_pg::{CommandOutcome, ReceiptCommand, Rejection, Row, StatementFailure, ToSql};
 use setjoin_sql_catalog::SqlContract;
@@ -562,28 +564,82 @@ async fn admin_write(
         .await
 }
 
-/// Dry-run a rule against up to the 20 most recent messages from the last 7 days
-/// via `rule_dry_run` (#267). Returns `Ok(None)` when the rule does not exist.
-pub async fn admin_test(
-    tx_factory: &TxFactory,
+/// Hard ceiling shared by HTTP admission and the server-side read transaction.
+pub const REPLAY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A durable, content-free access audit must commit before reading any mail.
+/// The PG capability opens the worker transaction READ ONLY with a local deadline.
+async fn replay<T: serde::de::DeserializeOwned>(
+    factory: &TxFactory,
     proof: &AdminPermissionProof,
-    id: i64,
-) -> Result<Option<String>, StatementFailure> {
-    // The capability transaction owns session GUC configuration (statement::admit forbids
-    // direct set_config from domain SQL) and enforces its bounded statement
-    // timeout on the outer read transaction; rule_dry_run also bounds itself
-    // to 20 messages over 7 days and sets local statement_timeout for direct SQL callers.
-    let rows = tx_factory
-        .run_admin_read_contract(proof, &sql::ADMIN_TEST_DRY_RUN, &[&id])
+    ip: &str,
+    action: &'static str,
+    contract: &'static SqlContract,
+    values: &[&(dyn ToSql + Sync)],
+) -> Result<T, StatementFailure> {
+    let audit = setjoin_pg::AuditEvent::new(action, "mail_policy")
+        .map_err(|_| invalid())?
+        .with_ip(ip.to_owned());
+    let rows = factory
+        .run_admin_sensitive_read_with(proof, &audit, async move |tx| {
+            tx.cap_statement_timeout(REPLAY_TIMEOUT).await?;
+            tx.query_contract(contract, values).await
+        })
         .await?;
-    let Some(row) = rows.first() else {
-        return Ok(None);
+    let raw: &str = rows
+        .first()
+        .ok_or_else(invalid)?
+        .try_get(0)
+        .map_err(|_| invalid())?;
+    serde_json::from_str(raw).map_err(|_| invalid())
+}
+
+pub async fn replay_dlp(
+    factory: &TxFactory,
+    proof: &AdminPermissionProof,
+    ip: &str,
+    draft: &AdminDlpReplayInput,
+    confidence: f32,
+) -> Result<AdminDlpReplayResult, StatementFailure> {
+    let action = match draft.action {
+        DlpReplayAction::Block => "block",
+        DlpReplayAction::Quarantine => "quarantine",
+        DlpReplayAction::Warn => "warn",
+        DlpReplayAction::NotifyAdmin => "notify_admin",
     };
-    let raw: Option<String> = row.try_get(0).map_err(|_| invalid())?;
-    raw.map(|text| {
-        let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| invalid())?;
-        let compact = serde_json::to_string(&value).map_err(|_| invalid())?;
-        Ok(done(compact))
-    })
-    .transpose()
+    replay(
+        factory,
+        proof,
+        ip,
+        "dlp.admin_replay",
+        &sql::ADMIN_DLP_REPLAY,
+        &[
+            &draft.regex_patterns,
+            &draft.keywords,
+            &confidence,
+            &draft.blocked_file_types,
+            &draft.max_attachment_size,
+            &action,
+        ],
+    )
+    .await
+}
+
+pub async fn replay_transport(
+    factory: &TxFactory,
+    proof: &AdminPermissionProof,
+    ip: &str,
+    draft: &AdminTransportReplayInput,
+) -> Result<AdminTransportReplayResult, StatementFailure> {
+    let conditions = serde_json::to_string(&draft.conditions).map_err(|_| invalid())?;
+    let actions = serde_json::to_string(&draft.actions).map_err(|_| invalid())?;
+    replay(
+        factory,
+        proof,
+        ip,
+        "rules.admin_replay",
+        &sql::ADMIN_TRANSPORT_REPLAY,
+        &[&conditions, &actions],
+    )
+    .await
 }

@@ -68,6 +68,12 @@ alice/bob/admin (+ terms/risky/device for CA specs and `e2e-w0`..`e2e-w3` for `u
 
 ## The rules that keep the suite deterministic
 
+`admin-policy-replay.spec.ts` exercises transport and DLP drafts under
+`@admin` with the seeded cross-mailbox subjects. It checks the read-only
+preview responses, limited-admin denials and persisted values before and
+after editing. Only the test's captured, disabled transport rule is created
+and removed through the product API.
+
 1. **Await the network ACK for persistence.** Optimistic UI renders before the write commits; `page.reload()` aborts in-flight POSTs and silently loses the mutation. Capture `page.waitForResponse(...Email/set|Task/set|your call...)` BEFORE the triggering click, await it after, then reload. Never `networkidle`, never `waitForTimeout` as synchronization.
 2. **Dedicated users for destructive arranges.** Quota/toggle/pref mutations use a NON-alice account (send-quota uses bob) and restore in `afterEach` — alice is the shared protagonist and parallel specs read her state.
 3. **Tear down through the product API, strictly.** Raw SQL teardown fights product invariants (primary-mailbox trigger, FK webs). Capture created ids from the create ACK response and `request.delete(...)` in `afterEach`, asserting 204 — a broken delete path is a product bug the spec must surface (admin-crud found three).
