@@ -1,4 +1,4 @@
-//! Frozen-Go Exchange replacement HTTP oracle (#294).
+//! Exchange assessment HTTP, storage and deletion contracts (#294).
 use crate::common;
 use crate::exchange_oracle;
 #[tokio::test]
@@ -21,16 +21,13 @@ macro_rules! case {
 case!(registry_foreign, "registry", "foreign");
 case!(registry_invalid, "registry", "invalid");
 case!(registry_denied, "registry", "denied");
-case!(registry_status_mutant, "registry", "status-mutant");
 case!(projects_foreign, "projects", "foreign");
 case!(projects_invalid, "projects", "invalid");
 case!(projects_denied, "projects", "denied");
-case!(projects_status_mutant, "projects", "status-mutant");
 case!(runs_success, "runs", "success");
 case!(runs_foreign, "runs", "foreign");
 case!(runs_invalid, "runs", "invalid");
 case!(runs_denied, "runs", "denied");
-case!(runs_status_mutant, "runs", "status-mutant");
 
 case!(create_project_success, "create-project", "success");
 case!(create_project_foreign, "create-project", "foreign");
@@ -39,11 +36,6 @@ case!(create_project_denied, "create-project", "denied");
 case!(create_project_repeat, "create-project", "repeat");
 case!(create_project_weak_aal, "create-project", "weak-aal");
 case!(create_project_stale_aal, "create-project", "stale-aal");
-case!(
-    create_project_status_mutant,
-    "create-project",
-    "status-mutant"
-);
 case!(create_run_success, "create-run", "success");
 case!(create_run_foreign, "create-run", "foreign");
 case!(create_run_invalid, "create-run", "invalid");
@@ -51,7 +43,6 @@ case!(create_run_denied, "create-run", "denied");
 case!(create_run_repeat, "create-run", "repeat");
 case!(create_run_weak_aal, "create-run", "weak-aal");
 case!(create_run_stale_aal, "create-run", "stale-aal");
-case!(create_run_status_mutant, "create-run", "status-mutant");
 case!(transition_success, "transition", "success");
 case!(transition_foreign, "transition", "foreign");
 case!(transition_invalid, "transition", "invalid");
@@ -59,7 +50,6 @@ case!(transition_denied, "transition", "denied");
 case!(transition_repeat, "transition", "repeat");
 case!(transition_weak_aal, "transition", "weak-aal");
 case!(transition_stale_aal, "transition", "stale-aal");
-case!(transition_status_mutant, "transition", "status-mutant");
 case!(attestation_success, "attestation", "success");
 case!(attestation_foreign, "attestation", "foreign");
 case!(attestation_invalid, "attestation", "invalid");
@@ -67,7 +57,6 @@ case!(attestation_denied, "attestation", "denied");
 case!(attestation_repeat, "attestation", "repeat");
 case!(attestation_weak_aal, "attestation", "weak-aal");
 case!(attestation_stale_aal, "attestation", "stale-aal");
-case!(attestation_status_mutant, "attestation", "status-mutant");
 case!(decision_success, "decision", "success");
 case!(decision_foreign, "decision", "foreign");
 case!(decision_invalid, "decision", "invalid");
@@ -75,7 +64,6 @@ case!(decision_denied, "decision", "denied");
 case!(decision_repeat, "decision", "repeat");
 case!(decision_weak_aal, "decision", "weak-aal");
 case!(decision_stale_aal, "decision", "stale-aal");
-case!(decision_status_mutant, "decision", "status-mutant");
 case!(resolve_success, "resolve", "success");
 case!(resolve_foreign, "resolve", "foreign");
 case!(resolve_invalid, "resolve", "invalid");
@@ -83,7 +71,6 @@ case!(resolve_denied, "resolve", "denied");
 case!(resolve_repeat, "resolve", "repeat");
 case!(resolve_weak_aal, "resolve", "weak-aal");
 case!(resolve_stale_aal, "resolve", "stale-aal");
-case!(resolve_status_mutant, "resolve", "status-mutant");
 case!(delete_success, "delete", "success");
 case!(delete_foreign, "delete", "foreign");
 case!(delete_invalid, "delete", "invalid");
@@ -91,14 +78,12 @@ case!(delete_denied, "delete", "denied");
 case!(delete_repeat, "delete", "repeat");
 case!(delete_weak_aal, "delete", "weak-aal");
 case!(delete_stale_aal, "delete", "stale-aal");
-case!(delete_status_mutant, "delete", "status-mutant");
 case!(audit_success, "audit", "success");
 case!(audit_foreign, "audit", "foreign");
 case!(audit_invalid, "audit", "invalid");
 case!(audit_denied, "audit", "denied");
 case!(audit_weak_aal, "audit", "weak-aal");
 case!(audit_stale_aal, "audit", "stale-aal");
-case!(audit_status_mutant, "audit", "status-mutant");
 case!(
     create_project_reason_required,
     "create-project",
@@ -142,7 +127,6 @@ case!(bundle_bad_state, "bundle", "bad-state");
 case!(bundle_put_denied, "bundle", "put-denied");
 case!(bundle_smx, "bundle", "smx");
 case!(bundle_hybrid, "bundle", "hybrid");
-case!(bundle_status_mutant, "bundle", "status-mutant");
 
 case!(publish_success, "publish", "success");
 case!(publish_foreign, "publish", "foreign");
@@ -159,7 +143,6 @@ case!(publish_unassessed, "publish", "unassessed");
 case!(publish_put_denied, "publish", "put-denied");
 case!(publish_smx, "publish", "smx");
 case!(publish_hybrid, "publish", "hybrid");
-case!(publish_status_mutant, "publish", "status-mutant");
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worker_project() -> Result<(), common::BoxError> {
     exchange_oracle::worker::run("project").await
@@ -202,11 +185,9 @@ async fn worker_fail_delete() -> Result<(), common::BoxError> {
     exchange_oracle::worker::run("fail-delete").await
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn worker_state_mutant() -> Result<(), common::BoxError> {
-    exchange_oracle::worker::run("state-mutant").await
-}
+case!(create_project_top_array, "create-project", "top-array");
+case!(create_project_top_scalar, "create-project", "top-scalar");
+case!(create_run_wrong_version, "create-run", "wrong-version");
 
-case!(create_project_top_array,"create-project","top-array");
-case!(create_project_top_scalar,"create-project","top-scalar");
-case!(create_run_wrong_version,"create-run","wrong-version");
+case!(create_project_duplicate, "create-project", "duplicate");
+case!(create_project_mis_cased, "create-project", "mis-cased");

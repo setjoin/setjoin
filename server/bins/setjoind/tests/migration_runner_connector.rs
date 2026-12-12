@@ -3,7 +3,9 @@
 //! errors and the SSRF policy at dial time.
 use crate::fake_imap;
 use fake_imap::{folder, message, FakeImap};
-use setjoin_admin_adapters::migration_runner::{Batch, Checkpoint, Dialer, ImapConfig, ImapConnector};
+use setjoin_admin_adapters::migration_runner::{
+    Batch, Checkpoint, Dialer, ImapConfig, ImapConnector,
+};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
@@ -16,7 +18,10 @@ fn dialer(target: SocketAddr, answer: &'static str) -> Dialer {
                 let s = tokio::net::TcpStream::connect(target)
                     .await
                     .map_err(|e| e.to_string())?;
-                Ok(Box::new(s) as Box<dyn setjoin_admin_adapters::migration_runner::imap::Io>)
+                Ok(Box::new(s)
+                    as Box<
+                        dyn setjoin_admin_adapters::migration_runner::imap::Io,
+                    >)
             })
         },
     )
@@ -132,7 +137,7 @@ async fn resumes_only_within_the_same_uid_validity() {
         5,
         "a new UIDVALIDITY restarts the folder"
     );
-    // Legacy resume (no validity) also restarts: Go requires the stored generation.
+    // A cursor without UIDVALIDITY also starts a new generation.
     let mut legacy = ImapConnector::new(config(port, "pw"), dialer(server.address, "10.1.2.3"));
     legacy
         .restore(&BTreeMap::from([("INBOX".to_owned(), 3)]), &[])
@@ -210,24 +215,48 @@ async fn dial_policy_refuses_unlisted_and_permanently_blocked_addresses() {
 
 #[tokio::test]
 async fn mixed_public_and_private_dns_answers_are_refused_before_dial() {
-    let server=FakeImap::start("127.0.0.1:0","alice","pw",vec![]).await.unwrap();
-    let local=server.address;
-    let attempts=std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let observed=attempts.clone();
-    let dialer=Dialer::custom(
-        |_|Box::pin(async {Ok(vec!["93.184.216.34".parse().unwrap(),"127.0.0.1".parse().unwrap()])}),
+    let server = FakeImap::start("127.0.0.1:0", "alice", "pw", vec![])
+        .await
+        .unwrap();
+    let local = server.address;
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = attempts.clone();
+    let dialer = Dialer::custom(
+        |_| {
+            Box::pin(async {
+                Ok(vec![
+                    "93.184.216.34".parse().unwrap(),
+                    "127.0.0.1".parse().unwrap(),
+                ])
+            })
+        },
         move |_| {
-            observed.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+            observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async move {
-                let stream=tokio::net::TcpStream::connect(local).await.map_err(|error|error.to_string())?;
-                Ok(Box::new(stream) as Box<dyn setjoin_admin_adapters::migration_runner::imap::Io>)
+                let stream = tokio::net::TcpStream::connect(local)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(Box::new(stream)
+                    as Box<
+                        dyn setjoin_admin_adapters::migration_runner::imap::Io,
+                    >)
             })
         },
     );
-    let connector=ImapConnector::new(ImapConfig {
-        host:"mixed-source.test".into(),port:local.port() as i64,tls_mode:"none".into(),
-        username:"alice".into(),password:"pw".into(),..Default::default()
-    },dialer);
-    assert_eq!(connector.test_connection().await.unwrap_err(),"IMAP destination is not allowed: URL is not allowed (must be http/https to a public host)");
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst),0);
+    let connector = ImapConnector::new(
+        ImapConfig {
+            host: "mixed-source.test".into(),
+            port: local.port() as i64,
+            tls_mode: "none".into(),
+            username: "alice".into(),
+            password: "pw".into(),
+            ..Default::default()
+        },
+        dialer,
+    );
+    assert_eq!(
+        connector.test_connection().await.unwrap_err(),
+        "IMAP destination is not allowed: URL is not allowed (must be http/https to a public host)"
+    );
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
 }

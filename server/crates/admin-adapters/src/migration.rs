@@ -9,6 +9,7 @@ use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, PrincipalError, TxFactory, UserPrincipal};
 use setjoin_authz::token::KeySource;
+use setjoin_http_wire::input::Object;
 use setjoin_mailboxes::migration as db;
 use setjoin_mailboxes::private_policy;
 use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
@@ -196,7 +197,7 @@ struct StartTarget {
 struct StartBody {
     source_type: String,
     auth_mode: String,
-    targets: Vec<StartTarget>,
+    targets: Vec<Object<StartTarget>>,
     imap_host: String,
     imap_port: i64,
     imap_ssl: Option<bool>,
@@ -674,7 +675,7 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                     let Some(runner) = &runner else {
                         return c.problem(503, "service unavailable", "");
                     };
-                    let Ok(body) = buffered::<TestBody>(&mut r).await else {
+                    let Ok(body) = json_body::<TestBody>(&mut r).await else {
                         return problem(400, "invalid JSON body");
                     };
                     match body.source_type.as_str() {
@@ -778,7 +779,7 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                     let Some(runner) = &runner else {
                         return c.problem(503, "service unavailable", "");
                     };
-                    let Ok(body) = buffered::<StartBody>(&mut r).await else {
+                    let Ok(body) = json_body::<StartBody>(&mut r).await else {
                         return problem(400, "invalid JSON body");
                     };
                     start(&factory, &proof, runner, body, operation, &problem, &c, &id).await
@@ -997,7 +998,7 @@ async fn start(
     if body
         .targets
         .iter()
-        .any(|t| t.source_email.is_empty() || t.target_email.is_empty())
+        .any(|Object(t)| t.source_email.is_empty() || t.target_email.is_empty())
     {
         return problem(400, "every target needs source_email and target_email");
     }
@@ -1013,7 +1014,7 @@ async fn start(
     };
     let mut ids: Vec<i64> = vec![];
     let mut first_error = String::new();
-    for (index, target) in body.targets.iter().enumerate() {
+    for (index, Object(target)) in body.targets.iter().enumerate() {
         let mut config = serde_json::json!({
             "use_global_auth": use_global,
             "source_type": body.source_type,
@@ -1115,26 +1116,6 @@ async fn start(
     );
     *response.status_mut() = hyper::StatusCode::CREATED;
     response
-}
-
-/// Validate one bounded JSON document, retaining the bytes for the downstream request.
-async fn buffered<T: serde::de::DeserializeOwned>(r: &mut Request<Body>) -> Result<T, ()> {
-    use http_body_util::BodyExt;
-    let mut bytes = Vec::new();
-    while let Some(frame) = r.body_mut().frame().await {
-        let frame = frame.map_err(|_| ())?;
-        if let Ok(data) = frame.into_data() {
-            if data.len() > (1usize << 20).saturating_sub(bytes.len()) {
-                return Err(());
-            }
-            bytes.extend_from_slice(&data);
-        }
-    }
-    let parsed = setjoin_http_wire::input::parse_json(&bytes).map_err(|_| ());
-    *r.body_mut() = http_body_util::Full::new(bytes::Bytes::from(bytes))
-        .map_err(|never| -> crate::BoxError { match never {} })
-        .boxed();
-    parsed
 }
 
 #[allow(clippy::too_many_arguments)]

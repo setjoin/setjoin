@@ -1,33 +1,14 @@
-//! Additional #446 fixtures. A real CA and an isolated DNS server keep Go offline.
+//! The real connectors use a TLS peer pinned to an ephemeral loopback socket.
 use super::*;
-use hickory_resolver::proto::{
-    op::Message,
-    rr::{rdata::A, RData, Record, RecordType},
-};
-use std::{net::Ipv4Addr, path::PathBuf};
 #[path = "../common/fake_microsoft.rs"]
 pub mod fake;
-const DNS: &str = "127.0.0.86:53";
+
 pub struct Providers {
     pub peer: fake::Peer,
-    dns: Option<tokio::task::JoinHandle<()>>,
-    pub files: PathBuf,
 }
-impl Drop for Providers {
-    fn drop(&mut self) {
-        if let Some(dns) = &self.dns {
-            dns.abort();
-        }
-        let _ = std::fs::remove_dir_all(&self.files);
-    }
-}
+
 impl Providers {
-    pub async fn start(recording: bool, label: &str) -> Result<Self, BoxError> {
-        let bind = if recording {
-            format!("{}:443", plan::PUBLIC)
-        } else {
-            "127.0.0.1:0".into()
-        };
+    pub async fn start(label: &str) -> Result<Self, BoxError> {
         let scenario = if label.ends_with("negotiate") {
             "negotiate"
         } else if label.ends_with("contacts-only") {
@@ -43,62 +24,8 @@ impl Providers {
         } else {
             "success"
         };
-        let peer = fake::Peer::start(&bind, scenario).await?;
-        let dns = if recording {
-            let socket = tokio::net::UdpSocket::bind(DNS).await?;
-            let ip: Ipv4Addr = plan::PUBLIC.parse()?;
-            Some(tokio::spawn(async move {
-                let mut buf = [0; 65535];
-                while let Ok((n, addr)) = socket.recv_from(&mut buf).await {
-                    let Ok(request) = Message::from_vec(&buf[..n]) else {
-                        continue;
-                    };
-                    let mut reply =
-                        Message::response(request.metadata.id, request.metadata.op_code);
-                    reply.metadata.authoritative = true;
-                    reply.metadata.recursion_available = true;
-                    reply.metadata.recursion_desired = request.metadata.recursion_desired;
-                    reply.edns = request.edns.clone();
-                    for q in request.queries {
-                        if q.query_type() == RecordType::A {
-                            reply.answers.push(Record::from_rdata(
-                                q.name().clone(),
-                                0,
-                                RData::A(A(
-                                    if q.name().to_string().trim_end_matches('.') == plan::HOST {
-                                        Ipv4Addr::new(172, 17, 0, 1)
-                                    } else {
-                                        ip
-                                    },
-                                )),
-                            ));
-                        }
-                        reply.queries.push(q);
-                    }
-                    if let Ok(bytes) = reply.to_vec() {
-                        let _ = socket.send_to(&bytes, addr).await;
-                    }
-                }
-            }))
-        } else {
-            None
-        };
-        let files = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../test-results")
-            .join(format!("gofree-mbox7-providers-{}", std::process::id()));
-        std::fs::create_dir_all(files.parent().unwrap())?;
-        std::fs::create_dir(&files)?;
-        let files = files.canonicalize()?;
-        std::fs::write(files.join("ca.pem"), &peer.ca)?;
-        std::fs::write(
-            files.join("resolv.conf"),
-            "nameserver 127.0.0.86\noptions timeout:1 attempts:1 ndots:1\n",
-        )?;
-        Ok(Self {
-            peer,
-            dns,
-            files,
-        })
+        let peer = fake::Peer::start("127.0.0.1:0", scenario).await?;
+        Ok(Self { peer })
     }
     pub async fn seed(
         &mut self,
@@ -149,38 +76,6 @@ impl Providers {
         }
         Ok(())
     }
-    pub async fn restore(&self, _c: &tokio_postgres::Client) -> Result<(), BoxError> {
-        Ok(())
-    }
-    pub async fn go(
-        &self,
-        db: &Db,
-        s3: std::net::SocketAddr,
-    ) -> Result<Option<common::go_oracle::GoOracle>, BoxError> {
-        std::env::set_var("GOFREE_ORACLE_RESOLV_CONF", self.files.join("resolv.conf"));
-        let relative = self
-            .files
-            .strip_prefix(
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../..")
-                    .canonicalize()?,
-            )
-            .unwrap_or(&self.files);
-        // /src is mounted read-only in the oracle container.
-        let ca = format!("/src/{}", relative.display());
-        let result = common::go_oracle::start_named_with_env(
-            db,
-            s3,
-            "gofree-mbox7-providers",
-            &[
-                ("SSL_CERT_FILE", format!("{ca}/ca.pem")),
-                ("GODEBUG", "netdns=go".into()),
-            ],
-        )
-        .await;
-        std::env::remove_var("GOFREE_ORACLE_RESOLV_CONF");
-        result
-    }
     pub async fn upload_job(
         &self,
         c: &tokio_postgres::Client,
@@ -208,7 +103,7 @@ impl Providers {
             &[&phase, &strategy, &fx.pending],
         )
         .await?;
-        if label.ends_with("overwrite") || label.ends_with("rename") {
+        if label.ends_with("overwrite") || label.ends_with("rename") || label.ends_with("-skip") {
             if phase == "ics" {
                 c.execute("INSERT INTO calendar_events(calendar_id,uid,title,start_at,end_at) SELECT id,'m7-event','Existing event','2026-11-07 10:00Z','2026-11-07 11:00Z' FROM calendars WHERE mailbox_id=$1 AND is_default",&[&fx.b.mailbox]).await?;
             } else {
@@ -254,92 +149,146 @@ impl Providers {
         Ok(())
     }
 }
-pub async fn snapshot(c: &tokio_postgres::Client, fx: &Fx) -> Result<Value, BoxError> {
-    let boxes = format!("({},{})", fx.a.mailbox, fx.b.mailbox);
-    let users = format!("({},{})", fx.a.user, fx.b.user);
-    let mut config = json!(null);
-    if let Some(row) = c
-        .query_opt(
-            "SELECT value::text,encrypted FROM system_config WHERE key='m365.app'",
-            &[],
-        )
-        .await?
-    {
-        config = match setjoin_mailboxes::migration::unseal(&row.get::<_, String>(0), &plan::root())
-        {
-            setjoin_mailboxes::migration::Unsealed::Plain(v) => v,
-            _ => json!("<sealed>"),
-        };
+
+// Compare the resource and query parameters, operation, anchor and credentials.
+// The negotiate exchange has randomized payloads. Its three message types must
+// share a connection.
+fn observed(peer: &fake::Peer, negotiate: bool) -> Result<Value, BoxError> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let seen = std::mem::take(&mut *peer.seen.lock().map_err(|_| "provider log poisoned")?);
+    let mut requests = vec![];
+    for v in &seen {
+        if negotiate && v["connection"] != seen[0]["connection"] {
+            return Err("negotiation changed connection".into());
+        }
+        let uri = v["path"].as_str().ok_or("missing provider path")?;
+        let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+        let mut query: Vec<_> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        query.sort();
+        let mut auth = v["authorization"].clone();
+        if let Some(token) = auth.as_str().and_then(|s| s.strip_prefix("Negotiate ")) {
+            let bytes = STANDARD.decode(token)?;
+            let kind = bytes
+                .get(8..12)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_le_bytes);
+            auth = json!(match kind {
+                Some(1) => "Negotiate (init)",
+                Some(3) => "Negotiate (authenticate)",
+                _ => return Err("unexpected negotiate message".into()),
+            });
+        }
+        requests.push(json!({"path":path,"query":query,"operation":v["operation"],"authorization":auth,"prefer":v["prefer"],"anchor":v["anchor"]}));
     }
-    let mut out = json!({
-        "events":rows(c,&format!("SELECT ((to_jsonb(e)-'id'-'created_at'-'updated_at'-'jmap_state'-'etag'-'calendar_id')||jsonb_build_object('mailbox',c.mailbox_id))::text FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id WHERE c.mailbox_id IN {boxes} ORDER BY uid")).await?,
-        "contacts":rows(c,&format!("SELECT ((to_jsonb(c)-'id'-'created_at'-'updated_at'-'jmap_state'-'etag'-'addressbook_id')||jsonb_build_object('mailbox',a.mailbox_id))::text FROM contacts c JOIN addressbooks a ON a.id=c.addressbook_id WHERE a.mailbox_id IN {boxes} ORDER BY vcard_uid")).await?,
-        "instances":rows(c,&format!("SELECT jsonb_build_object('job_id',job_id,'type',source_type,'key',source_mailbox_key,'digest',selector_digest,'generation',generation)::text FROM migration_source_instances WHERE job_id IN(SELECT id FROM migration_jobs WHERE user_id IN {users}) ORDER BY job_id")).await?,
-        "source_objects":rows(c,&format!("SELECT (to_jsonb(o)-'source_instance_id'-'applied_operation_id'-'applied_at'-'target_id')::text FROM migration_source_objects o JOIN migration_source_instances i ON i.id=o.source_instance_id WHERE i.job_id IN(SELECT id FROM migration_jobs WHERE user_id IN {users}) ORDER BY object_type,source_object_id")).await?,
-        "operations":rows(c,&format!("SELECT (to_jsonb(o)-'operation_id'-'source_instance_id'-'target_id'-'created_at'-'completed_at')::text FROM migration_object_operations o WHERE job_id IN(SELECT id FROM migration_jobs WHERE user_id IN {users}) ORDER BY job_id,object_type,source_object_id,source_version")).await?,
-        "checkpoints":rows(c,&format!("SELECT (to_jsonb(c)-'committed_at')::text FROM migration_checkpoints c WHERE job_id IN(SELECT id FROM migration_jobs WHERE user_id IN {users}) ORDER BY job_id,scope_key,cursor_kind")).await?,
-        "states":rows(c,&format!("SELECT jsonb_build_object('mailbox',id,'calendar',(SELECT jsonb_agg(c.jmap_state ORDER BY c.id) FROM calendars c WHERE c.mailbox_id=mailboxes.id),'contact',(SELECT jsonb_agg(a.jmap_state ORDER BY a.id) FROM addressbooks a WHERE a.mailbox_id=mailboxes.id),'email',jmap_email_state,'thread',jmap_thread_state)::text FROM mailboxes WHERE id IN {boxes} ORDER BY id")).await?,
-        "consents":rows(c,&format!("SELECT jsonb_build_object('actor',actor_user_id,'cloud',cloud,'spent',consumed_at IS NOT NULL,'expired',expires_at<now())::text FROM m365_consent_states WHERE actor_user_id IN {users} ORDER BY actor_user_id")).await?,
-        "m365_config":config
-    });
-    let relations=rows(c,&format!("SELECT jsonb_build_object('source',o.source_object_id,'uid',c.vcard_uid,'mailbox',a.mailbox_id)::text FROM migration_source_objects o JOIN migration_source_instances i ON i.id=o.source_instance_id LEFT JOIN contacts c ON o.target_kind='contact' AND c.id=o.target_id LEFT JOIN addressbooks a ON a.id=c.addressbook_id WHERE o.object_type='contact' AND i.job_id IN(SELECT id FROM migration_jobs WHERE user_id IN {users}) ORDER BY o.source_object_id")).await?;
-    if !relations.is_empty() {
-        out["contact_targets"] = json!(relations);
-    }
-    Ok(out)
+    Ok(Value::Array(requests))
 }
 
-pub async fn ids(
-    c: &tokio_postgres::Client,
-    fx: &Fx,
-) -> Result<Vec<(&'static str, i64, String)>, BoxError> {
-    let boxes = vec![fx.a.mailbox, fx.b.mailbox];
-    let mut ids = vec![];
-    for (query,key,prefix)in[("SELECT e.id FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id WHERE c.mailbox_id=ANY($1) ORDER BY uid","event_id","event"),("SELECT c.id FROM contacts c JOIN addressbooks a ON a.id=c.addressbook_id WHERE a.mailbox_id=ANY($1) ORDER BY vcard_uid","contact_id","contact"),("SELECT id FROM calendars WHERE mailbox_id=ANY($1) ORDER BY mailbox_id,id","calendar_id","calendar")]{
-        for (n,row)in c.query(query,&[&boxes]).await?.iter().enumerate(){ids.push((key,row.get(0),format!("<{prefix}-{n}>")));}
-    }
-    for (n,row)in c.query("SELECT id FROM messages WHERE mailbox_id=ANY($1) AND raw_ref NOT LIKE 'raw-%' ORDER BY subject,raw_ref,id",&[&boxes]).await?.iter().enumerate(){let id:i64=row.get(0);for key in ["message_id","message"]{ids.push((key,id,format!("<message-new-{n}>")));}}
-    for row in c
-        .query(
-            "SELECT id,mailbox_id,name FROM tags WHERE mailbox_id=ANY($1) ORDER BY mailbox_id,name",
-            &[&boxes],
-        )
-        .await?
-    {
-        let id: i64 = row.get(0);
-        let mailbox: i64 = row.get(1);
-        let name: String = row.get(2);
-        ids.push((
-            "tag_id",
-            id,
-            format!(
-                "<tag-{}-{name}>",
-                if mailbox == fx.a.mailbox { "a" } else { "b" }
-            ),
-        ));
-    }
-    for (key, id, name) in [
-        ("actor", fx.a.user, "<user-a>"),
-        ("actor", fx.b.user, "<user-b>"),
-    ] {
-        ids.push((key, id, name.into()));
-    }
-    Ok(ids)
+fn soap(operation: &str, auth: &str, anchor: &str) -> Value {
+    json!({"path":"/EWS","query":[],"operation":operation,"authorization":auth,"prefer":"","anchor":anchor})
 }
-pub fn requests(peer: &fake::Peer) -> Value {
-    // SOAP formatting and SDK transport headers are not the provider contract.
-    // Compare the selected resource, authentication identity and immutable-ID preference.
-    let requests:Vec<Value>=peer.seen.lock().unwrap().iter().map(|v|{
-        let uri=v["path"].as_str().unwrap();let (path,query)=uri.split_once('?').unwrap_or((uri,""));
-        let mut query:Vec<_>=url::form_urlencoded::parse(query.as_bytes()).map(|(k,v)|(k.into_owned(),v.into_owned())).collect();query.sort();
-        let mut authorization=v["authorization"].clone();
-        if let Some((scheme,token))=v["authorization"].as_str().and_then(|s|s.split_once(' ')).filter(|(s,_)|matches!(*s,"NTLM"|"Negotiate")){
-            use base64::{engine::general_purpose::STANDARD,Engine};
-            let bytes=STANDARD.decode(token).unwrap();
-            let kind=bytes.get(8..12).and_then(|b|b.try_into().ok()).map(u32::from_le_bytes);
-            authorization=json!({"scheme":scheme,"type":match kind{Some(1)=>"negotiate",Some(3)=>"authenticate",_=>"invalid"}});
+
+fn graph(path: &str, query: &[(&str, &str)], immutable: bool) -> Value {
+    json!({"path":format!("/v1.0/users{path}"),"query":query,"operation":"","authorization":"Bearer fixture-token","prefer":if immutable{r#"IdType="ImmutableId""#}else{""},"anchor":""})
+}
+
+fn microsoft(tenant: &str, label: &str, worker: bool) -> Vec<Value> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let token = |auth: &str| json!({"path":format!("/{tenant}/oauth2/v2.0/token"),"query":[],"operation":"","authorization":auth,"prefer":"","anchor":""});
+    let mut calls = vec![token(&format!(
+        "Basic {}",
+        STANDARD.encode("client:secret")
+    ))];
+    if label == "m365-http-error" {
+        calls.push(token(""));
+    } else if !worker {
+        calls.push(graph("", &[("$top", "1")], false));
+    } else {
+        calls.push(graph(
+            "/source%40example.test",
+            &[("$select", "id,mail,userPrincipalName")],
+            false,
+        ));
+        let delta = |path: &str, select: &str| {
+            graph(
+                &format!("/source-user/{path}"),
+                &[("$select", select), ("$top", "100")],
+                true,
+            )
+        };
+        let contacts = if label == "m365-china" {
+            "contacts"
+        } else {
+            calls.push(graph(
+                "/source-user/contactFolders",
+                &[("$select", "id"), ("$top", "100")],
+                false,
+            ));
+            "contactFolders/book/contacts/delta"
+        };
+        calls.push(delta(contacts,"id,changeKey,displayName,givenName,surname,companyName,jobTitle,businessPhones,mobilePhone,homePhones,emailAddresses"));
+        calls.push(delta("events", "id,changeKey,subject,iCalUId"));
+        for name in ["deleteditems", "drafts", "inbox", "junkemail", "sentitems"] {
+            calls.push(delta(
+                &format!("mailFolders/{name}/messages/delta"),
+                "id,changeKey,parentFolderId",
+            ));
+            if name == "inbox" {
+                calls.push(graph("/source-user/messages/mail-1/$value", &[], true));
+            }
         }
-        json!({"path":path,"query":query,"operation":v["operation"],"authorization":authorization,"prefer":v["prefer"],"anchor":v["anchor"]})
-    }).collect();
-    json!(requests)
+    }
+    calls
+}
+
+impl Providers {
+    pub fn verify(
+        &self,
+        action: &str,
+        label: &str,
+        outcome: reply::Outcome,
+    ) -> Result<(), BoxError> {
+        use reply::Outcome::*;
+        let mut expected = vec![];
+        match (action, label, outcome) {
+            ("callback", _, Callback(302, _)) | ("callback", "verify-failure", _) => {
+                expected = microsoft("candidate", label, false)
+            }
+            ("test-connection", "m365-success" | "m365-repeat" | "m365-http-error", _) => {
+                expected = microsoft("tenant", label, false)
+            }
+            (
+                "test-connection",
+                "ews-success" | "ews-repeat" | "ews-http-error" | "ews-negotiate",
+                _,
+            ) => {
+                expected.push(soap("GetFolder", "", ""));
+                if label == "ews-negotiate" {
+                    expected.push(soap("GetFolder", "Negotiate (init)", ""));
+                    expected.push(soap("GetFolder", "Negotiate (authenticate)", ""));
+                }
+            }
+            ("start", source, Scheduled) if source.starts_with("m365-") => {
+                expected = microsoft("tenant", label, true)
+            }
+            ("start", source, Scheduled | CalendarConflict) if source.starts_with("ews-") => {
+                let request = |op| soap(op, "", "source@example.test");
+                expected.extend(std::iter::repeat_n(request("GetFolder"), 7));
+                for _ in 0..if label == "ews-contacts-only" || outcome == CalendarConflict {
+                    2
+                } else {
+                    3
+                } {
+                    expected.push(request("SyncFolderItems"));
+                    expected.push(request("GetItem"));
+                }
+            }
+            _ => {}
+        }
+        check::same(
+            "provider requests",
+            &Value::Array(expected),
+            &observed(&self.peer, label == "ews-negotiate")?,
+        )?;
+        Ok(())
+    }
 }
