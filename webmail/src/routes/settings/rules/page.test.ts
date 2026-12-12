@@ -124,23 +124,57 @@ describe('/settings/rules', () => {
 		expect(api.updateRule).not.toHaveBeenCalled();
 	});
 
+	it.each([{ enabled: false, runOn: 'server' }, { enabled: true, runOn: 'client' }])(
+		'does not offer a sweep when the worker skips a mixed rule ($runOn, enabled $enabled)',
+		async (flags) => {
+			api.listRules.mockResolvedValue([{ ...sampleRule, ...flags, actions: [
+				{ type: 'add_header', params: { value: 'X-Filed: yes' } }, { type: 'archive' }
+			] }]);
+			render(RulesPage);
+			await screen.findByText(sampleRule.name);
+			expect(screen.queryByRole('button', { name: 'Apply to existing mail' })).not.toBeInTheDocument();
+			expect(api.replayRule).not.toHaveBeenCalled();
+		}
+	);
+
 	it('keeps Undo available while an unsaved draft is open and retries after closing it', async () => {
 		api.listRules.mockResolvedValueOnce([sampleRule]).mockResolvedValueOnce([]);
 		render(RulesPage);
 		render(Toast);
-		await fireEvent.click(await screen.findByRole('button', { name: 'Delete rule' }));
-		const undo = await screen.findByRole('button', { name: 'Undo' });
+		const remove = await screen.findByRole('button', { name: 'Delete rule' });
+		vi.useFakeTimers();
+		await fireEvent.click(remove);
+		await vi.advanceTimersByTimeAsync(1);
+		const undo = screen.getByRole('button', { name: 'Undo' });
 		await fireEvent.click(screen.getByRole('button', { name: 'New rule' }));
 		const name = screen.getByRole('textbox', { name: 'Name' });
 		await fireEvent.input(name, { target: { value: 'Draft in progress' } });
 		await fireEvent.click(undo);
-		expect(await screen.findByRole('alert')).toHaveTextContent('Finish the current change, then try Undo again.');
+		await vi.advanceTimersByTimeAsync(1);
+		expect(screen.getByRole('alert')).toHaveTextContent('Finish the current change, then try Undo again.');
+		await vi.advanceTimersByTimeAsync(60_000);
 		expect(name).toHaveValue('Draft in progress');
 		expect(api.createRule).not.toHaveBeenCalled();
 		await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
-		expect(await screen.findByText('Rule restored')).toBeVisible();
+		await vi.advanceTimersByTimeAsync(1);
+		expect(screen.getByText('Rule restored')).toBeVisible();
+		expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument();
 		expect(api.createRule).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: sampleRule.name }));
+	});
+
+	it('invalidates a blocked Undo when leaving the rule editor', async () => {
+		const page = render(RulesPage);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Delete rule' }));
+		await waitFor(() => expect(toasts.find(item => item.actionLabel === 'Undo')).toBeDefined());
+		await fireEvent.click(screen.getByRole('button', { name: 'New rule' }));
+		await toasts.find(item => item.actionLabel === 'Undo')!.onAction!();
+		const blocked = toasts.find(item => item.actionLabel === 'Undo');
+		expect(blocked?.durationMs).toBe(0);
+		page.unmount();
+		expect(toasts.some(item => item.actionLabel === 'Undo')).toBe(false);
+		await blocked!.onAction!();
+		expect(api.createRule).not.toHaveBeenCalled();
 	});
 
 	it('shows and restores a nested rule without flattening it into editor rows', async () => {
