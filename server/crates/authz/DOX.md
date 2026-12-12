@@ -188,7 +188,7 @@ Verification: `tests/legacy_jwt.rs` replays SM2, Drive-native (`mailserver-drive
 synthetic fixture keys, never production material.
 
 `clientip` (#331) is the gateway's trusted-proxy resolver moved verbatim into
-this foundation. `bins/gateway::forwarded` re-exports it, preserving its API and
+this foundation. `crates/http-adapters::forwarded` re-exports it, preserving its API and
 rightmost-hop semantics/tests. setjoin-auth uses the same parser, with Go's
 TRUSTED_PROXY_IP exact socket-peer trust for auth-event/sign-in IPs; request
 headers cannot supply a peer. Its cookie forwarding trust remains Go's separate
@@ -294,7 +294,7 @@ acceptance).
 
 ## Runtime gates (#405)
 
-The gateway installs the central [runtime chain](../../bins/gateway/runtime-access.DOX.md)
+The gateway installs the central [runtime chain](../../bins/setjoind/runtime-access.DOX.md)
 before concrete authenticated adapters. `gates` no longer defers these toggle shapes.
 `runtime::Proof` seals configured-key member access claims; malformed nested device/risk/cnf
 claims fail verification. Terminal guest admission is the #406 hook alongside runtime gates; unported protocol

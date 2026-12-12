@@ -4,7 +4,7 @@
 and the AI-assist route; it depends only on foundation crates (`setjoin-pg`) and
 no other family. HTTP framing, the Go listener-chain headers (security headers,
 the `Cache-Control` policy table, `X-Request-Id`) and routing are the gateway
-adapters `bins/gateway/src/surface.rs` (F22), `assist.rs` (F20) and `translate.rs`
+adapters `crates/http-adapters/src/surface.rs` (F22), `assist.rs` (F20) and `translate.rs`
 (Chat's translate route, deferred here by #268). Frozen Go is the oracle (ARCH-029).
 
 ## Routes (26 ON by default, kill switch returns each to Go)
@@ -21,7 +21,7 @@ under `/api` (not pinned prefixes); `inventory.rs` therefore dispatches them as
 
 The structural F22 entries `* /` (SPA fallback) and `* /api/` (API mount)
 transfer with #416 in the gateway catch-all adapter; see the [gateway
-contract](../../../bins/gateway/DOX.md#catch-all-mux-and-spa-416).
+contract](../../../bins/setjoind/DOX.md#catch-all-mux-and-spa-416).
 
 ## Answered in Rust, forwarded to Go
 
@@ -98,7 +98,7 @@ inventory entry set OFF returns every route (`static_native`
 
 ## Oracle
 
-`bins/gateway/tests/static_recorded.rs` replays frozen-Go recordings
+`bins/setjoind/tests/static_recorded.rs` replays frozen-Go recordings
 ([ledger](../../../tests/conformance/static1/README.md)) plus route/status mutants and
 the two family mutants (`autoconfig_oracle_rejects_missing_domain_filter`,
 `assist_oracle_rejects_missing_authentication`). Cases the adapters hand to Go

@@ -14,7 +14,7 @@
 //! - Open DCR remains impossible (`403`), redirect URI validation rejects unsafe URIs (`400`),
 //!   and CSV export escapes spreadsheet formulas.
 
-use crate::common;
+use crate::host_fixture as common;
 
 use std::process::Command;
 use std::time::Duration;

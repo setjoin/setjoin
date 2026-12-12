@@ -7,7 +7,7 @@ mismatches, ServeMux redirects, bare mutation aliases and the webmail static
 responder. Frozen Go is the expected result, including middleware headers and
 raw problem bytes. Goldens are created exclusively, never overwritten.
 
-`bins/gateway/tests/catchall_recorded.rs` owns recording and replay. Recording
+`bins/setjoind/tests/catchall_recorded.rs` owns recording and replay. Recording
 uses `GOFREE_RECORD_GO_BINARY`, `GOFREE_GO_SOURCE` and
 `GOFREE_RESOURCE_PREFIX=gofree-catchall` with an existing resource ledger in
 `GOFREE_RESOURCE_LEDGER`. The assigned disposable schema and standard test DSNs

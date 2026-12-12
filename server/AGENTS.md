@@ -2,13 +2,14 @@
 
 ## Purpose
 
-Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go server deleted in `#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md), closing the migration phase of [ARCH-028](../docs/adr/ARCH-028-rust-replaces-go-reducers-stay.md)). PL/pgSQL reducers (`sql/reducers/`, `sql/auth/reducers/`) remain business authority; each request has one writer. The primary server binary was renamed from `setjoin-gateway` to `setjoin-server` in `#142` (Cargo package name `setjoin-gateway` and systemd unit name `setjoin-gateway.service` remain unchanged until Wave 1 `#544`). JMAP ignores its retired pilot flags; see the [family contract](crates/domains/jmap/DOX.md).
+Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go server deleted in `#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md), closing the migration phase of [ARCH-028](../docs/adr/ARCH-028-rust-replaces-go-reducers-stay.md)). PL/pgSQL reducers (`sql/reducers/`, `sql/auth/reducers/`) remain business authority; each request has one writer. The [setjoind host](bins/setjoind/DOX.md) composes the HTTP, auth, protocol and worker subsystems. JMAP ignores its retired pilot flags; see the [family contract](crates/domains/jmap/DOX.md).
 [DOX.md](DOX.md) is the detailed provenance, startup/protocol contract, and qualification reference for the workspace (deployment/installer contracts live in [`deploy/AGENTS.md`](../deploy/AGENTS.md)).
 
 ## Layout and ownership
 
 - `Cargo.toml` — workspace (resolver 2, edition 2021, `rust-version` 1.97.1):
-  - `bins/` (`gateway` -> `setjoin-server`, `auth` -> `setjoin-auth`, `setjoind`, `mailctl`, `asrbot` -> `asrbotd`, `updater` -> `setjoin-updater`, `release` -> `setjoin-release`).
+  - `bins/` holds `setjoind`, `auth`, `mailctl`, `asrbot`, `updater` and `release`. Retain the compatibility CLI entry points through the host migration.
+  - [HTTP adapters](crates/http-adapters/DOX.md) bind requests to domain interfaces. [Administration](crates/admin-adapters/DOX.md) supplies account, directory and platform handlers. [Workers](crates/worker-adapters/DOX.md) bind leased jobs and worker stores. Keep route order and process lifetime in `bins/setjoind`.
   - `crates/` (foundations `authz`, `contracts`, `http-wire`, `db`, `pg`, `pg-mint`, `schema`, `sql-catalog`, `config-secret`, `boot`, `threat`, `tls`, `push`, `backup`, `workqueue`, `search`, `edge-contract`, `release-format`, `mime`, `spam`, `certificates`, `calendar-format`; `domains/*`; `protocols/*`).
   - [Blobs](crates/domains/blobs/DOX.md) owns HTTP, S3, recovery and GC. [Meet](crates/domains/meet/DOX.md) owns HTTP, RTC, LiveKit and reconciliation. The host binds verified identities, worker credentials and supervision.
   - `tests/conformance` and `tests/sql-contracts` — DB-backed parity/golden harness and disposable-Postgres SQL verifier (`DOX.md#conformance-harness-contract`).
@@ -40,15 +41,15 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
 
 - For [Mail Security](crates/domains/mail-security/DOX.md), [Platform](crates/domains/platform/DOX.md) and [Calendar](crates/domains/calendar/DOX.md), run `cargo test --locked -p setjoin-mail-security -p setjoin-platform -p setjoin-calendar --test domain_seams` in `server/`. Verify `suite_serial_mailsec_jmap`, `suite_serial_platform`, `suite_calendar_mail`, `suite_serial_drain`, DAV and startup cases against isolated databases.
 - `python3 scripts/ci/report-gofree-oracle-coverage.py` measures per-handler coverage for golden replays (`-C instrument-coverage`, `llvm-tools`, DB-backed, no skip).
-- Gateway `RouteTable` uses [Edge registrations](crates/edge-contract/DOX.md) for listener and mount selection, nested routing, middleware and `405 Allow`. The inventory is a conformance and CI fixture. Verify `inventory_guard`, `unmatched_recorded` and `subtree_dispatch` in gateway `suite_misc`, plus `scripts/guards/check-edge-contract-{drift,ratchet}.sh`.
-- The boot crate owns [host configuration](crates/boot/DOX.md#host-configuration), [private auth path checks](crates/boot/DOX.md#private-auth-paths) and the [notification-intent drain](crates/boot/DOX.md#notification-intent-drain) shared by standalone auth, gateway and unified hosts. Gateway `suite_static_misc` checks public auth dispatch and reload. `suite_serial_drain` checks the host-specific schedules and worker transaction lifecycle.
-- Gateway `tests/proxy.rs` covers dispatch, direct `setjoin-auth` routing, and proxy metrics; `tests/startup.rs` checks startup, direct LISTEN, and graceful shutdown.
+- The `setjoind` `RouteTable` uses [Edge registrations](crates/edge-contract/DOX.md) for listener and mount selection, nested routing, middleware and `405 Allow`. The inventory is a conformance and CI fixture. Verify `inventory_guard`, `unmatched_recorded` and `subtree_dispatch` in `setjoind` `suite_misc`, plus `scripts/guards/check-edge-contract-{drift,ratchet}.sh`.
+- The boot crate owns [host configuration](crates/boot/DOX.md#host-configuration), [private auth path checks](crates/boot/DOX.md#private-auth-paths) and the [notification-intent drain](crates/boot/DOX.md#notification-intent-drain) shared by standalone auth, gateway and unified hosts. The `setjoind` `suite_static_misc` checks public auth dispatch and reload. `suite_serial_drain` checks the host-specific schedules and worker transaction lifecycle.
+- The `setjoind` test `tests/proxy.rs` covers dispatch, direct `setjoin-auth` routing, and proxy metrics; `tests/startup.rs` checks startup, direct LISTEN, and graceful shutdown.
 - `bash scripts/guards/check-server-rust.sh` — `cargo test --locked` across workspace and `bench-mark-read` (`SERVER_RUST_NEXTEST=1` for nextest; [DOX.md](DOX.md#parallel-full-lane-550)).
 - Oracle adequacy gate and coverage: [DOX.md](DOX.md#oracle-adequacy).
 - Historical Go-deletion rehearsal (#141, retired `#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md)): [DOX.md](DOX.md#go-deletion-rehearsal-141); `scripts/dev/test-samlacs-mutants.py` stays in CI `roots` (`REQUIRE_DB=1`).
 - `setjoin-pg` DB tests (`crates/pg/tests/db_scope.rs`) require `TEST_DB_DSN`/`DB_DSN`, `DB_APP_DSN` (`setjoin_app`), and `DB_WORKER_DSN` (`setjoin_worker`, Release N+1 `#547`); absent → `SETJOIN-PG-DB-SKIP`, `REQUIRE_DB=1` → FAIL.
 - Runtime cron, blob GC and recovery use supervisor schedule leases and the dedicated worker pool.
-- `crates/pg/tests/workers.rs` and `bins/gateway/tests/workers.rs` cover cron/interval scheduling, locks, cancellation, and denylist oracle.
+- `crates/pg/tests/workers.rs` and `bins/setjoind/tests/workers.rs` cover cron/interval scheduling, locks, cancellation, and denylist oracle.
 - Conformance, JMAP DB tests, guard self-test, gateway coverage, RP07/stalled-read, and image qualification: [DOX.md](DOX.md#conformance-and-jmap-db-tests), [DOX.md](DOX.md#verification-detail), [DOX.md](DOX.md#manual-evidence-and-image-qualification).
 - [Rule application evidence](../sql/DOX.md#rule-attribution-and-rescue) spans the gateway worker scheduler, JMAP, IMAP, [agent draft edits](crates/domains/agent/DOX.md#reply-drafts) and submission. The [setjoind checks](bins/setjoind/DOX.md#verification) exercise account isolation, retries and idle cleanup.
-- `bins/gateway/tests/jmap_db.rs` verifies shared authz ignores request-supplied identity/scope and enforces guest belts.
+- `bins/setjoind/tests/jmap_db.rs` verifies shared authz ignores request-supplied identity/scope and enforces guest belts.

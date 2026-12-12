@@ -1,5 +1,5 @@
 //! Pure data structures and JSONL projection for organization-wide chat eDiscovery export.
-//! Worker snapshot execution lives in `bins/gateway/src/chat_compliance_export.rs`.
+//! Worker snapshot execution lives in `crates/http-adapters/src/chat_compliance_export.rs`.
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 #[derive(Deserialize)]

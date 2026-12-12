@@ -1,7 +1,7 @@
 # Mailboxes and migration (F05, #292)
 
 `setjoin-mailboxes` depends only on foundation crates (`http-wire`, `authz`, `contracts`, `db`, `pg`, `sql-catalog`).
-The gateway translates HTTP (`bins/gateway/src/mailboxes.rs`, `mailbox_io.rs`, `exchange.rs`, `migration.rs`);
+The gateway translates HTTP (`crates/http-adapters/src/mailboxes.rs`, `mailbox_io.rs`, `exchange.rs`, `migration.rs`);
 PL/pgSQL reducers keep business authority. All SQL statements live in `src/sql.rs` (`SQL_CONTRACTS`) with
 zero `format!` SQL; database calls run through `TxFactory` with sealed `AdminPermissionProof`/`UserPrincipal`
 handles (`system_config` writes use `rust_system_config_upsert`/`rust_system_config_delete`). Path ids name
@@ -130,7 +130,7 @@ The [provider oracle](../../../tests/conformance/migration/README.md) documents 
 
 ## Oracle
 
-`bins/gateway/tests/mailboxes{.rs,_oracle/}` (and `mailbox_io{.rs,_oracle/}` for import/export, with the stateful fake S3 of `drive_workers_oracle/fake_s3.rs`) records frozen Go through the front door
+`bins/setjoind/tests/mailboxes{.rs,_oracle/}` (and `mailbox_io{.rs,_oracle/}` for import/export, with the stateful fake S3 of `drive_workers_oracle/fake_s3.rs`) records frozen Go through the front door
 (`GOFREE_RECORD_GO_BINARY`, `GOFREE_GO_SOURCE`) and replays with no Go upstream. Goldens live in
 `tests/conformance/mailboxes/goldens`; the route catalog binds them with status mutants and
 family fault mutants.
@@ -138,8 +138,8 @@ family fault mutants.
 ## Worker slice (#295)
 
 The worker-only `mailwork` slice has no HTTP registrations. Its adapter and
-seed-plus-one-tick oracle are `bins/gateway/src/mail_workers.rs` and
-`bins/gateway/tests/mail_workers_recorded.rs`; frozen Go recording overlays live in
+seed-plus-one-tick oracle are `crates/worker-adapters/src/mail_workers.rs` and
+`bins/setjoind/tests/mail_workers_recorded.rs`; frozen Go recording overlays live in
 `tests/conformance/drain/`. Qualified ticks cover SLA scans, due digests, local push/digest/metric dispatch and
 Task/Chat/Drive actions (including authorization failures and repeated ticks), using
 the existing reducers on the worker credential.
@@ -187,7 +187,7 @@ Owner-approved security fix 2026-11-05 (ARCH-029 exception): `exchange_assessmen
 now honours the role group's `domain_scope` when the assignment override is NULL (frozen Go ignored
 it, so a group-scoped admin could create projects for any domain). Only a grant with neither is
 organization-wide. Every Exchange reducer shares that function. Reviewed record:
-`tests/conformance/exchange/divergences.json`; test `bins/gateway/tests/secfix5.rs`.
+`tests/conformance/exchange/divergences.json`; test `bins/setjoind/tests/secfix5.rs`.
 
 Security (#424/#430, owner-approved 2026-11-05): `mailbox_purge_execute` needs the cancel reach (requester, `users.delete` over the requester, or the superadmin role; a foreign request answers like a missing one, BZ311); the M365 consent URL (`migration::consent_url`) escapes the client id and builds `redirect_uri` from the configured `HOSTNAME`, never the Host header. Mutants `sql:purge-execute-no-reach`, `m365-consent-untrusted`.
 

@@ -141,7 +141,7 @@ def check_platform_listener_route(root, route, executable):
         receipt = (f"GOLDEN-REPLAY: {first[0]} {route['path']} :: {first[1]}"
                    if test == "control_socket_matches_recorded_go"
                    else "GOLDEN-REPLAY: control socket :: hardening")
-        item = ({"package": "setjoin-gateway", "target": target, "test": test}, receipt)
+        item = ({"package": "setjoind", "target": target, "test": test}, receipt)
         if item not in executable:
             executable.append(item)
 
@@ -1423,7 +1423,7 @@ def main():
                         help="run every replay, every mutant and then coverage, print all failures "
                              "at the end and exit non-zero if any failed (default: stop at the first)")
     args = parser.parse_args()
-    inventory = args.inventory or args.root / "server/bins/gateway/route-inventory.json"
+    inventory = args.inventory or args.root / "server/bins/setjoind/route-inventory.json"
     catalog = args.catalog or args.root / "server/tests/conformance/route-catalog.json"
     if args.only is not None:
         stages = [name.strip() for name in args.only.split(",") if name.strip()]

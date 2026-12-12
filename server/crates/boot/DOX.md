@@ -41,14 +41,17 @@ mail, GeoIP failures) still log and continue. `tests/oracle/oracle.py` keeps imm
 `goldens.json` intact while strictly asserting `#297` post-Go contracts.
 
 Verification: `cargo test --locked -p setjoin-boot --test recorded --
---test-threads=1`, gateway `--test boot`, and pgTAP
+--test-threads=1`, gateway `--test suite_misc boot::`, and pgTAP
 `boot_config_secret_apply.pg` / `startup_recovery.pg`; use the disposable DSNs
 and `REQUIRE_DB=1`. Replay requires Python 3 and psql; Go is never replayed.
 The 58 recorded cases cover per-stage faults, database effects, report mail,
 credential tags, authenticated secret upgrades, repeated boots and GeoIP input
 authority. `tests/process-lane.py --output OWNED_DIRECTORY [--resume]` builds
-and serially runs the 54 affected gateway process targets with all four DSNs;
-resume receipts bind the executable, runtime fixtures, runner, test arguments,
+and serially runs 53 process checks with five disposable DSNs. Cargo metadata
+identifies the standalone targets and consolidated suites. Each label runs
+exactly its own listed cases. Use repeated `--only LABEL` flags for a subset.
+Resume requires a complete pass for that exact selection. The
+receipts bind the executable, runtime fixtures, runner, test arguments,
 toolchain and database. Output is uncaptured so skip markers remain visible.
 No ignored/zero-test/DB-SKIP/GOLDEN-SKIP result counts as passing evidence.
 
@@ -89,7 +92,7 @@ Malformed paths cannot reach the auth transport.
 Direct auth retains its exact registrations and internal-key check. On
 the gateway, `POST /admin/reload` redirects with status 308 to the privileged
 `/api/admin/reload` operation and preserves the query. See the
-[gateway contract](../../bins/gateway/DOX.md#gateway-configuration-414).
+[gateway contract](../../bins/setjoind/DOX.md#gateway-configuration-414).
 
 ## Notification intent drain
 

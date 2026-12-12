@@ -11,7 +11,7 @@ Slim pure-`rustls` (`aws-lc-rs`) TLS transport and centralized policy for all Se
 3. IMAP STARTTLS / IMAPS (`crates/protocols/imap`)
 4. LDAPS (`crates/protocols/ldap`)
 5. Federation mTLS (`crates/protocols/federation`)
-6. `bins/gateway` & `bins/setjoind` direct HTTPS startup and `CertMonitor` (`Frontend::served_chain()`)
+6. `bins/setjoind` & `bins/setjoind` direct HTTPS startup and `CertMonitor` (`Frontend::served_chain()`)
 
 `Frontend::from_env` reads `TLS_CERT` / `TLS_KEY` (falling back to native `TLS_CERT_FILE` / `TLS_KEY_FILE` aliases when neither primary variable is present); no configured pair returns `Ok(None)`. `ReloadingPem`:
 
@@ -30,7 +30,7 @@ Slim pure-`rustls` (`aws-lc-rs`) TLS transport and centralized policy for all Se
 - TLS policy (`src/policy.rs`, #749–#753) uses `aws-lc-rs` and enables hybrid post-quantum key exchange `[X25519MLKEM768, X25519, secp256r1]` by default (or classical `[X25519, secp256r1]` when `TLS_PQC=0` or `false`, case-insensitive, via `pqc_enabled_from` / `pqc_enabled`), plus the four configured TLS 1.2 ECDHE AES-GCM suites (TLS 1.2 ChaCha and P-384 are refused). TLS 1.3 cipher preference follows host AES-GCM hardware capability (`aes_gcm_hardware()`) and client preference. Centralized constructors (`server_provider*`, `standard_server_provider*`, `federation_provider*`, `hybrid_client_provider`, `classical_client_provider`, `client_provider*`, `signature_verification_algorithms`, `install_default_provider`) are re-exported at crate root.
 - Outbound clients (`#750`–`#753`):
   - `reqwest` across all 15 `server/` crates uses `rustls-tls-native-roots-no-provider` (zero `ring` TLS edge) and installs the policy provider idempotently via `install_default_provider()` at startup in all six server binaries (`setjoin-server`, `setjoind`, `setjoin-auth`, `mailctl`, `asrbotd`, `setjoin-updater`), their library entrypoints (`Gateway::new`, `run_legacy_cli`, `run_with_options`, `setjoind::run_cli`, `AuthServer::new`/`load*`, `setjoin_mailctl::run`), `setjoin_boot::run_for_subsystems`, and every `reqwest` / `rust-s3` client constructor so standalone unit/integration test processes never hit `No provider set`.
-  - Explicit `rustls::ClientConfig` outbound clients (`crates/protocols/smtp` outbound `STARTTLS` with 10 s bounded pre-cert fallback + 24 h negative cache, `crates/domains/directory-sync` LDAPS/STARTTLS via `LdapConnSettings::set_config`, `bins/asrbot` `wsdial`, `bins/updater` `dbtls`/`host::tls`, `bins/gateway` Office proof/IMAP migration) consume `client_provider*` / `hybrid_client_provider` / `classical_client_provider` / `signature_verification_algorithms` directly, honoring `TLS_PQC=0` without `ring`.
+  - Explicit `rustls::ClientConfig` outbound clients (`crates/protocols/smtp` outbound `STARTTLS` with 10 s bounded pre-cert fallback + 24 h negative cache, `crates/domains/directory-sync` LDAPS/STARTTLS via `LdapConnSettings::set_config`, `bins/asrbot` `wsdial`, `bins/updater` `dbtls`/`host::tls`, `bins/setjoind` Office proof/IMAP migration) consume `client_provider*` / `hybrid_client_provider` / `classical_client_provider` / `signature_verification_algorithms` directly, honoring `TLS_PQC=0` without `ring`.
 
 ## Verification
 

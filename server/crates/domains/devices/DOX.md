@@ -1,7 +1,7 @@
 # Devices (F07, #310–#312)
 
 `setjoin-devices` depends only on foundation crates (`http-wire`, `authz`, `contracts`, `db`, `pg`).
-The gateway translates HTTP (`bins/gateway/src/devices.rs`); PL/pgSQL reducers keep business
+The gateway translates HTTP (`crates/admin-adapters/src/devices.rs`); PL/pgSQL reducers keep business
 authority. The actor and mailbox come from the sealed auth context; path ids name targets and
 never grant authority. MDM state and lifecycle rows (`mdm_device_state`, `devices`, `device_enroll_events`)
 stay reducer-owned. MAM evidence uses one scoped INSERT into `device_events` per Go

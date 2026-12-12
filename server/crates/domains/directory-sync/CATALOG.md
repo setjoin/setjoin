@@ -33,7 +33,7 @@ Parity limits: cycles are cancelled by dropping the future (Go cancels a context
 batch is resumed after the lease, as after a crash); a catalog AD source's `userFilter`/`subject`
 are built once per generation; Go's gate reads its in-memory toggle, Rust the row.
 
-Oracle: `cargo test -p setjoin-gateway --test identity_source_runtime -- --test-threads=1`. Seed a
+Oracle: `cargo test -p setjoind --test identity_source_runtime -- --test-threads=1`. Seed a
 catalog (ldap/ad: active, paused, retired, draft; secrets set, envelope without secret, no
 envelope; ldaps and starttls; filters; cursors; down and bad-password directories) and the master
 gate, run frozen Go (its manager reconciles at boot) and the Rust manager once, compare rows and

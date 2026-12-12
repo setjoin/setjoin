@@ -109,7 +109,7 @@ suppresses app_notify as a live planted mutant, restoring fixtures before
 reporting any comparison error.
 
 `POST /admin/reload` on direct auth uses the same internal-key gate. On the
-public listener the gateway owns the [reload alias](../gateway/DOX.md#gateway-configuration-414).
+public listener the gateway owns the [reload alias](../setjoind/DOX.md#gateway-configuration-414).
 Direct auth reload and SIGHUP share atomic publication of the live internal
 API key. All four gates observe that generation. Signing keys, pools, threat
 settings and SSO options remain startup-bound; the HTTP report names them as

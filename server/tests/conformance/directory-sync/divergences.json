@@ -8,7 +8,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::field_policy_is_readable_only_inside_the_callers_reach",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::field_policy_is_readable_only_inside_the_callers_reach",
     "mutant": "fieldpolicy-get-foreign"
   },
   {
@@ -20,7 +20,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::field_policy_is_readable_only_inside_the_callers_reach",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::field_policy_is_readable_only_inside_the_callers_reach",
     "mutant": "fieldpolicy-get-foreign"
   },
   {
@@ -68,7 +68,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/ldap_runtime.rs::config_put_bad_filter"
+    "secure_test": "bins/setjoind/tests/ldap_runtime.rs::config_put_bad_filter"
   },
   {
     "baseline": "goldens/ldap-config-put-bad-filter-row-effects.json",
@@ -79,7 +79,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/ldap_runtime.rs::config_put_bad_filter"
+    "secure_test": "bins/setjoind/tests/ldap_runtime.rs::config_put_bad_filter"
   },
   {
     "baseline": "goldens/ldap-config-put-bad-bool.json",
@@ -90,7 +90,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/ldap_runtime.rs::config_put_bad_bool"
+    "secure_test": "bins/setjoind/tests/ldap_runtime.rs::config_put_bad_bool"
   },
   {
     "baseline": "goldens/ldap-config-put-bad-bool-row-effects.json",
@@ -101,7 +101,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/ldap_runtime.rs::config_put_bad_bool"
+    "secure_test": "bins/setjoind/tests/ldap_runtime.rs::config_put_bad_bool"
   },
   {
     "baseline": "goldens/ldap-test-success.json",
@@ -112,7 +112,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/ldap_runtime.rs::test_success"
+    "secure_test": "bins/setjoind/tests/ldap_runtime.rs::test_success"
   },
   {
     "baseline": "goldens/ldap-test-success-row-effects.json",
@@ -123,7 +123,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/ldap_runtime.rs::test_success"
+    "secure_test": "bins/setjoind/tests/ldap_runtime.rs::test_success"
   },
   {
     "baseline": "goldens/ldap-test-starttls.json",
@@ -134,7 +134,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/ldap_runtime.rs::test_starttls"
+    "secure_test": "bins/setjoind/tests/ldap_runtime.rs::test_starttls"
   },
   {
     "baseline": "goldens/ldap-test-starttls-row-effects.json",
@@ -145,7 +145,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/ldap_runtime.rs::test_starttls"
+    "secure_test": "bins/setjoind/tests/ldap_runtime.rs::test_starttls"
   },
   {
     "baseline": "goldens/ldap-test-search-failure.json",
@@ -156,7 +156,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/ldap_runtime.rs::test_search_failure"
+    "secure_test": "bins/setjoind/tests/ldap_runtime.rs::test_search_failure"
   },
   {
     "baseline": "goldens/ldap-test-search-failure-row-effects.json",
@@ -167,6 +167,6 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/ldap_runtime.rs::test_search_failure"
+    "secure_test": "bins/setjoind/tests/ldap_runtime.rs::test_search_failure"
   }
 ]

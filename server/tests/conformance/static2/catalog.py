@@ -4,7 +4,7 @@ from pathlib import Path
 root = Path(__file__).resolve().parents[4]
 path = root / 'server/tests/conformance/route-catalog.json'
 catalog = json.loads(path.read_text())
-gateway = 'server/bins/gateway/src/'
+gateway = 'server/bins/setjoind/src/'
 domains = 'server/crates/domains/'
 for route_path, target, module, cases, sources in [
     (
@@ -32,5 +32,5 @@ for route_path, target, module, cases, sources in [
         if entry is None:
             entry = dict(kind='static2-'+name,golden=golden)
             suite['cases'].append(entry)
-        entry['replay'] = dict(package='setjoin-gateway',target=target,test=f'{module}::{test}')
+        entry['replay'] = dict(package='setjoind',target=target,test=f'{module}::{test}')
 path.write_text(json.dumps(catalog,indent=2)+'\n')

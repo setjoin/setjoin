@@ -1,7 +1,7 @@
 //! F13 `/rtc` and `/rtc/` signal-proxy primitives (#410).
 //!
 //! Pure URL parsing, path canonicalization, request rewriting, gzip decoding,
-//! and WebSocket upgrade tunnelling live here; `bins/gateway/src/rtc.rs`
+//! and WebSocket upgrade tunnelling live here; `crates/http-adapters/src/rtc.rs`
 //! wires `Intercept`, `PolicyGate`, and the unconfigured catch-all fallback.
 
 use bytes::Bytes;

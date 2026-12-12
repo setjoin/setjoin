@@ -473,7 +473,7 @@ impl Listener {
     /// spawning a background drainer or adding any production test GUC.
     ///
     /// Wait on `FOR UPDATE` (without `SKIP LOCKED`) when a live background
-    /// `NotifyIntentDrain` (e.g. inside spawned `setjoin-gateway` executables)
+    /// `NotifyIntentDrain` (e.g. inside spawned `setjoind` executables)
     /// already holds row locks on `notify_intents`, so `SENTINEL` cannot overtake
     /// an uncommitted drain batch and miss notifications (the worker skips intent rows locked by
     /// this listener, so no deadlock cycle can form).

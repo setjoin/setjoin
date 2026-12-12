@@ -19,6 +19,19 @@ except ModuleNotFoundError:
     except ModuleNotFoundError:
         tomllib = None  # type: ignore[assignment]
 
+# These host adapters receive capabilities from setjoind. Never link an
+# adapter back into a domain, including through an intermediate crate.
+HOST_ADAPTERS = {
+    "setjoin-worker-adapters": "crates/worker-adapters",
+    "setjoin-http-adapters": "crates/http-adapters",
+    "setjoin-admin-adapters": "crates/admin-adapters",
+}
+ADAPTER_CONSUMERS = {
+    "setjoin-worker-adapters": {"setjoind", "setjoin-http-adapters", "setjoin-admin-adapters"},
+    "setjoin-http-adapters": {"setjoind", "setjoin-admin-adapters"},
+    "setjoin-admin-adapters": {"setjoind"},
+}
+
 # Authorized crates that may enable privileged `setjoin-pg` Cargo features.
 MINT_FEATURE_ALLOWLIST = {
     "setjoin-authz",
@@ -26,7 +39,7 @@ MINT_FEATURE_ALLOWLIST = {
 }
 WORKER_POOL_FEATURE_ALLOWLIST = {
     "setjoin-boot",
-    "setjoin-gateway",
+    *HOST_ADAPTERS,
     "setjoin-auth",
     "setjoind",
     "setjoin-pg",
@@ -37,7 +50,7 @@ WORKER_POOL_FEATURE_ALLOWLIST = {
     "setjoin-federation",
 }
 WORKQUEUE_WORKER_ALLOWLIST = {
-    "setjoin-gateway",
+    "setjoin-worker-adapters",
     "setjoind",
     "setjoin-workqueue",
 }
@@ -111,7 +124,8 @@ def strip_rust_comments(text: str) -> str:
 
 
 def scan_in_process_sources(root: pathlib.Path, errors: list[str]) -> None:
-    targets = [root / "crates/domains", root / "bins/gateway"]
+    targets = [root / "crates/domains", root / "bins/setjoind"]
+    targets.extend(root / directory for directory in HOST_ADAPTERS.values())
     for base in targets:
         if not base.is_dir():
             continue
@@ -470,6 +484,11 @@ try:
     for package in packages:
         pkg_name = package["name"]
         pkg_manifest_dir = pathlib.Path(package["manifest_path"]).resolve().parent
+        if pkg_name == "setjoin-gateway" or pkg_manifest_dir == root / "bins/gateway":
+            errors.append(f"retired front door: {pkg_name}")
+        for adapter, directory in HOST_ADAPTERS.items():
+            if (pkg_name == adapter) != (pkg_manifest_dir == root / directory):
+                errors.append(f"adapter location mismatch: {adapter} belongs in {directory}")
         is_domain = pkg_manifest_dir.is_relative_to(root / "crates/domains")
         pg_keys = {
             dep.get("rename") or dep["name"]
@@ -491,6 +510,9 @@ try:
             if path and pathlib.Path(path).resolve() not in workspace_paths:
                 errors.append(f"non-workspace path: {pkg_name} -> {dependency['name']}")
             dep_name = dependency["name"]
+            if dep_name in ADAPTER_CONSUMERS and pkg_name not in ADAPTER_CONSUMERS[dep_name]:
+                if not (pkg_name == "setjoin-auth" and dependency["kind"] == "dev"):
+                    errors.append(f"host adapter dependency forbidden: {pkg_name} -> {dep_name}")
             if is_domain and dep_name in ("deadpool-postgres", "deadpool"):
                 errors.append(
                     "forbidden pool dependency in domain crate: "
@@ -651,6 +673,7 @@ try:
                         )
 
     families = {package["id"]: package for package in domains.values()}
+    package_names = {package["id"]: package["name"] for package in packages}
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
     edge_contract = next(
         (package for package in packages if package["name"] == "setjoin-edge-contract"),
@@ -692,6 +715,8 @@ try:
                 ):
                     continue
                 target = dependency["pkg"]
+                if (name := package_names.get(target)) in HOST_ADAPTERS:
+                    errors.append(f"{families[origin]['name']} -> {name}")
                 if target in families and target != origin:
                     errors.append(
                         f"{families[origin]['name']} -> {families[target]['name']}"

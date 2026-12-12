@@ -1,7 +1,7 @@
 # F12 compliance HTTP recordings (#266)
 
 External URLs are `/api/admin/chat-channels...`; inventory keys use the stripped
-registration path. `bins/gateway/tests/chat_recorded.rs` is the HTTP seam. Each
+registration path. `bins/setjoind/tests/chat_recorded.rs` is the HTTP seam. Each
 recording runs the covered frozen Go binary behind the real Rust front door with
 an empty local route table. Replays configure no Go upstream. Recordings are
 immutable; there are no accepted divergences.

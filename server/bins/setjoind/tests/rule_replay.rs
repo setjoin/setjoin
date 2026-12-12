@@ -1,6 +1,6 @@
 //! #766. Real login, live personal drafts and durable narrowed programs.
 use crate::{
-    common,
+    host_fixture as common,
     rules_session::{connect, start_server, Session},
 };
 use reqwest::Method;

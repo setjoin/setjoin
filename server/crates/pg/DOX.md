@@ -537,7 +537,7 @@ detect a reconnect even when they missed the intervening offline state.
   The explicit `app_only` adapter uses the request credential for every contract, subject to its
   grants and RLS. Both constructors require `mint | worker-pool`.
 - **Deepening A1.4 (`#677`):** `setjoin-pg/mint` is restricted strictly to `setjoin-authz` (plus
-  `setjoin-pg` `[dev-dependencies]`); binaries (`bins/gateway`, `bins/auth`, `bins/setjoind`)
+  `setjoin-pg` `[dev-dependencies]`); binaries (`bins/setjoind`, `bins/auth`, `bins/setjoind`)
   enable only `worker-pool`. Deleted `ScopedExecutor`, `ScopedTx`, `ScopedReadTx`, legacy
   `command.rs` helpers (`run_command`, `run_locked_tx`, `run_receipted_command*`,
   `run_receipted_effect`, `lookup_command`, `lookup_operation`), `WorkerDatabase`,

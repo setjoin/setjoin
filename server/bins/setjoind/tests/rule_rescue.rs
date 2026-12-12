@@ -1,6 +1,6 @@
 //! #767. Real login, JMAP writes and committed delivery effects across two tenants.
 use crate::{
-    common,
+    host_fixture as common,
     rules_session::{connect, start_server, Session},
 };
 use serde_json::{json, Value};

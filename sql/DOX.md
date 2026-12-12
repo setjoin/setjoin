@@ -1882,7 +1882,7 @@ no existing reducer is bypassed by the new policy commands.
 It binds `p_user_id`, filters through Drive access helpers, and retains the
 existing personal-space reducer's audit/state/notify. Public result, repeat
 and constrained-app isolation checks: `tests/drive_rust_list_spaces.pg`;
-HTTP/effect oracle: `server/bins/gateway/tests/drive_core_recorded.rs`.
+HTTP/effect oracle: `server/bins/setjoind/tests/drive_core_recorded.rs`.
 `drive_rust_node_patch` composes rename then move without splitting their
 transaction; `tests/drive_rust_node_patch.pg` checks combined success,
 move-failure rollback and foreign denial under the constrained app role.
@@ -2153,7 +2153,7 @@ left scope. Evidence insertion and notification follow in separate transactions.
 one transaction: audit failures roll back the close and return 500 (#218).
 Organization-wide permission admission happens at the gateway; the actor comes
 only from verified auth. Public HTTP/effect oracle:
-`server/bins/gateway/tests/compliance_recorded.rs`; SQL checks: `tests/rust_compliance.pg`.
+`server/bins/setjoind/tests/compliance_recorded.rs`; SQL checks: `tests/rust_compliance.pg`.
 
 `rust_compliance_message_hold` combines the held-flag UPDATE and mandatory
 hold/release audit on the explicit worker credential; UPDATE or audit failures
@@ -2215,7 +2215,7 @@ its mutation, and commits returning-row audit images atomically. Updates also lo
 the scoped pre-image. Global policies are visible but immutable to domain admins;
 global grants may target a request-selected domain, as Go allows. Bodies are
 canonical in `reducers/rust_compliance_retention_*.sql`; HTTP/effect qualification
-is `server/bins/gateway/tests/retention_audit_recorded.rs`.
+is `server/bins/setjoind/tests/retention_audit_recorded.rs`.
 
 `rust_compliance_log_retention_set` (#290) preserves Go's four ordered config
 upserts atomically; existing system_config triggers own their config_changed
@@ -2732,7 +2732,7 @@ write-capture trigger `search_index_outbox_trg_fn()` attached to `messages`
 `search_index_watermarks` is seeded under `SETJOIN_SEARCH_TIER2_ENABLED=true`).
 Zero `blobs` columns and zero `feature_toggles` rows are added. Proof:
 `tests/V298__search_extraction.pg`, `crates/search/tests/extraction_indexing_db.rs`,
-and `bins/gateway/tests/search_worker_db.rs`.
+and `bins/setjoind/tests/search_worker_db.rs`.
 
 ## eDiscovery provenance, lawful purge eviction & HA search leader (`V299__search_ediscovery_purge_and_ha_leader.sql`, #558)
 
@@ -2758,7 +2758,7 @@ for clean re-index), `chat_messages` (incl. revisions), `drive_nodes`,
 `search_index_watermarks` is empty). Zero `blobs` columns and zero
 `feature_toggles` rows are added. Proof: `tests/V299__search_ediscovery_purge_ha.pg`,
 `crates/search/tests/reauth_ediscovery_ha_db.rs`,
-`bins/mailctl/tests/search_cli_db.rs`, and `bins/gateway/tests/search_worker_db.rs`.
+`bins/mailctl/tests/search_cli_db.rs`, and `bins/setjoind/tests/search_worker_db.rs`.
 
 ## Audit hash UTF-8 encoding (`V300__audit_row_hash_utf8.sql`, #181)
 
@@ -2783,7 +2783,7 @@ audit rows persist instead of failing check-constraint validation. Proof:
 
 ## TLS-RPT session aggregation (`V306__tls_rpt_sessions.sql`, #244)
 
-`V306__tls_rpt_sessions.sql` promotes `public.tls_rpt_sessions` (and its three indexes `tls_rpt_sessions_date_idx`, `tls_rpt_sessions_domain_idx`, `tls_rpt_sessions_uniq_idx`) from archived `035_tls_rpt.sql` into the active schema with worker-only `system_only` `ENABLE` + `FORCE ROW LEVEL SECURITY` (zero policies, `OWNER TO setjoin_owner`, `REVOKE ALL FROM PUBLIC, setjoin_app`, `SELECT/INSERT/UPDATE/DELETE` + sequence `USAGE/SELECT` granted to `setjoin_worker`, restated in `scripts/provision-roles.sql`). Proof: `tests/V306__tls_rpt_sessions.pg`, `setjoin-gateway::tls_rpt_recorded`, and `setjoin-smtp::transport`.
+`V306__tls_rpt_sessions.sql` promotes `public.tls_rpt_sessions` (and its three indexes `tls_rpt_sessions_date_idx`, `tls_rpt_sessions_domain_idx`, `tls_rpt_sessions_uniq_idx`) from archived `035_tls_rpt.sql` into the active schema with worker-only `system_only` `ENABLE` + `FORCE ROW LEVEL SECURITY` (zero policies, `OWNER TO setjoin_owner`, `REVOKE ALL FROM PUBLIC, setjoin_app`, `SELECT/INSERT/UPDATE/DELETE` + sequence `USAGE/SELECT` granted to `setjoin_worker`, restated in `scripts/provision-roles.sql`). Proof: `tests/V306__tls_rpt_sessions.pg`, `setjoind::tls_rpt_recorded`, and `setjoin-smtp::transport`.
 
 ## Agent Access Door foundation (`V307`, #719)
 

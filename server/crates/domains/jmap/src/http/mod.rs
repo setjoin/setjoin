@@ -1580,7 +1580,7 @@ pub fn random() -> Option<[u8; 16]> {
 }
 
 /// Execute a `SqlScope::WorkerBypass` read contract on `worker`'s `Worker`
-/// in a read-only transaction (matching `bins/gateway/src/recovery.rs`).
+/// in a read-only transaction (matching `crates/http-adapters/src/recovery.rs`).
 pub(super) async fn worker_read_contract(
     worker: &Worker,
     contract: &'static setjoin_pg::SqlContract,

@@ -41,7 +41,7 @@ run_phase() {
 }
 
 rust_continuity() {
-  (cd "$ROOT/server" && cargo test --locked -p setjoin-updater && cargo test --locked -p setjoin-gateway --test suite_recovery)
+  (cd "$ROOT/server" && cargo test --locked -p setjoin-updater && cargo test --locked -p setjoind --test suite_recovery)
 }
 
 database_continuity() {

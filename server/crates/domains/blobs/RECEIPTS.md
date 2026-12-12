@@ -29,8 +29,7 @@ reducer writes a protected core audit before the separate batch-selection and
 S3 phases, preserving Go's transaction boundaries. The executable one-tick test
 checks the configured V3 checksum as well as the original business/I/O golden.
 
-Focused read verification (#419): `cargo test --locked -p setjoin-gateway --test
-attachment_transfer --test blob_download --test blob_read_conditions --
+Focused read verification (#419): `cargo test --locked -p setjoind --test suite_blobs -- attachment_transfer:: blob_download:: blob_read_conditions::
 --test-threads=1`, with the disposable schema, request/worker/direct DSNs and
 `REQUIRE_DB=1`. Each supplemental golden has an exact case selector. The default
 adequacy/isolation/inventory/budget guards are required; full Rust and adequacy
@@ -56,9 +55,7 @@ The missing-tick mutant must fail the same S3 observation. HTTP PUT recordings
 also cover governance/compliance and minio-go's ten-attempt 5xx refusal.
 Record only the positive worker selector with
 `GOFREE_RECORD_BLOBS3_RETENTION=1 GOFREE_GO_SOURCE=<frozen-sha>`; ordinary replay
-leaves that variable unset. Run `cargo test --locked -p setjoin-gateway --test
-blob_retention_recorded --test blob_upload --test blob_cleanup_recorded --test
-blob_cleanup_startup -- --test-threads=1` with the assigned disposable DSNs and
+leaves that variable unset. Run `cargo test --locked -p setjoind --test suite_serial_drain --test suite_blobs --test suite_misc -- blob_retention_recorded:: blob_upload:: blob_cleanup_recorded:: blob_cleanup_startup:: --test-threads=1` with the assigned disposable DSNs and
 `REQUIRE_DB=1`. This is the worker seed/PUT/tick seam; the existing HTTP corpus
 owns the complete PUT wire envelope. eDiscovery S3 SetLegalHold/release remains
 owned by F04 Compliance #289 (executed natively via `S3Store::legal_hold_with_retries`);

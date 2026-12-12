@@ -80,7 +80,7 @@ saves/disables/restores only feature.rate_limit while recording native shapes.
 `db_scope::auth_crypto_context_is_local_on_commit_and_rollback` proves crypto-key
 context exists only inside a configured auth transaction.
 
-`setjoin-gateway --test drive_native_token` records against the covered frozen Go
+`cargo test -p setjoind --test suite_drive -- drive_native_token::` records against the covered frozen Go
 mail binary selected by `GOFREE_RECORD_GO_BINARY`. Native replay has no Go base
 and checks zero proxy counters. The interchange case first mints through Rust,
 then uses that credential against actual Go during recording. The usage case

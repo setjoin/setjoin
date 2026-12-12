@@ -7,9 +7,9 @@ import re
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[4]
 BASE = ROOT / 'server/tests/conformance/compliance'
-INVENTORY = ROOT / 'server/bins/gateway/route-inventory.json'
+INVENTORY = ROOT / 'server/bins/setjoind/route-inventory.json'
 CATALOG = ROOT / 'server/tests/conformance/route-catalog.json'
-TESTS = ROOT / 'server/bins/gateway/tests/compliance_recorded.rs'
+TESTS = ROOT / 'server/bins/setjoind/tests/compliance_recorded.rs'
 
 def main():
     selectors = {(a, b): t for t, a, b in re.findall(r'case!\(\s*(\w+)\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)', TESTS.read_text())}
@@ -33,7 +33,7 @@ def main():
         mutator = action not in ('list', 'get', 'search')
         suite = {k: route[k] for k in ('listener', 'method', 'path', 'family')}
         suite.update(compl1=True, mutator=mutator, handler_sources=[
-            'server/bins/gateway/src/compliance.rs',
+            'server/crates/http-adapters/src/compliance.rs',
             'server/crates/domains/compliance/src/lib.rs',
         ], cases=[])
         if action in ('start', 'search'):
@@ -43,13 +43,13 @@ def main():
         if action == 'export':
             suite['handler_sources'].extend([
                 'server/crates/domains/compliance/src/export.rs',
-                'server/bins/gateway/src/compliance_export.rs',
-                'server/bins/gateway/src/recovery_worker.rs',
+                'server/crates/http-adapters/src/compliance_export.rs',
+                'server/crates/worker-adapters/src/recovery_worker.rs',
             ])
         for _, doc, file in records:
             label = doc['case']
             case = {'kind': {'foreign': 'cross-tenant', 'invalid': 'invalid-input'}.get(label, label), 'golden': str(file.relative_to(ROOT)),
-                    'replay': {'package': 'setjoin-gateway', 'target': 'compliance_recorded', 'test': selectors[(action, label)]}}
+                    'replay': {'package': 'setjoind', 'target': 'compliance_recorded', 'test': selectors[(action, label)]}}
             if mutator:
                 row_file = file.with_name(file.stem + '-row-effects.json')
                 projection = {k: doc[k] for k in ('format', 'route', 'go_source')}
@@ -61,11 +61,11 @@ def main():
                         out.write(json.dumps(projection, indent=2) + '\n')
                 case['row_golden'] = str(row_file.relative_to(ROOT))
             suite['cases'].append(case)
-        suite['mutant'] = {'name': 'status', 'package': 'setjoin-gateway', 'target': 'compliance_recorded', 'test': 'mutant_' + action}
+        suite['mutant'] = {'name': 'status', 'package': 'setjoind', 'target': 'compliance_recorded', 'test': 'mutant_' + action}
         if action == 'hold':
-            suite['family_mutants'] = [{'name': name, 'package': 'setjoin-gateway', 'target': 'compliance_recorded', 'test': 'mutant_' + name.replace('-', '_')} for name in ('no-audit', 'double-bump')]
+            suite['family_mutants'] = [{'name': name, 'package': 'setjoind', 'target': 'compliance_recorded', 'test': 'mutant_' + name.replace('-', '_')} for name in ('no-audit', 'double-bump')]
         if action == 'list':
-            suite['family_mutants'] = [{'name': 'no-tenant-filter', 'package': 'setjoin-gateway', 'target': 'compliance_recorded', 'test': 'mutant_no_tenant_filter'}]
+            suite['family_mutants'] = [{'name': 'no-tenant-filter', 'package': 'setjoind', 'target': 'compliance_recorded', 'test': 'mutant_no_tenant_filter'}]
         catalog['routes'].append(suite)
         route.update(state='ON', upstream='local-rust', oracle_commands=[''], oracle_mutators=[''] if mutator else [])
     CATALOG.write_text(json.dumps(catalog, indent=2) + '\n')

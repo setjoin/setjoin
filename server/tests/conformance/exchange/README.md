@@ -2,14 +2,14 @@
 
 Recorder rules (skipped cases, presets, client IP): `server/DOX.md#frozen-go-recording-workflow`.
 
-`bins/gateway/tests/exchange.rs` drives the actual front door. Each case owns two
+`bins/setjoind/tests/exchange.rs` drives the actual front door. Each case owns two
 accounts with distinct user/mailbox IDs, domain scopes, projects/runs and explicit
 child records. It removes its own rows, restores toggles/reason policy and deletes
 only its audit/receipt range. Cases run serially. Use the assigned disposable schema
 and `TEST_DB_DSN`, `DB_DSN`, `DB_DIRECT_DSN`, `DB_APP_DSN`, `REQUIRE_DB=1`:
 
 ```
-cargo test --locked -p setjoin-gateway --test exchange --test exchange_startup --test exchange_worker_startup -- --test-threads=1
+cargo test --locked -p setjoind --test suite_serial_mailsec_jmap --test suite_misc -- exchange:: exchange_startup:: exchange_worker_startup:: --test-threads=1
 ```
 
 Recording sets `GOFREE_RECORD_GO_BINARY` (covered frozen Go), `GOFREE_GO_SOURCE`

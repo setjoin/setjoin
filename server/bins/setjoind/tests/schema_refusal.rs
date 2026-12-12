@@ -1,7 +1,7 @@
 //! Suite 4: Strict pre-bind schema-version mismatch refusal (`actual < expected`
 //! and `actual > expected`) BEFORE binding any listener or sending `READY=1` (#543).
 
-use crate::common;
+use crate::host_fixture as common;
 
 use std::net::TcpStream;
 use std::process::Command;

@@ -41,11 +41,13 @@ filter = '''
       | test(=http::family::seam::call::db::scoped_queries_bind_the_session_actor)
       | test(=http::family::seam::call::db::rsvp_on_behalf_requires_a_calendar_grant)
     ))
-  | (binary_id(=setjoin-gateway) & (
+  | (binary_id(=setjoin-http-adapters) & (
       test(=jmap::imip::db::the_sender_is_the_caller_or_a_send_as_grant)
       | test(=jmap::imip::db::egress_enqueues_only_checked_mail)
       | test(=jmap::imip::db::egress_drops_only_the_invalid_recipient)
-      | test(=platform_updates::tests::installing_worker_and_deploy_preserves_membership_updates)
+    ))
+  | (binary_id(=setjoin-admin-adapters) & (
+      test(=platform_updates::tests::installing_worker_and_deploy_preserves_membership_updates)
     ))
 '''
 run-wrapper = 'lane-db'
@@ -62,11 +64,13 @@ filter = '''not(
       | test(=http::family::seam::call::db::scoped_queries_bind_the_session_actor)
       | test(=http::family::seam::call::db::rsvp_on_behalf_requires_a_calendar_grant)
     ))
-  | (binary_id(=setjoin-gateway) & (
+  | (binary_id(=setjoin-http-adapters) & (
       test(=jmap::imip::db::the_sender_is_the_caller_or_a_send_as_grant)
       | test(=jmap::imip::db::egress_enqueues_only_checked_mail)
       | test(=jmap::imip::db::egress_drops_only_the_invalid_recipient)
-      | test(=platform_updates::tests::installing_worker_and_deploy_preserves_membership_updates)
+    ))
+  | (binary_id(=setjoin-admin-adapters) & (
+      test(=platform_updates::tests::installing_worker_and_deploy_preserves_membership_updates)
     ))
 )'''
 run-wrapper = 'lane-cov'

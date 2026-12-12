@@ -40,7 +40,7 @@ Body decoding mirrors `httputil.DecodeJSON`: one JSON value, 1 MiB cap, every fa
 including the cap is 400 `invalid JSON` (case-insensitive keys, last duplicate wins,
 null leaves a zero value, timestamps strict RFC 3339).
 
-Tests: `setjoin-gateway --test suite_meet` (HTTP, committed rows, audits and
+Tests: `cargo test -p setjoind --test suite_meet` (HTTP, committed rows, audits and
 notifications against Go recordings in `tests/conformance/meet`), `--test meet_dispatch`
 (executable mount, global and inventory kill switches).
 
@@ -178,7 +178,7 @@ An entitlement read failure denies, and audit failure remains best effort.
 `meeting_get`/`meeting_get_by_slug` (`reducers/meeting_read.sql`) return `roomName` and `ownerUserId` only to a caller related to the meeting (owner, participant, bound-channel member or knocker; `meeting_guest_read_allowed`), and `slug` only when related or resolved by that slug. Join stays org-open by id (ratified); an unrelated caller still gets the pre-join facts. Goldens `get-foreign` and `by_slug-foreign` re-baselined; mutant `sql:meeting-read-org-wide`.
 
 ## Security fix (#531 F1, owner-approved 2026-11-06)
-`meeting_get_projection` also returns `chatChannelId` and `calendarEventId` only to a related caller (same rule as `roomName`/`ownerUserId`); `chatChannelMember` is unchanged. Meeting ids are sequential, so join-by-id stays enumerable: accepted risk, bounded by the gateway rate limit. Test `bins/gateway/tests/secfix8.rs`, mutant `sql:meet-ids-unrelated`.
+`meeting_get_projection` also returns `chatChannelId` and `calendarEventId` only to a related caller (same rule as `roomName`/`ownerUserId`); `chatChannelMember` is unchanged. Meeting ids are sequential, so join-by-id stays enumerable: accepted risk, bounded by the gateway rate limit. Test `bins/setjoind/tests/secfix8.rs`, mutant `sql:meet-ids-unrelated`.
 
 ## Wave 1.8 capability and SQL-contract cutover (#546c)
 - All 54 SQL statements live as static `SqlContract` constants in `src/sql.rs` and are exported via `setjoin_meet::SQL_CONTRACTS` (zero raw SQL literals or `format!` SQL outside `src/sql.rs`).

@@ -6,7 +6,7 @@ from pathlib import Path
 
 CORPUS = Path(__file__).resolve().parent
 ROOT = CORPUS.parents[3]
-INVENTORY = ROOT / "server/bins/gateway/route-inventory.json"
+INVENTORY = ROOT / "server/bins/setjoind/route-inventory.json"
 CATALOG = ROOT / "server/tests/conformance/route-catalog.json"
 # Append a route only after its immutable Go floors and native mutant pass.
 QUALIFIED = {
@@ -39,7 +39,7 @@ QUALIFIED = {
 
 
 def replay(test):
-    return dict(package="setjoin-gateway", target="identity_self_service", test=test)
+    return dict(package="setjoind", target="identity_self_service", test=test)
 
 
 def main():
@@ -57,12 +57,12 @@ def main():
         suite = dict(listener="gateway", method=method, path=path, family="F21", command="",
                      mutator=mutator, cases=[],
                      mutant=dict(replay(prefix.replace("-", "_") + "_status_mutant"), name="status"),
-                     handler_sources=["server/bins/gateway/src/identity_self_service.rs",
+                     handler_sources=["server/crates/admin-adapters/src/identity_self_service.rs",
                                       "server/crates/domains/identity/src/self_service.rs"])
         if prefix.startswith(("cert-", "recipient-")):
-            suite["handler_sources"].append("server/bins/gateway/src/identity_smime.rs")
+            suite["handler_sources"].append("server/crates/admin-adapters/src/identity_smime.rs")
         if prefix.startswith("migration-"):
-            suite["handler_sources"].append("server/bins/gateway/src/identity_migration.rs")
+            suite["handler_sources"].append("server/crates/admin-adapters/src/identity_migration.rs")
         for file in sorted((CORPUS / "goldens").glob(prefix + "-*.json")):
             if file.stem.endswith("-rows"):
                 continue

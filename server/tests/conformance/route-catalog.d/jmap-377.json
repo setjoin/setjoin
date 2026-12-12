@@ -34,14 +34,14 @@
       "mutator": false,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/reminder.rs"
+        "server/crates/domains/jmap/src/http/family/reminder.rs"
       ],
       "cases": [
         {
           "kind": "success",
           "golden": "server/tests/conformance/jmap/families/reminder/reminder-get-success.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::reminder_get_success"
           }
@@ -50,7 +50,7 @@
           "kind": "cross-tenant",
           "golden": "server/tests/conformance/jmap/families/reminder/reminder-get-cross-tenant.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::reminder_get_cross_tenant"
           }
@@ -59,7 +59,7 @@
           "kind": "invalid-input",
           "golden": "server/tests/conformance/jmap/families/reminder/reminder-get-invalid-input.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::reminder_get_invalid_input"
           }
@@ -68,7 +68,7 @@
           "kind": "delegate-personal",
           "golden": "server/tests/conformance/jmap/families/reminder/reminder-get-delegate-personal.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::reminder_get_delegate_personal"
           }
@@ -76,14 +76,14 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_377::mutant_reminder_get_status"
       },
       "family_mutants": [
         {
           "name": "no-tenant-filter",
-          "package": "setjoin-gateway",
+          "package": "setjoind",
           "target": "suite_jmap_family",
           "test": "jmap_family_377::mutant_reminder_get_no_tenant_filter"
         }
@@ -101,7 +101,7 @@
       "mutator": true,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/reminder.rs"
+        "server/crates/domains/jmap/src/http/family/reminder.rs"
       ],
       "cases": [
         {
@@ -109,7 +109,7 @@
           "golden": "server/tests/conformance/jmap/families/reminder/reminder-dismiss-success.json",
           "row_golden": "server/tests/conformance/jmap/families/reminder/reminder-dismiss-success-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::reminder_dismiss_success"
           }
@@ -119,7 +119,7 @@
           "golden": "server/tests/conformance/jmap/families/reminder/reminder-dismiss-all.json",
           "row_golden": "server/tests/conformance/jmap/families/reminder/reminder-dismiss-all-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::reminder_dismiss_all"
           }
@@ -129,7 +129,7 @@
           "golden": "server/tests/conformance/jmap/families/reminder/reminder-dismiss-repeat.json",
           "row_golden": "server/tests/conformance/jmap/families/reminder/reminder-dismiss-repeat-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::reminder_dismiss_repeat"
           }
@@ -139,7 +139,7 @@
           "golden": "server/tests/conformance/jmap/families/reminder/reminder-dismiss-cross-tenant.json",
           "row_golden": "server/tests/conformance/jmap/families/reminder/reminder-dismiss-cross-tenant-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::reminder_dismiss_cross_tenant"
           }
@@ -149,7 +149,7 @@
           "golden": "server/tests/conformance/jmap/families/reminder/reminder-dismiss-foreign-object.json",
           "row_golden": "server/tests/conformance/jmap/families/reminder/reminder-dismiss-foreign-object-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::reminder_dismiss_foreign_object"
           }
@@ -159,7 +159,7 @@
           "golden": "server/tests/conformance/jmap/families/reminder/reminder-dismiss-invalid-input.json",
           "row_golden": "server/tests/conformance/jmap/families/reminder/reminder-dismiss-invalid-input-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::reminder_dismiss_invalid_input"
           }
@@ -169,7 +169,7 @@
           "golden": "server/tests/conformance/jmap/families/reminder/reminder-dismiss-delegate-personal.json",
           "row_golden": "server/tests/conformance/jmap/families/reminder/reminder-dismiss-delegate-personal-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::reminder_dismiss_delegate_personal"
           }
@@ -177,7 +177,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_377::mutant_reminder_dismiss_status"
       }
@@ -194,7 +194,7 @@
       "mutator": true,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/reminder.rs"
+        "server/crates/domains/jmap/src/http/family/reminder.rs"
       ],
       "cases": [
         {
@@ -202,7 +202,7 @@
           "golden": "server/tests/conformance/jmap/families/reminder/reminder-snooze-success.json",
           "row_golden": "server/tests/conformance/jmap/families/reminder/reminder-snooze-success-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::reminder_snooze_success"
           }
@@ -212,7 +212,7 @@
           "golden": "server/tests/conformance/jmap/families/reminder/reminder-snooze-repeat.json",
           "row_golden": "server/tests/conformance/jmap/families/reminder/reminder-snooze-repeat-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::reminder_snooze_repeat"
           }
@@ -222,7 +222,7 @@
           "golden": "server/tests/conformance/jmap/families/reminder/reminder-snooze-cross-tenant.json",
           "row_golden": "server/tests/conformance/jmap/families/reminder/reminder-snooze-cross-tenant-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::reminder_snooze_cross_tenant"
           }
@@ -232,7 +232,7 @@
           "golden": "server/tests/conformance/jmap/families/reminder/reminder-snooze-foreign-object.json",
           "row_golden": "server/tests/conformance/jmap/families/reminder/reminder-snooze-foreign-object-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::reminder_snooze_foreign_object"
           }
@@ -242,7 +242,7 @@
           "golden": "server/tests/conformance/jmap/families/reminder/reminder-snooze-invalid-input.json",
           "row_golden": "server/tests/conformance/jmap/families/reminder/reminder-snooze-invalid-input-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::reminder_snooze_invalid_input"
           }
@@ -252,7 +252,7 @@
           "golden": "server/tests/conformance/jmap/families/reminder/reminder-snooze-invalid-id.json",
           "row_golden": "server/tests/conformance/jmap/families/reminder/reminder-snooze-invalid-id-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::reminder_snooze_invalid_id"
           }
@@ -262,7 +262,7 @@
           "golden": "server/tests/conformance/jmap/families/reminder/reminder-snooze-delegate-personal.json",
           "row_golden": "server/tests/conformance/jmap/families/reminder/reminder-snooze-delegate-personal-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::reminder_snooze_delegate_personal"
           }
@@ -270,7 +270,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_377::mutant_reminder_snooze_status"
       }
@@ -287,7 +287,7 @@
       "mutator": true,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/continuity.rs"
+        "server/crates/domains/jmap/src/http/family/continuity.rs"
       ],
       "cases": [
         {
@@ -295,7 +295,7 @@
           "golden": "server/tests/conformance/jmap/families/continuity/continuity-get-success.json",
           "row_golden": "server/tests/conformance/jmap/families/continuity/continuity-get-success-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::continuity_get_success"
           }
@@ -305,7 +305,7 @@
           "golden": "server/tests/conformance/jmap/families/continuity/continuity-get-repeat.json",
           "row_golden": "server/tests/conformance/jmap/families/continuity/continuity-get-repeat-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::continuity_get_repeat"
           }
@@ -315,7 +315,7 @@
           "golden": "server/tests/conformance/jmap/families/continuity/continuity-get-cross-tenant.json",
           "row_golden": "server/tests/conformance/jmap/families/continuity/continuity-get-cross-tenant-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::continuity_get_cross_tenant"
           }
@@ -325,7 +325,7 @@
           "golden": "server/tests/conformance/jmap/families/continuity/continuity-get-invalid-input.json",
           "row_golden": "server/tests/conformance/jmap/families/continuity/continuity-get-invalid-input-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::continuity_get_invalid_input"
           }
@@ -335,7 +335,7 @@
           "golden": "server/tests/conformance/jmap/families/continuity/continuity-get-delegate-allowed.json",
           "row_golden": "server/tests/conformance/jmap/families/continuity/continuity-get-delegate-allowed-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::continuity_get_delegate_allowed"
           }
@@ -345,7 +345,7 @@
           "golden": "server/tests/conformance/jmap/families/continuity/continuity-get-delegate-insufficient.json",
           "row_golden": "server/tests/conformance/jmap/families/continuity/continuity-get-delegate-insufficient-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::continuity_get_delegate_insufficient"
           }
@@ -355,7 +355,7 @@
           "golden": "server/tests/conformance/jmap/families/continuity/continuity-get-delegate-revoked.json",
           "row_golden": "server/tests/conformance/jmap/families/continuity/continuity-get-delegate-revoked-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::continuity_get_delegate_revoked"
           }
@@ -365,7 +365,7 @@
           "golden": "server/tests/conformance/jmap/families/continuity/continuity-get-suspended.json",
           "row_golden": "server/tests/conformance/jmap/families/continuity/continuity-get-suspended-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::continuity_get_suspended"
           }
@@ -373,7 +373,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_377::mutant_continuity_get_status"
       }
@@ -390,7 +390,7 @@
       "mutator": true,
       "state": false,
       "handler_sources": [
-        "server/bins/gateway/src/jmap/family/continuity.rs"
+        "server/crates/domains/jmap/src/http/family/continuity.rs"
       ],
       "cases": [
         {
@@ -398,7 +398,7 @@
           "golden": "server/tests/conformance/jmap/families/continuity/continuity-present-success.json",
           "row_golden": "server/tests/conformance/jmap/families/continuity/continuity-present-success-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::continuity_present_success"
           }
@@ -408,7 +408,7 @@
           "golden": "server/tests/conformance/jmap/families/continuity/continuity-present-repeat.json",
           "row_golden": "server/tests/conformance/jmap/families/continuity/continuity-present-repeat-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::continuity_present_repeat"
           }
@@ -418,7 +418,7 @@
           "golden": "server/tests/conformance/jmap/families/continuity/continuity-present-newer-timeline.json",
           "row_golden": "server/tests/conformance/jmap/families/continuity/continuity-present-newer-timeline-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::continuity_present_newer_timeline"
           }
@@ -428,7 +428,7 @@
           "golden": "server/tests/conformance/jmap/families/continuity/continuity-present-cross-tenant.json",
           "row_golden": "server/tests/conformance/jmap/families/continuity/continuity-present-cross-tenant-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::continuity_present_cross_tenant"
           }
@@ -438,7 +438,7 @@
           "golden": "server/tests/conformance/jmap/families/continuity/continuity-present-invalid-input.json",
           "row_golden": "server/tests/conformance/jmap/families/continuity/continuity-present-invalid-input-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::continuity_present_invalid_input"
           }
@@ -448,7 +448,7 @@
           "golden": "server/tests/conformance/jmap/families/continuity/continuity-present-invalid-signature.json",
           "row_golden": "server/tests/conformance/jmap/families/continuity/continuity-present-invalid-signature-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::continuity_present_invalid_signature"
           }
@@ -458,7 +458,7 @@
           "golden": "server/tests/conformance/jmap/families/continuity/continuity-present-expired.json",
           "row_golden": "server/tests/conformance/jmap/families/continuity/continuity-present-expired-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::continuity_present_expired"
           }
@@ -468,7 +468,7 @@
           "golden": "server/tests/conformance/jmap/families/continuity/continuity-present-unknown-key.json",
           "row_golden": "server/tests/conformance/jmap/families/continuity/continuity-present-unknown-key-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::continuity_present_unknown_key"
           }
@@ -478,7 +478,7 @@
           "golden": "server/tests/conformance/jmap/families/continuity/continuity-present-delegate-allowed.json",
           "row_golden": "server/tests/conformance/jmap/families/continuity/continuity-present-delegate-allowed-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::continuity_present_delegate_allowed"
           }
@@ -488,7 +488,7 @@
           "golden": "server/tests/conformance/jmap/families/continuity/continuity-present-delegate-insufficient.json",
           "row_golden": "server/tests/conformance/jmap/families/continuity/continuity-present-delegate-insufficient-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::continuity_present_delegate_insufficient"
           }
@@ -498,7 +498,7 @@
           "golden": "server/tests/conformance/jmap/families/continuity/continuity-present-delegate-revoked.json",
           "row_golden": "server/tests/conformance/jmap/families/continuity/continuity-present-delegate-revoked-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::continuity_present_delegate_revoked"
           }
@@ -508,7 +508,7 @@
           "golden": "server/tests/conformance/jmap/families/continuity/continuity-present-suspended.json",
           "row_golden": "server/tests/conformance/jmap/families/continuity/continuity-present-suspended-row-effects.json",
           "replay": {
-            "package": "setjoin-gateway",
+            "package": "setjoind",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::continuity_present_suspended"
           }
@@ -516,7 +516,7 @@
       ],
       "mutant": {
         "name": "changed-status",
-        "package": "setjoin-gateway",
+        "package": "setjoind",
         "target": "suite_jmap_family",
         "test": "jmap_family_377::mutant_continuity_present_status"
       }

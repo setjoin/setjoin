@@ -14,7 +14,7 @@ MUTATORS = {'put', 'put-update', 'delete', 'gal-propfind', 'gal-get',
 
 
 def selector(test):
-    return dict(package='setjoin-gateway', target='carddav', test=test)
+    return dict(package='setjoind', target='carddav', test=test)
 
 
 cases = json.loads((HERE / 'cases.json').read_text())
@@ -32,7 +32,7 @@ entries = []
 for command in COMMANDS:
     entry = dict(listener='gateway', method='*', path='/carddav/', family='F17',
                  command=command, handler_sources=[
-                     'server/bins/gateway/src/carddav.rs',
+                     'server/crates/http-adapters/src/carddav.rs',
                      'server/crates/domains/calendar/src/http/carddav/mod.rs',
                      *['server/crates/domains/calendar/src/http/carddav/' + name + '.rs'
                        for name in ['xml', 'report', 'write', 'gal']],

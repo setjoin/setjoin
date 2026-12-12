@@ -201,7 +201,7 @@ Live mode queues previously committed purges first, claims new candidates
 and appends successful claims before starting deletion. Invalid WORM
 settings stop the sweep.
 
-The host adapter `bins/gateway/src/blob_gc.rs` commits the claim, then takes
+The host adapter `crates/worker-adapters/src/blob_gc.rs` commits the claim, then takes
 the digest advisory lock and `FOR UPDATE OF s, b`. A fresh READ COMMITTED
 statement checks live, quarantine, hold and retention roots. A new reference
 reactivates the row. The current schedule owner, fencing token and unexpired
@@ -217,4 +217,4 @@ acknowledged check for pending or leased promote work. An uncertain lookup
 or failed delete defers that key for retry. While the lease and time budget
 permit, cleanup continues with other keys and orphaned extracted text before
 reporting the deferred count to the supervisor. Cancellation stops new work.
-See `bins/gateway/tests/blob_mark_and_sweep_gc.rs` and `tests/garbage_collection.rs`.
+See `bins/setjoind/tests/blob_mark_and_sweep_gc.rs` and `tests/garbage_collection.rs`.

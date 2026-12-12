@@ -2,7 +2,7 @@
 
 Recorder rules (skipped cases, presets, client IP): `server/DOX.md#frozen-go-recording-workflow`.
 
-`bins/gateway/tests/authz_defer_recorded.rs` records frozen `mailserverd` through
+`bins/setjoind/tests/authz_defer_recorded.rs` records frozen `mailserverd` through
 the Rust front door, then replays the immutable JSON against the actual Rust
 executable with GATEWAY_UPSTREAM unset. Denial cases retain raw body text; successful full-spec documents retain SHA-256. Only
 Date and HTTP framing headers are normalized. F21's standalone identity process
@@ -11,7 +11,7 @@ retains its identity-login/token corpora.
 Recording uses GOFREE_RECORD_GO_BINARY plus GOFREE_GO_SOURCE. Never overwrite a
 corpus. The recorder uses the assigned disposable database and a uniquely named
 Go process, stopped on drop. Replay requires REQUIRE_DB=1 and the role DSNs.
-Run `cargo test --locked -p setjoin-gateway --test authz_defer_recorded -- --test-threads=1`.
+Run `cargo test --locked -p setjoind --test suite_misc -- authz_defer_recorded:: --test-threads=1`.
 
 The 19 JSON files contain 466 frozen-Go observations from source
 `e3333b005d960d24b3e55d21ff6f3526bf4fdecc` (Go 1.26.6). They cover every

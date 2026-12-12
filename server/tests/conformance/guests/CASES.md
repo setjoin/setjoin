@@ -6,7 +6,7 @@ are retained under `test-results/gofree-guests1`. Record one new test by exact
 selector with `GOFREE_RECORD_GO_BINARY` and `GOFREE_GO_SOURCE`. Existing files
 are exclusive-create; recording a whole target again intentionally fails.
 
-Replay: `cargo test -p setjoin-gateway --test guests`, with assigned owner/app
+Replay: `cargo test -p setjoind --test suite_admin guests::`, with assigned owner/app
 DSNs, `REQUIRE_DB=1`, recording variables unset and serial DB execution.
 The actual HTTP front door has no Go upstream during replay. User/mailbox IDs
 are distinct. Domain-scoped governed grants prove collection non-enumeration

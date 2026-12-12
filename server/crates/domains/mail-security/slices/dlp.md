@@ -1,7 +1,7 @@
 ## Slice `dlp`
 
 - `src/http/dlp.rs` handles five admin routes. The root `GET /link-protect`
-  interceptor in `bins/gateway/src/link_protect.rs` supplies the worker
+  interceptor in `crates/http-adapters/src/link_protect.rs` supplies the worker
   store to `src/http/link_protect.rs`. Its two interstitials live in
   `src/http/link_protect_pages.rs`. Pattern and anti-phish reads require
   `requireMailPerm`. Pattern writes need `mail.security`, anti-phish writes

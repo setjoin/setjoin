@@ -1,6 +1,6 @@
 # Push legacy-profile corpus (#356a)
 
-`bins/gateway/tests/jmap_push_profiles_recorded.rs` records frozen `mailserverd`
+`bins/setjoind/tests/jmap_push_profiles_recorded.rs` records frozen `mailserverd`
 once per `CRYPTO_ALGORITHM_PROFILE` (`standard`, `hybrid`, `smx`), with the
 fixture `JWT_SECRET` and the identity-login SM2 PEM mounted read-only.
 
@@ -23,7 +23,7 @@ jti/family/all revocation and live WS/SSE eviction for HS256 and SM2, and a
 mutant without legacy keys that must fail the standard `ws-hs256` golden.
 Normalization: the fixture mailbox id in SSE state frames.
 
-    cargo test --locked -p setjoin-gateway --test jmap_push_profiles_recorded -- --test-threads=1
+    cargo test --locked -p setjoind --test suite_misc -- jmap_push_profiles_recorded:: --test-threads=1
 
 `claims.json` (test `legacy_claim_decoding_matches_frozen_go`, standard profile,
 HS256) records Go's claim decoding: fractional and string-encoded JSON-number

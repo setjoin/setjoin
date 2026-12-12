@@ -9,13 +9,13 @@ catalog = json.loads(path.read_text())
 
 
 def selector(test):
-    return {"package":"setjoin-gateway","target":"suite_static_misc",
+    return {"package":"setjoind","target":"suite_static_misc",
             "test":f"gateway_config_runtime::{test}"}
 
 
 route = "POST /admin/reload"
 suite = {"listener":"gateway", "method":"POST", "path":"/admin/reload", "family":"F08", "command":"", "mutator":False,
-         "handler_sources":["server/bins/gateway/src/platform.rs", "server/crates/domains/platform/src/http/mod.rs", "server/bins/gateway/src/configuration/mod.rs", "server/bins/gateway/src/configuration/runtime.rs"], "cases":[],
+         "handler_sources":["server/crates/admin-adapters/src/platform.rs", "server/crates/domains/platform/src/http/mod.rs", "server/crates/http-adapters/src/configuration/mod.rs", "server/crates/http-adapters/src/configuration/runtime.rs"], "cases":[],
          "mutant":{"name":"changed-status",**selector("reload_status_mutant_is_rejected")}}
 for label,kind,test in [("success","success","reload_success_recording"),("cross-tenant","cross-tenant","reload_scoped_recording"),("invalid-input","invalid-input","reload_invalid_recording"),("denied","edge","reload_denied_recording"),("repeat","repeat","reload_repeat_recording")]:
     observation = {"request":{"method":"POST","path":"/admin/reload"},"response":raw["observation"][label],"effects":[],"audit":raw["observation"]["audit"] if label=="denied" else [],"notify":[]}

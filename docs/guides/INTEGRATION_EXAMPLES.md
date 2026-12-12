@@ -16,10 +16,10 @@ Every endpoint here is verified against the real handlers:
 |------------------------|--------------------------------------------------|
 | `/api/discover`        | `server/crates/domains/static`              |
 | `/auth/login`          | `server/bins/auth/src` (`Login`)            |
-| `/.well-known/jmap`, `/jmap` | `server/bins/gateway/src/jmap` (`Session`, `Request`) |
+| `/.well-known/jmap`, `/jmap` | `server/crates/domains/jmap` and `server/crates/http-adapters/src/jmap` |
 | `/caldav/`             | `server/crates/protocols/dav`               |
 | `/carddav/`            | `server/crates/protocols/dav`               |
-| route wiring           | `server/bins/gateway/src/main.rs`           |
+| route wiring           | `server/bins/setjoind/src/runtime/routes.rs` |
 
 For identity-source automation, use the admin-only full OpenAPI document and
 the bounded examples in

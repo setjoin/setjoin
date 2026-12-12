@@ -8,7 +8,8 @@ use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
 use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_gateway::{Gateway, RouteTable, TrustedProxies};
+use setjoind::{Gateway, RouteTable};
+use setjoin_http_adapters::TrustedProxies;
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -187,7 +188,7 @@ async fn auth_server(server: Arc<AuthServer>, mutant: bool) -> Server {
 }
 
 async fn gateway(auth: SocketAddr, record: Option<String>) -> Server {
-    let mut inventory: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED).unwrap();
+    let mut inventory: Value = serde_json::from_str(setjoind::inventory::BUNDLED).unwrap();
     inventory["routes"]
         .as_array_mut()
         .unwrap()
@@ -199,12 +200,12 @@ async fn gateway(auth: SocketAddr, record: Option<String>) -> Server {
         }
     }
     let gw = Gateway::new(
-        setjoin_gateway::Config {
+        setjoind::Config {
             upstream: record.as_ref().map(|u| u.parse().unwrap()),
             upstream_header_timeout: Duration::from_secs(30),
             trusted_proxies: TrustedProxies::parse("").unwrap(),
-            edge_limit: Some(setjoin_gateway::jmap::limit::EdgeLimit::for_front_door(
-                setjoin_gateway::jmap::limit::Limiter::new(60000, 60),
+            edge_limit: Some(setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
+                setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
             )),
         },
         RouteTable::proxy_all(),
@@ -1536,7 +1537,7 @@ cases! {
 /// GET and POST) are ON/rust-auth in the bundled inventory (#342).
 #[test]
 fn guest_invite_bundled_registrations_stay_off_go_auth() {
-    let inventory: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED).unwrap();
+    let inventory: Value = serde_json::from_str(setjoind::inventory::BUNDLED).unwrap();
     let mut seen: Vec<(String, String)> = Vec::new();
     for r in inventory["routes"].as_array().unwrap() {
         if r["path"] == PATH {

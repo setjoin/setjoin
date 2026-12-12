@@ -313,7 +313,7 @@ mod tests {
         };
         assert_eq!(
             body(S, 1, 0, "0", &first),
-            include_str!("../../../../../bins/gateway/tests/golden/go-list-1.json")
+            include_str!("../../../../../bins/setjoind/tests/golden/go-list-1.json")
         );
         let past_end = EmailListPage {
             email_state: 71,
@@ -322,7 +322,7 @@ mod tests {
         };
         assert_eq!(
             body(S, 1, 500, "0", &past_end),
-            include_str!("../../../../../bins/gateway/tests/golden/go-list-3.json")
+            include_str!("../../../../../bins/setjoind/tests/golden/go-list-3.json")
         );
         let empty_tag = EmailListPage {
             email_state: 71,
@@ -331,7 +331,7 @@ mod tests {
         };
         assert_eq!(
             body(S, 1, 0, "0", &empty_tag),
-            include_str!("../../../../../bins/gateway/tests/golden/go-list-5.json")
+            include_str!("../../../../../bins/setjoind/tests/golden/go-list-5.json")
         );
     }
 }

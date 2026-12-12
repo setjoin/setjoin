@@ -1,5 +1,5 @@
 //! Unsaved policy replay through a real HTTP session and disposable PostgreSQL.
-use crate::common;
+use crate::host_fixture as common;
 use serde_json::{json, Value};
 use std::{
     process::Command,

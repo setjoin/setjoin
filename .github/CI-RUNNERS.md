@@ -83,7 +83,7 @@ On every pull-request update: `light` (as quick check above) and `integration` r
 then a ~10 s gate job `aggregate`, the ruleset's required check, is red unless both succeeded. `integration` ends at once
 when no `server/` file other than `*.md` changed. Otherwise `scripts/ci/precheck-integration.py plan` selects test targets
 (rule in its docstring, fixtures in `selftest`, which runs first in the job): every `tests/*.rs` target of each changed
-package and of its normal/build reverse dependents when there are at most 5 of them; for `setjoin-gateway` and
+package and of its normal/build reverse dependents when there are at most 5 of them; for `setjoind` and
 `setjoin-auth` only targets whose test file changed or names a changed test helper or golden, or whose name matches a
 changed path (soft caps 30 and 20: over the cap, only changed or referencing test files run);
 nothing for `server/Cargo.toml`, `Cargo.lock` or `rust-toolchain*` changes. It runs them through

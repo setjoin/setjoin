@@ -479,8 +479,8 @@ mod tests {
 
     use super::*;
 
-    const GOLDEN: &str = include_str!("../../../../../../bins/gateway/data/jmap_methods.golden");
-    const INVENTORY: &str = include_str!("../../../../../../bins/gateway/route-inventory.json");
+    const GOLDEN: &str = include_str!("../../../../../../bins/setjoind/data/jmap_methods.golden");
+    const INVENTORY: &str = include_str!("../../../../../../bins/setjoind/route-inventory.json");
 
     fn run_answer<'a>(_: &'a Cx<'a>) -> Reply<'a> {
         Box::pin(async {

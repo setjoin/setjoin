@@ -75,8 +75,8 @@ echo "  TLS cert: OK"
 # ── 3. Build binaries ───────────────────────────────────────────────────
 echo "  Building setjoin-auth..."
 (cd "$ROOT/server" && cargo build --locked -p setjoin-auth) 2>&1 | tail -1
-echo "  Building setjoin-server (setjoin-gateway)..."
-(cd "$ROOT/server" && cargo build --locked -p setjoin-gateway) 2>&1 | tail -1
+echo "  Building setjoin-server (setjoind)..."
+(cd "$ROOT/server" && cargo build --locked -p setjoind) 2>&1 | tail -1
 rust_target="${CARGO_TARGET_DIR:-$ROOT/server/target}"
 cp -f "$rust_target/debug/setjoin-auth" "$TEST_DIR/setjoin-auth"
 cp -f "$rust_target/debug/setjoin-server" "$TEST_DIR/setjoin-server"

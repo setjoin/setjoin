@@ -1,7 +1,7 @@
 //! Shared AD/LDAP configuration loading, secret decryption, and AD password
 //! write-back seam (#301).
 //!
-//! Shared by `setjoin-gateway` (`AdRuntime`/`LdapRuntime`) and `setjoin-auth`
+//! Shared by `setjoind` (`AdRuntime`/`LdapRuntime`) and `setjoin-auth`
 //! (`AuthServer` post-commit `PUT /auth/password` write-back) so both binaries
 //! execute one fail-closed config/decryption path.
 use crate::ad::client::{AdClient, SrvResolver, SystemResolver};

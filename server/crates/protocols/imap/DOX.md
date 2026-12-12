@@ -62,7 +62,7 @@ hostile transports, admission); `tests/hooks.rs` covers the seams below.
   `reconcile`. Gateway #420 now feeds both operations with its process-local worker snapshot and NOTIFY stream.
 - **Login webhooks.** `AuthWebhooks` is the `mailserver/auth` CloudEvent seam. The gateway's
   `imap_runtime::AuthEvents` hands `auth.login`/`auth.login_failed` to the shared webhook
-  `Dispatcher` (#457; Go-recorded fake receiver, `bins/gateway/tests/imap_auth_webhooks_recorded.rs`).
+  `Dispatcher` (#457; Go-recorded fake receiver, `bins/setjoind/tests/imap_auth_webhooks_recorded.rs`).
   `WebhookPolicy::Unwired` drops them and is for protocol tests only; activation refuses it
   (`Server::webhooks_wired()`).
 
@@ -144,7 +144,7 @@ never sends unsolicited IDLE data and ends the session on disconnect.
 
 ## Activation (#345)
 
-Whole-listener swap in the gateway (`bins/gateway/src/imap_runtime.rs`,
+Whole-listener swap in the gateway (`bins/setjoind/src/imap_runtime.rs`,
 `activation.rs`): systemd holds the sockets (`FileDescriptorName=imap` for 143 with STARTTLS,
 `imaps` for 993 implicit TLS; the HTTP descriptor keeps working unnamed or under its unit
 name) and Go's listeners are switched off with `GO_LISTENERS_OFF=imap` (Go: `listenerEnabled`

@@ -15,7 +15,7 @@ use setjoin_authz::Authorized;
 use setjoin_http_wire::input::read_body;
 use setjoin_http_wire::response::request_id;
 
-/// Narrow worker-credential port for Global Address List queries (`WorkerPool` in `bins/gateway`).
+/// Narrow worker-credential port for Global Address List queries (`WorkerPool` in `bins/setjoind`).
 pub trait CardDavGalPort: Send + Sync {
     fn search_users<'a>(
         &'a self,

@@ -1,7 +1,7 @@
 # Conditional access (F03, #313/#314)
 
 `setjoin-conditional-access` depends only on foundation crates (`http-wire`, `authz`, `contracts`, `db`,
-`pg`) and no other family crate. The gateway adapter `bins/gateway/src/conditional_access.rs`
+`pg`) and no other family crate. The gateway adapter `crates/admin-adapters/src/conditional_access.rs`
 translates HTTP (one `Intercept`, a method/pattern `action()` table, one `gate()`); business
 authority stays in reducers. The actor comes from the sealed auth context; path ids, query
 strings and bodies name targets and never grant authority. Frozen Go is authoritative
@@ -73,7 +73,7 @@ seam, with condition traces, scope/exclusions, grant combination, AAL and remedi
 
 ## Slice `remaining` (#314)
 
-- Adapter `bins/gateway/src/conditional_access_more.rs` (`More` actions, one `serve`); the worker
+- Adapter `crates/admin-adapters/src/conditional_access_more.rs` (`More` actions, one `serve`); the worker
   executor (`ConditionalAccessRoute.worker`, `DB_WORKER_DSN`) serves the two reads/writes Go does on
   its worker pool: `sessions/log` and `/admin/user-risk` list and reset. Every write is a receipted
   command calling Go's reducer (`ca_named_location_set|restore`, `ca_auth_strength_set`,
@@ -89,7 +89,7 @@ seam, with condition traces, scope/exclusions, grant combination, AAL and remedi
   `directory_groups` and `user_group_members`; `ca_auth_strength_set` handles JSON null combinations
   and partial updates; `signin`/`why` emit `null` for NULL `source_ip`; `why-lookup` unknown user is
   404 `{"found":false}`; `impact` 22023 is 400 `request failed`.
-- Worker `user-risk` (`bins/gateway/src/user_risk_worker.rs`): `RUST_WORKERS_ON=user-risk` needs
+- Worker `user-risk` (`crates/worker-adapters/src/user_risk_worker.rs`): `RUST_WORKERS_ON=user-risk` needs
   `GO_WORKERS_OFF=user-risk`; reads `feature.user_risk` from the DB row each tick. Oracle
   `tests/user_risk_worker.rs` (overlay `tests/conformance/conditional-access/user_risk_tick_test.go.txt`).
 - Oracle `tests/ca_remaining_oracle/mod.rs`, target `ca_remaining`; batch driver `GOFREE_CA2_CASES`
@@ -103,7 +103,7 @@ exclusion precedence, Go condition order and `first_failed` diagnostics. Named l
 parsed IP networks; time windows use IANA zones (unknown zones fall back to UTC). Grant
 combination preserves `all`/`one`, unknown-grant denial, AAL/strength checks, device-bound
 approval and typed terms/risk remediation. Verification: `cargo test -p
-setjoin-conditional-access --test evaluation`. `evaluation_vectors` replays 63 independently recorded Go cases; `bins/gateway/tests/policy_store.rs` (`setjoin-gateway`) checks
+setjoin-conditional-access --test evaluation`. `evaluation_vectors` replays 63 independently recorded Go cases; `bins/setjoind/tests/policy_store.rs` (`setjoind`) checks
 real request-credential reads, invalidation and cold failure modes.
 
 `policy::eval::Engine` owns raw policy/location/strength metadata (30 s), independent
@@ -122,7 +122,7 @@ HTTP evidence: [shared corpus](../../../tests/conformance/authzgates/README.md).
 The policy model/store/evaluator lives in `setjoin_authz::policy` (#420) and is
 re-exported at the original `policy` namespace; consumers and tests are unchanged.
 
-Security fixes 2026-11-05 (#499, SECFIX3): `bins/gateway/tests/secfix3_policy.rs` covers the invalidate/reload,
+Security fixes 2026-11-05 (#499, SECFIX3): `bins/setjoind/tests/secfix3_policy.rs` covers the invalidate/reload,
 legacy step_up and geo-error fixes implemented in `setjoin-authz` `policy/runtime.rs`.
 
 ## Security fix: policies are confined to the caller's reach (#510, #467)
@@ -139,7 +139,7 @@ or 403 (the scope being written) before a write, and each statement repeats the 
 need the org-wide grant (403). Named location, auth strength and break-glass writes need the org-wide write grant, and
 simulate, why-lookup, coverage and the break-glass read the org-wide read grant (403); the
 sign-in log by user needs reach (by correlation id: org-wide); the sessions log is filtered by
-reach on the worker credential; a missing policy id is a plain 404 like a foreign one. Tests: `bins/gateway/tests/secfix4.rs`; mutant
+reach on the worker credential; a missing policy id is a plain 404 like a foreign one. Tests: `bins/setjoind/tests/secfix4.rs`; mutant
 `ca-policy-foreign` in `scripts/dev/test-secfix4-mutants.py`.
 
 Priority floor (owner decision 2026-11-06, #467): a caller without an org-wide `access.policy_write`

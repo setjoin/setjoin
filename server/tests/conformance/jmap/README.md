@@ -2,7 +2,7 @@
 
 Recorder rules (skipped cases, presets, client IP): `server/DOX.md#frozen-go-recording-workflow`.
 
-`bins/gateway/tests/jmap_recorded.rs` runs the real front door and sends one
+`bins/setjoind/tests/jmap_recorded.rs` runs the real front door and sends one
 signed request per case. It creates and removes a fresh isolated mailbox in the
 provided disposable database. The Rust replay installs the native JMAP route,
 unsets the Go upstream, and compares the checked-in Go response, request,
@@ -37,14 +37,14 @@ Run the ordinary replay with the database environment required by
 `server/AGENTS.md`:
 
 ```sh
-cargo test --locked -p setjoin-gateway --test jmap_recorded
+cargo test --locked -p setjoind --test suite_serial_mailsec_jmap jmap_recorded::
 ```
 
 To record a new case, run the frozen Go mailserver with JMAP coverage behind a
 loopback listener, configured to use the disposable database and to fetch
 `test-jwks.json` from a local HTTP server. Set `GOFREE_RECORD_UPSTREAM` to that
 Go listener and `GOFREE_GO_SOURCE` to the exact Go source commit, then run the
-single named case with `cargo test ... --test jmap_recorded CASE_NAME`.
+single named case with `cargo test ... --test suite_serial_mailsec_jmap jmap_recorded::CASE_NAME`.
 Recording installs a proxy-only route table so every request reaches Go;
 turning the retired Rust pilot flags OFF does not select Go. A second run with
 `GOFREE_RECORD_EFFECTS=1` records that case's companion row changes. Each file uses exclusive creation and cannot overwrite an existing
@@ -98,7 +98,7 @@ prefixed identity IDs independently of their numeric actor/alias IDs. Alias
 rows are included in complete effects. Database cancellation cases inject
 SQLSTATE 57014 into one existing reducer and restore its exact definition after
 the request. The final-phase Identity/set fault proves alias/user rollback.
-EmailSubmission (#317) uses `bins/gateway/tests/jmap_submission.rs` and the shared
+EmailSubmission (#317) uses `bins/setjoind/tests/jmap_submission.rs` and the shared
 `jmap_email_oracle` runner. Its requests declare the submission capability.
 The scheduled-send fixture uses a fixed future send time; replay still requires
 `REQUIRE_DB=1`, all assigned DSNs and `--test-threads=1`. Record with this exact

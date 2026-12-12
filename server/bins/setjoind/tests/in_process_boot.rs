@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use setjoin_boot::Subsystems;
 use setjoin_conformance::harness::Db;
-use setjoin_gateway::activation::{capture_from_env, SdNotify};
-use setjoin_gateway::configuration::{Runtime as ConfigRuntime, Settings};
+use setjoind::activation::{capture_from_env, SdNotify};
+use setjoin_http_adapters::configuration::{Runtime as ConfigRuntime, Settings};
 use tokio::net::UnixDatagram;
 use tokio_util::sync::CancellationToken;
 
@@ -30,7 +30,7 @@ async fn run_in_child(case: &'static str) -> bool {
         let db = Db::for_case("setjoind_in_process_boot")
             .expect("database fixture required (set TEST_DB_DSN or DB_DSN)");
         let tmp = tempfile::tempdir().expect("tempdir");
-        let cfg_path = crate::common::temp_config_file(tmp.path());
+        let cfg_path = crate::host_fixture::temp_config_file(tmp.path());
         let exe = std::env::current_exe().expect("current_exe");
         let app_dsn = db.app_dsn().to_owned();
         let worker_dsn = db.worker_dsn().to_owned();
@@ -50,12 +50,12 @@ async fn run_in_child(case: &'static str) -> bool {
                 .env("CONFIG_PATH", &cfg_path)
                 .env("LISTEN_ADDR", "127.0.0.1:0")
                 .env("GATEWAY_LISTEN", "127.0.0.1:0")
-                .env("JWT_SECRET", crate::common::TEST_JWT_SECRET)
+                .env("JWT_SECRET", crate::host_fixture::TEST_JWT_SECRET)
                 .env("JWT_SIGNING_ALG", "ES256")
                 .env("CRYPTO_ALGORITHM_PROFILE", "standard")
-                .env("DB_ENCRYPTION_KEY", crate::common::TEST_DB_ENC_KEY)
+                .env("DB_ENCRYPTION_KEY", crate::host_fixture::TEST_DB_ENC_KEY)
                 .env("AUDIT_HMAC_KEY", "setjoind-inproc-hmac-key-32-bytes!!")
-                .env("INTERNAL_API_KEY", crate::common::TEST_INTERNAL_KEY)
+                .env("INTERNAL_API_KEY", crate::host_fixture::TEST_INTERNAL_KEY)
                 .env("RUST_WORKERS_ON", "")
                 .env("GO_WORKERS_OFF", "")
                 .env_remove("NOTIFY_SOCKET")
@@ -138,8 +138,8 @@ async fn setjoind_run_subsystems_boots_and_shuts_down_in_process() {
 
 #[tokio::test]
 async fn cancelled_startup_closes_activated_ports_without_starting_peers_or_notifying() {
-    use setjoin_gateway::activation::Activated;
-    use setjoin_gateway::runtime::{run_with_options, RuntimeOptions};
+    use setjoind::activation::Activated;
+    use setjoind::runtime::{run_with_options, RuntimeOptions};
     use std::future::{poll_fn, Future};
     use std::task::Poll;
     use tokio::net::TcpListener;
@@ -152,7 +152,7 @@ async fn cancelled_startup_closes_activated_ports_without_starting_peers_or_noti
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
-    let (path, socket) = crate::common::bind_notify_socket(tmp.path());
+    let (path, socket) = crate::host_fixture::bind_notify_socket(tmp.path());
     let notify = SdNotify::from_socket(Some(path.to_string_lossy().into_owned()));
     let env = std::env::vars().collect::<Vec<_>>();
     let settings = Settings::load_ordered(&env).unwrap();
@@ -209,7 +209,7 @@ async fn cancelled_startup_closes_activated_ports_without_starting_peers_or_noti
                 .expect("cancelled boot")
                 .unwrap();
             TcpListener::bind(addr).await.expect("listener released");
-            let events = crate::common::drain_notify(&socket);
+            let events = crate::host_fixture::drain_notify(&socket);
             // Closed proves the deferred peer was dropped. Empty could mean
             // the host detached a task that simply has not been polled yet.
             let deferred = started.try_recv();
@@ -235,7 +235,7 @@ async fn auth_accepts_sigint_as_soon_as_readiness_is_announced() {
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
-    let (path, socket) = crate::common::bind_notify_socket(tmp.path());
+    let (path, socket) = crate::host_fixture::bind_notify_socket(tmp.path());
     let notify = SdNotify::from_socket(Some(path.to_string_lossy().into_owned()));
     let subsystems = Subsystems::parse("auth").unwrap();
     let env = std::env::vars().collect::<Vec<_>>();
@@ -279,14 +279,14 @@ async fn auth_accepts_sigint_as_soon_as_readiness_is_announced() {
         .await
         .expect("auth drain")
         .unwrap();
-    assert_eq!(crate::common::drain_notify(&socket), ["STOPPING=1"]);
+    assert_eq!(crate::host_fixture::drain_notify(&socket), ["STOPPING=1"]);
 }
 
 // A TLS preflight failure after accepting ownership of activated sockets
 // must close all local copies and cancel the shared host without READY.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auth_tls_failure_cancels_the_host_and_closes_every_activated_listener() {
-    use setjoin_gateway::activation::Activated;
+    use setjoind::activation::Activated;
     use tokio::net::TcpListener;
 
     if run_in_child(
@@ -348,7 +348,7 @@ async fn auth_tls_failure_cancels_the_host_and_closes_every_activated_listener()
                 .await
                 .expect("activated descriptor closed");
         }
-        assert!(crate::common::drain_notify(&socket).is_empty());
+        assert!(crate::host_fixture::drain_notify(&socket).is_empty());
         assert!(
             stop.is_cancelled(),
             "{selected}: host still running after failed startup"
@@ -360,8 +360,8 @@ async fn auth_tls_failure_cancels_the_host_and_closes_every_activated_listener()
 // past shutdown so process exit cannot mask a detached listener.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workers_and_listeners_drain_together_and_release_a_stalled_listener() {
-    use setjoin_gateway::activation::Activated;
-    use setjoin_gateway::runtime::{run_with_options, spawn_listen_hub, RuntimeOptions};
+    use setjoind::activation::Activated;
+    use setjoind::runtime::{run_with_options, spawn_listen_hub, RuntimeOptions};
     use tokio::net::TcpListener;
     use tokio::sync::{oneshot, Barrier};
     use tokio::time::timeout;

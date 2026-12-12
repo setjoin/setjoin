@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Monotonic CI coverage ratchet for Setjoin HTTP EdgeContract (#561).
 
-Reads `server/bins/gateway/route-inventory.json`, filters to contractable
+Reads `server/bins/setjoind/route-inventory.json`, filters to contractable
 non-JMAP / non-DAV / non-internal / non-SPA-catchall HTTP routes, and enforces:
   1. No new contractable route may be added without an OpenAPI 3.1 entry in
      `contracts/edge/openapi/edge.v1.yaml` (legacy uncovered set is a hard ceiling).
@@ -217,8 +217,11 @@ def diff_inventory_against_git(
     diff_base: str,
 ) -> set[str]:
     raw = git_show_optional(repo_root, diff_base, inventory_rel)
+    if raw is None and inventory_rel == "server/bins/setjoind/route-inventory.json":
+        # A PR can move the file and change a contract in the same diff.
+        raw = git_show_optional(repo_root, diff_base, "server/bins/gateway/route-inventory.json")
     if raw is None:
-        return set()
+        return set(extract_contractable_inventory(current_data))
     base_data = json.loads(raw)
     base_map = extract_contractable_inventory(base_data)
     curr_map = extract_contractable_inventory(current_data)
@@ -241,7 +244,7 @@ def main() -> int:
     parser.add_argument(
         "--inventory",
         type=pathlib.Path,
-        default=repo_root / "server" / "bins" / "gateway" / "route-inventory.json",
+        default=repo_root / "server" / "bins" / "setjoind" / "route-inventory.json",
     )
     parser.add_argument(
         "--openapi",
@@ -364,7 +367,7 @@ def main() -> int:
         try:
             inv_rel = args.inventory.resolve().relative_to(repo_root.resolve()).as_posix()
         except ValueError:
-            inv_rel = "server/bins/gateway/route-inventory.json"
+            inv_rel = "server/bins/setjoind/route-inventory.json"
         touched = diff_inventory_against_git(repo_root, inv_rel, inventory_data, args.diff_base)
         for route in sorted(touched - openapi_ops):
             errors.append(

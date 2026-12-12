@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 root=Path(__file__).resolve().parents[4]
 corpus=Path(__file__).resolve().parent
-inventory=root/'server/bins/gateway/route-inventory.json'
+inventory=root/'server/bins/setjoind/route-inventory.json'
 catalog=root/'server/tests/conformance/route-catalog.json'
 inv=json.loads(inventory.read_text());cat=json.loads(catalog.read_text())
 qualified={('POST','/auth/login'):'login',('GET','/auth/password-policy'):'policy',('GET','/.well-known/jwks.json'):'jwks',('GET','/health'):'health',('GET','/ready'):'ready'}

@@ -26,7 +26,7 @@ reducers = repo / "sql/reducers"
 if os.environ.get("REQUIRE_DB") != "1":
     sys.exit("REQUIRE_DB=1 and the assigned disposable DSNs are required")
 
-GATEWAY = "setjoin-gateway"
+GATEWAY = "setjoind"
 SEC = ("secfix4",)
 # (test target, test filter) pairs; every pair must fail under the mutant.
 ALIAS = [("suite_misc", "secfix4::alias_must_belong_to_the_mailbox_domain_for_a_scoped_admin")]

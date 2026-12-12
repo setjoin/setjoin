@@ -60,7 +60,7 @@ echo "webmail OK"
 
 say "4/5 Rust: production build + workspace compile-only check"
 bash "$ROOT/scripts/ci/build.sh" >/dev/null
-(cd "$ROOT/server" && cargo test --locked --no-run -p setjoin-gateway -p setjoin-auth >/dev/null)
+(cd "$ROOT/server" && cargo test --locked --no-run -p setjoind -p setjoin-auth >/dev/null)
 (cd "$ROOT/server" && cargo check --locked --workspace >/dev/null)
 echo "rust toolchain OK"
 

@@ -6,6 +6,48 @@
 //! [`AuthAuthority`] seam, one shared `DB_DIRECT_DSN` [`ListenHub`], strict
 //! pre-bind schema verification, hardened systemd socket activation +
 //! `sd_notify`, and a unified 30-second concurrent graceful shutdown drain.
+//!
+//! [`RouteTable`] resolves the compiled Edge registrations before selecting
+//! local adapters or the Rust auth authority. The front door also owns
+//! liveness ([`HEALTH_PATH`]) and compatibility counters ([`setjoin_http_adapters::metrics::PATH`]).
+//!
+//! Listeners accept HTTP/1.1 and prior-knowledge h2c, plus native TLS 1.2/1.3
+//! on an owned HTTPS descriptor. ALPN selects h2 or HTTP/1.1. Upgrades and
+//! streaming responses remain supported within Go's listener deadlines;
+//! upgraded sessions retain their application-owned lifetime.
+//!
+//! The gateway cannot mint an administrator from raw identity fields even
+//! when its authz dependency enables pg principal construction.
+//! ```compile_fail
+//! use setjoin_contracts::ids::{ActorId, Generation};
+//! fn issue(actor: ActorId) -> setjoin_pg::VerifiedAdmin {
+//!     setjoin_pg::mint::admin(actor, Generation(1))
+//! }
+//! ```
+//!
+//! The mint witness is private to the packages that establish authority.
+//! ```compile_fail,E0433
+//! use setjoin_contracts::ids::{ActorId, Generation};
+//! fn issue(actor: ActorId) -> setjoin_pg::VerifiedAdmin {
+//!     setjoin_pg::mint::admin(setjoin_pg_mint::AUTHORITY, actor, Generation(1))
+//! }
+//! ```
+
+mod router;
+pub use router::{Config, Gateway, HEALTH_PATH, PUBLIC_HEALTHZ_PATH};
+pub use routes::RouteTable;
+pub mod activation;
+pub mod cert_monitor;
+pub mod oidc_namespace;
+pub mod http_limits;
+pub mod imap_runtime;
+#[cfg(any(test, feature = "recorded-routes"))]
+pub mod inventory;
+pub mod routes;
+pub mod runtime;
+pub mod smtp_runtime;
+pub mod tls_runtime;
+mod unmatched;
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -17,9 +59,9 @@ use setjoin_auth::{AuthServer, InProcessAuthAuthority};
 use setjoin_authz::auth_authority::{AuthAuthority, RemoteAuthAuthority};
 use setjoin_authz::profile_jwt::ProfileKeys;
 use setjoin_boot::Subsystems;
-use setjoin_gateway::activation::{Activated, SdNotify};
-use setjoin_gateway::configuration::{Runtime as ConfigRuntime, Settings};
-use setjoin_gateway::runtime::{
+use crate::activation::{Activated, SdNotify};
+use crate::configuration::{Runtime as ConfigRuntime, Settings};
+use crate::runtime::{
     run_with_options, shutdown_signal, spawn_listen_hub, DeferredTask, RuntimeOptions,
     DEFAULT_DRAIN_TIMEOUT,
 };
@@ -109,7 +151,7 @@ where
 
 /// Default subsystem selection derived from `argv[0]` basename.
 ///
-/// - `setjoin-server` / `setjoin-gateway` -> `http,protocols,workers` (no `auth`)
+/// - `setjoin-server` / `setjoind` -> `http,protocols,workers` (no `auth`)
 /// - `setjoin-auth` -> `auth` only
 /// - `setjoind` (or any other name) -> `all`
 pub fn default_subsystems_for_argv0(argv0: &str) -> Subsystems {
@@ -154,14 +196,14 @@ pub fn run_cli() -> ExitCode {
     // Capture and scrub NOTIFY_SOCKET immediately so child processes never inherit it.
     let sd_notify = SdNotify::from_env_and_scrub();
 
-    if let Some(error) = setjoin_gateway::routes::override_error_from_env() {
+    if let Some(error) = crate::routes::override_error_from_env() {
         eprintln!("setjoind: {error}");
         return ExitCode::FAILURE;
     }
 
     // Release N+1 (#560): refuse retired built-in ACME env vars BEFORE std::env::vars(),
     // boot, DB pools, ListenHub, or any listener bind.
-    if let Some(error) = setjoin_gateway::acme::retirement_error_from_env() {
+    if let Some(error) = crate::acme::retirement_error_from_env() {
         eprintln!("setjoind: {error}");
         return ExitCode::FAILURE;
     }
@@ -201,7 +243,7 @@ pub fn run_cli() -> ExitCode {
     // building the Tokio runtime or running boot/schema checks, so FD 3+ is
     // never Tokio's own epoll/eventfd and any refusal closes every descriptor
     // with zero `accept()` calls.
-    let captured = match setjoin_gateway::activation::capture_from_env() {
+    let captured = match crate::activation::capture_from_env() {
         Ok(captured) => captured,
         Err(err) => {
             eprintln!("setjoind: {err}");
@@ -527,7 +569,7 @@ pub async fn run_subsystems(
         }
         if let Some(db) = notify_pool {
             let stop = shutdown.clone();
-            let worker = setjoin_gateway::notify_drain::NotifyIntentDrain::new(db);
+            let worker = crate::notify_drain::NotifyIntentDrain::new(db);
             active.spawn(async move {
                 worker.run_until(stop.cancelled_owned()).await;
             });
@@ -689,7 +731,7 @@ pub async fn run_subsystems(
     if !subsystems.workers {
         if let Some(pool) = injected_worker_pool.clone() {
             let stop = shutdown.clone();
-            let drainer = setjoin_gateway::notify_drain::NotifyIntentDrain::new(pool);
+            let drainer = crate::notify_drain::NotifyIntentDrain::new(pool);
             extra_tasks.push(Box::pin(async move {
                 drainer.run_until(stop.cancelled_owned()).await;
             }));
@@ -849,3 +891,9 @@ mod tests {
         assert!(parse_cli(["setjoind"], Some("invalid_subsystem")).is_err());
     }
 }
+
+use setjoin_http_adapters::{Body, BoxError, BoxFuture, Intercept, RequestContext, TrustedProxies, acme, assist, blob_retention, caldav, calendar, carddav, catchall, chat, chat_b, chat_channels, chat_compliance, chat_unfurl, compliance, configuration, contacts, dav_auth, drive, drive_native, exchange, exchange_deletion, f15, f16, federation_typing, http_gate, jmap, link_protect, mailboxes, meet, meet_livekit, proxy, retention_audit, rtc, search_facade, setup_control, subscription_sync, surface};
+
+use setjoin_admin_adapters::{admin_access_reviews, admin_agent, admin_identity, admin_identity_v2, admin_identity_v2_upgrade, admin_org_policies, admin_scope_sets, admin_sod, admin_users_lifecycle, agent, approvals, auth_admin, conditional_access, devices, directory_sync, guests, identity_self_service, mail_security, mail_security_tls, mail_security_trace, mailbox_io, migration, migration_runner, offline, platform, platform_jobs, platform_storage, platform_terms, platform_updates, platform_webhooks, rules, scim, smime_trust, user_settings};
+
+use setjoin_worker_adapters::{admin_job_workers, blob_cleanup, booking_worker, cron_catalog, directory_sync_workers, dmarc_report, drive_workers, guest_worker, health_alerts, mail_workers, mdm_notify, meet_worker, notify_drain, push_drain, recovery_worker, secevents, smtp_events, smtp_outbound, spam_trainer, supervisor, switch_observer, tls_rpt, user_risk_worker, webhook};

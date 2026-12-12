@@ -2,7 +2,7 @@
 //! `--version` compatibility, fail-closed subsystem immutability, and unified
 //! `setjoind --subsystems=all` static-TLS & ACME smoke tests (#544).
 
-use crate::common;
+use crate::host_fixture as common;
 
 use std::net::TcpListener;
 use std::os::fd::AsRawFd;

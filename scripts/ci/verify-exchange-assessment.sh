@@ -47,7 +47,7 @@ core() {
     "$ROOT/sql/tests/exchange_assessment_reducers.pg" \
     "$ROOT/sql/tests/exchange_assessment_evidence_lifecycle.pg" \
     "$ROOT/sql/tests/exchange_assessment_import.pg"
-  case_run EX-CORE-RUST bash -c "cd '$ROOT/server' && cargo test --locked -p setjoin-directory-sync && cargo test --locked -p setjoin-gateway --test suite_recovery"
+  case_run EX-CORE-RUST bash -c "cd '$ROOT/server' && cargo test --locked -p setjoin-directory-sync && cargo test --locked -p setjoind --test suite_recovery"
   case_run EX-CORE-WEB-CHECK npm --prefix "$ROOT/webmail" run check
   case_run EX-CORE-WEB-UNIT bash -c "cd '$ROOT/webmail' && npx vitest run src/lib/admin/consoles.test.ts 'src/routes/admin/(mail)/exchange-replacement/exchange-replacement.test.ts'"
   case_run EX-CORE-WEB-E2E bash "$ROOT/scripts/ci/playwright-supported.sh" -- npm --prefix "$ROOT/webmail" run test:e2e -- --config playwright.exchange.config.ts

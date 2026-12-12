@@ -1,5 +1,5 @@
 //! LDAP sync runtime (#380): wire client, filter admission, and shared helpers.
-//! Background worker engines live in `bins/gateway/src/directory_sync_workers/`.
+//! Background worker engines live in `crates/worker-adapters/src/directory_sync_workers/`.
 pub mod admin;
 pub mod client;
 pub mod filter;

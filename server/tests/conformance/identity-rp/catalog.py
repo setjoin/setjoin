@@ -84,7 +84,7 @@ def main():
             row_path = directory / (stem + "-rows.json")
             immutable(row_path, rows)
             grouped.setdefault(doc["route"], []).append((golden, row_path, doc))
-    inventory_path = ROOT / "server/bins/gateway/route-inventory.json"
+    inventory_path = ROOT / "server/bins/setjoind/route-inventory.json"
     catalog_path = ROOT / "server/tests/conformance/route-catalog.json"
     inventory = json.loads(inventory_path.read_text())
     catalog = json.loads(catalog_path.read_text())

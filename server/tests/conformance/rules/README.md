@@ -2,7 +2,7 @@
 
 Recorder rules (skipped cases, presets, client IP): `server/DOX.md#frozen-go-recording-workflow`.
 
-Run `cargo test --locked -p setjoin-gateway --test suite_calendar_mail rules:: -- --test-threads=1`
+Run `cargo test --locked -p setjoind --test suite_calendar_mail rules:: -- --test-threads=1`
 with `REQUIRE_DB=1`, `TEST_DB_DSN`/`DB_DSN`/`DB_DIRECT_DSN` pointing at an
 owned disposable schema and `DB_APP_DSN` at its request credential. Normal
 replay configures no upstream and asserts both proxy counters remain zero.

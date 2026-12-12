@@ -27,8 +27,8 @@ Replay (assigned disposable DB, all required DSNs and `REQUIRE_DB=1`):
 
 ```sh
 cargo test --locked -p setjoin-mail-security --test spam_model -- --test-threads=1
-cargo test --locked -p setjoin-gateway --test spam_trainer_recorded -- --test-threads=1
-cargo test --locked -p setjoin-gateway --test spam_trainer_startup -- --test-threads=1
+cargo test --locked -p setjoind --test suite_serial_drain -- spam_trainer_recorded:: --test-threads=1
+cargo test --locked -p setjoind --test suite_misc -- spam_trainer_startup:: --test-threads=1
 ```
 
 Recording-only overlays are `drain/spam_model_test.go.txt` and

@@ -141,7 +141,7 @@ class LaneShardPlanUnit(unittest.TestCase):
         """Exercise the real repository manifest (1,096 coverage entries) with a synthetic lane-list
         containing all real coverage cases plus 13,000 non-coverage tests."""
         adequacy = self.mod.load_adequacy_module(ROOT)
-        inv = json.loads((ROOT / "server/bins/gateway/route-inventory.json").read_text())
+        inv = json.loads((ROOT / "server/bins/setjoind/route-inventory.json").read_text())
         cat = json.loads((ROOT / "server/tests/conformance/route-catalog.json").read_text())
         _, suites = adequacy.check(ROOT, inv, cat)
         self.assertGreaterEqual(len(suites), 1096)

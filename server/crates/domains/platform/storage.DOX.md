@@ -2,7 +2,7 @@
 
 [Platform](DOX.md) routes requests through `src/http/jobs.rs`.
 `src/storage_runtime.rs` owns admission, worker sequencing and shutdown.
-`bins/gateway/src/platform_storage.rs` supplies the SQL and S3 adapters.
+`crates/admin-adapters/src/platform_storage.rs` supplies the SQL and S3 adapters.
 
 Storage metadata, blob catalog repair and migration jobs are server-wide objects.
 Go gates status with Mail-console permissions and mutations with `system.config`;

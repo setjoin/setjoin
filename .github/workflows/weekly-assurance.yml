@@ -240,7 +240,7 @@ jobs:
         run: |
           set -euo pipefail
           export CARGO_BUILD_JOBS=4
-          (cd server && cargo build --locked -p setjoin-auth -p setjoin-gateway)
+          (cd server && cargo build --locked -p setjoin-auth -p setjoind)
       - name: Run Schemathesis against EdgeContract OpenAPI 3.1
         run: |
           set -euo pipefail

@@ -9,7 +9,7 @@
 //! 5. Strict surface isolation (`sja_...` rejected on HTTP/JMAP/settings; human JWT rejected on `/mcp` and `/api/v1/agent/me`).
 //! 6. Step-up gated widening (`PATCH`), immediate revocation (`DELETE`), immediate disabled-user fail-closed, and metadata-only `GET /api/v1/agent/audit`.
 
-use crate::common;
+use crate::host_fixture as common;
 use serde_json::{json, Value};
 use std::process::Command;
 use std::time::Duration;

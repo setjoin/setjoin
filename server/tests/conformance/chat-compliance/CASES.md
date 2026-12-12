@@ -15,8 +15,7 @@ is denied; spoofed signed claims do not restore revoked grants.
 
 Record/replay with the ticket's private disposable database and owner/app/direct
 credentials, `REQUIRE_DB=1`, and `--test-threads=1`. Native replay has no Go
-upstream. Run `cargo test --locked -p setjoin-gateway --test
-chat_compliance_recorded -- --test-threads=1`. Recording additionally needs
+upstream. Run `cargo test --locked -p setjoind --test suite_chat -- chat_compliance_recorded:: --test-threads=1`. Recording additionally needs
 `GOFREE_RECORD_GO_BINARY`, `GOFREE_GO_SOURCE`, `GOFREE_RESOURCE_LEDGER`, and
 `GOFREE_RESOURCE_PREFIX=gofree-compl3`. Containers are removed by the recorder's
 RAII owner; fixture cleanup runs even when the comparison fails.

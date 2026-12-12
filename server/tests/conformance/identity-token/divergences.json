@@ -46,7 +46,7 @@
     "reviewer": "owner 2026-11-14",
     "reviewed": true,
     "review": "owner ruling 2026-11-14 (#355a): DAV/Drive Basic accepts app passwords only",
-    "secure_test": "bins/gateway/tests/drive_native_token.rs::drive_native_basic_account_password_refused"
+    "secure_test": "bins/setjoind/tests/drive_native_token.rs::drive_native_basic_account_password_refused"
   },
   {
     "baseline": "goldens/bootstrap-bound-rows.json",

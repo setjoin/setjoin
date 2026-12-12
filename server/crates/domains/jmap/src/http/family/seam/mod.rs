@@ -308,7 +308,7 @@ mod tests {
     use super::literals;
     use super::{CALENDAR_A3_METHODS, WORKER_METHODS, WORKER_TASK_METHODS};
 
-    const GOLDEN: &str = include_str!("../../../../../../../bins/gateway/data/jmap_methods.golden");
+    const GOLDEN: &str = include_str!("../../../../../../../bins/setjoind/data/jmap_methods.golden");
 
     /// Substrings no scanned file may contain once its exact exceptions are removed.
     const FORBIDDEN: &[&str] = &[

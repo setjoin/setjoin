@@ -1,6 +1,6 @@
 -- system_has_users.sql — Wave 1.8C (V288, #546d)
 -- Narrow pure-boolean first-boot setup predicate for the public `/` -> `/setup`
--- check (crates/domains/static/src/website.rs, bins/gateway/src/catchall.rs).
+-- check (crates/domains/static/src/website.rs, crates/http-adapters/src/catchall.rs).
 -- Under V288 FORCE RLS on public.users, unscoped setjoin_app sees 0 rows in
 -- users; this worker-owned SECURITY DEFINER helper returns ONLY a single
 -- boolean (EXISTS (SELECT 1 FROM public.users)) without disclosing any user row

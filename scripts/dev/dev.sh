@@ -5,7 +5,7 @@ echo "==> Starting full local stack (PostgreSQL, PgBouncer, SeaweedFS, gateway)"
 
 # ── Build ────────────────────────────────────────
 echo "  Building setjoin-auth and setjoin-server..."
-(cd "$ROOT/server" && cargo build --locked -p setjoin-auth -p setjoin-gateway)
+(cd "$ROOT/server" && cargo build --locked -p setjoin-auth -p setjoind)
 rust_target="${CARGO_TARGET_DIR:-$ROOT/server/target}"
 
 # ── Check prerequisites ──────────────────────────

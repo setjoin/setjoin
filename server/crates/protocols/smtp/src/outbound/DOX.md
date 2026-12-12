@@ -185,7 +185,7 @@ as TLS failures. Writes remain independent best-effort worker statements (loggin
 DB errors including missing `tls_rpt_sessions` instead of swallowing them);
 existing rows retain their first failure/URI on conflict. Active schema still
 lacks `tls_rpt_sessions`; tests create/drop the compatibility table on disposable
-DBs. Report submission/scheduling belongs to #323 (`setjoin-gateway::tls_rpt`).
+DBs. Report submission/scheduling belongs to #323 (`setjoind::tls_rpt`).
 
 `with_live_features` reloads the four flags from the authoritative registry state
 and rows. Invalid/missing registry state rejects production worker startup. A

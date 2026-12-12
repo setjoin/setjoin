@@ -1288,7 +1288,7 @@ mod tests {
     use super::*;
     use crate::http::family::{always, Gate, Method, Reply};
 
-    const GOLDEN: &str = include_str!("../../../../../../../bins/gateway/data/jmap_methods.golden");
+    const GOLDEN: &str = include_str!("../../../../../../../bins/setjoind/data/jmap_methods.golden");
 
     #[test]
     fn owner_bound_accepts_only_anchored_reducer_calls() {

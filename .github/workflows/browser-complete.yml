@@ -96,7 +96,7 @@ jobs:
         run: |
           rustc --version
           cargo --version
-          cargo build --locked -p setjoin-auth -p setjoin-gateway -p setjoin-mailctl
+          cargo build --locked -p setjoin-auth -p setjoind -p setjoin-mailctl
 
       - name: Install PostgreSQL client and jq
         run: |

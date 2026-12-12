@@ -27,7 +27,7 @@
 source "$(dirname "$0")/../_base.sh"
 
 PINNED_FILE="$ROOT/scripts/api-pinned-prefixes.txt"
-INVENTORY="${ROUTE_INVENTORY_FILE:-$ROOT/server/bins/gateway/data/route-inventory.json}"
+INVENTORY="${ROUTE_INVENTORY_FILE:-$ROOT/server/bins/setjoind/data/route-inventory.json}"
 INVENTORY_READER="$ROOT/scripts/guards/route-inventory-json.mjs"
 ROUTES_DIR="$ROOT/webmail/src/routes"
 WEBMAIL_SRC="$ROOT/webmail/src"

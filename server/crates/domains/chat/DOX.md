@@ -104,7 +104,7 @@ is process-local state and Go's copy is retained until Go deletion.
 
 ## Part B adapters
 
-`gateway/src/chat_b.rs::ChatBRoute` and `src/members.rs` provide
+`crates/http-adapters/src/chat_b.rs::ChatBRoute` and `src/members.rs` provide
 qualified end-user reads and message edit/delete, reaction, pin, bookmark,
 poll vote/close and scheduled cancellation writes. Part B reuses Part A’s bounded
 body reader, typed fields and Chat error projection. All request writes use
@@ -216,7 +216,7 @@ the saves query-failure 500 without changing canonical SQL. No accepted divergen
 Presence uses the shared WebSocket/SSE #318/#319 connection registry. Its three
 original frozen-Go floors replay natively in `chat_deferred_recorded` (#418); live
 connection, guest-scope and revocation cases remain in the push/SSE oracles. Translation moved to #271: `POST /chat/messages/{id}/translate` is served
-by `bins/gateway/src/translate.rs` after `ChatBRoute`'s feature, entitlement and
+by `crates/http-adapters/src/translate.rs` after `ChatBRoute`'s feature, entitlement and
 authentication chain (see [Static and Assist](../static/DOX.md)); its recordings
 are in `tests/conformance/static1/goldens/translate-*` (provider exchange and
 pre-egress `chat_access_audit` observed). `members::translate_egress` is the one
@@ -257,7 +257,7 @@ as in frozen Go. The shared guest-domain corpus covers read and denied-create by
 
 `src/channels.rs::changes` reads `chat_changes_since($1,$2,$3,$4)` inside a scoped
 `READ ONLY` transaction under the verified actor (`app.current_user_id`), and
-`bins/gateway/src/chat_channels.rs` exposes `GET /api/chat/channels/{id}/changes?since=<seq>&limit=<n>`
+`crates/http-adapters/src/chat_channels.rs` exposes `GET /api/chat/channels/{id}/changes?since=<seq>&limit=<n>`
 (aliased to `GET /chat/channels/{id}/messages/since` in `inventory.rs` so the frozen Go
 route census stays untouched while leaving `/messages/since` unchanged). SQLSTATE `BZ011`
 (pruned cursor, future cursor, or compliance purge `'resync'` sentinel) maps to HTTP `409 Conflict`

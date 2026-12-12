@@ -23,7 +23,7 @@ Edge-only plain `serde` DTOs generated from `contracts/edge/openapi/edge.v1.yaml
 ## Verification
 
 - `cargo test --locked -p setjoin-edge-contract`
-- `cargo test --locked -p setjoin-gateway --lib inventory::`
+- `cargo test --locked -p setjoind --lib inventory::`
 - `bash scripts/guards/check-edge-contract-drift.sh`
 - `bash scripts/guards/check-edge-contract-ratchet.sh`
 - `bash scripts/guards/check-openapi-proc-macro-ban.sh`

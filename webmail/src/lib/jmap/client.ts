@@ -102,9 +102,9 @@ export function resetJmapAuthContext(): void {
 
 // ── Capability table (c4) ─────────────────────────────────────────────────
 // One table, keyed by method-type prefix, mirroring the server's JMAP method
-// registry (`server/bins/gateway/src/jmap/`). The vitest
+// registry (`server/crates/domains/jmap/src/http/family/`). The vitest
 // in client.test.ts reads the server's golden artifact
-// (`server/bins/gateway/data/jmap_methods.golden`) and pins every method row against
+// (`server/bins/setjoind/data/jmap_methods.golden`) and pins every method row against
 // this table, so the two sides cannot drift silently.
 const CORE = "urn:ietf:params:jmap:core";
 const MAIL = "urn:ietf:params:jmap:mail";

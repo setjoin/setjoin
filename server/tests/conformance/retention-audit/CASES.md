@@ -25,7 +25,7 @@ status mutant. Family effect mutants must use the normal golden comparator.
 Unknown COMMIT results return an operation ID and never replay a mutation.
 
 Record and replay with `REQUIRE_DB=1`, assigned disposable owner/app/direct DSNs,
-and `cargo test --locked -p setjoin-gateway --test retention_audit_recorded --
+and `cargo test --locked -p setjoind --test suite_chat -- retention_audit_recorded::
 --test-threads=1`. Recording additionally supplies `GOFREE_RECORD_GO_BINARY`,
 `GOFREE_GO_SOURCE`, `GOFREE_RESOURCE_PREFIX=gofree-compl2` and a resource ledger.
 Goldens retain exact response-body bytes, except declared volatile fixture IDs,

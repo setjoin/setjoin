@@ -93,15 +93,14 @@ signed-message case below. Owned PID-specific `gofree-smtp6-*` client containers
 and images are removed.
 
 The gateway supplies `smtp_events::DeliveryEvents(Dispatcher)`; no separate
-executor or Go dispatch path exists. `bins/gateway/tests/smtp_events_recorded.rs`
+executor or Go dispatch path exists. `bins/setjoind/tests/smtp_events_recorded.rs`
 compares the frozen-Go `mail.received` requests, signatures and delivery rows:
 organization and recipient-self subscriptions receive both messages; a foreign
 self owner, inactive subscription and unrelated event type receive none.
 Record via the existing drain harness and `smtp_received_tick_test.go.txt`, with
 `GOFREE_RECORD_DRAIN=all`, `GOFREE_GO_SOURCE=<full frozen Go sha>`, an owned
 `GOFREE_ORACLE_CONTAINER_PREFIX=gofree-smtp1-*` and `GOFREE_RESOURCE_LEDGER`.
-Native replay: `cargo test --locked -p setjoin-gateway --test smtp_events_recorded
--- --test-threads=1`. Durable-enrolled delivery is owned by the shared publication
+Native replay: `cargo test --locked -p setjoind --test suite_serial_drain -- smtp_events_recorded:: --test-threads=1`. Durable-enrolled delivery is owned by the shared publication
 worker; the compatibility sink only dispatches when the committed reducer says
 publication was not enrolled.
 

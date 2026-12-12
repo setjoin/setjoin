@@ -8,7 +8,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/dmarc_report_recorded.rs::mailto_basic_tick"
+    "secure_test": "bins/setjoind/tests/dmarc_report_recorded.rs::mailto_basic_tick"
   },
   {
     "baseline": "goldens/dmarc-report-failures-fail.json",
@@ -19,7 +19,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/dmarc_report_recorded.rs::failures_fail_tick"
+    "secure_test": "bins/setjoind/tests/dmarc_report_recorded.rs::failures_fail_tick"
   },
   {
     "baseline": "goldens/dmarc-report-rua-forms.json",
@@ -30,7 +30,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/dmarc_report_recorded.rs::rua_forms_tick"
+    "secure_test": "bins/setjoind/tests/dmarc_report_recorded.rs::rua_forms_tick"
   },
   {
     "baseline": "goldens/dmarc-report-two-uris.json",
@@ -41,7 +41,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/dmarc_report_recorded.rs::two_uris_tick"
+    "secure_test": "bins/setjoind/tests/dmarc_report_recorded.rs::two_uris_tick"
   },
   {
     "baseline": "goldens/dmarc-report-null-policy.json",
@@ -52,7 +52,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/dmarc_report_recorded.rs::null_policy_tick"
+    "secure_test": "bins/setjoind/tests/dmarc_report_recorded.rs::null_policy_tick"
   },
   {
     "baseline": "goldens/dmarc-report-mixed-age.json",
@@ -63,6 +63,6 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/dmarc_report_recorded.rs::mixed_age_tick"
+    "secure_test": "bins/setjoind/tests/dmarc_report_recorded.rs::mixed_age_tick"
   }
 ]

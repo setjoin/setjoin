@@ -59,7 +59,7 @@ operation-ID generation fails, before starting a command.
   after 75 bytes. iMIP drops carriage returns and counts the continuation
   space toward each line's 75-byte limit.
 - `POST /calendar/subscriptions` (#298) is ON: the detached first fetch is the
-  gateway's `SyncKick` (`bins/gateway/src/subscription_sync.rs`), which the
+  gateway's `SyncKick` (`crates/http-adapters/src/subscription_sync.rs`), which the
   gateway installs only when that worker runs in Rust; without it the route still
   commits the subscription row and returns 201 without an immediate worker kick.
 - The `calendar-subscription-sync` worker (`src/worker/subscription_sync.rs`,
@@ -99,7 +99,7 @@ operation-ID generation fails, before starting a command.
 
 ## Oracle
 
-`cargo test -p setjoin-gateway --test suite_calendar_mail -- calendar::` replays frozen-Go recordings
+`cargo test -p setjoind --test suite_calendar_mail -- calendar::` replays frozen-Go recordings
 (`tests/conformance/calendar/goldens`) with real HTTP, SQL, object-store and NOTIFY
 observations and no Go upstream; record with `GOFREE_RECORD_GO_BINARY` and
 `GOFREE_GO_SOURCE`. The workers have `--test booking_expiry` (seed plus one tick of
@@ -108,7 +108,7 @@ Go's real `Sweeper.Run` through an overlay) and `--test subscription_sync` (real
 record). The `booking_expiry_startup::` and `subscription_sync_startup::`
 checks run in `--test suite_misc`.
 Case list and Go quirks: [CASES.md](../../../tests/conformance/calendar/CASES.md).
-Replay contacts with `cargo test -p setjoin-gateway --test suite_calendar_mail -- contacts::`.
+Replay contacts with `cargo test -p setjoind --test suite_calendar_mail -- contacts::`.
 The goldens live in
 `tests/conformance/contacts/goldens`, cases in [CASES.md](../../../tests/conformance/contacts/CASES.md).
 
@@ -234,4 +234,4 @@ contacts and GAL authority, serialization, journal effects and qualification.
 - Subscription cap (#423): `subscription_count(exec, actor)` counts in the caller's user scope, so it sees its rows under the RLS-bound credential (Go counted on the unscoped pool, saw 0). Mutant `subscription-cap-unscoped`.
 - CalDAV timezone cache (#426/#512): keyed by (calendar, TZID); `timezone_catalog` returns the calendar id. Mutant `caldav-tz-global-key` (golden `propfind-timezone-foreign` re-baselined).
 - GAL (#427/#512): `gal_users` shows a manager's name only when the manager is itself in `directory_visible_users` for the caller. Mutant `gal-manager-disclosed`.
-- Tests: `bins/gateway/tests/secfix6.rs`, `scripts/dev/test-secfix6-mutants.py`.
+- Tests: `bins/setjoind/tests/secfix6.rs`, `scripts/dev/test-secfix6-mutants.py`.

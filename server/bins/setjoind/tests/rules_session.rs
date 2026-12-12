@@ -1,5 +1,5 @@
 //! Shared real server and authenticated sessions for personal rules and rescue tests.
-use crate::common;
+use crate::host_fixture as common;
 use serde_json::{json, Value};
 use std::{net::SocketAddr, path::Path, process::Command, time::Duration};
 use tokio_postgres::{Client, NoTls};

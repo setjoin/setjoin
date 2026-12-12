@@ -30,8 +30,6 @@ entities.json
 .playwright-mcp/
 .hvigor/
 gateway
-# The Rust front-door gateway crate is source, not a build output (#220).
-!/server/bins/gateway/
 /authserver/authserverd
 /mailserver/mailserverd
 /mailserver/setjoin-updater

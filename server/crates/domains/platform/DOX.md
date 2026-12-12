@@ -18,7 +18,7 @@ and `src/telemetry.rs` hold discovery, retired ACME preflight and event
 processing. The gateway manages connections and supervised task lifetimes.
 `cargo test -p setjoin-platform --test domain_seams` checks the public
 interfaces. `suite_serial_platform` and `suite_serial_drain` in
-`setjoin-gateway` replay the recorded HTTP and worker effects.
+`setjoind` replay the recorded HTTP and worker effects.
 
 ## Slice map (all 121 F08 inventory entries, exactly one slice each)
 
@@ -31,7 +31,7 @@ Guard: `inventory_guard::platform_slice_ownership_is_exhaustive_and_disjoint`.
 | `jobs-storage` (#301) | 14: `/admin/jobs/*`, `/admin/storage/*` | 14 ON; storage execution (#459) is documented in [storage.DOX.md](storage.DOX.md) |
 | `webhooks` (#302) | 6: `/admin/webhooks*` | ON (`src/webhooks.rs`, `webhook_secret.rs`) |
 | `terms-remaining` (#303, `src/http/terms/mod.rs`) | 29: terms, domains, branding, federation peers, DNS, alerts, apps, monitor, reports, `/setup/status`, `/terms/*` | 29 ON (27 platform + 2 `rust-auth` #363) |
-| `configuration` (#414, `src/http/mod.rs`) | 1: `POST /admin/reload` | ON; [gateway configuration contract](../../../bins/gateway/DOX.md#gateway-configuration-414) |
+| `configuration` (#414, `src/http/mod.rs`) | 1: `POST /admin/reload` | ON; [gateway configuration contract](../../../bins/setjoind/DOX.md#gateway-configuration-414) |
 | `secevents` (#304) | none: worker-only slice | n/a |
 | `acme-control` (#305) | 9: the ACME :80 listener and the unix setup control socket (3 ON, see below); the 6 federation test-harness routes stay OFF | 3 ON |
 
@@ -100,7 +100,7 @@ stay at the root); `inventory.rs` mounts family 8's `/admin/` entries accordingl
 | `setup` (#364, `src/http/terms/mod.rs`) | `GET /setup/status` (1) | ON |
 | `terms` aliases (#363, `bins/auth/src/issuance.rs`) | `GET /terms/pending`, `POST /terms/accept` (2) | ON (`rust-auth`) |
 
-Gateway `/terms/*` aliases (#363): `GET /terms/pending` and `POST /terms/accept` are ON via `rust-auth` (`setjoin-auth` owns the handlers; gateway `inventory.rs` `PINNED_AND_MOUNTED` mounts both root and `/api/terms/*` and strips `/api` before forwarding). Note `IDENTITY_WRITE` is also exported in `setjoin_platform` for `#365` (`bins/gateway/src/auth_admin.rs`).
+Gateway `/terms/*` aliases (#363): `GET /terms/pending` and `POST /terms/accept` are ON via `rust-auth` (`setjoin-auth` owns the handlers; gateway `inventory.rs` `PINNED_AND_MOUNTED` mounts both root and `/api/terms/*` and strips `/api` before forwarding). Note `IDENTITY_WRITE` is also exported in `setjoin_platform` for `#365` (`crates/admin-adapters/src/auth_admin.rs`).
 
 `GET /setup/status` (#364) is public (no session, no gate) under Go's `setupLimit` (60 per
 minute per IP, the front-door bucket). It counts `users` on the worker credential
@@ -108,7 +108,7 @@ minute per IP, the front-door bucket). It counts `users` on the worker credentia
 `{"initialized":false}` only for an empty table, the mux's bare 404 for any user or a failed
 count. Go pins `/setup` at the root and also serves it through the literal `/api` mount, so
 `inventory.rs` (`PINNED_AND_MOUNTED`) claims both spellings for the native row.
-The gateway installs one intercept in `bins/gateway/src/platform_terms.rs`.
+The gateway installs one intercept in `crates/admin-adapters/src/platform_terms.rs`.
 `src/http/terms/mod.rs` maps routes to handlers in `src/http/terms/<group>.rs`.
 
 ### Group `terms`
@@ -139,7 +139,7 @@ The gateway installs one intercept in `bins/gateway/src/platform_terms.rs`.
   shared across `/health` and `/admin/health` via one `setjoin_static::health::HealthGate`
   (#295). The ok-to-error `system.health_alert` goes through the optional `health::Alerts`
   observer that the gateway wires to the shared dispatcher (#457; one transition tracker shared
-  with the public `/health`, `bins/gateway/tests/health_alerts_recorded.rs`). Probes (`sfu`,
+  with the public `/health`, `bins/setjoind/tests/health_alerts_recorded.rs`). Probes (`sfu`,
   `egress`, `asr`) run when the LiveKit environment configures them; their error text is Rust's
   own. A `health_history` row with NULL `details` renders `""` instead of failing with 500
   (#236).
@@ -273,7 +273,7 @@ by `scripts/guards/check-gofree-oracle-adequacy.py` like the captions bot). Buil
 (`#560`; `src/acme.rs` now enforces a fail-closed startup error directing operators to
 `docs/guides/EDGE_TLS_ACME_MIGRATION.md`).
 
-- **Setup control socket** (`src/setup_control.rs`, socket in `bins/gateway/src/setup_control.rs`, restore engine in
+- **Setup control socket** (`src/setup_control.rs`, socket in `crates/http-adapters/src/setup_control.rs`, restore engine in
   `setjoin-backup::restore`): `RUST_WORKERS_ON=setup-control`. Socket 0600 (born 0700), directory
   0750, refuses a relative path, a non-socket path and an active socket; `X-Setup-Token` compared
   constant-time, empty token answers 503; preflight/restore refuse once any user exists.
@@ -333,7 +333,7 @@ for DNS, fake S3 capture for branding). Pinned routes (`scripts/api-pinned-prefi
 ## Recovery administration (#455)
 
 `src/http/recovery_admin.rs` extends the updates-deploy intercept.
-`bins/gateway/src/platform_recovery_admin.rs` provides the worker store
+`crates/admin-adapters/src/platform_recovery_admin.rs` provides the worker store
 and local feature cache.
 The worker credential executes the existing recovery reducers; the verified token supplies
 its actor. Storage/continuity readiness comes from the same F16 startup configuration;

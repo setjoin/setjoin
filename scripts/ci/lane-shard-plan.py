@@ -287,7 +287,7 @@ def main(argv=None):
         shard_index, num_shards = None, args.shards
 
     root = args.root.resolve()
-    inventory_path = args.inventory or root / "server/bins/gateway/route-inventory.json"
+    inventory_path = args.inventory or root / "server/bins/setjoind/route-inventory.json"
     catalog_path = args.catalog or root / "server/tests/conformance/route-catalog.json"
 
     adequacy = load_adequacy_module(root)

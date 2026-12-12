@@ -1,7 +1,7 @@
 //! Consolidated integration test suite `suite_misc` (preserves exact submodule test coverage).
 
 #[allow(dead_code)]
-#[path = "../../gateway/tests/common/commit.rs"]
+#[path = "../../setjoind/tests/common/commit.rs"]
 pub mod commit;
 #[allow(dead_code)]
 pub mod common;

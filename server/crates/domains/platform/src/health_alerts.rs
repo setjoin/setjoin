@@ -12,7 +12,7 @@ use std::{
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Narrow sink implemented by `bins/gateway` over `webhook::Dispatcher`.
+/// Narrow sink implemented by `bins/setjoind` over `webhook::Dispatcher`.
 pub trait HealthAlertSink: Send + Sync {
     fn emit<'a>(
         &'a self,

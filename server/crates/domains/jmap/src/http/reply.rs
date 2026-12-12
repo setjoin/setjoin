@@ -313,7 +313,7 @@ mod tests {
                         new_state: 70,
                     },
                 ),
-                include_str!("../../../../../bins/gateway/tests/golden/go-set-updated.json"),
+                include_str!("../../../../../bins/setjoind/tests/golden/go-set-updated.json"),
             ),
             (
                 body(
@@ -326,11 +326,11 @@ mod tests {
                         new_state: 70,
                     },
                 ),
-                include_str!("../../../../../bins/gateway/tests/golden/go-set-unchanged.json"),
+                include_str!("../../../../../bins/setjoind/tests/golden/go-set-unchanged.json"),
             ),
             (
                 body(S1, 1, 999_999_999, "0", Outcome::NotFound { state: 70 }),
-                include_str!("../../../../../bins/gateway/tests/golden/go-set-notfound.json"),
+                include_str!("../../../../../bins/setjoind/tests/golden/go-set-notfound.json"),
             ),
             (
                 // The reducer's notUpdated entry, as PostgreSQL prints the JSONB.
@@ -344,11 +344,11 @@ mod tests {
                         set_error: r#"{"type": "invalidArguments", "description": "Update failed"}"#,
                     },
                 ),
-                include_str!("../../../../../bins/gateway/tests/golden/go-set-invalid.json"),
+                include_str!("../../../../../bins/setjoind/tests/golden/go-set-invalid.json"),
             ),
             (
                 body(S1, 1, 12, "0", Outcome::Failed),
-                include_str!("../../../../../bins/gateway/tests/golden/go-set-fail.json"),
+                include_str!("../../../../../bins/setjoind/tests/golden/go-set-fail.json"),
             ),
         ];
         for (rust, go) in cases {

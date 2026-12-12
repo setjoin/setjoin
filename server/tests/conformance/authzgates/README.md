@@ -15,10 +15,10 @@ run `go test -vet=off -overlay=<overlay.json> ./threat -run
 TestRecordAUTHZGATESEvaluation -count=1`. Compare a fresh recording with the
 committed file. No production Go source changes.
 
-HTTP simulator recordings reuse `bins/gateway/tests/ca_remaining_oracle`; responses
+HTTP simulator recordings reuse `bins/setjoind/tests/ca_remaining_oracle`; responses
 are byte-compared, with the existing declared identity/time substitutions only.
 
-The HTTP target `setjoin-gateway --test ca_remaining` includes 28 gate cases, seven
+The HTTP target `cargo test -p setjoind --test suite_admin ca_remaining::` includes 28 gate cases, seven
 simulator cases and two mutants (gate skipped and changed status). Immutable goldens
 and row companions are `conditional-access/goldens/remaining-{gate,simulate}-*.json`.
 Run with REQUIRE_DB=1, TEST_DB_DSN/DB_DSN owner, DB_APP_DSN request credential,
@@ -51,14 +51,14 @@ location loading with null/empty condition values. Rust `policy_store` exercises
 the same fail-closed boundary through an isolated app-credential schema.
 Never overlap DB test targets: their global policy/config fixtures require process-wide serial execution.
 
-Attachment gate regression (#187 security fix): `gateway --test attachment_transfer`
+Attachment gate regression (#187 security fix): `cargo test -p setjoind --test suite_blobs attachment_transfer::`
 installs the production runtime chain and compares six additional frozen-Go recordings
 under `blobs/goldens/attachment-transfer-gate-*`: revoked device, derived JTI, family,
 lockdown, policy block, and allowed retiring-secret cookie HEAD. The skipped-gate mutant
 must produce a golden mismatch; every native replay checks zero proxies. Gate audit is
 read from the database and asserted empty. Existing corpus files are compared in record
 mode rather than overwritten. Source/toolchain remain the frozen recording above.
-`gateway --test runtime_access_failures` uses a private app-credential search_path to
+`cargo test -p setjoind --test suite_misc runtime_access_failures::` uses a private app-credential search_path to
 fail guest and flag lookup independently while a healthy HTTP adapter remains available;
 requests must stop locally with503. The fixture restores its schema even on panic.
 
