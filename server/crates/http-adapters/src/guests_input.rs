@@ -1,137 +1,68 @@
-//! Go encoding/json field folding, presence and duplicate/null semantics.
-use serde::de::{MapAccess, Visitor};
-use serde_json::{json, Value};
-#[derive(Default)]
-pub struct Profile {
-    host: i64,
-    name: String,
-    booleans: [Option<bool>; 7],
-    days: Option<Box<serde_json::value::RawValue>>,
-    apps: Option<Box<serde_json::value::RawValue>>,
+//! Named guest requests. The shared body reader rejects duplicate keys before deserialization.
+use serde::{Deserialize, Deserializer};
+use serde_json::{json, value::RawValue};
+pub use setjoin_http_wire::input::{
+    domain, read_json_object as read,
+    time::{parse_time, timestamp},
+};
+
+/// Preserve the difference between an absent property and an explicit JSON null.
+fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Box<RawValue>>, D::Error> {
+    Box::<RawValue>::deserialize(d).map(Some)
 }
-const BOOLS: [&str; 7] = [
-    "canPost",
-    "historyFromJoin",
-    "allowDownload",
-    "allowMeetCreate",
-    "allowMeetHost",
-    "canInitiateDm",
-    "allowNativeShell",
-];
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Profile {
+    #[serde(default, rename = "hostDomainId")]
+    host: i64,
+    #[serde(default)]
+    name: String,
+    can_post: Option<bool>,
+    history_from_join: Option<bool>,
+    allow_download: Option<bool>,
+    allow_meet_create: Option<bool>,
+    allow_meet_host: Option<bool>,
+    can_initiate_dm: Option<bool>,
+    allow_native_shell: Option<bool>,
+    #[serde(default, rename = "defaultExpiryDays", deserialize_with = "present")]
+    days: Option<Box<RawValue>>,
+    #[serde(default, deserialize_with = "present")]
+    apps: Option<Box<RawValue>>,
+}
 impl Profile {
     pub fn payload(self) -> Result<String, &'static str> {
         if self.host <= 0 {
             return Err("invalid hostDomainId");
         }
-        if self.booleans.iter().any(Option::is_none) {
-            return Err("all guest profile boolean fields are required");
-        }
+        let boolean =
+            |value: Option<bool>| value.ok_or("all guest profile boolean fields are required");
+        let mut result = json!({
+            "hostDomainId":self.host,"name":self.name,
+            "canPost":boolean(self.can_post)?,
+            "historyFromJoin":boolean(self.history_from_join)?,
+            "allowDownload":boolean(self.allow_download)?,
+            "allowMeetCreate":boolean(self.allow_meet_create)?,
+            "allowMeetHost":boolean(self.allow_meet_host)?,
+            "canInitiateDm":boolean(self.can_initiate_dm)?,
+            "allowNativeShell":boolean(self.allow_native_shell)?
+        });
         let days = self.days.ok_or("defaultExpiryDays is required")?;
-        let days = if days.get() == "null" {
-            Value::Null
-        } else {
-            json!(serde_json::from_str::<i64>(days.get())
-                .map_err(|_| "defaultExpiryDays must be an integer or null")?)
-        };
+        result["defaultExpiryDays"] = json!(serde_json::from_str::<Option<i64>>(days.get())
+            .map_err(|_| "defaultExpiryDays must be an integer or null")?);
         let apps = self.apps.ok_or("apps is required")?;
-        let apps = serde_json::from_str::<Vec<Option<String>>>(apps.get())
-            .map_err(|_| "apps must be an array")?
-            .into_iter()
-            .map(Option::unwrap_or_default)
-            .collect::<Vec<_>>();
-        let mut body =
-            json!({"hostDomainId":self.host,"name":self.name,"defaultExpiryDays":days,"apps":apps});
-        for (key, value) in BOOLS.iter().zip(self.booleans) {
-            body[*key] = json!(value.expect("checked"));
-        }
-        Ok(body.to_string())
+        result["apps"] =
+            json!(serde_json::from_str::<Vec<String>>(apps.get())
+                .map_err(|_| "apps must be an array")?);
+        Ok(result.to_string())
     }
 }
-impl<'de> serde::Deserialize<'de> for Profile {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = Profile;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("guest profile object")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Profile, E> {
-                Ok(Profile::default())
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Profile, M::Error> {
-                let mut body = Profile::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    if let Some(index) = BOOLS.iter().position(|s| *s == key) {
-                        body.booleans[index] = map.next_value()?;
-                    } else {
-                        match key.as_str() {
-                            "hostDomainId" => {
-                                if let Some(value) = map.next_value::<Option<i64>>()? {
-                                    body.host = value;
-                                }
-                            }
-                            "name" => {
-                                if let Some(value) = map.next_value::<Option<String>>()? {
-                                    body.name = value;
-                                }
-                            }
-                            "defaultExpiryDays" => body.days = Some(map.next_value()?),
-                            "apps" => body.apps = Some(map.next_value()?),
-                            _ => return Err(serde::de::Error::custom("unknown field")),
-                        }
-                    }
-                }
-                Ok(body)
-            }
-        }
-        decoder.deserialize_any(Fields)
-    }
-}
-pub use setjoin_http_wire::input::read_json_body as read;
 
-#[derive(Default)]
-pub struct Expires {
-    pub value: Option<String>,
-    pub zero: bool,
-}
-impl<'de> serde::Deserialize<'de> for Expires {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = Expires;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("guest expiry object")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Expires, E> {
-                Ok(Expires::default())
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Expires, M::Error> {
-                let mut body = Expires::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    if key != "expiresAt" {
-                        return Err(serde::de::Error::custom("unknown field"));
-                    }
-                    if let Some(value) = map.next_value::<Option<String>>()? {
-                        body.value = Some(
-                            timestamp(&value)
-                                .map_err(|_| serde::de::Error::custom("invalid time"))?,
-                        );
-                        let t = parse_time(&value)
-                            .map_err(|_| serde::de::Error::custom("invalid time"))?;
-                        body.zero = t.as_second() == -62135596800 && t.subsec_nanosecond() == 0;
-                    }
-                }
-                Ok(body)
-            }
-        }
-        decoder.deserialize_any(Fields)
-    }
-}
-pub use setjoin_http_wire::input::time::timestamp;
-
-#[derive(Default)]
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Assignment {
-    value: Option<Box<serde_json::value::RawValue>>,
+    #[serde(default, rename = "profileId", deserialize_with = "present")]
+    value: Option<Box<RawValue>>,
 }
 impl Assignment {
     pub fn target(self) -> Result<Option<i64>, &'static str> {
@@ -146,161 +77,34 @@ impl Assignment {
             .ok_or("invalid profileId")
     }
 }
-impl<'de> serde::Deserialize<'de> for Assignment {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = Assignment;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("guest profile assignment")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Assignment, E> {
-                Ok(Assignment::default())
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Assignment, M::Error> {
-                let mut body = Assignment::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    if key != "profileId" {
-                        return Err(serde::de::Error::custom("unknown field"));
-                    }
-                    body.value = Some(map.next_value()?);
-                }
-                Ok(body)
-            }
-        }
-        decoder.deserialize_any(Fields)
-    }
-}
 
-#[derive(Default)]
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Sponsor {
+    #[serde(default, rename = "sponsorUserId")]
     pub user: i64,
 }
-impl<'de> serde::Deserialize<'de> for Sponsor {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = Sponsor;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("guest sponsor object")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Sponsor, E> {
-                Ok(Sponsor::default())
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Sponsor, M::Error> {
-                let mut body = Sponsor::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    if key != "sponsorUserId" {
-                        return Err(serde::de::Error::custom("unknown field"));
-                    }
-                    if let Some(value) = map.next_value::<Option<i64>>()? {
-                        body.user = value;
-                    }
-                }
-                Ok(body)
-            }
-        }
-        decoder.deserialize_any(Fields)
-    }
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Domain {
+    #[serde(default, rename = "domain")]
+    pub value: String,
 }
 
-#[derive(Default)]
-pub struct Domain {
-    pub value: String,
-}
-impl<'de> serde::Deserialize<'de> for Domain {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = Domain;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("guest domain object")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Domain, E> {
-                Ok(Domain::default())
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Domain, M::Error> {
-                let mut body = Domain::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    if key != "domain" {
-                        return Err(serde::de::Error::custom("unknown field"));
-                    }
-                    if let Some(value) = map.next_value::<Option<String>>()? {
-                        body.value = value;
-                    }
-                }
-                Ok(body)
-            }
-        }
-        decoder.deserialize_any(Fields)
-    }
-}
-pub use setjoin_http_wire::input::domain;
-#[derive(Default)]
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Revoke {
+    #[serde(default, rename = "expectedInviteId")]
     pub value: String,
 }
-impl<'de> serde::Deserialize<'de> for Revoke {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = Revoke;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("guest invite revoke object")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Revoke, E> {
-                Ok(Revoke::default())
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Revoke, M::Error> {
-                let mut body = Revoke::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    if key != "expectedinviteid" {
-                        return Err(serde::de::Error::custom("unknown field"));
-                    }
-                    if let Some(value) = map.next_value::<Option<String>>()? {
-                        body.value = value;
-                    }
-                }
-                Ok(body)
-            }
-        }
-        decoder.deserialize_any(Fields)
-    }
-}
-#[derive(Default)]
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Submission {
+    #[serde(default, rename = "invitedEmail")]
     pub email: String,
     pub message: Option<String>,
-}
-impl<'de> serde::Deserialize<'de> for Submission {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = Submission;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("guest invite submission")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Submission, E> {
-                Ok(Submission::default())
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Submission, M::Error> {
-                let mut body = Submission::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "invitedEmail" => {
-                            if let Some(v) = map.next_value::<Option<String>>()? {
-                                body.email = v
-                            }
-                        }
-                        "message" => body.message = map.next_value()?,
-                        _ => return Err(serde::de::Error::custom("unknown field")),
-                    }
-                }
-                Ok(body)
-            }
-        }
-        decoder.deserialize_any(Fields)
-    }
 }
 /// Identity's ASCII-only address fold precedes structural validation.
 pub fn email(raw: &str) -> Result<String, &'static str> {
@@ -362,91 +166,55 @@ pub fn email(raw: &str) -> Result<String, &'static str> {
     }
     Ok(value)
 }
-#[derive(Default)]
+
+fn expiry<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(d)?
+        .map(|v| timestamp(&v))
+        .transpose()
+        .map_err(|_| serde::de::Error::custom("invalid time"))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Invite {
+    #[serde(default)]
     pub email: String,
+    #[serde(default, rename = "displayName")]
     pub name: String,
+    #[serde(default, rename = "expiresAt", deserialize_with = "expiry")]
     pub expires: Option<String>,
+    #[serde(rename = "profileId")]
     pub profile: Option<i64>,
 }
-impl<'de> serde::Deserialize<'de> for Invite {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = Invite;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("guest invitation")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Invite, E> {
-                Ok(Invite::default())
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Invite, M::Error> {
-                let mut body = Invite::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "email" => {
-                            if let Some(v) = map.next_value::<Option<String>>()? {
-                                body.email = v
-                            }
-                        }
-                        "displayName" => {
-                            if let Some(v) = map.next_value::<Option<String>>()? {
-                                body.name = v
-                            }
-                        }
-                        "profileId" => body.profile = map.next_value()?,
-                        "expiresAt" => {
-                            body.expires = map
-                                .next_value::<Option<String>>()?
-                                .map(|v| timestamp(&v))
-                                .transpose()
-                                .map_err(|_| serde::de::Error::custom("invalid time"))?
-                        }
-                        _ => return Err(serde::de::Error::custom("unknown field")),
-                    }
-                }
-                Ok(body)
-            }
-        }
-        decoder.deserialize_any(Fields)
-    }
-}
-
-/// encoding/json replaces each malformed UTF-8 byte and unpaired UTF-16 escape.
-/// Syntax errors still reach the strict JSON decoder unchanged.
-
-#[derive(Default)]
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Reinvite {
+    #[serde(default, rename = "expiresAt", deserialize_with = "expiry")]
     pub value: Option<String>,
 }
-impl<'de> serde::Deserialize<'de> for Reinvite {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = Reinvite;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("guest recovery expiry")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Reinvite, E> {
-                Ok(Reinvite::default())
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Reinvite, M::Error> {
-                let mut body = Reinvite::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    if key != "expiresAt" {
-                        return Err(serde::de::Error::custom("unknown field"));
-                    }
-                    body.value = map
-                        .next_value::<Option<String>>()?
-                        .map(|v| timestamp(&v))
-                        .transpose()
-                        .map_err(|_| serde::de::Error::custom("invalid time"))?;
-                }
-                Ok(body)
-            }
-        }
-        decoder.deserialize_any(Fields)
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpiryRequest {
+    #[serde(rename = "expiresAt")]
+    value: Option<String>,
+}
+#[derive(Default, Deserialize)]
+#[serde(try_from = "ExpiryRequest")]
+pub struct Expires {
+    pub value: Option<String>,
+    pub zero: bool,
+}
+impl TryFrom<ExpiryRequest> for Expires {
+    type Error = &'static str;
+    fn try_from(request: ExpiryRequest) -> Result<Self, Self::Error> {
+        let Some(raw) = request.value else {
+            return Ok(Self::default());
+        };
+        let t = parse_time(&raw).map_err(|_| "invalid time")?;
+        Ok(Self {
+            value: Some(timestamp(&raw).map_err(|_| "invalid time")?),
+            zero: t.as_second() == -62135596800 && t.subsec_nanosecond() == 0,
+        })
     }
 }
-
-pub use setjoin_http_wire::input::time::parse_time;

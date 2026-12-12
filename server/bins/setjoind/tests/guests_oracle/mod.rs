@@ -1,15 +1,45 @@
+//! Guest account reads and shared fixtures.
+use crate::admin_cases as admin;
 use crate::common::{self, BoxError};
-use hyper::{Request, Response};
+use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_admin_adapters::guests::GuestsRoute;
-use setjoin_conformance::{fixture, golden, harness::Db};
+use setjoin_conformance::{check, fixture, harness::Db};
 use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
 
-pub async fn run(action: &str, kind: &str, mutant: bool) -> Result<(), BoxError> {
-    let unfiltered = kind.ends_with("-unfiltered");
-    let kind = kind.strip_suffix("-unfiltered").unwrap_or(kind);
+const FIXED: &str = "2026-10-01T12:00:00+00:00";
+fn settings(domain: i64, edited: bool) -> Value {
+    let name = if edited {
+        "Created <one>"
+    } else {
+        "Profile <one>"
+    };
+    let apps = if edited {
+        vec!["chat", "meet"]
+    } else {
+        vec!["chat"]
+    };
+    json!({"hostDomainId":domain,"name":name,"apps":apps,"canPost":!edited,"allowDownload":false,"allowMeetCreate":false,"allowMeetHost":false,"allowNativeShell":true,"canInitiateDm":false,"defaultExpiryDays":null,"historyFromJoin":true})
+}
+
+fn profile_body(domain: i64, edited: bool, id: i64, created: &Value, updated: &Value) -> Value {
+    let mut body = settings(domain, edited);
+    body["id"] = json!(id);
+    body["createdAt"] = created.clone();
+    body["updatedAt"] = updated.clone();
+    body["assignedCount"] = json!(0);
+    body
+}
+
+async fn contact(owner: &tokio_postgres::Client, user: i64) -> Result<(String, String), BoxError> {
+    let row = owner
+        .query_one("SELECT email,display_name FROM users WHERE id=$1", &[&user])
+        .await?;
+    Ok((row.get(0), row.get(1)))
+}
+pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
     let Some(db) = Db::for_case("guests-http") else {
         return Ok(());
     };
@@ -54,40 +84,144 @@ pub async fn run(action: &str, kind: &str, mutant: bool) -> Result<(), BoxError>
             &[],
         )
         .await?;
-    let result=async {
- let s3=common::fake_upstream(|_|async{Response::new(common::full(""))}).await;
- let go=common::go_oracle::start_named(&db,s3,None,"gofree-guests1-http").await?;
- let recording=go.is_some();
- let adapter={ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?; GuestsRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker: __tx_worker,keys:Arc::new(common::recovery_keys()),issuer:"mailserver".into(),lifecycle:None,delivery:None} };
 
- let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::default().with(probe::Probe{inner:adapter,changed_status:mutant,unfiltered,fallback:go.as_ref().map(|g|g.address)}))?;
- let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;
- let server=tokio::spawn(gateway.serve(listener));
- let path=if action=="sponsors"{"/admin/guests/{id}/sponsor-options"}else if action=="guest-get"{"/admin/guests/{id}"}else if action=="guests-list"{"/admin/guests"}else if action=="profile-domains"{"/admin/guest-profile-domains"}else if action=="profile-get"{"/admin/guest-profiles/{id}"}else{"/admin/guest-profiles"};
- let external_path=path.replace("{id}",&if kind=="invalid"{"bad".into()}else if matches!(action,"guest-get"|"sponsors"){guest.to_string()}else{profile.to_string()});
- let uri=format!("/api{external_path}{}",if kind=="invalid"&&matches!(action,"profiles-list"|"profile-domains"|"guests-list"){"?ignored=bad"}else{""});
- let uri=if kind.starts_with("long-query"){format!("{uri}?q={}","x".repeat(201))}else{uri};
- let response=common::send(address,Request::get(uri).header("host","mail.test").header("x-request-id","gofree-guests1-oracle").header("authorization",format!("Bearer {}",admin_token(a.user))).body(common::full(""))?).await;
- let status=response.status().as_u16();let mut headers=serde_json::Map::new();
- for name in response.headers().keys(){headers.insert(name.to_string(),json!(response.headers().get_all(name).iter().map(|v|v.to_str().unwrap().to_owned()).collect::<Vec<_>>()));}
- let raw=String::from_utf8(common::body_bytes(response).await.to_vec())?;
- let wanted=if kind.starts_with("long-query"){400}else if matches!(action,"profile-get"|"guest-get")&&kind=="foreign"{404}else if matches!(action,"profile-get"|"guest-get"|"sponsors")&&kind=="invalid"{400}else{200};
- if recording && status!=wanted{return Err(format!("profile list expected 200, got {status}: {raw}").into());}
- let parsed:Value=serde_json::from_str(&raw)?;if action=="profiles-list" && ((kind=="foreign"&&parsed!=json!([]))||(kind!="foreign"&&(parsed[0]["id"]!=profile||parsed[0]["name"]!="Profile <one>"))){return Err(format!("profile fixture not visible: {raw}").into());}
- let (target,target_marker)=if matches!(action,"guest-get"|"sponsors"){(guest,"<guest>")}else{(profile,"<profile>")};
- let raw=raw.replace(&format!("/{target}\""),&format!("/{target_marker}\"")).replace(&format!("/{target}/"),&format!("/{target_marker}/"));
- let (primary,marker)=if action=="sponsors"{(a.user,"<admin>")}else if matches!(action,"guests-list"|"guest-get"){(guest,"<guest>")}else if action=="profile-domains"{(if kind=="foreign"{b.domain}else{a.domain},if kind=="foreign"{"<other-domain>"}else{"<domain>"})}else{(profile,"<profile>")};
- let raw=raw.replace(&format!("\"invitedBy\":{}",a.user),"\"invitedBy\":\"<admin>\"").replace(&guest_email,"guest@outside.test").replace(&format!("\"sponsorUserId\":{}",a.user),"\"sponsorUserId\":\"<admin>\"");
- let body=raw.replace(&domain_name,"host.test").replace(&other_domain_name,"other.test").replace(&format!("\"id\":{primary}"),&format!("\"id\":\"{marker}\"")).replace(&format!("\"hostDomainId\":{}",a.domain),"\"hostDomainId\":\"<domain>\"");
- if let Some(date)=headers.get_mut("date"){assert!(jiff::fmt::rfc2822::parse(date[0].as_str().ok_or("date")?).is_ok());*date=json!(["<timestamp>"]);}
- if headers.contains_key("content-length"){headers.insert("content-length".into(),json!([body.len().to_string()]));}
- let mut observation=json!({"request":{"method":"GET","path":path,"external_path":format!("/api{path}")},"response":{"status":status,"headers":headers,"body":body},"effects":[],"audit":[],"notify":[]});
- if kind.starts_with("long-query"){observation["request"]["query"]=json!(format!("q={}","x".repeat(201)));}
- if !recording{probe::no_go(address).await?;}server.abort();
- let file=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/conformance/guests/goldens/{action}-{kind}.json"));
- if recording {record(&file,&json!({"format":1,"route":format!("GET {path}"),"case":kind,"go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observation}))?;}else{let expected:Value=serde_json::from_slice(&std::fs::read(file)?)?;if mutant{probe::rejected(golden::compare(&expected["observation"],&observation).map_err(Into::into),&format!("GET {path}"))?;}else{golden::compare(&expected["observation"],&observation)?;}eprintln!("GOLDEN-REPLAY: GET {path} :: {kind}");}
- let _=mutant;Ok::<_,BoxError>(())
- }.await;
+    let result = async {
+        let adapter = {
+            let __tx_app = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).map_err(|e| e.0)?;
+            let __tx_worker = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
+            GuestsRoute {
+                tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+                exec: __tx_app,
+                worker: __tx_worker,
+                keys: Arc::new(common::recovery_keys()),
+                issuer: "mailserver".into(),
+                lifecycle: None,
+                delivery: None,
+            }
+        };
+
+        let gateway = Gateway::new(
+            Config {
+                trusted_proxies: TrustedProxies::parse("")?,
+                upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
+                edge_limit: None,
+            },
+            RouteTable::default().with(adapter),
+        )?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(gateway.serve(listener));
+        let path = if action == "sponsors" {
+            "/admin/guests/{id}/sponsor-options"
+        } else if action == "guest-get" {
+            "/admin/guests/{id}"
+        } else if action == "guests-list" {
+            "/admin/guests"
+        } else if action == "profile-domains" {
+            "/admin/guest-profile-domains"
+        } else if action == "profile-get" {
+            "/admin/guest-profiles/{id}"
+        } else {
+            "/admin/guest-profiles"
+        };
+        let external_path = path.replace(
+            "{id}",
+            &if kind == "invalid" {
+                "bad".into()
+            } else if matches!(action, "guest-get" | "sponsors") {
+                guest.to_string()
+            } else {
+                profile.to_string()
+            },
+        );
+        let uri = format!(
+            "/api{external_path}{}",
+            if kind == "invalid"
+                && matches!(action, "profiles-list" | "profile-domains" | "guests-list")
+            {
+                "?ignored=bad"
+            } else {
+                ""
+            }
+        );
+        let uri = if kind.starts_with("long-query") {
+            format!("{uri}?q={}", "x".repeat(201))
+        } else {
+            uri
+        };
+
+        let (email, display) = contact(&owner, a.user).await?;
+        let window = admin::Window::open(&db, &owner).await?;
+        let response = common::send(
+            address,
+            Request::get(uri)
+                .header("host", "mail.test")
+                .header("x-request-id", admin::REQUEST)
+                .header("authorization", format!("Bearer {}", admin_token(a.user)))
+                .body(common::full(""))?,
+        )
+        .await;
+
+        let reply = admin::Reply::read(response).await?;
+        let window = window.collect().await?;
+        let profile_value = profile_body(a.domain, false, profile, &json!(FIXED), &json!(FIXED));
+        let mut guest_value = json!({"id":guest,"status":"active","createdAt":FIXED,"expiresAt":"2099-11-01T12:00:00+00:00","profileId":null,"updatedAt":FIXED,"displayName":"Guest <one>","profileName":null,"invitedEmail":guest_email,"pendingInvite":false,"sponsorUserId":a.user,"effectiveStatus":"active","channelGrantCount":0,"sponsorDisplayName":display,"sponsorNeedsReview":false});
+        match (action, kind) {
+            ("profile-get" | "guest-get" | "sponsors", "invalid") => {
+                reply.problem(&check::problem(400, &external_path, "invalid id"))?
+            }
+            ("sponsors", key) if key.starts_with("long-query") => {
+                reply.problem(&check::problem(400, &external_path, "q is too long"))?
+            }
+            ("profile-get", "foreign") => {
+                reply.problem(&admin::reducer(404, &external_path, "BZ170", "notFound"))?
+            }
+            ("guest-get", "foreign") => {
+                reply.problem(&check::problem(404, &external_path, "guest not found"))?
+            }
+            ("profiles-list" | "guests-list" | "sponsors", "foreign") => {
+                reply.expect(200, &json!([]))?
+            }
+            ("profile-domains", "foreign") => {
+                reply.expect(200, &json!([{"id":b.domain,"name":other_domain_name}]))?
+            }
+            ("profile-domains", _) => {
+                reply.expect(200, &json!([{"id":a.domain,"name":domain_name}]))?
+            }
+            ("profile-get", _) => reply.expect(200, &profile_value)?,
+            ("profiles-list", _) => reply.expect(200, &json!([profile_value]))?,
+            ("guests-list", _) => reply.expect(200, &json!([guest_value]))?,
+            ("sponsors", _) => reply.expect(
+                200,
+                &json!([{"id":a.user,"displayName":display,"email":email}]),
+            )?,
+            ("guest-get", _) => {
+                guest_value["invitedBy"] = json!(a.user);
+                guest_value["invitedByEmail"] = json!(email);
+                guest_value["inviteHistory"] = json!([]);
+                guest_value["inviteHistoryHasMore"] = json!(false);
+                guest_value["pendingInvite"] = Value::Null;
+                guest_value["channelGrants"] = json!([]);
+                guest_value["appEntitlements"] = json!({"calendar":false,"chat":false,"contacts":false,"drive":false,"mail":false,"meet":false,"tasks":false});
+                reply.expect(200, &guest_value)?;
+            }
+            _ => return Err("unknown guest operation".into()),
+        }
+        window.verify(&[], &[])?;
+
+        let metrics = common::send(
+            address,
+            Request::get("/_gateway/metrics").body(common::full(""))?,
+        )
+        .await;
+        if !setjoin_conformance::active_metrics(&String::from_utf8(
+            common::body_bytes(metrics).await.to_vec(),
+        )?) {
+            return Err("invalid host metrics".into());
+        }
+        server.abort();
+        Ok::<_, BoxError>(())
+    }.await;
     owner.execute("UPDATE admin_role_assignments SET expires_at=now()-interval '1 hour' WHERE role_group_id=$1",&[&role]).await?;
     owner
         .execute(
@@ -160,32 +294,41 @@ pub mod mail;
 pub mod mutations;
 pub mod submit;
 
-pub mod probe;
 pub mod worker;
-
-/// Project historical snapshots of the users table before comparing effects.
-pub(super) fn project_guest_user_rows(effects: &mut Value) -> Result<(), BoxError> {
-    for effect in effects.as_array_mut().ok_or("expected guest effects")? {
-        if effect["table"] == "users" {
-            golden::project_v318_user_rows(&mut effect["before"])?;
-            golden::project_v318_user_rows(&mut effect["after"])?;
-        }
+/// Match the full revocation, its durable audit entry and its channel payload.
+async fn revocation(
+    window: &admin::Window<'_>,
+    after: &Value,
+    guest: i64,
+    actor: Option<i64>,
+    reason: &str,
+) -> Result<(Value, Value, Value), BoxError> {
+    let data = after["session_revocations"]
+        .as_array()
+        .and_then(|rows| rows.iter().max_by_key(|r| r["id"].as_i64()))
+        .ok_or("revocation missing")?;
+    let id = data["id"]
+        .as_i64()
+        .filter(|&n| n > 0)
+        .ok_or("session revocation id")?;
+    let at = window.timestamp(&data["not_before"]).await?;
+    let until = data["expires_at"].as_str().ok_or("session expiry")?;
+    if !window.db.query_one("SELECT $1::text::timestamptz - interval '31 days' BETWEEN $2::text::timestamptz AND clock_timestamp()",&[&until,&window.started]).await?.get::<_,bool>(0){
+        return Err("incorrect revocation lifetime".into());
     }
-    Ok(())
-}
-
-/// Verification mode compares immutable Go observations instead of rewriting them.
-pub fn record(path: &std::path::Path, value: &Value) -> Result<(), BoxError> {
-    if std::env::var_os("GOFREE_VERIFY_GO").is_some() {
-        let mut expected: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        if let Some(observation) = expected.get_mut("observation") {
-            project_guest_user_rows(&mut observation["effects"])?;
-        } else {
-            project_guest_user_rows(&mut expected["effects"])?;
-        }
-        golden::compare(&expected, value)?;
-        Ok(())
-    } else {
-        golden::record(path, value).map_err(Into::into)
-    }
+    let mut entry = json!({"scope":"all","family_id":null,"jti":null,"user_id":guest,"not_before":at,"expires_at":until});
+    let payload = entry.clone();
+    let mut audit = admin::audit(
+        actor.unwrap_or_default(),
+        "revoke_user_sessions",
+        "user",
+        guest,
+    );
+    audit["user_id"] = json!(actor);
+    audit["after_state"] = payload.clone();
+    entry["created_at"] = at;
+    entry["created_by"] = json!(actor);
+    entry["reason"] = json!(reason);
+    entry["id"] = json!(id);
+    Ok((entry, audit, payload))
 }

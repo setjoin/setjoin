@@ -873,10 +873,11 @@ grep -rn 'CREATE OR REPLACE FUNCTION' mailserver/sql/reducers/ --include='*.sql'
 | `rust_contacts_import_write` | rust_contacts_import_write.sql | Frozen-Go contacts import row (`contactStore.insert`/`upsert`): one INSERT..SELECT with the owner-mailbox book check in its WHERE; upsert regenerates the etag. Returns RowsAffected. | owner mailbox, book, vCard fields, upsert flag | contacts row (journal best-effort as Go) |
 | `rust_contacts_import_remove` | rust_contacts_import_remove.sql | Frozen-Go vCard overwrite delete (`contactStore.remove`) with the owner-mailbox join in its WHERE. Returns RowsAffected. | owner mailbox, book, vCard UID | contacts row |
 
-`rust_guest_invite.sql` composes frozen Go's direct provisioning/profile/mint,
-reinvite/mint, and approved-consumer/mint transactions. Its prepare helper takes
-only the digest and returns transport metadata for validation before commit.
-Workers use the established worker credential; these wrappers add no grants.
+`rust_guest_invite.sql` creates invitations atomically with direct provisioning,
+reinvitation or approval. Only a digest enters the preparation function. It returns
+delivery metadata for validation before commit. Profile and invitation lifetimes
+use fixed 24-hour intervals and reject overflowing dates. These wrappers retain
+the worker credential and grant no additional permissions.
 
 ### Rust admin role transactions (#278)
 

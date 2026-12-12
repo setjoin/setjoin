@@ -4,6 +4,8 @@
 
 Derive actor and mailbox scope from verified credentials. Retain the host's membership resolver when attaching an administrative worker store. Keep trusted proxy changes behind the configuration publisher. Callers receive a read handle so in-flight connections see reloads. Never grant in-process issuance or construct raw principals here.
 
+`guests_input` reads named guest request objects, checks exact JSON field names and preserves explicit nulls for nullable values. See [guest lifecycle](../domains/guests/DOX.md) for the profile and invitation rules.
+
 Session admission follows the EdgeContract mount. A literal root pattern such as `/api/openapi.full.json` keeps its leading segment. Mounted API patterns receive the inner path.
 
 Drive sharing returns results only after the read transaction commits. Missing ownership and a database failure lead to different outcomes.

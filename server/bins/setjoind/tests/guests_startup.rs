@@ -53,15 +53,15 @@ async fn bundled_guests_are_native_and_invalid_http_settings_are_refused() -> Re
         .await?
         .get(0);
     let result = async {
-        let go_count = Arc::new(AtomicUsize::new(0));
-        let count = go_count.clone();
-        let go = common::fake_upstream(move |_| {
+        let auth_count = Arc::new(AtomicUsize::new(0));
+        let count = auth_count.clone();
+        let auth = common::fake_upstream(move |_| {
             count.fetch_add(1, Ordering::SeqCst);
             async {
                 Response::builder()
                     .status(218)
-                    .header("x-gofree-guests1-go", "yes")
-                    .body(full("frozen rollback sentinel"))
+                    .header("x-unexpected-auth-request", "yes")
+                    .body(full("unexpected auth request"))
                     .unwrap()
             }
         })
@@ -110,16 +110,16 @@ async fn bundled_guests_are_native_and_invalid_http_settings_are_refused() -> Re
                 use std::io::Write;
                 writeln!(
                     std::fs::OpenOptions::new().append(true).open(path)?,
-                    "Planned owned gofree-guests1-gateway-{mode}"
+                    "Planned owned guest-setjoind-{mode}"
                 )?;
             }
             let mut process = Process(
                 Command::new(env!("CARGO_BIN_EXE_setjoind"))
                     .arg("--subsystems=http,workers")
-                    .arg0(format!("gofree-guests1-gateway-{mode}"))
+                    .arg0(format!("guest-setjoind-{mode}"))
                     .env_clear()
                     .env("GATEWAY_LISTEN", address.to_string())
-                    .env("AUTHSERVER_URL", format!("http://{go}"))
+                    .env("AUTHSERVER_URL", format!("http://{auth}"))
                     .envs((mode == "invalid-capacity").then_some(("GATEWAY_MAX_CONNECTIONS", "0")))
                     .envs(
                         (mode == "invalid-proxy")
@@ -155,7 +155,7 @@ async fn bundled_guests_are_native_and_invalid_http_settings_are_refused() -> Re
                     "invalid trusted proxy prefix"
                 };
                 process.0.expect_refusal(diagnostic).await?;
-                assert_eq!(go_count.load(Ordering::SeqCst), 0);
+                assert_eq!(auth_count.load(Ordering::SeqCst), 0);
                 continue;
             }
             process.0.expect_ready().await?;
@@ -173,7 +173,7 @@ async fn bundled_guests_are_native_and_invalid_http_settings_are_refused() -> Re
             if !ready {
                 return Err("gateway did not bind".into());
             }
-            let before = go_count.load(Ordering::SeqCst);
+            let before = auth_count.load(Ordering::SeqCst);
             for (method, path, body, native_status) in cases {
                 let response = send(
                     address,
@@ -182,7 +182,7 @@ async fn bundled_guests_are_native_and_invalid_http_settings_are_refused() -> Re
                         .uri(path)
                         .header("host", "mail.test")
                         .header("origin", "http://mail.test")
-                        .header("x-request-id", "gofree-guests1-startup")
+                        .header("x-request-id", "guest-startup")
                         .header(
                             "authorization",
                             format!("Bearer {}", common::recovery_token(a.user)),
@@ -191,7 +191,7 @@ async fn bundled_guests_are_native_and_invalid_http_settings_are_refused() -> Re
                 )
                 .await;
                 let status = response.status().as_u16();
-                let marker = response.headers().contains_key("x-gofree-guests1-go");
+                let marker = response.headers().contains_key("x-unexpected-auth-request");
                 let bytes = body_bytes(response).await;
                 if status != native_status || marker {
                     return Err(format!(
@@ -200,7 +200,7 @@ async fn bundled_guests_are_native_and_invalid_http_settings_are_refused() -> Re
                     .into());
                 }
             }
-            let forwarded = go_count.load(Ordering::SeqCst) - before;
+            let forwarded = auth_count.load(Ordering::SeqCst) - before;
             assert_eq!(forwarded, 0, "unexpected auth forwarding in {mode}");
             let response = send(address, Request::get("/_gateway/metrics").body(full(""))?).await;
             assert_eq!(response.status(), 200);
@@ -270,7 +270,7 @@ async fn guest_worker_starts_with_explicit_selection() -> Result<(), BoxError> {
     let mut child = Process(
         Command::new(env!("CARGO_BIN_EXE_setjoind"))
             .arg("--subsystems=http,workers")
-            .arg0("gofree-guests1-worker-transfer")
+            .arg0("guest-worker-startup")
             .env_clear()
             .env("GATEWAY_LISTEN", "127.0.0.1:0")
             .env("DB_DSN", db.app_dsn())

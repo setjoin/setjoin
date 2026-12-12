@@ -1,7 +1,9 @@
-//! Observe token-bearing delivery, validating digest binding before normalization.
+//! Invitation email, object storage and delivery queue assertions.
+use crate::admin_cases as admin;
 use crate::common::{self, BoxError};
 use hyper::Response;
 use serde_json::{json, Value};
+use setjoin_conformance::check;
 use std::sync::{Arc, Mutex};
 pub type Captures = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 pub async fn endpoint(fail: bool) -> (std::net::SocketAddr, Captures) {
@@ -59,16 +61,38 @@ pub async fn endpoint(fail: bool) -> (std::net::SocketAddr, Captures) {
     .await;
     (addr, captures)
 }
-pub async fn observe(
-    c: &tokio_postgres::Client,
-    email: &str,
-    guest: i64,
-    captures: &Captures,
-    domain: &str,
-    wire: bool,
-) -> Result<(Value, Vec<String>), BoxError> {
-    use mailparse::MailHeaderMap;
-    use sha2::{Digest, Sha256};
+
+/// The expected body uses only ASCII. The token separator is the one escaped
+/// octet in this fixture and cannot straddle the 75-column soft break.
+fn message(domain: &str, email: &str, token: &str, id: &str, date: &str) -> String {
+    let mut result=format!("From: \"{domain}\" <invite@host.test>\r\nTo: <{email}>\r\nSubject: You've been invited to {domain}\r\nMessage-ID: {id}\r\nDate: {date}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n");
+    let greeting = format!("You've been invited to join {domain} as an external guest.");
+    let accept = format!("https://auth.host.test/guest-invite/accept?token=3D{token}");
+    let lines = [
+        greeting.as_str(),
+        "",
+        "Click the link below to set your password and activate your account:",
+        &accept,
+        "",
+        "This link expires in 7 day(s).",
+        "",
+        "If you did not expect this invitation, you may ignore this email.",
+        "",
+    ];
+    for mut line in lines {
+        while line.len() > 75 {
+            let (head, tail) = line.split_at(75);
+            result.push_str(head);
+            result.push_str("=\r\n");
+            line = tail;
+        }
+        result.push_str(line);
+        result.push_str("\r\n");
+    }
+    result
+}
+
+pub async fn queue(c: &tokio_postgres::Client, email: &str) -> Result<Vec<Value>, BoxError> {
     let queue = c
         .query(
             "SELECT to_jsonb(t)::text FROM outbound_queue t WHERE $1=ANY(rcpt_addrs) ORDER BY id",
@@ -78,125 +102,99 @@ pub async fn observe(
         .iter()
         .map(|r| serde_json::from_str::<Value>(&r.get::<_, String>(0)))
         .collect::<Result<Vec<_>, _>>()?;
-    let items = captures.lock().unwrap().clone();
-    let mut mail = vec![];
-    let mut wire_mimes = vec![];
-    let mut token_hash = vec![];
-    let mut objects = std::collections::BTreeMap::new();
-    for (path, bytes) in items {
-        let checksum = hex(&Sha256::digest(&bytes));
-        if path != format!("/mailblobs/invite/{checksum}.eml") {
-            return Err(format!("MIME object checksum mismatch: {path}").into());
-        }
-        let parsed = mailparse::parse_mail(&bytes)?;
-        let body = parsed.get_body()?;
-        let token = body
-            .split("?token=")
-            .nth(1)
-            .and_then(|s| s.split_whitespace().next())
-            .ok_or("missing credential")?;
+
+    Ok(queue)
+}
+
+pub struct Delivery<'a> {
+    pub email: &'a str,
+    pub domain: &'a str,
+    pub captured: &'a Captures,
+    pub failed: bool,
+    pub sent: bool,
+}
+impl Delivery<'_> {
+    pub async fn verify(
+        &self,
+        window: &admin::Window<'_>,
+        mut expected: Vec<Value>,
+    ) -> Result<Option<String>, BoxError> {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-        if URL_SAFE_NO_PAD.decode(token)?.len() != 32 {
-            return Err("bad entropy width".into());
+        use mailparse::MailHeaderMap;
+        use sha2::{Digest, Sha256};
+        let mut items = std::mem::take(&mut *self.captured.lock().unwrap());
+        let actual = queue(window.db, self.email).await?;
+        let attempts = if !self.sent {
+            0
+        } else if self.failed {
+            10
+        } else {
+            1
+        };
+        if items.len() != attempts {
+            return Err(format!("wanted {attempts} mail writes, got {}", items.len()).into());
         }
-        let hash = hex(&Sha256::digest(token.as_bytes()));
-        let invite = c
-            .query_one(
-                "SELECT token_hash FROM guest_invites WHERE guest_user_id=$1 AND token_hash=$2",
-                &[&guest, &hash],
-            )
-            .await?;
-        if invite.get::<_, String>(0) != hash {
-            return Err("token not bound to committed digest".into());
-        }
-        token_hash.push(hash);
-        if parsed.headers.get_first_value("To").as_deref() != Some(&format!("<{email}>")) {
-            return Err("wrong recipient".into());
-        }
-        let message = parsed
-            .headers
-            .get_first_value("Message-ID")
-            .ok_or("message ID")?;
-        if !message.starts_with("<invite/") || !message.ends_with("@host.test>") {
-            return Err("bad message namespace".into());
-        }
-        objects.insert(
-            path.strip_prefix("/mailblobs/")
-                .ok_or("bucket path")?
-                .to_owned(),
-            message.clone(),
-        );
-        jiff::fmt::rfc2822::parse(&parsed.headers.get_first_value("Date").ok_or("date")?)?;
-        if wire {
-            wire_mimes.push(wire_mime(
-                &bytes,
-                email,
-                domain,
-                token,
-                &message,
-                &parsed.headers.get_first_value("Date").ok_or("date")?,
-            )?);
-        }
-        let mut headers = serde_json::Map::new();
-        for h in &parsed.headers {
-            headers.insert(h.get_key(), json!(h.get_value()));
-        }
-        headers.insert("Message-ID".into(), json!("<invite/id@host.test>"));
-        headers.insert("Date".into(), json!("<timestamp>"));
-        let mut value = json!({"headers":headers,"body":body.replace(token,"<token>"),"content_type":"message/rfc822","object_key":"invite/<sha256>.eml"});
-        replace(&mut value, email, "guest@outside.test");
-        replace(&mut value, domain, "host.test");
-        mail.push(value);
-    }
-    let mut queue = json!(queue);
-    for row in queue.as_array_mut().ok_or("queue")? {
-        let id = row["id"].as_i64().ok_or("queue id")?;
-        if id <= 0 {
-            return Err("bad queue ID".into());
-        }
-        row["id"] = json!("<queue>");
-        let reference = row["raw_ref"].as_str().ok_or("raw_ref")?;
-        if !reference.starts_with("invite/") || reference.len() != 75 {
-            return Err("bad queued reference".into());
-        }
-        if objects.get(reference).map(String::as_str) != row["message_id"].as_str() {
-            return Err("queue does not reference its stored MIME".into());
-        }
-        row["raw_ref"] = json!("invite/<sha256>.eml");
-        row["message_id"] = json!("<invite/id@host.test>");
-        for key in ["created_at", "next_attempt_at", "queued_at"] {
-            if let Some(s) = row[key].as_str() {
-                s.parse::<jiff::Timestamp>()?;
-                row[key] = json!("<timestamp>");
+        let mut digest = None;
+        if let Some((key, bytes)) = items.pop() {
+            if !items.iter().all(|(k, b)| k == &key && b == &bytes) {
+                return Err("object changed on mail retry".into());
+            }
+            let reference = format!("invite/{}.eml", hex(&Sha256::digest(&bytes)));
+            if key != format!("/mailblobs/{reference}") {
+                return Err("unexpected invitation object key".into());
+            }
+            let parsed = mailparse::parse_mail(&bytes)?;
+            let text = parsed.get_body()?;
+            let token = text
+                .split_once("?token=")
+                .and_then(|(_, v)| v.split_whitespace().next())
+                .ok_or("missing invitation token")?;
+            if URL_SAFE_NO_PAD.decode(token)?.len() != 32 {
+                return Err("invalid invitation length".into());
+            }
+            digest = Some(hex(&Sha256::digest(token.as_bytes())));
+            let id = parsed
+                .headers
+                .get_first_value("Message-ID")
+                .ok_or("missing Message-ID")?;
+            let nanos = id
+                .strip_prefix("<invite/")
+                .and_then(|v| v.strip_suffix("@host.test>"))
+                .ok_or("message namespace")?
+                .parse::<u64>()?;
+            let date = parsed
+                .headers
+                .get_first_value("Date")
+                .ok_or("missing mail date")?;
+            let instant = jiff::fmt::rfc2822::parse(&date)?.timestamp();
+            if (instant.as_second() - i64::try_from(nanos / 1_000_000_000)?).abs() > 1 {
+                return Err("message date and identity disagree".into());
+            }
+            window
+                .timestamp(&json!(
+                    jiff::Timestamp::from_nanosecond(nanos.into())?.to_string()
+                ))
+                .await?;
+            if message(self.domain, self.email, token, &id, &date).as_bytes() != bytes {
+                return Err("unexpected guest MIME bytes".into());
+            }
+            if !self.failed {
+                let row = actual.last().ok_or("missing queued message")?;
+                let pk = row["id"]
+                    .as_i64()
+                    .filter(|&v| v > 0)
+                    .ok_or("queue identifier")?;
+                let at = window.timestamp(&row["queued_at"]).await?;
+                let next = window.timestamp(&row["next_attempt_at"]).await?;
+                expected.push(json!({"id":pk,"attempt_count":0,"dedup_key":null,"delivered_at":null,"dkim_signed":false,"forward_unwrap_links":false,"from_addr":"invite@host.test","last_error":null,"mailbox_id":null,"message_id":id,"message_pk":null,"next_attempt_at":next,"queued_at":at,"raw_ref":reference,"rcpt_addrs":[self.email],"status":"pending"}));
             }
         }
+        check::same("outbound queue", &json!(expected), &json!(actual))?;
+        Ok(digest)
     }
-    replace(&mut queue, email, "guest@outside.test");
-    replace(&mut queue, domain, "host.test");
-    let mut value = json!({"mail":mail,"queue":queue});
-    if wire {
-        value["wire_mime"] = json!(wire_mimes);
-    }
-    Ok((value, token_hash))
 }
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-pub fn replace(v: &mut Value, from: &str, to: &str) {
-    match v {
-        Value::String(s) => *s = s.replace(from, to),
-        Value::Array(xs) => {
-            for x in xs {
-                replace(x, from, to)
-            }
-        }
-        Value::Object(xs) => {
-            for x in xs.values_mut() {
-                replace(x, from, to)
-            }
-        }
-        _ => {}
-    }
 }
 /// Serial test process only; restore deployment configuration on every exit.
 pub struct Environment(Vec<(&'static str, Option<std::ffi::OsString>)>);
@@ -229,42 +227,4 @@ impl Drop for Environment {
             }
         }
     }
-}
-
-/// Equal-width masks retain Go's exact header spelling, QP byte offsets and
-/// total MIME size, while validating the variable values before this step.
-fn wire_mime(
-    bytes: &[u8],
-    email: &str,
-    domain: &str,
-    token: &str,
-    message: &str,
-    date: &str,
-) -> Result<Value, BoxError> {
-    let text = std::str::from_utf8(bytes)?;
-    if !text.is_ascii() {
-        return Err("wire fixture must be ASCII before QP decoding".into());
-    }
-    let split = text.find("\r\n\r\n").ok_or("MIME separator")? + 4;
-    let header = text[..split]
-        .replace(domain, &"d".repeat(domain.len()))
-        .replace(email, &"e".repeat(email.len()))
-        .replace(message, &"m".repeat(message.len()))
-        .replace(date, &"t".repeat(date.len()));
-    let mut rest = &text[split..];
-    let mut body = String::new();
-    let mut breaks = vec![];
-    while let Some(at) = rest.find("=\r\n") {
-        body.push_str(&rest[..at]);
-        breaks.push(body.len());
-        rest = &rest[at + 3..];
-    }
-    body.push_str(rest);
-    let body = body
-        .replace(domain, &"d".repeat(domain.len()))
-        .replace(token, &"T".repeat(token.len()));
-    if header.len() + body.len() + breaks.len() * 3 != bytes.len() {
-        return Err("wire normalization changed widths".into());
-    }
-    Ok(json!({"headers":header,"body":body,"soft_break_offsets":breaks,"size":bytes.len()}))
 }

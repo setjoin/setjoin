@@ -1,4 +1,4 @@
--- F11 wrappers preserve frozen Go's multi-statement invite transactions.
+-- Guest provisioning, profile assignment and invitation issuance share one transaction.
 -- Callers generate entropy in memory and bind ONLY its SHA-256 digest.
 -- Metadata validation in the Rust command decoder may reject and roll back all
 -- effects before the foundation writes a receipt or commits.
@@ -21,10 +21,9 @@ BEGIN
  INTO STRICT v_host,v_guest_expiry,v_email,v_org,v_from,v_base,v_recipient
  FROM guest_accounts ga JOIN domains d ON d.id=ga.host_domain_id
  JOIN users creator ON creator.id=p_creator WHERE ga.user_id=p_guest;
- -- time.Duration(days)*24*time.Hour wraps signed 64-bit nanoseconds in Go.
- v_expiry:=date_trunc('microseconds',clock_timestamp()+
-  ((mod(v_ttl::numeric*86400000000000+9223372036854775808,18446744073709551616)
-    -9223372036854775808)/1000000000)::double precision*interval '1 second');
+ -- Fixed 24-hour periods span DST boundaries without changing length.
+ -- Out-of-range arithmetic aborts the command before it can issue mail.
+ v_expiry:=clock_timestamp()+v_ttl*interval '24 hours';
  IF v_guest_expiry IS NOT NULL AND v_guest_expiry<v_expiry THEN v_expiry:=v_guest_expiry; END IF;
  v_invite:=guest_invite_create(p_creator,p_guest,p_hash,v_host,v_email,v_expiry);
  RETURN jsonb_build_object('guest',p_guest,'invite',v_invite,'expires',v_expiry,
@@ -45,10 +44,7 @@ BEGIN
   IF p_expiry IS NULL THEN
    v_days:=(v_profile->>'defaultExpiryDays')::integer;
    IF v_days IS NOT NULL THEN
-    -- Go's UTC duration arithmetic is absolute across DST and wraps int64.
-    p_expiry:=clock_timestamp()+
-     ((mod(v_days::numeric*86400000000000+9223372036854775808,18446744073709551616)
-       -9223372036854775808)/1000000000)::double precision*interval '1 second';
+    p_expiry:=clock_timestamp()+v_days*interval '24 hours';
    END IF;
   END IF;
  END IF;
@@ -79,7 +75,7 @@ BEGIN
 END;
 $$;
 
--- Go's UX reach preflight and rechecked canonical revoke are one transaction.
+-- Recheck scope and revoke the expected pending invitation in one transaction.
 -- A forbidden marker is decoded as rollback, before receipt/commit.
 CREATE OR REPLACE FUNCTION rust_guest_invite_revoke(p_actor bigint,p_guest bigint,p_invite bigint)
 RETURNS text LANGUAGE plpgsql VOLATILE AS $$

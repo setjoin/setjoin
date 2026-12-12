@@ -31,7 +31,9 @@ and `json_text` reject malformed UTF-8, unpaired surrogate escapes, repeated
 decoded keys and trailing values anywhere in the document. `Fields` keeps
 the order and raw values of an object. Match property names exactly. Optional
 extensions are endpoint-specific. `compact_json` preserves numeric spelling
-and strings. `input::time` supplies timestamp parsing and serialization.
+and strings. `input::time` uses the strict RFC 3339 parser in the contracts crate.
+It requires two-digit hours, a decimal point for fractional seconds and a
+valid offset. PostgreSQL binds truncate to whole microseconds after validation.
 The optional `multipart` feature validates the boundary and entire body limit.
 
 `query` preserves repeated pairs in order and reports decoding errors.
