@@ -2,13 +2,8 @@
 //! `gofree-samlacs-idp-*`, removed on every path. The image is pinned by digest and used with
 //! `--pull never`: when it is absent the test fails and says how to fetch it, it never skips.
 //! Proves an SP-initiated link and login end to end, a replay, and an unlinked user.
-#![allow(dead_code, unused_imports)]
-use crate::common;
-include!("saml_oracle/harness.rs");
-#[path = "saml_oracle/flows.rs"]
-mod flows;
-#[path = "saml_oracle/links.rs"]
-mod links;
+use crate::saml::*;
+use tokio::sync::oneshot;
 use sha2::{Digest, Sha256};
 
 const IMAGE: &str = "kristophjunge/test-saml-idp@sha256:02a6e56c01f94b9ba3f2151f33acedf4606ac9b7eeb62a874c5a6b032c0fa9cc";
@@ -21,9 +16,17 @@ const SOURCE_CLEANUP: &str = "WITH s AS (SELECT x.id FROM identity_sources x WHE
 struct Container(String);
 impl Drop for Container {
     fn drop(&mut self) {
-        let _ = std::process::Command::new("docker")
-            .args(["rm", "-f", &self.0])
-            .output();
+        let stopped=std::process::Command::new("docker")
+            .args(["stop","--time","5",&self.0]).output().is_ok_and(|o|o.status.success());
+        let removed=std::process::Command::new("docker")
+            .args(["rm",&self.0]).output().is_ok_and(|o|o.status.success());
+        if !(stopped&&removed){
+            if std::thread::panicking(){
+                eprintln!("SAML IdP cleanup failed for {}",self.0);
+            }else{
+                panic!("SAML IdP cleanup failed for {}",self.0);
+            }
+        }
     }
 }
 fn free_port() -> u16 {
@@ -56,14 +59,17 @@ fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
 }
 /// A minimal browser against the IdP: manual cookie jar, no automatic redirects.
 struct Browser {
+    port:u16,
     http: reqwest::Client,
     jar: Vec<(String, String)>,
 }
 impl Browser {
-    fn new() -> Self {
+    fn new(port:u16) -> Self {
         setjoin_tls::install_default_provider();
         Self {
+            port,
             http: reqwest::Client::builder()
+                .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap(),
@@ -81,7 +87,10 @@ impl Browser {
                     .join("; "),
             );
         }
-        let resp = req.send().await.expect("IdP request");
+        let req=req.build().expect("IdP request");
+        let url=req.url();
+        assert!(url.scheme()=="http" && url.host_str()==Some("127.0.0.1") && url.port()==Some(self.port),"unexpected IdP endpoint");
+        let resp=self.http.execute(req).await.map_err(|e|e.without_url()).expect("IdP request");
         for c in resp.headers().get_all("set-cookie") {
             let pair = c.to_str().unwrap().split(';').next().unwrap();
             let (k, v) = pair.split_once('=').unwrap();
@@ -115,7 +124,7 @@ impl Browser {
                 .to_string();
             (status, location, body) = self.send(self.http.get(&at)).await;
         }
-        assert_eq!(status, 200, "IdP login page: {body}");
+        assert_eq!(status, 200, "IdP login page");
         let action = html_escape::decode_html_entities(
             between(&body, "<form action=\"", "\"")
                 .or_else(|| between(&body, "action=\"", "\""))
@@ -146,7 +155,7 @@ impl Browser {
                 .to_string();
             (status, location, body) = self.send(self.http.get(&at)).await;
         }
-        assert_eq!(status, 200, "IdP response page: {body}");
+        assert_eq!(status, 200, "IdP response page");
         let acs = html_escape::decode_html_entities(
             between(&body, "<form method=\"post\" action=\"", "\"")
                 .or_else(|| between(&body, "action=\"", "\""))
@@ -204,6 +213,8 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
             "never",
             "--name",
             &name,
+            "--label",
+            &format!("org.setjoin.task={name}"),
             "-p",
             &format!("127.0.0.1:{idp_port}:8080"),
         ])
@@ -229,13 +240,15 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
         .arg(IMAGE)
         .output()
         .expect("docker is required for the SAML interop test");
-    let _container = Container(name.clone());
     assert!(
         started.status.success(),
         "cannot start the IdP container (docker pull {IMAGE} first): {}",
         String::from_utf8_lossy(&started.stderr)
     );
-    let mut browser = Browser::new();
+    let id = std::str::from_utf8(&started.stdout).unwrap().trim();
+    assert!(id.len()==64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+    let _container = Container(id.to_owned());
+    let mut browser = Browser::new(idp_port);
     let metadata_url = format!("http://127.0.0.1:{idp_port}/simplesaml/saml2/idp/metadata.php");
     let mut metadata = String::new();
     for _ in 0..120 {
@@ -295,35 +308,13 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
     .unwrap();
     let mut config = flows::config().unwrap();
     config.issuer = "mailserver".into();
-    let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+    let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).unwrap();
     let auth = Arc::new(AuthServer::load(exec, config).await.unwrap());
     let sp_addr = sp_listener.local_addr().unwrap();
     let (stop, rx) = oneshot::channel::<()>();
-    let serving = tokio::spawn({
-        let auth = auth.clone();
-        async move {
-            let mut connections = tokio::task::JoinSet::new();
-            tokio::pin!(rx);
-            loop {
-                tokio::select! {
-                    _ = &mut rx => break,
-                    accepted = sp_listener.accept() => {
-                        let (stream, peer) = accepted.unwrap();
-                        let auth = auth.clone();
-                        connections.spawn(async move {
-                            let service = hyper::service::service_fn(move |mut req: Request<hyper::body::Incoming>| {
-                                let auth = auth.clone();
-                                req.extensions_mut().insert(setjoin_auth::ConnectionMeta { peer, tls: false });
-                                async move { Ok::<_, std::convert::Infallible>(auth.handle(req.map(|b| b.map_err(std::io::Error::other).boxed())).await) }
-                            });
-                            let _ = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new()).serve_connection(hyper_util::rt::TokioIo::new(stream), service).await;
-                        });
-                    }
-                }
-            }
-            connections.abort_all();
-        }
-    });
+    let serving=tokio::spawn(setjoin_auth::serve_until(auth,sp_listener,None,async{
+        let _=rx.await;
+    }));
     let audit_base: i64 = c
         .query_one("SELECT coalesce(max(id),0) FROM admin_audit_log", &[])
         .await
@@ -332,6 +323,7 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
     let account = setjoin_conformance::fixture::account(&c, "samlacs-interop")
         .await
         .unwrap();
+    let email:String=c.query_one("SELECT email FROM users WHERE id=$1",&[&account.user]).await.unwrap().get(0);
     let token = flows::access(&c, account.user, "aal2", "gofree-samlacs-interop-session")
         .await
         .unwrap();
@@ -343,7 +335,7 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
     let result = async {
         // 1. SP-initiated link: the signed-in user starts it; the IdP authenticates user1.
         let begun = request(sp_addr, "POST", &link_path, String::new(), &[("cookie", &format!("access_token={token}"))]).await.map_err(|e| e.to_string())?;
-        assert_eq!(begun.0, 302, "link begin: {}", begun.2);
+        assert_eq!(begun.0,302,"link begin");
         let set = cookies_of(&begun);
         let flow = set.iter().find(|c| c.starts_with("identity_link_flow=")).ok_or("no link flow")?.split(';').next().unwrap().to_owned();
         let tracking = set.iter().find(|c| c.starts_with("saml_")).ok_or("no tracking cookie")?.split(';').next().unwrap().to_owned();
@@ -353,37 +345,73 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
         assert!(target.ends_with(&acs_path));
         // A browser's POST from the IdP carries only the tracking cookie (the others are Strict).
         let posted = request(sp_addr, "POST", &acs_path, form(&response, &relay), &[("content-type", "application/x-www-form-urlencoded"), ("cookie", &tracking)]).await.map_err(|e| e.to_string())?;
-        assert_eq!(posted.0, 200, "link held at the ACS: {}", posted.2);
+        assert_eq!(posted.0,200,"link held at the ACS");
         let next = between(&posted.2, "content=\"0;url=", "\"").ok_or("no completion URL")?.to_owned();
+        let continuation=next.strip_prefix(&format!("{link_path}/complete?token=")).ok_or("continuation path")?;
+        use base64::Engine;
+        if base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(continuation).map_err(|_|"invalid continuation")?.len()!=32 {
+            return Err("continuation length".into());
+        }
+        let held:i64=c.query_one("SELECT count(*) FROM saml_link_completions h JOIN identity_auth_link_elevations e USING(flow_id)
+            WHERE h.registration_id=$1 AND h.token_hash=digest($2::text,'sha256') AND h.subject='1' AND h.expires_at>now()
+            AND e.user_id=$3 AND e.consumed_at IS NULL AND e.session_jti='gofree-samlacs-interop-session'",
+            &[&REG,&continuation,&account.user]).await.map_err(|e|e.to_string())?.get(0);
+        assert_eq!(held,1);
+        let clear=|relay:&str|format!("saml_{relay}=; Path={acs_path}; Max-Age=0; HttpOnly");
+        let page=format!(r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url={next}"></head><body><a href="{next}">Continue</a></body></html>"#);
+        verify(&acs_path,posted,(200,json!({"content-type":"text/html; charset=utf-8","cache-control":"no-store",
+            "referrer-policy":"no-referrer","content-security-policy":"default-src 'none'","set-cookie":[clear(&relay)]}),json!(page))).map_err(|e|e.to_string())?;
         let done = request(sp_addr, "GET", &next, String::new(), &[("cookie", &format!("{flow}; access_token={token}"))]).await.map_err(|e| e.to_string())?;
-        assert_eq!(done.0, 303, "link completed same-site: {}", done.2);
-        assert_eq!(done.1["location"], "/settings?identity=linked");
+        verify(&link_path,done,(303,json!({"location":"/settings?identity=linked","content-type":"text/html; charset=utf-8",
+            "cache-control":"no-store","set-cookie":["identity_link_flow=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"]}),
+            json!("<a href=\"/settings?identity=linked\">See Other</a>.\n\n"))).map_err(|e|e.to_string())?;
+        let pending:i64=c.query_one("SELECT count(*) FROM saml_link_completions WHERE registration_id=$1",&[&REG]).await.map_err(|e|e.to_string())?.get(0);
+        assert_eq!(pending,0);
         let linked: i64 = c.query_one("SELECT count(*) FROM user_identity_links l JOIN identity_sources s ON s.id=l.source_id WHERE l.user_id=$1 AND s.kind='saml' AND l.external_subject='1' AND l.state='active'", &[&account.user]).await.map_err(|e| e.to_string())?.get(0);
         assert_eq!(linked, 1, "the NameID the IdP issued for user1 is linked");
         // 2. The same response again is a replay.
         let replay = request(sp_addr, "POST", &acs_path, form(&response, &relay), &[("content-type", "application/x-www-form-urlencoded"), ("cookie", &tracking)]).await.map_err(|e| e.to_string())?;
-        assert_eq!(replay.0, 401, "replay: {}", replay.2);
+        let (status,mut headers,body)=problem(401,&acs_path,"SAML authentication failed");
+        headers["set-cookie"]=json!([clear(&relay)]);
+        verify(&acs_path,replay,(status,headers,body)).map_err(|e|e.to_string())?;
         // 3. SP-initiated login as the linked user.
         let start = request(sp_addr, "GET", &login_path, String::new(), &[]).await.map_err(|e| e.to_string())?;
         assert_eq!(start.0, 302);
         let tracking = cookies_of(&start).into_iter().find(|c| c.starts_with("saml_")).unwrap().split(';').next().unwrap().to_owned();
         let location = start.1["location"].as_str().unwrap().to_owned();
-        let mut second = Browser::new();
+        let mut second = Browser::new(idp_port);
         let (_, response, relay) = second.sign_in(&location, "user1", "user1pass").await;
         let before: i64 = c.query_one("SELECT count(*) FROM sessions WHERE user_id=$1", &[&account.user]).await.map_err(|e| e.to_string())?.get(0);
+        let started=jiff::Timestamp::now().as_second();
         let login = request(sp_addr, "POST", &acs_path, form(&response, &relay), &[("content-type", "application/x-www-form-urlencoded"), ("cookie", &tracking)]).await.map_err(|e| e.to_string())?;
-        assert_eq!(login.0, 303, "login at the ACS: {}", login.2);
-        assert!(cookies_of(&login).iter().any(|c| c.starts_with("access_token=")));
+        let issued=cookies_of(&login);
+        let access=issued.first().and_then(|s|s.strip_prefix("access_token=")).and_then(|s|s.split(';').next()).ok_or("missing first-party token")?;
+        let issuer=common::factors::SignIn{user:account.user,email:&email,agent:"IDFED3 oracle",started};
+        let (claims,mut expected)=issuer.claims(access,"access",3600).map_err(|e|e.to_string())?;
+        let family=uuid::Uuid::parse_str(claims["fam"].as_str().ok_or("no sign-in family")?).map_err(|e|e.to_string())?;
+        expected["fam"]=json!(family.to_string());
+        expected["acr"]=json!("aal1");
+        expected["amr"]=json!(["pwd"]);
+        check::same("SAML access claims",&expected,&claims)?;
+        let stored:i64=c.query_one("SELECT count(*) FROM sessions s JOIN oauth_tokens t ON t.user_id=s.user_id
+            WHERE s.user_id=$1 AND s.id=$2 AND s.token_hash=digest($3::text,'sha256') AND s.user_agent='IDFED3 oracle'
+            AND t.family_id::text=$4 AND t.token_type='refresh' AND t.revoked_at IS NULL",
+            &[&account.user,&claims["jti"].as_str().unwrap(),&access,&family.to_string()]).await.map_err(|e|e.to_string())?.get(0);
+        assert_eq!(stored,1);
+        verify(&acs_path,login,(303,json!({"content-type":"text/html; charset=utf-8","cache-control":"no-store","location":"/",
+            "set-cookie":[format!("access_token={access}; Path=/; Max-Age=3600; HttpOnly; SameSite=Strict"),clear(&relay)]}),json!(""))).map_err(|e|e.to_string())?;
         let after: i64 = c.query_one("SELECT count(*) FROM sessions WHERE user_id=$1", &[&account.user]).await.map_err(|e| e.to_string())?.get(0);
         assert_eq!(after, before + 1, "a session was minted for the linked user");
         // 4. A different IdP user (NameID 2) is not linked and is not provisioned.
         let start = request(sp_addr, "GET", &login_path, String::new(), &[]).await.map_err(|e| e.to_string())?;
         let tracking = cookies_of(&start).into_iter().find(|c| c.starts_with("saml_")).unwrap().split(';').next().unwrap().to_owned();
-        let mut third = Browser::new();
+        let mut third = Browser::new(idp_port);
         let (_, response, relay) = third.sign_in(start.1["location"].as_str().unwrap(), "user2", "user2pass").await;
         let users: i64 = c.query_one("SELECT count(*) FROM users", &[]).await.map_err(|e| e.to_string())?.get(0);
         let refused = request(sp_addr, "POST", &acs_path, form(&response, &relay), &[("content-type", "application/x-www-form-urlencoded"), ("cookie", &tracking)]).await.map_err(|e| e.to_string())?;
-        assert_eq!(refused.0, 401, "{}", refused.2);
+        let (status,mut headers,body)=problem(401,&acs_path,"user not found");
+        headers["set-cookie"]=json!([clear(&relay)]);
+        verify(&acs_path,refused,(status,headers,body)).map_err(|e|e.to_string())?;
         assert_eq!(c.query_one("SELECT count(*) FROM users", &[]).await.map_err(|e| e.to_string())?.get::<_, i64>(0), users);
         let audit: Vec<String> = c.query("SELECT action FROM admin_audit_log WHERE action LIKE 'saml.acs.%' AND target_id=$1 AND id>$2 ORDER BY id", &[&REG, &audit_base]).await.map_err(|e| e.to_string())?.iter().map(|r| r.get(0)).collect();
         assert_eq!(audit, ["saml.acs.link_held", "saml.acs.success", "saml.acs.replay", "saml.acs.success", "saml.acs.refused"]);
@@ -392,7 +420,7 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
     .await;
     // Cleanup on every path.
     let _ = stop.send(());
-    let _ = serving.await;
+    serving.await.unwrap();
     c.execute("DELETE FROM saml_sp_registrations WHERE id=$1", &[&REG])
         .await
         .unwrap();

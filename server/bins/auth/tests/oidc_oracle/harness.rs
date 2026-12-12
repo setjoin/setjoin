@@ -1,118 +1,22 @@
 // Shared OP HTTP harness; synthetic keys only.
-use http_body_util::BodyExt;
 use hyper::Request;
-use serde_json::{json, Value};
-use setjoin_auth::{body, AuthServer, Config};
-use setjoin_conformance::{golden, harness::Db};
-use setjoin_http_adapters::TrustedProxies;
-use setjoind::{Gateway, RouteTable};
+use serde_json::{json,Value};
+use setjoin_auth::{body,AuthServer,Config};
+use setjoin_conformance::{check,harness::Db};
 use std::sync::Arc;
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-type Err = Box<dyn std::error::Error + Send + Sync>;
-struct Server {
-    stop: Option<oneshot::Sender<()>>,
-    task: tokio::task::JoinHandle<()>,
-    addr: std::net::SocketAddr,
+use crate::common::{factors,listener::{Server,auth_server}};
+use crate::common;
+pub(crate) static SERIAL:tokio::sync::Mutex<()>=tokio::sync::Mutex::const_new(());
+pub(crate) type Err=Box<dyn std::error::Error+Send+Sync>;
+type Reply=(u16,Value,String);
+type Expected=(u16,Value,Value);
+pub(crate) const ISSUER:&str="https://auth.idfed1.test";
+
+pub(crate) async fn gateway(auth:std::net::SocketAddr,public:bool)->Server {
+    let routes=setjoind::RouteTable::default().with(setjoind::oidc_namespace::Namespace);
+    crate::common::listener::routed_gateway(auth,public,routes).await
 }
-impl Server {
-    async fn close(mut self) {
-        if let Some(tx) = self.stop.take() {
-            let _ = tx.send(());
-        }
-        let _ = (&mut self.task).await;
-    }
-}
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-async fn auth_server(server: Arc<AuthServer>, mutant: bool) -> Server {
-    auth_server_armed(server, Arc::new(std::sync::atomic::AtomicBool::new(mutant))).await
-}
-async fn auth_server_armed(
-    server: Arc<AuthServer>,
-    mutant: Arc<std::sync::atomic::AtomicBool>,
-) -> Server {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = oneshot::channel();
-    let task = tokio::spawn(async move {
-        let mut connections = tokio::task::JoinSet::new();
-        tokio::pin!(rx);
-        loop {
-            tokio::select! {
-             _=&mut rx=>break,
-             accepted=listener.accept()=>{
-              let (stream,peer)=accepted.unwrap();let server=server.clone();let mutant=mutant.clone();
-              connections.spawn(async move {
-               let service=hyper::service::service_fn(move |mut req:Request<hyper::body::Incoming>|{
-                let server=server.clone();let mutant=mutant.clone();req.extensions_mut().insert(setjoin_auth::ConnectionMeta{peer,tls:false});
-                async move {
-                 let mut response=server.handle(req.map(|b|b.map_err(std::io::Error::other).boxed())).await;
-                 if mutant.load(std::sync::atomic::Ordering::SeqCst) {*response.status_mut()=hyper::StatusCode::from_u16(599).unwrap();}
-                 Ok::<_,std::convert::Infallible>(response)
-                }
-               });
-               let _=hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new()).serve_connection(hyper_util::rt::TokioIo::new(stream),service).await;
-              });
-             }
-            }
-        }
-        connections.abort_all();
-        while connections.join_next().await.is_some() {}
-    });
-    Server {
-        stop: Some(tx),
-        task,
-        addr,
-    }
-}
-async fn gateway(auth: std::net::SocketAddr, record: Option<String>) -> Server {
-    gateway_mode(auth, record, false, None).await
-}
-async fn gateway_mode(
-    auth: std::net::SocketAddr,
-    record: Option<String>,
-    public: bool,
-    mutant: Option<Arc<std::sync::atomic::AtomicBool>>,
-) -> Server {
-    assert!(
-        record.is_none(),
-        "auth fixtures exercise the compiled routes"
-    );
-    let gw = Gateway::new(
-        setjoind::Config {
-            upstream_header_timeout: std::time::Duration::from_secs(30),
-            trusted_proxies: TrustedProxies::parse("").unwrap(),
-            edge_limit: Some(
-                setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
-                    setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
-                ),
-            ),
-        },
-        RouteTable::default().with(NamespaceMutation(mutant)),
-    )
-    .unwrap();
-    let gw = if public { gw } else { gw.with_auth_routes() };
-    let gw = gw
-        .with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
-        .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = oneshot::channel();
-    let task = tokio::spawn(gw.serve_until(listener, async {
-        let _ = rx.await;
-    }));
-    Server {
-        stop: Some(tx),
-        task,
-        addr,
-    }
-}
-async fn request(
+pub(crate) async fn request(
     addr: std::net::SocketAddr,
     method: &str,
     path: &str,
@@ -126,6 +30,7 @@ async fn request(
         .method(method)
         .uri(format!("http://{addr}{path}"))
         .header("host", "auth.idfed1.test")
+        .header("x-request-id","auth-contract")
         .header("user-agent", "IDFED1 oracle");
     if !headers
         .iter()
@@ -137,68 +42,29 @@ async fn request(
         req = req.header(*k, *v);
     }
     let resp = client.request(req.body(body(payload))?).await?;
-    let status = resp.status().as_u16();
-    let mut hs = serde_json::Map::new();
-    for name in [
-        "content-type",
-        "cache-control",
-        "pragma",
-        "set-cookie",
-        "x-content-type-options",
-        "www-authenticate",
-        "allow",
-        "location",
-        "vary",
-        "access-control-allow-origin",
-        "access-control-expose-headers",
-        "access-control-allow-methods",
-        "access-control-allow-headers",
-        "access-control-allow-credentials",
-        "x-operation-id",
-    ] {
-        if let Some(v) = resp.headers().get(name) {
-            hs.insert(name.into(), json!(v.to_str()?));
-        }
-    }
-    if method == "HEAD" {
-        if let Some(v) = resp.headers().get("content-length") {
-            hs.insert("content-length".into(), json!(v.to_str()?));
-        }
-    }
-    let raw = String::from_utf8(resp.into_body().collect().await?.to_bytes().to_vec())?;
-    Ok((status, Value::Object(hs), raw))
+    crate::common::http::receive(resp,method).await
 }
 
-const SOURCE: &str = "b012b530d7d039daa6f7523526685bbac7e66300";
-fn corpus() -> std::path::PathBuf {
+pub(crate) fn corpus() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/identity-oidc")
 }
 
-struct NamespaceMutation(Option<Arc<std::sync::atomic::AtomicBool>>);
-impl setjoin_http_adapters::Intercept for NamespaceMutation {
-    fn matches(&self, req: &Request<setjoin_http_adapters::Body>) -> bool {
-        setjoin_http_adapters::Intercept::matches(&setjoind::oidc_namespace::Namespace, req)
+/// The synthetic 2048-bit SPKI has a 33-byte RSA header and exponent 65537.
+/// Derive the identifier and modulus from the independent public-key input.
+pub(crate) fn public_key()->Result<Value,Err>{
+    use base64::{Engine,engine::general_purpose::{STANDARD,URL_SAFE_NO_PAD}};
+    use sha2::{Digest,Sha256};
+    let pem=std::fs::read_to_string(corpus().join("op-public.pem"))?;
+    let der=STANDARD.decode(pem.lines().filter(|v|!v.starts_with('-')).collect::<String>())?;
+    if der.len()!=294 || !der.starts_with(&[0x30,0x82,1,0x22,0x30,0x0d,6,9,42,134,72,134,247,13,1,1,1,5,0,
+        3,0x82,1,0x0f,0,0x30,0x82,1,0x0a,2,0x82,1,1,0]) || !der.ends_with(&[2,3,1,0,1]) {
+        return Err("unexpected OP public-key fixture".into())
     }
-    fn handle(
-        &self,
-        req: Request<setjoin_http_adapters::Body>,
-        ctx: setjoin_http_adapters::RequestContext,
-    ) -> setjoin_http_adapters::BoxFuture<hyper::Response<setjoin_http_adapters::Body>> {
-        let mutant = self.0.clone();
-        Box::pin(async move {
-            let mut r = setjoin_http_adapters::Intercept::handle(
-                &setjoind::oidc_namespace::Namespace,
-                req,
-                ctx,
-            )
-            .await;
-            if mutant
-                .as_ref()
-                .is_some_and(|v| v.load(std::sync::atomic::Ordering::SeqCst))
-            {
-                *r.status_mut() = hyper::StatusCode::from_u16(599).unwrap();
-            }
-            r
-        })
-    }
+    Ok(json!({"kid":URL_SAFE_NO_PAD.encode(Sha256::digest(&der)),"n":URL_SAFE_NO_PAD.encode(&der[33..289]),
+        "e":"AQAB","use":"sig","kty":"RSA","alg":"RS256"}))
 }
+
+#[path="grants.rs"]
+pub(crate) mod grants;
+#[path="tokens.rs"]
+pub(crate) mod tokens;

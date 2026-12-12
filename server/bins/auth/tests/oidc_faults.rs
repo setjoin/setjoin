@@ -1,11 +1,9 @@
 //! OIDC publication under PostgreSQL COMMIT wire loss and refusal on unreadable rows.
-#[allow(unused_imports)]
-use crate::common;
-include!("oidc_oracle/harness.rs");
-#[path = "oidc_oracle/grants.rs"]
-mod grants;
-#[path = "oidc_oracle/tokens.rs"]
-mod tokens;
+use crate::{common,common::listener::auth_server,provider::{grants,tokens,SERIAL,request,corpus,Err,gateway}};
+use serde_json::Value;
+use setjoin_auth::{AuthServer,Config};
+use setjoin_conformance::harness::Db;
+use std::sync::Arc;
 use crate::webauthn_commit as wire;
 struct Proxy(tokio::task::JoinHandle<std::io::Result<wire::CommitCut>>);
 impl Drop for Proxy {
@@ -41,20 +39,20 @@ async fn lost(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
   }
   let db=Db::for_case("IDFED1-commit").unwrap();
   let work=matches!(kind,"authorize"|"complete");
-  let worker_base=std::env::var("DB_WORKER_DSN").ok().filter(|s|!s.trim().is_empty()).unwrap_or_else(||db.dsn.clone());
-  let app_base=db.app.as_deref().unwrap_or(&db.dsn);
+  let worker_base=db.worker_dsn().to_owned();
+  let app_base=db.app_dsn();
   let (dsn,task)=wire::multiplex_commit_cut_proxy(if work{&worker_base}else{app_base},cut,marker).await;let mut proxy=Proxy(task);
   let fixture:Value=serde_json::from_str(include_str!("../../../tests/conformance/identity-login/keys.json"))?;
-  let mut cfg=Config::for_secret(fixture["secret"].as_str().unwrap().into());cfg.dsn=db.dsn.clone();if work{cfg.worker_dsn=Some(dsn.clone());}cfg.oidc_enabled=true;cfg.oidc_hostname="auth.idfed1.test".into();cfg.oidc_private_key=corpus().join("op-private.pem").to_str().unwrap().into();cfg.oidc_public_key=corpus().join("op-public.pem").to_str().unwrap().into();
+  let mut cfg=Config::for_secret(fixture["secret"].as_str().unwrap().into());cfg.dsn=app_base.to_owned();cfg.worker_dsn=Some(if work{dsn.clone()}else{worker_base});cfg.oidc_enabled=true;cfg.oidc_hostname="auth.idfed1.test".into();cfg.oidc_private_key=corpus().join("op-private.pem").to_str().unwrap().into();cfg.oidc_public_key=corpus().join("op-public.pem").to_str().unwrap().into();
   let duration=std::time::Duration::from_secs(3);let exec=setjoin_pg::AppPool::from_dsn_with(if work{app_base}else{&dsn},4,setjoin_pg::Timeouts{pool_wait:duration,create:duration,statement:duration}).map_err(|e|e.0)?;
-  let auth=auth_server(Arc::new(AuthServer::load(exec,cfg).await?.with_threat_gate(&db.dsn).await?),false).await;let gw=gateway(auth.addr,None).await;
+  let auth=auth_server(Arc::new(AuthServer::load(exec,cfg).await?.with_threat_gate(db.worker_dsn()).await?)).await;let gw=gateway(auth.addr,false).await;
   let response=request(gw.addr,method,&path,payload,&headers).await;
   gw.close().await;auth.close().await;let response=response?;
   let observed=tokio::time::timeout(std::time::Duration::from_secs(10),&mut proxy.0).await???;if observed!=cut{return Err("wrong COMMIT cut".into());}
   if response.2.contains("access_token")||response.2.contains("refresh_token")||response.1["location"].as_str().is_some_and(|s|s.contains("code=")){return Err("OIDC credential escaped an unknown COMMIT".into());}
-  let id=response.1["x-operation-id"].as_str().ok_or_else(||format!("missing unknown operation: {} {}",response.0,response.2))?;let operation=setjoin_contracts::ids::OperationId(*uuid::Uuid::parse_str(id)?.as_bytes());
-  let clean_app=setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),2).map_err(|e|e.0)?;
-  let clean_worker=setjoin_pg::AdminWorkerPool::from_dsn(&db.dsn,2).map_err(|e|e.0)?;
+  let id=response.1["x-operation-id"].as_str().ok_or_else(||format!("missing unknown operation, status {}",response.0))?;let operation=setjoin_contracts::ids::OperationId(*uuid::Uuid::parse_str(id)?.as_bytes());
+  let clean_app=setjoin_pg::AppPool::from_dsn(db.app_dsn(),2).map_err(|e|e.0)?;
+  let clean_worker=setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(),2).map_err(|e|e.0)?;
   let clean=setjoin_pg::AuthDb::from_pools(clean_app,clean_worker);let committed=cut==wire::CommitCut::AfterCommit;
   if let Some(kind)=operation_kind{
    let keys=common::fixture_keyset();
@@ -116,7 +114,7 @@ async fn decode_db() -> Result<(tokio_postgres::Client, setjoin_pg::AuthDb), Err
     .await?;
     let app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().ok_or("DB_APP_DSN required")?, 2)
         .map_err(|e| e.0)?;
-    let worker = setjoin_pg::AdminWorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?;
+    let worker = setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?;
     Ok((c, setjoin_pg::AuthDb::from_pools(app, worker)))
 }
 

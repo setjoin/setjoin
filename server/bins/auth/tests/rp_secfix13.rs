@@ -1,25 +1,7 @@
-#![allow(dead_code)]
-//! Owner-approved OIDC relying-party follow-ups (#547, decision 2026-11-05). Each test states
-//! the secure behaviour at the real front door; `scripts/dev/test-secfix13-mutants.py` restores the
-//! defect (feature `oracle-mutants`, `SETJOIN_SECFIX13_MUTANT`, or a bug-restored reducer) and
-//! requires the matching test to fail.
-use crate::common;
-include!("rp_oracle/harness.rs");
-#[path = "rp_oracle/flows.rs"]
-mod flows;
-#[path = "rp_oracle/idp.rs"]
-mod idp;
-#[path = "rp_oracle/link.rs"]
-mod link;
-#[path = "rp_oracle/observation.rs"]
-mod observation;
-#[path = "rp_oracle/settlement.rs"]
-mod settlement;
+//! Local identity ownership, first-party sign-in and linking (#547).
+use crate::rp::*;
 use setjoin_conformance::fixture as fx;
 
-fn fixture() -> Value {
-    serde_json::from_str(include_str!("../../../tests/conformance/identity-login/keys.json")).unwrap()
-}
 
 /// How the OIDC source is configured for a case.
 #[derive(Clone, Copy, PartialEq)]
@@ -89,7 +71,7 @@ impl World {
     }
     async fn callback(&self, extra: Value) -> (u16, Value, String) {
         let response = request(self.env.gw.addr, "GET", "/auth/oidc/login?provider=idfed2", String::new(), &[]).await.unwrap();
-        let (_, flow) = flows::normalize_flow(response).unwrap();
+        let flow=flows::flow(response,"GET",None).unwrap();
         let cookie = flow.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
         let mut claims = json!({"email": self.email, "email_verified": true});
         for (k, v) in extra.as_object().unwrap() {
@@ -210,7 +192,7 @@ async fn an_oidc_link_completes_same_site_after_the_cross_site_callback() {
             assert!(cookie.contains("SameSite=Lax"), "link flow cookie must be SameSite=Lax: {cookie}");
             assert!(!cookie.contains("SameSite=Strict"), "{cookie}");
         }
-        let (_, flow) = flows::normalize_flow(response)?;
+        let flow=flows::linked_flow(response)?;
         assert!(flow.contains_key("identity_link_flow"));
         let cookie = flow.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
         let code = env.base.idp.state.code(&flow["oidc_verifier"], &flow["oidc_nonce"], json!({"sub": "linked-subject-13", "email_verified": true}));

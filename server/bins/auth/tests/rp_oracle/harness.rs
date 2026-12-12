@@ -1,113 +1,24 @@
-// Shared OP HTTP harness; synthetic keys only.
-use http_body_util::BodyExt;
-use hyper::Request;
-use serde_json::{json, Value};
-use setjoin_auth::{body, AuthServer, Config};
-use setjoin_conformance::harness::Db;
-use setjoin_http_adapters::TrustedProxies;
-use setjoind::{Gateway, RouteTable};
-use std::sync::Arc;
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-type Err = Box<dyn std::error::Error + Send + Sync>;
-struct Server {
-    stop: Option<oneshot::Sender<()>>,
-    task: tokio::task::JoinHandle<()>,
-    addr: std::net::SocketAddr,
+//! Shared loopback harness for RP and lifecycle tests.
+pub(crate) use crate::common;
+pub(crate) use crate::common::listener::{Server,auth_server,gateway};
+pub(crate) use http_body_util::BodyExt;
+pub(crate) use hyper::Request;
+pub(crate) use serde_json::{json,Value};
+pub(crate) use setjoin_auth::{body,AuthServer,Config};
+pub(crate) use setjoin_conformance::{check,harness::Db};
+pub(crate) use std::sync::Arc;
+pub(crate) use tokio::net::TcpListener;
+pub(crate) use tokio::sync::oneshot;
+pub(crate) static SERIAL:tokio::sync::Mutex<()>=tokio::sync::Mutex::const_new(());
+pub(crate) type Err=Box<dyn std::error::Error+Send+Sync>;
+pub(crate) type Reply=(u16,Value,String);
+pub(crate) type Expected=(u16,Value,Value);
+
+pub(crate) fn fixture()->Value{
+ serde_json::from_str(include_str!("../../../../tests/conformance/identity-login/keys.json")).unwrap()
 }
-impl Server {
-    async fn close(mut self) {
-        if let Some(tx) = self.stop.take() {
-            let _ = tx.send(());
-        }
-        let _ = (&mut self.task).await;
-    }
-}
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-async fn auth_server(server: Arc<AuthServer>, mutant: bool) -> Server {
-    auth_server_armed(server, Arc::new(std::sync::atomic::AtomicBool::new(mutant))).await
-}
-async fn auth_server_armed(
-    server: Arc<AuthServer>,
-    mutant: Arc<std::sync::atomic::AtomicBool>,
-) -> Server {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = oneshot::channel();
-    let task = tokio::spawn(async move {
-        let mut connections = tokio::task::JoinSet::new();
-        tokio::pin!(rx);
-        loop {
-            tokio::select! {
-             _=&mut rx=>break,
-             accepted=listener.accept()=>{
-              let (stream,peer)=accepted.unwrap();let server=server.clone();let mutant=mutant.clone();
-              connections.spawn(async move {
-               let service=hyper::service::service_fn(move |mut req:Request<hyper::body::Incoming>|{
-                let server=server.clone();let mutant=mutant.clone();req.extensions_mut().insert(setjoin_auth::ConnectionMeta{peer,tls:false});
-                async move {
-                 let mut response=server.handle(req.map(|b|b.map_err(std::io::Error::other).boxed())).await;
-                 if mutant.load(std::sync::atomic::Ordering::SeqCst) {*response.status_mut()=hyper::StatusCode::from_u16(599).unwrap();}
-                 Ok::<_,std::convert::Infallible>(response)
-                }
-               });
-               let _=hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new()).serve_connection(hyper_util::rt::TokioIo::new(stream),service).await;
-              });
-             }
-            }
-        }
-        connections.abort_all();
-        while connections.join_next().await.is_some() {}
-    });
-    Server {
-        stop: Some(tx),
-        task,
-        addr,
-    }
-}
-async fn gateway(auth: std::net::SocketAddr, record: Option<String>) -> Server {
-    gateway_mode(auth, record, false).await
-}
-async fn gateway_mode(auth: std::net::SocketAddr, record: Option<String>, public: bool) -> Server {
-    assert!(
-        record.is_none(),
-        "auth fixtures exercise the compiled routes"
-    );
-    let gw = Gateway::new(
-        setjoind::Config {
-            upstream_header_timeout: std::time::Duration::from_secs(30),
-            trusted_proxies: TrustedProxies::parse("").unwrap(),
-            edge_limit: Some(
-                setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
-                    setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
-                ),
-            ),
-        },
-        RouteTable::default(),
-    )
-    .unwrap();
-    let gw = if public { gw } else { gw.with_auth_routes() };
-    let gw = gw
-        .with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
-        .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = oneshot::channel();
-    let task = tokio::spawn(gw.serve_until(listener, async {
-        let _ = rx.await;
-    }));
-    Server {
-        stop: Some(tx),
-        task,
-        addr,
-    }
-}
-async fn request(
+
+pub(crate) async fn request(
     addr: std::net::SocketAddr,
     method: &str,
     path: &str,
@@ -120,7 +31,8 @@ async fn request(
     let mut req = Request::builder()
         .method(method)
         .uri(format!("http://{addr}{path}"))
-        .header("host", "auth.idfed2.test")
+        .header("host","auth.idfed2.test")
+        .header("x-request-id","auth-contract")
         .header("user-agent", "IDFED2 oracle");
     if !headers
         .iter()
@@ -132,47 +44,27 @@ async fn request(
         req = req.header(*k, *v);
     }
     let resp = client.request(req.body(body(payload))?).await?;
-    let status = resp.status().as_u16();
-    let mut hs = serde_json::Map::new();
-    let cookies = resp
-        .headers()
-        .get_all("set-cookie")
-        .iter()
-        .map(|v| v.to_str().map(str::to_owned))
-        .collect::<Result<Vec<_>, _>>()?;
-    if !cookies.is_empty() {
-        hs.insert("set-cookie".into(), json!(cookies));
-    }
-    for name in [
-        "content-type",
-        "cache-control",
-        "pragma",
-        "x-content-type-options",
-        "www-authenticate",
-        "allow",
-        "location",
-        "vary",
-        "access-control-allow-origin",
-        "access-control-expose-headers",
-        "access-control-allow-methods",
-        "access-control-allow-headers",
-        "access-control-allow-credentials",
-        "x-operation-id",
-    ] {
-        if let Some(v) = resp.headers().get(name) {
-            hs.insert(name.into(), json!(v.to_str()?));
-        }
-    }
-    if method == "HEAD" {
-        if let Some(v) = resp.headers().get("content-length") {
-            hs.insert("content-length".into(), json!(v.to_str()?));
-        }
-    }
-    let raw = String::from_utf8(resp.into_body().collect().await?.to_bytes().to_vec())?;
-    Ok((status, Value::Object(hs), raw))
+    common::http::receive(resp,method).await
 }
 
-const SOURCE: &str = "61e9cff379b4087b970c7637ab8af5c4c252af67";
-fn corpus() -> std::path::PathBuf {
+pub(crate) fn corpus() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/identity-rp")
 }
+
+#[path="flows.rs"]
+pub(crate) mod flows;
+
+#[path="idp.rs"]
+pub(crate) mod idp;
+
+#[path="link.rs"]
+pub(crate) mod link;
+
+#[path="mux.rs"]
+pub(crate) mod mux;
+
+#[path="observation.rs"]
+pub(crate) mod observation;
+
+#[path="settlement.rs"]
+pub(crate) mod settlement;
