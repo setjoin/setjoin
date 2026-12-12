@@ -88,6 +88,7 @@ This doc owns everything under `sql/`:
 
 ### Schema conventions
 
+- V328 connects ContactCard writes to the mailbox's address books and to verified personal photo uploads. The original uploader has the quota charge. A different account uploading the same bytes gets a `blob_dedup_uploads` row with forced user isolation. Both records cascade on blob deletion. Only a contact reference retains its avatar. See `tests/jmap_contact_photo.pg`.
 - V327 reads Task/get assignee names and email through `directory_visible_users(p_mailbox_id)`. Personal and explicit-ID reads stay scoped to the authenticated mailbox. Unassigned, hidden and disabled assignees have null labels. See `tests/jmap_task_directory.pg` under `setjoin_app`.
 - V326 defaults the compatibility flag `conditional_access_policies.enabled` to false. A new policy with omitted state or with `state = 'off'` stays off. The trigger still derives the flag from explicit state and recognizes an explicit legacy `enabled = true` insert. Existing rows are unchanged. See `ca_state_migration.pg` and `ca_policy_write.pg`.
 - V325 keeps existing domain names valid and accepts ASCII-encoded international top-level labels such as `xn--p1ai`. The new form allows 63 bytes per label and 253 bytes overall. Callers supply ASCII labels. The database checks syntax only.
@@ -788,6 +789,12 @@ untouched A4a chain writer — writers only, no catalog migration. Tests:
 `retired-docs:superpowers/plans/archive/2026-07-15-chat-A4b-oversight.md`.
 
 ### JMAP Contacts (addressbook extension)
+
+A nonempty avatar must be backed by a successful upload from the user behind
+the target mailbox. An empty string or JSON null clears it on update. An
+omitted field keeps the current photo. Rejections are per contact. Accepted
+edits advance the state and emit the contact notification in the same
+transaction. Categories are preserved when a patch omits them.
 
 - **`jmap_addressbook_get/changes/set_create/set_update/set_destroy`** — AddressBook CRUD (enforces single default; prevents deleting default). `reducers/jmap_contact.sql`.
 - **`jmap_contact_get/query/changes/set_create/set_update/set_destroy`** — Contact CRUD with all RFC 6350 fields (emails, phones, addresses, URLs, avatar); etag regeneration on update.
@@ -1852,6 +1859,7 @@ grep -rn 'CREATE OR REPLACE FUNCTION' sql/reducers/ --include='*.sql' | wc -l
 
 ## Child DOX Index
 
+- [JMAP Contacts](reducers/README.md#jmap-contacts) covers contact edits and photo ownership.
 - [JMAP Tasks](reducers/README.md#jmap-tasks) covers personal task reads, directory labels and task state.
 
 - [Reducer contracts](reducers/README.md#rule-engine) include action outcomes, sweep attribution, Quick Steps, reply resolution, rescue and expiry.

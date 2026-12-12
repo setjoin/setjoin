@@ -1216,7 +1216,7 @@ mod catalog_tests {
             ("jmap_task", set_sql!("jmap_task")),
             ("jmap_addressbook", set_sql!("jmap_addressbook")),
             ("jmap_contact_group", set_sql!("jmap_contact_group")),
-            ("jmap_contactcard", set_sql!("jmap_contactcard")),
+            ("jmap_contact", set_sql!("jmap_contact")),
         ] {
             let fixture = format!(r#"const SET: SetSql=set_sql!("{prefix}");"#);
             let scanned = literals::family_sql("task.rs", &fixture);
@@ -1288,7 +1288,8 @@ mod tests {
     use super::*;
     use crate::http::family::{always, Gate, Method, Reply};
 
-    const GOLDEN: &str = include_str!("../../../../../../../bins/setjoind/data/jmap_methods.golden");
+    const GOLDEN: &str =
+        include_str!("../../../../../../../bins/setjoind/data/jmap_methods.golden");
 
     #[test]
     fn owner_bound_accepts_only_anchored_reducer_calls() {
@@ -2399,6 +2400,21 @@ mod db {
             "jmap_contact.sql:336: JMAP state cursor passed to jmap_entity_changes",
         ),
         (
+            "jmap_contact_set_create",
+            "p_creates",
+            "jmap_contact.sql: jmap_contact_set_create verifies the address book against p_mailbox_id",
+        ),
+        (
+            "jmap_contact_set_update",
+            "p_updates",
+            "jmap_contact.sql: jmap_contact_set_update scopes the contact through addressbooks.mailbox_id = p_mailbox_id",
+        ),
+        (
+            "jmap_contact_set_destroy",
+            "p_ids",
+            "jmap_contact.sql: jmap_contact_set_destroy deletes only through the same mailbox join",
+        ),
+        (
             "contact_merge",
             "p_keep_id",
             "jmap_contact.sql:633-636: keeper contact verified owned via addressbooks.mailbox_id = p_mailbox_id",
@@ -2732,14 +2748,6 @@ mod db {
         "r.received_at",
         "max(received_at) of the scope-mailbox message the statement just selected",
     )];
-    /// Functions a family calls on purpose although no public signature exists
-    /// (#370 mirrors Go bug G1, contacts.go:170). Reviewed; must stay missing.
-    const KNOWN_MISSING: &[&str] = &[
-        "jmap_contactcard_set_create",
-        "jmap_contactcard_set_destroy",
-        "jmap_contactcard_set_update",
-    ];
-
     fn reviewed_pair(function: &str, name: &str) -> bool {
         REVIEWED_PAIRS
             .iter()
@@ -2910,9 +2918,7 @@ mod db {
                 .filter(|names| names.len() >= arguments.len())
                 .collect();
             if fitting.is_empty() {
-                if !KNOWN_MISSING.contains(&function) {
-                    found.push(format!("{origin}: {function} has no public signature"));
-                }
+                found.push(format!("{origin}: {function} has no public signature"));
                 continue;
             }
             for names in &fitting {
@@ -3122,12 +3128,6 @@ mod db {
             found.extend(violations(&owner, method, sql, 1, false).await);
         }
         assert!(found.is_empty(), "{found:#?}");
-        for missing in KNOWN_MISSING {
-            assert!(
-                signatures(&owner, missing).await.is_empty(),
-                "{missing} exists now: remove it from KNOWN_MISSING"
-            );
-        }
         // Probe reducers (the per-test clone is discarded) so the #427 shapes
         // do not depend on which real reducers exist.
         for ddl in [
@@ -3351,17 +3351,17 @@ mod db {
             let found = violations(&owner, "fixture", sql, 2, true).await;
             assert!(found.is_empty(), "{why}: {sql}: {found:?}");
         }
-        assert!(
-            violations(
-                &owner,
-                "fixture",
-                "SELECT jmap_contactcard_set_create($1,$3)",
-                2,
-                true
-            )
-            .await
-            .is_empty(),
-            "a reviewed known-missing function"
+        let missing = violations(
+            &owner,
+            "fixture",
+            "SELECT jmap_no_such_reducer($1,$3)",
+            2,
+            true,
+        )
+        .await;
+        assert_eq!(
+            missing,
+            ["fixture: jmap_no_such_reducer has no public signature"]
         );
         for (why, text, _) in SOURCE_FIXTURES {
             assert!(

@@ -1622,8 +1622,8 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
     credentials.
   - `crates/db` (`setjoin-db`) — pure transaction-lifecycle model
     (`recover(CommitObservation)`). No database driver is linked here.
-  - `crates/domains/blobs` (`setjoin-blobs`, #265) — F16 HTTP, S3, recovery, retention and supervised cleanup; read [DOX.md](crates/domains/blobs/DOX.md).
-  - `crates/domains/jmap` (`setjoin-jmap`, #214/#316) — F18 mail and mailbox methods including Inbox returns and reply submission on `setjoin-pg`; [contract](crates/domains/jmap/DOX.md).
+  - `crates/domains/blobs` (`setjoin-blobs`, #265) — F16 HTTP, verified contact photos, S3, recovery, retention and supervised cleanup; read [DOX.md](crates/domains/blobs/DOX.md).
+  - `crates/domains/jmap` (`setjoin-jmap`, #214/#316) — F18 ContactCard writes, mail and mailbox methods including Inbox returns and reply submission on `setjoin-pg`; [contract](crates/domains/jmap/DOX.md).
   - `crates/domains/static` (`setjoin-static`, #271) — F20/F22 public surface and Assist; read [DOX.md](crates/domains/static/DOX.md).
   - `crates/domains/recording` (`setjoin-recording`) — recording publication
     adapter over injected trusted stores; see its [DOX.md](crates/domains/recording/DOX.md).

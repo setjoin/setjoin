@@ -196,7 +196,7 @@ pub(crate) struct Request {
     pub client_id: String,
 }
 
-fn registered() -> impl Iterator<Item = &'static Method> {
+pub(super) fn registered() -> impl Iterator<Item = &'static Method> {
     REGISTRY.iter().flat_map(|family| family.iter())
 }
 
@@ -734,14 +734,6 @@ mod tests {
                 crate::http::ws_request::metadata(method.name),
                 Some(method.capability),
                 "{}",
-                method.name
-            );
-            assert!(
-                matches!(
-                    crate::http::claim_call(method.name, "{}", "c", None),
-                    Some(crate::http::Claimed::Family(call)) if call.method.name == method.name
-                ),
-                "{} is shadowed by another classifier",
                 method.name
             );
             assert_eq!(

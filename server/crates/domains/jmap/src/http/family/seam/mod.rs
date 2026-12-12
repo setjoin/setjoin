@@ -65,11 +65,11 @@ macro_rules! set_sql {
             $crate::sql::FAMILY_JMAP_CONTACT_GROUP_SET_DESTROY.sql,
         )
     };
-    ("jmap_contactcard") => {
+    ("jmap_contact") => {
         $crate::http::family::seam::SetSql::new(
-            $crate::sql::FAMILY_JMAP_CONTACTCARD_SET_CREATE.sql,
-            $crate::sql::FAMILY_JMAP_CONTACTCARD_SET_UPDATE.sql,
-            $crate::sql::FAMILY_JMAP_CONTACTCARD_SET_DESTROY.sql,
+            $crate::sql::FAMILY_JMAP_CONTACT_SET_CREATE.sql,
+            $crate::sql::FAMILY_JMAP_CONTACT_SET_UPDATE.sql,
+            $crate::sql::FAMILY_JMAP_CONTACT_SET_DESTROY.sql,
         )
     };
     ("jmap_addressbook") => {
@@ -308,7 +308,8 @@ mod tests {
     use super::literals;
     use super::{CALENDAR_A3_METHODS, WORKER_METHODS, WORKER_TASK_METHODS};
 
-    const GOLDEN: &str = include_str!("../../../../../../../bins/setjoind/data/jmap_methods.golden");
+    const GOLDEN: &str =
+        include_str!("../../../../../../../bins/setjoind/data/jmap_methods.golden");
 
     /// Substrings no scanned file may contain once its exact exceptions are removed.
     const FORBIDDEN: &[&str] = &[

@@ -52,6 +52,15 @@ and coverage wrappers under `http::family::seam`. Use the conformance
 harness for disposable fixtures. The [domain tests](tests/domain_seams.rs)
 cover scope narrowing, batch correlation and actor-bound blob projection.
 
+## Contact cards
+
+`ContactCard/set` runs the registered `jmap_contact_set_create`,
+`jmap_contact_set_update` and `jmap_contact_set_destroy` reducers through the
+mailbox-scoped batch handler. All three SQL contracts are verified on the live
+schema. Actor review rejects missing reducers. Photo writes take the uploaded
+SHA-256 string and ContactCard/get returns `avatar.blobId`. The download endpoint
+requires a live personal contact and a verified upload by the same user.
+
 ## Mail command contracts
 
 Rust mail commands on

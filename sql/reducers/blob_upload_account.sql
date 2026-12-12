@@ -102,6 +102,17 @@ BEGIN
 
         INSERT INTO blob_user_charges (blob_sha256, user_id, size_bytes)
             VALUES (p_blob_sha256, p_user_id, p_size_bytes);
+    ELSE
+        -- A deduplicated PUT also verifies the uploader's bytes. Record that
+        -- fact without assigning a second charge or keeping the blob alive.
+        INSERT INTO blob_dedup_uploads (user_id, blob_sha256)
+        SELECT u.id, p_blob_sha256 FROM users u
+        WHERE u.id = p_user_id
+          AND NOT EXISTS (
+              SELECT 1 FROM blob_user_charges bc
+              WHERE bc.blob_sha256 = p_blob_sha256 AND bc.user_id = p_user_id
+          )
+        ON CONFLICT (user_id, blob_sha256) DO NOTHING;
     END IF;
 
     -- 4. Reactivate any reclaim_eligible/purging companion GC state row and
@@ -124,3 +135,16 @@ BEGIN
     );
 END;
 $$ LANGUAGE plpgsql;
+
+-- Both rows are established only after a measured, digest-checked upload.
+-- This records provenance. A download must also check a live owned reference.
+CREATE OR REPLACE FUNCTION blob_uploaded_by(p_user_id bigint, p_blob_sha256 text)
+RETURNS boolean AS $$
+    SELECT EXISTS (
+        SELECT 1 FROM blob_user_charges
+        WHERE user_id = p_user_id AND blob_sha256 = p_blob_sha256
+    ) OR EXISTS (
+        SELECT 1 FROM blob_dedup_uploads
+        WHERE user_id = p_user_id AND blob_sha256 = p_blob_sha256
+    )
+$$ LANGUAGE sql STABLE;

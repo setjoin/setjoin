@@ -179,12 +179,10 @@ fn contact_card_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             ],
         )?;
         let scope = resolve(cx, args.str("accountId")).await?;
-        // Mirrors frozen Go bug G1 (contacts.go:170): calls jmap_contactcard_set_*
-        // (known missing -> SQLSTATE 42883 -> serverFail when any phase is present).
         let raw = set_batch(
             cx,
             &scope,
-            set_sql!("jmap_contactcard"),
+            set_sql!("jmap_contact"),
             "contact_card.set",
             args.raw("create"),
             args.raw("update"),

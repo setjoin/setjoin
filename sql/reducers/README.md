@@ -104,6 +104,7 @@ All business logic for the mail server lives in these PostgreSQL stored procedur
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
+| `blob_uploaded_by` | blob_upload_account.sql | Check a verified upload against the caller's original charge or dedup record. Both are bookkeeping and cascade on blob deletion. Avatar reads additionally require an owned live reference. | p_user_id, p_blob_sha256 | Read only |
 | `blob_upload_account` | blob_upload_account.sql | User-scoped blob upload accounting — the reducer-authoritative admission+charge+GC-reactivation transition. Called by the blob gateway AFTER hash-verified streaming to `tmp/blob-upload/*`, BEFORE the temp→canonical promote. ONE transaction lands: content-addressed `blobs` INSERT (a sha256 conflict is a DEDUP — no new bytes, nothing charged), the measured-byte charge to the uploading user (`blob_user_charges` → `blob_user_usage`, V235 ref triggers; measured from the streamed body so chunked uploads pay real bytes), the quota bound (`blob_user_usage` read `FOR UPDATE` serializes simultaneous uploads per user; over-bound raises BZ001 `over_quota`, aborting the whole write — no `blobs` row, no charge, no staging work item), Mark-and-Sweep GC reactivation (`blob_gc_reactivate_v2` — atomically enqueueing delayed `blob.promote_verify` if previously `purging`), and durable `blob.promote_recover` WorkQueue enqueue when `p_staging_key` is supplied (`blob_cleanup_queue` & `blobs.ref_count` retired in V293). BZ040 `invalidArguments` defense-in-depth validation. Install record: `dbschema/V243__blob_upload_account.sql` (updated in `V292`/`V293`; the reducer file stays the live `CREATE OR REPLACE` source). | p_user_id (auth claims — R2), p_blob_sha256, p_minio_ref, p_size_bytes (measured), p_content_type, p_grace_minutes, p_quota_bytes (≤0 = OFF), p_staging_key (DEFAULT NULL) | none |
 
 ### MDM admin wipe arming (med-shard3-014)
@@ -240,6 +241,10 @@ external approval hold. See [reply handoff](../DOX.md#rule-attribution-and-rescu
 | `jmap_calendar_resource_list` | calendar_freebusy.sql | Bookable room/equipment calendars for the RoomFinder ({id,name,email,resourceType,capacity,bookingPolicy}); excludes personal calendars | p_mailbox_id | STABLE, read-only |
 
 ### JMAP Contacts
+
+`jmap_contact_set_create` and `jmap_contact_set_update` require personal upload
+provenance for a nonempty avatar. Empty or null clears it, omission on an edit
+keeps it. The address book is always bound to the caller's mailbox.
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
