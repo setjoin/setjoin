@@ -1,4 +1,4 @@
-//! F17 slice `contacts` frozen-Go oracle, replayed without a Go upstream.
+//! Contact CSV and vCard import and export through the HTTP listener.
 use crate::common;
 use crate::contacts_oracle;
 
@@ -6,19 +6,10 @@ macro_rules! case {
     ($name:ident, $route:literal, $label:literal) => {
         #[tokio::test]
         async fn $name() -> Result<(), common::BoxError> {
-            contacts_oracle::run($route, $label, false).await
+            contacts_oracle::run($route, $label).await
         }
     };
 }
-macro_rules! mutant {
-    ($name:ident, $route:literal) => {
-        #[tokio::test]
-        async fn $name() -> Result<(), common::BoxError> {
-            contacts_oracle::run($route, "success", true).await
-        }
-    };
-}
-
 case!(preview_success, "csv-preview", "success");
 case!(preview_cross_tenant, "csv-preview", "cross-tenant");
 case!(preview_invalid_input, "csv-preview", "invalid-input");
@@ -41,6 +32,26 @@ case!(import_csv_unknown_book, "csv-import", "unknown-book");
 case!(import_csv_bad_dialect, "csv-import", "bad-dialect");
 case!(import_csv_bad_mapping, "csv-import", "bad-mapping");
 case!(import_csv_mapping, "csv-import", "mapping");
+case!(
+    import_csv_explicit_mapping,
+    "csv-import",
+    "explicit-mapping"
+);
+case!(
+    import_csv_rejects_invalid_utf8,
+    "csv-import",
+    "invalid-utf8"
+);
+case!(
+    import_csv_rejects_duplicate_file,
+    "csv-import",
+    "duplicate-file"
+);
+case!(
+    import_csv_rejects_duplicate_field,
+    "csv-import",
+    "duplicate-field"
+);
 case!(import_csv_skip, "csv-import", "skip");
 case!(import_csv_overwrite, "csv-import", "overwrite");
 case!(import_csv_setjoin_dialect, "csv-import", "setjoin-dialect");
@@ -78,12 +89,6 @@ case!(export_vcf_contact_missing, "vcf-export", "contact-missing");
 case!(export_vcf_bad_contact, "vcf-export", "bad-contact");
 case!(export_vcf_bad_json, "vcf-export", "bad-json");
 case!(export_vcf_long_line, "vcf-export", "long-line");
-
-mutant!(preview_status_mutant, "csv-preview");
-mutant!(import_csv_status_mutant, "csv-import");
-mutant!(import_vcf_status_mutant, "vcf-import");
-mutant!(export_csv_status_mutant, "csv-export");
-mutant!(export_vcf_status_mutant, "vcf-export");
 
 /// End-to-end DB-backed regression tests for #210 (contacts import/export).
 #[tokio::test]

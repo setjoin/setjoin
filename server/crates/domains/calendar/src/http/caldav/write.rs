@@ -1,7 +1,6 @@
 //! Per-command reducer authority. Every publishing statement rechecks the
 //! verified actor's current collection owner. Recurrence calls stay independent
-//! best-effort transactions, as Go does; uncertain commits never claim success.
-use setjoin_http_wire::response::status_problem;
+//! best-effort transactions. Uncertain commits never claim success.
 use super::super::{random_operation, Body, RequestContext};
 use super::{read_body, reply, MOUNT};
 use hyper::{Request, Response};
@@ -9,6 +8,7 @@ use serde_json::{json, Value};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_http_wire::problem::Problem;
 use setjoin_http_wire::response::request_id;
+use setjoin_http_wire::response::status_problem;
 use setjoin_pg::CommandOutcome;
 use std::collections::{HashMap, HashSet};
 
@@ -80,6 +80,18 @@ pub(super) async fn put(
         Ok(events) => events,
         Err(_) => return reply(400, String::new(), None, c.scheme, id),
     };
+    if objects
+        .iter()
+        .any(|event| !matches!(event.component.as_str(), "VEVENT" | "VTODO"))
+    {
+        return dav_xml_error(
+            403,
+            "supported-calendar-component",
+            "unsupported calendar component",
+            &c,
+            id,
+        );
+    }
     let event = &objects[0];
     if let Err(msg) = setjoin_calendar_format::validate_rrule(&event.rrule) {
         let escaped = super::xml::escape(&msg);
@@ -153,29 +165,24 @@ pub(super) async fn put(
                 &id,
             )
         }
-        CommandOutcome::RolledBack(_) => {
-            return reply(
-                500,
-                Problem::new(500, "request failed")
-                    .instance(r.uri().path())
-                    .body(),
-                Some("application/problem+json"),
-                c.scheme,
-                id,
-            )
-        }
+        CommandOutcome::RolledBack(_) => return write_failed(&r, &c, id),
     };
-    let created = result["created"]
-        .as_object()
-        .and_then(|m| m.values().next())
-        .and_then(Value::as_str)
-        .and_then(|s| s.parse::<i64>().ok());
-    let master = existing
-        .as_ref()
-        .and_then(|v| v["id"].as_i64())
-        .or(created)
-        .unwrap_or(0);
-    if master > 0 && !event.rrule.is_empty() {
+    // A committed command can still report a per-item rejection. Require
+    // confirmation for this exact master before applying recurrence patches.
+    let master = if let Some(existing) = &existing {
+        existing["id"]
+            .as_i64()
+            .filter(|&key| result["updated"] == json!([key]) && result["notUpdated"] == json!({}))
+    } else {
+        result["created"]["k1"]
+            .as_str()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|_| result["notCreated"] == json!({}))
+    };
+    let Some(master) = master.filter(|&key| key > 0) else {
+        return write_failed(&r, &c, id);
+    };
+    if !event.rrule.is_empty() {
         let mut exceptions = HashMap::new();
         for exception in objects.iter().skip(1) {
             if let Some(instant) = exception.recurrence_id.filter(|v| *v != -62_135_596_800) {
@@ -233,13 +240,9 @@ pub(super) async fn put(
         }
     }
     // Read the stored ETag for both create and update after reconciliation (#302).
-    let etag = if master > 0 {
-        crate::dav::event_etag(tx, user, master)
-            .await
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let etag = crate::dav::event_etag(tx, user, master)
+        .await
+        .unwrap_or_default();
     let mut response = reply(
         if existing.is_some() { 204 } else { 201 },
         String::new(),
@@ -299,29 +302,35 @@ pub(super) async fn delete(
     let Some(operation) = random_operation() else {
         return status_problem(503, "service unavailable", c.scheme, &id);
     };
-    match crate::dav::destroy(
-        tx,
-        user,
-        calendar,
-        event["id"].as_i64().unwrap_or(0),
-        operation,
-    )
-    .await
-    {
-        CommandOutcome::Committed(_) => reply(204, String::new(), None, c.scheme, id),
+    let Some(event_id) = event["id"].as_i64().filter(|id| *id > 0) else {
+        return write_failed(&r, &c, id);
+    };
+    match crate::dav::destroy(tx, user, calendar, event_id, operation).await {
+        CommandOutcome::Committed(raw) => {
+            let result = serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
+            if result["destroyed"] == json!([event_id]) && result["notDestroyed"] == json!({}) {
+                reply(204, String::new(), None, c.scheme, id)
+            } else {
+                write_failed(&r, &c, id)
+            }
+        }
         CommandOutcome::Unknown { operation } => {
             crate::http::unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, &id)
         }
-        CommandOutcome::RolledBack(_) => reply(
-            500,
-            Problem::new(500, "request failed")
-                .instance(r.uri().path())
-                .body(),
-            Some("application/problem+json"),
-            c.scheme,
-            id,
-        ),
+        CommandOutcome::RolledBack(_) => write_failed(&r, &c, id),
     }
+}
+
+fn write_failed(r: &Request<Body>, c: &RequestContext<'_>, id: String) -> Response<Body> {
+    reply(
+        500,
+        Problem::new(500, "request failed")
+            .instance(r.uri().path())
+            .body(),
+        Some("application/problem+json"),
+        c.scheme,
+        id,
+    )
 }
 
 fn dav_xml_error(
@@ -426,8 +435,7 @@ pub(super) async fn mkcalendar(
             parts[0].trim().to_owned()
         };
     }
-    // Resolve the caller's mailbox (primary first, fallback to earliest owned) — fixes
-    // frozen Go's invalid LIMIT-before-UNION SQL (#302).
+    // Prefer the primary mailbox, falling back to the earliest owned one (#302).
     let uid = user.user().get();
     let mailbox_id = tx
         .run_user_read_pipelined(

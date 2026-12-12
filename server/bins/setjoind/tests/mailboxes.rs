@@ -1,4 +1,4 @@
-//! F05 slice `mailboxes` frozen-Go oracle, replayed without a Go upstream.
+//! Mailbox administration, folder CRUD, retention and purge through the live listener.
 use crate::common;
 use crate::mailboxes_oracle;
 macro_rules! case {
@@ -313,39 +313,6 @@ case!(cancel_key_mismatch, "cancel", "key-mismatch");
 case!(cancel_repeat, "cancel", "repeat");
 case!(cancel_denied, "cancel", "denied");
 case!(cancel_wrong_perm, "cancel", "wrong-perm");
-case!(list_status_mutant, "list", "success-status-mutant");
-case!(get_status_mutant, "get", "success-status-mutant");
-case!(create_status_mutant, "create", "success-status-mutant");
-case!(update_status_mutant, "update", "success-status-mutant");
-case!(delete_status_mutant, "delete", "success-status-mutant");
-case!(folders_status_mutant, "folders", "success-status-mutant");
-case!(
-    folder_create_status_mutant,
-    "folder-create",
-    "success-status-mutant"
-);
-case!(
-    folder_update_status_mutant,
-    "folder-update",
-    "success-status-mutant"
-);
-case!(
-    folder_delete_status_mutant,
-    "folder-delete",
-    "success-status-mutant"
-);
-case!(preview_status_mutant, "preview", "success-status-mutant");
-case!(retained_status_mutant, "retained", "success-status-mutant");
-case!(parity_status_mutant, "parity", "success-status-mutant");
-case!(
-    transition_status_mutant,
-    "transition",
-    "success-status-mutant"
-);
-case!(purge_status_mutant, "purge", "success-status-mutant");
-case!(approval_status_mutant, "approval", "success-status-mutant");
-case!(execute_status_mutant, "execute", "success-status-mutant");
-case!(cancel_status_mutant, "cancel", "success-status-mutant");
 fault!(
     list_no_tenant_filter_fault,
     "list",

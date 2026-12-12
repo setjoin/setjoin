@@ -10,11 +10,10 @@ use serde::de::{MapAccess, Visitor};
 use setjoin_authz::principals::TxFactory;
 use setjoin_authz::Authorized;
 use setjoin_edge_contract::routes::path_score;
-use setjoin_http_wire::input::time::timestamp;
+use setjoin_http_wire::input::time::{parse_time, timestamptz};
 use setjoin_http_wire::json_string;
 use setjoin_http_wire::problem::Problem;
 use setjoin_http_wire::query::{segment, segment_path};
-use setjoin_http_wire::response::plain_line;
 use setjoin_http_wire::response::status_problem;
 use setjoin_pg::{CommandOutcome, StatementFailure};
 use std::collections::BTreeMap;
@@ -135,7 +134,7 @@ fn query_get(raw: Option<&str>, name: &str) -> String {
     setjoin_http_wire::query::query_param(raw, name).unwrap_or_default()
 }
 
-// ---- Go's `json.NewDecoder(...).Decode(&struct)` ----
+// Booking and free/busy DTOs use exact wire names.
 
 macro_rules! fields {
     ($name:ident { $($field:ident : $ty:ty = $key:literal),+ $(,)? }) => {
@@ -245,10 +244,6 @@ async fn decode_body<T: serde::de::DeserializeOwned>(
 ) -> Result<T, BodyError> {
     let raw = document(r, cap).await?;
     serde_json::from_slice(&raw).map_err(|_| BodyError::Invalid)
-}
-
-fn go_space(c: char) -> bool {
-    c.is_whitespace()
 }
 
 pub use crate::worker::subscription_sync::normalize_webcal;
@@ -500,7 +495,7 @@ async fn public(
             if !body.website.is_empty() {
                 return out.ok(SUCCESS.into());
             }
-            if setjoin_contracts::go_time::parse_rfc3339(&body.start).is_err() {
+            if parse_time(&body.start).is_err() {
                 return status_problem(400, "invalid start", out.c.scheme, &out.id);
             }
             if !booking_mail::valid_address(&body.email) {
@@ -624,7 +619,7 @@ async fn free_busy(
 ) -> Response<Body> {
     match crate::caldav_enabled(tx).await {
         Ok(true) => {}
-        _ => return plain_line(404, "404 page not found", c.scheme, &out.id),
+        _ => return status_problem(404, "not found", c.scheme, &out.id),
     }
     let client_ip = c.client_ip.to_string();
     let Ok(user) = tx.mint_user_from_authorized(&auth, &client_ip).await else {
@@ -647,9 +642,7 @@ async fn free_busy(
             .instance(&out.path);
         return super::render_problem(&p, Some(&out.language), c.scheme, &out.id);
     }
-    let error = |status: u16, text: &str| {
-        out.json(status, format!("{{\"error\":{}}}\n", json_string(text)))
-    };
+    let error = |status: u16, text: &str| status_problem(status, text, c.scheme, &out.id);
     let body = match decode_body::<FreeBusyBody>(&mut r, 64 << 10).await {
         Ok(body) => body,
         Err(_) => return error(400, "invalid request body"),
@@ -667,18 +660,16 @@ async fn free_busy(
     if body.end.is_empty() {
         return error(400, "end is required");
     }
-    let start = match setjoin_contracts::go_time::parse_rfc3339(&body.start) {
-        Ok(t) => t,
-        Err(e) => return error(400, &format!("invalid start: {e}")),
+    let Ok(start) = parse_time(&body.start) else {
+        return error(400, "invalid start");
     };
-    let end = match setjoin_contracts::go_time::parse_rfc3339(&body.end) {
-        Ok(t) => t,
-        Err(e) => return error(400, &format!("invalid end: {e}")),
+    let Ok(end) = parse_time(&body.end) else {
+        return error(400, "invalid end");
     };
     if start >= end {
         return error(400, "start must be before end");
     }
-    if end.signed_duration_since(start) > jiff::SignedDuration::from_hours(366 * 24) {
+    if end.duration_since(start) > jiff::SignedDuration::from_hours(366 * 24) {
         return error(400, "free/busy window is limited to 366 days per request");
     }
     if auth.context().mailbox_id() == 0 {
@@ -693,9 +684,7 @@ async fn free_busy(
     let Ok(cal) = mb.require_manage_calendar() else {
         return error(403, "no primary mailbox for caller");
     };
-    let (Ok(from), Ok(to)) = (timestamp(&body.start), timestamp(&body.end)) else {
-        return error(500, "free/busy query failed");
-    };
+    let (from, to) = (timestamptz(start), timestamptz(end));
     let mut ids = users;
     ids.extend(rooms.iter().copied());
     let text = match crate::free_busy(tx, &cal, &ids, &from, &to).await {
@@ -731,11 +720,7 @@ async fn free_busy(
                     };
                     let time = |name: &str| -> Result<String, ()> {
                         match item.get(name) {
-                            Some(serde_json::Value::String(s)) => {
-                                let parsed =
-                                    setjoin_contracts::go_time::parse_rfc3339(s).map_err(|_| ())?;
-                                Ok(setjoin_contracts::go_time::format_rfc3339_nano(&parsed))
-                            }
+                            Some(serde_json::Value::String(s)) => Ok(parse_time(s)?.to_string()),
                             None | Some(serde_json::Value::Null) => {
                                 Ok("0001-01-01T00:00:00Z".to_owned())
                             }
@@ -823,7 +808,7 @@ async fn subscribe(
             Ok(body) => body,
             Err(()) => return status_problem(400, "invalid request body", out.c.scheme, &out.id),
         };
-    let trimmed = body.url.trim_matches(go_space);
+    let trimmed = body.url.trim();
     let feed = normalize_webcal(trimmed);
     if feed.is_empty() {
         return status_problem(400, "url is required", out.c.scheme, &out.id);
@@ -831,7 +816,7 @@ async fn subscribe(
     if !setjoin_authz::ssrf::valid_url(&feed) {
         return status_problem(400, "couldn't reach that URL", out.c.scheme, &out.id);
     }
-    let mut name = body.name.trim_matches(go_space).to_owned();
+    let mut name = body.name.trim().to_owned();
     if name.is_empty() {
         name = "Subscribed calendar".into();
     }

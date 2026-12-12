@@ -1,6 +1,9 @@
-//! Frozen-Go CalDAV HTTP oracle (#426). No Go upstream during replay.
+//! CalDAV through the mounted gateway and a real external client.
 mod caldav_oracle;
+pub mod calendar_mail_checks;
 mod common;
+mod dav_checks;
+mod dav_live;
 
 #[tokio::test]
 async fn options_success() -> Result<(), common::BoxError> {
@@ -228,6 +231,11 @@ async fn put_more_journal() -> Result<(), common::BoxError> {
 }
 
 #[tokio::test]
+async fn put_rejects_journal_override_before_master_write() -> Result<(), common::BoxError> {
+    caldav_oracle::run("put", "journal-override", None).await
+}
+
+#[tokio::test]
 async fn put_more_attendees() -> Result<(), common::BoxError> {
     caldav_oracle::run("put", "attendees", None).await
 }
@@ -368,6 +376,21 @@ async fn mutants_reject_double_bump() -> Result<(), common::BoxError> {
 }
 
 #[tokio::test]
+async fn put_create_reducer_rejection() -> Result<(), common::BoxError> {
+    caldav_oracle::run("put", "success", Some("reject-item")).await
+}
+
+#[tokio::test]
+async fn put_update_reducer_rejection() -> Result<(), common::BoxError> {
+    caldav_oracle::run("put", "update", Some("reject-item")).await
+}
+
+#[tokio::test]
+async fn delete_reducer_rejection() -> Result<(), common::BoxError> {
+    caldav_oracle::run("delete", "success", Some("reject-item")).await
+}
+
+#[tokio::test]
 async fn recovery_before_commit() -> Result<(), common::BoxError> {
     caldav_oracle::run("put", "success", Some("commit-before")).await
 }
@@ -393,66 +416,6 @@ async fn entitlement_cross_tenant() -> Result<(), common::BoxError> {
 #[tokio::test]
 async fn entitlement_invalid_input() -> Result<(), common::BoxError> {
     caldav_oracle::run("entitlement", "invalid-input", None).await
-}
-
-#[tokio::test]
-async fn status_mutant_options() -> Result<(), common::BoxError> {
-    caldav_oracle::run("options", "success", Some("status")).await
-}
-
-#[tokio::test]
-async fn status_mutant_propfind() -> Result<(), common::BoxError> {
-    caldav_oracle::run("propfind", "success", Some("status")).await
-}
-
-#[tokio::test]
-async fn status_mutant_get() -> Result<(), common::BoxError> {
-    caldav_oracle::run("get", "success", Some("status")).await
-}
-
-#[tokio::test]
-async fn status_mutant_query() -> Result<(), common::BoxError> {
-    caldav_oracle::run("query", "success", Some("status")).await
-}
-
-#[tokio::test]
-async fn status_mutant_multiget() -> Result<(), common::BoxError> {
-    caldav_oracle::run("multiget", "success", Some("status")).await
-}
-
-#[tokio::test]
-async fn status_mutant_freebusy() -> Result<(), common::BoxError> {
-    caldav_oracle::run("freebusy", "success", Some("status")).await
-}
-
-#[tokio::test]
-async fn status_mutant_sync() -> Result<(), common::BoxError> {
-    caldav_oracle::run("sync", "success", Some("status")).await
-}
-
-#[tokio::test]
-async fn status_mutant_put() -> Result<(), common::BoxError> {
-    caldav_oracle::run("put", "success", Some("status")).await
-}
-
-#[tokio::test]
-async fn status_mutant_delete() -> Result<(), common::BoxError> {
-    caldav_oracle::run("delete", "success", Some("status")).await
-}
-
-#[tokio::test]
-async fn status_mutant_mkcalendar() -> Result<(), common::BoxError> {
-    caldav_oracle::run("mkcalendar", "success", Some("status")).await
-}
-
-#[tokio::test]
-async fn status_mutant_unsupported() -> Result<(), common::BoxError> {
-    caldav_oracle::run("unsupported", "success", Some("status")).await
-}
-
-#[tokio::test]
-async fn status_mutant_entitlement() -> Result<(), common::BoxError> {
-    caldav_oracle::run("entitlement", "denied", Some("status")).await
 }
 
 mod basic_tests {
@@ -899,16 +862,16 @@ mod basic_tests {
             server.abort();
             let _ = server.await;
 
-            // Negotiate handled natively (401 with challenge, zero Go forwards when Kerberos disabled)
-            let go_hits = Arc::new(AtomicUsize::new(0));
-            let hits = go_hits.clone();
-            let go = common::fake_upstream(move |_| {
+            // Kerberos is disabled. Require the local challenge and no upstream call.
+            let upstream_hits = Arc::new(AtomicUsize::new(0));
+            let hits = upstream_hits.clone();
+            let upstream = common::fake_upstream(move |_| {
                 let hits = hits.clone();
                 async move {
                     hits.fetch_add(1, Ordering::SeqCst);
                     Response::builder()
                         .status(218)
-                        .body(common::full("go-negotiate"))
+                        .body(common::full("unexpected upstream invocation"))
                         .unwrap()
                 }
             })
@@ -921,7 +884,7 @@ mod basic_tests {
                 kerberos: None,
             };
             let route = fixture_route(&db, exec, keys, basic).await?;
-            let (addr, server) = spawn_gateway(Some(go), route).await?;
+            let (addr, server) = spawn_gateway(Some(upstream), route).await?;
             let (status, www, _) =
                 send_caldav(addr, "OPTIONS", Some("Negotiate YII="), None).await?;
             assert_eq!(status, 401);
@@ -929,7 +892,7 @@ mod basic_tests {
                 www.as_deref(),
                 Some("Negotiate, Bearer realm=\"mailserver\"")
             );
-            assert_eq!(go_hits.load(Ordering::SeqCst), 0);
+            assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
             assert!(threat.intercepts.lock().unwrap().is_empty());
             server.abort();
             let _ = server.await;

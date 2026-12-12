@@ -33,6 +33,17 @@ pub async fn seed(
             .await?;
         }
         "eligible" => {
+            // admin_assignment_active gives eligible assignments standing access
+            // while the default rbac.jit setting is off.
+            if c.query_one(
+                "SELECT EXISTS (SELECT 1 FROM feature_toggles WHERE key='rbac.jit' AND enabled)",
+                &[],
+            )
+            .await?
+            .get::<_, bool>(0)
+            {
+                return Err("expected the default rbac.jit setting".into());
+            }
             c.execute("UPDATE admin_role_assignments SET eligible=true,activated_until=NULL WHERE user_id=$1",&[&a.user]).await?;
         }
         "revoked" => {
@@ -117,6 +128,9 @@ pub fn request(
         "961001"
     };
     let method = super::route(action).0;
+    if label == "other-account" {
+        query = format!("?mailboxId={}", a.mailbox);
+    }
     if label == "foreign" {
         if matches!(
             action,

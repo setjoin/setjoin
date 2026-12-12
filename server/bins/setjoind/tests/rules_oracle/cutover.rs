@@ -186,9 +186,6 @@ async fn check_unsaved_previews(
         unchanged, 1,
         "previews must leave the matched message in place"
     );
-    println!("RUST-CONTRACT: POST /settings/rules/replay :: unsaved");
-    println!("RUST-CONTRACT: POST /admin/rules/replay :: unsaved");
-    println!("RUST-CONTRACT: POST /admin/dlp/replay :: unsaved");
     Ok(())
 }
 
@@ -242,11 +239,11 @@ pub async fn run() -> Result<(), BoxError> {
     };
     let admin = Session {
         address,
-        token: super::mask::admin_token(account.user),
+        token: super::admin_token(account.user),
     };
     let scoped_admin = Session {
         address,
-        token: super::mask::admin_token(scoped.user),
+        token: super::admin_token(scoped.user),
     };
 
     let outcome = AssertUnwindSafe(async {
