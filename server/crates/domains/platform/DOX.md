@@ -74,8 +74,9 @@ stay at the root); `inventory.rs` mounts family 8's `/admin/` entries accordingl
 - Put is Go's whole transaction (one `INSERT .. ON CONFLICT`; the table trigger raises
   `config_changed`): one receipted statement. The allowlist in `src/config.rs`
   has 17 keys. `worm_legal_hold_enabled` accepts a JSON boolean or the
-  strings `1`, `0`, `true` and `false` without regard to case. A missing
-  `value` binds NULL and returns 500.
+  strings `1`, `0`, `true` and `false` without regard to case. Omitting
+  `value` for this key returns 400 before any write. For the other 16
+  writable keys, a missing `value` binds NULL and returns 500.
 - Import streams like Go's `json.Decoder` over a 4 MiB `MaxBytesReader` and applies items one
   transaction each, so earlier items persist when a later one fails. A disallowed key is a 403
   with Go's `%q` quoting; skipped items (redacted placeholder, non-string value/description, or
