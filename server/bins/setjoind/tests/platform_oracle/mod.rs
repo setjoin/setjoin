@@ -627,7 +627,9 @@ impl Effects {
     }
 }
 
-async fn commands(owner: &Client) -> Result<std::collections::BTreeMap<String, String>, BoxError> {
+pub(super) async fn commands(
+    owner: &Client,
+) -> Result<std::collections::BTreeMap<String, String>, BoxError> {
     Ok(owner
         .query(
             "SELECT operation_id::text,command FROM rust_operation_receipts WHERE family='F08'",

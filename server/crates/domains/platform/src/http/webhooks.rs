@@ -1,13 +1,12 @@
 //! F08 slice `webhooks` HTTP handlers (#302/#684).
-use setjoin_http_wire::response::status_problem;
 use super::{json_body, segment, unknown_outcome, Body, BoxFuture, RequestContext};
 use crate::{
     webhook_secret::SecretCodec,
     webhooks::{self as db, Failure},
 };
 use hyper::{Method, Request, Response};
-use serde::de::{MapAccess, Visitor};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
+use setjoin_http_wire::response::status_problem;
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
 pub struct CreateWebhook<'a> {
@@ -98,54 +97,13 @@ pub fn gate(what: Action) -> &'static [&'static str] {
     }
 }
 
-#[derive(Default)]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateBody {
     url: String,
     event_types: Vec<String>,
+    #[serde(default)]
     scope: String,
-}
-
-impl<'de> serde::Deserialize<'de> for CreateBody {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = CreateBody;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a JSON object")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<CreateBody, E> {
-                Ok(CreateBody::default())
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<CreateBody, M::Error> {
-                let mut body = CreateBody::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "url" => {
-                            if let Some(text) = map.next_value::<Option<String>>()? {
-                                body.url = text;
-                            }
-                        }
-                        "eventTypes" => {
-                            if let Some(list) = map.next_value::<Option<Vec<Option<String>>>>()? {
-                                body.event_types =
-                                    list.into_iter().map(Option::unwrap_or_default).collect();
-                            }
-                        }
-                        "scope" => {
-                            if let Some(text) = map.next_value::<Option<String>>()? {
-                                body.scope = text;
-                            }
-                        }
-                        _ => {
-                            let _: serde::de::IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-                Ok(body)
-            }
-        }
-        decoder.deserialize_any(Fields)
-    }
 }
 
 pub fn valid_webhook_url(raw: &str) -> bool {

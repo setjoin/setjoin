@@ -153,25 +153,26 @@ and literal `/api` mounts use the same handler. HEAD omits the body.
 
 ## Slice `webhooks` (#302)
 
-Go's `admin.WebhooksHandler`. Reads gate on `requireSystemPerm`, create/delete/rotate on
-`requireSystemConfig` (a refusal writes `console.denied` and answers the bare 403). List and
-deliveries filter to `scope = 'organization' OR user_id = actor` (#240, pinned in
-`divergences.json`); delete and rotate are creator-only (`id AND user_id` in the same WHERE, so
-another admin's subscription is a 404). Non-numeric `{id}` segments on deliveries/delete/rotate
-return 400 `invalid webhook id` (#240). Responses use Go's struct order and
-`omitempty` rules (`userId`, `responseCode`, `latencyMs`; `errorMessage` only when non-NULL);
-`eventTypes` decodes like `json.Unmarshal` into `[]string` (non-string elements become `""`,
-anything but an array `null`). Create matches exact keys,
-and enforces SSRF/scheme URL validation (400 `invalid webhook url` for non-http(s), loopback,
-private, metadata, or `localhost` targets, #240).
+Reads require a System console permission. Mutations require `system.config`.
+Denials write `console.denied` and return a 403 problem. Lists and deliveries
+show organization-wide subscriptions and the actor's own subscriptions (#240).
+Delete and rotate require both the subscription ID and its creator. Other
+actors see 404. A malformed ID gives 400. Reads omit absent optional fields
+and preserve zero counters. A stored event list must be an array of strings.
+A malformed row fails the whole read.
+
+Create accepts exactly one JSON object with `url`, `eventTypes` and optional
+`scope`. It rejects duplicate or unknown keys, nulls, positional arrays,
+trailing data and non-string event names. URLs must pass the existing
+scheme and destination checks (#240).
 
 - **Secrets** (`webhook_secret.rs`): `SecretCodec` seals the generated 32-byte hex secret as an
   EK01 column envelope (`config-secret::seal_column`, master = `JWT_SECRET` raw bytes, key id
   `v1`); an unknown key id or empty master fails closed. The plaintext is returned once.
   `load_subscription_secret` reads sealed `secret_enc`/`prev_secret_enc` (`key_id = "v1"`) and fails
   closed on unsealed plaintext rows (`#758` retired lazy reseal). `sign` is the `v1,t=,sig=` HMAC header (secret >= 32 bytes).
-- **Rotate** keeps Go's outcomes with one fewer transaction: read the secret cells under the
-  actor, open and re-seal the previous value in Rust, then ONE `UPDATE` pinned to id, user and
+- **Rotate** reads the stored values under the
+  actor, seals the previous value in Rust, then issues one `UPDATE` pinned to id, user and
   the three cells read; a concurrent rotation matches nothing and the loop re-reads (5 tries,
   then 500), so rotations still serialize. A reducer cannot do this (the master key never
   enters SQL), so no new reducer and no bypass follow-up.
@@ -183,11 +184,9 @@ private, metadata, or `localhost` targets, #240).
 - Webhook payloads keep JSON numbers and string content intact. Delivery
   previews store up to 1024 bytes of UTF-8. They drop a partial character
   at the byte limit and use `[non-text response]` for malformed or NUL data.
-- Oracle: `tests/platform_webhooks.rs` (`platform_webhooks_oracle/`), goldens
-  `webhooks-<action>-<case>.json`; every stored envelope is opened and classified
-  (`<returned>`, `<seed:old>`, ...) so Go-sealed rows are opened by Rust.
-  Go quirks mirrored: a body that is not an object decodes to a 400 `url and eventTypes
-  required`; a url with markup renders `\u003c`-escaped.
+- Native `platform_webhooks` cases check responses, persistence, receipts and
+  audit at each attempt. In isolated tests, rotation must preserve the exact
+  previous value, including on a second call. Never log returned values.
 
 ## Oracle
 

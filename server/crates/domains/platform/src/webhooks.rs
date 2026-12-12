@@ -1,19 +1,13 @@
-//! Platform slice `webhooks` (#302): the admin CRUD of webhook subscriptions
-//! (`/admin/webhooks*`), Go's `admin.WebhooksHandler`.
-//!
-//! Reads render in Go's struct order (`encoding/json`, HTML-escaped). Create is Go's whole
-//! transaction (one `INSERT`), delete is one `DELETE` with the ownership predicate in the
-//! same WHERE; both are single receipted statements. Rotation seals in Rust (the master key
-//! never enters SQL), so Go's `SELECT .. FOR UPDATE` + `UPDATE` pair becomes a read under
-//! the actor followed by ONE `UPDATE` pinned to the exact values read (id + user_id + the
-//! three secret cells): a concurrent rotation turns it into a no-op and the loop re-reads,
-//! so rotations still serialize with no check-then-mutate window.
-use super::{done, invalid, sql};
+//! Subscription management at /admin/webhooks. Reads keep the caller's
+//! private subscriptions and all organization-wide subscriptions. Creation and
+//! deletion are single receipted statements. Rotation checks the actor and
+//! previously observed cells in the same update, retrying concurrent changes.
+use super::{done, invalid, s, sql};
 use crate::webhook_secret::{generate_secret, SecretCodec};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_pg::{Row, StatementFailure};
 
-/// `wh.EventCatalog()` in registration order: `(type, category, source)`.
+/// Event names, categories and sources in registration order.
 pub const CATALOG: [(&str, &str, &str); 25] = [
     ("user.created", "admin", "mailserver/auth"),
     ("user.deleted", "admin", "mailserver/auth"),
@@ -47,25 +41,6 @@ pub fn is_known_event_type(event: &str) -> bool {
     CATALOG.iter().any(|(kind, _, _)| *kind == event)
 }
 
-/// Go's string encoding: `encoding/json` writes `\b` and `\f` as `\u0008` and `\u000c`.
-fn gs(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 /// `GET /admin/webhooks/events`: each catalog entry is a map, so keys render sorted.
 pub fn event_catalog() -> String {
     let items: Vec<String> = CATALOG
@@ -73,9 +48,9 @@ pub fn event_catalog() -> String {
         .map(|(kind, category, source)| {
             format!(
                 "{{\"category\":{},\"source\":{},\"type\":{}}}",
-                gs(category),
-                gs(source),
-                gs(kind)
+                s(category),
+                s(source),
+                s(kind)
             )
         })
         .collect();
@@ -97,26 +72,18 @@ pub async fn list(
     for row in &rows {
         let user: Option<i64> = row.try_get(1).map_err(bad)?;
         let types: String = row.try_get(3).map_err(bad)?;
-        let types = match serde_json::from_str::<serde_json::Value>(&types) {
-            Ok(serde_json::Value::Array(list)) => format!(
-                "[{}]",
-                list.iter()
-                    .map(|t| gs(t.as_str().unwrap_or("")))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            _ => "null".into(),
-        };
+        let events: Vec<String> = serde_json::from_str(&types).map_err(|_| invalid())?;
+        let types = serde_json::to_string(&events).map_err(|_| invalid())?;
         out.push(format!(
             "{{\"id\":{}{},\"url\":{},\"eventTypes\":{},\"scope\":{},\"isActive\":{},\"createdAt\":{},\"updatedAt\":{}}}",
             row.try_get::<_, i64>(0).map_err(bad)?,
             user.map_or(String::new(), |u| format!(",\"userId\":{u}")),
-            gs(&row.try_get::<_, String>(2).map_err(bad)?),
+            s(&row.try_get::<_, String>(2).map_err(bad)?),
             types,
-            gs(&row.try_get::<_, String>(4).map_err(bad)?),
+            s(&row.try_get::<_, String>(4).map_err(bad)?),
             row.try_get::<_, bool>(5).map_err(bad)?,
-            gs(&row.try_get::<_, String>(6).map_err(bad)?),
-            gs(&row.try_get::<_, String>(7).map_err(bad)?),
+            s(&row.try_get::<_, String>(6).map_err(bad)?),
+            s(&row.try_get::<_, String>(7).map_err(bad)?),
         ));
     }
     Ok(done(format!("[{}]", out.join(","))))
@@ -142,20 +109,20 @@ pub async fn deliveries(
         out.push(format!(
             "{{\"id\":{},\"eventId\":{},\"eventType\":{}{}{},\"attempt\":{},\"status\":{}{},\"createdAt\":{}}}",
             row.try_get::<_, i64>(0).map_err(bad)?,
-            gs(&row.try_get::<_, String>(1).map_err(bad)?),
-            gs(&row.try_get::<_, String>(2).map_err(bad)?),
+            s(&row.try_get::<_, String>(1).map_err(bad)?),
+            s(&row.try_get::<_, String>(2).map_err(bad)?),
             code.map_or(String::new(), |c| format!(",\"responseCode\":{c}")),
             latency.map_or(String::new(), |l| format!(",\"latencyMs\":{l}")),
             row.try_get::<_, i32>(5).map_err(bad)?,
-            gs(&row.try_get::<_, String>(6).map_err(bad)?),
-            error.map_or(String::new(), |e| format!(",\"errorMessage\":{}", gs(&e))),
-            gs(&row.try_get::<_, String>(8).map_err(bad)?),
+            s(&row.try_get::<_, String>(6).map_err(bad)?),
+            error.map_or(String::new(), |e| format!(",\"errorMessage\":{}", s(&e))),
+            s(&row.try_get::<_, String>(8).map_err(bad)?),
         ));
     }
     Ok(done(format!("[{}]", out.join(","))))
 }
 
-/// A refusal of the create body that Go answers with a 400 problem.
+/// Check the create request before generating a signing value.
 pub fn create_refusal(
     url: &str,
     event_types: &[String],
@@ -186,7 +153,7 @@ pub fn create_refusal(
 pub enum Failure {
     /// `secret generation failed` / `secret sealing failed`: 500 with that detail.
     Detail(&'static str),
-    /// A stored secret that cannot be handled; the detail is Go's.
+    /// The stored value cannot be opened.
     Stored(&'static str),
     NotFound,
     Database,
@@ -218,14 +185,7 @@ pub fn prepare_create(
     let Ok(sealed) = codec.seal(&secret) else {
         return Err(Failure::Detail("secret sealing failed"));
     };
-    let types_json = format!(
-        "[{}]",
-        event_types
-            .iter()
-            .map(|t| gs(t))
-            .collect::<Vec<_>>()
-            .join(",")
-    );
+    let types_json = serde_json::to_string(event_types).map_err(|_| Failure::Database)?;
     Ok(PreparedCreate {
         secret,
         sealed,
@@ -246,9 +206,9 @@ pub fn parse_created_id(rows: &[Row]) -> Result<i64, StatementFailure> {
 pub fn format_created(id: i64, scope_name: &str, secret: &str, url: &str) -> String {
     done(format!(
         "{{\"id\":{id},\"scope\":{},\"secret\":{},\"url\":{}}}",
-        gs(scope_name),
-        gs(secret),
-        gs(url)
+        s(scope_name),
+        s(secret),
+        s(url)
     ))
 }
 
@@ -316,7 +276,7 @@ pub fn prepare_rotate_prev(
 
 /// Format the 200 JSON response for `POST /admin/webhooks/{id}/rotate-secret`.
 pub fn format_rotated(secret: &str) -> String {
-    done(format!("{{\"secret\":{}}}", gs(secret)))
+    done(format!("{{\"secret\":{}}}", s(secret)))
 }
 
 #[cfg(test)]
@@ -333,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn create_validation_order_matches_go() {
+    fn create_reports_the_first_invalid_field() {
         let kinds = |s: &[&str]| s.iter().map(|k| k.to_string()).collect::<Vec<_>>();
         assert_eq!(
             create_refusal("", &kinds(&["user.created"]), "self"),
@@ -363,10 +323,10 @@ mod tests {
 
     #[test]
     fn control_characters_are_escaped_and_html_text_preserved() {
-        let encoded = done(gs("\x00\x08\t\n\x0c\r\x1f\"\\<>&\u{2028}\u{2029}"));
+        let encoded = done(s("\x00\x08\t\n\x0c\r\x1f\"\\<>&\u{2028}\u{2029}"));
         assert_eq!(
             encoded,
-            "\"\\u0000\\u0008\\t\\n\\u000c\\r\\u001f\\\"\\\\<>&\u{2028}\u{2029}\"\n"
+            "\"\\u0000\\b\\t\\n\\f\\r\\u001f\\\"\\\\<>&\u{2028}\u{2029}\"\n"
         );
     }
 
