@@ -1,0 +1,265 @@
+-- #767. Use actual delivery and the leased, cursor-based sweep entry points.
+BEGIN;
+SELECT plan(40);
+SELECT mk_account('rule-owner') AS mb, mk_account('rule-neighbor') AS other_mb \gset
+SELECT user_id AS actor, email AS addr FROM mailboxes WHERE id = :mb \gset
+
+CREATE FUNCTION pg_temp.receive(p_recipient text, p_sender text, p_subject text)
+RETURNS bigint LANGUAGE sql AS $$
+    SELECT deliver('raw-rule', '<same-id@sender.test>', p_sender, 'Sender', p_recipient,
+        '[]', '[]', '[]', p_subject, NULL, NULL, 'body', NULL, 100, FALSE, now(),
+        'pass', 'pass', 'pass', 0.0, NULL)
+$$;
+
+INSERT INTO rules(mailbox_id, name, conditions, actions)
+VALUES (:mb, 'archive', '[{"field":"subject","op":"equals","value":"order"}]',
+        '[{"type":"archive"},{"type":"mark_read"}]') RETURNING id AS rule_id \gset
+SELECT pg_temp.receive(:'addr', 'Customer@Shop.test', 'order') AS msg \gset
+SELECT pg_temp.receive(:'addr', 'Customer@Shop.test', 'unrelated') AS unrelated \gset
+SELECT results_eq(
+    format('SELECT match_count, last_matched_at = now() FROM rules WHERE mailbox_id = %s AND id = %s', :mb, :rule_id),
+    'VALUES (1::bigint, true)', 'delivery counts the matching rule once across two actions and one miss');
+
+SELECT apply_rules(:msg, now(), :mb, 'server');
+SELECT results_eq(
+    format('SELECT r.match_count, a.message_id, a.received_at = now(), a.sweep_id IS NULL
+            FROM rules r JOIN rule_applications a ON a.rule_id=r.id AND a.mailbox_id=r.mailbox_id
+            WHERE r.mailbox_id=%s AND r.id=%s', :mb, :rule_id),
+    format('VALUES (1::bigint, %s::bigint, true, true)', :msg),
+    'replaying delivery of the same exact message leaves one attribution and one count');
+
+SELECT rules_apply_retroactive(:mb, :rule_id, 'all') AS sweep \gset
+SELECT id AS item, claim_generation AS gen
+FROM work_queue_claim('provenance', ARRAY['rules.retro_chunk'], 1, 60, NULL) \gset
+SELECT rules_retro_execute_chunk(:item, :gen, 'provenance');
+SELECT is((SELECT count(*) FROM rule_applications
+            WHERE mailbox_id=:mb AND message_id=:msg AND rule_id=:rule_id AND sweep_id=:'sweep'),
+          1::bigint, 'a fresh sweep on delivered mail has its own application identity');
+
+INSERT INTO scheduled_actions(mailbox_id, action_kind, fire_at, payload)
+VALUES (:mb, 'rules_retro', now(), jsonb_build_object('window','all','rule_id',:rule_id))
+RETURNING id AS legacy \gset
+SELECT scheduled_action_rules_retro(a) FROM scheduled_actions a WHERE id=:'legacy';
+SELECT scheduled_action_rules_retro(a) FROM scheduled_actions a WHERE id=:'legacy';
+SELECT results_eq(
+    format('SELECT match_count, (SELECT count(*) FROM rule_applications
+            WHERE mailbox_id=%s AND message_id=%s AND sweep_id=%L)
+            FROM rules WHERE mailbox_id=%s AND id=%s', :mb, :msg, :'legacy', :mb, :rule_id),
+    'VALUES (3::bigint, 1::bigint)',
+    'reclaim of a legacy sweep counts once and remains distinct from delivery and a new sweep');
+
+SELECT results_eq(
+    format($sql$ SELECT entity_state(%s, 'Rule'),
+        (SELECT count(*) FROM mailbox_audit_log WHERE mailbox_id=%s AND action='rule.match'
+          AND actor_user_id IS NULL AND details->>'rule_id'=%L AND message_id IS NULL),
+        (SELECT count(*) FROM notify_intents WHERE channel='sync' AND payload='mailbox:%s:0:Rule')
+        $sql$, :mb, :mb, :'rule_id', :mb),
+    'VALUES (4::bigint, 3::bigint, 4::bigint)',
+    'three matches and one enqueue advance Rule state and sync, with no message key in the durable audit');
+
+SELECT id AS inbox FROM tags WHERE mailbox_id=:mb AND name='Inbox' \gset
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_mailbox_id = :'mb';
+SET LOCAL app.current_user_id = :'actor';
+SELECT jmap_email_set_update(:mb, jsonb_build_object(:'msg',
+    jsonb_build_object('mailboxIds/' || :inbox, true)));
+SELECT jmap_email_set_update(:mb, jsonb_build_object(:'msg',
+    jsonb_build_object('mailboxIds', jsonb_build_object(:'inbox', true))));
+SELECT results_eq(
+    format('SELECT rescue_count, (SELECT count(*) FROM rule_applications
+              WHERE mailbox_id=%s AND message_id=%s AND rescued_at=now() AND rescue_kind=%L)
+            FROM rules WHERE mailbox_id=%s AND id=%s', :mb, :msg, 'inbox', :mb, :rule_id),
+    'VALUES (3::bigint, 3::bigint)',
+    'a user Inbox transition rescues each application exactly once across patch and map retries');
+RESET ROLE;
+
+SET LOCAL ROLE setjoin_app;
+SELECT results_eq(
+    format($sql$ SELECT
+        rule_was_rescued(%1$s, %2$s, now(), NULL),
+        rule_was_rescued(%1$s, %2$s, now() + interval '1 second', NULL),
+        rule_was_rescued(%1$s, NULL, NULL, E'  CUSTOMER@SHOP.TEST\t'),
+        rule_was_rescued(%1$s, %3$s, now(), 'unrelated@sender.test'),
+        rule_was_rescued(%4$s, %2$s, now(), 'customer@shop.test') $sql$,
+        :mb, :msg, :unrelated, :other_mb),
+    'VALUES (true, false, true, false, false)',
+    'read-only replay distinguishes an exact message and a normalized sender from unrelated mail');
+RESET ROLE;
+
+UPDATE rule_applications SET applied_at=now() - interval '168 hours', rescued_at=now() - interval '1 hour'
+ WHERE mailbox_id=:mb AND message_id=:msg;
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT count(*) FROM rule_applications WHERE mailbox_id=:mb), 0::bigint,
+    'at exactly 168 hours even unpruned evidence is inaccessible to the app');
+SELECT is(rule_was_rescued(:mb, :msg, now(), 'customer@shop.test'), false,
+    'the seven-day boundary expires the message and sender together');
+RESET ROLE;
+
+-- Keep this batch older than expired rows left by unrelated worker fixtures.
+UPDATE rule_applications SET applied_at=now() - interval '1 year', rescued_at=now() - interval '1 year'
+ WHERE mailbox_id=:mb AND message_id=:msg;
+SET LOCAL ROLE setjoin_worker;
+SELECT is(prune_rule_applications(2), 2, 'the worker removes at most one bounded batch of expired rows');
+RESET ROLE;
+SELECT is((SELECT count(*) FROM rule_applications WHERE mailbox_id=:mb AND message_id=:msg),
+    1::bigint, 'another expired application remains for the next batch');
+
+SELECT pg_temp.receive(:'addr','agent@shop.test','order') AS organized \gset
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_agent_grant_id = '123';
+SELECT jmap_email_set_update(:mb, jsonb_build_object(:'organized',
+    jsonb_build_object('mailboxIds', jsonb_build_object(:'inbox',true))));
+SELECT is(rule_was_rescued(:mb,:organized,now(),NULL),false,
+    'an automated agent organizing the Inbox is not a human rescue');
+SET LOCAL app.current_agent_grant_id = '';
+RESET ROLE;
+
+SELECT pg_temp.receive(:'addr','snooze@shop.test','order') AS snoozed \gset
+SELECT message_snooze(:mb,:snoozed,now()+interval '2 hours');
+SET LOCAL ROLE setjoin_worker;
+SELECT scheduled_action_snooze(a) FROM scheduled_actions a
+ WHERE mailbox_id=:mb AND action_kind='snooze' AND payload->>'message_id'=:'snoozed';
+RESET ROLE;
+SELECT ok(EXISTS (SELECT 1 FROM message_tags WHERE tag_id=:inbox AND message_id=:snoozed
+                   AND received_at=now() AND added_by='user')
+    AND NOT rule_was_rescued(:mb,:snoozed,now(),NULL),
+    'the automatic snooze wake is not a user return even though added_by is user');
+INSERT INTO tags (mailbox_id,name,tag_type) VALUES (:mb,'Account','user') RETURNING id AS label \gset
+SET LOCAL ROLE setjoin_app;
+SELECT jmap_email_set_update(:mb, jsonb_build_object(:'snoozed',
+    jsonb_build_object('mailboxIds',jsonb_build_object(:'inbox',true,:'label',true))));
+SELECT ok(EXISTS(SELECT 1 FROM message_tags WHERE tag_id=:label AND message_id=:snoozed)
+    AND NOT rule_was_rescued(:mb,:snoozed,now(),NULL),
+    'adding a label rewrites the existing Inbox membership without a rescue');
+RESET ROLE;
+
+SELECT pg_temp.receive(:'addr','last@shop.test','order') AS last_live \gset
+SELECT pg_temp.receive(:'addr','expired@shop.test','order') AS expired \gset
+UPDATE rule_applications SET applied_at=now()-interval '168 hours'
+    + CASE WHEN message_id=:last_live THEN interval '1 microsecond' ELSE interval '0' END
+ WHERE mailbox_id=:mb AND message_id IN (:last_live,:expired);
+SET LOCAL ROLE setjoin_app;
+SELECT jmap_email_set_update(:mb, jsonb_build_object(
+    :'last_live',jsonb_build_object('mailboxIds',jsonb_build_object(:'inbox',true)),
+    :'expired',jsonb_build_object('mailboxIds',jsonb_build_object(:'inbox',true))));
+SELECT is(rule_was_rescued(:mb,:last_live,now(),NULL),true,
+    'the final microsecond before expiry is eligible for a user map return');
+RESET ROLE;
+SELECT is((SELECT rescued_at IS NULL FROM rule_applications WHERE mailbox_id=:mb AND message_id=:expired),
+    true,'an Inbox move at exactly 168 hours cannot record a rescue');
+DELETE FROM messages WHERE mailbox_id=:mb AND id=:last_live;
+DELETE FROM rules WHERE mailbox_id=:mb AND id=:rule_id;
+SET LOCAL ROLE setjoin_app;
+SELECT is(rule_was_rescued(:mb,NULL,NULL,'Last@SHOP.test'),true,
+    'sender protection survives removal of the parent message and its rule until expiry');
+RESET ROLE;
+
+SELECT email AS other_addr FROM mailboxes WHERE id=:other_mb \gset
+INSERT INTO rules(mailbox_id,name,actions)
+VALUES (:other_mb,'archive','[{"type":"archive"}]'),(:other_mb,'also flag','[{"type":"flag"}]');
+SELECT pg_temp.receive(:'other_addr','last@shop.test','order') AS other_msg \gset
+SELECT is((SELECT count(*) FROM rule_applications WHERE mailbox_id=:other_mb AND message_id=:other_msg),
+    2::bigint,'both matching rules have independent attribution for the same other-mailbox message');
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT count(*) FROM rule_applications WHERE mailbox_id=:other_mb),0::bigint,
+    'setjoin_app cannot see a foreign rule_applications row');
+SELECT throws_ok(format('INSERT INTO rule_applications(mailbox_id,message_id,received_at,rule_id)
+    VALUES (%s,%s,now(),1)',:mb,:snoozed),'42501',NULL,'app cannot insert evidence');
+SELECT throws_ok(format('UPDATE rule_applications SET rescued_at=now() WHERE mailbox_id=%s',:mb),
+    '42501',NULL,'app cannot update evidence');
+SELECT throws_ok(format('DELETE FROM rule_applications WHERE mailbox_id=%s',:mb),
+    '42501',NULL,'app cannot delete evidence');
+SELECT throws_ok('SELECT prune_rule_applications(1)','42501',NULL,'app cannot run the cleanup worker');
+SELECT rule_rescue(:other_mb,:other_msg,now(),'reply',:actor);
+SELECT rule_rescue(:mb,:snoozed,now(),'reply',:actor);
+SELECT is(rule_was_rescued(:mb,:snoozed,now(),NULL), false,
+    'app cannot turn a keyword change into a successful reply');
+RESET ROLE;
+SELECT is((SELECT count(*) FROM rule_applications WHERE mailbox_id=:other_mb AND rescued_at IS NOT NULL),
+    0::bigint,'request credentials cannot act on another mailbox');
+SELECT user_id AS other_actor FROM account_scope(:other_mb) \gset
+SELECT get_tag_id('Inbox',:other_mb) AS other_inbox \gset
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_mailbox_id = :'other_mb';
+SET LOCAL app.current_user_id = :'other_actor';
+SELECT is(rule_was_rescued(:other_mb,NULL,NULL,'last@shop.test'),false,
+    'the same sender in another mailbox is unrelated');
+SELECT jmap_email_set_update(:other_mb, jsonb_build_object(:'other_msg',
+    jsonb_build_object('mailboxIds',jsonb_build_object(:'other_inbox',true))));
+SELECT is((SELECT count(*) FROM rules WHERE mailbox_id=:other_mb AND match_count=1 AND rescue_count=1),
+    2::bigint,'both acting rules count a user return once');
+RESET ROLE;
+
+SELECT pg_temp.receive(:'other_addr','restore@shop.test','order') AS recovered \gset
+SET LOCAL ROLE setjoin_app;
+SELECT jmap_email_set_destroy(:other_mb,ARRAY[:recovered::bigint]);
+SELECT jmap_email_set_destroy(:other_mb,ARRAY[:recovered::bigint]);
+SELECT jmap_email_recover(:other_mb,ARRAY[:recovered::bigint]);
+SELECT is(rule_was_rescued(:other_mb,:recovered,now(),NULL),true,
+    'explicit JMAP recovery of a deleted message to Inbox is a user return');
+RESET ROLE;
+
+SELECT pg_temp.receive(:'other_addr','move@shop.test','order') AS moved \gset
+SET LOCAL ROLE setjoin_app;
+SELECT * FROM imap_batch_move_location(ARRAY[:moved::bigint], ARRAY[now()], 'Inbox', :other_mb, 'imap');
+SELECT is(rule_was_rescued(:other_mb,:moved,now(),NULL),true,
+    'the authenticated IMAP location MOVE records an Inbox return');
+RESET ROLE;
+
+SELECT pg_temp.receive(:'other_addr','trash@shop.test','order') AS trashed \gset
+SET LOCAL ROLE setjoin_app;
+SELECT jmap_email_set_destroy(:other_mb,ARRAY[:trashed::bigint]);
+SELECT jmap_email_set_update(:other_mb, jsonb_build_object(:'trashed',
+    jsonb_build_object('mailboxIds',jsonb_build_object(:'other_inbox',true))));
+SELECT ok(EXISTS (SELECT 1 FROM message_tags WHERE message_id=:trashed AND received_at=now()
+                   AND tag_id=:other_inbox AND is_primary)
+    AND rule_was_rescued(:other_mb,:trashed,now(),NULL),
+    'a full mailboxIds replacement from Trash restores Inbox as the primary location');
+RESET ROLE;
+
+INSERT INTO rules(mailbox_id,name,priority,actions,stop_processing) VALUES
+    (:mb,'failed',1,'[{"type":"forward_to","params":{"address":"invalid"}},{"type":"discard"}]',true),
+    (:mb,'winner',2,'[{"type":"mark_read"}]',true),
+    (:mb,'stopped',3,'[{"type":"flag"}]',false);
+SELECT pg_temp.receive(:'addr','failure@shop.test','order') AS failed_msg \gset
+SELECT results_eq(format('SELECT name,match_count,last_matched_at IS NOT NULL FROM rules
+    WHERE mailbox_id=%s ORDER BY priority',:mb),
+    $$ VALUES ('failed'::text,0::bigint,false),('winner',1::bigint,true),('stopped',0::bigint,false) $$,
+    'an action failure rolls back the entire match and stop_processing fences later rules');
+SELECT ok((SELECT is_read AND NOT is_flagged FROM messages WHERE id=:failed_msg AND mailbox_id=:mb)
+    AND (SELECT count(*)=1 FROM rule_applications WHERE mailbox_id=:mb AND message_id=:failed_msg),
+    'only the successful rule commits its action and attribution');
+UPDATE mailboxes SET quota_bytes=used_bytes WHERE id=:mb;
+SELECT throws_ok(format('SELECT pg_temp.receive(%L,%L,%L)',:'addr','quota@shop.test','order'),
+    'BZ001',NULL,'over-quota delivery is refused');
+SELECT ok((SELECT match_count=1 FROM rules WHERE mailbox_id=:mb AND name='winner')
+    AND NOT EXISTS (SELECT 1 FROM messages WHERE mailbox_id=:mb AND from_addr='quota@shop.test'),
+    'over-quota delivery cannot leave a message or a match behind');
+
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok('SELECT prune_rule_applications(5001)','BZ040',NULL,'the worker cannot request unbounded cleanup');
+INSERT INTO rule_applications(mailbox_id,message_id,received_at,rule_id,applied_at)
+    SELECT :mb,n,now()-interval '3 years',-1,now()-interval '2 years' FROM generate_series(1,5001) n;
+SELECT is(prune_rule_applications(),5000,'the scheduled batch has a hard cap');
+SELECT is((SELECT count(*) FROM rule_applications WHERE mailbox_id=:mb AND rule_id=-1),1::bigint,
+    'one oldest row waits for the next bounded batch');
+RESET ROLE;
+SELECT has_index('public','rule_applications','rule_applications_expiry_idx',
+    ARRAY['applied_at','id'],'expiry scan is indexed in batch order');
+
+INSERT INTO rules(mailbox_id,name,priority,actions) VALUES
+    (:other_mb,'automatic Inbox',DEFAULT,'[{"type":"move_to","params":{"folder":"Inbox"}}]');
+SELECT pg_temp.receive(:'other_addr','automatic@shop.test','order') AS automatic \gset
+SELECT ok(EXISTS (SELECT 1 FROM message_tags WHERE message_id=:automatic AND tag_id=:other_inbox
+                   AND received_at=now() AND added_by='rule')
+    AND NOT EXISTS (SELECT 1 FROM rule_applications WHERE mailbox_id=:other_mb AND message_id=:automatic
+                    AND rescued_at IS NOT NULL),
+    'a rule putting newly delivered mail back in Inbox is never a user rescue');
+SELECT deliver('raw-response','<incoming-response@shop.test>','outside@shop.test','Correspondent',
+    :'other_addr','[]','[]','[]','Re: order','<same-id@sender.test>',NULL,
+    'body',NULL,100,FALSE,now(),'pass','pass','pass',0.0,NULL);
+SELECT is(rule_was_rescued(:other_mb,:automatic,now(),NULL),false,
+    'incoming replies from correspondents do not count as user submissions');
+
+SELECT * FROM finish();
+ROLLBACK;

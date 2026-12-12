@@ -103,7 +103,28 @@ CREATE OR REPLACE FUNCTION apply_rules(
   p_side        TEXT,
   p_organize_only BOOLEAN DEFAULT FALSE,
   p_rule_id     BIGINT DEFAULT NULL
-) RETURNS VOID AS $$
+) RETURNS VOID LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+BEGIN
+  PERFORM public.apply_rules(p_message_id, p_received_at, p_mailbox_id,
+                             p_side, p_organize_only, p_rule_id, NULL);
+END;
+$$;
+
+-- A durable sweep passes its UUID across all chunks and retries. NULL is the
+-- initial delivery. Standalone organize-only evaluations have no sweep handle.
+CREATE OR REPLACE FUNCTION public.apply_rules(
+  p_message_id  BIGINT,
+  p_received_at TIMESTAMPTZ,
+  p_mailbox_id  BIGINT,
+  p_side        TEXT,
+  p_organize_only BOOLEAN,
+  p_rule_id     BIGINT,
+  p_sweep_id    UUID
+) RETURNS VOID SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
 DECLARE
   v_msg        RECORD;
   v_orig_msgid TEXT;
@@ -160,6 +181,32 @@ BEGIN
     BEGIN
       IF rule_conditions_match(v_msg, v_rule.conditions) IS NOT TRUE THEN
         CONTINUE;
+      END IF;
+
+      -- Claim the exact application in the action subtransaction. A failed
+      -- action rolls back this claim, the counter and all companion actions.
+      IF p_side = 'server' AND NOT v_rule.is_transport_rule AND public.rls_caller_is_privileged()
+         AND jsonb_array_length(v_rule.actions) > 0
+         -- Keep the same send-time exclusions as apply_action. A skipped
+         -- action can still participate in the rule's stop_processing logic.
+         AND (NOT p_organize_only OR (p_sweep_id IS NOT NULL AND EXISTS (
+           SELECT 1 FROM jsonb_array_elements(v_rule.actions) action
+           WHERE action->>'type' NOT IN ('forward_to','redirect','bcc','append_footer','add_header')
+         ))) THEN
+        INSERT INTO public.rule_applications (mailbox_id, message_id, received_at, rule_id, sweep_id)
+        VALUES (p_mailbox_id, p_message_id, p_received_at, v_rule.id, p_sweep_id)
+        ON CONFLICT DO NOTHING;
+        IF NOT FOUND THEN
+          EXIT WHEN v_rule.stop_processing;
+          CONTINUE;
+        END IF;
+        UPDATE public.rules SET match_count = match_count + 1,
+                                last_matched_at = greatest(last_matched_at, now())
+         WHERE mailbox_id = p_mailbox_id AND id = v_rule.id AND NOT is_transport_rule;
+        IF NOT FOUND THEN
+          RAISE no_data_found USING MESSAGE = 'acting rule no longer belongs to this mailbox';
+        END IF;
+        PERFORM public.rule_personal_changed(p_mailbox_id, NULL, 'rule.match', v_rule.id);
       END IF;
 
       -- Forward each copy before a local action can remove its source. Preserve

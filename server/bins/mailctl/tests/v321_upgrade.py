@@ -1,6 +1,7 @@
 """V318 upgrade rehearsal against an explicitly assigned disposable database."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -11,9 +12,11 @@ from pathlib import Path
 
 SQL = Path(__file__).resolve().parents[4] / "sql"
 MIGRATIONS = {
-    version: next((SQL / "dbschema").glob(f"V{version}__*.sql"))
-    for version in (319, 320, 321)
+    int(match[1]): path
+    for path in sorted((SQL / "dbschema").glob("V*__*.sql"))
+    if (match := re.match(r"^V(\d+)__", path.name)) and int(match[1]) >= 319
 }
+HEAD = max(MIGRATIONS)
 OWNER = "setjoin_owner"
 APP = "setjoin_app"
 WORKER = "setjoin_worker"
@@ -50,17 +53,32 @@ def check_result(result, failure=None):
 
 
 def assert_source_parity():
-    """The upgrade runs exactly the SQL that the standalone reducer loader installs."""
-    migration = MIGRATIONS[321].read_bytes()
-    for match in re.finditer(rb"^-- Source: (sql/reducers/\w+\.sql)(?: \((\w+)\))?\n", migration, re.M):
-        path, name = match.groups()
+    """Pin V321 history and verify every current reducer against its last delivery."""
+    require(HEAD >= 322 and sorted(MIGRATIONS) == list(range(319, HEAD + 1)))
+    # V322 replaces three full V321 blocks. Keep immutable historical bytes
+    # covered too, including the retired versions of those three reducers.
+    require(hashlib.sha256(MIGRATIONS[321].read_bytes()).hexdigest()
+            == "32fab452d8cdc8ea3f9a09e2ffb0ad2fbdbdda8ce25b58c909f56abe73eb6455")
+    marker = re.compile(rb"^-- Source: (sql/reducers/\w+\.sql)(?: \((\w+)\))?\n", re.M)
+    latest = {}
+    for version in range(321, HEAD + 1):
+        migration = MIGRATIONS[version].read_bytes()
+        blocks = list(marker.finditer(migration))
+        if version in (321, 322):
+            require(len(blocks) == {321: 16, 322: 14}[version], version)
+        for match in blocks:
+            latest[match.groups()] = (migration, match.end())
+
+    for (path, name), (migration, offset) in latest.items():
         source = (SQL.parent / path.decode()).read_bytes()
         if name:
-            start = source.index(b"CREATE OR REPLACE FUNCTION " + name + b"(")
-            end = source.index(b"\n$$;\n", start) + len(b"\n$$;\n")
-            source = source[start:end]
-        require(migration[match.end():].startswith(source), path.decode())
-    require(len(re.findall(rb"^-- Source: ", migration, re.M)) == 16)
+            definition = re.search(
+                rb"^CREATE OR REPLACE FUNCTION (?:public\.)?" + name + rb"\(.*?^\$\$[^;]*;\n",
+                source, re.M | re.S,
+            )
+            require(definition is not None, (path, name))
+            source = definition.group()
+        require(migration[offset:].startswith(source), (path, name))
 
 
 class Rehearsal:
@@ -279,6 +297,30 @@ class Rehearsal:
             == "t"
         )
 
+        # The pre-upgrade mailbox diverges from its user. Verify the actual
+        # app and worker grants after applying only the embedded migrations.
+        require(mailbox != actor)
+        require(self.sql(
+            f"{actor_scope} SELECT match_count, last_matched_at IS NOT NULL, rescue_count "
+            f"FROM public.rules WHERE mailbox_id={mailbox} AND id={rule}", role=APP
+        ) == "1|t|0")
+        require(self.sql(
+            f"{actor_scope} SELECT count(*) FROM public.rule_applications "
+            f"WHERE mailbox_id={mailbox} AND message_id={message} AND sweep_id='{sweep}'", role=APP
+        ) == "1")
+        inbox = int(self.sql(
+            f"{actor_scope} SELECT public.get_tag_id('Inbox',{mailbox})", role=APP
+        ))
+        patch = json.dumps({str(message): {f"mailboxIds/{inbox}": True}})
+        result = json.loads(self.sql(
+            f"{actor_scope} SELECT public.jmap_email_set_update({mailbox},'{patch}')", role=APP
+        ))
+        require(str(message) in result["updated"], result)
+        require(self.sql(
+            f"{actor_scope} SELECT rescue_count, public.rule_was_rescued({mailbox},NULL,NULL,'SENDER@MK.TEST') "
+            f"FROM public.rules WHERE mailbox_id={mailbox} AND id={rule}", role=APP
+        ) == "1|t")
+
     def run(self):
         ledger = self.ledger()
         require(len(ledger) == 1 and ledger[0].startswith("318|"), ledger)
@@ -298,9 +340,9 @@ class Rehearsal:
         if self.superuser_dsn:
             self.v320_worker_drift(mailbox, other_actor)
         upgrade_out = self.apply()
-        require("database schema is now at version 321" in upgrade_out, upgrade_out)
+        require(f"database schema is now at version {HEAD}" in upgrade_out, upgrade_out)
         applied = self.ledger()
-        require([line.split("|")[0] for line in applied] == ["318", "319", "320", "321"])
+        require([line.split("|")[0] for line in applied] == [str(v) for v in range(318, HEAD + 1)])
         require(self.sql(LEGACY_USER_COLUMN) == "f")
         require(
             self.sql(
@@ -320,13 +362,13 @@ class Rehearsal:
         self.execute_first_chunk(mailbox, actor)
         self.v319_tampered_replay()
         self.v320_tampered_replay()
-        for version in (319, 320, 321):
+        for version in sorted(MIGRATIONS):
             self.replay(version)
         replay_out = self.apply()
-        require(replay_out == "database schema is up to date (version 321)", replay_out)
+        require(replay_out == f"database schema is up to date (version {HEAD})", replay_out)
         require(self.ledger() == applied)
         require(self.sql("SELECT has_schema_privilege('setjoin_worker','public','CREATE')") == "f")
-        print("PASS V318 owner upgrade, V319/V320 rollback and replay, and V321 chunk execution")
+        print(f"PASS V318 → V{HEAD} owner upgrade, rollback, replay, sweep, return and sender protection")
 
     def v320_worker_drift(self, mailbox, other_actor):
         parsed_db = urllib.parse.unquote(urllib.parse.urlparse(self.superuser_dsn).path.lstrip("/"))

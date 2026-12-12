@@ -810,8 +810,7 @@ Mailbox forwarding runs on new arrivals. A single-rule or all-rule historical sw
 
 V321 adds `rules_retro_sweeps` with forced mailbox RLS and SELECT-only app access.
 The migration embeds the affected rules and WorkQueue reducer definitions and ACLs
-for `mailctl schema apply`. Keep the source blocks byte-aligned with their files
-in `sql/reducers/`. The worker-owned enqueue reducer binds the actor and mailbox GUCs to the mailbox
+for `mailctl schema apply`. Keep the latest delivery of each source block byte-aligned with its file in `sql/reducers/`. V322 supersedes the evaluator and both sweep handlers. The worker-owned enqueue reducer binds the actor and mailbox GUCs to the mailbox
 owner. It locks the mailbox, returns any active duplicate, checks the three-sweep
 limit across both stores and records the sweep, mailbox audit, Rule state and first
 work item together. Legacy `rules_retro` scheduled actions remain readable by
@@ -830,6 +829,48 @@ Replay checks the failed sequence for chunks. Both chunk and legacy replay
 check deduplication and capacity across both stores under the mailbox lock
 before reopening the sweep. The [pgTAP suite](tests/rules_retro_workqueue.pg)
 proves progress, recovery, authorization and legacy compatibility.
+
+### Rule attribution and rescue
+
+V322 records a successful personal rule match in `rule_applications` on inbound
+delivery and on each historical sweep. The unique identity combines mailbox,
+message id and received timestamp, rule id, and sweep UUID (NULL for delivery).
+The legacy scheduler supplies its action UUID. A retry cannot apply the same
+identity twice inside the retained window. A WorkQueue chunk checks its lease
+before work and again at completion. Failed actions roll back the claim,
+`match_count`, `last_matched_at`, Rule state, mailbox audit and sync intent
+together. Counters persist for the lifetime of the rule. Audits record the rule
+and actor without a message reference.
+
+An owner return through Email/set, Email/recover or IMAP MOVE must actually
+change persisted Inbox membership from absent to present. Agent actions,
+snooze wakeups, relabeling and self-MOVE do not qualify. A reply counts on
+successful user submission. Webmail supplies a local parent id. A single
+In-Reply-To header must resolve unambiguously within the mailbox. The draft
+and Sent copy carry the local parent id and received timestamp. Approval,
+scheduled send and undoable submission defer the event until release. Drafts,
+imported flags, cancellation and failed sends leave no rescue.
+`rule_rescue` marks only live, unrescued applications for the exact local
+parent and advances each surviving rule's `rescue_count`, state, audit and
+sync intent atomically. A racing retry rechecks the same row lock.
+
+For replay call `public.rule_was_rescued(mailbox_id, message_id, received_at, from_addr)`
+inside the authenticated mailbox transaction. The stable invoker checks the
+exact local message **or** the sender. Pass NULL for the address to check only
+the message, or NULL for both message fields to check only the sender.
+`rule_sender_hash` trims ASCII whitespace, lowercases and hashes the mailbox
+id and nonempty address with SHA-256. Evidence contains no body or raw
+sender. Deleting the message or rule preserves sender protection until
+expiry. Deleting the mailbox cascades to its evidence.
+
+The window is `[applied_at, applied_at + 168 hours)`, including for old mail.
+A rescue never restarts it. FORCE RLS restricts the app to SELECT of live
+evidence in the current mailbox. The predicate also checks time on worker
+reads. Each worker host schedules `prune-rule-applications` every minute.
+The worker deletes at most 5,000 expired rows per pass in indexed
+`(applied_at, id)` order with `SKIP LOCKED`, including idle mailboxes.
+The logical cutoff applies during backlogs. See [application tests](tests/rule_applications.pg),
+[reply tests](tests/rule_replies.pg) and [sweep tests](tests/rule_sweep_attribution.pg).
 
 ### Auth policy
 
@@ -1683,7 +1724,8 @@ grep -rn 'CREATE OR REPLACE FUNCTION' sql/reducers/ --include='*.sql' | wc -l
 
 ## Child DOX Index
 
-None. This is a leaf node in the DOX tree.
+- [Reducer contracts](reducers/README.md#rule-engine) include delivery, sweep attribution, reply resolution, rescue and expiry.
+- [Authentication reducers](auth/AGENTS.md) own authentication-specific SQL.
 
 ## Rust operation receipts (V276)
 

@@ -281,6 +281,8 @@ BEGIN
         ('public.rust_smtp_imip_cancel_occurrence(text,bigint,text,timestamptz)'),
         -- #473: bounded retention sweep for rust_operation_receipts (worker-only).
         ('public.prune_rust_operation_receipts(integer)'),
+        ('public.prune_rule_applications(integer)'),
+        ('public.rule_rescue_deferred_reply()'),
         -- #546c: worker/admin-only system_config & outbound_queue owning reducers.
         ('public.rust_system_config_upsert_batch(text[],text[],text)'),
         ('public.rust_system_config_upsert(text,text,boolean)'),
@@ -538,6 +540,12 @@ END $$;
 -- Restore SELECT-only sweep access after blanket runtime grants.
 DO $$
 BEGIN
+  IF to_regclass('public.rule_applications') IS NOT NULL THEN
+    REVOKE ALL ON TABLE public.rule_applications FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON SEQUENCE public.rule_applications_id_seq FROM PUBLIC, setjoin_app;
+    GRANT SELECT ON TABLE public.rule_applications TO setjoin_app;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.rule_applications TO setjoin_worker;
+  END IF;
   IF to_regclass('public.rules_retro_sweeps') IS NOT NULL THEN
     REVOKE ALL ON TABLE public.rules_retro_sweeps FROM PUBLIC, setjoin_app;
     GRANT SELECT ON TABLE public.rules_retro_sweeps TO setjoin_app;

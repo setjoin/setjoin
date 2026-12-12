@@ -4,7 +4,7 @@
 //! - `tombstoneFloorExceeded` flag after `prune_scope_revocations` advances `sync_tombstone_floor`
 //! - Unauthorized non-member → HTTP 403
 //! - `WorkerSupervisor` `wave2_maintenance_tasks` schedule registration (`prune-scope-revocations`,
-//!   `prune-chat-changes`)
+//!   `prune-chat-changes`, `prune-rule-applications`)
 
 use crate::common;
 
@@ -69,7 +69,7 @@ async fn chat_changes_http_delta_resync_tombstone_and_schedule_registration() ->
         .query_one(
             "SELECT COALESCE(jsonb_agg(to_jsonb(ws)), '[]'::jsonb)::text \
              FROM public.worker_schedules ws \
-             WHERE ws.task_name IN ('prune-scope-revocations', 'prune-chat-changes')",
+             WHERE ws.task_name IN ('prune-scope-revocations', 'prune-chat-changes', 'prune-rule-applications')",
             &[],
         )
         .await?
@@ -343,7 +343,7 @@ async fn chat_changes_http_delta_resync_tombstone_and_schedule_registration() ->
         let registered: Vec<String> = owner
             .query(
                 "SELECT task_name FROM public.worker_schedules \
-                 WHERE task_name IN ('prune-scope-revocations', 'prune-chat-changes') \
+                 WHERE task_name IN ('prune-scope-revocations', 'prune-chat-changes', 'prune-rule-applications') \
                  ORDER BY task_name",
                 &[],
             )
@@ -355,6 +355,7 @@ async fn chat_changes_http_delta_resync_tombstone_and_schedule_registration() ->
             registered,
             vec![
                 "prune-chat-changes".to_owned(),
+                "prune-rule-applications".to_owned(),
                 "prune-scope-revocations".to_owned(),
             ]
         );
@@ -382,7 +383,7 @@ async fn chat_changes_http_delta_resync_tombstone_and_schedule_registration() ->
     let _ = owner
         .execute(
             "DELETE FROM public.worker_schedules \
-             WHERE task_name IN ('prune-scope-revocations', 'prune-chat-changes')",
+             WHERE task_name IN ('prune-scope-revocations', 'prune-chat-changes', 'prune-rule-applications')",
             &[],
         )
         .await;

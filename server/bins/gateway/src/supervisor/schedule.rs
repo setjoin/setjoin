@@ -208,9 +208,22 @@ pub fn catalog_tasks(schedule_tz: &str) -> Vec<ScheduledTask> {
 
 /// Wave 2+ native supervised maintenance tasks outside the frozen Go 31-task
 /// `cron_catalog::CATALOG` (`#552` `scope_revocations` + `#553` `chat_changes`
-/// retention; `prune-changes-journal` remains owned by `cron_catalog::CATALOG`).
+/// retention, and #767 rule attribution expiry).
 pub fn wave2_maintenance_tasks(schedule_tz: &str) -> Vec<ScheduledTask> {
     vec![
+        ScheduledTask {
+            spec: ScheduleSpec {
+                task_name: "prune-rule-applications".to_owned(),
+                schedule_spec: "@every 1m".to_owned(),
+                timeout_secs: 30,
+                schedule_tz: schedule_tz.to_owned(),
+                credential: ScheduleCredential::Worker,
+            },
+            handler: ScheduleHandler::Sql {
+                sql: "SELECT public.prune_rule_applications(5000)",
+                credential: ScheduleCredential::Worker,
+            },
+        },
         ScheduledTask {
             spec: ScheduleSpec {
                 task_name: "prune-scope-revocations".to_owned(),
@@ -988,7 +1001,11 @@ mod tests {
         let wave2_names: Vec<&str> = wave2.iter().map(|t| t.spec.task_name.as_str()).collect();
         assert_eq!(
             wave2_names,
-            vec!["prune-scope-revocations", "prune-chat-changes"]
+            vec![
+                "prune-rule-applications",
+                "prune-scope-revocations",
+                "prune-chat-changes"
+            ]
         );
         let catalog_names: std::collections::HashSet<&str> =
             tasks.iter().map(|t| t.spec.task_name.as_str()).collect();

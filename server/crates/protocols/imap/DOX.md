@@ -132,7 +132,7 @@ appended rows. `tests/interop_session.rs` runs imaplib on the `test-imap` image.
 Remaining notes on session commands (#345):
 - A missing `user_imap_settings` row means "show all"; a row defaults to subscribed-only (`exposed_tag_ids`).
 - CREATE refuses inbox/sent/drafts/trash/spam (an existing name is an OK no-op); RENAME silently ignores system and unknown names; STATUS echoes the requested folder (INBOX as `Inbox`) and takes the first token only.
-- COPY/MOVE: a missing target completes with zero moved; duplicate membership (PK on `message_tags`) is `NO [CANNOT]`; MOVE to a `location` group goes through `imap_batch_move_location`; COPYUID carries a trailing space.
+- COPY/MOVE: a missing target completes with zero moved; duplicate membership (PK on `message_tags`) is `NO [CANNOT]`; MOVE to a `location` group goes through `imap_batch_move_location`. A self-MOVE leaves the old location in place until the reducer swaps it so only a genuine Inbox return records a [rule rescue](../../../../sql/DOX.md#rule-attribution-and-rescue). COPYUID carries a trailing space.
 - APPEND: reply `* 0 EXISTS`; subject `(appended)`, no sender, `raw_ref`/`thread_id` scoped as `append-<mailbox_id>-<tag_id>-<uid>` (#231); invalid UTF-8 or NUL is `NO APPEND failed` after the quota check.
 - IDLE: continuation is `<tag> + idling`, DONE is trimmed and exact, other lines (also `done`) are ignored, and disconnect ends the session and frees its slots (#294). (LIST NULL `parent_id`, read-only CLOSE/audit, APPEND `raw_ref` collision, malformed APPEND `BAD`, and UNSELECT/DELETE `reset_selected()` are fixed in Wave 5A `#231`.)
 

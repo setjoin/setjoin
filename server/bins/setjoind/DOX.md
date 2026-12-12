@@ -20,6 +20,8 @@
 
 ## Verification
 
+In `suite_misc`, `rule_rescue` starts the HTTP and auth subsystems against real app and worker credentials. It checks two mailboxes, simultaneous Inbox returns, expired evidence, a submitted reply and scoped sender replay. `workers_standalone` requires a finished sweep and cleanup of expired evidence in an idle mailbox.
+
 - `cargo test --manifest-path server/Cargo.toml -p setjoind -- --test-threads=1`
 - `cargo test --manifest-path server/Cargo.toml -p setjoind --test shims -- --test-threads=1`
 - `python3 scripts/guards/check-rust-family-isolation.py`
