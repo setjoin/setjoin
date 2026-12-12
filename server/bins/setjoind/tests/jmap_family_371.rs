@@ -1,66 +1,9 @@
-//! #371 `Calendar/*` (7 methods including `Calendar/delegateList`) frozen-Go oracle suite.
+//! Calendar and calendar sharing through the mounted JMAP HTTP and WebSocket routes.
 
 use crate::jmap_family_oracle;
 
-use jmap_family_oracle::{run, verify_rust_journal_advances, Case, Mutation};
-use setjoin_conformance::harness::{BoxError, Db};
-
-const CALENDAR_EFFECTS: &[(&str, &str)] = &[
-    (
-        "calendars",
-        "SELECT coalesce(jsonb_agg(jsonb_build_object(\
-         'id',id,'mailbox_id',mailbox_id,'name',name,'color',color,\
-         'description',description,'timezone',timezone,'is_default',is_default,\
-         'is_shared',is_shared,'jmap_state',jmap_state) ORDER BY id),'[]'::jsonb)::text \
-         FROM calendars WHERE mailbox_id IN ({a.mailbox},{f.mailbox})",
-    ),
-    (
-        "calendar_acls",
-        "SELECT coalesce(jsonb_agg(jsonb_build_object(\
-         'calendar_id',a.calendar_id,'user_id',a.user_id,'permission',a.permission) \
-         ORDER BY a.calendar_id,a.user_id),'[]'::jsonb)::text \
-         FROM calendar_acls a JOIN calendars c ON c.id = a.calendar_id \
-         WHERE c.mailbox_id IN ({a.mailbox},{f.mailbox})",
-    ),
-    (
-        "entity_state",
-        "SELECT coalesce(jsonb_agg(jsonb_build_object(\
-         'mailbox_id',mailbox_id,'datatype',datatype,'seq',seq) \
-         ORDER BY mailbox_id,datatype),'[]'::jsonb)::text \
-         FROM jmap_entity_state WHERE mailbox_id IN ({a.mailbox},{f.mailbox})",
-    ),
-    (
-        "changes_journal",
-        "SELECT coalesce(jsonb_agg(jsonb_build_object(\
-         'mailbox_id',mailbox_id,'datatype',datatype,'state_seq',state_seq,\
-         'entity_id',entity_id,'op',op) ORDER BY mailbox_id,datatype,state_seq),'[]'::jsonb)::text \
-         FROM jmap_changes_journal WHERE mailbox_id IN ({a.mailbox},{f.mailbox})",
-    ),
-];
-
-/// Frozen Go (`calendar_a3.go:167`) ran `jmap_calendar_share_set` on unscoped
-/// `h.pool`, so V097's trigger hit `insufficient_privilege` and swallowed the
-/// `jmap_entity_state` / `jmap_changes_journal` bumps. Rust runs via
-/// `ScopedExecutor` (`V097` advances both); keep `calendars` + `calendar_acls`
-/// in Go comparison and assert Rust's journal bumps separately.
-const CALENDAR_EFFECTS_NO_JOURNAL: &[(&str, &str)] = &[CALENDAR_EFFECTS[0], CALENDAR_EFFECTS[1]];
-
-const DELEGATE_EFFECTS: &[(&str, &str)] = &[
-    (
-        "mailbox_delegates",
-        "SELECT coalesce(jsonb_agg(jsonb_build_object(\
-         'mailbox_id',mailbox_id,'user_id',user_id,'permission',permission) \
-         ORDER BY mailbox_id,user_id,permission),'[]'::jsonb)::text \
-         FROM mailbox_delegates WHERE mailbox_id IN ({a.mailbox},{f.mailbox})",
-    ),
-    (
-        "calendars",
-        "SELECT coalesce(jsonb_agg(jsonb_build_object(\
-         'id',id,'mailbox_id',mailbox_id,'name',name,'jmap_state',jmap_state) \
-         ORDER BY id),'[]'::jsonb)::text \
-         FROM calendars WHERE mailbox_id IN ({a.mailbox},{f.mailbox})",
-    ),
-];
+use jmap_family_oracle::{run, verify_journal, Case};
+use setjoin_conformance::harness::BoxError;
 
 const NO_NOTIFY: &[&str] = &["calendar:{a.mailbox}", "calendar:{f.mailbox}"];
 
@@ -74,20 +17,7 @@ const fn case(
     method: &'static str,
     request: &'static str,
 ) -> Case {
-    let mut c = Case::new("calendar", name, kind, method, request);
-    c.effects = CALENDAR_EFFECTS;
-    c
-}
-
-const fn mutator_case(
-    name: &'static str,
-    kind: &'static str,
-    method: &'static str,
-    request: &'static str,
-) -> Case {
-    let mut c = case(name, kind, method, request);
-    c.mutator = true;
-    c
+    Case::new("calendar", name, kind, method, request)
 }
 
 // --- Calendar/get ---
@@ -272,7 +202,7 @@ const CALENDAR_SET_SUCCESS: Case = Case {
          VALUES ({a.mailbox}, 'Original', '#000000', 'Old desc', 'UTC', TRUE) RETURNING id",
     ],
     notify: &["calendar:{a.mailbox}"],
-    ..mutator_case(
+    ..case(
         "calendar-set-success",
         "success",
         "Calendar/set",
@@ -287,7 +217,7 @@ const CALENDAR_SET_NO_UPDATE: Case = Case {
         "INSERT INTO calendars (mailbox_id, name, is_default) VALUES ({a.mailbox}, 'Keep', TRUE) RETURNING id",
     ],
     notify: NO_NOTIFY,
-    ..mutator_case(
+    ..case(
         "calendar-set-no-update",
         "success",
         "Calendar/set",
@@ -300,7 +230,7 @@ const CALENDAR_SET_FOREIGN_CALENDAR_NO_EFFECT: Case = Case {
         "INSERT INTO calendars (mailbox_id, name, is_default) VALUES ({f.mailbox}, 'Foreign', TRUE) RETURNING id",
     ],
     notify: NO_NOTIFY,
-    ..mutator_case(
+    ..case(
         "calendar-set-foreign-calendar-no-effect",
         "success",
         "Calendar/set",
@@ -314,7 +244,7 @@ const CALENDAR_SET_REPEAT: Case = Case {
     ],
     repeat: true,
     notify: &["calendar:{a.mailbox}"],
-    ..mutator_case(
+    ..case(
         "calendar-set-repeat",
         "repeat",
         "Calendar/set",
@@ -327,7 +257,7 @@ const CALENDAR_SET_CROSS_TENANT: Case = Case {
         "INSERT INTO calendars (mailbox_id, name, is_default) VALUES ({f.mailbox}, 'Foreign', TRUE) RETURNING id",
     ],
     notify: NO_NOTIFY,
-    ..mutator_case(
+    ..case(
         "calendar-set-cross-tenant",
         "cross-tenant",
         "Calendar/set",
@@ -337,7 +267,7 @@ const CALENDAR_SET_CROSS_TENANT: Case = Case {
 
 const CALENDAR_SET_INVALID_INPUT: Case = Case {
     notify: NO_NOTIFY,
-    ..mutator_case(
+    ..case(
         "calendar-set-invalid-input",
         "invalid-input",
         "Calendar/set",
@@ -354,7 +284,7 @@ const CALENDAR_SET_DELEGATE_PERSONAL: Case = Case {
          VALUES ({f.mailbox}, {a.user}, 'full_access', {f.user})",
     ],
     notify: NO_NOTIFY,
-    ..mutator_case(
+    ..case(
         "calendar-set-delegate-personal",
         "delegate-personal",
         "Calendar/set",
@@ -370,7 +300,7 @@ const CALENDAR_SET_DELEGATE_REVOKED: Case = Case {
     ],
     between: &["DELETE FROM mailbox_delegates WHERE mailbox_id = {f.mailbox} AND user_id = {a.user}"],
     notify: NO_NOTIFY,
-    ..mutator_case(
+    ..case(
         "calendar-set-delegate-revoked",
         "delegate-revoked",
         "Calendar/set",
@@ -384,7 +314,7 @@ const CALENDAR_SET_ENTITLEMENT_DENIED: Case = Case {
         "INSERT INTO user_app_entitlements (user_id, app, enabled) VALUES ({a.user}, 'calendar', FALSE)",
     ],
     notify: NO_NOTIFY,
-    ..mutator_case(
+    ..case(
         "calendar-set-entitlement-denied",
         "entitlement-denied",
         "Calendar/set",
@@ -581,8 +511,7 @@ const CALENDAR_SHARE_SET_SUCCESS: Case = Case {
         "INSERT INTO calendars (mailbox_id, name, is_default) VALUES ({a.mailbox}, 'Own', TRUE) RETURNING id",
     ],
     notify: &["calendar:{a.mailbox}"],
-    effects: CALENDAR_EFFECTS_NO_JOURNAL,
-    ..mutator_case(
+    ..case(
         "calendar-share-set-success",
         "success",
         "Calendar/shareSet",
@@ -600,8 +529,7 @@ const CALENDAR_SHARE_SET_REVOKE: Case = Case {
         "INSERT INTO calendar_acls (calendar_id, user_id, permission) VALUES ({seed.0}, {f.user}, 'read')",
     ],
     notify: &["calendar:{a.mailbox}"],
-    effects: CALENDAR_EFFECTS_NO_JOURNAL,
-    ..mutator_case(
+    ..case(
         "calendar-share-set-revoke",
         "success",
         "Calendar/shareSet",
@@ -619,11 +547,8 @@ const CALENDAR_SHARE_SET_ADMIN_GRANTEE: Case = Case {
         "INSERT INTO calendar_acls (calendar_id, user_id, permission) VALUES ({seed.0}, {a.user}, 'admin')",
     ],
     notify: &["calendar:{f.mailbox}"],
-    // Wave 1.8b hardened `jmap_calendar_share_set` to worker-owned `SECURITY DEFINER`,
-    // so V097's trigger now advances `<f.mailbox>`'s Calendar journal (matching
-    // `CALENDAR_SHARE_SET_SUCCESS`/`REVOKE`), whereas frozen Go swallowed it under RLS.
-    rust_advances_journal: true,
-    ..mutator_case(
+    // Sharing as an administrator advances the owner’s Calendar journal.
+    ..case(
         "calendar-share-set-admin-grantee",
         "success",
         "Calendar/shareSet",
@@ -640,8 +565,7 @@ const CALENDAR_SHARE_SET_REPEAT: Case = Case {
     ],
     repeat: true,
     notify: &["calendar:{a.mailbox}"],
-    effects: CALENDAR_EFFECTS_NO_JOURNAL,
-    ..mutator_case(
+    ..case(
         "calendar-share-set-repeat",
         "repeat",
         "Calendar/shareSet",
@@ -654,7 +578,7 @@ const CALENDAR_SHARE_SET_CROSS_TENANT: Case = Case {
         "INSERT INTO calendars (mailbox_id, name, is_default) VALUES ({f.mailbox}, 'Foreign', TRUE) RETURNING id",
     ],
     notify: NO_NOTIFY,
-    ..mutator_case(
+    ..case(
         "calendar-share-set-cross-tenant",
         "cross-tenant",
         "Calendar/shareSet",
@@ -667,7 +591,7 @@ const CALENDAR_SHARE_SET_FOREIGN_OBJECT: Case = Case {
         "INSERT INTO calendars (mailbox_id, name, is_default) VALUES ({f.mailbox}, 'Foreign', TRUE) RETURNING id",
     ],
     notify: NO_NOTIFY,
-    ..mutator_case(
+    ..case(
         "calendar-share-set-foreign-object",
         "foreign-object",
         "Calendar/shareSet",
@@ -682,7 +606,7 @@ const CALENDAR_SHARE_SET_DELEGATE_INSUFFICIENT: Case = Case {
         "INSERT INTO calendar_acls (calendar_id, user_id, permission) VALUES ({seed.0}, {a.user}, 'write')",
     ],
     notify: NO_NOTIFY,
-    ..mutator_case(
+    ..case(
         "calendar-share-set-delegate-insufficient",
         "delegate-insufficient",
         "Calendar/shareSet",
@@ -697,7 +621,7 @@ const CALENDAR_SHARE_SET_DELEGATE_PERSONAL: Case = Case {
          VALUES ({f.mailbox}, {a.user}, 'full_access', {f.user})",
     ],
     notify: NO_NOTIFY,
-    ..mutator_case(
+    ..case(
         "calendar-share-set-delegate-personal",
         "delegate-personal",
         "Calendar/shareSet",
@@ -713,7 +637,7 @@ const CALENDAR_SHARE_SET_DELEGATE_REVOKED: Case = Case {
     ],
     between: &["DELETE FROM mailbox_delegates WHERE mailbox_id = {f.mailbox} AND user_id = {a.user}"],
     notify: NO_NOTIFY,
-    ..mutator_case(
+    ..case(
         "calendar-share-set-delegate-revoked",
         "delegate-revoked",
         "Calendar/shareSet",
@@ -723,7 +647,7 @@ const CALENDAR_SHARE_SET_DELEGATE_REVOKED: Case = Case {
 
 const CALENDAR_SHARE_SET_INVALID_INPUT: Case = Case {
     notify: NO_NOTIFY,
-    ..mutator_case(
+    ..case(
         "calendar-share-set-invalid-input",
         "invalid-input",
         "Calendar/shareSet",
@@ -739,7 +663,7 @@ const CALENDAR_SHARE_SET_ENTITLEMENT_DENIED: Case = Case {
         "INSERT INTO user_app_entitlements (user_id, app, enabled) VALUES ({a.user}, 'calendar', FALSE)",
     ],
     notify: NO_NOTIFY,
-    ..mutator_case(
+    ..case(
         "calendar-share-set-entitlement-denied",
         "entitlement-denied",
         "Calendar/shareSet",
@@ -750,9 +674,7 @@ const CALENDAR_SHARE_SET_ENTITLEMENT_DENIED: Case = Case {
 // --- Calendar/delegateList ---
 
 const fn delegate_case(name: &'static str, kind: &'static str, request: &'static str) -> Case {
-    let mut c = Case::new("calendar", name, kind, "Calendar/delegateList", request);
-    c.effects = DELEGATE_EFFECTS;
-    c
+    Case::new("calendar", name, kind, "Calendar/delegateList", request)
 }
 
 const CALENDAR_DELEGATE_LIST_SUCCESS: Case = Case {
@@ -839,224 +761,181 @@ const CALENDAR_DELEGATE_LIST_ENTITLEMENT_DENIED: Case = Case {
     )
 };
 
-macro_rules! replay {
+macro_rules! jmap_test {
     ($name:ident, $case:expr) => {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn $name() -> Result<(), BoxError> {
-            run(&$case, Mutation::None).await
-        }
-    };
-}
-
-macro_rules! status_mutant {
-    ($name:ident, $case:expr) => {
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn $name() -> Result<(), BoxError> {
-            if Db::for_case(stringify!($name)).is_none() {
-                return Ok(());
-            }
-            let diff = run(&$case, Mutation::Status)
-                .await
-                .expect_err("a changed status must fail the replay")
-                .to_string();
-            assert!(diff.contains("GOLDEN-DIFF /response/status"), "{diff}");
-            println!("MUTANT-REJECTED: POST /jmap {} :: status", $case.method);
-            Ok(())
+            run(&$case).await
         }
     };
 }
 
 // Calendar/get
-replay!(calendar_get_success, CALENDAR_GET_SUCCESS);
-replay!(calendar_get_ids_and_not_found, CALENDAR_GET_IDS_NOT_FOUND);
-replay!(calendar_get_cross_tenant, CALENDAR_GET_CROSS_TENANT);
-replay!(calendar_get_invalid_input, CALENDAR_GET_INVALID_INPUT);
-replay!(
+jmap_test!(calendar_get_success, CALENDAR_GET_SUCCESS);
+jmap_test!(calendar_get_ids_and_not_found, CALENDAR_GET_IDS_NOT_FOUND);
+jmap_test!(calendar_get_cross_tenant, CALENDAR_GET_CROSS_TENANT);
+jmap_test!(calendar_get_invalid_input, CALENDAR_GET_INVALID_INPUT);
+jmap_test!(
     calendar_get_delegate_personal,
     CALENDAR_GET_DELEGATE_PERSONAL
 );
-replay!(
+jmap_test!(
     calendar_get_entitlement_denied,
     CALENDAR_GET_ENTITLEMENT_DENIED
 );
-status_mutant!(calendar_get_status_mutant, CALENDAR_GET_SUCCESS);
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn calendar_get_no_tenant_filter_mutant() -> Result<(), BoxError> {
-    run(
-        &CALENDAR_GET_SUCCESS,
-        Mutation::NoTenantFilter {
-            function: "jmap_calendar_get(bigint,bigint[])",
-            from: "c.mailbox_id = p_mailbox_id",
-        },
-    )
-    .await
-}
 
 // Calendar/changes
-replay!(calendar_changes_success, CALENDAR_CHANGES_SUCCESS);
-replay!(
+jmap_test!(calendar_changes_success, CALENDAR_CHANGES_SUCCESS);
+jmap_test!(
     calendar_changes_state_mismatch,
     CALENDAR_CHANGES_STATE_MISMATCH
 );
-replay!(
+jmap_test!(
     calendar_changes_invalid_input,
     CALENDAR_CHANGES_INVALID_INPUT
 );
-replay!(calendar_changes_cross_tenant, CALENDAR_CHANGES_CROSS_TENANT);
-replay!(
+jmap_test!(calendar_changes_cross_tenant, CALENDAR_CHANGES_CROSS_TENANT);
+jmap_test!(
     calendar_changes_delegate_personal,
     CALENDAR_CHANGES_DELEGATE_PERSONAL
 );
-replay!(
+jmap_test!(
     calendar_changes_entitlement_denied,
     CALENDAR_CHANGES_ENTITLEMENT_DENIED
 );
-status_mutant!(calendar_changes_status_mutant, CALENDAR_CHANGES_SUCCESS);
 
 // Calendar/set
-replay!(calendar_set_success, CALENDAR_SET_SUCCESS);
-replay!(calendar_set_no_update, CALENDAR_SET_NO_UPDATE);
-replay!(
+jmap_test!(calendar_set_success, CALENDAR_SET_SUCCESS);
+jmap_test!(calendar_set_no_update, CALENDAR_SET_NO_UPDATE);
+jmap_test!(
     calendar_set_foreign_calendar_no_effect,
     CALENDAR_SET_FOREIGN_CALENDAR_NO_EFFECT
 );
-replay!(calendar_set_repeat, CALENDAR_SET_REPEAT);
-replay!(calendar_set_cross_tenant, CALENDAR_SET_CROSS_TENANT);
-replay!(calendar_set_invalid_input, CALENDAR_SET_INVALID_INPUT);
-replay!(
+jmap_test!(calendar_set_repeat, CALENDAR_SET_REPEAT);
+jmap_test!(calendar_set_cross_tenant, CALENDAR_SET_CROSS_TENANT);
+jmap_test!(calendar_set_invalid_input, CALENDAR_SET_INVALID_INPUT);
+jmap_test!(
     calendar_set_delegate_personal,
     CALENDAR_SET_DELEGATE_PERSONAL
 );
-replay!(calendar_set_delegate_revoked, CALENDAR_SET_DELEGATE_REVOKED);
-replay!(
+jmap_test!(calendar_set_delegate_revoked, CALENDAR_SET_DELEGATE_REVOKED);
+jmap_test!(
     calendar_set_entitlement_denied,
     CALENDAR_SET_ENTITLEMENT_DENIED
 );
-status_mutant!(calendar_set_status_mutant, CALENDAR_SET_SUCCESS);
 
 // Calendar/getShared
-replay!(calendar_get_shared_success, CALENDAR_GET_SHARED_SUCCESS);
-replay!(
+jmap_test!(calendar_get_shared_success, CALENDAR_GET_SHARED_SUCCESS);
+jmap_test!(
     calendar_get_shared_foreign_object,
     CALENDAR_GET_SHARED_FOREIGN_OBJECT
 );
-replay!(
+jmap_test!(
     calendar_get_shared_cross_tenant,
     CALENDAR_GET_SHARED_CROSS_TENANT
 );
-replay!(
+jmap_test!(
     calendar_get_shared_invalid_input,
     CALENDAR_GET_SHARED_INVALID_INPUT
 );
-replay!(
+jmap_test!(
     calendar_get_shared_delegate_personal,
     CALENDAR_GET_SHARED_DELEGATE_PERSONAL
 );
-replay!(
+jmap_test!(
     calendar_get_shared_entitlement_denied,
     CALENDAR_GET_SHARED_ENTITLEMENT_DENIED
 );
-status_mutant!(
-    calendar_get_shared_status_mutant,
-    CALENDAR_GET_SHARED_SUCCESS
-);
 
 // Calendar/shareGet
-replay!(calendar_share_get_success, CALENDAR_SHARE_GET_SUCCESS);
-replay!(
+jmap_test!(calendar_share_get_success, CALENDAR_SHARE_GET_SUCCESS);
+jmap_test!(
     calendar_share_get_foreign_object,
     CALENDAR_SHARE_GET_FOREIGN_OBJECT
 );
-replay!(
+jmap_test!(
     calendar_share_get_cross_tenant,
     CALENDAR_SHARE_GET_CROSS_TENANT
 );
-replay!(
+jmap_test!(
     calendar_share_get_invalid_input,
     CALENDAR_SHARE_GET_INVALID_INPUT
 );
-replay!(
+jmap_test!(
     calendar_share_get_delegate_personal,
     CALENDAR_SHARE_GET_DELEGATE_PERSONAL
 );
-replay!(
+jmap_test!(
     calendar_share_get_entitlement_denied,
     CALENDAR_SHARE_GET_ENTITLEMENT_DENIED
 );
-status_mutant!(calendar_share_get_status_mutant, CALENDAR_SHARE_GET_SUCCESS);
 
 // Calendar/shareSet
-replay!(calendar_share_set_success, CALENDAR_SHARE_SET_SUCCESS);
-replay!(calendar_share_set_revoke, CALENDAR_SHARE_SET_REVOKE);
-replay!(
+jmap_test!(calendar_share_set_success, CALENDAR_SHARE_SET_SUCCESS);
+jmap_test!(calendar_share_set_revoke, CALENDAR_SHARE_SET_REVOKE);
+jmap_test!(
     calendar_share_set_admin_grantee,
     CALENDAR_SHARE_SET_ADMIN_GRANTEE
 );
-replay!(calendar_share_set_repeat, CALENDAR_SHARE_SET_REPEAT);
-replay!(
+jmap_test!(calendar_share_set_repeat, CALENDAR_SHARE_SET_REPEAT);
+jmap_test!(
     calendar_share_set_cross_tenant,
     CALENDAR_SHARE_SET_CROSS_TENANT
 );
-replay!(
+jmap_test!(
     calendar_share_set_foreign_object,
     CALENDAR_SHARE_SET_FOREIGN_OBJECT
 );
-replay!(
+jmap_test!(
     calendar_share_set_delegate_insufficient,
     CALENDAR_SHARE_SET_DELEGATE_INSUFFICIENT
 );
-replay!(
+jmap_test!(
     calendar_share_set_delegate_personal,
     CALENDAR_SHARE_SET_DELEGATE_PERSONAL
 );
-replay!(
+jmap_test!(
     calendar_share_set_delegate_revoked,
     CALENDAR_SHARE_SET_DELEGATE_REVOKED
 );
-replay!(
+jmap_test!(
     calendar_share_set_invalid_input,
     CALENDAR_SHARE_SET_INVALID_INPUT
 );
-replay!(
+jmap_test!(
     calendar_share_set_entitlement_denied,
     CALENDAR_SHARE_SET_ENTITLEMENT_DENIED
 );
-status_mutant!(calendar_share_set_status_mutant, CALENDAR_SHARE_SET_SUCCESS);
 
 // Calendar/delegateList
-replay!(
+jmap_test!(
     calendar_delegate_list_success,
     CALENDAR_DELEGATE_LIST_SUCCESS
 );
-replay!(
+jmap_test!(
     calendar_delegate_list_cross_tenant,
     CALENDAR_DELEGATE_LIST_CROSS_TENANT
 );
-replay!(
+jmap_test!(
     calendar_delegate_list_invalid_input,
     CALENDAR_DELEGATE_LIST_INVALID_INPUT
 );
-replay!(
+jmap_test!(
     calendar_delegate_list_delegate_personal,
     CALENDAR_DELEGATE_LIST_DELEGATE_PERSONAL
 );
-replay!(
+jmap_test!(
     calendar_delegate_list_delegate_revoked,
     CALENDAR_DELEGATE_LIST_DELEGATE_REVOKED
 );
-replay!(
+jmap_test!(
     calendar_delegate_list_entitlement_denied,
     CALENDAR_DELEGATE_LIST_ENTITLEMENT_DENIED
-);
-status_mutant!(
-    calendar_delegate_list_status_mutant,
-    CALENDAR_DELEGATE_LIST_SUCCESS
 );
 
 #[tokio::test]
 async fn calendar_share_set_advances_rust_journal() {
-    verify_rust_journal_advances(&CALENDAR_SHARE_SET_SUCCESS, &["Calendar"])
+    verify_journal(&CALENDAR_SHARE_SET_SUCCESS, &["Calendar"])
         .await
         .unwrap();
 }

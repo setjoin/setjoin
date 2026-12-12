@@ -1,5 +1,5 @@
 //! DB-backed black-box proofs for native JMAP (#215/#216/#315): the real
-//! gateway with the route installed, a fake Go upstream that records what
+//! gateway with the route installed, a counter on the fallback service that records what
 //! reaches it, a real schema, and tokens signed by a test ES256 key served
 //! through the JWKS client.
 //!
@@ -23,14 +23,18 @@ use setjoin_conformance::harness::Db;
 use setjoin_http_adapters::jmap::jwks::{jwk, Jwks};
 use setjoin_http_adapters::jmap::limit::{EdgeLimit, Limiter};
 use setjoin_http_adapters::jmap::{JmapCommands, JmapRoute};
-use setjoind::RouteTable;
 use setjoin_pg::AppPool;
+use setjoind::RouteTable;
 use tokio::sync::Mutex;
 use tokio_postgres::types::Type;
 use tokio_postgres::Client;
 
-use common::golden::{self, retarget, retarget_item, Value::*};
+use crate::{
+    jmap_checks as wire,
+    jmap_mail::{self as mail, Seen},
+};
 use common::{full, BoxError};
+use setjoin_conformance::check;
 
 /// The gateway's verifying key for a RustCrypto test signer (production
 /// verifies ES256 with ring).
@@ -50,7 +54,8 @@ const TOGGLES: [&str; 4] = [
     "rbac.jit",
 ];
 
-struct Env {
+struct Env<'db> {
+    db: &'db Db,
     owner: Client,
     gateway: std::net::SocketAddr,
     exec: AppPool,
@@ -70,14 +75,14 @@ fn now() -> i64 {
         .as_secs() as i64
 }
 
-async fn env(db: &Db) -> Env {
+async fn env(db: &Db) -> Env<'_> {
     env_with_denylist(db, None).await
 }
 
 async fn env_with_denylist(
     db: &Db,
     denylist: Option<Arc<setjoin_authz::session_denylist::SessionDenylist>>,
-) -> Env {
+) -> Env<'_> {
     let owner = db.connect().await.expect("owner connection");
     let mut saved = Vec::new();
     for key in TOGGLES {
@@ -145,15 +150,21 @@ async fn env_with_denylist(
     let mut routes = RouteTable::default().with(route);
     let gate = Arc::new(
         setjoin_authz::policy_gate::PolicyGate::from_tx_factory(
-            setjoin_authz::principals::TxFactory::without_listener(exec.clone(), Some(worker.admin_pool())),
+            setjoin_authz::principals::TxFactory::without_listener(
+                exec.clone(),
+                Some(worker.admin_pool()),
+            ),
             jwks,
             "mailserver",
         )
         .with_denylist(sessions.clone())
-        .with_guest_allowlist(Arc::new(setjoin_http_adapters::http_gate::GatewayGuestAllowlist)),
+        .with_guest_allowlist(Arc::new(
+            setjoin_http_adapters::http_gate::GatewayGuestAllowlist,
+        )),
     );
     gate.engine().initialize().await;
-    routes = routes.with_policy_gate(setjoin_http_adapters::http_gate::PolicyGateHttpAdapter::new(gate));
+    routes =
+        routes.with_policy_gate(setjoin_http_adapters::http_gate::PolicyGateHttpAdapter::new(gate));
     let gateway = common::gateway_limited(
         upstream,
         routes,
@@ -161,6 +172,7 @@ async fn env_with_denylist(
     )
     .await;
     Env {
+        db,
         owner,
         gateway,
         exec,
@@ -209,7 +221,7 @@ async fn worker_cache_gates_the_actual_jmap_http_route() -> Result<(), BoxError>
     Ok(())
 }
 
-impl Env {
+impl Env<'_> {
     async fn toggle(&self, key: &str, enabled: bool) {
         self.owner
             .query_typed(
@@ -253,10 +265,15 @@ impl Env {
     }
 
     async fn is_read(&self, message: i64) -> bool {
+        let mailbox = if [self.b.inbox_only, self.b.two_labels].contains(&message) {
+            self.b.mailbox
+        } else {
+            self.a.mailbox
+        };
         self.owner
             .query_typed(
-                "SELECT is_read FROM messages WHERE id = $1",
-                &[(&message, Type::INT8)],
+                "SELECT is_read FROM messages WHERE id = $1 AND mailbox_id=$2",
+                &[(&message, Type::INT8), (&mailbox, Type::INT8)],
             )
             .await
             .unwrap()[0]
@@ -277,22 +294,6 @@ impl Env {
             &[(&user, Type::INT8), (&email, Type::TEXT), (&self.a.domain, Type::INT8)],
         ).await.unwrap();
         user
-    }
-
-    async fn session_state(&self, user: i64) -> String {
-        let r = &self
-            .owner
-            .query_typed(
-                "SELECT m.jmap_email_state, m.jmap_mailbox_state, m.jmap_thread_state, m.jmap_tag_state, \
-                        floor(extract(epoch FROM u.updated_at))::int8 \
-                   FROM mailboxes m JOIN users u ON u.id = m.user_id \
-                  WHERE m.user_id = $1 AND m.is_primary",
-                &[(&user, Type::INT8)],
-            )
-            .await
-            .unwrap()[0];
-        let g = |i: usize| r.get::<_, i64>(i);
-        format!("{}-{}-{}-{}-0-0-0-{}", g(0), g(1), g(2), g(3), g(4))
     }
 
     async fn close(self) {
@@ -602,7 +603,7 @@ db_case!(live_roles_honor_expiry_and_jit_activation, |e| {
             &[(&e.a.user, Type::INT8)],
         ).await.unwrap();
     }
-    // Go skips admin permission resolution for a signed non-admin token,
+    // Skip admin permission resolution for a signed non-admin token,
     // even if an assignment was granted after that token was issued.
     let non_admin = e.token(e.a.user, |_| {});
     let req = Request::post("/jmap")
@@ -616,65 +617,43 @@ db_case!(live_roles_honor_expiry_and_jit_activation, |e| {
     assert_eq!(body["roles"], json!([]));
 });
 
-db_case!(mark_read_matches_go_with_pilot_flag_off_and_on, |e| {
-    let token = e.token(e.a.user, |_| {});
-    for msg in [e.a.inbox_only, e.a.two_labels] {
-        let old = fixture::snapshot(&e.owner, e.a.mailbox)
+db_case!(
+    mark_read_changes_each_message_and_records_separate_audits,
+    |e| {
+        let token = e.token(e.a.user, |_| {});
+        for msg in [e.a.inbox_only, e.a.two_labels] {
+            e.mail_call(
+                &token,
+                &seen_body(e.a.mailbox, msg, SEEN),
+                Mail::Seen(msg, Seen::Set(true)),
+            )
             .await
-            .unwrap()
-            .email_state;
-        let expected = e.go_set_updated_bytes(msg, old, old + 1).await;
-        let audit = e.audit_rows(e.a.mailbox).await;
-        let (status, body, hit) = e.post(&token, &seen_body(e.a.mailbox, msg, SEEN)).await;
-        assert_eq!((status, hit), (200, false), "mark-read");
-        assert_eq!(body, expected, "mark-read");
-        assert!(e.is_read(msg).await);
-        assert_eq!(e.audit_rows(e.a.mailbox).await, audit + 1);
+            .unwrap();
+            assert!(e.is_read(msg).await);
+        }
     }
-});
+);
 
-db_case!(flag_on_serves_exactly_the_seen_case_in_go_shape, |e| {
+db_case!(mark_read_repeat_keeps_state_and_audits_again, |e| {
     let token = e.token(e.a.user, |_| {});
-    let before = fixture::snapshot(&e.owner, e.a.mailbox).await.unwrap();
-    let state = e.session_state(e.a.user).await;
-    let (status, body, hit) = e
-        .post(&token, &seen_body(e.a.mailbox, e.a.two_labels, SEEN))
-        .await;
-    assert!(!hit, "served by Rust, not Go");
-    assert_eq!(status, 200);
-    let (old, new) = (before.email_state, before.email_state + 1);
     let (mb, msg) = (e.a.mailbox, e.a.two_labels);
-    // Go's own bytes for this answer (captured golden), re-targeted at
-    // this fixture's values.
-    let updated_obj = format!("{{\"{msg}\":null}}");
-    assert_eq!(
-        body,
-        retarget(
-            golden::SET_UPDATED,
-            &[
-                ("sessionState", Str(&state)),
-                ("accountId", Str(&mb.to_string())),
-                ("newState", Str(&new.to_string())),
-                ("oldState", Str(&old.to_string())),
-                ("updated", Raw(&updated_obj)),
-            ]
+    let before = fixture::snapshot(&e.owner, mb).await.unwrap();
+    let audit = e.audit_rows(mb).await;
+    for _ in 0..2 {
+        e.mail_call(
+            &token,
+            &seen_body(mb, msg, SEEN),
+            Mail::Seen(msg, Seen::Set(true)),
         )
-    );
-    let after = fixture::snapshot(&e.owner, e.a.mailbox).await.unwrap();
+        .await
+        .unwrap();
+    }
+    let after = fixture::snapshot(&e.owner, mb).await.unwrap();
     assert!(after.is_read[&msg]);
     assert_eq!(after.unread(e.a.inbox), before.unread(e.a.inbox) - 1);
     assert_eq!(after.unread(e.a.label), before.unread(e.a.label) - 1);
-    assert_eq!(after.email_state, new);
-
-    // Repeat: a no-op read answers like the reducer, old = new state.
-    let (_, body, hit) = e.post(&token, &seen_body(mb, msg, SEEN)).await;
-    assert!(!hit);
-    assert!(
-        body.contains(&format!(
-            "\"newState\":\"{new}\",\"notUpdated\":{{}},\"oldState\":\"{new}\""
-        )),
-        "{body}"
-    );
+    assert_eq!(after.email_state, before.email_state + 1);
+    assert_eq!(e.audit_rows(mb).await, audit + 2);
 });
 
 db_case!(
@@ -687,40 +666,30 @@ db_case!(
                 r#"{{"keywords":{{"$seen":true}},"mailboxIds":{{"{}":true}}}}"#,
                 e.a.label
             );
-            for (patch, bump, expect_read) in [
-                (r#"{"keywords":{"$seen":true,"$flagged":true}}"#, 1, true),
+            for (patch, expected, expect_read) in [
+                (
+                    r#"{"keywords":{"$seen":true,"$flagged":true}}"#,
+                    Seen::ReadAndFlag,
+                    true,
+                ),
                 // #22/#255/#263: RFC 8620 §5.3 JSON-pointer patch paths now apply.
-                (r#"{"keywords/$seen":false}"#, 1, false),
-                (move_label.as_str(), 1, true),
+                (r#"{"keywords/$seen":false}"#, Seen::Set(false), false),
+                (move_label.as_str(), Seen::ReadAndRelabel, true),
             ] {
-                let old = fixture::snapshot(&e.owner, mb).await.unwrap().email_state;
-                let expected = e.go_set_updated_bytes(msg, old, old + bump).await;
-                let (status, body, hit) = e.post(&token, &seen_body(mb, msg, patch)).await;
-                assert_eq!((status, hit), (200, false), "{patch}");
-                assert_eq!(body, expected, "{patch}");
+                e.mail_call(
+                    &token,
+                    &seen_body(mb, msg, patch),
+                    Mail::Seen(msg, expected),
+                )
+                .await
+                .unwrap();
                 assert_eq!(e.is_read(msg).await, expect_read, "{patch}");
             }
             let get = format!(
                 r#"{{"using":["urn:ietf:params:jmap:mail"],"methodCalls":[["Email/get",{{"accountId":"{mb}","ids":["{}","{}"]}},"0"]]}}"#,
                 e.a.inbox_only, e.a.two_labels
             );
-            let (status, body, hit) = e.post(&token, &get).await;
-            assert_eq!((status, hit), (200, false), "plain get");
-            let body: Value = serde_json::from_str(&body).unwrap();
-            let response = &body["methodResponses"][0];
-            assert_eq!(response[0], "Email/get");
-            // Frozen Go records an empty notFound slice as null.
-            assert_eq!(response[1]["notFound"], Value::Null);
-            let mut ids: Vec<_> = response[1]["list"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|row| row["id"].as_str().unwrap().to_owned())
-                .collect();
-            ids.sort();
-            let mut expected = vec![e.a.inbox_only.to_string(), e.a.two_labels.to_string()];
-            expected.sort();
-            assert_eq!(ids, expected);
+            e.mail_call(&token, &get, Mail::Get).await.unwrap();
         }
     }
 );
@@ -806,7 +775,11 @@ db_case!(guest_claim_and_guest_satellite_denied_natively, |e| {
         .await
         .unwrap();
     let (status, _, hit) = e.post(&member, &body).await;
-    assert_eq!((status, hit), (404, false), "guest satellite denied natively");
+    assert_eq!(
+        (status, hit),
+        (404, false),
+        "guest satellite denied natively"
+    );
 });
 
 db_case!(unconfigured_legacy_keys_forward_whole_requests, |e| {
@@ -896,7 +869,11 @@ db_case!(unconfigured_legacy_keys_forward_whole_requests, |e| {
         .body(full(body.clone()))
         .unwrap();
     let resp = common::send(gateway, req).await;
-    assert_eq!(resp.status(), 401, "Basic refused natively (non-dav-alternative-credential-401)");
+    assert_eq!(
+        resp.status(),
+        401,
+        "Basic refused natively (non-dav-alternative-credential-401)"
+    );
     assert_eq!(
         resp.headers()
             .get("www-authenticate")
@@ -904,7 +881,10 @@ db_case!(unconfigured_legacy_keys_forward_whole_requests, |e| {
         Some(r#"Negotiate, Bearer realm="mailserver""#),
         "Basic challenge header"
     );
-    assert!(captured.lock().await.is_empty(), "Basic must not forward to Go");
+    assert!(
+        captured.lock().await.is_empty(),
+        "Basic must not forward to Go"
+    );
     assert!(!e.is_read(e.a.inbox_only).await);
 });
 
@@ -1002,11 +982,7 @@ db_case!(recorded_go_auth_responses_survive_deferral, |e| {
             }),
             "{name}: Go effects"
         );
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            0,
-            "{name} upstream count"
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{name} upstream count");
         assert_eq!(
             response.status().as_u16(),
             golden["status"].as_u64().unwrap() as u16,
@@ -1070,51 +1046,25 @@ db_case!(recorded_go_auth_responses_survive_deferral, |e| {
 
 db_case!(mailbox_scope_comes_only_from_the_verified_identity, |e| {
     let token = e.token(e.a.user, |_| {});
-    // Account denials belong to Rust natively (#762 retired feature.rust_mark_read).
-    let recorded: Value = serde_json::from_str(include_str!(
-        "../../../tests/conformance/jmap/goldens/email-set-cross-tenant.json"
-    ))
+    e.mail_call(
+        &token,
+        &seen_body(e.b.mailbox, e.b.inbox_only, SEEN),
+        Mail::WrongAccount,
+    )
+    .await
     .unwrap();
-    let expected = retarget(
-        recorded["observation"]["response"]["body"]
-            .as_str()
-            .unwrap(),
-        &[("sessionState", Str(&e.session_state(e.a.user).await))],
-    );
-    let (status, body, hit) = e
-        .post(&token, &seen_body(e.b.mailbox, e.b.inbox_only, SEEN))
-        .await;
-    assert_eq!((status, hit), (200, false), "account denial");
-    assert_eq!(body, expected);
-    // A's own account naming B's message: served, the reducer's notFound.
-    let (status, body, hit) = e
-        .post(&token, &seen_body(e.a.mailbox, e.b.inbox_only, SEEN))
-        .await;
-    assert_eq!((status, hit), (200, false));
-    let state = fixture::snapshot(&e.owner, e.a.mailbox)
-        .await
-        .unwrap()
-        .email_state
-        .to_string();
-    let expected = retarget(
-        &retarget_item(golden::SET_NOTFOUND, "notUpdated", e.b.inbox_only),
-        &[
-            ("sessionState", Str(&e.session_state(e.a.user).await)),
-            ("accountId", Str(&e.a.mailbox.to_string())),
-            ("newState", Str(&state)),
-            ("oldState", Str(&state)),
-            ("updated", Raw("{}")),
-        ],
-    );
-    assert_eq!(body, expected);
+    e.mail_call(
+        &token,
+        &seen_body(e.a.mailbox, e.b.inbox_only, SEEN),
+        Mail::Seen(e.b.inbox_only, Seen::Missing),
+    )
+    .await
+    .unwrap();
     assert!(!e.is_read(e.b.inbox_only).await, "B's message untouched");
 });
 
-// Review item 6 (+a): a per-item reducer error (the reducer catches the
-// failure, rolls its subtransaction back and reports `invalidArguments`) is
-// committed and answered exactly as Go answers it: a per-item `notUpdated`
-// entry (Go's captured bytes), the audit row written, no data or state change.
-db_case!(a_reducer_item_error_is_answered_as_go_answers_it, |e| {
+// A reducer item failure rolls back the item but commits its audit.
+db_case!(a_reducer_item_error_is_reported_and_audited, |e| {
     let token = e.token(e.a.user, |_| {});
     let (mb, msg) = (e.a.mailbox, e.a.inbox_only);
     let (func, trig) = (format!("t6_refuse_{msg}"), format!("t6_refuse_{msg}"));
@@ -1129,8 +1079,13 @@ db_case!(a_reducer_item_error_is_answered_as_go_answers_it, |e| {
         .unwrap();
     let before = fixture::snapshot(&e.owner, mb).await.unwrap();
     let audit = e.audit_rows(mb).await;
-    let state = e.session_state(e.a.user).await;
-    let (status, body, hit) = e.post(&token, &seen_body(mb, msg, SEEN)).await;
+    let result = e
+        .mail_call(
+            &token,
+            &seen_body(mb, msg, SEEN),
+            Mail::Seen(msg, Seen::Rejected),
+        )
+        .await;
     e.owner
         .batch_execute(&format!(
             "DROP TRIGGER {trig} ON messages; DROP FUNCTION {func}();"
@@ -1138,25 +1093,9 @@ db_case!(a_reducer_item_error_is_answered_as_go_answers_it, |e| {
         .await
         .unwrap();
     let after = fixture::snapshot(&e.owner, mb).await.unwrap();
-    assert_eq!((status, hit), (200, false));
-    let st = before.email_state.to_string();
-    let expected = retarget(
-        &retarget_item(golden::SET_INVALID, "notUpdated", msg),
-        &[
-            ("sessionState", Str(&state)),
-            ("accountId", Str(&mb.to_string())),
-            ("newState", Str(&st)),
-            ("oldState", Str(&st)),
-            ("updated", Raw("{}")),
-        ],
-    );
-    assert_eq!(body, expected);
+    result.unwrap();
     assert_eq!(after, before, "no data, counter or state change");
-    assert_eq!(
-        e.audit_rows(mb).await,
-        audit + 1,
-        "committed, audited as Go"
-    );
+    assert_eq!(e.audit_rows(mb).await, audit + 1, "one committed audit");
 });
 
 // Security admission still reads the registry state. A stalled read gets one
@@ -1193,15 +1132,14 @@ db_case!(
     }
 );
 
-// The front door owns Go's coarse budget regardless of retired pilot flags
-// or method security gates. Go's captured 429 remains the public response.
+// A front-door rejection precedes route selection.
 db_case!(
     a_spent_front_door_budget_is_independent_of_pilot_flags,
     |e| {
         let upstream = common::fake_upstream(|_req| async {
             hyper::Response::builder()
                 .status(299)
-                .body(full("from go"))
+                .body(full("unexpected fallback"))
                 .unwrap()
         })
         .await;
@@ -1213,14 +1151,28 @@ db_case!(
         .await;
         let req = Request::get("/api/settings")
             .header("host", "mail.test")
+            .header("x-request-id", "budget")
             .body(full(""))
             .unwrap();
         let resp = common::send(gw, req).await;
-        assert_eq!(resp.status(), 429);
-        assert_eq!(
-            &common::body_bytes(resp).await[..],
-            include_bytes!("golden/go-rate-limited.json")
-        );
+        let (parts, body) = resp.into_parts();
+        let bytes = body.collect().await.unwrap().to_bytes();
+        check::reply(
+            parts.status.as_u16(),
+            &parts.headers,
+            &bytes,
+            429,
+            Some("application/problem+json"),
+        )
+        .unwrap();
+        check::header(&parts.headers, "x-request-id", Some("budget")).unwrap();
+        check::header(&parts.headers, "cache-control", Some("no-store")).unwrap();
+        check::same(
+            "budget",
+            &check::problem(429, "", "rate limit exceeded"),
+            &serde_json::from_slice(&bytes).unwrap(),
+        )
+        .unwrap();
     }
 );
 
@@ -1272,78 +1224,69 @@ fn list_body(account: i64, args: &str) -> String {
     )
 }
 
-impl Env {
-    /// Frozen-Go success bytes, with only fixture identity and state substituted.
-    async fn go_set_updated_bytes(&self, msg: i64, old: i64, new: i64) -> String {
-        let updated_obj = format!("{{\"{msg}\":null}}");
-        retarget(
-            golden::SET_UPDATED,
-            &[
-                ("sessionState", Str(&self.session_state(self.a.user).await)),
-                ("accountId", Str(&self.a.mailbox.to_string())),
-                ("oldState", Str(&old.to_string())),
-                ("newState", Str(&new.to_string())),
-                ("updated", Raw(&updated_obj)),
-            ],
-        )
-    }
-
-    /// The Go path's answer for `Email/query` `args` as `user`: the values
-    /// from the reducer called as `emailQuery` calls it (CallScoped, raw
-    /// filter/sort JSON, Go-clamped limit), in Go's own captured bytes
-    /// (golden `go-list-1.json`) re-targeted at them.
-    async fn go_list_bytes(&self, user: i64, mailbox: i64, args: &str) -> String {
-        let v: Value = serde_json::from_str(&format!("{{{args}}}")).unwrap();
-        let filter = v.get("filter").map(Value::to_string);
-        let sort = v.get("sort").map(Value::to_string);
-        let position = v.get("position").and_then(Value::as_i64).unwrap_or(0) as i32;
-        let limit = match v.get("limit").and_then(Value::as_i64).unwrap_or(0) {
-            n if n <= 0 || n > 256 => 50,
-            n => n as i32,
+impl Env<'_> {
+    /// Check the response and every observable change against the two
+    /// seeded mailboxes. The expectation is chosen by the caller.
+    async fn mail_call(&self, token: &str, body: &str, expected: Mail<'_>) -> Result<(), BoxError> {
+        const REQUEST_ID: &str = "jmap-mail-call";
+        let a = &self.a;
+        let scope = mail::scope(a, &self.b);
+        let watch = scope
+            .watch(self.db, &self.owner, &mail::channels(a, &self.b))
+            .await?;
+        let session = wire::session(&self.owner, a.user, a.mailbox).await?;
+        let hits = self.upstream_hits.load(Ordering::SeqCst);
+        let req = Request::post("/jmap")
+            .header("host", "mail.test")
+            .header("origin", "http://mail.test")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("x-request-id", REQUEST_ID)
+            .body(full(body.to_owned()))?;
+        let (parts, response) = common::send(self.gateway, req).await.into_parts();
+        let bytes = response.collect().await?.to_bytes();
+        let mut effects = watch.finish(&scope, &self.owner).await?;
+        if hits != self.upstream_hits.load(Ordering::SeqCst) {
+            return Err("unexpected fallback".into());
+        }
+        wire::framed(
+            parts.status.as_u16(),
+            &parts.headers,
+            &bytes,
+            200,
+            "application/json",
+            REQUEST_ID,
+            &[],
+        )?;
+        let state = effects.original("mailboxes", json!({"id":a.mailbox}))?["jmap_email_state"]
+            .as_i64()
+            .ok_or("email state")?;
+        let (method, payload) = match expected {
+            Mail::Seen(id, result) => ("Email/set", mail::seen(&mut effects, a, id, result)?),
+            Mail::Get => {
+                mail::audit(a, &mut effects, "email_get")?;
+                (
+                    "Email/get",
+                    json!({"accountId":a.mailbox.to_string(),"state":state.to_string(),"notFound":null,
+                    "list":[mail::message(a,&effects,a.inbox_only,false)?,mail::message(a,&effects,a.two_labels,false)?]}),
+                )
+            }
+            Mail::Page(position, total, ids) => {
+                ("Email/query", mail::query(a, state, position, total, ids))
+            }
+            Mail::WrongAccount => (
+                "error",
+                wire::problem(
+                    "accountNotFound",
+                    400,
+                    "accountId does not match authenticated user",
+                ),
+            ),
+            Mail::InvalidPage => ("error", wire::problem("serverFail", 500, "database error")),
         };
-        let state = self.session_state(user).await;
-        let mut c = db_owner(self).await;
-        let tx = c.transaction().await.unwrap();
-        tx.query_typed(
-            "SELECT set_config('app.current_mailbox_id', $1, true)",
-            &[(&mailbox.to_string(), Type::TEXT)],
-        )
-        .await
-        .unwrap();
-        let raw: String = tx
-            .query_typed(
-                "SELECT jmap_email_query($1, $2::jsonb, $3::jsonb, $4, $5)::text",
-                &[
-                    (&mailbox, Type::INT8),
-                    (&filter, Type::TEXT),
-                    (&sort, Type::TEXT),
-                    (&position, Type::INT4),
-                    (&limit, Type::INT4),
-                ],
-            )
-            .await
-            .unwrap()[0]
-            .get(0);
-        tx.commit().await.unwrap();
-        let r: Value = serde_json::from_str(&raw).unwrap();
-        let ids: Vec<String> = r["ids"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|id| format!("\"{}\"", id.as_str().unwrap()))
-            .collect();
-        let ids = ids.join(",");
-        retarget(
-            golden::LIST_PAGE,
-            &[
-                ("sessionState", Str(&state)),
-                ("ids", Array(&ids)),
-                ("state", Str(r["state"].as_str().unwrap())),
-                ("total", Num(r["total"].as_i64().unwrap())),
-                ("position", Num(r["position"].as_i64().unwrap())),
-                ("accountId", Str(r["accountId"].as_str().unwrap())),
-            ],
-        )
+        let wanted = wire::answer(&session, None, json!([[method, payload, "0"]]), None);
+        check::same("mail call", &wanted, &serde_json::from_slice(&bytes)?)?;
+        effects.verify()
     }
 
     async fn audit_rows(&self, mailbox: i64) -> i64 {
@@ -1358,23 +1301,24 @@ impl Env {
     }
 }
 
-/// A second owner client (the reducer call needs `&mut` for its transaction).
-async fn db_owner(_: &Env) -> Client {
-    let db = Db::for_case("go_list_bytes").expect("db gate already passed");
-    db.connect().await.expect("owner connection")
+enum Mail<'a> {
+    Seen(i64, Seen),
+    Get,
+    Page(i64, usize, &'a [i64]),
+    WrongAccount,
+    InvalidPage,
 }
 
 db_case!(
-    email_queries_match_go_with_every_pilot_flag_combination,
+    email_queries_cover_sorting_filters_paging_and_read_repeat,
     |e| {
         let token = e.token(e.a.user, |_| {});
         let (mb, inbox, msg) = (e.a.mailbox, e.a.inbox, e.a.inbox_only);
-        // Establish a read message; each matrix entry repeats that no-op as Go does.
-        assert_eq!(e.post(&token, &seen_body(mb, msg, SEEN)).await.0, 200);
+        let seen = seen_body(mb, msg, SEEN);
+        e.mail_call(&token, &seen, Mail::Seen(msg, Seen::Set(true)))
+            .await
+            .unwrap();
         let before = fixture::snapshot(&e.owner, mb).await.unwrap();
-        let expected_seen = e
-            .go_set_updated_bytes(msg, before.email_state, before.email_state)
-            .await;
         let cases = [
             format!(r#""filter":{{"inMailbox":"{inbox}"}}"#),
             format!(r#""filter":{{"inMailbox":"{inbox}","text":"hello"}}"#),
@@ -1383,64 +1327,51 @@ db_case!(
             ),
             r#""filter":{"inArchive":true}"#.to_owned(),
         ];
-        // Go reports invalid SQL paging as a method error, still served by Rust.
-        let failure: Value = serde_json::from_str(include_str!(
-            "../../../tests/conformance/jmap/goldens/email-query-bad-date.json"
-        ))
-        .unwrap();
-        let expected_failure = retarget(
-            failure["observation"]["response"]["body"].as_str().unwrap(),
-            &[("sessionState", Str(&e.session_state(e.a.user).await))],
-        );
         let audit = e.audit_rows(mb).await;
-        for args in &cases {
-            let expected = e.go_list_bytes(e.a.user, mb, args).await;
-            let (status, body, hit) = e.post(&token, &list_body(mb, args)).await;
-            assert_eq!((status, hit), (200, false), "{args}");
-            assert_eq!(body, expected, "{args}");
+        let descending = [msg, e.a.two_labels];
+        let ascending = [e.a.two_labels, msg];
+        for (args, ids) in cases
+            .iter()
+            .zip([descending.as_slice(), &[], &ascending, &[]])
+        {
+            e.mail_call(&token, &list_body(mb, args), Mail::Page(0, ids.len(), ids))
+                .await
+                .unwrap();
         }
         let invalid = format!(r#""filter":{{"inMailbox":"{inbox}"}},"position":-1"#);
-        let (status, body, hit) = e.post(&token, &list_body(mb, &invalid)).await;
-        assert_eq!((status, hit), (200, false), "invalid paging");
-        assert_eq!(body, expected_failure);
+        e.mail_call(&token, &list_body(mb, &invalid), Mail::InvalidPage)
+            .await
+            .unwrap();
         assert_eq!(e.audit_rows(mb).await, audit, "queries write no audit");
-        let (status, body, hit) = e.post(&token, &seen_body(mb, msg, SEEN)).await;
-        assert_eq!((status, hit), (200, false));
-        assert_eq!(body, expected_seen);
+        e.mail_call(&token, &seen, Mail::Seen(msg, Seen::Set(true)))
+            .await
+            .unwrap();
         assert_eq!(e.audit_rows(mb).await, audit + 1, "one no-op write audit");
         assert_eq!(fixture::snapshot(&e.owner, mb).await.unwrap(), before);
 
         // Both query adapters deny another account natively.
-        let recorded: Value = serde_json::from_str(include_str!(
-            "../../../tests/conformance/jmap/goldens/email-query-cross-tenant.json"
-        ))
-        .unwrap();
-        let expected = retarget(
-            recorded["observation"]["response"]["body"]
-                .as_str()
-                .unwrap(),
-            &[("sessionState", Str(&e.session_state(e.a.user).await))],
-        );
         for args in [
             r#""filter":{"text":"hello"}"#.to_owned(),
             format!(r#""filter":{{"inMailbox":"{}"}}"#, e.b.inbox),
         ] {
-            let (status, body, hit) = e.post(&token, &list_body(e.b.mailbox, &args)).await;
-            assert_eq!((status, hit), (200, false), "account denial: {args}");
-            assert_eq!(body, expected);
+            e.mail_call(&token, &list_body(e.b.mailbox, &args), Mail::WrongAccount)
+                .await
+                .unwrap();
         }
-
-        // Security admission still applies to lists unconditionally.
-        let (status, body, hit) = e.post(&token, &list_body(mb, &cases[0])).await;
-        assert_eq!((status, hit), (200, false));
-        assert_eq!(body, e.go_list_bytes(e.a.user, mb, &cases[0]).await);
+        e.mail_call(
+            &token,
+            &list_body(mb, &cases[0]),
+            Mail::Page(0, 2, &descending),
+        )
+        .await
+        .unwrap();
         assert_eq!(fixture::snapshot(&e.owner, mb).await.unwrap(), before);
     }
 );
 
-db_case!(list_flag_on_answers_with_the_go_path_bytes, |e| {
+db_case!(inbox_paging_and_keyword_filters_use_fixture_order, |e| {
     let token = e.token(e.a.user, |_| {});
-    let (mb, inbox, user) = (e.a.mailbox, e.a.inbox, e.a.user);
+    let (mb, inbox) = (e.a.mailbox, e.a.inbox);
     let trash: i64 = e
         .owner
         .query_typed(
@@ -1471,46 +1402,58 @@ db_case!(list_flag_on_answers_with_the_go_path_bytes, |e| {
     ];
     let before = fixture::snapshot(&e.owner, mb).await.unwrap();
     let audit = e.audit_rows(mb).await;
-    for args in &cases {
-        let expected = e.go_list_bytes(user, mb, args).await;
-        let (status, body, hit) = e.post(&token, &list_body(mb, args)).await;
-        assert_eq!((status, hit), (200, false), "{args}");
-        assert_eq!(body, expected, "{args}");
+    let newest = e.a.inbox_only;
+    let older = e.a.two_labels;
+    let descending = [newest, older];
+    let ascending = [older, newest];
+    let expected: [(i64, usize, &[i64]); 10] = [
+        (0, 2, &descending),
+        (1, 2, &[older]),
+        (2, 2, &[]),
+        (500, 2, &[]),
+        (0, 2, &descending),
+        (0, 0, &[]),
+        (0, 2, &ascending),
+        (0, 0, &[]),
+        (0, 0, &[]),
+        (0, 0, &[]),
+    ];
+    assert_eq!(cases.len(), expected.len());
+    for (args, (position, total, ids)) in cases.iter().zip(expected) {
+        e.mail_call(
+            &token,
+            &list_body(mb, args),
+            Mail::Page(position, total, ids),
+        )
+        .await
+        .unwrap();
     }
-    // Non-vacuous: the first page holds the fixture's two Inbox messages,
-    // newest (`inbox_only`, inserted last) first.
-    let (_, first, _) = e.post(&token, &list_body(mb, &cases[0])).await;
-    assert!(
-        first.contains(&format!(
-            "\"ids\":[\"{}\",\"{}\"],\"state\":\"{}\",\"total\":2,\"position\":0,\"accountId\":\"{mb}\"",
-            e.a.inbox_only, e.a.two_labels, before.email_state
-        )),
-        "{first}"
-    );
-    // Unread flags move with a read made elsewhere; still byte-equal.
+    e.mail_call(
+        &token,
+        &list_body(mb, &cases[0]),
+        Mail::Page(0, 2, &descending),
+    )
+    .await
+    .unwrap();
     e.owner
         .query_typed(
-            "UPDATE messages SET is_read = TRUE WHERE id = $1",
-            &[(&e.a.inbox_only, Type::INT8)],
+            "UPDATE messages SET is_read=TRUE WHERE id=$1 AND mailbox_id=$2",
+            &[(&newest, Type::INT8), (&mb, Type::INT8)],
         )
         .await
         .unwrap();
     let after_read = fixture::snapshot(&e.owner, mb).await.unwrap();
-    for args in &cases[4..6] {
-        let expected = e.go_list_bytes(user, mb, args).await;
-        let (_, body, hit) = e.post(&token, &list_body(mb, args)).await;
-        assert!(!hit);
-        assert_eq!(body, expected, "{args}");
+    for (args, id) in cases[4..6].iter().zip([older, newest]) {
+        e.mail_call(&token, &list_body(mb, args), Mail::Page(0, 1, &[id]))
+            .await
+            .unwrap();
     }
-    // Listing wrote nothing: no mark-read, state, journal or audit row.
     assert_eq!(fixture::snapshot(&e.owner, mb).await.unwrap(), after_read);
     assert_eq!(after_read.email_state, before.email_state);
     assert_eq!(e.audit_rows(mb).await, audit);
 });
 
-// #328 Wave 2b: Email/get decrypt-on-read runs natively in Rust (never
-// forwarded to Go), sets decryptState='no_key' when the actor holds no keys,
-// and writes the email_get audit row.
+// Email/get still writes an audit row when decrypt-on-read lacks a key.
 db_case!(
     encrypted_email_get_runs_natively_and_reports_no_key_for_either_pilot_flag,
     |e| {
@@ -1531,11 +1474,7 @@ db_case!(
         assert_eq!(item["decryptState"], "no_key", "{doc}");
         assert!(item["bodyText"].is_null(), "{doc}");
         let audits = e.audit_rows(mb).await;
-        assert_eq!(
-            audits,
-            audit_before + 1,
-            "native Email/get commits its email_get audit row without Go"
-        );
+        assert_eq!(audits, audit_before + 1, "Email/get commits an audit row");
         let last_action: String = e
             .owner
             .query_one(
@@ -1552,48 +1491,68 @@ db_case!(
 // #252/#261: empty `ids: []` returns zero items (not all); Email/recover and
 // Email/purge write mailbox_audit_log rows; Identity/get honors ids/properties/
 // accountId and microsecond state; Identity/changes validates accountId/args.
-db_case!(wave3a_empty_ids_recover_purge_audit_and_identity_selectors, |e| {
-    let token = e.token(e.a.user, |_| {});
-    let mb = e.a.mailbox;
-    let foreign_mb = e.b.mailbox;
+db_case!(
+    wave3a_empty_ids_recover_purge_audit_and_identity_selectors,
+    |e| {
+        let token = e.token(e.a.user, |_| {});
+        let mb = e.a.mailbox;
+        let foreign_mb = e.b.mailbox;
 
-    // 1. Email/get, Mailbox/get, Thread/get with ids: [] return empty lists.
-    let empty_req = format!(
-        r#"{{"using":["urn:ietf:params:jmap:mail"],"methodCalls":[
+        // 1. Email/get, Mailbox/get, Thread/get with ids: [] return empty lists.
+        let empty_req = format!(
+            r#"{{"using":["urn:ietf:params:jmap:mail"],"methodCalls":[
             ["Email/get",{{"accountId":"{mb}","ids":[]}},"e0"],
             ["Mailbox/get",{{"accountId":"{mb}","ids":[]}},"m0"],
             ["Thread/get",{{"accountId":"{mb}","ids":[]}},"t0"],
             ["Thread/get",{{"accountId":"{mb}"}},"t_all"]
         ]}}"#
-    );
-    let (status, body, hit) = e.post(&token, &empty_req).await;
-    assert_eq!((status, hit), (200, false));
-    let doc: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(doc["methodResponses"][0][1]["list"], json!([]), "Email/get ids=[]");
-    assert_eq!(doc["methodResponses"][1][1]["list"], json!([]), "Mailbox/get ids=[]");
-    assert_eq!(doc["methodResponses"][2][1]["list"], json!([]), "Thread/get ids=[]");
-    assert_eq!(doc["methodResponses"][3][0], "Thread/get", "Thread/get omitted ids succeeds");
-    assert!(
-        !doc["methodResponses"][3][1]["list"].as_array().unwrap().is_empty(),
-        "Thread/get omitted ids returns non-empty threads"
-    );
+        );
+        let (status, body, hit) = e.post(&token, &empty_req).await;
+        assert_eq!((status, hit), (200, false));
+        let doc: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            doc["methodResponses"][0][1]["list"],
+            json!([]),
+            "Email/get ids=[]"
+        );
+        assert_eq!(
+            doc["methodResponses"][1][1]["list"],
+            json!([]),
+            "Mailbox/get ids=[]"
+        );
+        assert_eq!(
+            doc["methodResponses"][2][1]["list"],
+            json!([]),
+            "Thread/get ids=[]"
+        );
+        assert_eq!(
+            doc["methodResponses"][3][0], "Thread/get",
+            "Thread/get omitted ids succeeds"
+        );
+        assert!(
+            !doc["methodResponses"][3][1]["list"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "Thread/get omitted ids returns non-empty threads"
+        );
 
-    // 2. Email/recover and Email/purge emit mailbox_audit_log rows with details.operation.
-    e.owner
+        // 2. Email/recover and Email/purge emit mailbox_audit_log rows with details.operation.
+        e.owner
         .query_typed(
             "UPDATE messages SET is_deleted = TRUE, deleted_at = now() WHERE id = $1 AND mailbox_id = $2",
             &[(&e.a.inbox_only, Type::INT8), (&mb, Type::INT8)],
         )
         .await
         .unwrap();
-    let rec_req = format!(
-        r#"{{"using":["urn:ietf:params:jmap:mail"],"methodCalls":[["Email/recover",{{"accountId":"{mb}","ids":["{}"]}},"r0"]]}}"#,
-        e.a.inbox_only
-    );
-    let (status, body, hit) = e.post(&token, &rec_req).await;
-    assert_eq!((status, hit), (200, false), "{body}");
-    let (action, has_op): (String, bool) = {
-        let row = e
+        let rec_req = format!(
+            r#"{{"using":["urn:ietf:params:jmap:mail"],"methodCalls":[["Email/recover",{{"accountId":"{mb}","ids":["{}"]}},"r0"]]}}"#,
+            e.a.inbox_only
+        );
+        let (status, body, hit) = e.post(&token, &rec_req).await;
+        assert_eq!((status, hit), (200, false), "{body}");
+        let (action, has_op): (String, bool) = {
+            let row = e
             .owner
             .query_one(
                 "SELECT action, (details ? 'operation') FROM mailbox_audit_log WHERE mailbox_id = $1 ORDER BY id DESC LIMIT 1",
@@ -1601,25 +1560,25 @@ db_case!(wave3a_empty_ids_recover_purge_audit_and_identity_selectors, |e| {
             )
             .await
             .unwrap();
-        (row.get(0), row.get(1))
-    };
-    assert_eq!((action.as_str(), has_op), ("email_recover", true));
+            (row.get(0), row.get(1))
+        };
+        assert_eq!((action.as_str(), has_op), ("email_recover", true));
 
-    e.owner
+        e.owner
         .query_typed(
             "UPDATE messages SET is_deleted = TRUE, deleted_at = now() WHERE id = $1 AND mailbox_id = $2",
             &[(&e.a.inbox_only, Type::INT8), (&mb, Type::INT8)],
         )
         .await
         .unwrap();
-    let purge_req = format!(
-        r#"{{"using":["urn:ietf:params:jmap:mail"],"methodCalls":[["Email/purge",{{"accountId":"{mb}","ids":["{}"]}},"p0"]]}}"#,
-        e.a.inbox_only
-    );
-    let (status, body, hit) = e.post(&token, &purge_req).await;
-    assert_eq!((status, hit), (200, false), "{body}");
-    let (action, has_op): (String, bool) = {
-        let row = e
+        let purge_req = format!(
+            r#"{{"using":["urn:ietf:params:jmap:mail"],"methodCalls":[["Email/purge",{{"accountId":"{mb}","ids":["{}"]}},"p0"]]}}"#,
+            e.a.inbox_only
+        );
+        let (status, body, hit) = e.post(&token, &purge_req).await;
+        assert_eq!((status, hit), (200, false), "{body}");
+        let (action, has_op): (String, bool) = {
+            let row = e
             .owner
             .query_one(
                 "SELECT action, (details ? 'operation') FROM mailbox_audit_log WHERE mailbox_id = $1 ORDER BY id DESC LIMIT 1",
@@ -1627,63 +1586,77 @@ db_case!(wave3a_empty_ids_recover_purge_audit_and_identity_selectors, |e| {
             )
             .await
             .unwrap();
-        (row.get(0), row.get(1))
-    };
-    assert_eq!((action.as_str(), has_op), ("email_purge", true));
+            (row.get(0), row.get(1))
+        };
+        assert_eq!((action.as_str(), has_op), ("email_purge", true));
 
-    // 3. Identity/get honors ids, properties, accountId, and microsecond state.
-    let id_req = format!(
-        r#"{{"using":["urn:ietf:params:jmap:submission"],"methodCalls":[
+        // 3. Identity/get honors ids, properties, accountId, and microsecond state.
+        let id_req = format!(
+            r#"{{"using":["urn:ietf:params:jmap:submission"],"methodCalls":[
             ["Identity/get",{{"accountId":"{mb}","properties":["email"]}},"i0"],
             ["Identity/get",{{"accountId":"{mb}","ids":["missing-id"]}},"i1"],
             ["Identity/get",{{"accountId":"{foreign_mb}"}},"i2"],
             ["Identity/changes",{{"accountId":"{foreign_mb}","sinceState":"0"}},"ic0"],
             ["Identity/changes",{{"accountId":"{mb}","sinceState":123}},"ic1"]
         ]}}"#
-    );
-    let (status, body, hit) = e.post(&token, &id_req).await;
-    assert_eq!((status, hit), (200, false), "{body}");
-    let doc: Value = serde_json::from_str(&body).unwrap();
-    let id_item = &doc["methodResponses"][0][1]["list"][0];
-    let mut keys: Vec<_> = id_item.as_object().unwrap().keys().cloned().collect();
-    keys.sort();
-    assert_eq!(keys, vec!["email", "id"], "Identity/get properties projection");
-    let state1 = doc["methodResponses"][0][1]["state"].as_str().unwrap().to_owned();
-    assert_eq!(doc["methodResponses"][1][1]["list"], json!([]));
-    assert_eq!(doc["methodResponses"][1][1]["notFound"], json!(["missing-id"]));
-    assert_eq!(doc["methodResponses"][2][0], "error");
-    assert_eq!(
-        doc["methodResponses"][2][1]["type"],
-        "urn:ietf:params:jmap:error:accountNotFound"
-    );
-    assert_eq!(doc["methodResponses"][3][0], "error");
-    assert_eq!(
-        doc["methodResponses"][3][1]["type"],
-        "urn:ietf:params:jmap:error:accountNotFound"
-    );
-    assert_eq!(doc["methodResponses"][4][0], "error");
-    assert_eq!(
-        doc["methodResponses"][4][1]["type"],
-        "urn:ietf:params:jmap:error:invalidArguments"
-    );
+        );
+        let (status, body, hit) = e.post(&token, &id_req).await;
+        assert_eq!((status, hit), (200, false), "{body}");
+        let doc: Value = serde_json::from_str(&body).unwrap();
+        let id_item = &doc["methodResponses"][0][1]["list"][0];
+        let mut keys: Vec<_> = id_item.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec!["email", "id"],
+            "Identity/get properties projection"
+        );
+        let state1 = doc["methodResponses"][0][1]["state"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(doc["methodResponses"][1][1]["list"], json!([]));
+        assert_eq!(
+            doc["methodResponses"][1][1]["notFound"],
+            json!(["missing-id"])
+        );
+        assert_eq!(doc["methodResponses"][2][0], "error");
+        assert_eq!(
+            doc["methodResponses"][2][1]["type"],
+            "urn:ietf:params:jmap:error:accountNotFound"
+        );
+        assert_eq!(doc["methodResponses"][3][0], "error");
+        assert_eq!(
+            doc["methodResponses"][3][1]["type"],
+            "urn:ietf:params:jmap:error:accountNotFound"
+        );
+        assert_eq!(doc["methodResponses"][4][0], "error");
+        assert_eq!(
+            doc["methodResponses"][4][1]["type"],
+            "urn:ietf:params:jmap:error:invalidArguments"
+        );
 
-    // Sub-second updated_at bump changes Identity state (microsecond resolution).
-    e.owner
+        // Sub-second updated_at bump changes Identity state (microsecond resolution).
+        e.owner
         .query_typed(
             "UPDATE users SET updated_at = updated_at + interval '10 milliseconds' WHERE id = $1",
             &[(&e.a.user, Type::INT8)],
         )
         .await
         .unwrap();
-    let id_req2 = format!(
-        r#"{{"using":["urn:ietf:params:jmap:submission"],"methodCalls":[["Identity/get",{{"accountId":"{mb}"}},"i3"]]}}"#
-    );
-    let (status, body, _) = e.post(&token, &id_req2).await;
-    assert_eq!(status, 200);
-    let doc2: Value = serde_json::from_str(&body).unwrap();
-    let state2 = doc2["methodResponses"][0][1]["state"].as_str().unwrap();
-    assert_ne!(state1, state2, "Identity state advances within the same second");
-});
+        let id_req2 = format!(
+            r#"{{"using":["urn:ietf:params:jmap:submission"],"methodCalls":[["Identity/get",{{"accountId":"{mb}"}},"i3"]]}}"#
+        );
+        let (status, body, _) = e.post(&token, &id_req2).await;
+        assert_eq!(status, 200);
+        let doc2: Value = serde_json::from_str(&body).unwrap();
+        let state2 = doc2["methodResponses"][0][1]["state"].as_str().unwrap();
+        assert_ne!(
+            state1, state2,
+            "Identity state advances within the same second"
+        );
+    }
+);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn jmap_route_admit_http_enforces_denylist_directly() -> Result<(), BoxError> {

@@ -1,6 +1,7 @@
 use super::*;
 use crate::common::boot::CommandBootExt;
 use http_body_util::BodyExt;
+use hyper::Response;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 async fn connect(address: std::net::SocketAddr, user: i64) -> Result<Socket, BoxError> {
@@ -152,7 +153,7 @@ async fn merged_mailbox_and_submission_batch_keeps_created_ids() -> Result<(), B
             };
             let calls = response["methodResponses"].as_array().ok_or("missing responses")?;
             let id = calls[0][1]["created"]["work"]["id"].as_str().ok_or("missing created mailbox")?;
-            // Frozen-Go mailbox-set.json records this transport-level accumulation.
+            // The outer response carries IDs created by earlier methods in this batch.
             if response["createdIds"] != json!({"work":id}) {
                 return Err(format!("createdIds missing from WebSocket response: {response}").into());
             }
@@ -373,7 +374,10 @@ async fn executable_installs_native_push_and_the_same_presence_registry() -> Res
             .env("DB_WORKER_DSN", db.worker_dsn()).env("DB_DIRECT_DSN",&db.direct).env("JWT_ISSUER","mailserver")
             .env("CORE_RATE_LIMIT","10000").env("SETJOIN_AUTHZ_PRECHECK_TIMEOUT_MS","15000").env("SETJOIN_PG_DEADLINE_MS","30000")
             .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        let mut process=Process(command.spawn_boot()?);
+        if let Some(path)=std::env::var_os("LLVM_PROFILE_FILE"){
+    command.env("LLVM_PROFILE_FILE",path);
+}
+let mut process=Process(command.spawn_boot()?);
         let deadline=tokio::time::Instant::now()+Duration::from_secs(15);
         loop {
             if process.0.try_wait()?.is_some(){return Err("native gateway exited before listening".into())}
@@ -382,7 +386,7 @@ async fn executable_installs_native_push_and_the_same_presence_registry() -> Res
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let mut socket=connect(address,a.user).await?;
-        if !super::presence(address,a.user).await?{return Err("executable presence did not share the websocket registry".into())}
+        if !super::online::presence(address,a.user).await?{return Err("executable presence did not share the websocket registry".into())}
         let response=common::send(address,hyper::Request::builder().uri(format!("http://{address}/_gateway/metrics")).body(common::full(""))?).await;
         let metrics=String::from_utf8(common::body_bytes(response).await.to_vec())?;
         if !setjoin_conformance::active_metrics(&metrics){return Err(format!("invalid host metrics {metrics}").into())}

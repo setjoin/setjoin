@@ -208,7 +208,6 @@ fn get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[("accountId", Kind::Str), ("ids", Kind::Strings)],
         )
         .map_err(|_| MethodError::new("invalidArguments", "invalid shared draft query"))?;
@@ -253,7 +252,6 @@ fn open<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("operationId", Kind::Str),
@@ -307,7 +305,6 @@ fn lease<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("operationId", Kind::Str),
@@ -381,7 +378,6 @@ fn save<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("operationId", Kind::Str),
@@ -457,7 +453,6 @@ fn replace<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("operationId", Kind::Str),
@@ -536,7 +531,6 @@ fn comment_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("threadId", Kind::Str),
@@ -587,7 +581,6 @@ fn comment_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("threadId", Kind::Str),

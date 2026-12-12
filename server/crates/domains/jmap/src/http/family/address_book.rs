@@ -46,7 +46,6 @@ fn address_book_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("ids", Kind::Strings),
@@ -76,7 +75,6 @@ fn address_book_changes<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "",
             &[("accountId", Kind::Str), ("sinceState", Kind::Str)],
         )?;
         let scope = resolve(cx, args.str("accountId")).await?;
@@ -100,7 +98,6 @@ fn address_book_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "SetRequest",
             &[
                 ("accountId", Kind::Str),
                 ("create", Kind::Raw),
@@ -130,7 +127,6 @@ fn contact_group_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "",
             &[("accountId", Kind::Str), ("ids", Kind::Strings)],
         )?;
         let scope = resolve(cx, args.str("accountId")).await?;
@@ -156,7 +152,6 @@ fn contact_group_query<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "",
             &[("accountId", Kind::Str), ("filter", Kind::Raw)],
         )?;
         let scope = resolve(cx, args.str("accountId")).await?;
@@ -195,7 +190,6 @@ fn raw_list_to_json(raw: Option<&str>) -> Option<String> {
 fn parse_members_patch(raw: &str) -> Option<MembersPatch> {
     let args = args::decode(
         raw,
-        "",
         &[
             ("groupId", Kind::Str),
             ("add", Kind::Raw),
@@ -231,7 +225,6 @@ fn contact_group_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("create", Kind::Raw),
@@ -280,7 +273,6 @@ fn contact_group_expand<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "",
             &[("accountId", Kind::Str), ("groupId", Kind::Str)],
         )?;
         let scope = resolve(cx, args.str("accountId")).await?;

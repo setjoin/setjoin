@@ -1,9 +1,14 @@
-//! Mixed WS/SSE presence and the default shared1000 connection budget.
-use super::super::{BoxError, Frames};
+//! Mixed WS/SSE presence and the default shared 1000 connection budget.
+use super::super::{
+    expect_frame, initial_state,
+    push::{self, Failure, REQUEST_ID},
+    stream_headers, wire, BoxError, Frames,
+};
 use crate::common;
 use futures_util::{SinkExt, StreamExt};
 use hyper::{body::Incoming, Request, Response};
 use serde_json::{json, Value};
+use setjoin_conformance::check;
 use setjoin_conformance::fixture;
 use std::{net::SocketAddr, time::Duration};
 use tokio_tungstenite::{
@@ -13,24 +18,39 @@ use tokio_tungstenite::{
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 pub async fn presence(address: SocketAddr, user: i64) -> Result<bool, BoxError> {
+    presence_of(address, user, user).await
+}
+
+pub async fn presence_of(address: SocketAddr, viewer: i64, user: i64) -> Result<bool, BoxError> {
     let response = common::send(
         address,
         Request::builder()
+            .header("x-request-id", REQUEST_ID)
             .uri(format!("http://{address}/api/chat/presence?userIds={user}"))
             .header(
                 "authorization",
-                format!("Bearer {}", common::recovery_token(user)),
+                format!("Bearer {}", common::recovery_token(viewer)),
             )
             .body(common::full(""))?,
     )
     .await;
-    if response.status() != 200 {
-        return Err(format!("presence failed: {}", response.status()).into());
-    }
-    let value: Value = serde_json::from_slice(&common::body_bytes(response).await)?;
-    value[user.to_string()]
+    let (head, body) = response.into_parts();
+    let bytes = http_body_util::BodyExt::collect(body).await?.to_bytes();
+    wire::framed(
+        head.status.as_u16(),
+        &head.headers,
+        &bytes,
+        200,
+        "application/json",
+        REQUEST_ID,
+        &[],
+    )?;
+    let value: Value = serde_json::from_slice(&bytes)?;
+    let online = value[user.to_string()]
         .as_bool()
-        .ok_or_else(|| "presence value missing".into())
+        .ok_or("presence value missing")?;
+    check::same("presence", &json!({user.to_string():online}), &value)?;
+    Ok(online)
 }
 async fn ws(address: SocketAddr, user: i64) -> Result<Socket, BoxError> {
     let mut request = format!("ws://{address}/jmap/ws").into_client_request()?;
@@ -38,19 +58,17 @@ async fn ws(address: SocketAddr, user: i64) -> Result<Socket, BoxError> {
         "cookie",
         format!("access_token={}", common::recovery_token(user)).parse()?,
     );
-    let (mut socket, _) = tokio_tungstenite::connect_async(request).await?;
-    socket
-        .send(Message::Text(r#"{"@type":"ready"}"#.into()))
-        .await?;
-    tokio::time::timeout(Duration::from_secs(15), socket.next())
-        .await?
-        .ok_or("WS ended before ready")??;
+
+    let (mut socket, response) = tokio_tungstenite::connect_async(request).await?;
+    push::upgrade(&response)?;
+    push::ready(&mut socket).await?;
     Ok(socket)
 }
 async fn sse(address: SocketAddr, user: i64, query: &str) -> Result<Response<Incoming>, BoxError> {
     Ok(common::send(
         address,
         Request::builder()
+            .header("x-request-id", REQUEST_ID)
             .uri(format!("http://{address}/jmap/eventsource?{query}"))
             .header(
                 "authorization",
@@ -75,18 +93,15 @@ async fn close(socket: &mut Socket) -> Result<(), BoxError> {
     .await??;
     Ok(())
 }
+
 pub async fn observe(
     case: &str,
     address: SocketAddr,
     a: &fixture::Account,
-    response: Response<Incoming>,
+    first: Frames,
     before: Option<bool>,
-) -> Result<(String, Value), BoxError> {
-    let mut first = Frames {
-        body: response.into_body(),
-        buffer: Vec::new(),
-    };
-    let body = first.next().await?;
+) -> Result<(), BoxError> {
+    let body = initial_state(a);
     if case == "resource-presence" {
         let mut states = vec![
             before.ok_or("missing before presence")?,
@@ -104,7 +119,13 @@ pub async fn observe(
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         states.push(false);
-        return Ok((body, json!({"presence":states})));
+
+        if states != [false, true, true, false] {
+            return Err(
+                "SSE and WebSocket presence did not follow the last active connection".into(),
+            );
+        }
+        return Ok(());
     }
     let (stop, receive) = tokio::sync::watch::channel(false);
     let mut clients = tokio::task::JoinSet::new();
@@ -124,9 +145,7 @@ pub async fn observe(
   });
     }
     let response = sse(address, a.user, "closeafter=no").await?;
-    if response.status() != 200 {
-        return Err("connection1000 was rejected".into());
-    }
+    stream_headers(&response, false)?;
     let mut last = Frames {
         body: response.into_body(),
         buffer: Vec::new(),
@@ -139,15 +158,27 @@ pub async fn observe(
         "cookie",
         format!("access_token={}", common::recovery_token(a.user)).parse()?,
     );
-    let ws_denied = match tokio_tungstenite::connect_async(request).await {
-        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
-            json!({"status":response.status().as_u16(),"body":String::from_utf8(response.body().clone().unwrap_or_default())?})
-        }
-        _ => return Err("WS connection1001 was admitted".into()),
+
+    request
+        .headers_mut()
+        .insert("x-request-id", REQUEST_ID.parse()?);
+    let Err(tokio_tungstenite::tungstenite::Error::Http(response)) =
+        tokio_tungstenite::connect_async(request).await
+    else {
+        return Err("expected rejection of WebSocket connection 1001".into());
     };
+    let over = Failure::Plain(503, "too many connections\n");
+    over.check(
+        response.status().as_u16(),
+        response.headers(),
+        response.body().as_deref().unwrap_or_default(),
+    )?;
     let denied = sse(address, a.user, "closeafter=state").await?;
-    let sse_status = denied.status().as_u16();
-    let denied_body = String::from_utf8(common::body_bytes(denied).await.to_vec())?;
+    let (head, body_bytes) = denied.into_parts();
+    let bytes = http_body_util::BodyExt::collect(body_bytes)
+        .await?
+        .to_bytes();
+    over.check(head.status.as_u16(), &head.headers, &bytes)?;
     controls
         .remove(0)
         .send(())
@@ -157,29 +188,30 @@ pub async fn observe(
         .await
         .ok_or("missing released client")???;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let recovered = loop {
+
+    loop {
         let response = sse(address, a.user, "closeafter=state").await?;
-        let status = response.status().as_u16();
-        let bytes = common::body_bytes(response).await;
-        if status == 200 {
-            if bytes.as_ref() != body.as_bytes() {
-                return Err("recovered state changed".into());
-            }
-            break status;
+        if response.status() == 200 {
+            stream_headers(&response, false)?;
+            expect_frame(
+                &body,
+                std::str::from_utf8(&common::body_bytes(response).await)?,
+            )?;
+            break;
         }
-        if status != 503 || tokio::time::Instant::now() >= deadline {
+        let (head, payload) = response.into_parts();
+        let bytes = http_body_util::BodyExt::collect(payload).await?.to_bytes();
+        over.check(head.status.as_u16(), &head.headers, &bytes)?;
+        if tokio::time::Instant::now() >= deadline {
             return Err("released push budget did not recover".into());
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
-    };
+    }
     let _ = stop.send(true);
     while let Some(client) = clients.join_next().await {
         client??;
     }
     drop(last);
     drop(first);
-    Ok((
-        body,
-        json!({"websocket":ws_denied,"sse":{"status":sse_status,"body":denied_body},"recovered":recovered}),
-    ))
+    Ok(())
 }

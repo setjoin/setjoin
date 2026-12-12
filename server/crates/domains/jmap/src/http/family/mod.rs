@@ -1,11 +1,7 @@
-//! Per-family native JMAP methods (#369-#377): frozen Go `registerMethods`
-//! rows (pinned by mailserver/internal/jmap/testdata/methods.golden) and their
-//! Rust handlers. Each family owns one stub file exporting `METHODS`; a listed,
-//! ready method is claimed for every well-formed single call, which also makes
-//! `ws_request::needs_go` false for it, and is then answered here in Go's
-//! `dispatchInvocation` order. Database and identity access exists only
-//! through [`seam`], which `seam::tests::family_files_use_only_the_seam` guards.
-// The scaffold ships every helper before the family PRs (#369-#377) use them.
+//! Registered JMAP methods and their family handlers (#369-#377).
+//! Each family exposes METHODS. HTTP and WebSocket share the registry,
+//! capability declarations, entitlement checks and dispatch order.
+//! All database and identity access goes through [`seam`].
 #![allow(dead_code, unused_imports, unused_macros)]
 
 use std::future::Future;
@@ -103,7 +99,7 @@ impl Gate {
         })
     }
 
-    /// methods.golden's gate column.
+    /// jmap_methods.tsv's gate column.
     pub(crate) fn word(self) -> &'static str {
         match self {
             Gate::Personal => "personal",
@@ -151,20 +147,20 @@ impl MethodError {
 pub(crate) type Handled = Result<Answer, MethodError>;
 pub(crate) type Reply<'a> = Pin<Box<dyn Future<Output = Handled> + Send + 'a>>;
 
-/// One frozen Go registry row with its Rust handler.
+/// One method declaration shared by the HTTP and WebSocket dispatchers.
 pub(crate) struct Method {
     pub name: &'static str,
     pub capability: &'static str,
-    /// Go's registry `app` (entitlement gate); "" for none.
+    /// Required application entitlement. Empty means no app gate.
     pub app: &'static str,
     pub gate: Gate,
-    /// Go calls `parseAccountID` (false: user-keyed worker handlers, task_lists.go:16-18).
+    /// Resolves a mailbox account. User-scoped task list handlers omit it.
     pub account: bool,
-    /// Writes, bumps state or notifies (adequacy: repeat + row goldens).
+    /// Writes, advances state or sends notifications.
     pub mutator: bool,
-    /// Takes sinceState/ifInState/lease/revision (adequacy: state-mismatch).
+    /// Accepts a state, lease or revision precondition.
     pub state: bool,
-    /// Byte-independent readiness; `false` leaves the method to Go on both transports.
+    /// Service readiness, independent of request data.
     pub ready: fn(Ready) -> bool,
     pub run: for<'a> fn(&'a Cx<'a>) -> Reply<'a>,
 }
@@ -207,8 +203,8 @@ pub(crate) fn find(name: &str) -> Option<&'static Method> {
 /// `Some` only for `{"using":[..],"methodCalls":[[name,args,id]]}` naming a
 /// registered, ready family method whose capability `using` declares, with
 /// args that are JSON (`null`, an object without result references, or any
-/// other value `serve` rejects) of at most 2 MB and depth 128. Go resolves
-/// `#key` references before dispatch (resultref.go:41-81), so those stay Go's.
+/// other value `serve` rejects) of at most 2 MB and depth 128. The shared
+/// batch executor resolves `#key` references before dispatch.
 pub(crate) fn classify(
     body: &[u8],
     services: Option<&crate::http::JmapServices>,
@@ -387,88 +383,6 @@ pub(super) async fn serve(cx: &Cx<'_>, client_id: &str, session: &str) -> String
     }
 }
 
-/// Every non-stub registry row must be covered by exactly the fragments'
-/// commands, with the same gate/app/account/mutator/state (adequacy input).
-fn check_fragments(registered: &[&Method], fragments: &[(String, Value)]) -> Result<(), String> {
-    use std::collections::{BTreeMap, BTreeSet};
-    let by_name: BTreeMap<&str, &Method> = registered.iter().map(|m| (m.name, *m)).collect();
-    let mut commands: BTreeSet<String> = BTreeSet::new();
-    let mut mutators: BTreeSet<String> = BTreeSet::new();
-    let mut suited: BTreeSet<String> = BTreeSet::new();
-    for (file, fragment) in fragments {
-        let inventory = fragment
-            .pointer("/inventory/0")
-            .ok_or_else(|| format!("{file}: missing inventory"))?;
-        for (field, into) in [
-            ("oracle_commands", &mut commands),
-            ("oracle_mutators", &mut mutators),
-        ] {
-            let names = inventory
-                .get(field)
-                .and_then(Value::as_array)
-                .ok_or_else(|| format!("{file}: missing {field}"))?;
-            for name in names {
-                let name = name
-                    .as_str()
-                    .ok_or_else(|| format!("{file}: {field} entry is not a string"))?;
-                if !into.insert(name.to_owned()) {
-                    return Err(format!("{file}: {name} declared twice in {field}"));
-                }
-            }
-        }
-        let suites = fragment
-            .get("routes")
-            .and_then(Value::as_array)
-            .ok_or_else(|| format!("{file}: missing routes"))?;
-        for suite in suites {
-            let command = suite
-                .get("command")
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("{file}: suite without command"))?;
-            let method = by_name
-                .get(command)
-                .ok_or_else(|| format!("{file}: {command} is not registered"))?;
-            suited.insert(command.to_owned());
-            let expected = [
-                ("gate", Value::from(method.gate.word())),
-                ("app", Value::from(method.app)),
-                ("account", Value::from(method.account)),
-                ("mutator", Value::from(method.mutator)),
-                ("state", Value::from(method.state)),
-            ];
-            for (field, value) in expected {
-                if suite.get(field) != Some(&value) {
-                    return Err(format!(
-                        "{file}: {command} {field} differs from the registry"
-                    ));
-                }
-            }
-        }
-    }
-    let names: BTreeSet<String> = registered.iter().map(|m| m.name.to_owned()).collect();
-    let writers: BTreeSet<String> = registered
-        .iter()
-        .filter(|m| m.mutator)
-        .map(|m| m.name.to_owned())
-        .collect();
-    if commands != names {
-        return Err(format!(
-            "fragment commands {commands:?} != registered {names:?}"
-        ));
-    }
-    if suited != names {
-        return Err(format!(
-            "fragment suites {suited:?} != registered {names:?}"
-        ));
-    }
-    if mutators != writers {
-        return Err(format!(
-            "fragment mutators {mutators:?} != registered mutators {writers:?}"
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
@@ -479,7 +393,8 @@ mod tests {
 
     use super::*;
 
-    const GOLDEN: &str = include_str!("../../../../../../bins/setjoind/data/jmap_methods.golden");
+    const METHOD_METADATA: &str =
+        include_str!("../../../../../../bins/setjoind/data/jmap_methods.tsv");
 
     fn run_answer<'a>(_: &'a Cx<'a>) -> Reply<'a> {
         Box::pin(async {
@@ -555,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_leaves_references_large_and_deep_args_to_go() {
+    fn single_call_shortcut_excludes_references_and_large_or_deep_arguments() {
         let reference = r##"{"#ids":{"resultOf":"a","name":"Test/get","path":"/ids"}}"##;
         assert!(classify_with(&body("urn:test", "Test/get", reference), None, test_find).is_none());
         let large = format!(r#"{{"x":"{}"}}"#, "a".repeat(MAX_ARGS));
@@ -565,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn gates_follow_go() {
+    fn delegated_grants_follow_the_method_gate() {
         let grants = |g: &[&str]| g.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert!(!Gate::Personal.allows(&grants(&["full_access"])));
         assert!(Gate::Read.allows(&grants(&["read"])));
@@ -708,22 +623,23 @@ mod tests {
 
     #[test]
     fn registry_owns_each_family_method_and_agrees_with_websocket_metadata() {
-        let golden: BTreeMap<&str, Vec<&str>> = GOLDEN
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| {
-                let fields: Vec<&str> = line.split('\t').collect();
-                assert_eq!(fields.len(), 4, "methods.golden row {line:?}");
-                (fields[0], fields)
-            })
-            .collect();
-        assert!(golden.contains_key("Reminder/get"));
+        let mut metadata = BTreeMap::new();
+        for line in METHOD_METADATA.lines() {
+            let fields: Vec<_> = line.split('\t').collect();
+            assert_eq!(fields.len(), 4, "jmap_methods.tsv row {line:?}");
+            let name = fields[0];
+            assert!(
+                metadata.insert(name, fields).is_none(),
+                "{name} listed twice"
+            );
+        }
+        assert!(metadata.contains_key("Reminder/get"));
         let mut seen = BTreeSet::new();
         for method in registered() {
             assert!(seen.insert(method.name), "{} registered twice", method.name);
-            let row = golden
+            let row = metadata
                 .get(method.name)
-                .unwrap_or_else(|| panic!("{} is not in methods.golden", method.name));
+                .unwrap_or_else(|| panic!("{} is not in jmap_methods.tsv", method.name));
             assert_eq!(
                 (method.capability, method.app, method.gate.word()),
                 (row[1], row[2], row[3]),
@@ -745,92 +661,23 @@ mod tests {
         }
     }
 
+    /// Keep the three flags independent of the dispatcher and of the shared
+    /// capability table. Sorting the rows retains duplicate registrations.
     #[test]
-    fn fragments_cover_registry() {
-        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../tests/conformance/route-catalog.d");
-        let mut fragments: Vec<(String, Value)> = Vec::new();
-        // A missing directory is an empty set (A2 creates it).
-        if let Ok(entries) = std::fs::read_dir(&directory) {
-            for entry in entries {
-                let path = entry.expect("fragment entry").path();
-                let name = path
-                    .file_name()
-                    .expect("fragment name")
-                    .to_string_lossy()
-                    .into_owned();
-                if name.starts_with("jmap-") && name.ends_with(".json") {
-                    let text = std::fs::read_to_string(&path).expect("fragment text");
-                    fragments.push((name, serde_json::from_str(&text).expect("fragment JSON")));
-                }
-            }
-        }
-        fragments.sort_by(|a, b| a.0.cmp(&b.0));
-        let registered: Vec<&Method> = registered().collect();
-        check_fragments(&registered, &fragments).unwrap();
-    }
-
-    fn fragment(commands: &[&str], mutators: &[&str], suite: Value) -> (String, Value) {
-        (
-            "jmap-1.json".into(),
-            json!({"version": 1,
-                "inventory": [{"listener": "gateway", "method": "POST", "path": "/jmap", "family": "F18",
-                    "oracle_commands": commands, "oracle_mutators": mutators}],
-                "routes": [suite]}),
-        )
-    }
-
-    #[test]
-    fn a_declared_command_without_a_suite_is_rejected() {
-        let set = &TESTS[2];
-        let good = json!({"command": "Test/set", "gate": "read", "app": "tests",
-            "account": true, "mutator": true, "state": true});
-        let (name, mut fragment) = fragment(&["Test/set"], &["Test/set"], good);
-        fragment["routes"] = json!([]);
-        let error = check_fragments(&[set], &[(name, fragment)]).unwrap_err();
-        assert!(error.contains("fragment suites"), "{error}");
-    }
-
-    #[test]
-    fn fragment_check_rejects_drift() {
-        let set = &TESTS[2];
-        let good = json!({"command": "Test/set", "gate": "read", "app": "tests",
-            "account": true, "mutator": true, "state": true});
-        assert!(check_fragments(&[], &[]).is_ok());
-        assert!(check_fragments(
-            &[set],
-            &[fragment(&["Test/set"], &["Test/set"], good.clone())]
-        )
-        .is_ok());
-        assert!(check_fragments(&[set], &[]).is_err(), "unlisted method");
-        assert!(
-            check_fragments(&[set], &[fragment(&["Test/set"], &[], good.clone())]).is_err(),
-            "mutator missing"
-        );
-        let mut wrong_gate = good.clone();
-        wrong_gate["gate"] = json!("personal");
-        assert!(check_fragments(
-            &[set],
-            &[fragment(&["Test/set"], &["Test/set"], wrong_gate)]
-        )
-        .is_err());
-        let mut wrong_account = good.clone();
-        wrong_account["account"] = json!(false);
-        assert!(check_fragments(
-            &[set],
-            &[fragment(&["Test/set"], &["Test/set"], wrong_account)]
-        )
-        .is_err());
-        assert!(
-            check_fragments(
-                &[set],
-                &[
-                    fragment(&["Test/set"], &["Test/set"], good.clone()),
-                    fragment(&["Test/set"], &["Test/set"], good)
-                ]
-            )
-            .is_err(),
-            "declared twice"
+    fn family_methods_preserve_account_mutation_and_state_contracts() {
+        let expected = include_str!("../../../tests/family_methods.tsv");
+        let mut rows: Vec<_> = registered()
+            .map(|method| {
+                format!(
+                    "{}\t{}\t{}\t{}",
+                    method.name, method.account, method.mutator, method.state
+                )
+            })
+            .collect();
+        rows.sort_unstable();
+        assert_eq!(
+            format!("method\taccount\tmutator\tstate\n{}\n", rows.join("\n")),
+            expected
         );
     }
 }

@@ -1,46 +1,44 @@
-//! #356a: HS256/SM2 credentials on the push seams (GET /jmap/ws,
-//! GET /jmap/eventsource, GET /api/chat/presence) are verified natively.
-//! Frozen Go is recorded once per CRYPTO_ALGORITHM_PROFILE; native replay has
-//! no Go upstream and must report zero Go proxies. Native-only tests prove
-//! revocation and live eviction for legacy tokens and a missing-key mutant.
+//! Live push profiles across WebSocket, EventSource and presence.
+//! Reuse the established public sign-in fixtures for each profile.
 use crate::common;
+use crate::{
+    jmap_checks::{
+        self as wire,
+        push::{self, Failure, Socket, REQUEST_ID},
+    },
+    jmap_effects::Scope,
+    jmap_mail as mail,
+};
 use common::BoxError;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::FutureExt;
+use futures_util::StreamExt;
 use http_body_util::BodyExt;
-use hyper::{Request, Response};
+use hyper::Request;
 use serde_json::{json, Value};
+use setjoin_conformance::check;
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_http_adapters::jmap::{
     jwks::Jwks, presence::PresenceRoute, push::WebSocketRoute, sse::EventSourceRoute, JmapCommands,
 };
 use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
+use std::panic::AssertUnwindSafe;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
-use tokio_tungstenite::{
-    tungstenite::{client::IntoClientRequest, Message},
-    MaybeTlsStream, WebSocketStream,
-};
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error as WsError, Message};
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The frozen-Go oracle's JWT_SECRET (`common/go_oracle.rs`).
+// These fixture inputs include the two retired profile cases.
 const SECRET: &str = "blobs1-test-jwt-secret-for-recording";
 const OTHER_SECRET: &str = "push-profiles-unrelated-secret-of-32-bytes";
-/// `main.rs`'s configured HMAC kids: Go's kidHMAC and kidDriveNative.
 const KIDS: [&str; 2] = ["authserver-hmac-1", "mailserver-drive-native-1"];
 const PROFILES: [&str; 3] = ["standard", "hybrid", "smx"];
-
-type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 #[derive(Clone, Copy)]
 enum Via {
     Ws,
     Sse,
     Presence,
-}
-
-fn recording() -> bool {
-    std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some()
 }
 
 fn now() -> i64 {
@@ -273,7 +271,7 @@ fn native_keys(profile: &str, pem: &str) -> Result<Jwks, BoxError> {
 async fn native_routes(db: &Db, keys: Jwks) -> Result<RouteTable, BoxError> {
     let denylist = common::loaded_denylist(db).await?;
     let commands = Arc::new({
-        let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
+        let __tx_app = common::patient_exec(db.app.as_deref().ok_or("DB_APP_DSN required")?, 4)?;
         JmapCommands {
             tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
             services: None,
@@ -297,7 +295,7 @@ impl Drop for Served {
     }
 }
 
-async fn serve(upstream: Option<SocketAddr>, routes: RouteTable) -> Result<Served, BoxError> {
+async fn serve(routes: RouteTable) -> Result<Served, BoxError> {
     let gateway = Gateway::new(
         Config {
             trusted_proxies: TrustedProxies::parse("")?,
@@ -306,78 +304,106 @@ async fn serve(upstream: Option<SocketAddr>, routes: RouteTable) -> Result<Serve
         },
         routes,
     )?;
-    let gateway = crate::common::with_auth_probe(gateway, upstream);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = tokio::spawn(gateway.serve(listener));
     Ok(Served(server.abort_handle(), address))
 }
 
-fn kept_headers<'a>(pairs: impl Iterator<Item = (&'a str, &'a [u8])>) -> Value {
-    let mut out = serde_json::Map::new();
-    for (name, value) in pairs {
-        if matches!(
-            name,
-            "date" | "content-length" | "x-request-id" | "connection" | "transfer-encoding"
-        ) {
-            continue;
-        }
-        out.insert(name.to_owned(), json!(String::from_utf8_lossy(value)));
-    }
-    Value::Object(out)
+#[derive(Clone, Copy, PartialEq)]
+enum Expected {
+    Active,
+    Refused,
+    Revoked,
+}
+use Expected::{Active, Refused, Revoked};
+
+struct Transport<'a> {
+    db: &'a Db,
+    owner: &'a tokio_postgres::Client,
+    account: &'a fixture::Account,
+    address: SocketAddr,
 }
 
-async fn ready_reply(socket: &mut Socket) -> Result<String, BoxError> {
-    socket
-        .send(Message::Text(r#"{"@type":"ready"}"#.into()))
-        .await?;
-    loop {
-        match tokio::time::timeout(Duration::from_secs(10), socket.next())
-            .await?
-            .ok_or("socket ended")??
-        {
-            Message::Text(text) => return Ok(text.to_string()),
-            Message::Ping(_) | Message::Pong(_) => socket.flush().await?,
-            other => return Err(format!("unexpected frame {other:?}").into()),
+impl Transport<'_> {
+    fn scope(&self) -> Scope {
+        let mut scope = mail::push_scope(&[self.account]);
+        scope.include("session_revocations", "user_id=ANY($2)");
+        scope
+    }
+
+    async fn check(&self, via: Via, token: &str, expected: Expected) -> Result<(), BoxError> {
+        let scope = self.scope();
+        let watch = scope
+            .watch(
+                self.db,
+                self.owner,
+                &[format!("tag:{}", self.account.mailbox)],
+            )
+            .await?;
+        match via {
+            Via::Ws => websocket(self.address, token, expected).await?,
+            Via::Sse => eventsource(self.address, token, self.account, expected).await?,
+            Via::Presence => presence(self.address, token, expected).await?,
         }
+        watch.finish(&scope, self.owner).await?.verify()
+    }
+
+    async fn all(&self, token: &str, expected: Expected) -> Result<(), BoxError> {
+        for via in [Via::Ws, Via::Sse, Via::Presence] {
+            self.check(via, token, expected).await?;
+        }
+        Ok(())
     }
 }
 
-async fn websocket(address: SocketAddr, token: &str) -> Result<Value, BoxError> {
+async fn websocket(address: SocketAddr, token: &str, expected: Expected) -> Result<(), BoxError> {
     let mut request = format!("ws://{address}/jmap/ws").into_client_request()?;
     request
         .headers_mut()
         .insert("cookie", format!("access_token={token}").parse()?);
+    if expected != Active {
+        request
+            .headers_mut()
+            .insert("x-request-id", REQUEST_ID.parse()?);
+    }
     let connected = tokio::time::timeout(
         Duration::from_secs(30),
         tokio_tungstenite::connect_async(request),
     )
     .await?;
-    match connected {
-        Ok((mut socket, response)) => {
-            let status = response.status().as_u16();
-            let frame = ready_reply(&mut socket).await?;
-            let _ = socket.close(None).await;
-            Ok(json!({"status":status,"frame":frame}))
+
+    match (expected, connected) {
+        (Active, Ok((mut socket, response))) => {
+            push::upgrade(&response)?;
+            push::ready(&mut socket).await?;
+            socket.close(None).await?;
+            Ok(())
         }
-        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
-            let body = String::from_utf8(response.body().clone().unwrap_or_default())?;
-            let headers = kept_headers(
-                response
-                    .headers()
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_bytes())),
-            );
-            Ok(json!({"status":response.status().as_u16(),"headers":headers,"body":body}))
+        (Refused | Revoked, Err(WsError::Http(response))) => Failure::Plain(401, "invalid token\n")
+            .check(
+                response.status().as_u16(),
+                response.headers(),
+                response.body().as_deref().unwrap_or_default(),
+            ),
+        (_, Err(WsError::Http(response))) => {
+            Err(format!("unexpected WebSocket refusal {}", response.status()).into())
         }
-        Err(error) => Err(error.into()),
+        (_, Err(error)) => Err(error.into()),
+        (Refused | Revoked, Ok(_)) => Err("unexpected WebSocket acceptance".into()),
     }
 }
 
-async fn eventsource(address: SocketAddr, token: &str, mailbox: i64) -> Result<Value, BoxError> {
+async fn eventsource(
+    address: SocketAddr,
+    token: &str,
+    account: &fixture::Account,
+    expected: Expected,
+) -> Result<(), BoxError> {
     let response = common::send(
         address,
         Request::builder()
+            .header("x-request-id", REQUEST_ID)
             .uri(format!(
                 "http://{address}/jmap/eventsource?closeafter=state"
             ))
@@ -385,157 +411,75 @@ async fn eventsource(address: SocketAddr, token: &str, mailbox: i64) -> Result<V
             .body(common::full(""))?,
     )
     .await;
-    let status = response.status().as_u16();
-    let headers = kept_headers(
-        response
-            .headers()
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_bytes())),
-    );
-    let bytes = tokio::time::timeout(Duration::from_secs(15), response.into_body().collect())
+
+    if expected == Active {
+        push::stream_headers(&response, false)?;
+    }
+    let (head, body) = response.into_parts();
+    let bytes = tokio::time::timeout(Duration::from_secs(15), body.collect())
         .await??
         .to_bytes();
-    let body =
-        String::from_utf8(bytes.to_vec())?.replace(&format!("\"{mailbox}\""), "\"<mailbox>\"");
-    Ok(json!({"status":status,"headers":headers,"body":body}))
+    match expected {
+        Active => push::expect_frame(&push::initial_state(account), std::str::from_utf8(&bytes)?),
+        Refused | Revoked => Failure::Plain(401, "invalid token\n").check(
+            head.status.as_u16(),
+            &head.headers,
+            &bytes,
+        ),
+    }
 }
 
-async fn presence(address: SocketAddr, token: &str) -> Result<Value, BoxError> {
+async fn presence(address: SocketAddr, token: &str, expected: Expected) -> Result<(), BoxError> {
     let response = common::send(
         address,
         Request::builder()
+            .header("x-request-id", REQUEST_ID)
             .uri(format!("http://{address}/api/chat/presence?userIds=0"))
             .header("authorization", format!("Bearer {token}"))
             .body(common::full(""))?,
     )
     .await;
-    let status = response.status().as_u16();
-    let headers = kept_headers(
-        response
-            .headers()
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_bytes())),
-    );
-    let bytes = tokio::time::timeout(Duration::from_secs(15), response.into_body().collect())
+
+    let (head, body) = response.into_parts();
+    let bytes = tokio::time::timeout(Duration::from_secs(15), body.collect())
         .await??
         .to_bytes();
-    Ok(json!({"status":status,"headers":headers,"body":String::from_utf8(bytes.to_vec())?}))
-}
-
-async fn assert_zero_proxy(address: SocketAddr) -> Result<(), BoxError> {
-    let response = common::send(
-        address,
-        Request::builder()
-            .uri(format!("http://{address}/_gateway/metrics"))
-            .body(common::full(""))?,
-    )
-    .await;
-    let metrics = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-    if !setjoin_conformance::active_metrics(&metrics) {
-        return Err(format!("invalid host metrics {metrics}").into());
-    }
-    Ok(())
-}
-
-fn corpus(profile: &str) -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-        "../../tests/conformance/jmap/push-profiles/{profile}.json"
-    ))
-}
-
-fn check(
-    profile: &str,
-    recording: bool,
-    cases: serde_json::Map<String, Value>,
-) -> Result<(), BoxError> {
-    let path = corpus(profile);
-    if recording {
-        if path.exists() {
-            return Err(format!("immutable corpus already exists: {}", path.display()).into());
-        }
-        setjoin_conformance::golden::record(
-            &path,
-            &json!({"format":1,"routes":["GET /jmap/ws","GET /jmap/eventsource","GET /api/chat/presence"],
-                "profile":profile,"go_source":std::env::var("GOFREE_GO_SOURCE")?,
-                "normalization":["fixture mailbox id"],"cases":cases}),
-        )?;
-        return Ok(());
-    }
-    let mut expected: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-    let mut observed = Value::Object(cases);
-    if profile != "claims" {
-        // #758: HS256 user JWTs (including authserver-hmac-1 and drive-native on non-Drive push
-        // seams) are retired and must now return 401 instead of frozen Go's 101/200.
-        for (ws_case, expected_ref) in [
-            ("ws-hs256", "ws-hs256-wrong-secret"),
-            ("ws-hs256-drive-native-kid", "ws-hs256-wrong-secret"),
-        ] {
-            assert_eq!(expected["cases"][ws_case]["status"], 101);
-            expected["cases"][ws_case] = expected["cases"][expected_ref].clone();
-        }
-        for sse_case in [
-            "sse-hs256",
-            "sse-hs256-duplicate-alg-last-hs256",
-            "sse-hs256-guest-claim-without-row",
-        ] {
-            if expected["cases"][sse_case]["status"] == 200 {
-                expected["cases"][sse_case] = expected["cases"]["sse-hs256-wrong-aud"].clone();
-            } else if sse_case == "sse-hs256-guest-claim-without-row" {
-                assert_eq!(expected["cases"][sse_case]["status"], 401);
-                expected["cases"][sse_case] = expected["cases"]["sse-hs256-wrong-aud"].clone();
-            }
-        }
-        assert_eq!(expected["cases"]["presence-hs256"]["status"], 200);
-        assert_eq!(
-            observed["cases"]
-                .get("presence-hs256")
-                .or_else(|| observed.get("presence-hs256"))
-                .and_then(|v| v["status"].as_u64()),
-            Some(401)
-        );
-        expected["cases"]
-            .as_object_mut()
-            .unwrap()
-            .remove("presence-hs256");
-        observed.as_object_mut().unwrap().remove("presence-hs256");
-    }
-    setjoin_conformance::golden::compare(&expected["cases"], &observed)?;
-    println!("GOLDEN-REPLAY: push legacy profiles :: {profile}");
-    Ok(())
-}
-
-struct SecretFile(std::path::PathBuf);
-impl SecretFile {
-    fn sm2() -> Result<Self, BoxError> {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let path = std::env::temp_dir().join(format!(
-            "gofree-pushprof-sm2-{}-{}.pem",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
-        ));
-        if let Ok(ledger) = std::env::var("GOFREE_RESOURCE_LEDGER") {
-            writeln!(
-                std::fs::OpenOptions::new().append(true).open(ledger)?,
-                "Plan owned fixture SM2 PEM {} (delete on drop)",
-                path.display()
+    let want = match expected {
+        Active => {
+            wire::framed(
+                head.status.as_u16(),
+                &head.headers,
+                &bytes,
+                200,
+                "application/json",
+                REQUEST_ID,
+                &[],
             )?;
+            json!({"0":false})
         }
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&path)?;
-        file.write_all(identity_keys()["sm2_pem"].as_str().unwrap().as_bytes())?;
-        Ok(Self(path))
-    }
-}
-impl Drop for SecretFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
+        Revoked => {
+            // Presence rejects a previously valid session without issuing another challenge.
+            Failure::Unauthorized.check(head.status.as_u16(), &head.headers, &bytes)?;
+            return Ok(());
+        }
+        Refused => {
+            wire::framed(
+                head.status.as_u16(),
+                &head.headers,
+                &bytes,
+                401,
+                "application/problem+json",
+                REQUEST_ID,
+                &[(
+                    "www-authenticate",
+                    r#"Negotiate, Bearer realm="mailserver""#,
+                )],
+            )?;
+            check::problem(401, "", "Unauthorized")
+        }
+    };
+    check::same("presence", &want, &serde_json::from_slice(&bytes)?)?;
+    Ok(())
 }
 
 async fn chat_on(owner: &tokio_postgres::Client) -> Result<bool, BoxError> {
@@ -556,63 +500,50 @@ async fn chat_on(owner: &tokio_postgres::Client) -> Result<bool, BoxError> {
 }
 
 #[tokio::test]
-async fn legacy_profiles_match_frozen_go() -> Result<(), BoxError> {
+
+async fn push_profiles_cover_all_three_transports() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("push-profiles") else {
-        return Ok(());
-    };
+    let db = Db::for_case("push-profiles").ok_or("push profiles require a database")?;
     let owner = db.connect().await?;
     let account = fixture::account(&owner, "pushprof").await?;
     let saved_chat = chat_on(&owner).await?;
-    let result = async {
-        let key = SecretFile::sm2()?;
-        let pem = std::fs::read_to_string(&key.0)?;
+
+    let result = AssertUnwindSafe(async {
+        let pem = identity_keys()["sm2_pem"]
+            .as_str()
+            .ok_or("missing SM2 fixture")?
+            .to_owned();
         for profile in PROFILES {
-            let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
-            let go_env = vec![
-                ("CRYPTO_ALGORITHM_PROFILE", profile.to_owned()),
-                ("SM2_PRIVATE_KEY_FILE", "/run/pushprof-sm2.pem".to_owned()),
-                (
-                    "--volume",
-                    format!("{}:/run/pushprof-sm2.pem:ro", key.0.display()),
-                ),
-            ];
-            let oracle =
-                common::go_oracle::start_named_with_env(&db, s3, "gofree-pushprof", &go_env)
-                    .await?;
-            let recording = oracle.is_some();
-            let routes = if recording {
-                RouteTable::default()
-            } else {
-                native_routes(&db, native_keys(profile, &pem)?).await?
+            let served = serve(native_routes(&db, native_keys(profile, &pem)?).await?).await?;
+            let transport = Transport {
+                db: &db,
+                owner: &owner,
+                account: &account,
+                address: served.1,
             };
-            let served = serve(oracle.as_ref().map(|o| o.address), routes).await?;
-            let address = served.1;
-            let mut observed = serde_json::Map::new();
             for (name, via, token) in cases(account.user, &pem)? {
-                let value = match via {
-                    Via::Ws => websocket(address, &token).await?,
-                    Via::Sse => eventsource(address, &token, account.mailbox).await?,
-                    Via::Presence => presence(address, &token).await?,
+                // The standard profile omits SM2. All retired HS256 fixtures are refused.
+                let expected = match name {
+                    "ws-sm2" | "sse-sm2" | "presence-sm2"
+                        if matches!(profile, "smx" | "hybrid") =>
+                    {
+                        Active
+                    }
+                    _ => Refused,
                 };
-                observed.insert(name.to_owned(), value);
+                transport
+                    .check(via, &token, expected)
+                    .await
+                    .map_err(|error| format!("{profile}/{name}: {error}"))?;
             }
-            if !recording {
-                let es_tok = common::sign_test_es256(&claims(account.user, json!({})));
-                assert_eq!(websocket(address, &es_tok).await?["status"], 101);
-                assert_eq!(
-                    eventsource(address, &es_tok, account.mailbox).await?["status"],
-                    200
-                );
-                assert_eq!(presence(address, &es_tok).await?["status"], 200);
-                assert_zero_proxy(address).await?;
-            }
-            drop(served);
-            drop(oracle);
-            check(profile, recording, observed)?;
+            let es_tok = common::sign_test_es256(&claims(account.user, json!({})));
+
+            transport.all(&es_tok, Active).await?;
+            push::active(served.1).await?;
         }
         Ok::<_, BoxError>(())
-    }
+    })
+    .catch_unwind()
     .await;
     owner
         .execute(
@@ -621,12 +552,14 @@ async fn legacy_profiles_match_frozen_go() -> Result<(), BoxError> {
         )
         .await?;
     fixture::remove(&owner, &account).await?;
-    result
+    match result {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
-/// #356a codex round 1: claim decoding that Go's `jwtutil.Claims` struct and
-/// jwt/v5 NumericDate decide. Fractional NumericDates are accepted (floored to
-/// whole seconds); a mistyped nested claim fails the whole token decode.
+/// Numeric dates permit a fractional component. The fixture also covers a
+/// string-encoded date and a malformed nested field in each public profile.
 fn claim_cases(user: i64) -> Vec<(&'static str, Via, String)> {
     let now = now();
     let with = |extra: Value| common::sign_test_es256(&claims(user, extra));
@@ -700,46 +633,45 @@ fn claim_cases(user: i64) -> Vec<(&'static str, Via, String)> {
 }
 
 #[tokio::test]
-async fn legacy_claim_decoding_matches_frozen_go() -> Result<(), BoxError> {
+
+async fn push_claim_fixtures_cover_all_three_transports() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("push-profiles-claims") else {
-        return Ok(());
-    };
+    let db = Db::for_case("push-profiles-claims").ok_or("push profiles require a database")?;
     let owner = db.connect().await?;
     let account = fixture::account(&owner, "pushclaims").await?;
     let saved_chat = chat_on(&owner).await?;
-    let result = async {
-        let key = SecretFile::sm2()?;
-        let pem = std::fs::read_to_string(&key.0)?;
-        let profile = "standard";
-        let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
-        let go_env = vec![("CRYPTO_ALGORITHM_PROFILE", profile.to_owned())];
-        let oracle =
-            common::go_oracle::start_named_with_env(&db, s3, "gofree-pushclaims", &go_env).await?;
-        let recording = oracle.is_some();
-        let routes = if recording {
-            RouteTable::default()
-        } else {
-            native_routes(&db, native_keys(profile, &pem)?).await?
+
+    let result = AssertUnwindSafe(async {
+        let pem = identity_keys()["sm2_pem"]
+            .as_str()
+            .ok_or("missing SM2 fixture")?
+            .to_owned();
+        let served = serve(native_routes(&db, native_keys("standard", &pem)?).await?).await?;
+        let transport = Transport {
+            db: &db,
+            owner: &owner,
+            account: &account,
+            address: served.1,
         };
-        let served = serve(oracle.as_ref().map(|o| o.address), routes).await?;
-        let address = served.1;
-        let mut observed = serde_json::Map::new();
         for (name, via, token) in claim_cases(account.user) {
-            let value = match via {
-                Via::Ws => websocket(address, &token).await?,
-                Via::Sse => eventsource(address, &token, account.mailbox).await?,
-                Via::Presence => presence(address, &token).await?,
+            let expected = match name {
+                "ws-fractional-exp"
+                | "sse-fractional-exp"
+                | "presence-fractional-exp"
+                | "sse-fractional-iat"
+                | "sse-fractional-nbf-past"
+                | "sse-exp-as-string"
+                | "sse-mam-valid" => Active,
+                _ => Refused,
             };
-            observed.insert(name.to_owned(), value);
+            transport
+                .check(via, &token, expected)
+                .await
+                .map_err(|error| format!("{name}: {error}"))?;
         }
-        if !recording {
-            assert_zero_proxy(address).await?;
-        }
-        drop(served);
-        drop(oracle);
-        check("claims", recording, observed)
-    }
+        push::active(served.1).await
+    })
+    .catch_unwind()
     .await;
     owner
         .execute(
@@ -748,48 +680,53 @@ async fn legacy_claim_decoding_matches_frozen_go() -> Result<(), BoxError> {
         )
         .await?;
     fixture::remove(&owner, &account).await?;
-    result
+    match result {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
-
 async fn open_websocket(address: SocketAddr, token: &str) -> Result<Socket, BoxError> {
     let mut request = format!("ws://{address}/jmap/ws").into_client_request()?;
     request
         .headers_mut()
         .insert("cookie", format!("access_token={token}").parse()?);
-    let (mut socket, _) = tokio_tungstenite::connect_async(request).await?;
-    ready_reply(&mut socket).await?;
+
+    let (mut socket, response) = tokio_tungstenite::connect_async(request).await?;
+    push::upgrade(&response)?;
+    push::ready(&mut socket).await?;
     Ok(socket)
 }
 
 async fn websocket_revoked(socket: &mut Socket) -> Result<(), BoxError> {
-    loop {
-        match tokio::time::timeout(Duration::from_secs(10), socket.next()).await? {
-            Some(Ok(Message::Text(text))) if text.contains("SessionRevoked") => break,
-            Some(Ok(Message::Text(_) | Message::Ping(_) | Message::Pong(_))) => continue,
-            other => return Err(format!("socket ended without SessionRevoked: {other:?}").into()),
-        }
-    }
+    push::frame(socket, &json!({"@type":"SessionRevoked"})).await?;
     match tokio::time::timeout(Duration::from_secs(5), socket.next()).await? {
-        None | Some(Err(_)) | Some(Ok(Message::Close(_))) => Ok(()),
-        other => Err(format!("revoked socket stayed open: {other:?}").into()),
+        None
+        | Some(Ok(Message::Close(_)))
+        | Some(Err(
+            WsError::ConnectionClosed
+            | WsError::Protocol(
+                tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+            ),
+        )) => Ok(()),
+        _ => Err("revoked WebSocket did not close after its notice".into()),
     }
 }
 
 async fn open_eventsource(
     address: SocketAddr,
     token: &str,
+    account: &fixture::Account,
 ) -> Result<hyper::body::Incoming, BoxError> {
     let response = common::send(
         address,
         Request::builder()
+            .header("x-request-id", REQUEST_ID)
             .uri(format!("http://{address}/jmap/eventsource?closeafter=no"))
             .header("authorization", format!("Bearer {token}"))
             .body(common::full(""))?,
     )
     .await;
-    if response.status() != 200 {
-        return Err(format!("SSE open failed: {}", response.status()).into());
-    }
+    push::stream_headers(&response, false)?;
     let mut body = response.into_body();
     let mut buffer = Vec::new();
     while !buffer.windows(2).any(|b| b == b"\n\n") {
@@ -800,95 +737,76 @@ async fn open_eventsource(
             buffer.extend_from_slice(&data);
         }
     }
+
+    push::expect_frame(&push::initial_state(account), std::str::from_utf8(&buffer)?)?;
     Ok(body)
 }
 
 async fn eventsource_ends(body: &mut hyper::body::Incoming) -> Result<(), BoxError> {
     tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match body.frame().await {
-                None | Some(Err(_)) => return,
-                Some(Ok(_)) => continue,
+        while let Some(frame) = body.frame().await {
+            if frame?
+                .into_data()
+                .map_err(|_| "unexpected SSE trailer")?
+                .as_ref()
+                != b": keepalive\n\n"
+            {
+                return Err("unexpected event after revocation".into());
             }
         }
+        Ok::<(), BoxError>(())
     })
-    .await
-    .map_err(|_| "revoked SSE stream stayed open".into())
+    .await?
 }
-
-/// F2: revocation and live eviction for natively verified HS256 and SM2
-/// (hybrid profile). Native only: the path is the ES256 one, now reached by
-/// legacy tokens.
+/// Check refusal and live eviction on the same public push routes.
 #[tokio::test]
 async fn legacy_tokens_honour_revocation_and_eviction() -> Result<(), BoxError> {
-    if recording() {
-        return Ok(());
-    }
     let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("push-profiles-revocation") else {
-        return Ok(());
-    };
+    let db = Db::for_case("push-profiles-revocation").ok_or("push profiles require a database")?;
     let owner = db.connect().await?;
     let account = fixture::account(&owner, "pushprofrev").await?;
     let saved_chat = chat_on(&owner).await?;
     let user = account.user;
-    let result = async {
+    let result = AssertUnwindSafe(async {
         let pem = identity_keys()["sm2_pem"].as_str().unwrap().to_owned();
-        let served = serve(None, native_routes(&db, native_keys("hybrid", &pem)?).await?).await?;
+        let served = serve(native_routes(&db, native_keys("hybrid", &pem)?).await?).await?;
         let address = served.1;
         let base = claims(user, json!({}));
-        let tokens = [
-            ("es256", common::sign_test_es256(&base)),
-            ("sm2", setjoin_authz::profile_jwt::sign_sm2(&pem, &base.to_string())?),
-        ];
+        let tokens = [("es256", common::sign_test_es256(&base)), ("sm2", setjoin_authz::profile_jwt::sign_sm2(&pem, &base.to_string())?)];
         let rejected_hs = hs256(SECRET.as_bytes(), KIDS[0], &base);
-        assert_eq!(websocket(address, &rejected_hs).await?["status"], 401);
-        assert_eq!(eventsource(address, &rejected_hs, account.mailbox).await?["status"], 401);
-        assert_eq!(presence(address, &rejected_hs).await?["status"], 401);
+
+        let transport = Transport {
+            db: &db,
+            owner: &owner,
+            account: &account,
+            address,
+        };
+        transport.all(&rejected_hs, Refused).await?;
         for (alg, token) in &tokens {
-            if websocket(address, token).await?["status"] != 101 {
-                return Err(format!("{alg}: control handshake was not accepted").into());
-            }
+            transport.check(Via::Ws, token, Active).await.map_err(|error| format!("{alg}: {error}"))?;
             for scope in ["jti", "family", "all"] {
                 let jti = (scope == "jti").then_some("push-profiles");
                 let family = (scope == "family").then_some("push-profiles");
-                owner.execute("INSERT INTO session_revocations(user_id,scope,reason,jti,family_id,not_before,expires_at) VALUES($1,$2,'pushprof',$3,$4,now(),now()+interval '10 minutes')",&[&user,&scope,&jti,&family]).await?;
-                let ws = websocket(address, token).await?;
-                let sse = eventsource(address, token, account.mailbox).await?;
-                let presence = presence(address, token).await?;
-                owner
-                    .execute("DELETE FROM session_revocations WHERE user_id=$1", &[&user])
-                    .await?;
-                if ws["status"] != 401
-                    || ws["body"] != "invalid token\n"
-                    || sse["status"] != 401
-                    || sse["body"] != "invalid token\n"
-                    || presence["status"] != 401
-                {
-                    return Err(format!(
-                        "{alg} scope={scope}: revocation not honoured: {ws} {sse} {presence}"
-                    )
-                    .into());
-                }
+                owner.execute("INSERT INTO session_revocations(user_id,scope,reason,jti,family_id,not_before,expires_at) VALUES($1,$2,'pushprof',$3,$4,now(),now()+interval '10 minutes')", &[&user, &scope, &jti, &family]).await?;
+                transport.all(token, Revoked).await.map_err(|error| format!("{alg}/{scope}: {error}"))?;
+                owner.execute("DELETE FROM session_revocations WHERE user_id=$1", &[&user]).await?;
             }
-            // An open WS and SSE stream are evicted when the revocation lands.
+            let scope = mail::push_scope(&[&account]);
+            let watch = scope.watch(&db, &owner, &[format!("tag:{}", account.mailbox)]).await?;
             let mut socket = open_websocket(address, token).await?;
-            let mut stream = open_eventsource(address, token).await?;
-            owner.execute("INSERT INTO session_revocations(user_id,scope,reason,jti,not_before,expires_at) VALUES($1,'jti','pushprof','push-profiles',now(),now()+interval '10 minutes')",&[&user]).await?;
+            let mut stream = open_eventsource(address, token, &account).await?;
+            owner.execute("INSERT INTO session_revocations(user_id,scope,reason,jti,not_before,expires_at) VALUES($1,'jti','pushprof','push-profiles',now(),now()+interval '10 minutes')", &[&user]).await?;
             let payload = json!({"user_id":user,"scope":"jti","jti":"push-profiles"}).to_string();
-            owner
-                .query("SELECT pg_notify('session_revoke',$1)", &[&payload])
-                .await?;
+            owner.query("SELECT pg_notify('session_revoke',$1)", &[&payload]).await?;
             websocket_revoked(&mut socket).await?;
             eventsource_ends(&mut stream).await?;
-            owner
-                .execute("DELETE FROM session_revocations WHERE user_id=$1", &[&user])
-                .await?;
+            owner.execute("DELETE FROM session_revocations WHERE user_id=$1", &[&user]).await?;
+
+            watch.finish(&scope, &owner).await?.verify()?;
         }
-        assert_zero_proxy(address).await?;
-        drop(served);
-        Ok::<_, BoxError>(())
-    }
+        push::active(address).await
+    })
+    .catch_unwind()
     .await;
     owner
         .execute("DELETE FROM session_revocations WHERE user_id=$1", &[&user])
@@ -900,49 +818,45 @@ async fn legacy_tokens_honour_revocation_and_eviction() -> Result<(), BoxError> 
         )
         .await?;
     fixture::remove(&owner, &account).await?;
-    result
+    match result {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
-/// Mutant: a gateway without legacy key material must fail the HS256 golden
-/// (refusal, never a forward or an acceptance).
+/// An ordinary gateway without optional profile material refuses both
+/// historical WebSocket sign-in fixtures at the public upgrade boundary.
 #[tokio::test]
-async fn replay_rejects_a_gateway_without_legacy_keys() -> Result<(), BoxError> {
-    if recording() {
-        return Ok(());
-    }
+async fn push_without_optional_profile_rejects_upgrade() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("push-profiles-mutant") else {
-        return Ok(());
-    };
+    let db = Db::for_case("push-unconfigured-profile").ok_or("push profiles require a database")?;
     let owner = db.connect().await?;
     let account = fixture::account(&owner, "pushprofmut").await?;
-    let result = async {
-        let expected: Value = serde_json::from_slice(&std::fs::read(corpus("hybrid"))?)?;
-        if expected["cases"]["ws-sm2"]["status"] != 101 {
-            return Err("hybrid golden no longer records SM2 acceptance".into());
-        }
-        let served = serve(None, native_routes(&db, common::recovery_keys()).await?).await?;
+    let result = AssertUnwindSafe(async {
+        let served = serve(native_routes(&db, common::recovery_keys()).await?).await?;
         let pem = identity_keys()["sm2_pem"].as_str().unwrap().to_owned();
         let token = setjoin_authz::profile_jwt::sign_sm2(
             &pem,
             &claims(account.user, json!({})).to_string(),
         )?;
-        let observed = websocket(served.1, &token).await?;
+
+        let transport = Transport {
+            db: &db,
+            owner: &owner,
+            account: &account,
+            address: served.1,
+        };
+        transport.check(Via::Ws, &token, Refused).await?;
         let hs_token = hs256(SECRET.as_bytes(), KIDS[0], &claims(account.user, json!({})));
-        let hs_observed = websocket(served.1, &hs_token).await?;
-        assert_eq!(hs_observed["status"], 401);
-        assert_zero_proxy(served.1).await?;
-        drop(served);
-        match setjoin_conformance::golden::compare(&expected["cases"]["ws-sm2"], &observed) {
-            Err(error) if observed["status"] == 401 && error.contains("/status") => {
-                println!("MUTANT-REJECTED: GET /jmap/ws :: profile keys absent");
-                Ok(())
-            }
-            Err(error) => Err(format!("mutant failed for the wrong reason: {error}").into()),
-            Ok(()) => Err("a gateway without profile keys matched the SM2 golden".into()),
-        }
-    }
+
+        transport.check(Via::Ws, &hs_token, Refused).await?;
+        push::active(served.1).await
+    })
+    .catch_unwind()
     .await;
     fixture::remove(&owner, &account).await?;
-    result
+    match result {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }

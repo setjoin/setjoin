@@ -1,10 +1,14 @@
 //! Public connection-registry lifecycle and native legacy-profile refusal (#356a).
-use super::super::{rows, BoxError, Frames, SERIAL};
+
+use super::super::{
+    event, expect_frame, initial_state, mail, push, stream_headers, BoxError, Frames, REQUEST_ID,
+    SERIAL,
+};
 use crate::common;
 use crate::common::boot::CommandBootExt;
 use http_body_util::BodyExt;
 use hyper::{Request, Response};
-use serde_json::Value;
+
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_http_adapters::{
     jmap::{push::WebSocketRoute, sse::EventSourceRoute, JmapCommands},
@@ -18,7 +22,7 @@ async fn service(
 ) -> Result<WebSocketRoute<setjoin_http_adapters::jmap::jwks::Jwks>, BoxError> {
     let denylist = common::loaded_denylist(db).await?;
     let commands = Arc::new({
-        let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
+        let __tx_app = common::patient_exec(db.app.as_deref().ok_or("DB_APP_DSN required")?, 4)?;
         JmapCommands {
             tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
             services: None,
@@ -31,26 +35,28 @@ async fn service(
     });
     Ok(WebSocketRoute::new(commands, db.direct.clone()))
 }
-async fn open(address: std::net::SocketAddr, user: i64) -> Result<Frames, BoxError> {
+async fn open(
+    address: std::net::SocketAddr,
+    account: &fixture::Account,
+) -> Result<Frames, BoxError> {
     let response = common::send(
         address,
         Request::builder()
+            .header("x-request-id", REQUEST_ID)
             .uri(format!("http://{address}/jmap/eventsource"))
             .header(
                 "authorization",
-                format!("Bearer {}", common::recovery_token(user)),
+                format!("Bearer {}", common::recovery_token(account.user)),
             )
             .body(common::full(""))?,
     )
     .await;
-    if response.status() != 200 {
-        return Err(format!("SSE connect failed {}", response.status()).into());
-    }
+    stream_headers(&response, false)?;
     let mut stream = Frames {
         body: response.into_body(),
         buffer: Vec::new(),
     };
-    stream.next().await?;
+    expect_frame(&initial_state(account), &stream.next().await?)?;
     Ok(stream)
 }
 pub async fn eviction() -> Result<(), BoxError> {
@@ -81,15 +87,17 @@ pub async fn eviction() -> Result<(), BoxError> {
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
         let observed = async {
-            let before = rows(&owner, &a, &b).await?;
-            let mut first = open(address, a.user).await?;
-            let mut other = open(address, b.user).await?;
+            let scope = mail::push_scope(&[&a, &b]);
+            let watch = scope.watch(&db, &owner, &mail::channels(&a, &b)).await?;
+            let mut first = open(address, &a).await?;
+            let mut other = open(address, &b).await?;
             if !registry.is_online(a.user) || !registry.is_online(b.user) {
                 return Err("SSE did not use public presence registry".into());
             }
             let denied = common::send(
                 address,
                 Request::builder()
+                    .header("x-request-id", REQUEST_ID)
                     .uri(format!(
                         "http://{address}/jmap/eventsource?closeafter=state"
                     ))
@@ -100,10 +108,14 @@ pub async fn eviction() -> Result<(), BoxError> {
                     .body(common::full(""))?,
             )
             .await;
-            if denied.status() != 503 {
-                return Err("configured shared budget was bypassed".into());
-            }
-            let _ = common::body_bytes(denied).await;
+
+            let (head, body) = denied.into_parts();
+            let bytes = body.collect().await?.to_bytes();
+            push::Failure::Plain(503, "too many connections\n").check(
+                head.status.as_u16(),
+                &head.headers,
+                &bytes,
+            )?;
             registry.evict_mailbox(a.mailbox);
             first.ended(Duration::from_secs(5)).await?;
             if registry.is_online(a.user) || !registry.is_online(b.user) {
@@ -115,13 +127,14 @@ pub async fn eviction() -> Result<(), BoxError> {
                     &[&format!("chat:{}", b.user), &r#"{"marker":"untargeted"}"#],
                 )
                 .await?;
-            if !other.next().await?.contains("untargeted") {
-                return Err("untargeted stream stopped".into());
-            }
-            let mut first = open(address, a.user).await?;
+            expect_frame(
+                &event("chat", r#"{"marker":"untargeted"}"#),
+                &other.next().await?,
+            )?;
+            let mut first = open(address, &a).await?;
             registry.evict_user(a.user);
             first.ended(Duration::from_secs(5)).await?;
-            let first = open(address, a.user).await?;
+            let first = open(address, &a).await?;
             drop(first);
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             while registry.is_online(a.user) {
@@ -130,7 +143,7 @@ pub async fn eviction() -> Result<(), BoxError> {
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            let mut first = open(address, a.user).await?;
+            let mut first = open(address, &a).await?;
             registry.shutdown();
             first.ended(Duration::from_secs(5)).await?;
             other.ended(Duration::from_secs(5)).await?;
@@ -140,6 +153,7 @@ pub async fn eviction() -> Result<(), BoxError> {
             let denied = common::send(
                 address,
                 Request::builder()
+                    .header("x-request-id", REQUEST_ID)
                     .uri(format!(
                         "http://{address}/jmap/eventsource?closeafter=state"
                     ))
@@ -150,13 +164,15 @@ pub async fn eviction() -> Result<(), BoxError> {
                     .body(common::full(""))?,
             )
             .await;
-            if denied.status() != 401 {
-                return Err("shutdown registry admitted a new stream".into());
-            }
-            let _ = common::body_bytes(denied).await;
-            if rows(&owner, &a, &b).await? != before {
-                return Err("registry lifecycle wrote database data".into());
-            }
+
+            let (head, body) = denied.into_parts();
+            let bytes = body.collect().await?.to_bytes();
+            push::Failure::Plain(401, "invalid token\n").check(
+                head.status.as_u16(),
+                &head.headers,
+                &bytes,
+            )?;
+            watch.finish(&scope, &owner).await?.verify()?;
             Ok::<_, BoxError>(())
         }
         .await;
@@ -204,7 +220,8 @@ pub async fn legacy() -> Result<(), BoxError> {
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
         let observed = async {
-            let before = rows(&owner, &a, &b).await?;
+            let scope = mail::push_scope(&[&a, &b]);
+            let watch = scope.watch(&db, &owner, &mail::channels(&a, &b)).await?;
             // A forged legacy Bearer takes precedence over a valid cookie (Go's
             // Bearer-first selection) and is refused natively.
             let response = common::send(
@@ -247,9 +264,7 @@ pub async fn legacy() -> Result<(), BoxError> {
                 return Err("unused legacy cookie stole Bearer authority".into());
             }
             let _ = common::body_bytes(response).await;
-            if rows(&owner, &a, &b).await? != before {
-                return Err("refused legacy profile wrote data".into());
-            }
+            watch.finish(&scope, &owner).await?.verify()?;
             let response = common::send(
                 address,
                 Request::builder()
@@ -326,7 +341,10 @@ pub async fn executable() -> Result<(), BoxError> {
   let mut command=Command::new(env!("CARGO_BIN_EXE_setjoind"));
     command.arg("--subsystems=http");
   command.arg0("gofree-jmap5-executable").env_clear().env("GATEWAY_LISTEN",address.to_string()).env("AUTHSERVER_URL","http://127.0.0.1:1").env("DB_DSN", db.app_dsn()).env("DB_WORKER_DSN", db.worker_dsn()).env("DB_DIRECT_DSN",&db.direct).env("DB_ENCRYPTION_KEY","22".repeat(32)).env("AUTHSERVER_JWKS_URL",format!("http://{jwks}/.well-known/jwks.json")).env("GATEWAY_DB_POOL","4").env("SETJOIN_AUTHZ_PRECHECK_TIMEOUT_MS","15000").env("SETJOIN_PG_DEADLINE_MS","30000").stdout(Stdio::null()).stderr(Stdio::piped());
-  let mut process=Process(command.spawn_boot()?);
+  if let Some(path)=std::env::var_os("LLVM_PROFILE_FILE"){
+    command.env("LLVM_PROFILE_FILE",path);
+}
+let mut process=Process(command.spawn_boot()?);
   if let Ok(path)=std::env::var("GOFREE_RESOURCE_LEDGER") {
    use std::io::Write;writeln!(std::fs::OpenOptions::new().append(true).open(path)?,"Started gofree-jmap5-executable PID {}",process.0.id())?;
   }
@@ -336,10 +354,10 @@ pub async fn executable() -> Result<(), BoxError> {
    if tokio::net::TcpStream::connect(address).await.is_ok(){break}
    if tokio::time::Instant::now()>=deadline{return Err("SSE executable did not bind".into())}tokio::time::sleep(Duration::from_millis(20)).await;
   }
-  let response=common::send(address,Request::builder().uri(format!("http://{address}/jmap/eventsource?closeafter=state")).header("authorization",format!("Bearer {}",common::recovery_token(a.user))).body(common::full(""))?).await;
-  let status=response.status();let body=String::from_utf8(common::body_bytes(response).await.to_vec())?.replace(&format!("\"{}\"",a.mailbox),"\"<mailbox>\"");
-  let expected:Value=serde_json::from_str(include_str!("../../../../tests/conformance/jmap/sse/initial-state.json"))?;
-  if status!=200||body!=expected["observation"]["response"]["body"]{return Err(format!("executable did not serve SSE natively: {status} {body}").into())}
+  let response=common::send(address,Request::builder().header("x-request-id",REQUEST_ID).uri(format!("http://{address}/jmap/eventsource?closeafter=state")).header("authorization",format!("Bearer {}",common::recovery_token(a.user))).body(common::full(""))?).await;
+
+stream_headers(&response,false)?;
+expect_frame(&initial_state(&a),std::str::from_utf8(&common::body_bytes(response).await)?)?;
   let metrics=common::send(address,Request::builder().uri(format!("http://{address}/_gateway/metrics")).body(common::full(""))?).await;
   if !setjoin_conformance::active_metrics(&String::from_utf8(common::body_bytes(metrics).await.to_vec())?){return Err("invalid host metrics".into())}
   drop(process);Ok::<_,BoxError>(())

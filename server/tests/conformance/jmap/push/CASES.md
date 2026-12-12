@@ -1,19 +1,15 @@
-# Scope and case plan (#318)
+# WebSocket and presence coverage
 
-Ownership: `GET /jmap/ws` (F18 WebSocket push) and the explicitly transferred
-`GET /chat/presence` (F12). SSE belongs to #319. Its implementation must use
-the same JMAP connection registry, preserving one online count across transports.
+| Case group | Expected observations |
+| --- | --- |
+| Upgrade | HTTP 101, handshake headers and a live reply, or the exact refusal status, headers and body |
+| Controls | Push enable stays silent. Unknown types return a correlated protocol error. Malformed frames cause no command effects. |
+| JMAP request | Ordered responses, capability and size limits, created IDs, result references, mailbox ownership and session state |
+| Mailbox pushes | Coalesced changes for four mailbox channels. Control events precede the state event. Database cursors determine its values. |
+| Application events | User-scoped chat, Meet and Drive subscriptions, entitlements and Drive admin permissions |
+| Lifetime | Last disconnect, user and mailbox eviction, targeted revocation, expiry, message and connection limits, idle timeout and keepalive |
+| Presence | Raw numeric ID spellings, invalid IDs, guest co-membership, multiple sockets, mixed SSE/WS lifetimes and audit effects of denied access |
 
-| Group | Observable contract |
-|---|---|
-| Controls | Enable is silent; Disable returns error; unknown types return unknownType; malformed JSON is ignored |
-| Handshake | Cookie-only access token, push scope containment, guest satellite belt, revocation, origin, RFC 6455 validation |
-| JMAP Request | Response/RequestError projection, batch limits/capabilities, result references, native ported methods and account isolation |
-| Mailbox pushes | Four mailbox channels, 20 ms batching, authoritative per-capability state tokens, controls before StateChange |
-| App pushes | Self-scoped drive/chat/meet, live permission-gated drive alarms, guest entitlement gates |
-| Closure | Disconnect cleanup, all/JTI/family revocation, expiry/permission recheck, device gate, bounded messages and keepalive |
-| Presence | Multiple sockets, last disconnect, raw numeric key spellings, invalid IDs, guest co-membership scoping |
-
-The controls case is the initial tracer bullet. Each further group is implemented
-with its own frozen-Go recording and red/green replay. No production tokens or
-foreign database are used. Default-ON metadata is added only after qualification.
+The [WebSocket checks](README.md) and [EventSource checks](../sse/README.md)
+use the shared connection registry. Include an unrelated account in eviction
+tests and prove that its connection keeps working.

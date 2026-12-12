@@ -182,7 +182,6 @@ fn get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("ids", Kind::Strings),
@@ -217,7 +216,6 @@ fn query_events<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("filter", Kind::Raw),
@@ -260,7 +258,6 @@ fn changes<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[("accountId", Kind::Str), ("sinceState", Kind::Str)],
         )?;
         let scope = seam::resolve(cx, args.str("accountId")).await?;
@@ -289,7 +286,6 @@ fn set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("create", Kind::Raw),
@@ -494,7 +490,6 @@ fn import_ics<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("calendarId", Kind::Str),
@@ -596,7 +591,6 @@ fn free_busy<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("userIds", Kind::Strings),
@@ -633,7 +627,6 @@ fn query_free_slots<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("userIds", Kind::Strings),
@@ -704,7 +697,6 @@ fn rsvp<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("eventId", Kind::Str),
@@ -749,7 +741,6 @@ fn counter<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("eventId", Kind::Str),
@@ -793,7 +784,6 @@ fn get_shared<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("ownerEmail", Kind::Str),
@@ -836,7 +826,6 @@ fn set_occurrence<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("masterId", Kind::Str),
@@ -881,7 +870,7 @@ fn set_occurrence<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn resource_list<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        let args = decode(cx.args(), "", &[("accountId", Kind::Str)])?;
+        let args = decode(cx.args(), &[("accountId", Kind::Str)])?;
         let scope = seam::resolve(cx, args.str("accountId")).await?;
         let out = read(
             cx,
@@ -901,7 +890,6 @@ fn send_update<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = decode(
             cx.args(),
-            "",
             &[("accountId", Kind::Str), ("eventId", Kind::Str)],
         )?;
         let scope = seam::resolve(cx, args.str("accountId")).await?;

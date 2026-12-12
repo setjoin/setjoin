@@ -1,280 +1,142 @@
-//! #317: frozen-Go EmailSubmission HTTP/effect oracle, replayed with no upstream.
-#[allow(unused_imports)]
-use crate::jmap_email_oracle;
-use jmap_email_oracle::{run, Mutation};
-use setjoin_conformance::harness::{BoxError, Db};
-macro_rules! replay {
-    ($name:ident, $case:literal) => {
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn $name() -> Result<(), BoxError> {
-            let db = Db::for_case(stringify!($name)).ok_or("database required")?;
-            run(&db, $case, Mutation::None).await
-        }
-    };
-}
-replay!(submission_get, "submission-get");
+//! Submission behavior through the HTTP gateway.
+use crate::jmap_email_oracle::mail_case;
 
-replay!(submission_query, "submission-query");
-
-replay!(submission_get_cross_tenant, "submission-get-cross-tenant");
-replay!(submission_get_malformed, "submission-get-malformed");
-replay!(
+mail_case!(submission_get, "submission-get");
+mail_case!(submission_query, "submission-query");
+mail_case!(submission_get_cross_tenant, "submission-get-cross-tenant");
+mail_case!(submission_get_malformed, "submission-get-malformed");
+mail_case!(
     submission_query_cross_tenant,
     "submission-query-cross-tenant"
 );
-replay!(submission_query_clamped, "submission-query-clamped");
-
-replay!(submission_cancel, "submission-cancel");
-
-replay!(submission_set, "submission-set");
-replay!(submission_cancel_repeat, "submission-cancel-repeat");
-replay!(
+mail_case!(submission_query_clamped, "submission-query-clamped");
+mail_case!(submission_cancel, "submission-cancel");
+mail_case!(submission_set, "submission-set");
+mail_case!(submission_cancel_repeat, "submission-cancel-repeat");
+mail_case!(
     submission_cancel_cross_tenant,
     "submission-cancel-cross-tenant"
 );
-replay!(
+mail_case!(
     submission_cancel_foreign_message,
     "submission-cancel-foreign-message"
 );
-replay!(submission_cancel_invalid, "submission-cancel-invalid");
-
-replay!(submission_set_cross_tenant, "submission-set-cross-tenant");
-
-replay!(
+mail_case!(submission_cancel_invalid, "submission-cancel-invalid");
+mail_case!(submission_set_cross_tenant, "submission-set-cross-tenant");
+mail_case!(
     submission_set_foreign_message,
     "submission-set-foreign-message"
 );
-
-replay!(submission_set_invalid, "submission-set-invalid");
-
-replay!(
+mail_case!(submission_set_invalid, "submission-set-invalid");
+mail_case!(
     submission_set_invalid_create,
     "submission-set-invalid-create"
 );
-
-replay!(submission_set_repeat, "submission-set-repeat");
-
-replay!(submission_set_external, "submission-set-external");
-
-replay!(submission_set_local, "submission-set-local");
-
-replay!(submission_set_patch, "submission-set-patch");
-
-replay!(submission_set_undo_window, "submission-set-undo-window");
-
-replay!(submission_query_total_page, "submission-query-total-page");
-
-replay!(submission_get_missing_id, "submission-get-missing-id");
-
-replay!(submission_undo, "submission-undo");
-
-replay!(submission_undo_cross_tenant, "submission-undo-cross-tenant");
-
-replay!(submission_undo_invalid, "submission-undo-invalid");
-
-replay!(submission_undo_repeat, "submission-undo-repeat");
-
-replay!(submission_undo_expired, "submission-undo-expired");
-
-replay!(submission_undo_shared_id, "submission-undo-shared-id");
-
-replay!(submission_recall, "submission-recall");
-
-replay!(
+mail_case!(submission_set_repeat, "submission-set-repeat");
+mail_case!(submission_set_external, "submission-set-external");
+mail_case!(submission_set_local, "submission-set-local");
+mail_case!(submission_set_patch, "submission-set-patch");
+mail_case!(submission_set_undo_window, "submission-set-undo-window");
+mail_case!(submission_query_total_page, "submission-query-total-page");
+mail_case!(submission_get_missing_id, "submission-get-missing-id");
+mail_case!(submission_undo, "submission-undo");
+mail_case!(submission_undo_cross_tenant, "submission-undo-cross-tenant");
+mail_case!(submission_undo_invalid, "submission-undo-invalid");
+mail_case!(submission_undo_repeat, "submission-undo-repeat");
+mail_case!(submission_undo_expired, "submission-undo-expired");
+mail_case!(submission_undo_shared_id, "submission-undo-shared-id");
+mail_case!(submission_recall_sent, "submission-recall-sent");
+mail_case!(submission_recall, "submission-recall");
+mail_case!(
     submission_recall_cross_tenant,
     "submission-recall-cross-tenant"
 );
-
-replay!(submission_recall_invalid, "submission-recall-invalid");
-
-replay!(submission_recall_repeat, "submission-recall-repeat");
-
-// submission_recall_disabled removed (#762): feature.recall retired and always enabled.
-
-replay!(
+mail_case!(submission_recall_invalid, "submission-recall-invalid");
+mail_case!(submission_recall_repeat, "submission-recall-repeat");
+mail_case!(
     submission_recall_sender_denied,
     "submission-recall-sender-denied"
 );
+mail_case!(submission_recall_alias, "submission-recall-alias");
+mail_case!(submission_recall_expired, "submission-recall-expired");
+mail_case!(submission_get_invalid_type, "submission-get-invalid-type");
+mail_case!(submission_get_case_folded, "submission-get-case-folded");
+mail_case!(
+    submission_get_missing_account,
+    "submission-get-missing-account"
+);
+mail_case!(
+    submission_get_invalid_element,
+    "submission-get-invalid-element"
+);
+mail_case!(
+    submission_query_invalid_limit,
+    "submission-query-invalid-limit"
+);
+mail_case!(
+    submission_query_position_overflow,
+    "submission-query-position-overflow"
+);
+mail_case!(submission_cancel_missing_id, "submission-cancel-missing-id");
+mail_case!(
+    submission_cancel_invalid_type,
+    "submission-cancel-invalid-type"
+);
+mail_case!(
+    submission_set_invalid_account,
+    "submission-set-invalid-account"
+);
+mail_case!(submission_set_null_create, "submission-set-null-create");
+mail_case!(submission_set_db_error, "submission-set-db-error");
+mail_case!(submission_get_db_error, "submission-get-db-error");
+mail_case!(
+    submission_set_invalid_argument_type,
+    "submission-set-invalid-argument-type"
+);
 
-replay!(submission_recall_alias, "submission-recall-alias");
+// Exercise the canonical properties as well as the near-miss inputs.
+// The latter are rejected before the SQL and S/MIME processing paths.
+mail_case!(
+    submission_smime_missing_certificate,
+    "submission-smime-canonical"
+);
+mail_case!(
+    submission_attachment_assembly_failure,
+    "submission-attachment-canonical"
+);
+mail_case!(
+    submission_set_rejects_nul_in_known_field,
+    "submission-set-db-nul"
+);
 
-replay!(submission_recall_expired, "submission-recall-expired");
-
-replay!(submission_get_invalid_type, "submission-get-invalid-type");
+use crate::{common::commit::CommitCut, jmap_email_oracle::run};
+use setjoin_conformance::harness::{BoxError, Db};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn submission_smime_preprocessing_runs_natively_in_rust() -> Result<(), BoxError> {
     let db = Db::for_case("submission_smime_preprocessing_runs_natively_in_rust")
         .ok_or("database required")?;
-    run(&db, "submission-smime-deferred", Mutation::NativeSubmission).await?;
-    run(&db, "submission-smime-unicode", Mutation::NativeSubmission).await
+    run(&db, "submission-smime-deferred", None).await?;
+    run(&db, "submission-smime-unicode", None).await
 }
-
-replay!(submission_get_case_folded, "submission-get-case-folded");
-
-replay!(
-    submission_get_missing_account,
-    "submission-get-missing-account"
-);
-
-replay!(
-    submission_get_invalid_element,
-    "submission-get-invalid-element"
-);
-
-replay!(
-    submission_query_invalid_limit,
-    "submission-query-invalid-limit"
-);
-
-replay!(
-    submission_query_position_overflow,
-    "submission-query-position-overflow"
-);
-
-replay!(submission_cancel_missing_id, "submission-cancel-missing-id");
-
-replay!(
-    submission_cancel_invalid_type,
-    "submission-cancel-invalid-type"
-);
-
-replay!(
-    submission_set_invalid_account,
-    "submission-set-invalid-account"
-);
-
-replay!(submission_set_null_create, "submission-set-null-create");
-
-replay!(submission_set_db_error, "submission-set-db-error");
-
-replay!(submission_get_db_error, "submission-get-db-error");
-
-macro_rules! status_mutant {
-    ($name:ident,$case:literal,$route:literal) => {
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn $name() -> Result<(), BoxError> {
-            let db = Db::for_case(stringify!($name)).ok_or("database required")?;
-            let diff = run(&db, $case, Mutation::WrongStatus)
-                .await
-                .expect_err("status mutant must fail")
-                .to_string();
-            assert!(diff.contains("/response/status"), "{diff}");
-            println!("MUTANT-REJECTED: {} :: changed-status", $route);
-            Ok(())
-        }
-    };
-}
-macro_rules! notify_mutant {
-    ($name:ident,$case:literal,$route:literal) => {
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn $name() -> Result<(), BoxError> {
-            let db = Db::for_case(stringify!($name)).ok_or("database required")?;
-            let diff = run(&db, $case, Mutation::NoNotify)
-                .await
-                .expect_err("notify mutant must fail")
-                .to_string();
-            assert!(diff.contains("/notify/"), "{diff}");
-            println!("MUTANT-REJECTED: {} :: no-notify", $route);
-            Ok(())
-        }
-    };
-}
-status_mutant!(
-    mutant_submission_get_status,
-    "submission-get",
-    "POST /jmap EmailSubmission/get"
-);
-status_mutant!(
-    mutant_submission_query_status,
-    "submission-query",
-    "POST /jmap EmailSubmission/query"
-);
-status_mutant!(
-    mutant_submission_set_status,
-    "submission-set",
-    "POST /jmap EmailSubmission/set"
-);
-status_mutant!(
-    mutant_submission_cancel_status,
-    "submission-cancel",
-    "POST /jmap EmailSubmission/cancel"
-);
-status_mutant!(
-    mutant_submission_undo_status,
-    "submission-undo",
-    "POST /messages/{id}/undo"
-);
-status_mutant!(
-    mutant_submission_recall_status,
-    "submission-recall",
-    "POST /messages/{id}/recall"
-);
-notify_mutant!(
-    mutant_submission_set_notify,
-    "submission-set",
-    "POST /jmap EmailSubmission/set"
-);
-notify_mutant!(
-    mutant_submission_cancel_notify,
-    "submission-cancel",
-    "POST /jmap EmailSubmission/cancel"
-);
-notify_mutant!(
-    mutant_submission_undo_notify,
-    "submission-undo",
-    "POST /messages/{id}/undo"
-);
-notify_mutant!(
-    mutant_submission_recall_notify,
-    "submission-recall",
-    "POST /messages/{id}/recall"
-);
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mutant_submission_recall_audit() -> Result<(), BoxError> {
-    let db = Db::for_case("mutant_submission_recall_audit").ok_or("database required")?;
-    let diff = run(&db, "submission-recall", Mutation::NoRecallAudit)
-        .await
-        .expect_err("missing recall audit must fail")
-        .to_string();
-    assert!(diff.contains("message_recalls"), "{diff}");
-    println!("MUTANT-REJECTED: POST /messages/{{id}}/recall :: no-recall-audit");
-    Ok(())
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn submission_commit_lost_before_send_is_unknown_and_absent() -> Result<(), BoxError> {
     let db = Db::for_case("submission_commit_lost_before_send_is_unknown_and_absent")
         .ok_or("database required")?;
-    run(&db, "submission-set", Mutation::CommitBefore).await
+    run(&db, "submission-set", Some(CommitCut::BeforeCommit)).await?;
+    run(&db, "submission-set", None).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn submission_commit_lost_after_commit_is_unknown_and_once() -> Result<(), BoxError> {
     let db = Db::for_case("submission_commit_lost_after_commit_is_unknown_and_once")
         .ok_or("database required")?;
-    run(&db, "submission-set", Mutation::CommitAfter).await
+    run(&db, "submission-set", Some(CommitCut::AfterCommit)).await?;
+    run(&db, "submission-set", None).await
 }
-
-replay!(
-    submission_set_invalid_argument_type,
-    "submission-set-invalid-argument-type"
-);
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn submission_attachment_preprocessing_runs_natively_in_rust() -> Result<(), BoxError> {
     let db = Db::for_case("submission_attachment_preprocessing_runs_natively_in_rust")
         .ok_or("database required")?;
-    run(
-        &db,
-        "submission-attachment-deferred",
-        Mutation::NativeSubmission,
-    )
-    .await?;
-    run(
-        &db,
-        "submission-attachment-invalid-id",
-        Mutation::NativeSubmission,
-    )
-    .await
+    run(&db, "submission-attachment-deferred", None).await?;
+    run(&db, "submission-attachment-invalid-id", None).await
 }

@@ -26,7 +26,7 @@ pub(super) const METHODS: &[Method] = &[Method {
 fn delegate_list<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async {
         const FIELDS: &[(&str, Kind)] = &[("accountId", Kind::Str)];
-        let args = args::decode(cx.args(), "", FIELDS)?;
+        let args = args::decode(cx.args(), FIELDS)?;
         let scope = seam::resolve(cx, args.str("accountId")).await?;
         let raw = seam::worker_read(cx, WorkerRead::CalendarDelegates).await?;
         let rows: Vec<BTreeMap<String, Value>> =

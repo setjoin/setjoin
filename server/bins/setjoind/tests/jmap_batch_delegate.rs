@@ -549,8 +549,8 @@ wave1_case!(http_multicall_batch_result_ref_and_created_ids, |e| {
     let (status, body, hit) = e.post(&token, &batch).await;
     assert_eq!((status, hit), (200, false));
     assert!(
-        body.contains(r#"\u003ca\u003e"#),
-        "Go HTML-escaped client_id"
+        body.contains(r#""<a>""#),
+        "the call ID is ordinary JSON text"
     );
     let doc: Value = serde_json::from_str(&body).unwrap();
     let resps = doc["methodResponses"].as_array().unwrap();
@@ -699,7 +699,7 @@ wave1_case!(
         let mb = e.a.mailbox.to_string();
 
         // Case A (#356 Wave 3): Email/set (seen) followed by Email/set with #create ref
-        // runs NATIVELY without deferring to Go: Call 0 marks read, Call 1 gets invalidResultReference.
+        // commits the read flag and returns invalidResultReference for the second call.
         let req_create = json!({
         "using": ["urn:ietf:params:jmap:mail"],
         "methodCalls": [
@@ -727,7 +727,7 @@ wave1_case!(
             .unwrap();
 
         // Case A2 (#356 Wave 3): Email/set followed by EmailSubmission/set with #create ref
-        // runs NATIVELY without deferring to Go: Call 0 marks read, Call 1 gets invalidResultReference.
+        // commits the read flag and returns invalidResultReference for the second call.
         let req_sub_ref = json!({
             "using": ["urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"],
             "methodCalls": [
@@ -755,7 +755,7 @@ wave1_case!(
             .unwrap();
 
         // Case B (#328 Wave 2b): Email/set followed by EmailSubmission/set targeting message with
-        // has_attachments=true runs NATIVELY without deferring to Go.
+        // has_attachments=true runs through the same batch executor.
         e.owner
             .execute(
                 "UPDATE messages SET has_attachments = TRUE WHERE id = $1 AND mailbox_id = $2",
@@ -807,9 +807,10 @@ wave1_case!(
         assert!(e.audit_rows(e.a.mailbox).await > audit_before_c);
         let doc_c: Value = serde_json::from_str(&body_c).unwrap();
         let list_c = doc_c["methodResponses"][2][1]["list"].as_array().unwrap();
+        let encrypted_id = e.a.two_labels.to_string();
         let enc_entry = list_c
             .iter()
-            .find(|item| item["id"] == e.a.two_labels.to_string())
+            .find(|item| item["id"] == encrypted_id)
             .expect("encrypted email present in Email/get");
         assert_eq!(enc_entry["decryptState"], "no_key");
     }
@@ -2324,3 +2325,41 @@ wave1_case!(wave2b_smime_attachments_and_decrypt_on_read, |e| {
         )
         .await;
 });
+
+wave1_case!(
+    submission_errors_describe_public_arguments_in_call_order,
+    |e| {
+        let token = e.token(e.a.user);
+        let account = e.a.mailbox.to_string();
+        let request = json!({
+            "using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:submission"],
+            "methodCalls":[
+                ["EmailSubmission/get",{"accountId":account,"ids":["1",2]},"items"],
+                ["EmailSubmission/query",{"accountId":account,"limit":2.5},"limit"],
+                ["EmailSubmission/set",{"accountId":account,"create":[]},"create"],
+                ["EmailSubmission/cancel",{"accountId":account,"emailId":true},"id"],
+                ["Core/echo",{"text":"<&>"},"echo"],
+            ]
+        });
+        let fail = |detail: &str, id: &str| {
+            json!(["error",{
+        "type":"urn:ietf:params:jmap:error:invalidArguments","status":400,"detail":detail
+    },id])
+        };
+        let before = e.audit_rows(e.a.mailbox).await;
+        let (status, text, hit) = e.post(&token, &request.to_string()).await;
+        assert_eq!((status, hit), (200, false));
+        let reply: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            reply["methodResponses"],
+            json!([
+                fail("ids[1] must be a string","items"),
+                fail("limit must be an integer","limit"),
+                fail("create must be a JSON object","create"),
+                fail("emailId must be a string","id"),
+                ["Core/echo",{"text":"<&>"},"echo"]
+            ])
+        );
+        assert_eq!(e.audit_rows(e.a.mailbox).await, before);
+    }
+);
