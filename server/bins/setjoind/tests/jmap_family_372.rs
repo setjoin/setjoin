@@ -1,8 +1,8 @@
-//! Frozen-Go oracle suite for #372 (`MailDraft/*` and `MailComment/*`).
+//! Shared mail drafts and comments through the mounted JMAP HTTP and WebSocket routes.
 
 use crate::jmap_family_oracle;
 
-use jmap_family_oracle::{run, Case, Mutation};
+use jmap_family_oracle::{run, Case};
 
 const FAMILY: &str = "mail-draft";
 const DRAFT_TOGGLES: &[(&str, bool)] = &[];
@@ -50,128 +50,10 @@ const SEED_COMMENT_MSG_SEED0: &str = "INSERT INTO messages (mailbox_id, folder_i
 const SEED_COMMENT_ROW_SEED0: &str = "INSERT INTO mail_thread_comments (id, mailbox_id, thread_id, author_user_id, author_display_snapshot, body, operation_id) \
     VALUES ('11111111-1111-4111-8111-111111111111', {seed.0}, 'comment-thread-1', {a.user}, 'Author', 'Private note', '22222222-2222-4222-8222-222222222222')";
 
-const SHARED_DRAFT_EFFECTS: &[(&str, &str)] = &[
-    (
-        "mail_drafts",
-        "SELECT coalesce(string_agg(draft_session_id::text || ':' || content_revision::text || ':' || lease_epoch::text || ':' || coalesce(lease_holder_user_id::text,'null') || ':' || state || ':' || generation::text, ',' ORDER BY draft_session_id), '') \
-         FROM mail_draft_collaboration WHERE mailbox_id IN ({seed.0},{a.mailbox},{f.mailbox})",
-    ),
-    (
-        "mail_draft_revisions",
-        "SELECT count(*)::text FROM mail_draft_revisions r JOIN mail_draft_collaboration d ON d.draft_session_id = r.draft_session_id \
-         WHERE d.mailbox_id IN ({seed.0},{a.mailbox},{f.mailbox})",
-    ),
-    (
-        "mailwork_state",
-        "SELECT coalesce((SELECT jmap_mailwork_state::text FROM mailboxes WHERE id = {seed.0}), 'null')",
-    ),
-    (
-        "mail_work_operations",
-        "SELECT count(*)::text FROM mail_work_operations WHERE mailbox_id = {seed.0}",
-    ),
-];
-
-const REPLACE_DRAFT_EFFECTS: &[(&str, &str)] = &[
-    (
-        "mail_drafts",
-        "SELECT coalesce(string_agg(draft_session_id::text || ':' || message_id::text || ':' || content_revision::text || ':' || lease_epoch::text || ':' || state || ':' || generation::text, ',' ORDER BY draft_session_id), '') \
-         FROM mail_draft_collaboration WHERE mailbox_id = {seed.0}",
-    ),
-    (
-        "mail_draft_revisions",
-        "SELECT count(*)::text FROM mail_draft_revisions r JOIN mail_draft_collaboration d ON d.draft_session_id = r.draft_session_id \
-         WHERE d.mailbox_id = {seed.0}",
-    ),
-    (
-        "draft_messages",
-        "SELECT count(*)::text || ':' || coalesce(string_agg(subject, ',' ORDER BY id), '') FROM messages WHERE mailbox_id = {seed.0} AND is_draft",
-    ),
-    (
-        "mailwork_state",
-        "SELECT jmap_mailwork_state::text || ':' || jmap_email_state::text FROM mailboxes WHERE id = {seed.0}",
-    ),
-    (
-        "mail_work_operations",
-        "SELECT count(*)::text FROM mail_work_operations WHERE mailbox_id = {seed.0}",
-    ),
-];
-
-const FIXTURE_DRAFT_EFFECTS: &[(&str, &str)] = &[
-    (
-        "mail_drafts",
-        "SELECT count(*)::text FROM mail_draft_collaboration WHERE mailbox_id IN ({a.mailbox},{f.mailbox})",
-    ),
-    (
-        "mailwork_state",
-        "SELECT string_agg(id::text || ':' || jmap_mailwork_state::text, ',' ORDER BY id) FROM mailboxes WHERE id IN ({a.mailbox},{f.mailbox})",
-    ),
-    (
-        "mail_work_operations",
-        "SELECT count(*)::text FROM mail_work_operations WHERE mailbox_id IN ({a.mailbox},{f.mailbox})",
-    ),
-];
-
-const SHARED_COMMENT_EFFECTS: &[(&str, &str)] = &[
-    (
-        "mail_thread_comments",
-        "SELECT coalesce(string_agg(body || ':' || (tombstoned_at IS NOT NULL)::text, ',' ORDER BY created_at, id), '') \
-         FROM mail_thread_comments WHERE mailbox_id = {seed.0}",
-    ),
-    (
-        "mail_thread_work",
-        "SELECT coalesce(string_agg(thread_id || ':' || status || ':' || coalesce(assignee_user_id::text,'null') || ':' || generation::text, ',' ORDER BY thread_id), '') \
-         FROM mail_thread_work WHERE mailbox_id = {seed.0}",
-    ),
-    (
-        "mailwork_state",
-        "SELECT jmap_mailwork_state::text FROM mailboxes WHERE id = {seed.0}",
-    ),
-    (
-        "mail_work_operations",
-        "SELECT count(*)::text FROM mail_work_operations WHERE mailbox_id = {seed.0}",
-    ),
-];
-
-const FIXTURE_COMMENT_EFFECTS: &[(&str, &str)] = &[
-    (
-        "mail_thread_comments",
-        "SELECT count(*)::text FROM mail_thread_comments WHERE mailbox_id IN ({a.mailbox},{f.mailbox})",
-    ),
-    (
-        "mailwork_state",
-        "SELECT string_agg(id::text || ':' || jmap_mailwork_state::text, ',' ORDER BY id) FROM mailboxes WHERE id IN ({a.mailbox},{f.mailbox})",
-    ),
-    (
-        "mail_work_operations",
-        "SELECT count(*)::text FROM mail_work_operations WHERE mailbox_id IN ({a.mailbox},{f.mailbox})",
-    ),
-];
-
 const SUSPEND_SEED0_BETWEEN: &[&str] = &[
     "UPDATE mailboxes SET enabled = false WHERE id = {seed.0};",
     "UPDATE mailbox_lifecycle SET access_state = 'suspended', generation = generation + 1, updated_at = statement_timestamp() WHERE mailbox_id = {seed.0} AND binding_state IN ('bound','shared');",
 ];
-
-async fn status_mutant(case: &Case) {
-    match run(case, Mutation::Status).await {
-        Err(error) => {
-            let text = error.to_string();
-            assert!(
-                text.starts_with("GOLDEN-DIFF ") && text.contains("/response/status"),
-                "{text}"
-            );
-            println!(
-                "MUTANT-REJECTED: POST /jmap {} :: changed-status",
-                case.method
-            );
-        }
-        Ok(()) => {
-            if std::env::var_os("REQUIRE_DB").is_some_and(|value| value == "1") {
-                panic!("status mutant survived for {}", case.method);
-            }
-        }
-    }
-}
 
 // ============================================================================
 // MailDraft/get
@@ -193,16 +75,6 @@ const MAIL_DRAFT_GET_SUCCESS: Case = Case {
          VALUES ('22222222-2222-4222-8222-222222222222', {seed.2}, {seed.3}, '2026-11-01T00:00:00Z'::timestamptz, 1, 1, {f.user}, now() + interval '2 minutes', 'shared-' || {f.mailbox} || '@oracle.test')",
     ],
     absent: &["{seed.2}", "{seed.3}"],
-    effects: &[
-        (
-            "mail_drafts",
-            "SELECT count(*)::text FROM mail_draft_collaboration WHERE mailbox_id IN ({seed.0},{seed.2})",
-        ),
-        (
-            "mailwork_state",
-            "SELECT jmap_mailwork_state::text FROM mailboxes WHERE id = {seed.0}",
-        ),
-    ],
     ..Case::new(
         FAMILY,
         "mail-draft-get-success",
@@ -215,7 +87,6 @@ const MAIL_DRAFT_GET_SUCCESS: Case = Case {
 const MAIL_DRAFT_GET_NOT_FOUND: Case = Case {
     toggles: DRAFT_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_FULL],
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-get-not-found",
@@ -227,7 +98,6 @@ const MAIL_DRAFT_GET_NOT_FOUND: Case = Case {
 
 const MAIL_DRAFT_GET_CROSS_TENANT: Case = Case {
     toggles: DRAFT_TOGGLES,
-    effects: FIXTURE_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-get-cross-tenant",
@@ -239,7 +109,6 @@ const MAIL_DRAFT_GET_CROSS_TENANT: Case = Case {
 
 const MAIL_DRAFT_GET_INVALID_INPUT: Case = Case {
     toggles: DRAFT_TOGGLES,
-    effects: FIXTURE_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-get-invalid-input",
@@ -257,7 +126,6 @@ const MAIL_DRAFT_GET_DELEGATE_ALLOWED: Case = Case {
         SEED_DRAFT_MSG_SEED0,
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-get-delegate-allowed",
@@ -270,7 +138,6 @@ const MAIL_DRAFT_GET_DELEGATE_ALLOWED: Case = Case {
 const MAIL_DRAFT_GET_DELEGATE_INSUFFICIENT: Case = Case {
     toggles: DRAFT_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_CALENDAR],
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-get-delegate-insufficient",
@@ -284,7 +151,6 @@ const MAIL_DRAFT_GET_DELEGATE_REVOKED: Case = Case {
     toggles: DRAFT_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_READ],
     between: &[REVOKE_SEED0],
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-get-delegate-revoked",
@@ -298,7 +164,6 @@ const MAIL_DRAFT_GET_SUSPENDED: Case = Case {
     toggles: DRAFT_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_READ],
     between: SUSPEND_SEED0_BETWEEN,
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-get-suspended",
@@ -310,79 +175,42 @@ const MAIL_DRAFT_GET_SUSPENDED: Case = Case {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_get_success() {
-    run(&MAIL_DRAFT_GET_SUCCESS, Mutation::None).await.unwrap();
+    run(&MAIL_DRAFT_GET_SUCCESS).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_get_not_found() {
-    run(&MAIL_DRAFT_GET_NOT_FOUND, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_GET_NOT_FOUND).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_get_cross_tenant() {
-    run(&MAIL_DRAFT_GET_CROSS_TENANT, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_GET_CROSS_TENANT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_get_invalid_input() {
-    run(&MAIL_DRAFT_GET_INVALID_INPUT, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_GET_INVALID_INPUT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_get_delegate_allowed() {
-    run(&MAIL_DRAFT_GET_DELEGATE_ALLOWED, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_GET_DELEGATE_ALLOWED).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_get_delegate_insufficient() {
-    run(&MAIL_DRAFT_GET_DELEGATE_INSUFFICIENT, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_GET_DELEGATE_INSUFFICIENT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_get_delegate_revoked() {
-    run(&MAIL_DRAFT_GET_DELEGATE_REVOKED, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_GET_DELEGATE_REVOKED).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_get_suspended() {
-    run(&MAIL_DRAFT_GET_SUSPENDED, Mutation::None)
-        .await
-        .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mail_draft_get_status_mutant() {
-    status_mutant(&MAIL_DRAFT_GET_SUCCESS).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mail_draft_get_no_tenant_filter_mutant() {
-    // Pitfall #4: absent must be empty so NoTenantFilter observes GOLDEN-DIFF instead of early absent panic.
-    let mutant = Case {
-        absent: &[],
-        ..MAIL_DRAFT_GET_SUCCESS
-    };
-    run(
-        &mutant,
-        Mutation::NoTenantFilter {
-            function: "mail_draft_get(bigint,bigint,uuid[])",
-            from: "d.mailbox_id=p_mailbox_id",
-        },
-    )
-    .await
-    .unwrap();
+    run(&MAIL_DRAFT_GET_SUSPENDED).await.unwrap();
 }
 
 // ============================================================================
@@ -390,10 +218,8 @@ async fn mail_draft_get_no_tenant_filter_mutant() {
 // ============================================================================
 
 const MAIL_DRAFT_OPEN_SUCCESS: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_FULL, SEED_DRAFT_MSG_SEED0],
-    effects: SHARED_DRAFT_EFFECTS,
     notify: &["tag:{seed.0}"],
     ..Case::new(
         FAMILY,
@@ -405,11 +231,9 @@ const MAIL_DRAFT_OPEN_SUCCESS: Case = Case {
 };
 
 const MAIL_DRAFT_OPEN_REPEAT: Case = Case {
-    mutator: true,
     repeat: true,
     toggles: DRAFT_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_FULL, SEED_DRAFT_MSG_SEED0],
-    effects: SHARED_DRAFT_EFFECTS,
     notify: &["tag:{seed.0}"],
     ..Case::new(
         FAMILY,
@@ -421,10 +245,8 @@ const MAIL_DRAFT_OPEN_REPEAT: Case = Case {
 };
 
 const MAIL_DRAFT_OPEN_NOT_FOUND: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_FULL],
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-open-not-found",
@@ -435,9 +257,7 @@ const MAIL_DRAFT_OPEN_NOT_FOUND: Case = Case {
 };
 
 const MAIL_DRAFT_OPEN_CROSS_TENANT: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
-    effects: FIXTURE_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-open-cross-tenant",
@@ -448,9 +268,7 @@ const MAIL_DRAFT_OPEN_CROSS_TENANT: Case = Case {
 };
 
 const MAIL_DRAFT_OPEN_INVALID_INPUT: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
-    effects: FIXTURE_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-open-invalid-input",
@@ -461,10 +279,8 @@ const MAIL_DRAFT_OPEN_INVALID_INPUT: Case = Case {
 };
 
 const MAIL_DRAFT_OPEN_DELEGATE_ALLOWED: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_SEND, SEED_DRAFT_MSG_SEED0],
-    effects: SHARED_DRAFT_EFFECTS,
     notify: &["tag:{seed.0}"],
     ..Case::new(
         FAMILY,
@@ -476,10 +292,8 @@ const MAIL_DRAFT_OPEN_DELEGATE_ALLOWED: Case = Case {
 };
 
 const MAIL_DRAFT_OPEN_DELEGATE_INSUFFICIENT: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_READ, SEED_DRAFT_MSG_SEED0],
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-open-delegate-insufficient",
@@ -490,11 +304,9 @@ const MAIL_DRAFT_OPEN_DELEGATE_INSUFFICIENT: Case = Case {
 };
 
 const MAIL_DRAFT_OPEN_DELEGATE_REVOKED: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_FULL, SEED_DRAFT_MSG_SEED0],
     between: &[REVOKE_SEED0],
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-open-delegate-revoked",
@@ -505,11 +317,9 @@ const MAIL_DRAFT_OPEN_DELEGATE_REVOKED: Case = Case {
 };
 
 const MAIL_DRAFT_OPEN_SUSPENDED: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_FULL, SEED_DRAFT_MSG_SEED0],
     between: SUSPEND_SEED0_BETWEEN,
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-open-suspended",
@@ -521,66 +331,47 @@ const MAIL_DRAFT_OPEN_SUSPENDED: Case = Case {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_open_success() {
-    run(&MAIL_DRAFT_OPEN_SUCCESS, Mutation::None).await.unwrap();
+    run(&MAIL_DRAFT_OPEN_SUCCESS).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_open_repeat() {
-    run(&MAIL_DRAFT_OPEN_REPEAT, Mutation::None).await.unwrap();
+    run(&MAIL_DRAFT_OPEN_REPEAT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_open_not_found() {
-    run(&MAIL_DRAFT_OPEN_NOT_FOUND, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_OPEN_NOT_FOUND).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_open_cross_tenant() {
-    run(&MAIL_DRAFT_OPEN_CROSS_TENANT, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_OPEN_CROSS_TENANT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_open_invalid_input() {
-    run(&MAIL_DRAFT_OPEN_INVALID_INPUT, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_OPEN_INVALID_INPUT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_open_delegate_allowed() {
-    run(&MAIL_DRAFT_OPEN_DELEGATE_ALLOWED, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_OPEN_DELEGATE_ALLOWED).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_open_delegate_insufficient() {
-    run(&MAIL_DRAFT_OPEN_DELEGATE_INSUFFICIENT, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_OPEN_DELEGATE_INSUFFICIENT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_open_delegate_revoked() {
-    run(&MAIL_DRAFT_OPEN_DELEGATE_REVOKED, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_OPEN_DELEGATE_REVOKED).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_open_suspended() {
-    run(&MAIL_DRAFT_OPEN_SUSPENDED, Mutation::None)
-        .await
-        .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mail_draft_open_status_mutant() {
-    status_mutant(&MAIL_DRAFT_OPEN_SUCCESS).await;
+    run(&MAIL_DRAFT_OPEN_SUSPENDED).await.unwrap();
 }
 
 // ============================================================================
@@ -588,7 +379,6 @@ async fn mail_draft_open_status_mutant() {
 // ============================================================================
 
 const MAIL_DRAFT_LEASE_SUCCESS: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[
         SEED_SHARED_MAILBOX_A,
@@ -597,7 +387,6 @@ const MAIL_DRAFT_LEASE_SUCCESS: Case = Case {
         SEED_DRAFT_MSG_SEED0,
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
-    effects: SHARED_DRAFT_EFFECTS,
     notify: &["tag:{seed.0}"],
     ..Case::new(
         FAMILY,
@@ -609,7 +398,6 @@ const MAIL_DRAFT_LEASE_SUCCESS: Case = Case {
 };
 
 const MAIL_DRAFT_LEASE_REPEAT: Case = Case {
-    mutator: true,
     repeat: true,
     toggles: DRAFT_TOGGLES,
     seed: &[
@@ -619,7 +407,6 @@ const MAIL_DRAFT_LEASE_REPEAT: Case = Case {
         SEED_DRAFT_MSG_SEED0,
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
-    effects: SHARED_DRAFT_EFFECTS,
     notify: &["tag:{seed.0}"],
     ..Case::new(
         FAMILY,
@@ -631,7 +418,6 @@ const MAIL_DRAFT_LEASE_REPEAT: Case = Case {
 };
 
 const MAIL_DRAFT_LEASE_STATE_MISMATCH: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[
         SEED_SHARED_MAILBOX_A,
@@ -639,7 +425,6 @@ const MAIL_DRAFT_LEASE_STATE_MISMATCH: Case = Case {
         SEED_DRAFT_MSG_SEED0,
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-lease-state-mismatch",
@@ -650,10 +435,8 @@ const MAIL_DRAFT_LEASE_STATE_MISMATCH: Case = Case {
 };
 
 const MAIL_DRAFT_LEASE_NOT_FOUND: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_FULL],
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-lease-not-found",
@@ -664,9 +447,7 @@ const MAIL_DRAFT_LEASE_NOT_FOUND: Case = Case {
 };
 
 const MAIL_DRAFT_LEASE_CROSS_TENANT: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
-    effects: FIXTURE_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-lease-cross-tenant",
@@ -677,9 +458,7 @@ const MAIL_DRAFT_LEASE_CROSS_TENANT: Case = Case {
 };
 
 const MAIL_DRAFT_LEASE_INVALID_INPUT: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
-    effects: FIXTURE_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-lease-invalid-input",
@@ -690,7 +469,6 @@ const MAIL_DRAFT_LEASE_INVALID_INPUT: Case = Case {
 };
 
 const MAIL_DRAFT_LEASE_DELEGATE_ALLOWED: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[
         SEED_SHARED_MAILBOX_A,
@@ -698,7 +476,6 @@ const MAIL_DRAFT_LEASE_DELEGATE_ALLOWED: Case = Case {
         SEED_DRAFT_MSG_SEED0,
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
-    effects: SHARED_DRAFT_EFFECTS,
     notify: &["tag:{seed.0}"],
     ..Case::new(
         FAMILY,
@@ -710,7 +487,6 @@ const MAIL_DRAFT_LEASE_DELEGATE_ALLOWED: Case = Case {
 };
 
 const MAIL_DRAFT_LEASE_DELEGATE_INSUFFICIENT: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[
         SEED_SHARED_MAILBOX_A,
@@ -718,7 +494,6 @@ const MAIL_DRAFT_LEASE_DELEGATE_INSUFFICIENT: Case = Case {
         SEED_DRAFT_MSG_SEED0,
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-lease-delegate-insufficient",
@@ -729,7 +504,6 @@ const MAIL_DRAFT_LEASE_DELEGATE_INSUFFICIENT: Case = Case {
 };
 
 const MAIL_DRAFT_LEASE_DELEGATE_REVOKED: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[
         SEED_SHARED_MAILBOX_A,
@@ -738,7 +512,6 @@ const MAIL_DRAFT_LEASE_DELEGATE_REVOKED: Case = Case {
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
     between: &[REVOKE_SEED0],
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-lease-delegate-revoked",
@@ -749,7 +522,6 @@ const MAIL_DRAFT_LEASE_DELEGATE_REVOKED: Case = Case {
 };
 
 const MAIL_DRAFT_LEASE_SUSPENDED: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[
         SEED_SHARED_MAILBOX_A,
@@ -758,7 +530,6 @@ const MAIL_DRAFT_LEASE_SUSPENDED: Case = Case {
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
     between: SUSPEND_SEED0_BETWEEN,
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-lease-suspended",
@@ -770,75 +541,52 @@ const MAIL_DRAFT_LEASE_SUSPENDED: Case = Case {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_lease_success() {
-    run(&MAIL_DRAFT_LEASE_SUCCESS, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_LEASE_SUCCESS).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_lease_repeat() {
-    run(&MAIL_DRAFT_LEASE_REPEAT, Mutation::None).await.unwrap();
+    run(&MAIL_DRAFT_LEASE_REPEAT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_lease_state_mismatch() {
-    run(&MAIL_DRAFT_LEASE_STATE_MISMATCH, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_LEASE_STATE_MISMATCH).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_lease_not_found() {
-    run(&MAIL_DRAFT_LEASE_NOT_FOUND, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_LEASE_NOT_FOUND).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_lease_cross_tenant() {
-    run(&MAIL_DRAFT_LEASE_CROSS_TENANT, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_LEASE_CROSS_TENANT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_lease_invalid_input() {
-    run(&MAIL_DRAFT_LEASE_INVALID_INPUT, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_LEASE_INVALID_INPUT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_lease_delegate_allowed() {
-    run(&MAIL_DRAFT_LEASE_DELEGATE_ALLOWED, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_LEASE_DELEGATE_ALLOWED).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_lease_delegate_insufficient() {
-    run(&MAIL_DRAFT_LEASE_DELEGATE_INSUFFICIENT, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_LEASE_DELEGATE_INSUFFICIENT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_lease_delegate_revoked() {
-    run(&MAIL_DRAFT_LEASE_DELEGATE_REVOKED, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_LEASE_DELEGATE_REVOKED).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_lease_suspended() {
-    run(&MAIL_DRAFT_LEASE_SUSPENDED, Mutation::None)
-        .await
-        .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mail_draft_lease_status_mutant() {
-    status_mutant(&MAIL_DRAFT_LEASE_SUCCESS).await;
+    run(&MAIL_DRAFT_LEASE_SUSPENDED).await.unwrap();
 }
 
 // ============================================================================
@@ -846,7 +594,6 @@ async fn mail_draft_lease_status_mutant() {
 // ============================================================================
 
 const MAIL_DRAFT_SAVE_SUCCESS: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[
         SEED_SHARED_MAILBOX_A,
@@ -854,7 +601,6 @@ const MAIL_DRAFT_SAVE_SUCCESS: Case = Case {
         SEED_DRAFT_MSG_SEED0,
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
-    effects: SHARED_DRAFT_EFFECTS,
     notify: &["tag:{seed.0}"],
     ..Case::new(
         FAMILY,
@@ -866,7 +612,6 @@ const MAIL_DRAFT_SAVE_SUCCESS: Case = Case {
 };
 
 const MAIL_DRAFT_SAVE_REPEAT: Case = Case {
-    mutator: true,
     repeat: true,
     toggles: DRAFT_TOGGLES,
     seed: &[
@@ -875,7 +620,6 @@ const MAIL_DRAFT_SAVE_REPEAT: Case = Case {
         SEED_DRAFT_MSG_SEED0,
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
-    effects: SHARED_DRAFT_EFFECTS,
     notify: &["tag:{seed.0}"],
     ..Case::new(
         FAMILY,
@@ -887,7 +631,6 @@ const MAIL_DRAFT_SAVE_REPEAT: Case = Case {
 };
 
 const MAIL_DRAFT_SAVE_STATE_MISMATCH: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[
         SEED_SHARED_MAILBOX_A,
@@ -895,7 +638,6 @@ const MAIL_DRAFT_SAVE_STATE_MISMATCH: Case = Case {
         SEED_DRAFT_MSG_SEED0,
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-save-state-mismatch",
@@ -906,7 +648,6 @@ const MAIL_DRAFT_SAVE_STATE_MISMATCH: Case = Case {
 };
 
 const MAIL_DRAFT_SAVE_NOT_FOUND: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[
         SEED_SHARED_MAILBOX_A,
@@ -915,7 +656,6 @@ const MAIL_DRAFT_SAVE_NOT_FOUND: Case = Case {
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
     between: &["DELETE FROM messages WHERE mailbox_id = {seed.0} AND id = {seed.1};"],
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-save-not-found",
@@ -926,9 +666,7 @@ const MAIL_DRAFT_SAVE_NOT_FOUND: Case = Case {
 };
 
 const MAIL_DRAFT_SAVE_CROSS_TENANT: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
-    effects: FIXTURE_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-save-cross-tenant",
@@ -939,9 +677,7 @@ const MAIL_DRAFT_SAVE_CROSS_TENANT: Case = Case {
 };
 
 const MAIL_DRAFT_SAVE_INVALID_INPUT: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
-    effects: FIXTURE_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-save-invalid-input",
@@ -952,7 +688,6 @@ const MAIL_DRAFT_SAVE_INVALID_INPUT: Case = Case {
 };
 
 const MAIL_DRAFT_SAVE_DELEGATE_ALLOWED: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[
         SEED_SHARED_MAILBOX_A,
@@ -960,7 +695,6 @@ const MAIL_DRAFT_SAVE_DELEGATE_ALLOWED: Case = Case {
         SEED_DRAFT_MSG_SEED0,
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
-    effects: SHARED_DRAFT_EFFECTS,
     notify: &["tag:{seed.0}"],
     ..Case::new(
         FAMILY,
@@ -972,7 +706,6 @@ const MAIL_DRAFT_SAVE_DELEGATE_ALLOWED: Case = Case {
 };
 
 const MAIL_DRAFT_SAVE_DELEGATE_INSUFFICIENT: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[
         SEED_SHARED_MAILBOX_A,
@@ -980,7 +713,6 @@ const MAIL_DRAFT_SAVE_DELEGATE_INSUFFICIENT: Case = Case {
         SEED_DRAFT_MSG_SEED0,
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-save-delegate-insufficient",
@@ -991,7 +723,6 @@ const MAIL_DRAFT_SAVE_DELEGATE_INSUFFICIENT: Case = Case {
 };
 
 const MAIL_DRAFT_SAVE_DELEGATE_REVOKED: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[
         SEED_SHARED_MAILBOX_A,
@@ -1000,7 +731,6 @@ const MAIL_DRAFT_SAVE_DELEGATE_REVOKED: Case = Case {
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
     between: &[REVOKE_SEED0],
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-save-delegate-revoked",
@@ -1011,7 +741,6 @@ const MAIL_DRAFT_SAVE_DELEGATE_REVOKED: Case = Case {
 };
 
 const MAIL_DRAFT_SAVE_SUSPENDED: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[
         SEED_SHARED_MAILBOX_A,
@@ -1020,7 +749,6 @@ const MAIL_DRAFT_SAVE_SUSPENDED: Case = Case {
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
     between: SUSPEND_SEED0_BETWEEN,
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-save-suspended",
@@ -1032,73 +760,52 @@ const MAIL_DRAFT_SAVE_SUSPENDED: Case = Case {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_save_success() {
-    run(&MAIL_DRAFT_SAVE_SUCCESS, Mutation::None).await.unwrap();
+    run(&MAIL_DRAFT_SAVE_SUCCESS).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_save_repeat() {
-    run(&MAIL_DRAFT_SAVE_REPEAT, Mutation::None).await.unwrap();
+    run(&MAIL_DRAFT_SAVE_REPEAT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_save_state_mismatch() {
-    run(&MAIL_DRAFT_SAVE_STATE_MISMATCH, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_SAVE_STATE_MISMATCH).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_save_not_found() {
-    run(&MAIL_DRAFT_SAVE_NOT_FOUND, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_SAVE_NOT_FOUND).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_save_cross_tenant() {
-    run(&MAIL_DRAFT_SAVE_CROSS_TENANT, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_SAVE_CROSS_TENANT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_save_invalid_input() {
-    run(&MAIL_DRAFT_SAVE_INVALID_INPUT, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_SAVE_INVALID_INPUT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_save_delegate_allowed() {
-    run(&MAIL_DRAFT_SAVE_DELEGATE_ALLOWED, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_SAVE_DELEGATE_ALLOWED).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_save_delegate_insufficient() {
-    run(&MAIL_DRAFT_SAVE_DELEGATE_INSUFFICIENT, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_SAVE_DELEGATE_INSUFFICIENT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_save_delegate_revoked() {
-    run(&MAIL_DRAFT_SAVE_DELEGATE_REVOKED, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_SAVE_DELEGATE_REVOKED).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_save_suspended() {
-    run(&MAIL_DRAFT_SAVE_SUSPENDED, Mutation::None)
-        .await
-        .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mail_draft_save_status_mutant() {
-    status_mutant(&MAIL_DRAFT_SAVE_SUCCESS).await;
+    run(&MAIL_DRAFT_SAVE_SUSPENDED).await.unwrap();
 }
 
 // ============================================================================
@@ -1106,7 +813,6 @@ async fn mail_draft_save_status_mutant() {
 // ============================================================================
 
 const MAIL_DRAFT_REPLACE_SUCCESS: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     // seed.0: shared mailbox; seed.1: old draft message; seed.2: Drafts tag.
     seed: &[
@@ -1116,9 +822,7 @@ const MAIL_DRAFT_REPLACE_SUCCESS: Case = Case {
         SEED_DRAFTS_TAG_SEED0,
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
-    effects: REPLACE_DRAFT_EFFECTS,
     notify: &["tag:{seed.0}"],
-    scrub: &[("/methodResponses/0/1/messageId", "new_message")],
     ..Case::new(
         FAMILY,
         "mail-draft-replace-success",
@@ -1129,7 +833,6 @@ const MAIL_DRAFT_REPLACE_SUCCESS: Case = Case {
 };
 
 const MAIL_DRAFT_REPLACE_REPEAT: Case = Case {
-    mutator: true,
     repeat: true,
     toggles: DRAFT_TOGGLES,
     seed: &[
@@ -1139,9 +842,7 @@ const MAIL_DRAFT_REPLACE_REPEAT: Case = Case {
         SEED_DRAFTS_TAG_SEED0,
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
-    effects: REPLACE_DRAFT_EFFECTS,
     notify: &["tag:{seed.0}"],
-    scrub: &[("/methodResponses/0/1/messageId", "new_message")],
     ..Case::new(
         FAMILY,
         "mail-draft-replace-repeat",
@@ -1152,7 +853,6 @@ const MAIL_DRAFT_REPLACE_REPEAT: Case = Case {
 };
 
 const MAIL_DRAFT_REPLACE_STATE_MISMATCH: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[
         SEED_SHARED_MAILBOX_A,
@@ -1161,7 +861,6 @@ const MAIL_DRAFT_REPLACE_STATE_MISMATCH: Case = Case {
         SEED_DRAFTS_TAG_SEED0,
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-replace-state-mismatch",
@@ -1172,7 +871,6 @@ const MAIL_DRAFT_REPLACE_STATE_MISMATCH: Case = Case {
 };
 
 const MAIL_DRAFT_REPLACE_NOT_FOUND: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[
         SEED_SHARED_MAILBOX_A,
@@ -1182,7 +880,6 @@ const MAIL_DRAFT_REPLACE_NOT_FOUND: Case = Case {
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
     between: &["DELETE FROM messages WHERE mailbox_id = {seed.0} AND id = {seed.1};"],
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-replace-not-found",
@@ -1193,9 +890,7 @@ const MAIL_DRAFT_REPLACE_NOT_FOUND: Case = Case {
 };
 
 const MAIL_DRAFT_REPLACE_CROSS_TENANT: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
-    effects: FIXTURE_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-replace-cross-tenant",
@@ -1206,9 +901,7 @@ const MAIL_DRAFT_REPLACE_CROSS_TENANT: Case = Case {
 };
 
 const MAIL_DRAFT_REPLACE_INVALID_INPUT: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
-    effects: FIXTURE_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-replace-invalid-input",
@@ -1219,7 +912,6 @@ const MAIL_DRAFT_REPLACE_INVALID_INPUT: Case = Case {
 };
 
 const MAIL_DRAFT_REPLACE_DELEGATE_ALLOWED: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[
         SEED_SHARED_MAILBOX_A,
@@ -1228,9 +920,7 @@ const MAIL_DRAFT_REPLACE_DELEGATE_ALLOWED: Case = Case {
         SEED_DRAFTS_TAG_SEED0,
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
-    effects: REPLACE_DRAFT_EFFECTS,
     notify: &["tag:{seed.0}"],
-    scrub: &[("/methodResponses/0/1/messageId", "new_message")],
     ..Case::new(
         FAMILY,
         "mail-draft-replace-delegate-allowed",
@@ -1241,7 +931,6 @@ const MAIL_DRAFT_REPLACE_DELEGATE_ALLOWED: Case = Case {
 };
 
 const MAIL_DRAFT_REPLACE_DELEGATE_INSUFFICIENT: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[
         SEED_SHARED_MAILBOX_A,
@@ -1250,7 +939,6 @@ const MAIL_DRAFT_REPLACE_DELEGATE_INSUFFICIENT: Case = Case {
         SEED_DRAFTS_TAG_SEED0,
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-replace-delegate-insufficient",
@@ -1261,7 +949,6 @@ const MAIL_DRAFT_REPLACE_DELEGATE_INSUFFICIENT: Case = Case {
 };
 
 const MAIL_DRAFT_REPLACE_DELEGATE_REVOKED: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[
         SEED_SHARED_MAILBOX_A,
@@ -1271,7 +958,6 @@ const MAIL_DRAFT_REPLACE_DELEGATE_REVOKED: Case = Case {
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
     between: &[REVOKE_SEED0],
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-replace-delegate-revoked",
@@ -1282,7 +968,6 @@ const MAIL_DRAFT_REPLACE_DELEGATE_REVOKED: Case = Case {
 };
 
 const MAIL_DRAFT_REPLACE_SUSPENDED: Case = Case {
-    mutator: true,
     toggles: DRAFT_TOGGLES,
     seed: &[
         SEED_SHARED_MAILBOX_A,
@@ -1292,7 +977,6 @@ const MAIL_DRAFT_REPLACE_SUSPENDED: Case = Case {
         SEED_DRAFT_SESSION_SEED0_MSG1,
     ],
     between: SUSPEND_SEED0_BETWEEN,
-    effects: SHARED_DRAFT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-draft-replace-suspended",
@@ -1304,77 +988,54 @@ const MAIL_DRAFT_REPLACE_SUSPENDED: Case = Case {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_replace_success() {
-    run(&MAIL_DRAFT_REPLACE_SUCCESS, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_REPLACE_SUCCESS).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_replace_repeat() {
-    run(&MAIL_DRAFT_REPLACE_REPEAT, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_REPLACE_REPEAT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_replace_state_mismatch() {
-    run(&MAIL_DRAFT_REPLACE_STATE_MISMATCH, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_REPLACE_STATE_MISMATCH).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_replace_not_found() {
-    run(&MAIL_DRAFT_REPLACE_NOT_FOUND, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_REPLACE_NOT_FOUND).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_replace_cross_tenant() {
-    run(&MAIL_DRAFT_REPLACE_CROSS_TENANT, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_REPLACE_CROSS_TENANT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_replace_invalid_input() {
-    run(&MAIL_DRAFT_REPLACE_INVALID_INPUT, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_REPLACE_INVALID_INPUT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_replace_delegate_allowed() {
-    run(&MAIL_DRAFT_REPLACE_DELEGATE_ALLOWED, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_REPLACE_DELEGATE_ALLOWED).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_replace_delegate_insufficient() {
-    run(&MAIL_DRAFT_REPLACE_DELEGATE_INSUFFICIENT, Mutation::None)
+    run(&MAIL_DRAFT_REPLACE_DELEGATE_INSUFFICIENT)
         .await
         .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_replace_delegate_revoked() {
-    run(&MAIL_DRAFT_REPLACE_DELEGATE_REVOKED, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_DRAFT_REPLACE_DELEGATE_REVOKED).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_draft_replace_suspended() {
-    run(&MAIL_DRAFT_REPLACE_SUSPENDED, Mutation::None)
-        .await
-        .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mail_draft_replace_status_mutant() {
-    status_mutant(&MAIL_DRAFT_REPLACE_SUCCESS).await;
+    run(&MAIL_DRAFT_REPLACE_SUSPENDED).await.unwrap();
 }
 
 // ============================================================================
@@ -1384,7 +1045,6 @@ async fn mail_draft_replace_status_mutant() {
 const MAIL_COMMENT_GET_SUCCESS: Case = Case {
     toggles: COMMENT_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_FULL, SEED_COMMENT_ROW_SEED0],
-    effects: SHARED_COMMENT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-comment-get-success",
@@ -1397,7 +1057,6 @@ const MAIL_COMMENT_GET_SUCCESS: Case = Case {
 const MAIL_COMMENT_GET_NOT_FOUND: Case = Case {
     toggles: COMMENT_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_FULL],
-    effects: SHARED_COMMENT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-comment-get-not-found",
@@ -1409,7 +1068,6 @@ const MAIL_COMMENT_GET_NOT_FOUND: Case = Case {
 
 const MAIL_COMMENT_GET_CROSS_TENANT: Case = Case {
     toggles: COMMENT_TOGGLES,
-    effects: FIXTURE_COMMENT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-comment-get-cross-tenant",
@@ -1422,7 +1080,6 @@ const MAIL_COMMENT_GET_CROSS_TENANT: Case = Case {
 const MAIL_COMMENT_GET_INVALID_INPUT: Case = Case {
     toggles: COMMENT_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_FULL],
-    effects: SHARED_COMMENT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-comment-get-invalid-input",
@@ -1435,7 +1092,6 @@ const MAIL_COMMENT_GET_INVALID_INPUT: Case = Case {
 const MAIL_COMMENT_GET_DELEGATE_ALLOWED: Case = Case {
     toggles: COMMENT_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_READ, SEED_COMMENT_ROW_SEED0],
-    effects: SHARED_COMMENT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-comment-get-delegate-allowed",
@@ -1448,7 +1104,6 @@ const MAIL_COMMENT_GET_DELEGATE_ALLOWED: Case = Case {
 const MAIL_COMMENT_GET_DELEGATE_INSUFFICIENT: Case = Case {
     toggles: COMMENT_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_CALENDAR],
-    effects: SHARED_COMMENT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-comment-get-delegate-insufficient",
@@ -1462,7 +1117,6 @@ const MAIL_COMMENT_GET_DELEGATE_REVOKED: Case = Case {
     toggles: COMMENT_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_READ],
     between: &[REVOKE_SEED0],
-    effects: SHARED_COMMENT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-comment-get-delegate-revoked",
@@ -1476,7 +1130,6 @@ const MAIL_COMMENT_GET_SUSPENDED: Case = Case {
     toggles: COMMENT_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_READ],
     between: SUSPEND_SEED0_BETWEEN,
-    effects: SHARED_COMMENT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-comment-get-suspended",
@@ -1488,63 +1141,42 @@ const MAIL_COMMENT_GET_SUSPENDED: Case = Case {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_comment_get_success() {
-    run(&MAIL_COMMENT_GET_SUCCESS, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_COMMENT_GET_SUCCESS).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_comment_get_not_found() {
-    run(&MAIL_COMMENT_GET_NOT_FOUND, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_COMMENT_GET_NOT_FOUND).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_comment_get_cross_tenant() {
-    run(&MAIL_COMMENT_GET_CROSS_TENANT, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_COMMENT_GET_CROSS_TENANT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_comment_get_invalid_input() {
-    run(&MAIL_COMMENT_GET_INVALID_INPUT, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_COMMENT_GET_INVALID_INPUT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_comment_get_delegate_allowed() {
-    run(&MAIL_COMMENT_GET_DELEGATE_ALLOWED, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_COMMENT_GET_DELEGATE_ALLOWED).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_comment_get_delegate_insufficient() {
-    run(&MAIL_COMMENT_GET_DELEGATE_INSUFFICIENT, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_COMMENT_GET_DELEGATE_INSUFFICIENT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_comment_get_delegate_revoked() {
-    run(&MAIL_COMMENT_GET_DELEGATE_REVOKED, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_COMMENT_GET_DELEGATE_REVOKED).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_comment_get_suspended() {
-    run(&MAIL_COMMENT_GET_SUSPENDED, Mutation::None)
-        .await
-        .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mail_comment_get_status_mutant() {
-    status_mutant(&MAIL_COMMENT_GET_SUCCESS).await;
+    run(&MAIL_COMMENT_GET_SUSPENDED).await.unwrap();
 }
 
 // ============================================================================
@@ -1552,7 +1184,6 @@ async fn mail_comment_get_status_mutant() {
 // ============================================================================
 
 const MAIL_COMMENT_SET_SUCCESS: Case = Case {
-    mutator: true,
     toggles: COMMENT_SET_TOGGLES,
     seed: &[
         SEED_SHARED_MAILBOX_A,
@@ -1560,7 +1191,6 @@ const MAIL_COMMENT_SET_SUCCESS: Case = Case {
         GRANT_F_READ,
         SEED_COMMENT_MSG_SEED0,
     ],
-    effects: SHARED_COMMENT_EFFECTS,
     notify: &["tag:{seed.0}"],
     ..Case::new(
         FAMILY,
@@ -1572,7 +1202,6 @@ const MAIL_COMMENT_SET_SUCCESS: Case = Case {
 };
 
 const MAIL_COMMENT_SET_REPEAT: Case = Case {
-    mutator: true,
     repeat: true,
     toggles: COMMENT_SET_TOGGLES,
     seed: &[
@@ -1581,7 +1210,6 @@ const MAIL_COMMENT_SET_REPEAT: Case = Case {
         GRANT_F_READ,
         SEED_COMMENT_MSG_SEED0,
     ],
-    effects: SHARED_COMMENT_EFFECTS,
     notify: &["tag:{seed.0}"],
     ..Case::new(
         FAMILY,
@@ -1593,10 +1221,8 @@ const MAIL_COMMENT_SET_REPEAT: Case = Case {
 };
 
 const MAIL_COMMENT_SET_STATE_MISMATCH: Case = Case {
-    mutator: true,
     toggles: COMMENT_SET_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_FULL, SEED_COMMENT_MSG_SEED0],
-    effects: SHARED_COMMENT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-comment-set-state-mismatch",
@@ -1607,10 +1233,8 @@ const MAIL_COMMENT_SET_STATE_MISMATCH: Case = Case {
 };
 
 const MAIL_COMMENT_SET_NOT_FOUND: Case = Case {
-    mutator: true,
     toggles: COMMENT_SET_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_FULL],
-    effects: SHARED_COMMENT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-comment-set-not-found",
@@ -1621,9 +1245,7 @@ const MAIL_COMMENT_SET_NOT_FOUND: Case = Case {
 };
 
 const MAIL_COMMENT_SET_CROSS_TENANT: Case = Case {
-    mutator: true,
     toggles: COMMENT_SET_TOGGLES,
-    effects: FIXTURE_COMMENT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-comment-set-cross-tenant",
@@ -1634,9 +1256,7 @@ const MAIL_COMMENT_SET_CROSS_TENANT: Case = Case {
 };
 
 const MAIL_COMMENT_SET_INVALID_INPUT: Case = Case {
-    mutator: true,
     toggles: COMMENT_SET_TOGGLES,
-    effects: FIXTURE_COMMENT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-comment-set-invalid-input",
@@ -1647,10 +1267,8 @@ const MAIL_COMMENT_SET_INVALID_INPUT: Case = Case {
 };
 
 const MAIL_COMMENT_SET_DELEGATE_ALLOWED: Case = Case {
-    mutator: true,
     toggles: COMMENT_SET_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_SEND, SEED_COMMENT_MSG_SEED0],
-    effects: SHARED_COMMENT_EFFECTS,
     notify: &["tag:{seed.0}"],
     ..Case::new(
         FAMILY,
@@ -1662,10 +1280,8 @@ const MAIL_COMMENT_SET_DELEGATE_ALLOWED: Case = Case {
 };
 
 const MAIL_COMMENT_SET_DELEGATE_INSUFFICIENT: Case = Case {
-    mutator: true,
     toggles: COMMENT_SET_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_READ, SEED_COMMENT_MSG_SEED0],
-    effects: SHARED_COMMENT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-comment-set-delegate-insufficient",
@@ -1676,11 +1292,9 @@ const MAIL_COMMENT_SET_DELEGATE_INSUFFICIENT: Case = Case {
 };
 
 const MAIL_COMMENT_SET_DELEGATE_REVOKED: Case = Case {
-    mutator: true,
     toggles: COMMENT_SET_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_FULL, SEED_COMMENT_MSG_SEED0],
     between: &[REVOKE_SEED0],
-    effects: SHARED_COMMENT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-comment-set-delegate-revoked",
@@ -1691,11 +1305,9 @@ const MAIL_COMMENT_SET_DELEGATE_REVOKED: Case = Case {
 };
 
 const MAIL_COMMENT_SET_SUSPENDED: Case = Case {
-    mutator: true,
     toggles: COMMENT_SET_TOGGLES,
     seed: &[SEED_SHARED_MAILBOX_A, GRANT_A_FULL, SEED_COMMENT_MSG_SEED0],
     between: SUSPEND_SEED0_BETWEEN,
-    effects: SHARED_COMMENT_EFFECTS,
     ..Case::new(
         FAMILY,
         "mail-comment-set-suspended",
@@ -1707,73 +1319,50 @@ const MAIL_COMMENT_SET_SUSPENDED: Case = Case {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_comment_set_success() {
-    run(&MAIL_COMMENT_SET_SUCCESS, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_COMMENT_SET_SUCCESS).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_comment_set_repeat() {
-    run(&MAIL_COMMENT_SET_REPEAT, Mutation::None).await.unwrap();
+    run(&MAIL_COMMENT_SET_REPEAT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_comment_set_state_mismatch() {
-    run(&MAIL_COMMENT_SET_STATE_MISMATCH, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_COMMENT_SET_STATE_MISMATCH).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_comment_set_not_found() {
-    run(&MAIL_COMMENT_SET_NOT_FOUND, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_COMMENT_SET_NOT_FOUND).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_comment_set_cross_tenant() {
-    run(&MAIL_COMMENT_SET_CROSS_TENANT, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_COMMENT_SET_CROSS_TENANT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_comment_set_invalid_input() {
-    run(&MAIL_COMMENT_SET_INVALID_INPUT, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_COMMENT_SET_INVALID_INPUT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_comment_set_delegate_allowed() {
-    run(&MAIL_COMMENT_SET_DELEGATE_ALLOWED, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_COMMENT_SET_DELEGATE_ALLOWED).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_comment_set_delegate_insufficient() {
-    run(&MAIL_COMMENT_SET_DELEGATE_INSUFFICIENT, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_COMMENT_SET_DELEGATE_INSUFFICIENT).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_comment_set_delegate_revoked() {
-    run(&MAIL_COMMENT_SET_DELEGATE_REVOKED, Mutation::None)
-        .await
-        .unwrap();
+    run(&MAIL_COMMENT_SET_DELEGATE_REVOKED).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_comment_set_suspended() {
-    run(&MAIL_COMMENT_SET_SUSPENDED, Mutation::None)
-        .await
-        .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mail_comment_set_status_mutant() {
-    status_mutant(&MAIL_COMMENT_SET_SUCCESS).await;
+    run(&MAIL_COMMENT_SET_SUSPENDED).await.unwrap();
 }

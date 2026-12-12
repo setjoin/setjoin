@@ -8,8 +8,11 @@ pub mod divfix;
 pub mod drain_oracle;
 #[allow(dead_code)]
 pub mod exchange_oracle;
+pub mod jmap_checks;
+pub mod jmap_effects;
 #[allow(dead_code, unused_imports)]
 pub mod jmap_email_oracle;
+pub mod jmap_mail;
 #[allow(dead_code, unused_imports)]
 pub mod mailsec_oracle;
 

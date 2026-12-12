@@ -1,5 +1,4 @@
-//! #377: JMAP Reminder/{get,dismiss,snooze} and Continuity/{get,present}
-//! recorded Go-parity oracle, mutants and WebSocket / readiness tests.
+//! Reminders and continuity through the mounted JMAP HTTP and WebSocket routes.
 #[allow(unused_imports)]
 use crate::common;
 #[allow(unused_imports)]
@@ -12,7 +11,7 @@ use base64::Engine as _;
 use futures_util::FutureExt;
 use http_body_util::BodyExt;
 use hyper::Request;
-use jmap_family_oracle::{run, Case, Mutation, CONTINUITY_KEY_ID, CONTINUITY_SEED};
+use jmap_family_oracle::{run, Case, CONTINUITY_SEED};
 use ring::signature::Ed25519KeyPair;
 use serde_json::{json, Value};
 use setjoin_conformance::fixture;
@@ -23,28 +22,6 @@ use setjoind::{Config, Gateway, RouteTable};
 use tokio::net::TcpListener;
 
 const MAIL_CAPS: &str = r#"["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]"#;
-
-const REMINDER_EFFECTS: &[(&str, &str)] = &[
-    (
-        "own",
-        "SELECT coalesce(jmap_reminder_state,0)::text || '|' || coalesce((SELECT string_agg(id::text || ':' || coalesce(dismissed_at::text,'null') || ':' || coalesce(snoozed_until::text,'null'), ',' ORDER BY id) FROM reminders WHERE mailbox_id = {a.mailbox}), '') FROM mailboxes WHERE id = {a.mailbox}",
-    ),
-    (
-        "foreign",
-        "SELECT coalesce(jmap_reminder_state,0)::text || '|' || coalesce((SELECT string_agg(id::text || ':' || coalesce(dismissed_at::text,'null') || ':' || coalesce(snoozed_until::text,'null'), ',' ORDER BY id) FROM reminders WHERE mailbox_id = {f.mailbox}), '') FROM mailboxes WHERE id = {f.mailbox}",
-    ),
-];
-
-const CONTINUITY_EFFECTS: &[(&str, &str)] = &[
-    (
-        "control",
-        "SELECT (continuity_last_wall_clock IS NOT NULL)::text || '|' || coalesce(continuity_last_boot_epoch::text,'null') FROM upgrade_control_state WHERE singleton",
-    ),
-    (
-        "witnesses",
-        "SELECT coalesce(string_agg(mailbox_id::text || ':' || timeline_generation::text || ':' || state_watermark::text || ':' || signal_class, ',' ORDER BY id), '') FROM continuity_client_witnesses WHERE mailbox_id IN ({a.mailbox},{f.mailbox})",
-    ),
-];
 
 const RECEIPTS_ON: &[(&str, bool)] = &[];
 
@@ -160,7 +137,6 @@ fn vars_newer_timeline_token(prior: &[String]) -> Result<Vec<(String, String)>, 
 const REMINDER_GET_SUCCESS: Case = Case {
     seed: SEED_OWN_AND_FOREIGN_REMINDER,
     absent: &["{seed.1}", "Foreign reminder"],
-    effects: REMINDER_EFFECTS,
     ..Case::new(
         "reminder",
         "reminder-get-success",
@@ -170,15 +146,9 @@ const REMINDER_GET_SUCCESS: Case = Case {
     )
 };
 
-const REMINDER_GET_NO_TENANT_MUTANT: Case = Case {
-    absent: &[],
-    ..REMINDER_GET_SUCCESS
-};
-
 const REMINDER_GET_CROSS_TENANT: Case = Case {
     seed: SEED_FOREIGN_REMINDER,
     absent: &["{seed.0}", "Foreign reminder"],
-    effects: REMINDER_EFFECTS,
     ..Case::new(
         "reminder",
         "reminder-get-cross-tenant",
@@ -189,7 +159,6 @@ const REMINDER_GET_CROSS_TENANT: Case = Case {
 };
 
 const REMINDER_GET_INVALID: Case = Case {
-    effects: REMINDER_EFFECTS,
     ..Case::new(
         "reminder",
         "reminder-get-invalid-input",
@@ -201,7 +170,6 @@ const REMINDER_GET_INVALID: Case = Case {
 
 const REMINDER_GET_DELEGATE_PERSONAL: Case = Case {
     seed: SEED_DELEGATE_FULL,
-    effects: REMINDER_EFFECTS,
     ..Case::new(
         "reminder",
         "reminder-get-delegate-personal",
@@ -212,9 +180,7 @@ const REMINDER_GET_DELEGATE_PERSONAL: Case = Case {
 };
 
 const REMINDER_DISMISS_SUCCESS: Case = Case {
-    mutator: true,
     seed: SEED_OWN_REMINDER,
-    effects: REMINDER_EFFECTS,
     notify: &["tag:{a.mailbox}"],
     ..Case::new(
         "reminder",
@@ -226,9 +192,7 @@ const REMINDER_DISMISS_SUCCESS: Case = Case {
 };
 
 const REMINDER_DISMISS_ALL: Case = Case {
-    mutator: true,
     seed: SEED_TWO_OWN_REMINDERS,
-    effects: REMINDER_EFFECTS,
     notify: &["tag:{a.mailbox}"],
     ..Case::new(
         "reminder",
@@ -240,10 +204,8 @@ const REMINDER_DISMISS_ALL: Case = Case {
 };
 
 const REMINDER_DISMISS_REPEAT: Case = Case {
-    mutator: true,
     repeat: true,
     seed: SEED_OWN_REMINDER,
-    effects: REMINDER_EFFECTS,
     notify: &["tag:{a.mailbox}"],
     ..Case::new(
         "reminder",
@@ -255,9 +217,7 @@ const REMINDER_DISMISS_REPEAT: Case = Case {
 };
 
 const REMINDER_DISMISS_CROSS_TENANT: Case = Case {
-    mutator: true,
     seed: SEED_FOREIGN_REMINDER,
-    effects: REMINDER_EFFECTS,
     ..Case::new(
         "reminder",
         "reminder-dismiss-cross-tenant",
@@ -268,9 +228,7 @@ const REMINDER_DISMISS_CROSS_TENANT: Case = Case {
 };
 
 const REMINDER_DISMISS_FOREIGN: Case = Case {
-    mutator: true,
     seed: SEED_FOREIGN_REMINDER,
-    effects: REMINDER_EFFECTS,
     ..Case::new(
         "reminder",
         "reminder-dismiss-foreign-object",
@@ -281,8 +239,6 @@ const REMINDER_DISMISS_FOREIGN: Case = Case {
 };
 
 const REMINDER_DISMISS_INVALID: Case = Case {
-    mutator: true,
-    effects: REMINDER_EFFECTS,
     ..Case::new(
         "reminder",
         "reminder-dismiss-invalid-input",
@@ -293,9 +249,7 @@ const REMINDER_DISMISS_INVALID: Case = Case {
 };
 
 const REMINDER_DISMISS_DELEGATE_PERSONAL: Case = Case {
-    mutator: true,
     seed: SEED_DELEGATE_FULL,
-    effects: REMINDER_EFFECTS,
     ..Case::new(
         "reminder",
         "reminder-dismiss-delegate-personal",
@@ -306,9 +260,7 @@ const REMINDER_DISMISS_DELEGATE_PERSONAL: Case = Case {
 };
 
 const REMINDER_SNOOZE_SUCCESS: Case = Case {
-    mutator: true,
     seed: SEED_OWN_REMINDER,
-    effects: REMINDER_EFFECTS,
     notify: &["tag:{a.mailbox}"],
     ..Case::new(
         "reminder",
@@ -320,10 +272,8 @@ const REMINDER_SNOOZE_SUCCESS: Case = Case {
 };
 
 const REMINDER_SNOOZE_REPEAT: Case = Case {
-    mutator: true,
     repeat: true,
     seed: SEED_OWN_REMINDER,
-    effects: REMINDER_EFFECTS,
     notify: &["tag:{a.mailbox}"],
     ..Case::new(
         "reminder",
@@ -335,9 +285,7 @@ const REMINDER_SNOOZE_REPEAT: Case = Case {
 };
 
 const REMINDER_SNOOZE_CROSS_TENANT: Case = Case {
-    mutator: true,
     seed: SEED_FOREIGN_REMINDER,
-    effects: REMINDER_EFFECTS,
     ..Case::new(
         "reminder",
         "reminder-snooze-cross-tenant",
@@ -348,9 +296,7 @@ const REMINDER_SNOOZE_CROSS_TENANT: Case = Case {
 };
 
 const REMINDER_SNOOZE_FOREIGN: Case = Case {
-    mutator: true,
     seed: SEED_FOREIGN_REMINDER,
-    effects: REMINDER_EFFECTS,
     ..Case::new(
         "reminder",
         "reminder-snooze-foreign-object",
@@ -361,9 +307,7 @@ const REMINDER_SNOOZE_FOREIGN: Case = Case {
 };
 
 const REMINDER_SNOOZE_INVALID: Case = Case {
-    mutator: true,
     seed: SEED_OWN_REMINDER,
-    effects: REMINDER_EFFECTS,
     ..Case::new(
         "reminder",
         "reminder-snooze-invalid-input",
@@ -374,8 +318,6 @@ const REMINDER_SNOOZE_INVALID: Case = Case {
 };
 
 const REMINDER_SNOOZE_INVALID_ID: Case = Case {
-    mutator: true,
-    effects: REMINDER_EFFECTS,
     ..Case::new(
         "reminder",
         "reminder-snooze-invalid-id",
@@ -386,9 +328,7 @@ const REMINDER_SNOOZE_INVALID_ID: Case = Case {
 };
 
 const REMINDER_SNOOZE_DELEGATE_PERSONAL: Case = Case {
-    mutator: true,
     seed: SEED_DELEGATE_FULL,
-    effects: REMINDER_EFFECTS,
     ..Case::new(
         "reminder",
         "reminder-snooze-delegate-personal",
@@ -399,10 +339,7 @@ const REMINDER_SNOOZE_DELEGATE_PERSONAL: Case = Case {
 };
 
 const CONTINUITY_GET_SUCCESS: Case = Case {
-    mutator: true,
     toggles: RECEIPTS_ON,
-    effects: CONTINUITY_EFFECTS,
-    scrub: &[("/methodResponses/0/1/token", "token")],
     restore_continuity: true,
     ..Case::new(
         "continuity",
@@ -414,11 +351,8 @@ const CONTINUITY_GET_SUCCESS: Case = Case {
 };
 
 const CONTINUITY_GET_REPEAT: Case = Case {
-    mutator: true,
     repeat: true,
     toggles: RECEIPTS_ON,
-    effects: CONTINUITY_EFFECTS,
-    scrub: &[("/methodResponses/0/1/token", "token")],
     restore_continuity: true,
     ..Case::new(
         "continuity",
@@ -430,9 +364,7 @@ const CONTINUITY_GET_REPEAT: Case = Case {
 };
 
 const CONTINUITY_GET_CROSS_TENANT: Case = Case {
-    mutator: true,
     toggles: RECEIPTS_ON,
-    effects: CONTINUITY_EFFECTS,
     restore_continuity: true,
     ..Case::new(
         "continuity",
@@ -444,9 +376,7 @@ const CONTINUITY_GET_CROSS_TENANT: Case = Case {
 };
 
 const CONTINUITY_GET_INVALID: Case = Case {
-    mutator: true,
     toggles: RECEIPTS_ON,
-    effects: CONTINUITY_EFFECTS,
     restore_continuity: true,
     ..Case::new(
         "continuity",
@@ -458,11 +388,8 @@ const CONTINUITY_GET_INVALID: Case = Case {
 };
 
 const CONTINUITY_GET_DELEGATE_ALLOWED: Case = Case {
-    mutator: true,
     toggles: RECEIPTS_ON,
     seed: SEED_DELEGATE_READ,
-    effects: CONTINUITY_EFFECTS,
-    scrub: &[("/methodResponses/0/1/token", "token")],
     restore_continuity: true,
     ..Case::new(
         "continuity",
@@ -474,10 +401,8 @@ const CONTINUITY_GET_DELEGATE_ALLOWED: Case = Case {
 };
 
 const CONTINUITY_GET_DELEGATE_INSUFFICIENT: Case = Case {
-    mutator: true,
     toggles: RECEIPTS_ON,
     seed: SEED_DELEGATE_CALENDAR,
-    effects: CONTINUITY_EFFECTS,
     restore_continuity: true,
     ..Case::new(
         "continuity",
@@ -489,11 +414,9 @@ const CONTINUITY_GET_DELEGATE_INSUFFICIENT: Case = Case {
 };
 
 const CONTINUITY_GET_DELEGATE_REVOKED: Case = Case {
-    mutator: true,
     toggles: RECEIPTS_ON,
     seed: SEED_DELEGATE_READ,
     between: REVOKE_DELEGATE,
-    effects: CONTINUITY_EFFECTS,
     restore_continuity: true,
     ..Case::new(
         "continuity",
@@ -505,11 +428,9 @@ const CONTINUITY_GET_DELEGATE_REVOKED: Case = Case {
 };
 
 const CONTINUITY_GET_SUSPENDED: Case = Case {
-    mutator: true,
     toggles: RECEIPTS_ON,
     seed: SEED_DELEGATE_READ,
     between: SUSPEND_FOREIGN,
-    effects: CONTINUITY_EFFECTS,
     restore_continuity: true,
     ..Case::new(
         "continuity",
@@ -523,11 +444,8 @@ const CONTINUITY_GET_SUSPENDED: Case = Case {
 // CONTINUITY_GET_DISABLED removed (#762): feature.client_recovery_receipts is retired and always enabled.
 
 const CONTINUITY_PRESENT_SUCCESS: Case = Case {
-    mutator: true,
     toggles: RECEIPTS_ON,
     setup: CONTINUITY_SETUP_OWN,
-    effects: CONTINUITY_EFFECTS,
-    scrub: &[("/methodResponses/0/1/token", "token")],
     restore_continuity: true,
     ..Case::new(
         "continuity",
@@ -539,12 +457,9 @@ const CONTINUITY_PRESENT_SUCCESS: Case = Case {
 };
 
 const CONTINUITY_PRESENT_REPEAT: Case = Case {
-    mutator: true,
     repeat: true,
     toggles: RECEIPTS_ON,
     setup: CONTINUITY_SETUP_OWN,
-    effects: CONTINUITY_EFFECTS,
-    scrub: &[("/methodResponses/0/1/token", "token")],
     restore_continuity: true,
     ..Case::new(
         "continuity",
@@ -556,13 +471,10 @@ const CONTINUITY_PRESENT_REPEAT: Case = Case {
 };
 
 const CONTINUITY_PRESENT_NEWER_TIMELINE: Case = Case {
-    mutator: true,
     toggles: RECEIPTS_ON,
     setup: CONTINUITY_SETUP_OWN,
     vars: vars_newer_timeline_token,
-    effects: CONTINUITY_EFFECTS,
     notify: &["continuity_signal_changed"],
-    scrub: &[("/methodResponses/0/1/token", "token")],
     restore_continuity: true,
     ..Case::new(
         "continuity",
@@ -574,9 +486,7 @@ const CONTINUITY_PRESENT_NEWER_TIMELINE: Case = Case {
 };
 
 const CONTINUITY_PRESENT_CROSS_TENANT: Case = Case {
-    mutator: true,
     toggles: RECEIPTS_ON,
-    effects: CONTINUITY_EFFECTS,
     restore_continuity: true,
     ..Case::new(
         "continuity",
@@ -588,9 +498,7 @@ const CONTINUITY_PRESENT_CROSS_TENANT: Case = Case {
 };
 
 const CONTINUITY_PRESENT_INVALID: Case = Case {
-    mutator: true,
     toggles: RECEIPTS_ON,
-    effects: CONTINUITY_EFFECTS,
     restore_continuity: true,
     ..Case::new(
         "continuity",
@@ -602,12 +510,9 @@ const CONTINUITY_PRESENT_INVALID: Case = Case {
 };
 
 const CONTINUITY_PRESENT_INVALID_SIGNATURE: Case = Case {
-    mutator: true,
     toggles: RECEIPTS_ON,
     setup: CONTINUITY_SETUP_OWN,
     vars: vars_bad_signature,
-    effects: CONTINUITY_EFFECTS,
-    scrub: &[("/methodResponses/0/1/token", "token")],
     restore_continuity: true,
     ..Case::new(
         "continuity",
@@ -619,12 +524,9 @@ const CONTINUITY_PRESENT_INVALID_SIGNATURE: Case = Case {
 };
 
 const CONTINUITY_PRESENT_EXPIRED: Case = Case {
-    mutator: true,
     toggles: RECEIPTS_ON,
     setup: CONTINUITY_SETUP_OWN,
     vars: vars_expired_token,
-    effects: CONTINUITY_EFFECTS,
-    scrub: &[("/methodResponses/0/1/token", "token")],
     restore_continuity: true,
     ..Case::new(
         "continuity",
@@ -636,12 +538,9 @@ const CONTINUITY_PRESENT_EXPIRED: Case = Case {
 };
 
 const CONTINUITY_PRESENT_UNKNOWN_KEY: Case = Case {
-    mutator: true,
     toggles: RECEIPTS_ON,
     setup: CONTINUITY_SETUP_OWN,
     vars: vars_unknown_key_token,
-    effects: CONTINUITY_EFFECTS,
-    scrub: &[("/methodResponses/0/1/token", "token")],
     restore_continuity: true,
     ..Case::new(
         "continuity",
@@ -653,12 +552,9 @@ const CONTINUITY_PRESENT_UNKNOWN_KEY: Case = Case {
 };
 
 const CONTINUITY_PRESENT_DELEGATE_ALLOWED: Case = Case {
-    mutator: true,
     toggles: RECEIPTS_ON,
     seed: SEED_DELEGATE_READ,
     setup: CONTINUITY_SETUP_DELEGATE,
-    effects: CONTINUITY_EFFECTS,
-    scrub: &[("/methodResponses/0/1/token", "token")],
     restore_continuity: true,
     ..Case::new(
         "continuity",
@@ -670,10 +566,8 @@ const CONTINUITY_PRESENT_DELEGATE_ALLOWED: Case = Case {
 };
 
 const CONTINUITY_PRESENT_DELEGATE_INSUFFICIENT: Case = Case {
-    mutator: true,
     toggles: RECEIPTS_ON,
     seed: SEED_DELEGATE_CALENDAR,
-    effects: CONTINUITY_EFFECTS,
     restore_continuity: true,
     ..Case::new(
         "continuity",
@@ -685,11 +579,9 @@ const CONTINUITY_PRESENT_DELEGATE_INSUFFICIENT: Case = Case {
 };
 
 const CONTINUITY_PRESENT_DELEGATE_REVOKED: Case = Case {
-    mutator: true,
     toggles: RECEIPTS_ON,
     seed: SEED_DELEGATE_READ,
     between: REVOKE_DELEGATE,
-    effects: CONTINUITY_EFFECTS,
     restore_continuity: true,
     ..Case::new(
         "continuity",
@@ -701,11 +593,9 @@ const CONTINUITY_PRESENT_DELEGATE_REVOKED: Case = Case {
 };
 
 const CONTINUITY_PRESENT_SUSPENDED: Case = Case {
-    mutator: true,
     toggles: RECEIPTS_ON,
     seed: SEED_DELEGATE_READ,
     between: SUSPEND_FOREIGN,
-    effects: CONTINUITY_EFFECTS,
     restore_continuity: true,
     ..Case::new(
         "continuity",
@@ -718,142 +608,103 @@ const CONTINUITY_PRESENT_SUSPENDED: Case = Case {
 
 // CONTINUITY_PRESENT_DISABLED removed (#762): feature.client_recovery_receipts is retired and always enabled.
 
-macro_rules! oracle_case {
+macro_rules! jmap_test {
     ($name:ident, $case:expr) => {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn $name() -> Result<(), BoxError> {
-            run(&$case, Mutation::None).await
+            run(&$case).await
         }
     };
 }
 
-macro_rules! status_mutant {
-    ($name:ident, $case:expr) => {
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn $name() -> Result<(), BoxError> {
-            let Some(_) = Db::for_case(stringify!($name)) else {
-                return Ok(());
-            };
-            let diff = run(&$case, Mutation::Status)
-                .await
-                .expect_err("changed status must fail")
-                .to_string();
-            assert!(diff.contains("/response/status"), "{diff}");
-            println!(
-                "MUTANT-REJECTED: POST /jmap {} :: changed-status",
-                $case.method
-            );
-            Ok(())
-        }
-    };
-}
-
-oracle_case!(reminder_get_success, REMINDER_GET_SUCCESS);
-oracle_case!(reminder_get_cross_tenant, REMINDER_GET_CROSS_TENANT);
-oracle_case!(reminder_get_invalid_input, REMINDER_GET_INVALID);
-oracle_case!(
+jmap_test!(reminder_get_success, REMINDER_GET_SUCCESS);
+jmap_test!(reminder_get_cross_tenant, REMINDER_GET_CROSS_TENANT);
+jmap_test!(reminder_get_invalid_input, REMINDER_GET_INVALID);
+jmap_test!(
     reminder_get_delegate_personal,
     REMINDER_GET_DELEGATE_PERSONAL
 );
 
-oracle_case!(reminder_dismiss_success, REMINDER_DISMISS_SUCCESS);
-oracle_case!(reminder_dismiss_all, REMINDER_DISMISS_ALL);
-oracle_case!(reminder_dismiss_repeat, REMINDER_DISMISS_REPEAT);
-oracle_case!(reminder_dismiss_cross_tenant, REMINDER_DISMISS_CROSS_TENANT);
-oracle_case!(reminder_dismiss_foreign_object, REMINDER_DISMISS_FOREIGN);
-oracle_case!(reminder_dismiss_invalid_input, REMINDER_DISMISS_INVALID);
-oracle_case!(
+jmap_test!(reminder_dismiss_success, REMINDER_DISMISS_SUCCESS);
+jmap_test!(reminder_dismiss_all, REMINDER_DISMISS_ALL);
+jmap_test!(reminder_dismiss_repeat, REMINDER_DISMISS_REPEAT);
+jmap_test!(reminder_dismiss_cross_tenant, REMINDER_DISMISS_CROSS_TENANT);
+jmap_test!(reminder_dismiss_foreign_object, REMINDER_DISMISS_FOREIGN);
+jmap_test!(reminder_dismiss_invalid_input, REMINDER_DISMISS_INVALID);
+jmap_test!(
     reminder_dismiss_delegate_personal,
     REMINDER_DISMISS_DELEGATE_PERSONAL
 );
 
-oracle_case!(reminder_snooze_success, REMINDER_SNOOZE_SUCCESS);
-oracle_case!(reminder_snooze_repeat, REMINDER_SNOOZE_REPEAT);
-oracle_case!(reminder_snooze_cross_tenant, REMINDER_SNOOZE_CROSS_TENANT);
-oracle_case!(reminder_snooze_foreign_object, REMINDER_SNOOZE_FOREIGN);
-oracle_case!(reminder_snooze_invalid_input, REMINDER_SNOOZE_INVALID);
-oracle_case!(reminder_snooze_invalid_id, REMINDER_SNOOZE_INVALID_ID);
-oracle_case!(
+jmap_test!(reminder_snooze_success, REMINDER_SNOOZE_SUCCESS);
+jmap_test!(reminder_snooze_repeat, REMINDER_SNOOZE_REPEAT);
+jmap_test!(reminder_snooze_cross_tenant, REMINDER_SNOOZE_CROSS_TENANT);
+jmap_test!(reminder_snooze_foreign_object, REMINDER_SNOOZE_FOREIGN);
+jmap_test!(reminder_snooze_invalid_input, REMINDER_SNOOZE_INVALID);
+jmap_test!(reminder_snooze_invalid_id, REMINDER_SNOOZE_INVALID_ID);
+jmap_test!(
     reminder_snooze_delegate_personal,
     REMINDER_SNOOZE_DELEGATE_PERSONAL
 );
 
-oracle_case!(continuity_get_success, CONTINUITY_GET_SUCCESS);
-oracle_case!(continuity_get_repeat, CONTINUITY_GET_REPEAT);
-oracle_case!(continuity_get_cross_tenant, CONTINUITY_GET_CROSS_TENANT);
-oracle_case!(continuity_get_invalid_input, CONTINUITY_GET_INVALID);
-oracle_case!(
+jmap_test!(continuity_get_success, CONTINUITY_GET_SUCCESS);
+jmap_test!(continuity_get_repeat, CONTINUITY_GET_REPEAT);
+jmap_test!(continuity_get_cross_tenant, CONTINUITY_GET_CROSS_TENANT);
+jmap_test!(continuity_get_invalid_input, CONTINUITY_GET_INVALID);
+jmap_test!(
     continuity_get_delegate_allowed,
     CONTINUITY_GET_DELEGATE_ALLOWED
 );
-oracle_case!(
+jmap_test!(
     continuity_get_delegate_insufficient,
     CONTINUITY_GET_DELEGATE_INSUFFICIENT
 );
-oracle_case!(
+jmap_test!(
     continuity_get_delegate_revoked,
     CONTINUITY_GET_DELEGATE_REVOKED
 );
-oracle_case!(continuity_get_suspended, CONTINUITY_GET_SUSPENDED);
+jmap_test!(continuity_get_suspended, CONTINUITY_GET_SUSPENDED);
 // continuity_get_disabled removed (#762): feature.client_recovery_receipts retired.
 
-oracle_case!(continuity_present_success, CONTINUITY_PRESENT_SUCCESS);
-oracle_case!(continuity_present_repeat, CONTINUITY_PRESENT_REPEAT);
-oracle_case!(
+jmap_test!(continuity_present_success, CONTINUITY_PRESENT_SUCCESS);
+jmap_test!(continuity_present_repeat, CONTINUITY_PRESENT_REPEAT);
+jmap_test!(
     continuity_present_newer_timeline,
     CONTINUITY_PRESENT_NEWER_TIMELINE
 );
-oracle_case!(
+jmap_test!(
     continuity_present_cross_tenant,
     CONTINUITY_PRESENT_CROSS_TENANT
 );
-oracle_case!(continuity_present_invalid_input, CONTINUITY_PRESENT_INVALID);
-oracle_case!(
+jmap_test!(continuity_present_invalid_input, CONTINUITY_PRESENT_INVALID);
+jmap_test!(
     continuity_present_invalid_signature,
     CONTINUITY_PRESENT_INVALID_SIGNATURE
 );
-oracle_case!(continuity_present_expired, CONTINUITY_PRESENT_EXPIRED);
-oracle_case!(
+jmap_test!(continuity_present_expired, CONTINUITY_PRESENT_EXPIRED);
+jmap_test!(
     continuity_present_unknown_key,
     CONTINUITY_PRESENT_UNKNOWN_KEY
 );
-oracle_case!(
+jmap_test!(
     continuity_present_delegate_allowed,
     CONTINUITY_PRESENT_DELEGATE_ALLOWED
 );
-oracle_case!(
+jmap_test!(
     continuity_present_delegate_insufficient,
     CONTINUITY_PRESENT_DELEGATE_INSUFFICIENT
 );
-oracle_case!(
+jmap_test!(
     continuity_present_delegate_revoked,
     CONTINUITY_PRESENT_DELEGATE_REVOKED
 );
-oracle_case!(continuity_present_suspended, CONTINUITY_PRESENT_SUSPENDED);
+jmap_test!(continuity_present_suspended, CONTINUITY_PRESENT_SUSPENDED);
 // continuity_present_disabled removed (#762): feature.client_recovery_receipts retired.
-
-status_mutant!(mutant_reminder_get_status, REMINDER_GET_SUCCESS);
-status_mutant!(mutant_reminder_dismiss_status, REMINDER_DISMISS_SUCCESS);
-status_mutant!(mutant_reminder_snooze_status, REMINDER_SNOOZE_SUCCESS);
-status_mutant!(mutant_continuity_get_status, CONTINUITY_GET_SUCCESS);
-status_mutant!(mutant_continuity_present_status, CONTINUITY_PRESENT_SUCCESS);
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mutant_reminder_get_no_tenant_filter() -> Result<(), BoxError> {
-    run(
-        &REMINDER_GET_NO_TENANT_MUTANT,
-        Mutation::NoTenantFilter {
-            function: "reminders_get(bigint,integer)",
-            from: "r.mailbox_id = p_mailbox_id",
-        },
-    )
-    .await
-}
 
 /// Auth-first & native fallback test (#377/#356): `/jmap` denies unauthenticated
 /// callers with `401` before body parsing, admits authenticated callers cleanly
-/// (`Core/echo` -> `200` with zero Go hops), and answers authenticated
-/// `Continuity/*` natively with `forbidden` (zero Go hops) when the continuity
+/// (`Core/echo` -> `200`), and answers authenticated
+/// `Continuity/*` natively with `forbidden` when the continuity
 /// signing key is absent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn continuity_without_signer_returns_forbidden_natively() -> Result<(), BoxError> {

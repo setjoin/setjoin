@@ -89,7 +89,7 @@ fn get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             ("ids", Kind::Strings),
             ("properties", Kind::Strings),
         ];
-        let args = args::decode(cx.args(), "", FIELDS)?;
+        let args = args::decode(cx.args(), FIELDS)?;
         let scope = seam::resolve(cx, args.str("accountId")).await?;
         let (ids, bad) = match args.strings("ids") {
             Some(raw) => seam::parse_id_list(raw),
@@ -106,7 +106,7 @@ fn get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 fn changes<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async {
         const FIELDS: &[(&str, Kind)] = &[("accountId", Kind::Str), ("sinceState", Kind::Str)];
-        let args = args::decode(cx.args(), "", FIELDS)?;
+        let args = args::decode(cx.args(), FIELDS)?;
         let scope = seam::resolve(cx, args.str("accountId")).await?;
         let since = args.str("sinceState");
         seam::since_state(since)?;
@@ -121,7 +121,7 @@ fn changes<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 fn set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async {
         const FIELDS: &[(&str, Kind)] = &[("accountId", Kind::Str), ("update", Kind::Raw)];
-        let args = args::decode(cx.args(), "", FIELDS)?;
+        let args = args::decode(cx.args(), FIELDS)?;
         let scope = seam::resolve(cx, args.str("accountId")).await?;
         let Some(update) = args.raw("update").filter(|raw| {
             *raw != "null"
@@ -152,7 +152,7 @@ fn set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 fn get_shared<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async {
         const FIELDS: &[(&str, Kind)] = &[("accountId", Kind::Str), ("ownerEmail", Kind::Str)];
-        let args = args::decode(cx.args(), "", FIELDS)?;
+        let args = args::decode(cx.args(), FIELDS)?;
         let scope = seam::resolve(cx, args.str("accountId")).await?;
         let owner_email = args.str("ownerEmail");
         if owner_email.is_empty() {
@@ -172,7 +172,7 @@ fn get_shared<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 fn share_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async {
         const FIELDS: &[(&str, Kind)] = &[("accountId", Kind::Str), ("calendarId", Kind::Str)];
-        let args = args::decode(cx.args(), "", FIELDS)?;
+        let args = args::decode(cx.args(), FIELDS)?;
         let scope = seam::resolve(cx, args.str("accountId")).await?;
         let Some(calendar_id) = super::parse_id(args.str("calendarId")) else {
             return Err(MethodError::new("invalidArguments", "invalid calendarId"));
@@ -193,7 +193,7 @@ fn share_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             ("grants", Kind::Raw),
             ("revokes", Kind::Raw),
         ];
-        let args = args::decode(cx.args(), "", FIELDS)?;
+        let args = args::decode(cx.args(), FIELDS)?;
         let scope = seam::resolve(cx, args.str("accountId")).await?;
         let Some(calendar_id) = super::parse_id(args.str("calendarId")) else {
             return Err(MethodError::new("invalidArguments", "invalid calendarId"));

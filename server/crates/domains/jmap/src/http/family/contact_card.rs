@@ -78,7 +78,6 @@ fn contact_card_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("ids", Kind::Strings),
@@ -108,7 +107,6 @@ fn contact_card_query<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("filter", Kind::Raw),
@@ -146,7 +144,6 @@ fn contact_card_changes<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "",
             &[("accountId", Kind::Str), ("sinceState", Kind::Str)],
         )?;
         let scope = resolve(cx, args.str("accountId")).await?;
@@ -170,7 +167,6 @@ fn contact_card_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "SetRequest",
             &[
                 ("accountId", Kind::Str),
                 ("create", Kind::Raw),
@@ -200,7 +196,7 @@ fn contact_card_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn contact_card_find_duplicates<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        let args = args::decode(cx.args(), "", &[("accountId", Kind::Str)])?;
+        let args = args::decode(cx.args(), &[("accountId", Kind::Str)])?;
         let scope = resolve(cx, args.str("accountId")).await?;
         let raw = read(cx, &scope, read_sql!(FAMILY_CONTACT_FIND_DUPLICATES), &[]).await?;
         Ok(Answer {
@@ -214,7 +210,6 @@ fn contact_card_merge<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("keepId", Kind::Str),
@@ -243,7 +238,6 @@ fn contact_card_gal_search<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("text", Kind::Str),
@@ -269,7 +263,7 @@ fn contact_card_gal_search<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn contact_card_directory_tree<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        let args = args::decode(cx.args(), "", &[("accountId", Kind::Str)])?;
+        let args = args::decode(cx.args(), &[("accountId", Kind::Str)])?;
         let scope = resolve(cx, args.str("accountId")).await?;
         let raw = read(cx, &scope, read_sql!(FAMILY_DIRECTORY_TREE), &[]).await?;
         Ok(Answer {
@@ -283,10 +277,9 @@ fn contact_card_directory_members<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
-                ("departmentId", Kind::Int64),
+                ("departmentId", Kind::Int),
                 ("offset", Kind::Int),
                 ("limit", Kind::Int),
             ],
@@ -317,7 +310,6 @@ fn contact_card_directory_search<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         let args = args::decode(
             cx.args(),
-            "",
             &[
                 ("accountId", Kind::Str),
                 ("query", Kind::Str),

@@ -129,7 +129,7 @@ pub(crate) const WORKER_TASK_METHODS: &[&str] = &[
 /// Go handlers whose reducer errors go through `calendarA3Error`
 /// (calendar_a3.go:30: BZ001 is `forbidden "not authorized for this
 /// calendar"`); every other method uses `mapReducerErr`. The seam selects the
-/// projection from this table by method; sorted and drift-tested against Go.
+/// projection from this table by method; sorted and drift-tested against the shared method table.
 pub(crate) const CALENDAR_A3_METHODS: &[&str] = &[
     "Calendar/delegateList",
     "Calendar/getShared",
@@ -316,7 +316,8 @@ mod tests {
     use super::literals;
     use super::{CALENDAR_A3_METHODS, WORKER_METHODS, WORKER_TASK_METHODS};
 
-    const GOLDEN: &str = include_str!("../../../../../../../bins/setjoind/data/jmap_methods.golden");
+    const METHOD_METADATA: &str =
+        include_str!("../../../../../../../bins/setjoind/data/jmap_methods.tsv");
 
     /// Substrings no scanned file may contain once its exact exceptions are removed.
     const FORBIDDEN: &[&str] = &[
@@ -811,16 +812,16 @@ mod tests {
         }
         for name in WORKER_METHODS {
             assert!(
-                GOLDEN
+                METHOD_METADATA
                     .lines()
                     .any(|line| line.starts_with(&format!("{name}\t"))),
-                "{name} is not in methods.golden"
+                "{name} is not in jmap_methods.tsv"
             );
         }
     }
 
     /// `CALENDAR_A3_METHODS` stays sorted, unique, non-empty, and registered in
-    /// `jmap_methods.golden`.
+    /// `jmap_methods.tsv`.
     #[test]
     fn calendar_projection_methods_are_sorted_and_registered() {
         assert!(!CALENDAR_A3_METHODS.is_empty());
@@ -833,10 +834,10 @@ mod tests {
         );
         for name in CALENDAR_A3_METHODS {
             assert!(
-                GOLDEN
+                METHOD_METADATA
                     .lines()
                     .any(|line| line.starts_with(&format!("{name}\t"))),
-                "{name} is not in jmap_methods.golden"
+                "{name} is not in jmap_methods.tsv"
             );
         }
     }

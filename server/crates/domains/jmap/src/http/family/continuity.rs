@@ -260,7 +260,7 @@ fn get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             MethodError::new("forbidden", "client continuity receipts are disabled")
         })?;
         const FIELDS: &[(&str, Kind)] = &[("accountId", Kind::Str)];
-        let args = args::decode(cx.args(), "continuityGetArgs", FIELDS)
+        let args = args::decode(cx.args(), FIELDS)
             .map_err(|_| MethodError::new("invalidArguments", "invalid continuity request"))?;
         let account_id = args.str("accountId");
         let scope = resolve(cx, account_id).await?;
@@ -297,7 +297,7 @@ fn present<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             MethodError::new("forbidden", "client continuity receipts are disabled")
         })?;
         const FIELDS: &[(&str, Kind)] = &[("accountId", Kind::Str), ("token", Kind::Str)];
-        let args = args::decode(cx.args(), "continuityPresentArgs", FIELDS)
+        let args = args::decode(cx.args(), FIELDS)
             .map_err(|_| MethodError::new("invalidArguments", "invalid continuity witness"))?;
         let account_id = args.str("accountId");
         let token = args.str("token");

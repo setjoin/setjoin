@@ -91,6 +91,17 @@ pub fn api_headers(
     request_id: &str,
     extra: &[(&str, &str)],
 ) -> Result<(), String> {
+    api_headers_with_cache(headers, request_id, "no-store", extra)
+}
+
+/// Event streams use no-cache while keeping the full API header contract.
+/// Require exactly one cache instruction and the caller's request ID.
+pub fn api_headers_with_cache(
+    headers: &HeaderMap,
+    request_id: &str,
+    cache: &str,
+    extra: &[(&str, &str)],
+) -> Result<(), String> {
     const POLICY:&str="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; \
         style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; \
         connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; \
@@ -103,7 +114,7 @@ pub fn api_headers(
         ("cross-origin-opener-policy","same-origin"),
         ("permissions-policy","camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"),
         ("content-security-policy",POLICY),
-        ("cache-control","no-store")
+        ("cache-control",cache)
     ];
     for &(key, value) in fixed.iter().chain(extra) {
         header(headers, key, Some(value))?;

@@ -252,7 +252,7 @@ struct NotificationPreferencesSetCanonical<'a> {
 fn run_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async {
         const FIELDS: &[(&str, Kind)] = &[("accountId", Kind::Str), ("ids", Kind::Strings)];
-        let args = decode(cx.args(), "", FIELDS)?;
+        let args = decode(cx.args(), FIELDS)?;
         let ids = args.strings("ids");
         if ids.is_some_and(|list| list.len() > 256) {
             return Err(MethodError::new(
@@ -283,7 +283,7 @@ fn run_changes<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             ("sinceState", Kind::Str),
             ("maxChanges", Kind::Int),
         ];
-        let args = decode(cx.args(), "", FIELDS)?;
+        let args = decode(cx.args(), FIELDS)?;
         let since = args.str("sinceState");
         since_state(since)?;
         let raw_max = args.int("maxChanges");
@@ -320,7 +320,7 @@ fn run_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             ("dueAt", Kind::Str),
             ("reason", Kind::Str),
         ];
-        let args = decode(cx.args(), "", FIELDS)?;
+        let args = decode(cx.args(), FIELDS)?;
         let operation_id = parse_nonzero_uuid(args.str("operationId"))
             .ok_or_else(|| invalid("operationId must be a non-zero UUID"))?;
         let expected = parse_non_negative_decimal(args.str("expectedGeneration"))
@@ -389,7 +389,7 @@ fn run_action<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             ("actionKind", Kind::Str),
             ("targetId", Kind::Str),
         ];
-        let args = decode(cx.args(), "", FIELDS)?;
+        let args = decode(cx.args(), FIELDS)?;
         let operation_id = parse_nonzero_uuid(args.str("operationId"))
             .ok_or_else(|| invalid("operationId must be a non-zero UUID"))?;
         let expected = parse_positive_decimal(args.str("expectedGeneration"))
@@ -451,7 +451,7 @@ fn run_collaborators_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             ("query", Kind::Str),
             ("limit", Kind::Int),
         ];
-        let args = decode(cx.args(), "", FIELDS)?;
+        let args = decode(cx.args(), FIELDS)?;
         let query = args.str("query");
         if query.len() > 128 {
             return Err(invalid("query is too long"));
@@ -482,7 +482,7 @@ fn run_collaborators_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 fn run_policy_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async {
         const FIELDS: &[(&str, Kind)] = &[("accountId", Kind::Str)];
-        let args = decode(cx.args(), "", FIELDS)?;
+        let args = decode(cx.args(), FIELDS)?;
         let scope = resolve(cx, args.str("accountId")).await?;
         let raw = read(cx, &scope, read_sql!(FAMILY_MAIL_WORK_SLA_POLICY_GET), &[]).await?;
         Ok(Answer {
@@ -505,7 +505,7 @@ fn run_policy_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             ("holidays", Kind::Strings),
             ("slaMinutes", Kind::Int),
         ];
-        let args = decode(cx.args(), "", FIELDS)?;
+        let args = decode(cx.args(), FIELDS)?;
         let operation_id = parse_nonzero_uuid(args.str("operationId"))
             .ok_or_else(|| invalid("operationId must be a non-zero UUID"))?;
         let expected = parse_non_negative_decimal(args.str("expectedGeneration"))
@@ -585,7 +585,7 @@ fn run_policy_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 fn run_notification_preferences_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async {
         const FIELDS: &[(&str, Kind)] = &[("accountId", Kind::Str)];
-        let args = decode(cx.args(), "", FIELDS)?;
+        let args = decode(cx.args(), FIELDS)?;
         let scope = resolve(cx, args.str("accountId")).await?;
         let raw = read(
             cx,
@@ -612,7 +612,7 @@ fn run_notification_preferences_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             ("digestHour", Kind::Int),
             ("expectedGeneration", Kind::Str),
         ];
-        let args = decode(cx.args(), "", FIELDS)?;
+        let args = decode(cx.args(), FIELDS)?;
         let operation_id = parse_nonzero_uuid(args.str("operationId"))
             .ok_or_else(|| invalid("operationId must be a non-zero UUID"))?;
         let expected = parse_non_negative_decimal(args.str("expectedGeneration"))
@@ -664,7 +664,7 @@ fn run_metrics_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             ("to", Kind::Str),
             ("policyVersion", Kind::Int),
         ];
-        let args = decode(cx.args(), "", FIELDS)?;
+        let args = decode(cx.args(), FIELDS)?;
         let from = parse_ymd(args.str("from")).ok_or_else(|| invalid("from must be YYYY-MM-DD"))?;
         let to = parse_ymd(args.str("to"))
             .ok_or_else(|| invalid("to must be YYYY-MM-DD, on or after from, within 366 days"))?;

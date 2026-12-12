@@ -1288,7 +1288,8 @@ mod tests {
     use super::*;
     use crate::http::family::{always, Gate, Method, Reply};
 
-    const GOLDEN: &str = include_str!("../../../../../../../bins/setjoind/data/jmap_methods.golden");
+    const METHOD_METADATA: &str =
+        include_str!("../../../../../../../bins/setjoind/data/jmap_methods.tsv");
 
     #[test]
     fn owner_bound_accepts_only_anchored_reducer_calls() {
@@ -1453,10 +1454,10 @@ mod tests {
             let (method, command, sql) = statement.spec();
             assert!(methods.insert(method), "{method} has exactly one statement");
             assert!(
-                GOLDEN
+                METHOD_METADATA
                     .lines()
                     .any(|line| line.starts_with(&format!("{method}\t"))),
-                "{method} is not in methods.golden"
+                "{method} is not in jmap_methods.tsv"
             );
             assert!(!WORKER_METHODS.contains(&method), "{method}");
             let numbers: BTreeSet<usize> = placeholder

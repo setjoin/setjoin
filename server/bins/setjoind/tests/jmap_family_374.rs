@@ -1,10 +1,10 @@
-//! #374: frozen-Go MailWork/* JMAP family HTTP/effect oracle, replayed with no upstream.
+//! Shared mail work through the mounted JMAP HTTP and WebSocket routes.
 
 #[allow(unused_imports)]
 use crate::jmap_family_oracle;
 
-use jmap_family_oracle::{run, Case, Mutation};
-use setjoin_conformance::harness::{BoxError, Db};
+use jmap_family_oracle::{run, Case};
+use setjoin_conformance::harness::BoxError;
 
 const WORK_TOGGLES: &[(&str, bool)] = &[];
 const INTEGRATIONS_TOGGLES: &[(&str, bool)] = &[];
@@ -44,172 +44,8 @@ const SEED_THREAD_MESSAGE: &str =
 const BUMP_OUTBOX_SEQ: &str = "DO $$ BEGIN PERFORM setval('mail_work_outbox_id_seq', \
     GREATEST((SELECT last_value FROM mail_work_outbox_id_seq), 28000000)); END $$";
 
-const WORK_EFFECTS: &[(&str, &str)] = &[
-    (
-        "state",
-        "SELECT coalesce((SELECT jmap_mailwork_state::text FROM mailboxes WHERE id = {seed.0}), 'missing')",
-    ),
-    (
-        "work",
-        "SELECT coalesce(jsonb_agg(to_jsonb(w) - 'mailbox_id' ORDER BY w.thread_id), '[]'::jsonb)::text \
-         FROM mail_thread_work w WHERE w.mailbox_id = {seed.0}",
-    ),
-    (
-        "events",
-        "SELECT coalesce(jsonb_agg(jsonb_build_object('threadId', e.thread_id, 'generation', e.generation, \
-         'eventType', e.event_type, 'actorUserId', e.actor_user_id, 'reason', e.reason) \
-         ORDER BY e.occurred_at, e.id), '[]'::jsonb)::text \
-         FROM mail_thread_work_events e WHERE e.mailbox_id = {seed.0}",
-    ),
-    (
-        "changes",
-        "SELECT coalesce(jsonb_agg(to_jsonb(c) - 'mailbox_id' - 'occurred_at' ORDER BY c.state_seq), '[]'::jsonb)::text \
-         FROM mail_work_changes c WHERE c.mailbox_id = {seed.0}",
-    ),
-    (
-        "ops",
-        "SELECT coalesce(jsonb_agg(jsonb_build_object('op', o.operation_id, 'kind', o.operation_kind, \
-         'actor', o.actor_user_id, 'has_digest', (o.request_digest IS NOT NULL)) ORDER BY o.created_at, o.operation_id), '[]'::jsonb)::text \
-         FROM mail_work_operations o WHERE o.mailbox_id = {seed.0}",
-    ),
-];
-
-const WORK_SET_EFFECTS: &[(&str, &str)] = &[
-    (
-        "state",
-        "SELECT coalesce((SELECT jmap_mailwork_state::text FROM mailboxes WHERE id = {seed.0}), 'missing')",
-    ),
-    (
-        "work",
-        "SELECT coalesce(jsonb_agg(to_jsonb(w) - 'mailbox_id' ORDER BY w.thread_id), '[]'::jsonb)::text \
-         FROM mail_thread_work w WHERE w.mailbox_id = {seed.0}",
-    ),
-    (
-        "events",
-        "SELECT coalesce(jsonb_agg(jsonb_build_object('threadId', e.thread_id, 'generation', e.generation, \
-         'eventType', e.event_type, 'actorUserId', e.actor_user_id, 'reason', e.reason) \
-         ORDER BY e.occurred_at, e.id), '[]'::jsonb)::text \
-         FROM mail_thread_work_events e WHERE e.mailbox_id = {seed.0}",
-    ),
-    (
-        "changes",
-        "SELECT coalesce(jsonb_agg(to_jsonb(c) - 'mailbox_id' - 'occurred_at' ORDER BY c.state_seq), '[]'::jsonb)::text \
-         FROM mail_work_changes c WHERE c.mailbox_id = {seed.0}",
-    ),
-    (
-        "ops",
-        "SELECT coalesce(jsonb_agg(jsonb_build_object('op', o.operation_id, 'kind', o.operation_kind, \
-         'actor', o.actor_user_id, 'has_digest', (o.request_digest IS NOT NULL)) ORDER BY o.created_at, o.operation_id), '[]'::jsonb)::text \
-         FROM mail_work_operations o WHERE o.mailbox_id = {seed.0}",
-    ),
-    (
-        "audit",
-        "SELECT coalesce(jsonb_agg(jsonb_build_object('action', a.action, 'actor', a.actor_user_id) \
-         ORDER BY a.id), '[]'::jsonb)::text FROM mailbox_audit_log a WHERE a.mailbox_id = {seed.0}",
-    ),
-];
-
-const WORK_ACTION_EFFECTS: &[(&str, &str)] = &[
-    (
-        "state",
-        "SELECT coalesce((SELECT jmap_mailwork_state::text FROM mailboxes WHERE id = {seed.0}), 'missing')",
-    ),
-    (
-        "work",
-        "SELECT coalesce(jsonb_agg(to_jsonb(w) - 'mailbox_id' ORDER BY w.thread_id), '[]'::jsonb)::text \
-         FROM mail_thread_work w WHERE w.mailbox_id = {seed.0}",
-    ),
-    (
-        "events",
-        "SELECT coalesce(jsonb_agg(jsonb_build_object('threadId', e.thread_id, 'generation', e.generation, \
-         'eventType', e.event_type, 'actorUserId', e.actor_user_id, 'reason', e.reason) \
-         ORDER BY e.occurred_at, e.id), '[]'::jsonb)::text \
-         FROM mail_thread_work_events e WHERE e.mailbox_id = {seed.0}",
-    ),
-    (
-        "changes",
-        "SELECT coalesce(jsonb_agg(to_jsonb(c) - 'mailbox_id' - 'occurred_at' ORDER BY c.state_seq), '[]'::jsonb)::text \
-         FROM mail_work_changes c WHERE c.mailbox_id = {seed.0}",
-    ),
-    (
-        "ops",
-        "SELECT coalesce(jsonb_agg(jsonb_build_object('op', o.operation_id, 'kind', o.operation_kind, \
-         'actor', o.actor_user_id, 'has_digest', (o.request_digest IS NOT NULL)) ORDER BY o.created_at, o.operation_id), '[]'::jsonb)::text \
-         FROM mail_work_operations o WHERE o.mailbox_id = {seed.0}",
-    ),
-    (
-        "outbox",
-        "SELECT coalesce(jsonb_agg(jsonb_build_object('id', o.id::text, 'kind', o.consumer_kind, \
-         'state', o.state, 'payload', o.payload) ORDER BY o.id), '[]'::jsonb)::text \
-         FROM mail_work_outbox o JOIN mail_thread_work_events e ON e.id = o.event_id \
-         WHERE e.mailbox_id = {seed.0}",
-    ),
-];
-
-const POLICY_EFFECTS: &[(&str, &str)] = &[
-    (
-        "state",
-        "SELECT coalesce((SELECT jmap_mailwork_state::text FROM mailboxes WHERE id = {seed.0}), 'missing')",
-    ),
-    (
-        "policy",
-        "SELECT coalesce((SELECT (to_jsonb(p) - 'mailbox_id' - 'updated_at')::text \
-         FROM mail_work_sla_policies p WHERE p.mailbox_id = {seed.0}), 'none')",
-    ),
-    (
-        "changes",
-        "SELECT coalesce(jsonb_agg(to_jsonb(c) - 'mailbox_id' - 'occurred_at' ORDER BY c.state_seq), '[]'::jsonb)::text \
-         FROM mail_work_changes c WHERE c.mailbox_id = {seed.0}",
-    ),
-    (
-        "ops",
-        "SELECT coalesce(jsonb_agg(jsonb_build_object('op', o.operation_id, 'kind', o.operation_kind, \
-         'actor', o.actor_user_id, 'has_digest', (o.request_digest IS NOT NULL)) ORDER BY o.created_at, o.operation_id), '[]'::jsonb)::text \
-         FROM mail_work_operations o WHERE o.mailbox_id = {seed.0}",
-    ),
-    (
-        "audit",
-        "SELECT coalesce(jsonb_agg(jsonb_build_object('action', a.action, 'actor', a.actor_user_id) \
-         ORDER BY a.id), '[]'::jsonb)::text FROM mailbox_audit_log a WHERE a.mailbox_id = {seed.0}",
-    ),
-];
-
-const PREFS_EFFECTS: &[(&str, &str)] = &[
-    (
-        "prefs",
-        "SELECT coalesce(jsonb_agg(to_jsonb(p) - 'mailbox_id' ORDER BY p.user_id, p.category), '[]'::jsonb)::text \
-         FROM mail_work_notification_preferences p WHERE p.mailbox_id = {seed.0}",
-    ),
-    (
-        "ops",
-        "SELECT coalesce(jsonb_agg(jsonb_build_object('op', o.operation_id, 'kind', o.operation_kind, \
-         'actor', o.actor_user_id, 'has_digest', (o.request_digest IS NOT NULL)) ORDER BY o.created_at, o.operation_id), '[]'::jsonb)::text \
-         FROM mail_work_operations o WHERE o.mailbox_id = {seed.0}",
-    ),
-];
-
-const METRICS_EFFECTS: &[(&str, &str)] = &[(
-    "metrics",
-    "SELECT coalesce(jsonb_agg((to_jsonb(m) - 'mailbox_id' - 'rebuilt_at') \
-     ORDER BY m.metric_day, m.policy_version), '[]'::jsonb)::text \
-     FROM mail_work_metric_daily m WHERE m.mailbox_id = {seed.0}",
-)];
-
-async fn replay(case: &Case) -> Result<(), BoxError> {
-    run(case, Mutation::None).await
-}
-
-async fn status_mutant(case: &Case) -> Result<(), BoxError> {
-    if Db::for_case(case.name).is_none() {
-        return Ok(());
-    }
-    let diff = run(case, Mutation::Status)
-        .await
-        .expect_err("status mutant must fail")
-        .to_string();
-    assert!(diff.contains("/response/status"), "{diff}");
-    println!("MUTANT-REJECTED: POST /jmap {} :: status", case.method);
-    Ok(())
+async fn exercise(case: &Case) -> Result<(), BoxError> {
+    run(case).await
 }
 
 // --- MailWork/get ---
@@ -228,7 +64,6 @@ const WORK_GET_SUCCESS: Case = Case {
          VALUES ({seed.1}, 'mw-foreign', 'owned', {f.user}, 480, '2026-10-01T10:00:00Z', '2026-10-01T10:00:00Z')",
     ],
     absent: &["mw-foreign"],
-    effects: WORK_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-get-success",
@@ -238,15 +73,9 @@ const WORK_GET_SUCCESS: Case = Case {
     )
 };
 
-const WORK_GET_NO_TENANT_MUTANT: Case = Case {
-    absent: &[],
-    ..WORK_GET_SUCCESS
-};
-
 const WORK_GET_CROSS_TENANT: Case = Case {
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_FOREIGN],
-    effects: WORK_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-get-cross-tenant",
@@ -259,7 +88,6 @@ const WORK_GET_CROSS_TENANT: Case = Case {
 const WORK_GET_INVALID: Case = Case {
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL],
-    effects: WORK_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-get-invalid-input",
@@ -278,7 +106,6 @@ const WORK_GET_DELEGATE_ALLOWED: Case = Case {
          first_activity_at, last_activity_at) \
          VALUES ({seed.0}, 'mw-read', 'owned', {a.user}, 480, '2026-10-01T10:00:00Z', '2026-10-01T10:00:00Z')",
     ],
-    effects: WORK_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-get-delegate-allowed",
@@ -291,7 +118,6 @@ const WORK_GET_DELEGATE_ALLOWED: Case = Case {
 const WORK_GET_DELEGATE_INSUFFICIENT: Case = Case {
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_CALENDAR],
-    effects: WORK_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-get-delegate-insufficient",
@@ -308,7 +134,6 @@ const WORK_GET_DELEGATE_REVOKED: Case = Case {
         r#"{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],"methodCalls":[["MailWork/get",{"accountId":"{seed.0}"},"s0"]]}"#,
     ],
     between: &[REVOKE_DELEGATE],
-    effects: WORK_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-get-delegate-revoked",
@@ -326,7 +151,6 @@ const WORK_GET_SUSPENDED: Case = Case {
         SUSPEND_MAILBOX,
         SUSPEND_LIFECYCLE,
     ],
-    effects: WORK_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-get-suspended",
@@ -338,46 +162,31 @@ const WORK_GET_SUSPENDED: Case = Case {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_get_success() -> Result<(), BoxError> {
-    replay(&WORK_GET_SUCCESS).await
+    exercise(&WORK_GET_SUCCESS).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_get_cross_tenant() -> Result<(), BoxError> {
-    replay(&WORK_GET_CROSS_TENANT).await
+    exercise(&WORK_GET_CROSS_TENANT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_get_invalid_input() -> Result<(), BoxError> {
-    replay(&WORK_GET_INVALID).await
+    exercise(&WORK_GET_INVALID).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_get_delegate_allowed() -> Result<(), BoxError> {
-    replay(&WORK_GET_DELEGATE_ALLOWED).await
+    exercise(&WORK_GET_DELEGATE_ALLOWED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_get_delegate_insufficient() -> Result<(), BoxError> {
-    replay(&WORK_GET_DELEGATE_INSUFFICIENT).await
+    exercise(&WORK_GET_DELEGATE_INSUFFICIENT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_get_delegate_revoked() -> Result<(), BoxError> {
-    replay(&WORK_GET_DELEGATE_REVOKED).await
+    exercise(&WORK_GET_DELEGATE_REVOKED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_get_suspended() -> Result<(), BoxError> {
-    replay(&WORK_GET_SUSPENDED).await
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mail_work_get_status_mutant() -> Result<(), BoxError> {
-    status_mutant(&WORK_GET_SUCCESS).await
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mail_work_get_no_tenant_filter_mutant() -> Result<(), BoxError> {
-    run(
-        &WORK_GET_NO_TENANT_MUTANT,
-        Mutation::NoTenantFilter {
-            function: "mail_work_get(bigint,bigint,text[])",
-            from: "w.mailbox_id=p_mailbox_id",
-        },
-    )
-    .await
+    exercise(&WORK_GET_SUSPENDED).await
 }
 
 // --- MailWork/changes ---
@@ -391,7 +200,6 @@ const WORK_CHANGES_SUCCESS: Case = Case {
         "INSERT INTO mail_work_changes (mailbox_id, state_seq, object_kind, object_id, op) VALUES \
          ({seed.0}, 1, 'work', 'mw-1', 'created'), ({seed.0}, 2, 'work', 'mw-2', 'updated')",
     ],
-    effects: WORK_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-changes-success",
@@ -404,7 +212,6 @@ const WORK_CHANGES_SUCCESS: Case = Case {
 const WORK_CHANGES_CROSS_TENANT: Case = Case {
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_FOREIGN],
-    effects: WORK_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-changes-cross-tenant",
@@ -417,7 +224,6 @@ const WORK_CHANGES_CROSS_TENANT: Case = Case {
 const WORK_CHANGES_INVALID: Case = Case {
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL],
-    effects: WORK_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-changes-invalid-input",
@@ -436,7 +242,6 @@ const WORK_CHANGES_DELEGATE_ALLOWED: Case = Case {
         "INSERT INTO mail_work_changes (mailbox_id, state_seq, object_kind, object_id, op) \
          VALUES ({seed.0}, 1, 'work', 'mw-read', 'created')",
     ],
-    effects: WORK_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-changes-delegate-allowed",
@@ -449,7 +254,6 @@ const WORK_CHANGES_DELEGATE_ALLOWED: Case = Case {
 const WORK_CHANGES_DELEGATE_INSUFFICIENT: Case = Case {
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_CALENDAR],
-    effects: WORK_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-changes-delegate-insufficient",
@@ -466,7 +270,6 @@ const WORK_CHANGES_DELEGATE_REVOKED: Case = Case {
         r#"{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],"methodCalls":[["MailWork/changes",{"accountId":"{seed.0}","sinceState":"0"},"s0"]]}"#,
     ],
     between: &[REVOKE_DELEGATE],
-    effects: WORK_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-changes-delegate-revoked",
@@ -484,7 +287,6 @@ const WORK_CHANGES_SUSPENDED: Case = Case {
         SUSPEND_MAILBOX,
         SUSPEND_LIFECYCLE,
     ],
-    effects: WORK_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-changes-suspended",
@@ -503,7 +305,6 @@ const WORK_CHANGES_STATE_MISMATCH: Case = Case {
         "INSERT INTO mail_work_changes (mailbox_id, state_seq, object_kind, object_id, op) \
          VALUES ({seed.0}, 5, 'work', 'mw-5', 'created')",
     ],
-    effects: WORK_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-changes-state-mismatch",
@@ -515,48 +316,42 @@ const WORK_CHANGES_STATE_MISMATCH: Case = Case {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_changes_success() -> Result<(), BoxError> {
-    replay(&WORK_CHANGES_SUCCESS).await
+    exercise(&WORK_CHANGES_SUCCESS).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_changes_cross_tenant() -> Result<(), BoxError> {
-    replay(&WORK_CHANGES_CROSS_TENANT).await
+    exercise(&WORK_CHANGES_CROSS_TENANT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_changes_invalid_input() -> Result<(), BoxError> {
-    replay(&WORK_CHANGES_INVALID).await
+    exercise(&WORK_CHANGES_INVALID).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_changes_delegate_allowed() -> Result<(), BoxError> {
-    replay(&WORK_CHANGES_DELEGATE_ALLOWED).await
+    exercise(&WORK_CHANGES_DELEGATE_ALLOWED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_changes_delegate_insufficient() -> Result<(), BoxError> {
-    replay(&WORK_CHANGES_DELEGATE_INSUFFICIENT).await
+    exercise(&WORK_CHANGES_DELEGATE_INSUFFICIENT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_changes_delegate_revoked() -> Result<(), BoxError> {
-    replay(&WORK_CHANGES_DELEGATE_REVOKED).await
+    exercise(&WORK_CHANGES_DELEGATE_REVOKED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_changes_suspended() -> Result<(), BoxError> {
-    replay(&WORK_CHANGES_SUSPENDED).await
+    exercise(&WORK_CHANGES_SUSPENDED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_changes_state_mismatch() -> Result<(), BoxError> {
-    replay(&WORK_CHANGES_STATE_MISMATCH).await
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mail_work_changes_status_mutant() -> Result<(), BoxError> {
-    status_mutant(&WORK_CHANGES_SUCCESS).await
+    exercise(&WORK_CHANGES_STATE_MISMATCH).await
 }
 
 // --- MailWork/set ---
 
 const WORK_SET_SUCCESS: Case = Case {
-    mutator: true,
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL, SEED_THREAD_MESSAGE],
-    effects: WORK_SET_EFFECTS,
     notify: &["tag:{seed.0}"],
     ..Case::new(
         "mail_work",
@@ -568,11 +363,9 @@ const WORK_SET_SUCCESS: Case = Case {
 };
 
 const WORK_SET_REPEAT: Case = Case {
-    mutator: true,
     repeat: true,
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL, SEED_THREAD_MESSAGE],
-    effects: WORK_SET_EFFECTS,
     notify: &["tag:{seed.0}"],
     ..Case::new(
         "mail_work",
@@ -584,10 +377,8 @@ const WORK_SET_REPEAT: Case = Case {
 };
 
 const WORK_SET_CROSS_TENANT: Case = Case {
-    mutator: true,
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_FOREIGN],
-    effects: WORK_SET_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-set-cross-tenant",
@@ -598,10 +389,8 @@ const WORK_SET_CROSS_TENANT: Case = Case {
 };
 
 const WORK_SET_INVALID: Case = Case {
-    mutator: true,
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL],
-    effects: WORK_SET_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-set-invalid-input",
@@ -612,10 +401,8 @@ const WORK_SET_INVALID: Case = Case {
 };
 
 const WORK_SET_DELEGATE_ALLOWED: Case = Case {
-    mutator: true,
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_SEND_AS, SEED_THREAD_MESSAGE],
-    effects: WORK_SET_EFFECTS,
     notify: &["tag:{seed.0}"],
     ..Case::new(
         "mail_work",
@@ -627,10 +414,8 @@ const WORK_SET_DELEGATE_ALLOWED: Case = Case {
 };
 
 const WORK_SET_DELEGATE_INSUFFICIENT: Case = Case {
-    mutator: true,
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_READ, SEED_THREAD_MESSAGE],
-    effects: WORK_SET_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-set-delegate-insufficient",
@@ -641,14 +426,12 @@ const WORK_SET_DELEGATE_INSUFFICIENT: Case = Case {
 };
 
 const WORK_SET_DELEGATE_REVOKED: Case = Case {
-    mutator: true,
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL, SEED_THREAD_MESSAGE],
     setup: &[
         r#"{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],"methodCalls":[["MailWork/get",{"accountId":"{seed.0}"},"s0"]]}"#,
     ],
     between: &[REVOKE_DELEGATE],
-    effects: WORK_SET_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-set-delegate-revoked",
@@ -659,7 +442,6 @@ const WORK_SET_DELEGATE_REVOKED: Case = Case {
 };
 
 const WORK_SET_SUSPENDED: Case = Case {
-    mutator: true,
     toggles: WORK_TOGGLES,
     seed: &[
         SEED_SHARED_OWN,
@@ -668,7 +450,6 @@ const WORK_SET_SUSPENDED: Case = Case {
         SUSPEND_MAILBOX,
         SUSPEND_LIFECYCLE,
     ],
-    effects: WORK_SET_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-set-suspended",
@@ -679,7 +460,6 @@ const WORK_SET_SUSPENDED: Case = Case {
 };
 
 const WORK_SET_STATE_MISMATCH: Case = Case {
-    mutator: true,
     toggles: WORK_TOGGLES,
     seed: &[
         SEED_SHARED_OWN,
@@ -689,7 +469,6 @@ const WORK_SET_STATE_MISMATCH: Case = Case {
          first_activity_at, last_activity_at) \
          VALUES ({seed.0}, 'mw-thread-1', 'owned', {a.user}, 1, '2026-10-01T10:00:00Z', '2026-10-01T10:00:00Z')",
     ],
-    effects: WORK_SET_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-set-state-mismatch",
@@ -701,43 +480,39 @@ const WORK_SET_STATE_MISMATCH: Case = Case {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_set_success() -> Result<(), BoxError> {
-    replay(&WORK_SET_SUCCESS).await
+    exercise(&WORK_SET_SUCCESS).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_set_repeat() -> Result<(), BoxError> {
-    replay(&WORK_SET_REPEAT).await
+    exercise(&WORK_SET_REPEAT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_set_cross_tenant() -> Result<(), BoxError> {
-    replay(&WORK_SET_CROSS_TENANT).await
+    exercise(&WORK_SET_CROSS_TENANT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_set_invalid_input() -> Result<(), BoxError> {
-    replay(&WORK_SET_INVALID).await
+    exercise(&WORK_SET_INVALID).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_set_delegate_allowed() -> Result<(), BoxError> {
-    replay(&WORK_SET_DELEGATE_ALLOWED).await
+    exercise(&WORK_SET_DELEGATE_ALLOWED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_set_delegate_insufficient() -> Result<(), BoxError> {
-    replay(&WORK_SET_DELEGATE_INSUFFICIENT).await
+    exercise(&WORK_SET_DELEGATE_INSUFFICIENT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_set_delegate_revoked() -> Result<(), BoxError> {
-    replay(&WORK_SET_DELEGATE_REVOKED).await
+    exercise(&WORK_SET_DELEGATE_REVOKED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_set_suspended() -> Result<(), BoxError> {
-    replay(&WORK_SET_SUSPENDED).await
+    exercise(&WORK_SET_SUSPENDED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_set_state_mismatch() -> Result<(), BoxError> {
-    replay(&WORK_SET_STATE_MISMATCH).await
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mail_work_set_status_mutant() -> Result<(), BoxError> {
-    status_mutant(&WORK_SET_SUCCESS).await
+    exercise(&WORK_SET_STATE_MISMATCH).await
 }
 
 // --- MailWork/action ---
@@ -747,7 +522,6 @@ const SEED_ACTION_WORK: &str = "INSERT INTO mail_thread_work (mailbox_id, thread
     VALUES ({seed.0}, 'mw-action-1', 'owned', {a.user}, 1, '2026-10-01T10:00:00Z', '2026-10-01T10:00:00Z')";
 
 const WORK_ACTION_SUCCESS: Case = Case {
-    mutator: true,
     toggles: INTEGRATIONS_TOGGLES,
     seed: &[
         SEED_SHARED_OWN,
@@ -755,9 +529,7 @@ const WORK_ACTION_SUCCESS: Case = Case {
         SEED_ACTION_WORK,
         BUMP_OUTBOX_SEQ,
     ],
-    effects: WORK_ACTION_EFFECTS,
     notify: &["tag:{seed.0}"],
-    scrub: &[("/methodResponses/0/1/outboxId", "outboxId")],
     ..Case::new(
         "mail_work",
         "mail-work-action-success",
@@ -768,7 +540,6 @@ const WORK_ACTION_SUCCESS: Case = Case {
 };
 
 const WORK_ACTION_REPEAT: Case = Case {
-    mutator: true,
     repeat: true,
     toggles: INTEGRATIONS_TOGGLES,
     seed: &[
@@ -777,9 +548,7 @@ const WORK_ACTION_REPEAT: Case = Case {
         SEED_ACTION_WORK,
         BUMP_OUTBOX_SEQ,
     ],
-    effects: WORK_ACTION_EFFECTS,
     notify: &["tag:{seed.0}"],
-    scrub: &[("/methodResponses/0/1/outboxId", "outboxId")],
     ..Case::new(
         "mail_work",
         "mail-work-action-repeat",
@@ -790,10 +559,8 @@ const WORK_ACTION_REPEAT: Case = Case {
 };
 
 const WORK_ACTION_CROSS_TENANT: Case = Case {
-    mutator: true,
     toggles: INTEGRATIONS_TOGGLES,
     seed: &[SEED_SHARED_FOREIGN],
-    effects: WORK_ACTION_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-action-cross-tenant",
@@ -804,10 +571,8 @@ const WORK_ACTION_CROSS_TENANT: Case = Case {
 };
 
 const WORK_ACTION_INVALID: Case = Case {
-    mutator: true,
     toggles: INTEGRATIONS_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL, SEED_ACTION_WORK],
-    effects: WORK_ACTION_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-action-invalid-input",
@@ -818,7 +583,6 @@ const WORK_ACTION_INVALID: Case = Case {
 };
 
 const WORK_ACTION_DELEGATE_ALLOWED: Case = Case {
-    mutator: true,
     toggles: INTEGRATIONS_TOGGLES,
     seed: &[
         SEED_SHARED_OWN,
@@ -826,9 +590,7 @@ const WORK_ACTION_DELEGATE_ALLOWED: Case = Case {
         SEED_ACTION_WORK,
         BUMP_OUTBOX_SEQ,
     ],
-    effects: WORK_ACTION_EFFECTS,
     notify: &["tag:{seed.0}"],
-    scrub: &[("/methodResponses/0/1/outboxId", "outboxId")],
     ..Case::new(
         "mail_work",
         "mail-work-action-delegate-allowed",
@@ -839,10 +601,8 @@ const WORK_ACTION_DELEGATE_ALLOWED: Case = Case {
 };
 
 const WORK_ACTION_DELEGATE_INSUFFICIENT: Case = Case {
-    mutator: true,
     toggles: INTEGRATIONS_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_READ, SEED_ACTION_WORK],
-    effects: WORK_ACTION_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-action-delegate-insufficient",
@@ -853,14 +613,12 @@ const WORK_ACTION_DELEGATE_INSUFFICIENT: Case = Case {
 };
 
 const WORK_ACTION_DELEGATE_REVOKED: Case = Case {
-    mutator: true,
     toggles: INTEGRATIONS_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL, SEED_ACTION_WORK],
     setup: &[
         r#"{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],"methodCalls":[["MailWork/get",{"accountId":"{seed.0}"},"s0"]]}"#,
     ],
     between: &[REVOKE_DELEGATE],
-    effects: WORK_ACTION_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-action-delegate-revoked",
@@ -871,7 +629,6 @@ const WORK_ACTION_DELEGATE_REVOKED: Case = Case {
 };
 
 const WORK_ACTION_SUSPENDED: Case = Case {
-    mutator: true,
     toggles: INTEGRATIONS_TOGGLES,
     seed: &[
         SEED_SHARED_OWN,
@@ -880,7 +637,6 @@ const WORK_ACTION_SUSPENDED: Case = Case {
         SUSPEND_MAILBOX,
         SUSPEND_LIFECYCLE,
     ],
-    effects: WORK_ACTION_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-action-suspended",
@@ -891,7 +647,6 @@ const WORK_ACTION_SUSPENDED: Case = Case {
 };
 
 const WORK_ACTION_STATE_MISMATCH: Case = Case {
-    mutator: true,
     toggles: INTEGRATIONS_TOGGLES,
     seed: &[
         SEED_SHARED_OWN,
@@ -900,7 +655,6 @@ const WORK_ACTION_STATE_MISMATCH: Case = Case {
          first_activity_at, last_activity_at) \
          VALUES ({seed.0}, 'mw-action-1', 'owned', {a.user}, 2, '2026-10-01T10:00:00Z', '2026-10-01T10:00:00Z')",
     ],
-    effects: WORK_ACTION_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-action-state-mismatch",
@@ -912,43 +666,39 @@ const WORK_ACTION_STATE_MISMATCH: Case = Case {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_action_success() -> Result<(), BoxError> {
-    replay(&WORK_ACTION_SUCCESS).await
+    exercise(&WORK_ACTION_SUCCESS).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_action_repeat() -> Result<(), BoxError> {
-    replay(&WORK_ACTION_REPEAT).await
+    exercise(&WORK_ACTION_REPEAT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_action_cross_tenant() -> Result<(), BoxError> {
-    replay(&WORK_ACTION_CROSS_TENANT).await
+    exercise(&WORK_ACTION_CROSS_TENANT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_action_invalid_input() -> Result<(), BoxError> {
-    replay(&WORK_ACTION_INVALID).await
+    exercise(&WORK_ACTION_INVALID).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_action_delegate_allowed() -> Result<(), BoxError> {
-    replay(&WORK_ACTION_DELEGATE_ALLOWED).await
+    exercise(&WORK_ACTION_DELEGATE_ALLOWED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_action_delegate_insufficient() -> Result<(), BoxError> {
-    replay(&WORK_ACTION_DELEGATE_INSUFFICIENT).await
+    exercise(&WORK_ACTION_DELEGATE_INSUFFICIENT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_action_delegate_revoked() -> Result<(), BoxError> {
-    replay(&WORK_ACTION_DELEGATE_REVOKED).await
+    exercise(&WORK_ACTION_DELEGATE_REVOKED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_action_suspended() -> Result<(), BoxError> {
-    replay(&WORK_ACTION_SUSPENDED).await
+    exercise(&WORK_ACTION_SUSPENDED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_action_state_mismatch() -> Result<(), BoxError> {
-    replay(&WORK_ACTION_STATE_MISMATCH).await
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mail_work_action_status_mutant() -> Result<(), BoxError> {
-    status_mutant(&WORK_ACTION_SUCCESS).await
+    exercise(&WORK_ACTION_STATE_MISMATCH).await
 }
 
 // --- MailWorkCollaborators/get ---
@@ -956,8 +706,6 @@ async fn mail_work_action_status_mutant() -> Result<(), BoxError> {
 const COLLABORATORS_GET_SUCCESS: Case = Case {
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL],
-    effects: WORK_EFFECTS,
-    scrub: &[("/methodResponses/0/1/list/0/email", "a.email")],
     ..Case::new(
         "mail_work",
         "mail-work-collaborators-get-success",
@@ -970,7 +718,6 @@ const COLLABORATORS_GET_SUCCESS: Case = Case {
 const COLLABORATORS_GET_CROSS_TENANT: Case = Case {
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_FOREIGN],
-    effects: WORK_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-collaborators-get-cross-tenant",
@@ -983,7 +730,6 @@ const COLLABORATORS_GET_CROSS_TENANT: Case = Case {
 const COLLABORATORS_GET_INVALID: Case = Case {
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL],
-    effects: WORK_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-collaborators-get-invalid-input",
@@ -996,8 +742,6 @@ const COLLABORATORS_GET_INVALID: Case = Case {
 const COLLABORATORS_GET_DELEGATE_ALLOWED: Case = Case {
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_READ],
-    effects: WORK_EFFECTS,
-    scrub: &[("/methodResponses/0/1/list/0/email", "a.email")],
     ..Case::new(
         "mail_work",
         "mail-work-collaborators-get-delegate-allowed",
@@ -1010,7 +754,6 @@ const COLLABORATORS_GET_DELEGATE_ALLOWED: Case = Case {
 const COLLABORATORS_GET_DELEGATE_INSUFFICIENT: Case = Case {
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_CALENDAR],
-    effects: WORK_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-collaborators-get-delegate-insufficient",
@@ -1027,7 +770,6 @@ const COLLABORATORS_GET_DELEGATE_REVOKED: Case = Case {
         r#"{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],"methodCalls":[["MailWork/get",{"accountId":"{seed.0}"},"s0"]]}"#,
     ],
     between: &[REVOKE_DELEGATE],
-    effects: WORK_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-collaborators-get-delegate-revoked",
@@ -1045,7 +787,6 @@ const COLLABORATORS_GET_SUSPENDED: Case = Case {
         SUSPEND_MAILBOX,
         SUSPEND_LIFECYCLE,
     ],
-    effects: WORK_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-collaborators-get-suspended",
@@ -1057,35 +798,31 @@ const COLLABORATORS_GET_SUSPENDED: Case = Case {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_collaborators_get_success() -> Result<(), BoxError> {
-    replay(&COLLABORATORS_GET_SUCCESS).await
+    exercise(&COLLABORATORS_GET_SUCCESS).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_collaborators_get_cross_tenant() -> Result<(), BoxError> {
-    replay(&COLLABORATORS_GET_CROSS_TENANT).await
+    exercise(&COLLABORATORS_GET_CROSS_TENANT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_collaborators_get_invalid_input() -> Result<(), BoxError> {
-    replay(&COLLABORATORS_GET_INVALID).await
+    exercise(&COLLABORATORS_GET_INVALID).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_collaborators_get_delegate_allowed() -> Result<(), BoxError> {
-    replay(&COLLABORATORS_GET_DELEGATE_ALLOWED).await
+    exercise(&COLLABORATORS_GET_DELEGATE_ALLOWED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_collaborators_get_delegate_insufficient() -> Result<(), BoxError> {
-    replay(&COLLABORATORS_GET_DELEGATE_INSUFFICIENT).await
+    exercise(&COLLABORATORS_GET_DELEGATE_INSUFFICIENT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_collaborators_get_delegate_revoked() -> Result<(), BoxError> {
-    replay(&COLLABORATORS_GET_DELEGATE_REVOKED).await
+    exercise(&COLLABORATORS_GET_DELEGATE_REVOKED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_collaborators_get_suspended() -> Result<(), BoxError> {
-    replay(&COLLABORATORS_GET_SUSPENDED).await
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mail_work_collaborators_get_status_mutant() -> Result<(), BoxError> {
-    status_mutant(&COLLABORATORS_GET_SUCCESS).await
+    exercise(&COLLABORATORS_GET_SUSPENDED).await
 }
 
 // --- MailWorkPolicy/get ---
@@ -1093,7 +830,6 @@ async fn mail_work_collaborators_get_status_mutant() -> Result<(), BoxError> {
 const POLICY_GET_SUCCESS: Case = Case {
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL],
-    effects: POLICY_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-policy-get-success",
@@ -1106,7 +842,6 @@ const POLICY_GET_SUCCESS: Case = Case {
 const POLICY_GET_CROSS_TENANT: Case = Case {
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_FOREIGN],
-    effects: POLICY_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-policy-get-cross-tenant",
@@ -1119,7 +854,6 @@ const POLICY_GET_CROSS_TENANT: Case = Case {
 const POLICY_GET_INVALID: Case = Case {
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL],
-    effects: POLICY_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-policy-get-invalid-input",
@@ -1132,7 +866,6 @@ const POLICY_GET_INVALID: Case = Case {
 const POLICY_GET_DELEGATE_ALLOWED: Case = Case {
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_READ],
-    effects: POLICY_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-policy-get-delegate-allowed",
@@ -1145,7 +878,6 @@ const POLICY_GET_DELEGATE_ALLOWED: Case = Case {
 const POLICY_GET_DELEGATE_INSUFFICIENT: Case = Case {
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_CALENDAR],
-    effects: POLICY_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-policy-get-delegate-insufficient",
@@ -1162,7 +894,6 @@ const POLICY_GET_DELEGATE_REVOKED: Case = Case {
         r#"{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],"methodCalls":[["MailWorkPolicy/get",{"accountId":"{seed.0}"},"s0"]]}"#,
     ],
     between: &[REVOKE_DELEGATE],
-    effects: POLICY_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-policy-get-delegate-revoked",
@@ -1180,7 +911,6 @@ const POLICY_GET_SUSPENDED: Case = Case {
         SUSPEND_MAILBOX,
         SUSPEND_LIFECYCLE,
     ],
-    effects: POLICY_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-policy-get-suspended",
@@ -1192,44 +922,38 @@ const POLICY_GET_SUSPENDED: Case = Case {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_policy_get_success() -> Result<(), BoxError> {
-    replay(&POLICY_GET_SUCCESS).await
+    exercise(&POLICY_GET_SUCCESS).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_policy_get_cross_tenant() -> Result<(), BoxError> {
-    replay(&POLICY_GET_CROSS_TENANT).await
+    exercise(&POLICY_GET_CROSS_TENANT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_policy_get_invalid_input() -> Result<(), BoxError> {
-    replay(&POLICY_GET_INVALID).await
+    exercise(&POLICY_GET_INVALID).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_policy_get_delegate_allowed() -> Result<(), BoxError> {
-    replay(&POLICY_GET_DELEGATE_ALLOWED).await
+    exercise(&POLICY_GET_DELEGATE_ALLOWED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_policy_get_delegate_insufficient() -> Result<(), BoxError> {
-    replay(&POLICY_GET_DELEGATE_INSUFFICIENT).await
+    exercise(&POLICY_GET_DELEGATE_INSUFFICIENT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_policy_get_delegate_revoked() -> Result<(), BoxError> {
-    replay(&POLICY_GET_DELEGATE_REVOKED).await
+    exercise(&POLICY_GET_DELEGATE_REVOKED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_policy_get_suspended() -> Result<(), BoxError> {
-    replay(&POLICY_GET_SUSPENDED).await
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mail_work_policy_get_status_mutant() -> Result<(), BoxError> {
-    status_mutant(&POLICY_GET_SUCCESS).await
+    exercise(&POLICY_GET_SUSPENDED).await
 }
 
 // --- MailWorkPolicy/set ---
 
 const POLICY_SET_SUCCESS: Case = Case {
-    mutator: true,
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL],
-    effects: POLICY_EFFECTS,
     notify: &["tag:{seed.0}"],
     ..Case::new(
         "mail_work",
@@ -1241,11 +965,9 @@ const POLICY_SET_SUCCESS: Case = Case {
 };
 
 const POLICY_SET_REPEAT: Case = Case {
-    mutator: true,
     repeat: true,
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL],
-    effects: POLICY_EFFECTS,
     notify: &["tag:{seed.0}"],
     ..Case::new(
         "mail_work",
@@ -1257,10 +979,8 @@ const POLICY_SET_REPEAT: Case = Case {
 };
 
 const POLICY_SET_CROSS_TENANT: Case = Case {
-    mutator: true,
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_FOREIGN],
-    effects: POLICY_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-policy-set-cross-tenant",
@@ -1271,10 +991,8 @@ const POLICY_SET_CROSS_TENANT: Case = Case {
 };
 
 const POLICY_SET_INVALID: Case = Case {
-    mutator: true,
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL],
-    effects: POLICY_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-policy-set-invalid-input",
@@ -1285,10 +1003,8 @@ const POLICY_SET_INVALID: Case = Case {
 };
 
 const POLICY_SET_DELEGATE_ALLOWED: Case = Case {
-    mutator: true,
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL],
-    effects: POLICY_EFFECTS,
     notify: &["tag:{seed.0}"],
     ..Case::new(
         "mail_work",
@@ -1300,10 +1016,8 @@ const POLICY_SET_DELEGATE_ALLOWED: Case = Case {
 };
 
 const POLICY_SET_DELEGATE_INSUFFICIENT: Case = Case {
-    mutator: true,
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_READ],
-    effects: POLICY_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-policy-set-delegate-insufficient",
@@ -1314,14 +1028,12 @@ const POLICY_SET_DELEGATE_INSUFFICIENT: Case = Case {
 };
 
 const POLICY_SET_DELEGATE_REVOKED: Case = Case {
-    mutator: true,
     toggles: WORK_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL],
     setup: &[
         r#"{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],"methodCalls":[["MailWorkPolicy/get",{"accountId":"{seed.0}"},"s0"]]}"#,
     ],
     between: &[REVOKE_DELEGATE],
-    effects: POLICY_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-policy-set-delegate-revoked",
@@ -1332,7 +1044,6 @@ const POLICY_SET_DELEGATE_REVOKED: Case = Case {
 };
 
 const POLICY_SET_SUSPENDED: Case = Case {
-    mutator: true,
     toggles: WORK_TOGGLES,
     seed: &[
         SEED_SHARED_OWN,
@@ -1340,7 +1051,6 @@ const POLICY_SET_SUSPENDED: Case = Case {
         SUSPEND_MAILBOX,
         SUSPEND_LIFECYCLE,
     ],
-    effects: POLICY_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-policy-set-suspended",
@@ -1351,7 +1061,6 @@ const POLICY_SET_SUSPENDED: Case = Case {
 };
 
 const POLICY_SET_STATE_MISMATCH: Case = Case {
-    mutator: true,
     toggles: WORK_TOGGLES,
     seed: &[
         SEED_SHARED_OWN,
@@ -1360,7 +1069,6 @@ const POLICY_SET_STATE_MISMATCH: Case = Case {
          holidays, sla_minutes, generation, updated_by) \
          VALUES ({seed.0}, 'UTC', 62, '09:00', '17:00', '{}', 480, 1, {a.user})",
     ],
-    effects: POLICY_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-policy-set-state-mismatch",
@@ -1372,43 +1080,39 @@ const POLICY_SET_STATE_MISMATCH: Case = Case {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_policy_set_success() -> Result<(), BoxError> {
-    replay(&POLICY_SET_SUCCESS).await
+    exercise(&POLICY_SET_SUCCESS).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_policy_set_repeat() -> Result<(), BoxError> {
-    replay(&POLICY_SET_REPEAT).await
+    exercise(&POLICY_SET_REPEAT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_policy_set_cross_tenant() -> Result<(), BoxError> {
-    replay(&POLICY_SET_CROSS_TENANT).await
+    exercise(&POLICY_SET_CROSS_TENANT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_policy_set_invalid_input() -> Result<(), BoxError> {
-    replay(&POLICY_SET_INVALID).await
+    exercise(&POLICY_SET_INVALID).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_policy_set_delegate_allowed() -> Result<(), BoxError> {
-    replay(&POLICY_SET_DELEGATE_ALLOWED).await
+    exercise(&POLICY_SET_DELEGATE_ALLOWED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_policy_set_delegate_insufficient() -> Result<(), BoxError> {
-    replay(&POLICY_SET_DELEGATE_INSUFFICIENT).await
+    exercise(&POLICY_SET_DELEGATE_INSUFFICIENT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_policy_set_delegate_revoked() -> Result<(), BoxError> {
-    replay(&POLICY_SET_DELEGATE_REVOKED).await
+    exercise(&POLICY_SET_DELEGATE_REVOKED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_policy_set_suspended() -> Result<(), BoxError> {
-    replay(&POLICY_SET_SUSPENDED).await
+    exercise(&POLICY_SET_SUSPENDED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_policy_set_state_mismatch() -> Result<(), BoxError> {
-    replay(&POLICY_SET_STATE_MISMATCH).await
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mail_work_policy_set_status_mutant() -> Result<(), BoxError> {
-    status_mutant(&POLICY_SET_SUCCESS).await
+    exercise(&POLICY_SET_STATE_MISMATCH).await
 }
 
 // --- MailWorkNotificationPreferences/get ---
@@ -1416,7 +1120,6 @@ async fn mail_work_policy_set_status_mutant() -> Result<(), BoxError> {
 const PREFS_GET_SUCCESS: Case = Case {
     toggles: NOTIFICATIONS_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL],
-    effects: PREFS_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-notification-preferences-get-success",
@@ -1429,7 +1132,6 @@ const PREFS_GET_SUCCESS: Case = Case {
 const PREFS_GET_CROSS_TENANT: Case = Case {
     toggles: NOTIFICATIONS_TOGGLES,
     seed: &[SEED_SHARED_FOREIGN],
-    effects: PREFS_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-notification-preferences-get-cross-tenant",
@@ -1442,7 +1144,6 @@ const PREFS_GET_CROSS_TENANT: Case = Case {
 const PREFS_GET_INVALID: Case = Case {
     toggles: NOTIFICATIONS_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL],
-    effects: PREFS_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-notification-preferences-get-invalid-input",
@@ -1455,7 +1156,6 @@ const PREFS_GET_INVALID: Case = Case {
 const PREFS_GET_DELEGATE_ALLOWED: Case = Case {
     toggles: NOTIFICATIONS_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_READ],
-    effects: PREFS_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-notification-preferences-get-delegate-allowed",
@@ -1468,7 +1168,6 @@ const PREFS_GET_DELEGATE_ALLOWED: Case = Case {
 const PREFS_GET_DELEGATE_INSUFFICIENT: Case = Case {
     toggles: NOTIFICATIONS_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_CALENDAR],
-    effects: PREFS_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-notification-preferences-get-delegate-insufficient",
@@ -1485,7 +1184,6 @@ const PREFS_GET_DELEGATE_REVOKED: Case = Case {
         r#"{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],"methodCalls":[["MailWorkNotificationPreferences/get",{"accountId":"{seed.0}"},"s0"]]}"#,
     ],
     between: &[REVOKE_DELEGATE],
-    effects: PREFS_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-notification-preferences-get-delegate-revoked",
@@ -1503,7 +1201,6 @@ const PREFS_GET_SUSPENDED: Case = Case {
         SUSPEND_MAILBOX,
         SUSPEND_LIFECYCLE,
     ],
-    effects: PREFS_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-notification-preferences-get-suspended",
@@ -1515,44 +1212,38 @@ const PREFS_GET_SUSPENDED: Case = Case {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_notification_preferences_get_success() -> Result<(), BoxError> {
-    replay(&PREFS_GET_SUCCESS).await
+    exercise(&PREFS_GET_SUCCESS).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_notification_preferences_get_cross_tenant() -> Result<(), BoxError> {
-    replay(&PREFS_GET_CROSS_TENANT).await
+    exercise(&PREFS_GET_CROSS_TENANT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_notification_preferences_get_invalid_input() -> Result<(), BoxError> {
-    replay(&PREFS_GET_INVALID).await
+    exercise(&PREFS_GET_INVALID).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_notification_preferences_get_delegate_allowed() -> Result<(), BoxError> {
-    replay(&PREFS_GET_DELEGATE_ALLOWED).await
+    exercise(&PREFS_GET_DELEGATE_ALLOWED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_notification_preferences_get_delegate_insufficient() -> Result<(), BoxError> {
-    replay(&PREFS_GET_DELEGATE_INSUFFICIENT).await
+    exercise(&PREFS_GET_DELEGATE_INSUFFICIENT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_notification_preferences_get_delegate_revoked() -> Result<(), BoxError> {
-    replay(&PREFS_GET_DELEGATE_REVOKED).await
+    exercise(&PREFS_GET_DELEGATE_REVOKED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_notification_preferences_get_suspended() -> Result<(), BoxError> {
-    replay(&PREFS_GET_SUSPENDED).await
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mail_work_notification_preferences_get_status_mutant() -> Result<(), BoxError> {
-    status_mutant(&PREFS_GET_SUCCESS).await
+    exercise(&PREFS_GET_SUSPENDED).await
 }
 
 // --- MailWorkNotificationPreferences/set ---
 
 const PREFS_SET_SUCCESS: Case = Case {
-    mutator: true,
     toggles: NOTIFICATIONS_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL],
-    effects: PREFS_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-notification-preferences-set-success",
@@ -1563,11 +1254,9 @@ const PREFS_SET_SUCCESS: Case = Case {
 };
 
 const PREFS_SET_REPEAT: Case = Case {
-    mutator: true,
     repeat: true,
     toggles: NOTIFICATIONS_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL],
-    effects: PREFS_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-notification-preferences-set-repeat",
@@ -1578,10 +1267,8 @@ const PREFS_SET_REPEAT: Case = Case {
 };
 
 const PREFS_SET_CROSS_TENANT: Case = Case {
-    mutator: true,
     toggles: NOTIFICATIONS_TOGGLES,
     seed: &[SEED_SHARED_FOREIGN],
-    effects: PREFS_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-notification-preferences-set-cross-tenant",
@@ -1592,10 +1279,8 @@ const PREFS_SET_CROSS_TENANT: Case = Case {
 };
 
 const PREFS_SET_INVALID: Case = Case {
-    mutator: true,
     toggles: NOTIFICATIONS_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL],
-    effects: PREFS_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-notification-preferences-set-invalid-input",
@@ -1606,10 +1291,8 @@ const PREFS_SET_INVALID: Case = Case {
 };
 
 const PREFS_SET_DELEGATE_ALLOWED: Case = Case {
-    mutator: true,
     toggles: NOTIFICATIONS_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_SEND_AS],
-    effects: PREFS_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-notification-preferences-set-delegate-allowed",
@@ -1620,10 +1303,8 @@ const PREFS_SET_DELEGATE_ALLOWED: Case = Case {
 };
 
 const PREFS_SET_DELEGATE_INSUFFICIENT: Case = Case {
-    mutator: true,
     toggles: NOTIFICATIONS_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_READ],
-    effects: PREFS_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-notification-preferences-set-delegate-insufficient",
@@ -1634,14 +1315,12 @@ const PREFS_SET_DELEGATE_INSUFFICIENT: Case = Case {
 };
 
 const PREFS_SET_DELEGATE_REVOKED: Case = Case {
-    mutator: true,
     toggles: NOTIFICATIONS_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL],
     setup: &[
         r#"{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],"methodCalls":[["MailWorkNotificationPreferences/get",{"accountId":"{seed.0}"},"s0"]]}"#,
     ],
     between: &[REVOKE_DELEGATE],
-    effects: PREFS_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-notification-preferences-set-delegate-revoked",
@@ -1652,7 +1331,6 @@ const PREFS_SET_DELEGATE_REVOKED: Case = Case {
 };
 
 const PREFS_SET_SUSPENDED: Case = Case {
-    mutator: true,
     toggles: NOTIFICATIONS_TOGGLES,
     seed: &[
         SEED_SHARED_OWN,
@@ -1660,7 +1338,6 @@ const PREFS_SET_SUSPENDED: Case = Case {
         SUSPEND_MAILBOX,
         SUSPEND_LIFECYCLE,
     ],
-    effects: PREFS_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-notification-preferences-set-suspended",
@@ -1671,7 +1348,6 @@ const PREFS_SET_SUSPENDED: Case = Case {
 };
 
 const PREFS_SET_STATE_MISMATCH: Case = Case {
-    mutator: true,
     toggles: NOTIFICATIONS_TOGGLES,
     seed: &[
         SEED_SHARED_OWN,
@@ -1679,7 +1355,6 @@ const PREFS_SET_STATE_MISMATCH: Case = Case {
         "INSERT INTO mail_work_notification_preferences (mailbox_id, user_id, category, delivery, timezone, digest_hour, generation) \
          VALUES ({seed.0}, {a.user}, 'due', 'digest', 'UTC', 9, 1)",
     ],
-    effects: PREFS_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-notification-preferences-set-state-mismatch",
@@ -1691,43 +1366,39 @@ const PREFS_SET_STATE_MISMATCH: Case = Case {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_notification_preferences_set_success() -> Result<(), BoxError> {
-    replay(&PREFS_SET_SUCCESS).await
+    exercise(&PREFS_SET_SUCCESS).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_notification_preferences_set_repeat() -> Result<(), BoxError> {
-    replay(&PREFS_SET_REPEAT).await
+    exercise(&PREFS_SET_REPEAT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_notification_preferences_set_cross_tenant() -> Result<(), BoxError> {
-    replay(&PREFS_SET_CROSS_TENANT).await
+    exercise(&PREFS_SET_CROSS_TENANT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_notification_preferences_set_invalid_input() -> Result<(), BoxError> {
-    replay(&PREFS_SET_INVALID).await
+    exercise(&PREFS_SET_INVALID).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_notification_preferences_set_delegate_allowed() -> Result<(), BoxError> {
-    replay(&PREFS_SET_DELEGATE_ALLOWED).await
+    exercise(&PREFS_SET_DELEGATE_ALLOWED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_notification_preferences_set_delegate_insufficient() -> Result<(), BoxError> {
-    replay(&PREFS_SET_DELEGATE_INSUFFICIENT).await
+    exercise(&PREFS_SET_DELEGATE_INSUFFICIENT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_notification_preferences_set_delegate_revoked() -> Result<(), BoxError> {
-    replay(&PREFS_SET_DELEGATE_REVOKED).await
+    exercise(&PREFS_SET_DELEGATE_REVOKED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_notification_preferences_set_suspended() -> Result<(), BoxError> {
-    replay(&PREFS_SET_SUSPENDED).await
+    exercise(&PREFS_SET_SUSPENDED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_notification_preferences_set_state_mismatch() -> Result<(), BoxError> {
-    replay(&PREFS_SET_STATE_MISMATCH).await
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mail_work_notification_preferences_set_status_mutant() -> Result<(), BoxError> {
-    status_mutant(&PREFS_SET_SUCCESS).await
+    exercise(&PREFS_SET_STATE_MISMATCH).await
 }
 
 // --- MailWorkMetrics/get ---
@@ -1739,7 +1410,6 @@ const SEED_METRIC_DAILY: &str = "INSERT INTO mail_work_metric_daily (mailbox_id,
 const METRICS_GET_SUCCESS: Case = Case {
     toggles: ANALYTICS_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL, SEED_METRIC_DAILY],
-    effects: METRICS_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-metrics-get-success",
@@ -1752,7 +1422,6 @@ const METRICS_GET_SUCCESS: Case = Case {
 const METRICS_GET_CROSS_TENANT: Case = Case {
     toggles: ANALYTICS_TOGGLES,
     seed: &[SEED_SHARED_FOREIGN],
-    effects: METRICS_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-metrics-get-cross-tenant",
@@ -1765,7 +1434,6 @@ const METRICS_GET_CROSS_TENANT: Case = Case {
 const METRICS_GET_INVALID: Case = Case {
     toggles: ANALYTICS_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL],
-    effects: METRICS_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-metrics-get-invalid-input",
@@ -1778,7 +1446,6 @@ const METRICS_GET_INVALID: Case = Case {
 const METRICS_GET_DELEGATE_ALLOWED: Case = Case {
     toggles: ANALYTICS_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_FULL, SEED_METRIC_DAILY],
-    effects: METRICS_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-metrics-get-delegate-allowed",
@@ -1791,7 +1458,6 @@ const METRICS_GET_DELEGATE_ALLOWED: Case = Case {
 const METRICS_GET_DELEGATE_INSUFFICIENT: Case = Case {
     toggles: ANALYTICS_TOGGLES,
     seed: &[SEED_SHARED_OWN, SEED_DELEGATE_CALENDAR],
-    effects: METRICS_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-metrics-get-delegate-insufficient",
@@ -1808,7 +1474,6 @@ const METRICS_GET_DELEGATE_REVOKED: Case = Case {
         r#"{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],"methodCalls":[["MailWorkMetrics/get",{"accountId":"{seed.0}","from":"2026-10-01","to":"2026-10-01"},"s0"]]}"#,
     ],
     between: &[REVOKE_DELEGATE],
-    effects: METRICS_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-metrics-get-delegate-revoked",
@@ -1826,7 +1491,6 @@ const METRICS_GET_SUSPENDED: Case = Case {
         SUSPEND_MAILBOX,
         SUSPEND_LIFECYCLE,
     ],
-    effects: METRICS_EFFECTS,
     ..Case::new(
         "mail_work",
         "mail-work-metrics-get-suspended",
@@ -1838,33 +1502,29 @@ const METRICS_GET_SUSPENDED: Case = Case {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_metrics_get_success() -> Result<(), BoxError> {
-    replay(&METRICS_GET_SUCCESS).await
+    exercise(&METRICS_GET_SUCCESS).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_metrics_get_cross_tenant() -> Result<(), BoxError> {
-    replay(&METRICS_GET_CROSS_TENANT).await
+    exercise(&METRICS_GET_CROSS_TENANT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_metrics_get_invalid_input() -> Result<(), BoxError> {
-    replay(&METRICS_GET_INVALID).await
+    exercise(&METRICS_GET_INVALID).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_metrics_get_delegate_allowed() -> Result<(), BoxError> {
-    replay(&METRICS_GET_DELEGATE_ALLOWED).await
+    exercise(&METRICS_GET_DELEGATE_ALLOWED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_metrics_get_delegate_insufficient() -> Result<(), BoxError> {
-    replay(&METRICS_GET_DELEGATE_INSUFFICIENT).await
+    exercise(&METRICS_GET_DELEGATE_INSUFFICIENT).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_metrics_get_delegate_revoked() -> Result<(), BoxError> {
-    replay(&METRICS_GET_DELEGATE_REVOKED).await
+    exercise(&METRICS_GET_DELEGATE_REVOKED).await
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_metrics_get_suspended() -> Result<(), BoxError> {
-    replay(&METRICS_GET_SUSPENDED).await
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mail_work_metrics_get_status_mutant() -> Result<(), BoxError> {
-    status_mutant(&METRICS_GET_SUCCESS).await
+    exercise(&METRICS_GET_SUSPENDED).await
 }

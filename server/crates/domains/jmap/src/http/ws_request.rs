@@ -298,7 +298,7 @@ impl<'de> serde::Deserialize<'de> for ResultReference {
     }
 }
 pub(super) fn references(raw: &str, prior: &[Call]) -> Result<String, (&'static str, String)> {
-    // Go rewrites map[string]RawMessage: only referenced values are decoded.
+    // Decode only the referenced values.
     // Preserve every ordinary nested object's order and numeric spelling.
     let Ok(mut args) = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(raw) else {
         return Ok(raw.into());
@@ -346,8 +346,9 @@ pub(super) fn references(raw: &str, prior: &[Call]) -> Result<String, (&'static 
                 setjoin_http_wire::json_string(&reference.name)
             )));
         }
-        let doc: Value = serde_json::from_str(call.args.get()).expect("prior JSON");
-        check_float64(&doc).map_err(|number|error(format!("prior response args are not valid JSON: json: cannot unmarshal number {number} into Go value of type float64")))?;
+        let doc: Value = serde_json::from_str(call.args.get())
+            .map_err(|_| error("referenced response cannot be represented as JSON".to_owned()))?;
+        check_float64(&doc).map_err(|_| error("referenced number is out of range".to_owned()))?;
         let value = pointer(&doc, &reference.path).map_err(error)?;
         args.insert(
             name.to_owned(),
@@ -367,9 +368,9 @@ pub(super) fn references(raw: &str, prior: &[Call]) -> Result<String, (&'static 
     );
     Ok(rewritten)
 }
-fn check_float64(value: &Value) -> Result<(), String> {
+fn check_float64(value: &Value) -> Result<(), ()> {
     match value {
-        Value::Number(n) if n.as_f64().is_none_or(|n| !n.is_finite()) => return Err(n.to_string()),
+        Value::Number(n) if n.as_f64().is_none_or(|n| !n.is_finite()) => return Err(()),
         Value::Array(items) => {
             for item in items {
                 check_float64(item)?
