@@ -1,57 +1,55 @@
 //! Platform slice `updates-deploy`, group `updates`: the upgrade history list and the
 //! client update management routes (`/admin/updates/*`).
-use super::{done, invalid, s, sql};
+use super::{done, invalid, sql};
+use serde_json::{json, Value};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_pg::{Row, StatementFailure};
 
-/// `GET /admin/system/upgrade/status`: the 50 newest attempts; any query fault is Go's `200 []`.
-pub async fn history(factory: &TxFactory, admin: &AdminPermissionProof) -> String {
-    let Ok(rows) = factory
+/// Return the 50 newest upgrade attempts after a complete read.
+pub async fn history(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+) -> Result<String, StatementFailure> {
+    let rows = factory
         .run_admin_read_contract(admin, &sql::UPDATES_HISTORY, &[])
-        .await
-    else {
-        return done("[]".into());
-    };
-    let mut out = Vec::new();
-    for r in &rows {
-        let text = |i: usize| {
-            r.try_get::<_, String>(i)
-                .map(|t| s(&t))
-                .unwrap_or_else(|_| s(""))
-        };
-        let completed = r
-            .try_get::<_, Option<String>>(7)
-            .ok()
-            .flatten()
-            .map_or("null".to_owned(), |t| s(&t));
-        let ms = r.try_get::<_, Option<i32>>(8).ok().flatten().unwrap_or(0);
-        let mut entry = format!(
-            "{{\"id\":{},\"from_version\":{},\"to_version\":{},\"mode\":{},\"ddl_classification\":{},\"status\":{},\"started_at\":{},\"completed_at\":{},\"downtime_ms\":{ms}",
-            r.try_get::<_, i64>(0).unwrap_or(0),
-            text(1),
-            text(2),
-            text(3),
-            text(4),
-            text(5),
-            text(6),
-            completed,
-        );
-        if let Ok(message) = r.try_get::<_, String>(9) {
-            if !message.is_empty() {
-                entry += &format!(",\"error_message\":{}", s(&message));
-            }
+        .await?;
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let text = |i: usize| row.try_get::<_, &str>(i).map_err(|_| invalid());
+        let id: i64 = row.try_get(0).map_err(|_| invalid())?;
+        let completed: Option<&str> = row.try_get(7).map_err(|_| invalid())?;
+        let downtime: Option<i32> = row.try_get(8).map_err(|_| invalid())?;
+        let mut entry = json!({
+            "id": id,
+            "from_version": text(1)?,
+            "to_version": text(2)?,
+            "mode": text(3)?,
+            "ddl_classification": text(4)?,
+            "status": text(5)?,
+            "started_at": text(6)?,
+            "completed_at": completed,
+            "downtime_ms": downtime.unwrap_or(0),
+        });
+        let message = text(9)?;
+        if !message.is_empty() {
+            entry["error_message"] = json!(message);
         }
-        out.push(entry + "}");
+        entries.push(entry);
     }
-    done(format!("[{}]", out.join(",")))
+    Ok(done(Value::Array(entries).to_string()))
 }
 
-fn list(items: Vec<String>) -> String {
-    if items.is_empty() {
-        "null".into()
-    } else {
-        format!("[{}]", items.join(","))
+fn distribution(rows: &[Row], field: &str) -> Result<Value, StatementFailure> {
+    if rows.is_empty() {
+        return Ok(Value::Null);
     }
+    let mut groups = Vec::with_capacity(rows.len());
+    for row in rows {
+        let label: &str = row.try_get(0).map_err(|_| invalid())?;
+        let count: i64 = row.try_get(1).map_err(|_| invalid())?;
+        groups.push(json!({(field): label, "count": count}));
+    }
+    Ok(Value::Array(groups))
 }
 
 fn effective(reach: i64) -> i64 {
@@ -62,53 +60,42 @@ fn effective(reach: i64) -> i64 {
     }
 }
 
-/// `GET /admin/updates/summary`: every sub-query fails soft to its zero value.
-pub async fn summary(factory: &TxFactory, admin: &AdminPermissionProof, reach: i64) -> String {
+/// Count reachable devices and return both distributions only after all reads succeed.
+pub async fn summary(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+    reach: i64,
+) -> Result<String, StatementFailure> {
     let reach = effective(reach);
     let perms: Vec<String> = crate::SYSTEM_CONSOLE
         .iter()
         .map(|p| (*p).to_owned())
         .collect();
-    let total = match factory
+    let totals = factory
         .run_admin_read_contract(admin, &sql::UPDATES_DEVICES_TOTAL, &[&reach, &perms])
-        .await
-    {
-        Ok(rows) => rows
-            .first()
-            .and_then(|r| r.try_get::<_, i64>(0).ok())
-            .unwrap_or(0),
-        Err(_) => 0,
+        .await?;
+    let [row] = totals.as_slice() else {
+        return Err(invalid());
     };
-    let mut versions = Vec::new();
-    if let Ok(rows) = factory
+    let total: i64 = row.try_get(0).map_err(|_| invalid())?;
+    let versions = factory
         .run_admin_read_contract(admin, &sql::UPDATES_DEVICES_BY_VERSION, &[&reach, &perms])
-        .await
-    {
-        for r in &rows {
-            versions.push(format!(
-                "{{\"version\":{},\"count\":{}}}",
-                s(&r.try_get::<_, String>(0).unwrap_or_default()),
-                r.try_get::<_, i64>(1).unwrap_or(0)
-            ));
-        }
-    }
-    let mut platforms = Vec::new();
-    if let Ok(rows) = factory
+        .await?;
+    let by_version = distribution(&versions, "version")?;
+    let platforms = factory
         .run_admin_read_contract(admin, &sql::UPDATES_DEVICES_BY_PLATFORM, &[&reach, &perms])
-        .await
-    {
-        for r in &rows {
-            platforms.push(format!(
-                "{{\"platform\":{},\"count\":{}}}",
-                s(&r.try_get::<_, String>(0).unwrap_or_default()),
-                r.try_get::<_, i64>(1).unwrap_or(0)
-            ));
-        }
-    }
-    done(format!(
-        "{{\"total_devices\":{total},\"up_to_date\":{total},\"outdated\":0,\"critical\":0,\"by_version\":{},\"by_platform\":{}}}",
-        list(versions),
-        list(platforms)
+        .await?;
+    let by_platform = distribution(&platforms, "platform")?;
+    Ok(done(
+        json!({
+            "total_devices": total,
+            "up_to_date": total,
+            "outdated": 0,
+            "critical": 0,
+            "by_version": by_version,
+            "by_platform": by_platform,
+        })
+        .to_string(),
     ))
 }
 
@@ -133,22 +120,31 @@ pub async fn devices(
         )
         .await?;
     let mut entries = Vec::with_capacity(rows.len());
-    for r in &rows {
-        let opt = |i: usize| r.try_get::<_, Option<String>>(i).ok().flatten().unwrap_or_default();
-        entries.push(format!(
-            "{{\"id\":{},\"name\":{},\"platform\":{},\"os_version\":{},\"app_version\":{},\"last_seen\":{},\"status\":\"up_to_date\"}}",
-            r.try_get::<_, i64>(0).map_err(|_| invalid())?,
-            s(&opt(1)),
-            s(&opt(2)),
-            s(&opt(3)),
-            s(&opt(4)),
-            s(&opt(5)),
-        ));
+    for row in &rows {
+        let text = |i: usize| {
+            row.try_get::<_, Option<&str>>(i)
+                .map(Option::unwrap_or_default)
+                .map_err(|_| invalid())
+        };
+        let id: i64 = row.try_get(0).map_err(|_| invalid())?;
+        entries.push(json!({
+            "id": id,
+            "name": text(1)?,
+            "platform": text(2)?,
+            "os_version": text(3)?,
+            "app_version": text(4)?,
+            "last_seen": text(5)?,
+            "status": "up_to_date",
+        }));
     }
-    Ok(done(format!(
-        "{{\"devices\":[{}],\"limit\":{limit},\"offset\":{offset}}}",
-        entries.join(",")
-    )))
+    Ok(done(
+        json!({
+            "devices": entries,
+            "limit": limit,
+            "offset": offset,
+        })
+        .to_string(),
+    ))
 }
 
 /// Validate the single-row result of `sql::UPDATES_PUSH_NOTIFY`.

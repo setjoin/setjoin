@@ -1,5 +1,4 @@
 //! F08 updates, deploy wizard, air-gapped bundles, recovery admin, and server upgrades (#684).
-use setjoin_http_wire::response::status_problem;
 use super::{
     airgap, deploy, language,
     recovery_admin::{self, Kind as RecoveryKind, RecoveryAdminStore},
@@ -9,10 +8,10 @@ use super::{
 };
 use crate::{airgap::Store as AirgapStore, deploy::Wizard, updates};
 use hyper::{Method, Request, Response};
-use serde::de::{MapAccess, Visitor};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_authz::Authorized;
 use setjoin_http_wire::problem::Problem;
+use setjoin_http_wire::response::status_problem;
 use setjoin_pg::{CommandOutcome, StatementFailure};
 use std::sync::Arc;
 
@@ -326,12 +325,15 @@ pub async fn handle_authorized(
         0
     };
     let head = r.method() == Method::HEAD;
-    let reply = |body: String, status: u16| {
-        setjoin_http_wire::response::chunked_json_response(body, status, head, c.scheme, id)
+    let read_reply = |result: Result<String, StatementFailure>| match result {
+        Ok(body) => {
+            setjoin_http_wire::response::chunked_json_response(body, 200, head, c.scheme, id)
+        }
+        Err(_) => status_problem(500, "database error", c.scheme, id),
     };
     match what {
-        Action::UpgradeHistory => reply(updates::history(factory, admin).await, 200),
-        Action::UpdatesSummary => reply(updates::summary(factory, admin, reach).await, 200),
+        Action::UpgradeHistory => read_reply(updates::history(factory, admin).await),
+        Action::UpdatesSummary => read_reply(updates::summary(factory, admin, reach).await),
         Action::UpdatesDevices => {
             let number = |name: &str| {
                 setjoin_http_wire::query::query_param(r.uri().query(), name)
@@ -341,10 +343,7 @@ pub async fn handle_authorized(
             let limit = number("limit");
             let limit = if limit <= 0 || limit > 100 { 50 } else { limit };
             let offset = number("offset").clamp(0, 1_000_000);
-            match updates::devices(factory, admin, reach, limit, offset).await {
-                Ok(body) => reply(body, 200),
-                Err(_) => status_problem(500, "database error", c.scheme, id),
-            }
+            read_reply(updates::devices(factory, admin, reach, limit, offset).await)
         }
         Action::UpdatesPush => {
             let Ok(body) = super::json_body::<PushBody>(&mut r, 16 << 20).await else {
@@ -352,6 +351,12 @@ pub async fn handle_authorized(
             };
             if body.device_ids.is_empty() {
                 return status_problem(400, "device_ids is required", c.scheme, id);
+            }
+            if body.device_ids.iter().any(|&id| id <= 0)
+                || body.version.contains('\0')
+                || body.message.contains('\0')
+            {
+                return status_problem(400, "invalid JSON", c.scheme, id);
             }
             let actor_id = user_principal.user().get();
             let count_str = body.device_ids.len().to_string();
@@ -428,54 +433,10 @@ fn retired(
     )
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct PushBody {
     device_ids: Vec<i64>,
     version: String,
     message: String,
-}
-
-impl<'de> serde::Deserialize<'de> for PushBody {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = PushBody;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a JSON object")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<PushBody, E> {
-                Ok(PushBody::default())
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<PushBody, M::Error> {
-                let mut body = PushBody::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "device_ids" => {
-                            body.device_ids = map
-                                .next_value::<Option<Vec<Option<i64>>>>()?
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|id| id.unwrap_or(0))
-                                .collect();
-                        }
-                        "version" => {
-                            if let Some(v) = map.next_value::<Option<String>>()? {
-                                body.version = v;
-                            }
-                        }
-                        "message" => {
-                            if let Some(m) = map.next_value::<Option<String>>()? {
-                                body.message = m;
-                            }
-                        }
-                        _ => {
-                            let _: serde::de::IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-                Ok(body)
-            }
-        }
-        decoder.deserialize_any(Fields)
-    }
 }

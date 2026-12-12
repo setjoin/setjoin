@@ -571,6 +571,27 @@ fn updates(c: &mut Case, action: &str, label: &str, user: i64, other: i64) {
             "bad-json" => same("{\"device_ids\":"),
             "bad-type" => same("{\"device_ids\":[\"a\"]}"),
             "bad-float" => same("{\"device_ids\":[1.5]}"),
+            "null-id" => same(r#"{"device_ids":[9101,null,9103]}"#),
+            "ids-only" => same(r#"{"device_ids":[9101,9102,9103]}"#),
+            "zero-id" => same(r#"{"device_ids":[9101,0]}"#),
+            "negative-id" => same(r#"{"device_ids":[-1,9101]}"#),
+            "id-overflow" => same(r#"{"device_ids":[9223372036854775808]}"#),
+            "null-ids" => same(r#"{"device_ids":null}"#),
+            "null-version" => same(r#"{"device_ids":[9101],"version":null}"#),
+            "null-message" => same(r#"{"device_ids":[9101],"message":null}"#),
+            "nul-version" => same(r#"{"device_ids":[9101],"version":"v9\u0000"}"#),
+            "nul-message" => same(r#"{"device_ids":[9101],"message":"\u0000text"}"#),
+            "ambiguous-key" => same(r#"{"device_ids":[9101],"DEVICE_IDS":[9102]}"#),
+            "actor-key" => same(r#"{"device_ids":[9101],"actor_id":123}"#),
+            "positional" => same(r#"[[9101],"v9","hello"]"#),
+            "at-limit" | "too-large" => {
+                let mut body = same(
+                    r#"{"device_ids":[1,9223372036854775807],"version":" v9 ","message":"\u2603 \\u0000 "}"#,
+                );
+                let bytes = (16 << 20) + usize::from(label == "too-large");
+                body.extend(std::iter::repeat_n(' ', bytes - body.len()));
+                body
+            }
             "empty-ids" => same("{\"device_ids\":[],\"version\":\"v9\"}"),
             "missing" => same("{}"),
             "null-body" => same("null"),

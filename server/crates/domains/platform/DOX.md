@@ -11,7 +11,8 @@ commit returns the operation ID for lookup. Reads redact stored secrets.
 `src/http/office_response.rs` projects reducer errors for curated apps and
 the gateway's [Office routes](../office/DOX.md). The callers keep their
 own permissions and success payloads. `--test office_responses` checks the
-shared SQLSTATE mapping, JSON bytes and 503 receipt header.
+shared SQLSTATE mapping, complete problem documents, HTTP status, request
+ID and 503 receipt header.
 
 `src/discovery.rs`, `src/acme.rs`, `src/secevents.rs`, `src/health_alerts.rs`
 and `src/telemetry.rs` hold discovery, retired ACME preflight and event
@@ -203,12 +204,17 @@ listed arrays and retains the raw Go response.
 ## Slice `updates-deploy` (#300)
 
 `src/http/updates.rs` handles a separate intercept with disjoint actions
-from `system-features`. `src/http/upgrades.rs` owns the upgrade console. Run
-oracle cases through `tests/platform_oracle/updates.rs` (a table of requests, personas, seeds
-and the effect table; `{{timeline}}` and `{{now+Nh}}` body tokens; run-time timestamps,
-installation ids and preview digests are scrubbed). Gates: `requireSystemPerm`,
-`requireSystemConfig` (`SYSTEM_CONFIG`), `requireSystemUpgrade` (`SYSTEM_UPGRADE`); none is
-org-wide-only, so a domain-scoped admin passes the gate and the reducers refuse it. Exception (#539): the jobs-storage scan/reconcile/migrate/cancel routes also need an organization-wide `system.config` grant (see storage.DOX.md).
+from `system-features`. `src/http/upgrades.rs` owns the upgrade console.
+The `setjoind` target `suite_serial_platform` uses the live gateway and PostgreSQL
+fixtures in `tests/platform_oracle/updates.rs`. Check the `platform_updates`
+cases for admin responses, database state, receipts, audit, notifications
+and successful reads on the same gateway after a failed request.
+History, summary and device reads require a System console permission.
+Auto-update and maintenance-window writes require `system.config`.
+Client push and upgrade actions require `system.upgrade`. Deploy and airgap
+upload also require organization-wide reach under [the route gates](updates-security.DOX.md).
+The separate [storage operations](storage.DOX.md) require an organization-wide
+`system.config` grant for scan, reconcile, migrate and cancel (#539).
 
 | Group | Routes | State |
 | --- | --- | --- |
@@ -219,17 +225,26 @@ org-wide-only, so a domain-scoped admin passes the gate and the reducers refuse 
 
 - `retired`: the 410 problem carries Go's type, title, `instance` (the path without `/api`),
   remediation and `Content-Language` from `Accept-Language`.
-- `updates`: upgrade history remains org-wide. Device summary/list reads honor a
-  domain-scoped caller's reach under the owner-approved #456/#512 security fix. The two
-  scoped replay cases retain hash-pinned Go baselines and exact reviewed expectations in
-  `tests/conformance/platform/divergences.json`; the shared `common::golden_doc` loader
-  validates the approval and baseline digest. Post-Go fixes (#238, pinned in `divergences.json`):
-  upgrade history treats NULL `downtime_ms` as 0 without truncating rows; `summary` coalesces
-  NULL `platform` to `"unknown"` with deterministic ordering; `devices` returns all paged rows
-  with independent nullable fields, real RFC 3339 `last_seen`, and `"devices":[]` when empty.
-  Push runs on the worker credential in one atomic CTE statement that enqueues a durable
-  `updates.push_notify` job via `work_enqueue` and emits `pg_notify('update_available', <count>)`,
-  answering 204 on commit (500 on rollback, 503 on unknown). Body cap is 16 MiB here.
+- `GET /api/admin/system/upgrade/status` returns the 50 newest attempts
+  across the organization. An empty history is `[]`. A NULL `downtime_ms`
+  renders as zero and a NULL `completed_at` stays null.
+- `GET /api/admin/updates/summary` and `GET /api/admin/updates/devices`
+  cover only the caller's permitted domains (#456, #512). Summary counts
+  group missing versions and platforms as `"unknown"`. An empty fleet
+  has zero totals and null distributions. The device list returns
+  `"devices":[]` when empty. Missing text or `last_seen` values render as
+  empty strings. Present timestamps use RFC 3339.
+- All three reads require [complete results](../../pg/DOX.md#complete-query-results-760).
+  Statement, transaction or decoding failures return the HTTP 500
+  `database error` problem and discard any accumulated rows or counts.
+- `POST /api/admin/updates/push` accepts one UTF-8 JSON object up to 16 MiB.
+  Require a nonempty `device_ids` array of positive signed 64-bit integers.
+  Optional `version` and `message` strings default to empty when omitted.
+  Reject nulls, embedded NUL, unknown or repeated keys, and trailing values
+  with 400 before enqueueing. Field names are case-sensitive.
+  One atomic worker statement enqueues a durable `updates.push_notify` job
+  via `work_enqueue` and emits `pg_notify('update_available', <count>)`.
+  The response is 204 on commit, 500 on rollback and 503 on unknown outcome.
 - `upgrades`: every route calls one `upgrade_*` reducer with the verified actor (never a
   request field) and writes its JSONB verbatim, no trailing newline; SQL NULL is an empty 200
   body. Writes are one receipted statement. Updater codes BZ242-BZ251 classify like

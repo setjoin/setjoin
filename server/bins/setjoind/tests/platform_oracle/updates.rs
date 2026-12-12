@@ -439,8 +439,19 @@ impl Route<'_> {
         let files = self.airgap.map(airgap::Fixture::snapshot).transpose()?;
         let started = jiff::Timestamp::now();
         let window = admin::Window::open(db, owner).await?;
-        let reply =
-            admin::Reply::read(common::send(gateway.address, self.request()?).await).await?;
+        let request = self.request()?;
+        let send = async { admin::Reply::read(common::send(gateway.address, request).await).await };
+        let reply = if let Some((install, restore)) = clients::read_fault(action, label) {
+            use futures_util::FutureExt;
+
+            // Restore the test schema even when the HTTP helper panics on timeout.
+            owner.batch_execute(install).await?;
+            let result = std::panic::AssertUnwindSafe(send).catch_unwind().await;
+            owner.batch_execute(restore).await?;
+            result.map_err(|_| "HTTP request panicked during the read fault")??
+        } else {
+            send.await?
+        };
         let operation = check_commit(&reply, &mut gateway.commit_wire, fault).await?;
         let persisted = if let Some(wizard) = wizard.as_deref_mut() {
             wizard.settle(started).await?
@@ -685,6 +696,15 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
         };
         for turn in 0..=usize::from(label == "repeat") {
             request.exercise(&mut gateway, wizard.as_mut(), turn).await?;
+        }
+        if clients::read_fault(action, label).is_some() {
+            let mut head = specs(action, label, a.user, b.user).ok_or("HEAD read fixture")?;
+            head.method = "HEAD";
+            let probe = Route { case: &head, ..request };
+            probe.exercise(&mut gateway, None, 0).await?;
+            // The same gateway must read the complete seeded result after repair.
+            let retry = Route { label: "success", ..request };
+            retry.exercise(&mut gateway, None, 1).await?;
         }
         if label == "ignored-query" || (action == "deploy-status" && label == "invalid") {
             // The original malformed escape must stop at the URL decoder.

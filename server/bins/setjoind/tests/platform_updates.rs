@@ -17,6 +17,21 @@ case!(history_scoped, "updates-history", "scoped");
 case!(history_ignored_query, "updates-history", "ignored-query");
 case!(history_null_downtime, "updates-history", "null-downtime");
 case!(
+    history_rejects_late_failure,
+    "updates-history",
+    "late-failure"
+);
+case!(
+    history_rejects_missing_version,
+    "updates-history",
+    "missing-version"
+);
+case!(
+    history_rejects_unreadable_downtime,
+    "updates-history",
+    "bad-downtime"
+);
+case!(
     history_rejects_invalid_url,
     "updates-history",
     "invalid-encoding"
@@ -28,6 +43,26 @@ case!(summary_denied, "updates-summary", "denied");
 case!(summary_scoped, "updates-summary", "scoped");
 case!(summary_ignored_query, "updates-summary", "ignored-query");
 case!(summary_null_platform, "updates-summary", "null-platform");
+case!(
+    summary_rejects_unavailable_fleet,
+    "updates-summary",
+    "missing-fleet"
+);
+case!(
+    summary_rejects_failed_version_query,
+    "updates-summary",
+    "missing-version"
+);
+case!(
+    summary_rejects_failed_platform_query,
+    "updates-summary",
+    "missing-platform"
+);
+case!(
+    summary_rejects_unreadable_platform,
+    "updates-summary",
+    "bad-platform"
+);
 case!(
     summary_rejects_invalid_url,
     "updates-summary",
@@ -41,6 +76,16 @@ case!(devices_scoped, "updates-devices", "scoped");
 case!(devices_null_seen, "updates-devices", "null-seen");
 case!(devices_null_name, "updates-devices", "null-name");
 case!(devices_null_os, "updates-devices", "null-os");
+case!(
+    devices_rejects_unavailable_fleet,
+    "updates-devices",
+    "missing-fleet"
+);
+case!(
+    devices_rejects_unreadable_platform,
+    "updates-devices",
+    "bad-platform"
+);
 case!(devices_paging, "updates-devices", "paging");
 case!(devices_bad_paging, "updates-devices", "bad-paging");
 case!(devices_big_limit, "updates-devices", "big-limit");
@@ -66,6 +111,14 @@ case!(push_array_body, "updates-push", "array-body");
 case!(push_empty_body, "updates-push", "empty-body");
 case!(push_folded, "updates-push", "folded");
 case!(push_unknown_key, "updates-push", "unknown-key");
+case!(push_rejects_null_id, "updates-push", "null-id");
+case!(push_accepts_ids_only, "updates-push", "ids-only");
+case!(push_rejects_zero_id, "updates-push", "zero-id");
+case!(push_rejects_negative_id, "updates-push", "negative-id");
+case!(push_rejects_nul_version, "updates-push", "nul-version");
+case!(push_rejects_nul_message, "updates-push", "nul-message");
+case!(push_at_byte_limit, "updates-push", "at-limit");
+case!(push_above_byte_limit, "updates-push", "too-large");
 case!(push_rejects_invalid_url, "updates-push", "invalid-encoding");
 
 // #238 checks the durable job, outbox entry and both notifications.
@@ -76,6 +129,13 @@ async fn push_rejects_duplicate_keys_trailing_values_and_invalid_text(
 ) -> Result<(), common::BoxError> {
     for label in [
         "folded-only",
+        "null-ids",
+        "null-version",
+        "null-message",
+        "id-overflow",
+        "ambiguous-key",
+        "actor-key",
+        "positional",
         "duplicate-device-ids",
         "escaped-duplicate",
         "trailing",
