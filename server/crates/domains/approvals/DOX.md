@@ -1,74 +1,91 @@
-# Approvals (F10, #269)
+# Approval governance (F10, #779)
 
-`setjoin-approvals` depends only on foundation crates. The HTTP adapters
-translate requests and PL/pgSQL reducers own business mutations. Actor IDs come
-from shared authz or the verified approval-email capability. User and mailbox
-IDs are distinct. Request-owned IDs identify targets, never authority.
+The [HTTP adapter](../../admin-adapters/src/approvals.rs) translates verified
+actors and bounded inputs to [typed SQL contracts](src/sql.rs). A target ID
+never establishes authority. Keep mailbox and user IDs distinct. Resolve
+the principal through shared authz, including on a signed link.
 
 ## Scope and admission
 
-Tenant reads and writes run through `TxFactory` capability handles (`UserTx` /
-`MailboxTx` over `AppPool`, and `AdminReadTx` / `AdminWriteTx` over `WorkerPool`
-for governed policy administration) with static `SqlContract` definitions in
-`src/sql.rs` and same-statement ownership predicates. The executor installs
-mailbox/user GUCs from verified principals; `app.current_user_id` is required
-by approvals' FORCE RLS policies (`approval_requests`, `approval_delegations`).
-The global policy collection requires live governed approvals permissions.
-Signed permission or domain claims alone never grant policy authority.
-The host checks request authority before any mutation.
+Use the app pool and a user-scoped transaction for personal views, policy
+administration and ordinary decisions. Keep FORCE RLS and same-statement
+ownership checks. Global policy writes require live, unrestricted
+`approvals.manage`. Audit readers need `approvals.view` or
+`approvals.manage`. Restrict them to the domain granted by a relevant
+assignment. A token cannot supply missing authority. Table visibility can
+be narrower than HTTP admission. Record a denied console request separately.
 
-## Verification
+The personal queue includes `mail.external_send`, `mail.group_moderation`,
+`rbac.jit_activation`, `guest.invite`, `drive.share`, `drive.export` and
+`drive.access`. Protected identity, upgrade and mailbox workflows use their
+own gates. New consumers require explicit admission. A pending request
+must remain unexpired and assigned to a current reviewer. Requesters cannot
+review their own items. Cancellation binds the authenticated requester.
 
-Run `setjoind` tests `suite_admin` (the `approvals` module) and
-`suite_misc` (`approvals_startup`) with the disposable PostgreSQL lane. Use the production
-audit-key setup. Each case checks the HTTP result and committed rows, including
-the effects of each repeated call, core and Drive audits and commit-ordered
-messages on `approval_created` and `approval_decided`. A notification test checks
-the delivered message, bound links, Inbox counts, changes journal and the
-requester's unchanged mailbox. The startup test covers mounted routes and
-listener settings.
+## Commands
 
-## Cancellation and decisions
+Read every row fallibly. Fail the entire response on any query or projection
+failure. Use interactive writes and validate the exact single result before
+commit. Reducers commit the decision, revision, consumer effects, audit and
+`approval_decided` notification together. The guest wrapper provisions the
+invite on the worker pool. Drive access retains the request limits unless
+the reviewer narrows them. An approval needs a canonical nonnegative string
+`expectedEpoch`. Reject Drive-only fields for other consumers.
 
-The sealed requester and pending status are predicates of the cancellation
-write. The reducer publishes `approval_decided` and emits the core audit in
-the same transaction. Foreign or repeated cancellation returns BZ125. Decisions
-require visibility under user RLS and a second check of authority in the
-consumer reducer. The HTTP adapter coordinates guest invitations with the
-Guests domain. HR submission takes its requester from the authenticated actor.
-An uncertain receipted command returns 503 with its operation ID.
+Both held-mail wrappers require the worker pool for cross-mailbox delivery.
+External sends recheck DLP at release. A block leaves the request pending.
+A new DLP override workflow is outside this implementation and remains a
+release hold. Only a validated `applied` mail release writes a durable F10
+receipt. A missing receipt rolls back the delivery. A lost commit returns
+503 without replay. Include `X-Operation-ID` only for an uncertain release.
 
 ## Global policies
 
-Policy reads resolve the actor's existing grants and domain scope. The table
-RLS requires management rights even when the HTTP list admits `approvals.view`.
-The HTTP filter excludes protected identity and upgrade consumers. The denial
-audit records the missing grant and path. The policy data reducers currently
-run separately from the subsequent administrative audit. The governance
-migration in #779 must make these changes atomic.
+The six editable consumer types are the personal list above excluding
+`drive.access`. Apply this filter even when no consumer was requested.
+Create takes `consumerType`, a nonblank `name`, object `conditions` and
+object `approverSpec`. Omitted `enabled` and `requiresApproval` default
+to false. PUT accepts a nonempty subset of the same fields excluding
+`consumerType`. Delete accepts no body. Reorder requires `consumerType`
+and a complete permutation of positive `orderedIds`, including disabled
+policies. Validate the effective policy against the locked stored consumer.
+
+Each command calls a single policy reducer with the verified user and
+connection IP. It serializes on the consumer generation and commits the
+mutation, generation increment, core before/after audit and one durable
+`approval_policy_changed` event. An identical update or reorder still
+counts. A missing policy returns 404 and a referenced delete returns 409.
 
 ## Inputs and links
 
-Create, patch, reorder, submit and decide each accept one bounded JSON object
-with their own exact field names. Duplicate fields, unsupported fields,
-malformed text and trailing data fail before mutation. Preserve JSON object
-values for policy conditions and approver specifications until validation.
+[Wire validation](../../admin-adapters/src/approvals/validation.rs) rejects
+duplicate decoded keys at any depth, unknown or null fields, malformed text
+and trailing data. Approval policy bodies are bounded to 1 MiB and decisions
+to 4 KiB. Cancellation has no body.
 
-Policy POST includes `consumerType`. PUT accepts only `name`, `enabled`,
-`requiresApproval`, `conditions` and `approverSpec`. Creation assigns priority.
-Change it with reorder using `consumerType` and `orderedIds`. The list returns
-the saved `approverSpec` object verbatim. A named approver or named manager
-fallback uses `user_id` inside that object. A role group uses `role_group_id`.
-Webmail translates these references to and from its picker fields.
+Use one [boot-configured approval secret](../../boot/DOX.md#host-configuration)
+on HTTP and worker hosts. HKDF-SHA256 uses the salt
+`setjoin/approval-email/v1` and info
+`setjoin/approval-email/signing/hmac-sha256`. The signer authenticates the
+padded base64url payload with HMAC-SHA256. Bind version, purpose, request,
+actor, decision, exclusive expiry, consumer and revision. A replacement key
+invalidates every outstanding link. No other key verifies these claims.
 
-Approval links currently use padded base64url with HMAC-SHA256 under the server
-JWT secret. GET renders a confirmation. POST rechecks the bound request,
-approver, decision and expiry before dispatching to supported consumers.
-HR, Drive access and guest links render inactive on POST. Keep the signing key
-migration tracked in #779.
+`RUST_WORKERS_ON=approval-notify` requires the dedicated root and a DNS
+`HOSTNAME`. The direct listener or shared hub receives `approval_created`.
+The worker looks up the exact request and consumer and sends only to live
+eligible reviewers with an active primary mailbox. Only held mail and Drive
+export or share support email review. GET and HEAD check eligibility without
+a decision. POST accepts only an empty body and no query. It locks the bound
+request and repeats eligibility in a new statement before calling the
+consumer reducer. Expiration is floored to seconds and never extended.
+A replay has no second effect. Do not log signed paths or return them in
+errors.
 
-`RUST_WORKERS_ON=approval-notify` uses the direct database connection for
-LISTEN and the worker role for delivery. `approval_created` carries an exact
-request ID and consumer type. Skip malformed events, JIT requests and deliveries
-without a key or base URL. Reconnect a lost listener and stop outstanding work
-on shutdown.
+## Verification
+
+Run the `approvals` and `guests` modules of `suite_admin`, the
+`approvals_startup` module of `suite_misc` and the Rust SQL contract guard
+in the isolated PostgreSQL lane. Cover audit and intent rollback, lost
+commits, replay, denial, late projection failure, DLP, queue and recipient
+state, actual notification delivery, link rotation and split-host startup.

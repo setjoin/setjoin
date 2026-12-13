@@ -267,6 +267,7 @@ pub(super) fn session_worker(auth: bool) -> Result<Option<(Arc<SessionDenylist>,
 }
 
 pub(super) fn approval_worker(
+    key: Option<setjoin_approvals::email::LinkKey>,
 ) -> Result<Option<(setjoin_approvals::notify::ApprovalNotify, String)>, String> {
     if !std::env::var("RUST_WORKERS_ON")
         .unwrap_or_default()
@@ -285,17 +286,13 @@ pub(super) fn approval_worker(
         .filter(|s| !s.is_empty())
         .ok_or("DB_DIRECT_DSN is required for approval-notify")?;
     setjoin_pg::workers::DirectListener::validate_dsn(&direct).map_err(|_| "invalid direct DSN")?;
-    let secret = crate::approvals::link_secret_from_env();
-    let hostname = std::env::var("HOSTNAME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "localhost".into());
+    let key = key.ok_or("APPROVAL_LINK_SECRET is required for approval-notify")?;
+    let hostname =
+        std::env::var("HOSTNAME").map_err(|_| "HOSTNAME is required for approval-notify")?;
+    setjoin_http_wire::input::domain(&hostname)
+        .map_err(|_| "invalid HOSTNAME for approval-notify")?;
     Ok(Some((
-        setjoin_approvals::notify::ApprovalNotify::new(
-            worker,
-            secret,
-            format!("https://{hostname}"),
-        ),
+        setjoin_approvals::notify::ApprovalNotify::new(worker, key, format!("https://{hostname}")),
         direct,
     )))
 }
@@ -916,7 +913,11 @@ mod tests {
         assert!(identity_source_runtime().is_ok());
         assert!(admin_job_workers().is_ok());
         assert!(identity_workers().is_ok());
-        assert!(approval_worker().is_ok());
+        assert!(approval_worker(None).is_err());
+        assert!(approval_worker(Some(
+            setjoin_approvals::email::LinkKey::derive(&[0x42; 32]).unwrap()
+        ))
+        .is_ok());
         assert!(booking_expiry().is_ok());
         assert!(user_risk_worker().is_ok());
         assert!(secevents_worker().is_ok());

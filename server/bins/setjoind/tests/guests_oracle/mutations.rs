@@ -219,7 +219,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
                 worker_exec: __tx_worker,
                 keys: Arc::new(common::recovery_keys()),
                 issuer: "mailserver".into(),
-                secret: vec![],
+                link_key: None,
             }
         };
         let adapter = GuestsRoute {
@@ -375,6 +375,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
             };
             let prior = current().await?;
             let mut expected = account_state(&owner, prior, approval).await?;
+            let receipts=crate::common::approval_admin::receipt_ids(&owner).await?;
             let peer = json!(snapshot(&owner, b.user).await?);
             let state = states(&owner, &[a.mailbox, b.mailbox]).await?;
             let queue = super::mail::queue(&owner, &email).await?;
@@ -385,6 +386,10 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
             let reply =
                 admin::Reply::read(request(address, method, &path, &body, actor).await?).await?;
             let window = window.collect().await?;
+            if action=="approval"{
+                assert_eq!(crate::common::approval_admin::receipt_ids(&owner).await?,receipts);
+                assert!(!reply.headers.contains_key("x-operation-id"));
+            }
             let id = current().await?;
             let after = account_state(&owner, id, approval).await?;
             let instance = if kind == "encoded-slash" {
@@ -807,6 +812,7 @@ impl Change<'_, '_> {
         reply.expect(200, &json!({"status":status}))?;
         let row = &mut self.expected["approval"];
         row["status"] = json!(status);
+        row["revision"] = json!(2);
         row["decided_by_user_id"] = json!(approver);
         row["decision_comment"] = json!("reviewed");
         row["decided_at"] = self

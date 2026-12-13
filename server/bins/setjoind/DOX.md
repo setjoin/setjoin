@@ -15,6 +15,7 @@
   - When `auth` is enabled, `setjoind` constructs `InProcessAuthAuthority` (gated on the `in-process-authority` Cargo feature, allowlisted exclusively to `setjoin-auth` and `setjoind`) backed by `AuthServer` with shared `DB_DSN`/`DB_WORKER_DSN` pools and the shared `ThreatGate`. Public HTTP requests to `/auth/*` and `/.well-known/*` dispatch directly in-process with zero loopback hop. The [shared boot guard](../../crates/boot/DOX.md#private-auth-paths) blocks `/auth/scim/disable`, `/auth/agent/token` and auth's private `/admin/reload` on both co-located and split public listeners.
   - When `auth` is disabled (`--subsystems=http,protocols,workers`), `setjoind` never loads `JWT_SECRET` or `SM2_PRIVATE_KEY_FILE`, authenticating via `RemoteAuthAuthority` (`Jwks` + optional `SM2_PUBLIC_KEY_FILE` / `DRIVE_NATIVE_TOKEN_SECRET`).
   - In unified mode (`http` + `auth`), `auth` uses the HTTP listener and its edge TLS. It ignores `LISTEN_ADDR` and serves a dedicated auth socket only if systemd supplied `Slot::Auth`. Without `http`, `auth` uses `Slot::Auth` or binds `LISTEN_ADDR`.
+- **[Approval email](../../crates/domains/approvals/DOX.md#inputs-and-links)** uses one derived link key for the HTTP and worker subsystems. The [boot configuration](../../crates/boot/DOX.md#host-configuration) accepts its root from the private environment. The approval notifier requires a DNS hostname and this dedicated key before readiness. The personal queue stays available with links disabled.
 - **Capability pools (#674):** HTTP and protocol nodes construct one `TxFactory` over the request pool with a shared `GroupResolver` subscribed to the process `ListenHub`. The worker supervisor verifies the separately configured, shared `WorkerPool` before registering leased maintenance. An explicitly selected leased cron task requires this pool before the node can signal readiness.
 - **Single `ListenHub`** uses one `DB_DIRECT_DSN` PostgreSQL `LISTEN` connection for all active subsystems. The host keeps a dedicated cancellation guard for this actor so it can close the connection if startup fails or is interrupted. On normal shutdown, cancelling the root token starts peer settlement while the actor remains available. The host shuts the actor down last within the same deadline.
 - **Strict pre-bind schema verification:** `setjoin_boot::run_for_subsystems(subsystems, true)` refuses any schema version mismatch (`actual != expected`) before binding any listener or accepting connections on inherited systemd FDs.
@@ -34,6 +35,11 @@ responses, committed rows, permission denials, audit, notifications and
 peer calls. The [fixture contract](../../tests/conformance/DOX.md) describes
 how to derive expected results from independent data. Some test targets
 retain historical names ending in `_recorded` or `_oracle`.
+
+The `approvals_startup` case in `suite_misc` exercises split HTTP and worker
+startup, key separation, refused credentials and executable route dispatch.
+The `approvals` cases in `suite_admin` check atomic policy effects,
+live authorization, delivery, link consent and replay.
 
 `suite_misc` includes `socket_activation::failed_http_bind_preserves_the_activated_auth_queue_for_restart`, which queues a health request on a parent-owned socket, forces a bind failure, then restarts on the same socket under [ARCH-042](../../../docs/adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md). Only the replacement may serve that request or probe the sidecar.
 

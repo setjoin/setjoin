@@ -233,7 +233,7 @@ impl AccessRequest<'_> {
             "approvals",
             json!({"id":id,"consumer_type":"drive.access","requester_user_id":actor,
             "subject":subject,"payload":{"detail":"stored in drive_access_request_details"},"policy_id":approval_policy,
-            "approver_kind":"user","approver_ref":approver,"status":"pending","decided_by_user_id":null,"decided_at":null,
+            "approver_kind":"user","approver_ref":approver,"status":"pending","revision":1,"decided_by_user_id":null,"decided_at":null,
             "decision_comment":null,"created_at":at,"expires_at":deadline,"domain_id":w.owner.domain}),
         )?;
         let detail = one(e.actual, "request_details", |r| r["request_id"] == id)?;

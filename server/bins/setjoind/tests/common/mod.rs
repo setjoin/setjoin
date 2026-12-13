@@ -424,8 +424,6 @@ pub fn recovery_token_with(user: i64, extra: serde_json::Value) -> String {
     )
 }
 
-pub mod approval_submit;
-
 pub mod approval_notify;
 
 #[allow(dead_code)]

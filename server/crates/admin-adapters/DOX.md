@@ -5,6 +5,13 @@ This crate binds HTTP requests to domain operations. Use the verified actor
 and live grants. Keep transactions, scope checks and audit effects in the
 [admin identity domain](../domains/admin-identity/DOX.md) and its reducers.
 
+## Approval routes
+
+[Approval governance](../domains/approvals/DOX.md) owns the personal queue,
+policy inputs, active grants and signed email contract. Keep policy audit
+and generation changes in the same reducer. Only an uncertain applied mail
+release carries an operation lookup ID. Suppress signed paths on errors.
+
 ## Agent requests
 
 The [Agent adapter](src/agent.rs) accepts one bounded body up to 1 MiB.

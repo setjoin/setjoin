@@ -641,6 +641,13 @@ async fn cleanup(w: &World) -> Result<(), BoxError> {
         &[&space],
     )
     .await?;
+    // Released ACL grants reference their approval with ON DELETE RESTRICT.
+    c.batch_execute(&format!(
+        "BEGIN; SET LOCAL session_replication_role=replica; \
+         DELETE FROM drive_acl_grants WHERE space_id={space}; DELETE FROM drive_acl_breaks WHERE space_id={space}; \
+         DELETE FROM drive_access_invalidations WHERE space_id={space}; DELETE FROM drive_acl_generations WHERE space_id={space}; COMMIT;"
+    ))
+    .await?;
     c.execute(
         "DELETE FROM approval_requests WHERE requester_user_id=ANY($1) AND consumer_type='drive.access'",
         &[&users],
@@ -655,12 +662,6 @@ async fn cleanup(w: &World) -> Result<(), BoxError> {
         c.execute("DELETE FROM approval_policies WHERE id=$1", &[&policy])
             .await?;
     }
-    c.batch_execute(&format!(
-        "BEGIN; SET LOCAL session_replication_role=replica; \
-         DELETE FROM drive_acl_grants WHERE space_id={space}; DELETE FROM drive_acl_breaks WHERE space_id={space}; \
-         DELETE FROM drive_access_invalidations WHERE space_id={space}; DELETE FROM drive_acl_generations WHERE space_id={space}; COMMIT;"
-    ))
-    .await?;
     c.execute("DELETE FROM drive_nodes WHERE space_id=$1", &[&space])
         .await?;
     c.execute(
@@ -805,6 +806,9 @@ async fn execute(db: &Db, w: &World, spec: &Route, case: &str) -> Result<(), Box
                 )?;
             }
         }
+        if spec.name == "request_create" && matches!(case, "success" | "repeat") {
+            review_access(db, w, case == "success").await?;
+        }
         let metrics = common::send(
             addr,
             Request::builder()
@@ -826,5 +830,128 @@ async fn execute(db: &Db, w: &World, spec: &Route, case: &str) -> Result<(), Box
     match outcome {
         Ok(v) => v,
         Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
+/// Follow the actual HTTP-created request through the F10 reviewer route.
+/// Both decisions are idempotent, including the grant and ACL epoch bump.
+async fn review_access(db: &Db, w: &World, approve: bool) -> Result<(), BoxError> {
+    use common::{admin_cases as admin, approval_admin};
+    let reviewer = w.extra[1].user;
+    let (address, server) = approval_admin::serve(db).await?;
+    let review = async {
+        let call = async |method: &str, path: &str, body: &str| -> Result<admin::Reply, BoxError> {
+            admin::Reply::read(
+                common::send(
+                    address,
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("host", "mail.test")
+                        .header("origin", "http://mail.test")
+                        .header(
+                            "authorization",
+                            format!("Bearer {}", common::recovery_token(reviewer)),
+                        )
+                        .header("content-type", "application/json")
+                        .header("x-request-id", admin::REQUEST)
+                        .body(common::full(body.to_owned()))?,
+                )
+                .await,
+            )
+            .await
+        };
+        let list = call("GET", "/api/me/approvals", "").await?;
+        assert_eq!(list.status, 200);
+        let list = list.json()?;
+        let pending = list["pendingForMe"]
+            .as_array()
+            .ok_or("expected pending approvals")?;
+        assert_eq!(pending.len(), 1);
+        let request = &pending[0];
+        assert_eq!(request["consumerType"], "drive.access");
+        assert_eq!(request["requesterUserId"], w.extra[0].user);
+        assert_eq!(request["payload"]["nodeId"], w.file.to_string());
+        assert_eq!(
+            request["payload"]["requestedCapabilities"],
+            json!(["modify_content", "rename"])
+        );
+        let id = request["id"].as_i64().ok_or("missing Drive approval id")?;
+        let expected = request["payload"]["expectedEpoch"]
+            .as_str()
+            .ok_or("missing expected epoch")?
+            .parse::<i64>()?;
+        let path = format!("/api/me/approvals/{id}/decide");
+        let receipts = approval_admin::receipt_ids(&w.c).await?;
+        let mut decisions = db.listen("approval_decided").await?;
+        let mut access = db.listen("drive_access_request").await?;
+        let audit = admin::Window::open(db, &w.c).await?;
+        let status = if approve { "applied" } else { "denied" };
+        let decision = if approve { "approved" } else { "denied" };
+        let action = if approve { "acl.approve" } else { "acl.deny" };
+        let body = if approve {
+            let mut vote = json!({"decision":"approve","comment":"Reviewed","expectedEpoch":(expected+1).to_string(),
+                "capabilities":["modify_content"],"propagation":"self","maxUses":1});
+            assert_eq!(call("POST", &path, &vote.to_string()).await?.status, 409);
+            vote["expectedEpoch"] = json!(expected.to_string());
+            vote["capabilities"] = json!(["manage_acl"]);
+            assert_eq!(call("POST", &path, &vote.to_string()).await?.status, 400);
+            vote["capabilities"] = json!(["modify_content"]);
+            vote
+        } else {
+            json!({"decision":"deny","comment":"Reviewed"})
+        };
+        for _ in 0..2 {
+            let reply = call("POST", &path, &body.to_string()).await?;
+            reply.expect(200, &json!({"status":status}))?;
+            assert!(!reply.headers.contains_key("x-operation-id"));
+        }
+        assert_eq!(approval_admin::receipt_ids(&w.c).await?, receipts);
+        let row=w.c.query_one("SELECT status,revision,decided_by_user_id FROM approval_requests WHERE id=$1 AND requester_user_id=$2",&[&id,&w.extra[0].user]).await?;
+        assert_eq!(row.get::<_, String>(0), status);
+        assert_eq!(row.get::<_, i64>(1), 2);
+        assert_eq!(row.get::<_, i64>(2), reviewer);
+        let grants=w.c.query("SELECT g.capabilities,g.max_uses,g.subject_user_id FROM drive_acl_grants g JOIN drive_access_request_details d ON d.grant_id=g.id
+            WHERE g.approval_request_id=$1 AND g.space_id=$2 AND g.source='approval' AND d.request_id=$1",&[&id,&w.space]).await?;
+        assert_eq!(grants.len(), usize::from(approve));
+        if let Some(grant) = grants.first() {
+            assert_eq!(grant.get::<_, Vec<String>>(0), ["modify_content"]);
+            assert_eq!(grant.get::<_, i32>(1), 1);
+            assert_eq!(grant.get::<_, i64>(2), w.extra[0].user);
+        }
+        let mut event = admin::audit(
+            reviewer,
+            &format!("approval_{decision}"),
+            "approval_request",
+            id,
+        );
+        event["notes"] = json!("Reviewed");
+        audit.collect().await?.verify(&[event], &[])?;
+        assert_eq!(
+            w.c.query(
+                "SELECT id FROM drive_audit_log WHERE space_id=$1 AND user_id=$2 AND action=$3",
+                &[&w.space, &reviewer, &action]
+            )
+            .await?
+            .len(),
+            1
+        );
+        assert_eq!(
+            notices(&decisions.drain(&w.c).await?)?,
+            json!([{"request_id":id,"status":decision}])
+        );
+        let mut state = json!({"requestId":id.to_string(),"status":status});
+        if approve {
+            state["epoch"] = json!((expected + 1).to_string())
+        }
+        assert_eq!(notices(&access.drain(&w.c).await?)?, json!([state]));
+        Ok::<_, BoxError>(())
+    };
+    let result = std::panic::AssertUnwindSafe(review).catch_unwind().await;
+    server.abort();
+    let _ = server.await;
+    match result {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
     }
 }

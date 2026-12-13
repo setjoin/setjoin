@@ -596,7 +596,7 @@ impl RlsFixture {
             .query_one(
                 "INSERT INTO approval_requests \
                  (consumer_type, requester_user_id, subject, payload, status, approver_kind, approver_ref, domain_id, expires_at) \
-                 VALUES ('hr.leave', $1, $2, '{}'::jsonb, 'pending', 'user', $1, $3, now() + interval '1 day') RETURNING id",
+                 VALUES ('guest.invite', $1, $2, '{}'::jsonb, 'pending', 'user', $1, $3, now() + interval '1 day') RETURNING id",
                 &[&victim_user_id, &tag, &domain_id],
             )
             .await

@@ -1,4 +1,4 @@
-//! Bundled F10 admission and both operator rollback switches through the executable.
+//! ARCH-042 §4. Boot must reject a malformed or shared approval key before readiness.
 use crate::common;
 use crate::common::boot::Child;
 use crate::common::boot::CommandBootExt;
@@ -28,15 +28,7 @@ async fn bundled_approvals_are_native_and_invalid_http_settings_are_refused() ->
     };
     let owner = db.connect().await?;
     let a = fixture::account(&owner, "appr1-executable").await?;
-    let receipt_ids = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F10'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
+    let receipts = common::approval_admin::receipt_ids(&owner).await?;
     let last: i64 = owner
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
@@ -64,6 +56,24 @@ async fn bundled_approvals_are_native_and_invalid_http_settings_are_refused() ->
                 .unwrap()
         })
         .await;
+        // A missing link key must not enable the old JWT or empty-key verifier.
+        let legacy = |secret: &[u8]| {
+            use base64::{engine::general_purpose::URL_SAFE, Engine};
+            use hmac::{Hmac, Mac};
+            use sha2::Sha256;
+            let payload = URL_SAFE.encode(format!(
+                r#"{{"r":1,"a":{},"d":"approve","e":4097217600}}"#,
+                a.user
+            ));
+            let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
+            mac.update(payload.as_bytes());
+            format!(
+                "/approvals/email/{payload}.{}",
+                URL_SAFE.encode(mac.finalize().into_bytes())
+            )
+        };
+        let jwt_link = legacy("de".repeat(32).as_bytes());
+        let empty_link = legacy(b"");
         let cases = [
             ("GET", "/api/me/approvals", "", 200),
             (
@@ -87,8 +97,36 @@ async fn bundled_approvals_are_native_and_invalid_http_settings_are_refused() ->
             ("GET", "/api/admin/approval-requests/audit", "", 403),
             ("GET", "/approvals/email/bad", "", 400),
             ("POST", "/approvals/email/bad", "", 400),
+            ("POST", jwt_link.as_str(), "", 400),
+            ("POST", empty_link.as_str(), "", 400),
         ];
-        for mode in ["native", "invalid-capacity", "invalid-proxy"] {
+        for mode in [
+            "invalid-key",
+            "empty-key",
+            "short-key",
+            "uppercase-key",
+            "zero-key",
+            "shared-key",
+            "encoded-jwt",
+            "worker-missing-key",
+            "worker-invalid-host",
+            "worker-native",
+            "native",
+            "invalid-capacity",
+            "invalid-proxy",
+        ] {
+            let worker = mode.starts_with("worker-");
+            let root = match mode {
+                "invalid-key" => Some("zz".repeat(32)),
+                "empty-key" => Some(String::new()),
+                "short-key" => Some("ab".repeat(16)),
+                "uppercase-key" => Some("AB".repeat(32)),
+                "zero-key" => Some("00".repeat(32)),
+                "shared-key" => Some("de".repeat(32)),
+                "encoded-jwt" => Some("41".repeat(32)),
+                "worker-invalid-host" | "worker-native" => Some("cd".repeat(32)),
+                _ => None,
+            };
             let socket = setjoin_conformance::ports::listener().await;
             let address = socket.local_addr()?;
             drop(socket);
@@ -101,10 +139,24 @@ async fn bundled_approvals_are_native_and_invalid_http_settings_are_refused() ->
             }
             let mut process = Process(
                 Command::new(env!("CARGO_BIN_EXE_setjoind"))
-                    .arg("--subsystems=http")
+                    .arg(if worker {
+                        "--subsystems=workers"
+                    } else {
+                        "--subsystems=http"
+                    })
                     .arg0(format!("approval-setjoind-{mode}"))
                     .env_clear()
                     .env("GATEWAY_LISTEN", address.to_string())
+                    .envs(root.as_deref().map(|key| ("APPROVAL_LINK_SECRET", key)))
+                    .envs(worker.then_some(("RUST_WORKERS_ON", "approval-notify")))
+                    .env(
+                        "HOSTNAME",
+                        if mode == "worker-invalid-host" {
+                            "mail.test/path"
+                        } else {
+                            "mail.test"
+                        },
+                    )
                     .env("AUTHSERVER_URL", format!("http://{auth}"))
                     .envs((mode == "invalid-capacity").then_some(("GATEWAY_MAX_CONNECTIONS", "0")))
                     .envs(
@@ -115,7 +167,14 @@ async fn bundled_approvals_are_native_and_invalid_http_settings_are_refused() ->
                     .env("DB_WORKER_DSN", db.worker_dsn())
                     .env("DB_DIRECT_DSN", &db.direct)
                     .env("DB_ENCRYPTION_KEY", "22".repeat(32))
-                    .env("JWT_SECRET", "blobs1-test-jwt-secret-for-recording")
+                    .env(
+                        "JWT_SECRET",
+                        if mode == "encoded-jwt" {
+                            "A".repeat(32)
+                        } else {
+                            "de".repeat(32)
+                        },
+                    )
                     .env(
                         "AUTHSERVER_JWKS_URL",
                         format!("http://{keys}/.well-known/jwks.json"),
@@ -126,17 +185,27 @@ async fn bundled_approvals_are_native_and_invalid_http_settings_are_refused() ->
                     .stderr(Stdio::piped())
                     .spawn_boot()?,
             );
-            if matches!(mode, "invalid-capacity" | "invalid-proxy") {
-                let diagnostic = if mode == "invalid-capacity" {
+            if !matches!(mode, "native" | "worker-native") {
+                let diagnostic = if mode == "worker-invalid-host" {
+                    "HOSTNAME"
+                } else if root.is_some() || worker {
+                    "APPROVAL_LINK_SECRET"
+                } else if mode == "invalid-capacity" {
                     "GATEWAY_MAX_CONNECTIONS"
                 } else {
                     "invalid trusted proxy prefix"
                 };
-                process.0.expect_refusal(diagnostic).await?;
+                let error = process.0.expect_refusal(diagnostic).await?;
+                if let Some(secret) = root.filter(|s| !s.is_empty()) {
+                    assert!(!error.contains(&secret), "startup printed the approval key");
+                }
                 assert_eq!(auth_calls.load(Ordering::SeqCst), 0);
                 continue;
             }
             process.0.expect_ready().await?;
+            if worker {
+                continue;
+            }
             let mut ready = false;
             for _ in 0..6000 {
                 if tokio::net::TcpStream::connect(address).await.is_ok() {
@@ -173,6 +242,12 @@ async fn bundled_approvals_are_native_and_invalid_http_settings_are_refused() ->
                 let bytes = body_bytes(response).await;
                 let expected = native_status;
                 if status != expected || marker {
+                    if path.starts_with("/approvals/email/") {
+                        return Err(format!(
+                            "{mode}: approval email {status}, expected {expected}"
+                        )
+                        .into());
+                    }
                     return Err(format!(
                         "{mode}: {method} {path}: {status}, expected {expected}: {bytes:?}"
                     )
@@ -197,23 +272,7 @@ async fn bundled_approvals_are_native_and_invalid_http_settings_are_refused() ->
         .await?;
     owner.execute("DELETE FROM admin_audit_log WHERE id>$1 AND action='console.denied' AND notes LIKE '/admin/approval-%'",&[&last]).await?;
     owner.batch_execute("COMMIT").await?;
-    for row in owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F10'",
-            &[],
-        )
-        .await?
-    {
-        let id: String = row.get(0);
-        if !receipt_ids.contains(&id) {
-            owner
-                .execute(
-                    "DELETE FROM rust_operation_receipts WHERE operation_id=$1::text::uuid",
-                    &[&id],
-                )
-                .await?;
-        }
-    }
+    assert_eq!(common::approval_admin::receipt_ids(&owner).await?, receipts);
     common::remove_blob_account(&owner, &a).await?;
     result
 }

@@ -165,7 +165,7 @@ pub async fn run(kind: &str) -> Result<(), BoxError> {
                 let request = rows.last().ok_or("missing approval")?;
                 let created = window.timestamp(&request["created_at"]).await?;
                 let expires:String=owner.query_one("SELECT to_jsonb($1::text::timestamptz+coalesce((SELECT value::int FROM system_config WHERE key='approval.request_ttl_minutes'),2880)*interval '1 minute')#>>'{}'",&[&created.as_str().ok_or("timestamp")?]).await?.get(0);
-                expected.push(json!({"approver_kind":"user","approver_ref":b.user,"consumer_type":"guest.invite","created_at":created,"decided_at":null,"decided_by_user_id":null,"decision_comment":null,"domain_id":a.domain,"expires_at":expires,"id":id,"payload":{"invited_email":"new.guest@outside.test","message":"Please review <guest>","requester_name":"guests1-member"},"policy_id":policy,"requester_user_id":a.user,"status":"pending","subject":subject}));
+                expected.push(json!({"approver_kind":"user","approver_ref":b.user,"consumer_type":"guest.invite","created_at":created,"decided_at":null,"decided_by_user_id":null,"decision_comment":null,"domain_id":a.domain,"expires_at":expires,"id":id,"payload":{"invited_email":"new.guest@outside.test","message":"Please review <guest>","requester_name":"guests1-member"},"policy_id":policy,"requester_user_id":a.user,"revision":1,"status":"pending","subject":subject}));
                 let mut event = admin::audit(a.user, "approval_created", "approval_request", id);
                 event["after_state"] = json!({"consumer_type":"guest.invite","subject":subject});
                 audit.push(event);

@@ -25,7 +25,7 @@ pub async fn run_case(kind: &str) -> Result<(), BoxError> {
             &[&b.mailbox],
         )
         .await?;
-    let id:i64=owner.query_one("INSERT INTO approval_requests(consumer_type,requester_user_id,subject,payload,approver_kind,approver_ref,created_at,expires_at,domain_id) VALUES('hr.leave',$1,'Leave <notify>','{}','user',$2,'2026-10-01T12:00:00Z','2099-11-01T12:00:00Z',$3) RETURNING id",&[&a.user,&b.user,&a.domain]).await?.get(0);
+    let id:i64=owner.query_one("INSERT INTO approval_requests(consumer_type,requester_user_id,subject,payload,approver_kind,approver_ref,created_at,expires_at,domain_id) VALUES('mail.external_send',$1,'Message <notify>','{}','user',$2,'2026-10-01T12:00:00Z','2099-11-01T12:00:00Z',$3) RETURNING id",&[&a.user,&b.user,&a.domain]).await?.get(0);
     let role = if kind == "role-group" {
         let group: i64 = owner
             .query_one(
@@ -43,8 +43,30 @@ pub async fn run_case(kind: &str) -> Result<(), BoxError> {
     if kind == "fractional-expiry" {
         owner.execute("UPDATE approval_requests SET expires_at=expires_at+interval '0.875 seconds' WHERE id=$1",&[&id]).await?;
     }
-    let result=async{
-
+    if kind == "expired" {
+        owner.execute("UPDATE approval_requests SET created_at=now()-interval '2 days', expires_at=now()-interval '1 day' WHERE id=$1",&[&id]).await?;
+    } else if kind == "resolved" {
+        owner.execute("UPDATE approval_requests SET status='denied',decided_at=now(),decided_by_user_id=$2 WHERE id=$1",&[&id,&b.user]).await?;
+    } else if kind == "account-disabled" {
+        owner
+            .execute("UPDATE users SET enabled=false WHERE id=$1", &[&b.user])
+            .await?;
+    } else if kind == "self" {
+        owner
+            .execute(
+                "UPDATE approval_requests SET requester_user_id=$2 WHERE id=$1",
+                &[&id, &b.user],
+            )
+            .await?;
+    } else if kind == "mailbox-disabled" {
+        owner
+            .execute(
+                "UPDATE mailboxes SET enabled=false WHERE id=$1",
+                &[&b.mailbox],
+            )
+            .await?;
+    }
+    let result = async {
         let window = admin::Window::open(&db, &owner).await?;
         let sender_before = state(&owner, a.mailbox).await?;
         let before = state(&owner, b.mailbox).await?;
@@ -54,9 +76,22 @@ pub async fn run_case(kind: &str) -> Result<(), BoxError> {
         } else if kind == "malformed" {
             "bad".into()
         } else {
-            json!({"request_id":id,"consumer_type":if kind=="rbac"{"rbac.jit_activation"}else{"hr.leave"}}).to_string()
+            json!({"request_id":id,"consumer_type":match kind {"rbac"=>"rbac.jit_activation","mismatched"=>"drive.share","guest"=>"guest.invite",_=>"mail.external_send"}}).to_string()
         };
-        let skipped = matches!(kind, "off" | "rbac" | "malformed" | "folded-rbac");
+        let skipped = matches!(
+            kind,
+            "off"
+                | "rbac"
+                | "malformed"
+                | "folded-rbac"
+                | "mismatched"
+                | "expired"
+                | "resolved"
+                | "account-disabled"
+                | "mailbox-disabled"
+                | "self"
+                | "guest"
+        );
         let mut task = None;
         if kind != "off" {
             let direct = format!(
@@ -65,8 +100,10 @@ pub async fn run_case(kind: &str) -> Result<(), BoxError> {
                 if db.direct.contains('?') { "&" } else { "?" }
             );
             let worker = setjoin_approvals::notify::ApprovalNotify::new(
-                db.worker.clone().ok_or("approval delivery requires DB_WORKER_DSN")?,
-                b"approval-example-domain".to_vec(),
+                db.worker
+                    .clone()
+                    .ok_or("approval delivery requires DB_WORKER_DSN")?,
+                setjoin_approvals::email::LinkKey::derive(&[0x42; 32])?,
                 "https://mail.test".into(),
             );
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -86,9 +123,11 @@ pub async fn run_case(kind: &str) -> Result<(), BoxError> {
                 return Err("approval listener did not become ready".into());
             }
         }
+        let mut created = db.listen("approval_created").await?;
         owner
-            .execute("SELECT pg_notify('approval_created',$1)", &[&payload])
+            .execute("SELECT app_notify('approval_created',$1)", &[&payload])
             .await?;
+        assert_eq!(created.drain(&owner).await?, [payload]);
         let raw_ref = format!("system:approval-notify:{id}:{}", b.user);
         let mut rows = vec![];
         for attempt in 0..100 {
@@ -128,16 +167,26 @@ pub async fn run_case(kind: &str) -> Result<(), BoxError> {
             let link = |verdict| {
                 format!(
                     "https://mail.test/approvals/email/{}",
-                    super::approvals::sign_email(id, b.user, verdict, 4097217600)
+                    super::approvals::sign_email(
+                        id,
+                        b.user,
+                        verdict,
+                        4097217600,
+                        if matches!(kind, "role-group" | "fractional-expiry") {
+                            2
+                        } else {
+                            1
+                        }
+                    )
                 )
             };
-            let text=format!("You have an approval request pending action.\n\nRequest: Leave <notify>\n\nApprove: {}\n\nDeny: {}\n\nThis link expires at Sun, 01 Nov 2099 12:00:00 UTC.",link("approve"),link("deny"));
+            let text=format!("You have an approval request pending action.\n\nRequest: Message <notify>\n\nApprove: {}\n\nDeny: {}\n\nThis link expires at Sun, 01 Nov 2099 12:00:00 UTC.",link("approve"),link("deny"));
             let html = message["body_html"].as_str().ok_or("missing HTML")?;
             check_notification(html, &link("approve"), &link("deny"))?;
             let mut wanted = json!({"id":object,"raw_ref":raw_ref,"mailbox_id":b.mailbox,"folder_id":b.inbox,"thread_id":message_id,"message_id":message_id,
               "sent_at":window.timestamp(&message["sent_at"]).await?,"received_at":window.timestamp(&message["received_at"]).await?,
               "from_addr":"noreply@fixture-appr1-notify.test","from_name":"SetJoin Approvals","to_addrs":[{"email":"approver@fixture-appr1-notify.test","name":""}],
-              "bcc_addrs":[],"cc_addrs":[],"categories":[],"subject":"Approval required: Leave <notify>","body_text":text,"body_html":html,"size_bytes":text.len()+html.len(),
+              "bcc_addrs":[],"cc_addrs":[],"categories":[],"subject":"Approval required: Message <notify>","body_text":text,"body_html":html,"size_bytes":text.len()+html.len(),
               "in_reply_to":"","references_hdr":"","imap_uid":3,"imap_modseq":expected_modseq,"is_first_time":true,"priority":0,
               "dkim_result":"none","dmarc_result":"none","spf_result":"none","spam_headers":{},"spam_score":0});
             for k in [
@@ -205,8 +254,85 @@ pub async fn run_case(kind: &str) -> Result<(), BoxError> {
             &state(&owner, a.mailbox).await?,
         )?;
         window.collect().await?.verify(&[], &[])?;
+        if matches!(kind, "success" | "role-group") {
+            let delivered: Value = serde_json::from_str(rows[0].get(1))?;
+            let link = delivered["body_text"]
+                .as_str()
+                .and_then(|s| {
+                    s.lines()
+                        .find_map(|s| s.strip_prefix("Deny: https://mail.test"))
+                })
+                .ok_or("missing action link")?;
+            let receipts = super::approval_admin::receipt_ids(&owner).await?;
+            let (address, server) = super::approval_admin::serve(&db).await?;
+            let open = async |method: &str| -> Result<admin::Reply, BoxError> {
+                admin::Reply::read(
+                    super::send(
+                        address,
+                        hyper::Request::builder()
+                            .method(method)
+                            .uri(link)
+                            .header("host", "mail.test")
+                            .header("origin", "http://mail.test")
+                            .header("x-request-id", admin::REQUEST)
+                            .body(super::full(""))?,
+                    )
+                    .await,
+                )
+                .await
+            };
+            let get = open("GET").await?;
+            assert_eq!(get.status, 200);
+            assert!(std::str::from_utf8(&get.bytes)?.contains("Message &lt;notify&gt;"));
+            if let Some(group) = role {
+                owner.execute("UPDATE admin_role_assignments SET expires_at=clock_timestamp() WHERE role_group_id=$1 AND user_id=$2",&[&group,&b.user]).await?;
+            }
+            let mut decided = db.listen("approval_decided").await?;
+            let decision = admin::Window::open(&db, &owner).await?;
+            for attempt in 0..2 {
+                let reply = open("POST").await?;
+                assert_eq!(reply.status, 200);
+                let page = std::str::from_utf8(&reply.bytes)?;
+                let inactive = role.is_some() || attempt > 0;
+                assert_eq!(page.contains("no longer active"), inactive);
+                assert_eq!(page.contains("Decision recorded"), !inactive);
+            }
+            server.abort();
+            let decision = decision.collect().await?;
+            let events = decided.drain(&owner).await?;
+            let status = owner
+                .query_one(
+                    "SELECT status,revision FROM approval_requests WHERE id=$1",
+                    &[&id],
+                )
+                .await?;
+            assert_eq!(status.get::<_, i64>(1), 2);
+            if role.is_some() {
+                decision.verify(&[], &[])?;
+                assert!(events.is_empty());
+                assert_eq!(status.get::<_, String>(0), "pending");
+            } else {
+                assert_eq!(status.get::<_, String>(0), "denied");
+                decision.verify(
+                    &[admin::audit(
+                        b.user,
+                        "approval_denied",
+                        "approval_request",
+                        id,
+                    )],
+                    &[],
+                )?;
+                assert_eq!(events.len(), 1);
+                assert_eq!(
+                    serde_json::from_str::<Value>(&events[0])?,
+                    json!({"request_id":id,"status":"denied"})
+                );
+            }
+            assert_eq!(receipts, super::approval_admin::receipt_ids(&owner).await?);
+        }
         Ok::<_, BoxError>(())
- }.await;
+    }.await;
+    owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE target_type='approval_request' AND target_id={id}; COMMIT;")).await?;
     owner
         .execute("DELETE FROM approval_requests WHERE id=$1", &[&id])
         .await?;
@@ -233,7 +359,7 @@ async fn state(c: &tokio_postgres::Client, mailbox: i64) -> Result<Value, BoxErr
 
 pub fn check_notification(html: &str, approve: &str, deny: &str) -> Result<(), BoxError> {
     if html.matches("https://mail.test/approvals/email/").count() != 2
-        || !html.contains("Leave &lt;notify&gt;")
+        || !html.contains("Message &lt;notify&gt;")
         || !html.contains("Sun, 01 Nov 2099 12:00:00 UTC")
     {
         return Err("approval message contents".into());

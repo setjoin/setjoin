@@ -12,10 +12,21 @@ use std::sync::Arc;
 pub async fn serve(
     db: &Db,
 ) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), BoxError> {
-    let exec = AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+    serve_as(
+        db.app_dsn(),
+        db.worker.as_deref().ok_or("missing worker connection")?,
+    )
+    .await
+}
+
+pub async fn serve_as(
+    app: &str,
+    worker: &str,
+) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), BoxError> {
+    let exec = AppPool::from_dsn(app, 1)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
-    let worker_exec = WorkerPool::from_dsn(&db.dsn, 4)
+    let worker_exec = WorkerPool::from_dsn(worker, 1)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
     let tx_factory = super::tx_factory(&exec, Some(&worker_exec));
@@ -24,7 +35,7 @@ pub async fn serve(
         worker_exec,
         keys: Arc::new(super::recovery_keys()),
         issuer: "mailserver".into(),
-        secret: b"approval-example-domain".to_vec(),
+        link_key: Some(setjoin_approvals::email::LinkKey::derive(&[0x42; 32])?),
         tx_factory,
     };
 
@@ -69,7 +80,7 @@ pub async fn policies_case(action: &str, kind: &str) -> Result<(), BoxError> {
         .await?;
     let spec = json!({"kind":"named","user_id":b.user}).to_string();
     let policy: i64 = owner.query_one(
-        "INSERT INTO approval_policies(consumer_type,name,enabled,priority,conditions,requires_approval,approver_spec,created_at,updated_at) VALUES('hr.leave','Policy <one>',true,1,'{}',true,$1::text::jsonb,'2026-10-01T12:00:00Z','2026-10-01T12:00:00Z') RETURNING id", &[&spec],
+        "INSERT INTO approval_policies(consumer_type,name,enabled,priority,conditions,requires_approval,approver_spec,created_at,updated_at) VALUES('mail.external_send','Policy <one>',true,1,'{}',true,$1::text::jsonb,'2026-10-01T12:00:00Z','2026-10-01T12:00:00Z') RETURNING id", &[&spec],
     ).await?.get(0);
     let audit_request = if action == "audit" {
         owner
@@ -78,7 +89,7 @@ pub async fn policies_case(action: &str, kind: &str) -> Result<(), BoxError> {
                 &[&role, &a.domain],
             )
             .await?;
-        Some(owner.query_one("INSERT INTO approval_requests(consumer_type,requester_user_id,subject,payload,approver_kind,approver_ref,created_at,expires_at,domain_id) VALUES('hr.leave',$1,'Leave <audit>','{}','user',$2,'2026-10-01T12:00:00Z','2099-11-01T12:00:00Z',$3) RETURNING id",&[&a.user,&b.user,&a.domain]).await?.get::<_,i64>(0))
+        Some(owner.query_one("INSERT INTO approval_requests(consumer_type,requester_user_id,subject,payload,approver_kind,approver_ref,created_at,expires_at,domain_id) VALUES('mail.external_send',$1,'External <audit>','{}','user',$2,'2026-10-01T12:00:00Z','2099-11-01T12:00:00Z',$3) RETURNING id",&[&a.user,&b.user,&a.domain]).await?.get::<_,i64>(0))
     } else {
         None
     };
@@ -94,7 +105,7 @@ pub async fn policies_case(action: &str, kind: &str) -> Result<(), BoxError> {
     } else if kind == "invalid" {
         "consumer_type=identity.transition"
     } else {
-        "consumer_type=hr.leave"
+        "consumer_type=mail.external_send"
     };
     let method = match action {
         "create" | "reorder" => "POST",
@@ -121,17 +132,17 @@ pub async fn policies_case(action: &str, kind: &str) -> Result<(), BoxError> {
     );
     let created_name = format!("Created <two> fixture-appr1-{}", a.user);
     let request_body = if action == "create" {
-        json!({"consumerType":"hr.leave","name":created_name,"enabled":true,"conditions":{"leave_type":"annual"},"requiresApproval":true,"approverSpec":{"kind":"named","user_id":b.user}}).to_string()
+        json!({"consumerType":"mail.external_send","name":created_name,"enabled":true,"conditions":{"external":true},"requiresApproval":true,"approverSpec":{"kind":"named","user_id":b.user}}).to_string()
     } else if action == "update" {
         json!({"name":"Policy <updated>","enabled":false}).to_string()
     } else if action == "reorder" {
-        json!({"consumerType":if kind=="invalid"{"bad"}else{"hr.leave"},"orderedIds":[policy]})
+        json!({"consumerType":if kind=="invalid"{"bad"}else{"mail.external_send"},"orderedIds":[policy]})
             .to_string()
     } else {
         String::new()
     };
     let request_body = if action == "create" && kind == "invalid" {
-        json!({"consumerType":"hr.leave","name":created_name,"conditions":[],"approverSpec":{}})
+        json!({"consumerType":"mail.external_send","name":created_name,"conditions":[],"approverSpec":{}})
             .to_string()
     } else {
         request_body
@@ -174,20 +185,56 @@ pub async fn policies_case(action: &str, kind: &str) -> Result<(), BoxError> {
     let fault_schema = if action == "create" && kind == "priority-conflict" {
         let schema = format!("fixture_appr1_policy_fault_{}", a.user);
         owner.batch_execute(&format!("CREATE SCHEMA {schema}; CREATE FUNCTION {schema}.fail_insert() RETURNS trigger LANGUAGE plpgsql AS $fault$ BEGIN IF NEW.name=TG_ARGV[0] THEN RAISE EXCEPTION 'deterministic concurrent priority collision' USING ERRCODE='23505'; END IF; RETURN NEW; END; $fault$; CREATE TRIGGER {schema} BEFORE INSERT ON approval_policies FOR EACH ROW EXECUTE FUNCTION {schema}.fail_insert('{created_name}');")).await?;
-        Some(schema)
+        Some((schema, "approval_policies"))
+    } else if matches!(kind, "audit-fault" | "intent-fault") {
+        // Only the test actor or the test consumer's intent can hit the fault.
+        let schema = format!("fixture_approval_fail_{}", a.user);
+        let (table, predicate) = if kind == "audit-fault" {
+            (
+                "admin_audit_log",
+                format!(
+                    "NEW.user_id={} AND NEW.action='approval_policy_{action}'",
+                    a.user
+                ),
+            )
+        } else {
+            ("notify_intents",format!("NEW.channel='approval_policy_changed' AND NEW.payload::jsonb->>'consumer_type'='mail.external_send' AND NEW.payload::jsonb->>'action'='{action}'"))
+        };
+        owner.batch_execute(&format!("CREATE SCHEMA {schema};
+            CREATE FUNCTION {schema}.fail_insert() RETURNS trigger LANGUAGE plpgsql AS $fault$
+            BEGIN IF {predicate} THEN RAISE EXCEPTION 'private approval fault'; END IF; RETURN NEW; END;
+            $fault$;
+            CREATE TRIGGER {schema} BEFORE INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION {schema}.fail_insert();")).await?;
+        Some((schema, table))
     } else {
         None
     };
     let receipts_before = receipt_ids(&owner).await?;
     let mut audit_ids: Vec<i64> = vec![];
     let result = async {
-
-        let (address, server) = serve(&db).await?;
+        use super::commit::{commit_cut_proxy, CommitCut};
+        let cut = match kind {
+            "cut-before" => Some(CommitCut::BeforeCommit),
+            "cut-after" => Some(CommitCut::AfterCommit),
+            _ => None,
+        };
+        let (app, mut proxy) = if let Some(point) = cut {
+            let (app, handle) = commit_cut_proxy(db.app_dsn(), point).await;
+            (app, Some(handle))
+        } else {
+            (db.app_dsn().to_owned(), None)
+        };
+        let (address, server) = serve_as(&app, db.worker_dsn()).await?;
         for step in 0..=usize::from(kind == "repeat") {
             let mut expected = policy_rows(&owner, policy, &created_name).await?;
             let window = admin::Window::open(&db, &owner).await?;
             let mut created = db.listen("approval_created").await?;
             let mut decided = db.listen("approval_decided").await?;
+            let mut changed = db.listen("approval_policy_changed").await?;
+            let generation = async || -> Result<i64, BoxError> {
+                Ok(owner.query_one("SELECT generation FROM approval_policy_generations WHERE consumer_type='mail.external_send'",&[]).await?.get(0))
+            };
+            let prior_generation = generation().await?;
             let uri = format!(
                 "/api{external_pattern}{}{}",
                 if query.is_empty() { "" } else { "?" },
@@ -210,7 +257,24 @@ pub async fn policies_case(action: &str, kind: &str) -> Result<(), BoxError> {
             let response = send(address, builder.body(full(request_body.clone()))?).await;
 
             let reply = admin::Reply::read(response).await?;
+            if let Some(handle) = proxy.take() {
+                assert_eq!(
+                    Some(tokio::time::timeout(std::time::Duration::from_secs(3), handle).await???),
+                    cut
+                );
+                reply.problem(&check::problem(
+                    503,
+                    &external_pattern,
+                    "approval outcome unknown",
+                ))?;
+            }
             let window = window.collect().await?;
+            assert_eq!(
+                receipt_ids(&owner).await?,
+                receipts_before,
+                "ordinary policy commands must not create receipts"
+            );
+            assert!(!reply.headers.contains_key("x-operation-id"));
             let after = policy_rows(&owner, policy, &created_name).await?;
             audit_ids.extend(window.audits.iter().filter_map(|r| r["id"].as_i64()));
             let mut audits = vec![];
@@ -223,7 +287,12 @@ pub async fn policies_case(action: &str, kind: &str) -> Result<(), BoxError> {
             audit["ip"] = json!("127.0.0.1");
             audit["notes"] = json!("");
             let path = &external_pattern;
-            if kind == "foreign" {
+            if kind == "cut-before" {
+                assert!(after == expected);
+            } else if matches!(kind, "audit-fault" | "intent-fault") {
+                reply.problem(&check::problem(500, path, "database error"))?;
+                assert!(!std::str::from_utf8(&reply.bytes)?.contains("private approval fault"));
+            } else if kind == "foreign" {
                 reply.problem(&check::problem(403, "", "Forbidden"))?;
                 let perm = if method == "GET" {
                     "approvals.view|approvals.manage"
@@ -257,37 +326,40 @@ pub async fn policies_case(action: &str, kind: &str) -> Result<(), BoxError> {
                 ))?;
             } else {
                 match action{
-                "audit"=>reply.expect(200,&json!([{"id":audit_request,"consumerType":"hr.leave","requesterUserId":a.user,"subject":"Leave <audit>",
+                "audit"=>reply.expect(200,&json!([{"id":audit_request,"consumerType":"mail.external_send","requesterUserId":a.user,"subject":"External <audit>",
                     "status":"pending","approverKind":"user","approverRef":b.user,"createdAt":"2026-10-01 12:00:00+00","expiresAt":"2099-11-01 12:00:00+00"}]))?,
-                "list"=>reply.expect(200,&json!([{"id":policy,"consumerType":"hr.leave","name":"Policy <one>","enabled":true,"priority":1,"conditions":{},
+                "list"=>reply.expect(200,&json!([{"id":policy,"consumerType":"mail.external_send","name":"Policy <one>","enabled":true,"priority":1,"conditions":{},
                     "requiresApproval":true,"approverSpec":{"kind":"named","user_id":b.user},"createdAt":"2026-10-01 12:00:00+00","updatedAt":"2026-10-01 12:00:00+00"}]))?,
                 "create"=>{
-                    let id=reply.json()?["id"].as_i64().filter(|id|*id>policy).ok_or("missing policy id")?;
-                    reply.expect(201,&json!({"id":id}))?;
+                    let id=after.last().and_then(|p|p["id"].as_i64()).filter(|id|*id>policy).ok_or("missing policy id")?;
+                    if cut.is_none(){reply.expect(201,&json!({"id":id}))?}
                     let now=window.timestamp(&after.last().ok_or("new policy")?["created_at"]).await?;
-                    expected.push(json!({"approver_spec":{"kind":"named","user_id":b.user},"conditions":{"leave_type":"annual"},"consumer_type":"hr.leave",
+                    expected.push(json!({"approver_spec":{"kind":"named","user_id":b.user},"conditions":{"external":true},"consumer_type":"mail.external_send",
                         "created_at":now,"enabled":true,"id":id,"name":created_name,"priority":2+step,"requires_approval":true,"updated_at":now}));
                     audit["target_id"]=json!(id);
-                    audit["after_state"]=json!({"consumerType":"hr.leave","id":id,"name":created_name});
+                    audit["after_state"]=policy_evidence(expected.last().ok_or("missing created policy")?);
                     audits.push(audit);
                 }
                 "update"|"reorder"=>{
-                    reply.empty(204)?;
+                    if cut.is_none(){reply.empty(204)?}
                     let row=expected.first_mut().ok_or("seeded policy")?;
                     row["updated_at"]=window.timestamp(&after.first().ok_or("updated policy")?["updated_at"]).await?;
                     if action=="update"{
+                        audit["before_state"]=policy_evidence(row);
                         row["enabled"]=json!(false);
                         row["name"]=json!("Policy <updated>");
-                        audit["after_state"]=json!({"id":policy,"name":row["name"]});
+                        audit["after_state"]=policy_evidence(row);
                     }else{
                         audit["target_id"]=Value::Null;
-                        audit["after_state"]=json!({"consumerType":"hr.leave","orderedIds":[policy]});
+                        audit["after_state"]=json!({"consumerType":"mail.external_send","orderedIds":[policy]});
+                        audit["before_state"]=audit["after_state"].clone();
                     }
                     audits.push(audit);
                 }
                 "delete" if step>0=>reply.problem(&check::problem(404,path,"policy not found"))?,
                 "delete"=>{
-                    reply.empty(204)?;
+                    if cut.is_none(){reply.empty(204)?}
+                    audit["before_state"]=policy_evidence(expected.first().ok_or("missing deleted policy")?);
                     expected.clear();
                     audits.push(audit);
                 }
@@ -295,18 +367,38 @@ pub async fn policies_case(action: &str, kind: &str) -> Result<(), BoxError> {
             }
             }
             check::same("policy rows", &json!(expected), &json!(after))?;
+            let mutated = matches!(reply.status, 201 | 204) || cut == Some(CommitCut::AfterCommit);
+            let next_generation = generation().await?;
+            assert_eq!(next_generation, prior_generation + i64::from(mutated));
+            let notifications = changed
+                .drain(&owner)
+                .await?
+                .into_iter()
+                .map(|payload| serde_json::from_str::<Value>(&payload))
+                .collect::<Result<Vec<_>, _>>()?;
+            let expected_notifications = if mutated {
+                json!([{"action":action,"consumer_type":"mail.external_send","generation":next_generation}])
+            } else {
+                json!([])
+            };
+            check::same(
+                "policy events",
+                &expected_notifications,
+                &json!(notifications),
+            )?;
             window.verify(&audits, &[])?;
-            if !created.drain(&owner).await?.is_empty() || !decided.drain(&owner).await?.is_empty() {
+            if !created.drain(&owner).await?.is_empty() || !decided.drain(&owner).await?.is_empty()
+            {
                 return Err("policy changed an approval request".into());
             }
         }
         server.abort();
         Ok::<_, BoxError>(())
     }.await;
-    if let Some(schema) = fault_schema {
+    if let Some((schema, table)) = fault_schema {
         owner
             .batch_execute(&format!(
-                "DROP TRIGGER {schema} ON approval_policies; DROP SCHEMA {schema} CASCADE"
+                "DROP TRIGGER {schema} ON {table}; DROP SCHEMA {schema} CASCADE"
             ))
             .await?;
     }
@@ -345,19 +437,11 @@ pub async fn policies_case(action: &str, kind: &str) -> Result<(), BoxError> {
     owner
         .execute("DELETE FROM admin_role_groups WHERE id=$1", &[&role])
         .await?;
-    for id in receipt_ids(&owner).await?.difference(&receipts_before) {
-        owner
-            .execute(
-                "DELETE FROM rust_operation_receipts WHERE operation_id=$1::text::uuid",
-                &[&id],
-            )
-            .await?;
-    }
     super::remove_blob_account(&owner, &a).await?;
     super::remove_blob_account(&owner, &b).await?;
     result
 }
-async fn receipt_ids(
+pub async fn receipt_ids(
     owner: &tokio_postgres::Client,
 ) -> Result<std::collections::BTreeSet<String>, BoxError> {
     Ok(owner
@@ -385,7 +469,7 @@ async fn policy_rows(
         .map(|r| serde_json::from_str(&r.get::<_, String>(0)).map_err(Into::into))
         .collect()
 }
-fn admin_token(user: i64) -> String {
+pub fn admin_token(user: i64) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use p256::ecdsa::{signature::Signer, SigningKey};
     let source = super::recovery_token(user);
@@ -402,4 +486,7 @@ fn admin_token(user: i64) -> String {
         "{header}.{payload}.{}",
         URL_SAFE_NO_PAD.encode(signature.to_bytes())
     )
+}
+fn policy_evidence(row: &Value) -> Value {
+    json!({"consumerType":row["consumer_type"],"id":row["id"],"name":row["name"],"enabled":row["enabled"],"priority":row["priority"],"conditions":row["conditions"],"requiresApproval":row["requires_approval"],"approverSpec":row["approver_spec"]})
 }

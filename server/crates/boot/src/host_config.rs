@@ -639,6 +639,40 @@ impl HostConfig {
         Ok(floor)
     }
 
+    /// The email capability root is independent of all token signing keys. It
+    /// is optional only when the notifier is disabled. Never infer it from JWT.
+    pub fn approval_link_root(&self) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, String> {
+        let Some(value) = self.scoped_secrets.get("APPROVAL_LINK_SECRET") else {
+            return Ok(None);
+        };
+        const INVALID: &str =
+            "APPROVAL_LINK_SECRET must encode 32 independent random bytes in lowercase hexadecimal";
+        if value.len() != 64
+            || !value
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(INVALID.into());
+        }
+        let mut root = zeroize::Zeroizing::new([0; 32]);
+        for (slot, pair) in root.iter_mut().zip(value.as_bytes().as_chunks::<2>().0) {
+            *slot = u8::from_str_radix(std::str::from_utf8(pair).map_err(|_| INVALID)?, 16)
+                .map_err(|_| INVALID)?;
+        }
+        if *root == [0; 32]
+            || self
+                .values
+                .get("jwt.secret")
+                .and_then(Value::as_str)
+                .is_some_and(|jwt| {
+                    jwt.eq_ignore_ascii_case(value) || jwt.as_bytes() == root.as_slice()
+                })
+        {
+            return Err(INVALID.into());
+        }
+        Ok(Some(root))
+    }
+
     /// Subsystem-gated configuration validation.
     ///
     /// Non-`auth` nodes do not require `JWT_SECRET` or `SM2_PRIVATE_KEY_FILE`;
@@ -655,6 +689,7 @@ impl HostConfig {
             return Err("TLS_CERT and TLS_KEY must both be set or both empty".into());
         }
         if subsystems.http || subsystems.workers {
+            self.approval_link_root()?;
             for (name, key) in [
                 ("JWT_MAIL_ATTACHMENT_SECRET", "jwt.mail_attachment_secret"),
                 (
@@ -949,12 +984,35 @@ mod tests {
         // Empty subsystem bitset is rejected.
         assert!(s_proto.validate_for(Subsystems::NONE).is_err());
 
+        // Approval links always use an independent 256-bit root, even under SMX.
+        for profile in ["standard", "smx"] {
+            env.insert("CRYPTO_ALGORITHM_PROFILE".into(), profile.into());
+            for secret in [
+                "ab".repeat(8),
+                "ab".repeat(16),
+                "gg".repeat(32),
+                "00".repeat(32),
+                String::new(),
+            ] {
+                env.insert("APPROVAL_LINK_SECRET".into(), secret);
+                let settings = HostConfig::parse("", &env).unwrap();
+                assert!(settings
+                    .validate_for(http_only)
+                    .unwrap_err()
+                    .contains("APPROVAL_LINK_SECRET"));
+            }
+            env.insert("APPROVAL_LINK_SECRET".into(), "ab".repeat(32));
+            assert!(HostConfig::parse("", &env)
+                .unwrap()
+                .validate_for(http_only)
+                .is_ok());
+        }
+
         // Scoped edge secrets enforce the profile length floor (32 standard, 16 smx).
         for secret_env in [
             "MAIL_ATTACHMENT_TOKEN_SECRET",
             "MAIL_ATTACHMENT_TOKEN_PREVIOUS_SECRET",
             "DRIVE_NATIVE_TOKEN_SECRET",
-            "APPROVAL_LINK_SECRET",
             "WEBHOOK_SECRET_KEY",
             "DEVICE_HMAC_KEY",
         ] {

@@ -1,28 +1,21 @@
 //! F10 HTTP boundary shared by executable and replay.
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Request, Response};
+use setjoin_approvals::{email::Capability, PolicyChange};
 use setjoin_authz::token::KeySource;
-use setjoin_http_wire::input::read_json_object;
+use setjoin_http_wire::input::{read_body, read_json_object};
+use setjoin_pg::CommandOutcome;
+mod validation;
 use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::Arc;
-
-/// Scoped approval email-link HMAC secret (`APPROVAL_LINK_SECRET`), falling
-/// back to `JWT_SECRET` in co-located / legacy deployments.
-pub fn link_secret_from_env() -> Vec<u8> {
-    std::env::var("APPROVAL_LINK_SECRET")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("JWT_SECRET").ok().filter(|s| !s.is_empty()))
-        .unwrap_or_default()
-        .into_bytes()
-}
+use validation::Decision;
 
 pub struct ApprovalsRoute<K: KeySource + 'static> {
     pub exec: AppPool,
     pub worker_exec: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
-    pub secret: Vec<u8>,
+    pub link_key: Option<setjoin_approvals::email::LinkKey>,
     pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
@@ -32,7 +25,6 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
     fn matches(&self, r: &Request<Body>) -> bool {
         email_target(r.uri().path()).is_some()
             || r.uri().path() == "/api/me/approvals"
-            || r.uri().path() == "/api/me/approvals/hr"
             || cancel_target(r.uri().path()).is_some()
             || decision_target(r.uri().path()).is_some()
             || r.uri().path() == "/api/admin/approval-requests/audit"
@@ -58,108 +50,69 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
         let exec = self.exec.clone();
         let keys = self.keys.clone();
         let issuer = self.issuer.clone();
-        let secret = self.secret.clone();
+        let link_key = self.link_key.clone();
         let worker_exec = self.worker_exec.clone();
         let tx = self.tx_factory.clone();
         Box::pin(async move {
             let client_ip = c.identity.client_ip.to_string();
             if let Some(token) = email_target(r.uri().path()) {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
-                let id = crate::jmap::reply::request_id(
-                    r.headers().get("x-request-id"),
-                    crate::jmap::random().unwrap_or([0; 16]),
-                );
+                let Some(operation) = crate::jmap::random() else {
+                    return email_error(&c, String::new());
+                };
+                let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
+                let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                else {
+                    return email_error(&c, id);
+                };
                 let token = setjoin_http_wire::query::path_text(token);
-                let Some(cap) = setjoin_approvals::email::Capability::verify(&token, &secret, now)
+                let post = r.method() == hyper::Method::POST;
+                if post && (r.uri().query().is_some() || read_body(&mut r, 0).await.is_err()) {
+                    return html(400, crate::approval_pages::BAD.into(), &c, id);
+                }
+                let Some(cap) = link_key
+                    .as_ref()
+                    .and_then(|key| Capability::verify(&token, key, now.as_secs() as i64))
                 else {
                     return html(400, crate::approval_pages::BAD.into(), &c, id);
                 };
                 let Some(actor_id) = cap.actor_user_id() else {
                     return html(400, crate::approval_pages::BAD.into(), &c, id);
                 };
-                // Preserve primary-mailbox requirement for email capability tokens.
-                if tx
-                    .mint_capability_primary_mailbox(actor_id, "", &client_ip)
-                    .await
-                    .is_err()
-                {
-                    return html(
-                        if r.method() == hyper::Method::POST {
-                            200
-                        } else {
-                            400
-                        },
-                        if r.method() == hyper::Method::POST {
-                            crate::approval_pages::INACTIVE
-                        } else {
-                            crate::approval_pages::BAD
-                        }
-                        .into(),
-                        &c,
-                        id,
-                    );
+                let principal = async {
+                    tx.mint_capability_primary_mailbox(actor_id, "", &client_ip)
+                        .await?;
+                    tx.mint_capability_user(actor_id, "", &client_ip).await
                 }
-                let Ok(cap_user) = tx.mint_capability_user(actor_id, "", &client_ip).await else {
-                    return html(400, crate::approval_pages::BAD.into(), &c, id);
-                };
-                let Ok(Some((subject, status, consumer))) = cap.request(&tx, &cap_user).await
-                else {
-                    return html(
-                        if r.method() == hyper::Method::POST {
-                            200
-                        } else {
-                            400
-                        },
-                        if r.method() == hyper::Method::POST {
-                            crate::approval_pages::INACTIVE
-                        } else {
-                            crate::approval_pages::BAD
-                        }
-                        .into(),
-                        &c,
-                        id,
-                    );
-                };
-                if r.method() == hyper::Method::POST {
-                    if !matches!(
-                        consumer.as_str(),
-                        "rbac.jit_activation"
-                            | "drive.export"
-                            | "drive.share"
-                            | "mail.external_send"
-                            | "mail.group_moderation"
-                    ) {
-                        return html(200, crate::approval_pages::INACTIVE.into(), &c, id);
+                .await;
+                let cap_user = match principal {
+                    Ok(user) => user,
+                    Err(setjoin_authz::principals::PrincipalError::Unavailable(_)) => {
+                        return email_error(&c, id)
                     }
-                    let Some(operation) = crate::jmap::random() else {
-                        return email_error(&c, id);
-                    };
-                    let outcome = if matches!(
-                        consumer.as_str(),
-                        "mail.external_send" | "mail.group_moderation"
-                    ) {
+                    Err(_) if post => {
+                        return html(200, crate::approval_pages::INACTIVE.into(), &c, id)
+                    }
+                    Err(_) => return html(400, crate::approval_pages::BAD.into(), &c, id),
+                };
+                if post {
+                    let mail = held_mail(cap.consumer());
+                    let outcome = if mail {
                         worker_decide_mail(
                             &worker_exec,
                             cap_user.user().get(),
-                            &consumer,
-                            cap.request_id(),
-                            cap.decision(),
-                            None,
+                            MailDecision::Link(&cap),
                             operation,
                         )
                         .await
                     } else {
-                        cap.decide(&tx, &cap_user, &consumer, operation).await
+                        cap.decide(&tx, &cap_user, operation).await
                     };
                     return match outcome {
-                        setjoin_pg::CommandOutcome::Committed(status) => {
-                            let verb = match cap.decision() {
-                                "approve" => "approved",
-                                "deny" => "denied",
-                                _ => &status,
+                        CommandOutcome::Committed(_) => {
+                            let verb = if cap.decision() == "approve" {
+                                "approved"
+                            } else {
+                                "denied"
                             };
                             html(
                                 200,
@@ -170,21 +123,25 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                                 id,
                             )
                         }
-                        setjoin_pg::CommandOutcome::RolledBack(e) => match rejection_code(&e) {
-                            Some("BZ108") => {
+                        CommandOutcome::RolledBack(e) => match rejection_code(&e) {
+                            Some("BZ106" | "BZ107" | "BZ108") => {
                                 html(200, crate::approval_pages::INACTIVE.into(), &c, id)
                             }
-                            Some("BZ107") => html(400, crate::approval_pages::BAD.into(), &c, id),
                             _ => email_error(&c, id),
                         },
-                        setjoin_pg::CommandOutcome::Unknown { operation } => {
-                            unknown(operation, r.uri().path(), &c, id)
-                        }
+                        CommandOutcome::Unknown { operation } => unknown(
+                            (mail && cap.decision() == "approve").then_some(operation),
+                            "",
+                            &c,
+                            id,
+                        ),
                     };
                 }
-                if status != "pending" {
-                    return html(200, crate::approval_pages::INACTIVE.into(), &c, id);
-                }
+                let subject = match cap.request(&tx, &cap_user).await {
+                    Ok(Some(subject)) => subject,
+                    Ok(None) => return html(400, crate::approval_pages::BAD.into(), &c, id),
+                    Err(_) => return email_error(&c, id),
+                };
                 let label = if cap.decision() == "deny" {
                     "Deny"
                 } else {
@@ -238,23 +195,17 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
             {
                 let actor = auth.context();
                 let manage = !matches!(*r.method(), hyper::Method::GET | hyper::Method::HEAD);
-                let authority = setjoin_approvals::admin_authority(&tx, &user, actor)
-                    .await
-                    .ok()
-                    .filter(|authority| {
-                        if manage {
-                            authority.can_manage()
-                        } else {
-                            authority.can_view()
-                        }
-                    });
-                let Some(authority) = authority else {
+                let Ok(authority) = setjoin_approvals::admin_authority(&tx, &user, actor).await
+                else {
+                    return problem(500, "database error", r.uri().path(), &c, request_id);
+                };
+                if (manage && !authority.can_manage()) || (!manage && !authority.can_view()) {
                     let path = r
                         .uri()
                         .path()
                         .strip_prefix("/api")
                         .unwrap_or(r.uri().path());
-                    let _ = setjoin_approvals::console_denied(
+                    let denial = setjoin_approvals::console_denied(
                         &tx,
                         &user,
                         actor.email(),
@@ -267,6 +218,15 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                         operation,
                     )
                     .await;
+                    match denial {
+                        CommandOutcome::Committed(()) => {}
+                        CommandOutcome::RolledBack(_) => {
+                            return problem(500, "database error", r.uri().path(), &c, request_id)
+                        }
+                        CommandOutcome::Unknown { .. } => {
+                            return unknown(None, r.uri().path(), &c, request_id)
+                        }
+                    }
                     let mut response = problem(403, "Forbidden", "", &c, request_id);
                     response.headers_mut().remove("content-language");
                     return response;
@@ -295,216 +255,25 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                         Err(_) => problem(500, "database error", r.uri().path(), &c, request_id),
                     };
                 }
-                if r.uri().path() == "/api/admin/approval-policies/reorder" {
-                    let Ok(body) = read_json_object::<ReorderPolicyBody>(&mut r, 1 << 20).await
-                    else {
-                        return problem(400, "invalid JSON", r.uri().path(), &c, request_id);
-                    };
-                    if !setjoin_approvals::valid_consumer(&body.consumer_type) {
-                        return problem(
-                            400,
-                            "invalid consumerType",
-                            r.uri().path(),
-                            &c,
-                            request_id,
-                        );
-                    }
-                    let payload=serde_json::json!({"consumerType":body.consumer_type,"orderedIds":body.ordered_ids}).to_string();
-                    return match setjoin_approvals::reorder_policies(
-                        &tx, &user, &payload, operation,
-                    )
-                    .await
-                    {
-                        setjoin_pg::CommandOutcome::Committed(_) => {
-                            let mut secondary = operation;
-                            secondary[15] ^= 0x80;
-                            let _ = setjoin_approvals::audit_policy_change(
-                                &tx,
-                                &user,
-                                "approval_policy_reorder",
-                                None,
-                                Some(&payload),
-                                &client_ip,
-                                secondary,
-                            )
-                            .await;
-                            no_content(&c, request_id)
-                        }
-                        setjoin_pg::CommandOutcome::RolledBack(e) => {
-                            if rejection_code(&e) == Some("23505") {
-                                conflict(
-                                    "priority conflict during reorder",
-                                    r.uri().path(),
-                                    &c,
-                                    request_id,
-                                )
-                            } else {
-                                rejection(&e, r.uri().path(), &c, request_id)
-                            }
-                        }
-                        setjoin_pg::CommandOutcome::Unknown { operation } => {
-                            unknown(operation, r.uri().path(), &c, request_id)
-                        }
-                    };
-                }
-                if let Some(target) = policy_target(r.uri().path()) {
-                    let Some(id) = String::from_utf8(crate::routes::unescape(target))
-                        .ok()
-                        .and_then(|s| s.parse::<i64>().ok())
-                    else {
-                        return problem(400, "invalid policy id", r.uri().path(), &c, request_id);
-                    };
-                    if r.method() == hyper::Method::DELETE {
-                        return match setjoin_approvals::delete_policy(&tx, &user, id, operation)
-                            .await
-                        {
-                            setjoin_pg::CommandOutcome::Committed(0) => {
-                                problem(404, "policy not found", r.uri().path(), &c, request_id)
-                            }
-                            setjoin_pg::CommandOutcome::Committed(_) => {
-                                let mut secondary = operation;
-                                secondary[15] ^= 0x80;
-                                let _ = setjoin_approvals::audit_policy_change(
-                                    &tx,
-                                    &user,
-                                    "approval_policy_delete",
-                                    Some(id),
-                                    None,
-                                    &client_ip,
-                                    secondary,
-                                )
-                                .await;
-                                no_content(&c, request_id)
-                            }
-                            setjoin_pg::CommandOutcome::RolledBack(e) => {
-                                if rejection_code(&e)
-                                    .is_some_and(|code| matches!(code, "23503" | "P0001"))
-                                {
-                                    conflict(
-                                        "policy is referenced by existing approval requests",
-                                        r.uri().path(),
-                                        &c,
-                                        request_id,
-                                    )
-                                } else {
-                                    rejection(&e, r.uri().path(), &c, request_id)
-                                }
-                            }
-                            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                                unknown(operation, r.uri().path(), &c, request_id)
-                            }
-                        };
-                    }
-                    let Ok(body) = read_json_object::<PatchPolicyBody>(&mut r, 1 << 20).await
-                    else {
-                        return problem(400, "invalid JSON", r.uri().path(), &c, request_id);
-                    };
-                    for (field, message) in [
-                        ("conditions", "conditions must be a JSON object"),
-                        ("approverSpec", "approverSpec must be a JSON object"),
-                    ] {
-                        if body
-                            .fields
-                            .get(field)
-                            .is_some_and(|v| !v.get().trim_start().starts_with('{'))
-                        {
-                            return problem(400, message, r.uri().path(), &c, request_id);
-                        }
-                    }
-                    let payload = serde_json::to_string(&body.fields).expect("patch");
-                    return match setjoin_approvals::update_policy(
-                        &tx, &user, id, &payload, operation,
-                    )
-                    .await
-                    {
-                        setjoin_pg::CommandOutcome::Committed(0) => {
-                            problem(404, "policy not found", r.uri().path(), &c, request_id)
-                        }
-                        setjoin_pg::CommandOutcome::Committed(_) => {
-                            let mut secondary = operation;
-                            secondary[15] ^= 0x80;
-                            let name = body.fields.get("name").map(|v| v.get()).unwrap_or("null");
-                            let after = format!("{{\"id\":{id},\"name\":{name}}}");
-                            let _ = setjoin_approvals::audit_policy_change(
-                                &tx,
-                                &user,
-                                "approval_policy_update",
-                                Some(id),
-                                Some(&after),
-                                &client_ip,
-                                secondary,
-                            )
-                            .await;
-                            no_content(&c, request_id)
-                        }
-                        setjoin_pg::CommandOutcome::RolledBack(e) => {
-                            rejection(&e, r.uri().path(), &c, request_id)
-                        }
-                        setjoin_pg::CommandOutcome::Unknown { operation } => {
-                            unknown(operation, r.uri().path(), &c, request_id)
-                        }
-                    };
-                }
                 if manage {
-                    let body = read_json_object::<CreatePolicyBody>(&mut r, 1 << 20).await;
-                    let Ok(body) = body else {
-                        return problem(400, "invalid JSON", r.uri().path(), &c, request_id);
+                    let change = match validation::change(&mut r).await {
+                        Ok(change) => change,
+                        Err(message) => {
+                            return problem(400, message, r.uri().path(), &c, request_id)
+                        }
                     };
-                    if !setjoin_approvals::valid_consumer(&body.consumer_type) {
-                        return problem(
-                            400,
-                            "invalid consumerType",
-                            r.uri().path(),
-                            &c,
-                            request_id,
-                        );
-                    }
-                    if body.name.is_empty() {
-                        return problem(400, "name is required", r.uri().path(), &c, request_id);
-                    }
-                    let Some(conditions) = body
-                        .conditions
-                        .as_ref()
-                        .filter(|v| v.get().trim_start().starts_with('{'))
-                    else {
-                        return problem(
-                            400,
-                            "conditions must be a JSON object",
-                            r.uri().path(),
-                            &c,
-                            request_id,
-                        );
-                    };
-                    let Some(spec) = body
-                        .approver_spec
-                        .as_ref()
-                        .filter(|v| v.get().trim_start().starts_with('{'))
-                    else {
-                        return problem(
-                            400,
-                            "approverSpec must be a JSON object",
-                            r.uri().path(),
-                            &c,
-                            request_id,
-                        );
-                    };
-                    let payload=format!("{{\"consumerType\":{},\"name\":{},\"enabled\":{},\"conditions\":{},\"requiresApproval\":{},\"approverSpec\":{}}}",serde_json::to_string(&body.consumer_type).expect("consumer"),serde_json::to_string(&body.name).expect("name"),body.enabled,conditions.get(),body.requires_approval,spec.get());
-                    return match setjoin_approvals::create_policy(&tx, &user, &payload, operation)
-                        .await
+                    let create = matches!(change, PolicyChange::Create(_));
+                    let delete = matches!(change, PolicyChange::Delete(_));
+                    let path = r.uri().path();
+                    return match setjoin_approvals::change_policy(
+                        &tx, &user, change, &client_ip, operation,
+                    )
+                    .await
                     {
-                        setjoin_pg::CommandOutcome::Committed(id) => {
-                            let mut audit_operation = operation;
-                            audit_operation[15] ^= 0x80;
-                            let _ = setjoin_approvals::audit_policy_created(
-                                &tx,
-                                &user,
-                                id,
-                                &body.consumer_type,
-                                &body.name,
-                                &client_ip,
-                                audit_operation,
-                            )
-                            .await;
+                        CommandOutcome::Committed(0) => {
+                            problem(404, "policy not found", path, &c, request_id)
+                        }
+                        CommandOutcome::Committed(id) if create => {
                             let mut response = crate::jmap::reply::response(
                                 format!("{{\"id\":{id}}}\n"),
                                 c.identity.proto,
@@ -513,34 +282,24 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                             *response.status_mut() = hyper::StatusCode::CREATED;
                             response
                         }
-                        setjoin_pg::CommandOutcome::RolledBack(error) => {
-                            if rejection_code(&error) == Some("23505") {
-                                conflict(
-                                    "priority conflict — try again",
-                                    r.uri().path(),
-                                    &c,
-                                    request_id,
-                                )
-                            } else {
-                                rejection(&error, r.uri().path(), &c, request_id)
+                        CommandOutcome::Committed(_) => no_content(&c, request_id),
+                        CommandOutcome::RolledBack(e) => match rejection_code(&e) {
+                            Some("BZ040") => {
+                                problem(400, "invalid approval policy", path, &c, request_id)
                             }
-                        }
-                        setjoin_pg::CommandOutcome::Unknown { operation } => {
-                            let mut response = problem(
-                                503,
-                                "approval outcome unknown",
-                                r.uri().path(),
+                            Some("42501") => problem(403, "Forbidden", path, &c, request_id),
+                            Some("23503") if delete => conflict(
+                                "policy is referenced by existing approval requests",
+                                path,
                                 &c,
                                 request_id,
-                            );
-                            response.headers_mut().insert(
-                                "x-operation-id",
-                                setjoin_pg::operation_hex(operation)
-                                    .parse()
-                                    .expect("operation"),
-                            );
-                            response
-                        }
+                            ),
+                            Some("23505") => {
+                                conflict("priority conflict — try again", path, &c, request_id)
+                            }
+                            _ => problem(500, "database error", path, &c, request_id),
+                        },
+                        CommandOutcome::Unknown { .. } => unknown(None, path, &c, request_id),
                     };
                 }
                 let consumer = query_value(r.uri(), "consumer_type").unwrap_or_default();
@@ -552,53 +311,10 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                     Err(_) => problem(500, "database error", r.uri().path(), &c, request_id),
                 };
             }
-            if r.uri().path() == "/api/me/approvals/hr" {
-                let Ok(body) = read_json_object::<Submission>(&mut r, 1 << 20).await else {
-                    return problem(400, "invalid JSON", r.uri().path(), &c, request_id);
-                };
-                match setjoin_approvals::hr_enabled(&tx, &body.kind).await {
-                    Ok(true) => {}
-                    Ok(false) => return problem(404, "not found", r.uri().path(), &c, request_id),
-                    Err(_) => {
-                        return problem(500, "database error", r.uri().path(), &c, request_id)
-                    }
-                }
-                let form = body.form.as_ref().map(|v| v.get()).unwrap_or("null");
-                return match setjoin_approvals::submit_hr(&tx, &user, &body.kind, form, operation)
-                    .await
-                {
-                    setjoin_pg::CommandOutcome::Committed(Some(id)) => {
-                        let mut r = crate::jmap::reply::response(
-                            format!("{{\"id\":{id}}}\n"),
-                            c.identity.proto,
-                            request_id,
-                        );
-                        *r.status_mut() = hyper::StatusCode::CREATED;
-                        r
-                    }
-                    setjoin_pg::CommandOutcome::Committed(None) => problem(
-                        422,
-                        "no approval policy configured for this request",
-                        r.uri().path(),
-                        &c,
-                        request_id,
-                    ),
-                    setjoin_pg::CommandOutcome::RolledBack(e) => {
-                        rejection(&e, r.uri().path(), &c, request_id)
-                    }
-                    setjoin_pg::CommandOutcome::Unknown { operation } => {
-                        unknown(operation, r.uri().path(), &c, request_id)
-                    }
-                };
-            }
             if let Some(target) = decision_target(r.uri().path()) {
-                let id = String::from_utf8(crate::routes::unescape(target))
-                    .ok()
-                    .and_then(|s| s.parse::<i64>().ok());
-                let Some(id) = id else {
+                let Some(id) = parse_id(target) else {
                     return problem(400, "invalid id", r.uri().path(), &c, request_id);
                 };
-                let consumer = setjoin_approvals::visible_consumer(&tx, &user, id).await;
                 let Ok(body) = read_json_object::<Decision>(&mut r, 4096).await else {
                     return problem(400, "invalid JSON", r.uri().path(), &c, request_id);
                 };
@@ -611,7 +327,7 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                         request_id,
                     );
                 }
-                let consumer = match consumer {
+                let consumer = match setjoin_approvals::visible_consumer(&tx, &user, id).await {
                     Ok(Some(kind)) => kind,
                     Ok(None) => {
                         return problem(
@@ -626,6 +342,11 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                         return problem(500, "database error", r.uri().path(), &c, request_id)
                     }
                 };
+                if (consumer != "drive.access" && body.drive_fields())
+                    || body.comment.as_ref().is_some_and(|s| s.contains('\0'))
+                {
+                    return problem(400, "invalid JSON", r.uri().path(), &c, request_id);
+                }
                 if consumer == "guest.invite" {
                     let credential = if body.decision == "approve" {
                         crate::guest_mail::credential()
@@ -660,9 +381,7 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                                 .await;
                             }
                             crate::jmap::reply::response(
-                                serde_json::json!({"status":prepared.status.unwrap_or_default()})
-                                    .to_string()
-                                    + "\n",
+                                serde_json::json!({"status":prepared.status}).to_string() + "\n",
                                 c.identity.proto,
                                 request_id,
                             )
@@ -677,24 +396,14 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                                 rejection(&e, r.uri().path(), &c, request_id)
                             }
                         }
-                        setjoin_pg::CommandOutcome::Unknown { operation } => {
-                            unknown(operation, r.uri().path(), &c, request_id)
+                        CommandOutcome::Unknown { .. } => {
+                            unknown(None, r.uri().path(), &c, request_id)
                         }
                     };
                 }
-                if consumer == "drive.access" {
-                    let epoch = body
-                        .expected_epoch
-                        .as_ref()
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .filter(|n| *n >= 0);
-                    if (body.decision == "approve" && epoch.is_none())
-                        || (body.expected_epoch.is_some() && epoch.is_none())
-                        || body
-                            .expires_at
-                            .as_ref()
-                            .is_some_and(|s| s.parse::<jiff::Timestamp>().is_err())
-                    {
+                let mail = held_mail(&consumer);
+                let outcome = if consumer == "drive.access" {
+                    let Some(limits) = body.drive() else {
                         return problem(
                             422,
                             "invalid Drive access decision payload",
@@ -702,71 +411,26 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                             &c,
                             request_id,
                         );
-                    }
-                    let outcome = setjoin_approvals::decide_drive_access(
+                    };
+                    setjoin_approvals::decide_drive_access(
                         &tx,
                         &user,
                         id,
                         &body.decision,
                         body.comment.as_deref(),
-                        setjoin_approvals::DriveDecision {
-                            capabilities: body.capabilities.as_deref(),
-                            propagation: body.propagation.as_deref(),
-                            expires_at: body.expires_at.as_deref(),
-                            max_uses: body.max_uses,
-                            expected_epoch: epoch,
-                        },
+                        limits,
                         operation,
                     )
-                    .await;
-                    return match outcome {
-                        setjoin_pg::CommandOutcome::Committed(status) => {
-                            crate::jmap::reply::response(
-                                format!(
-                                    "{{\"status\":{}}}\n",
-                                    serde_json::to_string(&status).expect("status")
-                                ),
-                                c.identity.proto,
-                                request_id,
-                            )
-                        }
-                        setjoin_pg::CommandOutcome::RolledBack(e) => {
-                            rejection(&e, r.uri().path(), &c, request_id)
-                        }
-                        setjoin_pg::CommandOutcome::Unknown { operation } => {
-                            unknown(operation, r.uri().path(), &c, request_id)
-                        }
-                    };
-                }
-                if !matches!(
-                    consumer.as_str(),
-                    "hr.leave"
-                        | "hr.expense"
-                        | "rbac.jit_activation"
-                        | "drive.export"
-                        | "drive.share"
-                        | "mail.external_send"
-                        | "mail.group_moderation"
-                ) {
-                    return problem(
-                        501,
-                        "consumer type not yet wired",
-                        r.uri().path(),
-                        &c,
-                        request_id,
-                    );
-                }
-                let outcome = if matches!(
-                    consumer.as_str(),
-                    "mail.external_send" | "mail.group_moderation"
-                ) {
+                    .await
+                } else if mail {
                     worker_decide_mail(
                         &worker_exec,
                         user.user().get(),
-                        &consumer,
-                        id,
-                        &body.decision,
-                        body.comment.as_deref(),
+                        MailDecision::Member {
+                            consumer: &consumer,
+                            request_id: id,
+                            body: &body,
+                        },
                         operation,
                     )
                     .await
@@ -782,72 +446,23 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                     )
                     .await
                 };
-                return match outcome {
-                    setjoin_pg::CommandOutcome::Committed(status) => crate::jmap::reply::response(
-                        format!(
-                            "{{\"status\":{}}}\n",
-                            serde_json::to_string(&status).expect("status")
-                        ),
-                        c.identity.proto,
-                        request_id,
-                    ),
-                    setjoin_pg::CommandOutcome::RolledBack(error) => {
-                        rejection(&error, r.uri().path(), &c, request_id)
-                    }
-                    setjoin_pg::CommandOutcome::Unknown { operation } => {
-                        let mut response = problem(
-                            503,
-                            "approval outcome unknown",
-                            r.uri().path(),
-                            &c,
-                            request_id,
-                        );
-                        response.headers_mut().insert(
-                            "x-operation-id",
-                            setjoin_pg::operation_hex(operation)
-                                .parse()
-                                .expect("operation"),
-                        );
-                        response
-                    }
-                };
+                return decision_response(
+                    outcome,
+                    mail && body.decision == "approve",
+                    r.uri().path(),
+                    &c,
+                    request_id,
+                );
             }
             if let Some(target) = cancel_target(r.uri().path()) {
-                let id = String::from_utf8(crate::routes::unescape(target))
-                    .ok()
-                    .and_then(|s| s.parse::<i64>().ok());
-                let Some(id) = id else {
+                let Some(id) = parse_id(target) else {
                     return problem(400, "invalid id", r.uri().path(), &c, request_id);
                 };
-                return match setjoin_approvals::cancel_request(&tx, &user, id, operation).await {
-                    setjoin_pg::CommandOutcome::Committed(status) => crate::jmap::reply::response(
-                        format!(
-                            "{{\"status\":{}}}\n",
-                            serde_json::to_string(&status).expect("status")
-                        ),
-                        c.identity.proto,
-                        request_id,
-                    ),
-                    setjoin_pg::CommandOutcome::RolledBack(error) => {
-                        rejection(&error, r.uri().path(), &c, request_id)
-                    }
-                    setjoin_pg::CommandOutcome::Unknown { operation } => {
-                        let mut response = problem(
-                            503,
-                            "approval outcome unknown",
-                            r.uri().path(),
-                            &c,
-                            request_id,
-                        );
-                        response.headers_mut().insert(
-                            "x-operation-id",
-                            setjoin_pg::operation_hex(operation)
-                                .parse()
-                                .expect("operation hex"),
-                        );
-                        response
-                    }
-                };
+                if read_body(&mut r, 0).await.is_err() {
+                    return problem(400, "unexpected body", r.uri().path(), &c, request_id);
+                }
+                let outcome = setjoin_approvals::cancel_request(&tx, &user, id, operation).await;
+                return decision_response(outcome, false, r.uri().path(), &c, request_id);
             }
             match setjoin_approvals::my_approvals(&tx, &user).await {
                 Ok(body) => crate::jmap::reply::response(body, c.identity.proto, request_id),
@@ -912,25 +527,23 @@ fn rejection(
         Some(code @ ("BZ106" | "BZ108" | "BZ110")) => (
             code,
             409,
-            failure.expect("classified").message.as_str(),
+            match code {
+                "BZ106" => "requester cannot decide their own request",
+                "BZ110" => "assignment no longer eligible at apply",
+                _ => "approval request not found or not pending",
+            },
             "Refresh current state, resolve the conflict, and retry.",
-        ),
-        Some(code @ ("BZ124" | "BZ126")) => (
-            code,
-            400,
-            failure.expect("classified").message.as_str(),
-            "Correct the request fields and retry.",
         ),
         Some("BZ109") => (
             "BZ109",
             422,
-            failure.expect("classified").message.as_str(),
+            "approval not applicable",
             "Correct the requested operation using the documented runbook and retry.",
         ),
         Some("BZ107") => (
             "BZ107",
             403,
-            failure.expect("classified").message.as_str(),
+            "actor is not authorized to decide this request",
             "Complete the required authorization, approval, or recovery step before retrying.",
         ),
         Some("BZ001") if hint.as_ref().and_then(|v| v["type"].as_str()) == Some("over_quota") => (
@@ -1023,17 +636,12 @@ fn rejection(
         Some(code @ ("BZ104" | "BZ105")) => (
             code,
             400,
-            failure.expect("classified").message.as_str(),
+            "invalid approval",
             "Correct the request fields and retry.",
         ),
         _ => return problem(500, "database error", path, ctx, id),
     };
     let instance = path.strip_prefix("/api").unwrap_or(path);
-    let remediation = hint
-        .as_ref()
-        .and_then(|v| v["remediation"].as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(remediation);
     crate::problems::reducer(status, code, detail, remediation, instance, ctx, &id)
 }
 
@@ -1043,17 +651,6 @@ fn decision_target(path: &str) -> Option<&str> {
         .filter(|s| !s.is_empty() && !s.contains('/'))
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Decision {
-    decision: String,
-    comment: Option<String>,
-    capabilities: Option<Vec<String>>,
-    propagation: Option<String>,
-    expires_at: Option<String>,
-    max_uses: Option<i64>,
-    expected_epoch: Option<String>,
-}
 fn query_value(uri: &hyper::Uri, name: &str) -> Option<String> {
     fn decode(value: &str) -> Option<String> {
         let input = value.as_bytes();
@@ -1085,32 +682,6 @@ fn query_value(uri: &hyper::Uri, name: &str) -> Option<String> {
     None
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct ReorderPolicyBody {
-    consumer_type: String,
-    ordered_ids: Vec<i64>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Submission {
-    kind: String,
-    form: Option<Box<serde_json::value::RawValue>>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct CreatePolicyBody {
-    consumer_type: String,
-    name: String,
-    #[serde(default)]
-    enabled: bool,
-    #[serde(default)]
-    requires_approval: bool,
-    conditions: Option<Box<serde_json::value::RawValue>>,
-    approver_spec: Option<Box<serde_json::value::RawValue>>,
-}
 fn policy_target(path: &str) -> Option<&str> {
     path.strip_prefix("/api/admin/approval-policies/")
         .filter(|s| !s.is_empty() && !s.contains('/') && *s != "reorder")
@@ -1118,65 +689,48 @@ fn policy_target(path: &str) -> Option<&str> {
 fn no_content(c: &RequestContext, id: String) -> Response<Body> {
     setjoin_http_wire::response::no_content(c.identity.proto, &id)
 }
+fn parse_id(target: &str) -> Option<i64> {
+    let s = String::from_utf8(crate::routes::unescape(target)).ok()?;
+    let id = s.parse::<i64>().ok()?;
+    (id > 0 && id.to_string() == s).then_some(id)
+}
+
+fn held_mail(consumer: &str) -> bool {
+    matches!(consumer, "mail.external_send" | "mail.group_moderation")
+}
+
+fn decision_response(
+    outcome: CommandOutcome<String, setjoin_pg::StatementFailure>,
+    release: bool,
+    path: &str,
+    c: &RequestContext,
+    id: String,
+) -> Response<Body> {
+    match outcome {
+        CommandOutcome::Committed(status) => crate::jmap::reply::response(
+            serde_json::json!({"status":status}).to_string() + "\n",
+            c.identity.proto,
+            id,
+        ),
+        CommandOutcome::RolledBack(e) => rejection(&e, path, c, id),
+        CommandOutcome::Unknown { operation } => unknown(release.then_some(operation), path, c, id),
+    }
+}
+
 fn unknown(
-    operation: setjoin_contracts::ids::OperationId,
+    receipt: Option<setjoin_contracts::ids::OperationId>,
     path: &str,
     c: &RequestContext,
     id: String,
 ) -> Response<Body> {
     let mut r = problem(503, "approval outcome unknown", path, c, id);
-    r.headers_mut().insert(
-        "x-operation-id",
-        setjoin_pg::operation_hex(operation)
-            .parse()
-            .expect("operation"),
-    );
+    if let Some(value) =
+        receipt.and_then(|operation| setjoin_pg::operation_hex(operation).parse().ok())
+    {
+        r.headers_mut().insert("x-operation-id", value);
+    }
     r
 }
-#[derive(Default)]
-struct PatchPolicyBody {
-    fields: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>>,
-}
-impl<'de> serde::Deserialize<'de> for PatchPolicyBody {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> serde::de::Visitor<'de> for Fields {
-            type Value = PatchPolicyBody;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("policy patch")
-            }
-            fn visit_map<M: serde::de::MapAccess<'de>>(
-                self,
-                mut map: M,
-            ) -> Result<Self::Value, M::Error> {
-                let mut body = PatchPolicyBody::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    let canonical = match key.as_str() {
-                        "name" => "name",
-                        "enabled" => "enabled",
-                        "requiresApproval" => "requiresApproval",
-                        "conditions" => "conditions",
-                        "approverSpec" => "approverSpec",
-                        _ => return Err(serde::de::Error::custom("unknown policy field")),
-                    };
-                    let value: Box<serde_json::value::RawValue> = map.next_value()?;
-                    if canonical == "name" {
-                        serde_json::from_str::<Option<String>>(value.get())
-                            .map_err(serde::de::Error::custom)?;
-                    }
-                    if matches!(canonical, "enabled" | "requiresApproval") {
-                        serde_json::from_str::<Option<bool>>(value.get())
-                            .map_err(serde::de::Error::custom)?;
-                    }
-                    body.fields.insert(canonical.into(), value);
-                }
-                Ok(body)
-            }
-        }
-        d.deserialize_any(Fields)
-    }
-}
-
 fn rejection_code(e: &setjoin_pg::Rejection<setjoin_pg::StatementFailure>) -> Option<&str> {
     match e {
         setjoin_pg::Rejection::Statement(e) | setjoin_pg::Rejection::Body(e) => {
@@ -1196,7 +750,8 @@ fn email_target(path: &str) -> Option<&str> {
 use setjoin_http_wire::html_escape as escape_html;
 fn html(status: u16, body: String, c: &RequestContext, id: String) -> Response<Body> {
     let mut r = crate::jmap::reply::response(body, c.identity.proto, id);
-    *r.status_mut() = hyper::StatusCode::from_u16(status).expect("status");
+    *r.status_mut() =
+        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
     r.headers_mut().insert(
         "content-type",
         hyper::header::HeaderValue::from_static("text/html; charset=utf-8"),
@@ -1213,20 +768,42 @@ fn email_error(c: &RequestContext, id: String) -> Response<Body> {
     )
 }
 
-/// Cross-tenant mail-delivery approval decisions (`mail.external_send`,
-/// `mail.group_moderation`) run on `WorkerPool` (`BYPASSRLS`) rather than a
-/// tenant `UserTx`, because approving delivers held messages to recipient
-/// mailboxes and `outbound_queue`.
+enum MailDecision<'a> {
+    Link(&'a Capability),
+    Member {
+        consumer: &'a str,
+        request_id: i64,
+        body: &'a Decision,
+    },
+}
+
+/// Held mail releases write recipient mailboxes or the outbound queue. The
+/// worker rechecks the signed actor and request in this exact transaction.
 async fn worker_decide_mail(
     worker_exec: &WorkerPool,
     actor: i64,
-    consumer: &str,
-    request_id: i64,
-    decision: &str,
-    comment: Option<&str>,
+    action: MailDecision<'_>,
     operation: [u8; 16],
-) -> setjoin_pg::CommandOutcome<String, setjoin_pg::StatementFailure> {
+) -> CommandOutcome<String, setjoin_pg::StatementFailure> {
     let op = setjoin_contracts::ids::OperationId(operation);
+    let (consumer, request_id, decision, comment) = match action {
+        MailDecision::Link(cap) if cap.actor_user_id().is_some_and(|id| id.get() == actor) => {
+            (cap.consumer(), cap.request_id(), cap.decision(), None)
+        }
+        MailDecision::Link(_) => {
+            return CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable)
+        }
+        MailDecision::Member {
+            consumer,
+            request_id,
+            body,
+        } => (
+            consumer,
+            request_id,
+            body.decision.as_str(),
+            body.comment.as_deref(),
+        ),
+    };
     let (cmd, contract) = match consumer {
         "mail.external_send" => (
             "mail_external_approval_decide",
@@ -1246,29 +823,42 @@ async fn worker_decide_mail(
             return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e));
         }
     };
-    let op_hex = setjoin_pg::operation_hex(op);
     let body: Result<String, setjoin_pg::StatementFailure> = async {
+        if let MailDecision::Link(cap) = action {
+            for statement in [
+                &setjoin_approvals::sql::EMAIL_WORKER_LOCK,
+                &setjoin_approvals::sql::EMAIL_WORKER_REQUEST,
+            ] {
+                let rows = tx.query_contract(statement, &cap.bindings()).await?;
+                setjoin_approvals::email::require_active(&rows)?;
+            }
+        }
         let rows = tx
             .query_contract(contract, &[&request_id, &actor, &decision, &comment])
             .await?;
-        let status: String = rows
-            .first()
-            .and_then(|r| r.try_get(0).ok())
-            .ok_or_else(|| setjoin_pg::StatementFailure {
-                sqlstate: None,
-                hint: None,
-                message: "approval reducer returned no status".into(),
-            })?;
-        tx.execute(
-            "INSERT INTO public.rust_operation_receipts(operation_id, family, command) \
-             VALUES ($1::text::uuid, $2, $3)",
-            &[
-                (&op_hex, setjoin_pg::Type::TEXT),
-                (&"F10", setjoin_pg::Type::TEXT),
-                (&cmd, setjoin_pg::Type::TEXT),
-            ],
-        )
-        .await?;
+        let status =
+            setjoin_approvals::validated_status(setjoin_approvals::result_text(&rows)?, decision)?;
+        if status == "applied" {
+            let op_hex = setjoin_pg::operation_hex(op);
+            let count = tx
+                .execute(
+                    "INSERT INTO public.rust_operation_receipts(operation_id, family, command) \
+                 VALUES ($1::text::uuid, $2, $3)",
+                    &[
+                        (&op_hex, setjoin_pg::Type::TEXT),
+                        (&"F10", setjoin_pg::Type::TEXT),
+                        (&cmd, setjoin_pg::Type::TEXT),
+                    ],
+                )
+                .await?;
+            if count != 1 {
+                return Err(setjoin_pg::StatementFailure {
+                    sqlstate: None,
+                    hint: None,
+                    message: "mail release receipt missing".into(),
+                });
+            }
+        }
         Ok(status)
     }
     .await;
@@ -1314,7 +904,6 @@ async fn worker_decide_guest_invite(
             return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e));
         }
     };
-    let op_hex = setjoin_pg::operation_hex(op);
     let body: Result<setjoin_guests::Prepared, setjoin_pg::StatementFailure> = async {
         let rows = tx
             .query_contract(
@@ -1322,25 +911,19 @@ async fn worker_decide_guest_invite(
                 &[&request_id, &actor, &decision, &comment, &hash],
             )
             .await?;
-        let raw: String = rows
-            .first()
-            .and_then(|r| r.try_get(0).ok())
-            .ok_or_else(|| setjoin_pg::StatementFailure {
-                sqlstate: None,
-                hint: None,
-                message: "guest invite approval returned no payload".into(),
-            })?;
+        let raw = setjoin_approvals::result_text(&rows)?;
         let prepared = setjoin_guests::Prepared::decode(raw)?;
-        tx.execute(
-            "INSERT INTO public.rust_operation_receipts(operation_id, family, command) \
-             VALUES ($1::text::uuid, $2, $3)",
-            &[
-                (&op_hex, setjoin_pg::Type::TEXT),
-                (&"F10", setjoin_pg::Type::TEXT),
-                (&"guest_invite_approval", setjoin_pg::Type::TEXT),
-            ],
-        )
-        .await?;
+        setjoin_approvals::validated_status(
+            prepared
+                .status
+                .clone()
+                .ok_or_else(|| setjoin_pg::StatementFailure {
+                    sqlstate: None,
+                    hint: None,
+                    message: "missing guest approval status".into(),
+                })?,
+            decision,
+        )?;
         Ok(prepared)
     }
     .await;

@@ -15,7 +15,7 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{Digest, Generation, OperationId},
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 use sha2::{Digest as _, Sha256};
 
 fn deadline() -> std::time::Instant {
@@ -74,31 +74,26 @@ fn timestamp(mut value: String) -> String {
 }
 
 fn item(r: &Row) -> Result<Item, StatementFailure> {
-    let ct: String = r.get(1);
-    let payload: Option<Box<serde_json::value::RawValue>> = if matches!(
-        ct.as_str(),
-        "hr.leave" | "hr.expense" | "guest.invite" | "drive.access"
-    ) {
-        Some(
-            serde_json::value::RawValue::from_string(r.get::<_, String>(12))
-                .map_err(|_| invalid())?,
-        )
-    } else {
-        None
-    };
+    let ct: String = column(r, 1)?;
+    let payload: Option<Box<serde_json::value::RawValue>> =
+        if matches!(ct.as_str(), "guest.invite" | "drive.access") {
+            Some(serde_json::value::RawValue::from_string(column(r, 12)?).map_err(|_| invalid())?)
+        } else {
+            None
+        };
     Ok(Item {
-        id: r.get(0),
+        id: column(r, 0)?,
         consumer_type: ct,
-        subject: r.get(2),
-        status: r.get(3),
-        requester_user_id: r.get(4),
-        approver_kind: r.get(5),
-        approver_ref: r.get(6),
-        created_at: timestamp(r.get(7)),
-        expires_at: timestamp(r.get(8)),
-        decided_at: r.get::<_, Option<String>>(9).map(timestamp),
-        decided_by_user_id: r.get(10),
-        decision_comment: r.get(11),
+        subject: column(r, 2)?,
+        status: column(r, 3)?,
+        requester_user_id: column(r, 4)?,
+        approver_kind: column(r, 5)?,
+        approver_ref: column(r, 6)?,
+        created_at: timestamp(column(r, 7)?),
+        expires_at: timestamp(column(r, 8)?),
+        decided_at: column::<Option<String>>(r, 9)?.map(timestamp),
+        decided_by_user_id: column(r, 10)?,
+        decision_comment: column(r, 11)?,
         payload,
     })
 }
@@ -111,7 +106,7 @@ fn invalid() -> StatementFailure {
     }
 }
 
-/// Same-statement requester/active approver fence remains effective on owner pools.
+/// Each list query binds the authenticated user in the same statement.
 pub async fn my_approvals(
     tx_factory: &TxFactory,
     user: &UserPrincipal,
@@ -137,7 +132,7 @@ pub async fn my_approvals(
     .map_err(|_| invalid())
 }
 
-/// encoding/json's HTML escaping, also applied to RawMessage fields.
+/// Compact raw JSON fields without rewriting whitespace inside strings.
 pub fn compact_json(s: &str) -> String {
     let (mut compact, mut quoted, mut escaped) = (String::with_capacity(s.len()), false, false);
     for ch in s.chars() {
@@ -160,8 +155,30 @@ pub fn compact_json(s: &str) -> String {
     compact
 }
 
-/// Requester-bound cancellation. The existing reducer commits its pending
-/// guard, request status, core audit and approval_decided notification together.
+fn column<T: tokio_postgres::types::FromSqlOwned>(
+    row: &Row,
+    index: usize,
+) -> Result<T, StatementFailure> {
+    row.try_get(index).map_err(|_| invalid())
+}
+
+pub fn result_text(rows: &[Row]) -> Result<String, StatementFailure> {
+    let [row] = rows else { return Err(invalid()) };
+    column(row, 0)
+}
+
+pub fn validated_status(status: String, decision: &str) -> Result<String, StatementFailure> {
+    if matches!(
+        (decision, status.as_str()),
+        ("approve", "applied") | ("deny", "denied")
+    ) {
+        Ok(status)
+    } else {
+        Err(invalid())
+    }
+}
+
+/// Decode before COMMIT so a missing or malformed projection rolls back every effect.
 pub async fn cancel_request(
     tx_factory: &TxFactory,
     user: &UserPrincipal,
@@ -171,27 +188,20 @@ pub async fn cancel_request(
     let uid = user.user().get();
     let env = envelope(user, operation, &request.to_be_bytes());
     tx_factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &sql::CANCEL_REQUEST,
-            &[&request, &uid],
-            Some(ReceiptCommand {
-                family: "F10",
-                command: "approval_request_cancel",
-            }),
-            |rows| {
-                rows.first()
-                    .and_then(|r| r.try_get(0).ok())
-                    .ok_or_else(invalid)
-            },
-        )
+        .run_user_write(user, &env, deadline(), async |tx| {
+            let rows = tx
+                .query_contract(&sql::CANCEL_REQUEST, &[&request, &uid])
+                .await?;
+            let status = result_text(&rows)?;
+            if status != "cancelled" {
+                return Err(invalid());
+            }
+            Ok(status)
+        })
         .await
 }
 
-/// Application fence mirrors approval_requests' user/active-role/admin RLS
-/// predicate even when a request pool is configured with an owner credential.
+/// Limit personal routing to the requester, active reviewer or scoped audit reader.
 pub async fn visible_consumer(
     tx_factory: &TxFactory,
     user: &UserPrincipal,
@@ -201,7 +211,11 @@ pub async fn visible_consumer(
     let rows = tx_factory
         .run_user_read_contract(user, &sql::VISIBLE_CONSUMER, &[&request, &uid])
         .await?;
-    Ok(rows.first().map(|r| r.get(0)))
+    match rows.as_slice() {
+        [] => Ok(None),
+        [row] => column(row, 0).map(Some),
+        _ => Err(invalid()),
+    }
 }
 
 pub async fn decide_consumer(
@@ -213,38 +227,22 @@ pub async fn decide_consumer(
     comment: Option<&str>,
     operation: [u8; 16],
 ) -> CommandOutcome<String, StatementFailure> {
-    let (command, contract) = match consumer {
-        "hr.leave" | "hr.expense" => ("hr_approval_decide", &sql::DECIDE_HR),
-        "rbac.jit_activation" => ("rbac_approval_decide", &sql::DECIDE_RBAC),
-        "drive.export" => ("drive_export_approval_decide", &sql::DECIDE_DRIVE_EXPORT),
-        "drive.share" => ("drive_share_approval_decide", &sql::DECIDE_DRIVE_SHARE),
-        "mail.external_send" => ("mail_external_approval_decide", &sql::DECIDE_MAIL_EXTERNAL),
-        "mail.group_moderation" => (
-            "group_moderation_approval_decide",
-            &sql::DECIDE_GROUP_MODERATION,
-        ),
+    let contract = match consumer {
+        "rbac.jit_activation" => &sql::DECIDE_RBAC,
+        "drive.export" => &sql::DECIDE_DRIVE_EXPORT,
+        "drive.share" => &sql::DECIDE_DRIVE_SHARE,
         _ => return CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(invalid())),
     };
     let uid = user.user().get();
     let digest = format!("{request}:{decision}:{comment:?}");
     let env = envelope(user, operation, digest.as_bytes());
     tx_factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            contract,
-            &[&request, &uid, &decision, &comment],
-            Some(ReceiptCommand {
-                family: "F10",
-                command,
-            }),
-            |rows| {
-                rows.first()
-                    .and_then(|r| r.try_get(0).ok())
-                    .ok_or_else(invalid)
-            },
-        )
+        .run_user_write(user, &env, deadline(), async |tx| {
+            let rows = tx
+                .query_contract(contract, &[&request, &uid, &decision, &comment])
+                .await?;
+            validated_status(result_text(&rows)?, decision)
+        })
         .await
 }
 
@@ -280,22 +278,30 @@ pub async fn admin_authority(
     user: &UserPrincipal,
     actor: &AuthContext,
 ) -> Result<AdminAuthority, StatementFailure> {
-    if !actor.signed_admin() {
-        return Ok(signed_admin_authority(
-            actor.signed_permissions(),
-            actor.signed_domain_scope(),
-        ));
-    }
     let uid = user.user().get();
     let rows = tx_factory
         .run_user_read_contract(user, &sql::ADMIN_AUTHORITY, &[&uid])
         .await?;
-    let row = rows.first().ok_or_else(invalid)?;
-    Ok(AdminAuthority {
-        manage: row.get(0),
-        view: row.get(1),
-        domain_scope: row.get(2),
-    })
+    let [row] = rows.as_slice() else {
+        return Err(invalid());
+    };
+    let domain: i64 = column(row, 1)?;
+    let mut authority = AdminAuthority {
+        manage: column::<bool>(row, 0)? && domain == 0,
+        view: domain >= 0,
+        domain_scope: (domain > 0).then_some(domain),
+    };
+    // A delegated token may restrict a live grant. It can never replace one.
+    if !actor.signed_admin() {
+        let token = signed_admin_authority(actor.signed_permissions(), actor.signed_domain_scope());
+        authority.manage &= token.manage && token.domain_scope.is_none();
+        authority.view &= token.view;
+        if let Some(scope) = token.domain_scope {
+            authority.view &= scope > 0 && (domain == 0 || domain == scope);
+            authority.domain_scope = Some(scope);
+        }
+    }
+    Ok(authority)
 }
 
 pub fn valid_consumer(value: &str) -> bool {
@@ -304,8 +310,7 @@ pub fn valid_consumer(value: &str) -> bool {
         "rbac.jit_activation"
             | "mail.external_send"
             | "mail.group_moderation"
-            | "hr.leave"
-            | "hr.expense"
+            | "guest.invite"
             | "drive.export"
             | "drive.share"
     )
@@ -338,18 +343,18 @@ pub async fn policies(
     let mut policies = vec![];
     for r in rows {
         policies.push(Policy {
-            id: r.get(0),
-            consumer_type: r.get(1),
-            name: r.get(2),
-            enabled: r.get(3),
-            priority: r.get(4),
-            conditions: serde_json::value::RawValue::from_string(r.get(5))
+            id: column(&r, 0)?,
+            consumer_type: column(&r, 1)?,
+            name: column(&r, 2)?,
+            enabled: column(&r, 3)?,
+            priority: column(&r, 4)?,
+            conditions: serde_json::value::RawValue::from_string(column(&r, 5)?)
                 .map_err(|_| invalid())?,
-            requires_approval: r.get(6),
-            approver_spec: serde_json::value::RawValue::from_string(r.get(7))
+            requires_approval: column(&r, 6)?,
+            approver_spec: serde_json::value::RawValue::from_string(column(&r, 7)?)
                 .map_err(|_| invalid())?,
-            created_at: r.get(8),
-            updated_at: r.get(9),
+            created_at: column(&r, 8)?,
+            updated_at: column(&r, 9)?,
         });
     }
     serde_json::to_string(&policies)
@@ -357,8 +362,7 @@ pub async fn policies(
         .map_err(|_| invalid())
 }
 
-/// Go's permission middleware writes a best-effort SYSTEM audit: actor stays
-/// NULL, while the verified display email is inside before_state.
+/// Denied console requests use a system audit with the verified display email.
 pub async fn console_denied(
     tx_factory: &TxFactory,
     user: &UserPrincipal,
@@ -371,208 +375,75 @@ pub async fn console_denied(
         serde_json::json!({"actor":email,"target":path,"missingPermission":permission}).to_string();
     let env = envelope(user, operation, before.as_bytes());
     tx_factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &sql::CONSOLE_DENIED,
-            &[&before, &path],
-            Some(ReceiptCommand {
-                family: "F10",
-                command: "console.denied",
-            }),
-            |rows| {
-                if rows.len() == 1 {
-                    Ok(())
-                } else {
-                    Err(invalid())
-                }
-            },
-        )
+        .run_user_write(user, &env, deadline(), async |tx| {
+            let rows = tx
+                .query_contract(&sql::CONSOLE_DENIED, &[&before, &path])
+                .await?;
+            if rows.len() != 1 {
+                return Err(invalid());
+            }
+            Ok(())
+        })
         .await
 }
 
-pub async fn create_policy(
-    tx_factory: &TxFactory,
-    user: &UserPrincipal,
-    body: &str,
-    operation: [u8; 16],
-) -> CommandOutcome<i64, StatementFailure> {
-    let uid = user.user().get();
-    let env = envelope(user, operation, body.as_bytes());
-    tx_factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &sql::POLICY_CREATE,
-            &[&uid, &body],
-            Some(ReceiptCommand {
-                family: "F10",
-                command: "rust_approval_policy_create",
-            }),
-            |rows| {
-                rows.first()
-                    .and_then(|r| r.try_get(0).ok())
-                    .ok_or_else(invalid)
-            },
-        )
-        .await
+pub enum PolicyChange {
+    Create(String),
+    Update(i64, String),
+    Delete(i64),
+    Reorder(String),
 }
 
-/// Preserve Go's independent, best-effort post-commit policy audit.
-pub async fn audit_policy_created(
+/// One user transaction for mutation, audit, generation and notification intent.
+/// The reducer owns authority and business rules. Validate its sole scalar before commit.
+pub async fn change_policy(
     tx_factory: &TxFactory,
     user: &UserPrincipal,
-    id: i64,
-    consumer: &str,
-    name: &str,
+    change: PolicyChange,
     ip: &str,
     operation: [u8; 16],
-) -> CommandOutcome<(), StatementFailure> {
-    let uid = user.user().get();
-    let after = serde_json::json!({"id":id,"consumerType":consumer,"name":name}).to_string();
-    let env = envelope(user, operation, after.as_bytes());
-    tx_factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &sql::AUDIT_POLICY_CREATED,
-            &[&uid, &id, &after, &ip],
-            Some(ReceiptCommand {
-                family: "F10",
-                command: "approval_policy_create_audit",
-            }),
-            |rows| {
-                if rows.len() == 1 {
-                    Ok(())
-                } else {
-                    Err(invalid())
-                }
-            },
-        )
-        .await
-}
-
-/// A static canonical policy command, with no caller-controlled SQL identifiers.
-pub async fn update_policy(
-    tx_factory: &TxFactory,
-    user: &UserPrincipal,
-    id: i64,
-    body: &str,
-    operation: [u8; 16],
 ) -> CommandOutcome<i64, StatementFailure> {
     let uid = user.user().get();
-    let digest = format!("{id}:{body}");
+    let digest = match &change {
+        PolicyChange::Create(body) => format!("create:{body}"),
+        PolicyChange::Update(id, body) => format!("update:{id}:{body}"),
+        PolicyChange::Delete(id) => format!("delete:{id}"),
+        PolicyChange::Reorder(body) => format!("reorder:{body}"),
+    };
     let env = envelope(user, operation, digest.as_bytes());
     tx_factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &sql::POLICY_UPDATE,
-            &[&uid, &id, &body],
-            Some(ReceiptCommand {
-                family: "F10",
-                command: "rust_approval_policy_update",
-            }),
-            |rows| {
-                rows.first()
-                    .and_then(|r| r.try_get(0).ok())
-                    .ok_or_else(invalid)
-            },
-        )
-        .await
-}
-
-pub async fn audit_policy_change(
-    tx_factory: &TxFactory,
-    user: &UserPrincipal,
-    action: &str,
-    id: Option<i64>,
-    after: Option<&str>,
-    ip: &str,
-    operation: [u8; 16],
-) -> CommandOutcome<(), StatementFailure> {
-    let uid = user.user().get();
-    let digest = format!("{action}:{id:?}:{after:?}");
-    let env = envelope(user, operation, digest.as_bytes());
-    tx_factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &sql::AUDIT_POLICY_CHANGE,
-            &[&uid, &action, &id, &after, &ip],
-            Some(ReceiptCommand {
-                family: "F10",
-                command: "approval_policy_audit",
-            }),
-            |rows| {
-                if rows.len() == 1 {
-                    Ok(())
-                } else {
-                    Err(invalid())
+        .run_user_write(user, &env, deadline(), async |tx| {
+            let rows = match &change {
+                PolicyChange::Create(body) => {
+                    tx.query_contract(&sql::POLICY_CREATE, &[&uid, body, &ip])
+                        .await?
                 }
-            },
-        )
-        .await
-}
-
-pub async fn delete_policy(
-    tx_factory: &TxFactory,
-    user: &UserPrincipal,
-    id: i64,
-    operation: [u8; 16],
-) -> CommandOutcome<i64, StatementFailure> {
-    let uid = user.user().get();
-    let env = envelope(user, operation, &id.to_be_bytes());
-    tx_factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &sql::POLICY_DELETE,
-            &[&uid, &id],
-            Some(ReceiptCommand {
-                family: "F10",
-                command: "rust_approval_policy_delete",
-            }),
-            |rows| {
-                rows.first()
-                    .and_then(|r| r.try_get(0).ok())
-                    .ok_or_else(invalid)
-            },
-        )
-        .await
-}
-
-pub async fn reorder_policies(
-    tx_factory: &TxFactory,
-    user: &UserPrincipal,
-    body: &str,
-    operation: [u8; 16],
-) -> CommandOutcome<i64, StatementFailure> {
-    let uid = user.user().get();
-    let env = envelope(user, operation, body.as_bytes());
-    tx_factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &sql::POLICY_REORDER,
-            &[&uid, &body],
-            Some(ReceiptCommand {
-                family: "F10",
-                command: "rust_approval_policy_reorder",
-            }),
-            |rows| {
-                rows.first()
-                    .and_then(|r| r.try_get(0).ok())
-                    .ok_or_else(invalid)
-            },
-        )
+                PolicyChange::Update(id, body) => {
+                    tx.query_contract(&sql::POLICY_UPDATE, &[&uid, id, body, &ip])
+                        .await?
+                }
+                PolicyChange::Delete(id) => {
+                    tx.query_contract(&sql::POLICY_DELETE, &[&uid, id, &ip])
+                        .await?
+                }
+                PolicyChange::Reorder(body) => {
+                    tx.query_contract(&sql::POLICY_REORDER, &[&uid, body, &ip])
+                        .await?
+                }
+            };
+            let [row] = rows.as_slice() else {
+                return Err(invalid());
+            };
+            let result: i64 = column(row, 0)?;
+            match &change {
+                PolicyChange::Create(_) if result > 0 => Ok(result),
+                PolicyChange::Update(..) | PolicyChange::Delete(_) if matches!(result, 0 | 1) => {
+                    Ok(result)
+                }
+                PolicyChange::Reorder(_) if result == 1 => Ok(result),
+                _ => Err(invalid()),
+            }
+        })
         .await
 }
 
@@ -615,69 +486,29 @@ pub async fn audit_requests(
         .await?;
     let items = rows
         .iter()
-        .map(|r| AuditItem {
-            id: r.get(0),
-            consumer_type: r.get(1),
-            requester_user_id: r.get(2),
-            subject: r.get(3),
-            status: r.get(4),
-            approver_kind: r.get(5),
-            approver_ref: r.get(6),
-            decided_by_user_id: r.get(7),
-            decided_at: r.get(8),
-            decision_comment: r.get(9),
-            created_at: r.get(10),
-            expires_at: r.get(11),
+        .map(|r| {
+            Ok(AuditItem {
+                id: column(r, 0)?,
+                consumer_type: column(r, 1)?,
+                requester_user_id: column(r, 2)?,
+                subject: column(r, 3)?,
+                status: column(r, 4)?,
+                approver_kind: column(r, 5)?,
+                approver_ref: column(r, 6)?,
+                decided_by_user_id: column(r, 7)?,
+                decided_at: column(r, 8)?,
+                decision_comment: column(r, 9)?,
+                created_at: column(r, 10)?,
+                expires_at: column(r, 11)?,
+            })
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, StatementFailure>>()?;
     serde_json::to_string(&items)
         .map(|s| compact_json(&s) + "\n")
         .map_err(|_| invalid())
 }
 
-pub async fn hr_enabled(tx_factory: &TxFactory, kind: &str) -> Result<bool, StatementFailure> {
-    let key = match kind {
-        "hr.leave" => "approval.hr_leave",
-        "hr.expense" => "approval.hr_expense",
-        _ => return Ok(false),
-    };
-    let rows = tx_factory
-        .run_public_read_contract(&sql::HR_ENABLED, &[&key])
-        .await?;
-    Ok(rows.first().is_some_and(|r| r.get(0)))
-}
-
-pub async fn submit_hr(
-    tx_factory: &TxFactory,
-    user: &UserPrincipal,
-    kind: &str,
-    form: &str,
-    operation: [u8; 16],
-) -> CommandOutcome<Option<i64>, StatementFailure> {
-    let uid = user.user().get();
-    let digest = format!("{kind}:{form}");
-    let env = envelope(user, operation, digest.as_bytes());
-    tx_factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &sql::SUBMIT_HR,
-            &[&uid, &kind, &form],
-            Some(ReceiptCommand {
-                family: "F10",
-                command: "hr_request_create",
-            }),
-            |rows| {
-                rows.first()
-                    .and_then(|r| r.try_get(0).ok())
-                    .ok_or_else(invalid)
-            },
-        )
-        .await
-}
-
-/// Go's Drive decision parameters; request defaults are resolved inside the SQL statement.
+/// The Drive reducer resolves omitted limits from the original request.
 pub struct DriveDecision<'a> {
     pub capabilities: Option<&'a [String]>,
     pub propagation: Option<&'a str>,
@@ -719,19 +550,7 @@ pub async fn decide_drive_access(
                     ],
                 )
                 .await?;
-            let status: String = rows
-                .first()
-                .and_then(|r| r.try_get(0).ok())
-                .ok_or_else(invalid)?;
-            tx.record_receipt(
-                OperationId(operation),
-                ReceiptCommand {
-                    family: "F10",
-                    command: "drive_access_approval_decide",
-                },
-            )
-            .await?;
-            Ok(status)
+            validated_status(result_text(&rows)?, decision)
         })
         .await
 }

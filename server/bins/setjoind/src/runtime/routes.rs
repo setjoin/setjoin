@@ -14,6 +14,7 @@ use setjoin_authz::token::KeySource;
 use setjoin_pg::{AppPool, ListenHub, WorkerPool};
 
 pub struct RouteDeps {
+    pub approval_key: Option<setjoin_approvals::email::LinkKey>,
     pub configuration: Arc<crate::configuration::Runtime>,
     pub denylist: Option<Arc<SessionDenylist>>,
     pub chain: Option<Arc<setjoin_authz::auth_chain::Chain>>,
@@ -185,6 +186,7 @@ async fn build_with_keys<K: KeySource + 'static>(
 ) -> Result<(RouteTable, Option<EdgeLimit>), String> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let RouteDeps {
+        approval_key,
         configuration,
         denylist,
         chain,
@@ -364,7 +366,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         worker_exec: worker_exec.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),
-        secret: crate::approvals::link_secret_from_env(),
+        link_key: approval_key,
         tx_factory: tx_factory.clone(),
     };
     let chat_store = Arc::new(crate::recovery_worker::S3Store::from_env()?);

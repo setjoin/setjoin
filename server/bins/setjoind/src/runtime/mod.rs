@@ -132,6 +132,15 @@ pub async fn run_with_options(
     let mut reload_signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .map_err(|e| format!("SIGHUP registration: {e}"))?;
     let mut settings = configuration.startup_settings();
+    let approval_key = if subsystems.http || subsystems.workers {
+        settings
+            .approval_link_root()?
+            .as_deref()
+            .map(setjoin_approvals::email::LinkKey::derive)
+            .transpose()?
+    } else {
+        None
+    };
     let configuration_exec = std::env::var("DB_DSN")
         .ok()
         .filter(|s| !s.is_empty())
@@ -286,7 +295,7 @@ pub async fn run_with_options(
         None
     };
     let approval = if subsystems.workers {
-        workers::approval_worker()?
+        workers::approval_worker(approval_key.clone())?
     } else {
         None
     };
@@ -725,6 +734,7 @@ pub async fn run_with_options(
         let (route_table, edge_limit) = routes::build(
             &settings,
             routes::RouteDeps {
+                approval_key,
                 configuration: configuration.clone(),
                 denylist: session_worker.as_ref().map(|(d, _)| d.clone()),
                 chain: chain_config.as_ref().map(|_| chain.clone()),

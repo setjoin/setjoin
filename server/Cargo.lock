@@ -5503,7 +5503,7 @@ name = "setjoin-approvals"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
- "hmac 0.12.1",
+ "ring",
  "serde",
  "serde_json",
  "setjoin-authz",

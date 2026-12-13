@@ -69,6 +69,15 @@ Direct auth requires TLS off loopback. A co-located auth subsystem uses the
 HTTP listener. Nodes serving without auth need no private signing keys.
 Runtime database pools require separate app and worker credentials.
 
+[Approval email](../domains/approvals/DOX.md#inputs-and-links) requires a
+separate private `APPROVAL_LINK_SECRET` for verification and delivery.
+Encode 32 independently generated random bytes as 64 lowercase hex digits
+under every crypto profile. Blank, malformed, all-zero or reused JWT material
+fails startup. Omission disables links. An explicit `approval-notify`
+worker requires this key and a DNS `HOSTNAME` for HTTPS links. Install the
+same value on the HTTP and worker hosts and restart both to rotate it.
+Existing links then expire. Pending requests remain available in the app.
+
 ## Private auth paths
 
 `AuthPath::classify` receives the URI path without its query. It decodes

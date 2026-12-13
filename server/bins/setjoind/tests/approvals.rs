@@ -17,14 +17,13 @@ async fn run_list(kind: &str) -> Result<(), common::BoxError> {
     };
     let owner = db.connect().await?;
     let a = fixture::account(&owner, "appr1-list").await?;
-    let id:i64=owner.query_one("INSERT INTO approval_requests(consumer_type,requester_user_id,subject,payload,approver_kind,approver_ref,created_at,expires_at,domain_id) VALUES('hr.leave',$1,'Leave <one>', '{\"reason\":\"trip\"}', 'user',$1,'2026-10-01T12:00:00Z','2099-11-01T12:00:00Z',$2) RETURNING id",&[&a.user,&a.domain]).await?.get(0);
+    let id:i64=owner.query_one("INSERT INTO approval_requests(consumer_type,requester_user_id,subject,payload,approver_kind,approver_ref,created_at,expires_at,domain_id) VALUES('guest.invite',$1,'Invite <one>', '{\"invited_email\":\"guest@example.test\"}', 'user',$1,'2026-10-01T12:00:00Z','2099-11-01T12:00:00Z',$2) RETURNING id",&[&a.user,&a.domain]).await?.get(0);
     let stranger = if kind == "foreign" {
         Some(fixture::account(&owner, "appr1-list-stranger").await?)
     } else {
         None
     };
-    let result=async {
-
+    let result = async {
         let (addr, server) = common::approval_admin::serve(&db).await?;
         let before = owner
             .query_one(
@@ -56,9 +55,9 @@ async fn run_list(kind: &str) -> Result<(), common::BoxError> {
         let list = if stranger.is_some() {
             json!([])
         } else {
-            json!([{"id":id,"consumerType":"hr.leave","subject":"Leave <one>","status":"pending",
+            json!([{"id":id,"consumerType":"guest.invite","subject":"Invite <one>","status":"pending",
            "requesterUserId":a.user,"approverKind":"user","approverRef":a.user,"createdAt":"2026-10-01T12:00:00Z",
-           "expiresAt":"2099-11-01T12:00:00Z","payload":{"reason":"trip"}}])
+           "expiresAt":"2099-11-01T12:00:00Z","payload":{"invited_email":"guest@example.test"}}])
         };
         let reply = admin::Reply::read(response).await?;
         reply.expect(200, &json!({"myRequests":list,"pendingForMe":[]}))?;
@@ -74,7 +73,7 @@ async fn run_list(kind: &str) -> Result<(), common::BoxError> {
         }
         server.abort();
         Ok::<_, common::BoxError>(())
- }.await;
+    }.await;
     owner
         .execute("DELETE FROM approval_requests WHERE id=$1", &[&id])
         .await?;
@@ -110,13 +109,13 @@ async fn cancelled_request_cannot_be_cancelled_twice() -> Result<(), common::Box
 }
 
 #[tokio::test]
-async fn approver_applies_hr_request() -> Result<(), common::BoxError> {
+async fn approver_applies_jit_request() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
     common::approvals::request_case("decide", "success").await
 }
 
 #[tokio::test]
-async fn applied_hr_request_cannot_be_decided_twice() -> Result<(), common::BoxError> {
+async fn applied_jit_request_cannot_be_decided_twice() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
     common::approvals::request_case("decide", "repeat").await
 }
@@ -170,7 +169,7 @@ async fn decision_rejects_unicode_key_aliases() -> Result<(), common::BoxError> 
 }
 
 #[tokio::test]
-async fn requester_cannot_approve_own_hr_request() -> Result<(), common::BoxError> {
+async fn requester_cannot_approve_own_jit_request() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
     common::approvals::request_case("decide", "requester-sod").await
 }
@@ -303,12 +302,6 @@ async fn governed_admin_lists_audit() -> Result<(), common::BoxError> {
 }
 
 #[tokio::test]
-async fn requester_submits_hr_request() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    common::approval_submit::run("success-qualified").await
-}
-
-#[tokio::test]
 async fn email_get_is_prefetch_safe() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
     common::approvals::request_case("email-get", "success").await
@@ -363,21 +356,9 @@ async fn audit_foreign() -> Result<(), common::BoxError> {
 }
 
 #[tokio::test]
-async fn submit_foreign() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    common::approval_submit::run("foreign").await
-}
-
-#[tokio::test]
 async fn audit_invalid() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
     common::approval_admin::policies_case("audit", "invalid").await
-}
-
-#[tokio::test]
-async fn submit_invalid() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    common::approval_submit::run("invalid").await
 }
 
 #[tokio::test]
@@ -388,12 +369,6 @@ async fn list_foreign() -> Result<(), common::BoxError> {
 #[tokio::test]
 async fn list_invalid() -> Result<(), common::BoxError> {
     run_list("invalid").await
-}
-
-#[tokio::test]
-async fn repeated_hr_submission_creates_another_request() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    common::approval_submit::run("repeat").await
 }
 
 #[tokio::test]
@@ -427,9 +402,9 @@ async fn consumer_mail_deny() -> Result<(), common::BoxError> {
 }
 
 #[tokio::test]
-async fn consumer_group_approve() -> Result<(), common::BoxError> {
+async fn group_approval_requires_a_held_message() -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
-    common::approvals::request_case("decide", "consumer-group-approve").await
+    common::approvals::request_case("decide", "consumer-group-missing").await
 }
 
 #[tokio::test]
@@ -563,19 +538,13 @@ async fn policies_require_complete_typed_requests() -> Result<(), common::BoxErr
     Ok(())
 }
 
-#[tokio::test]
-async fn hr_submission_rejects_identity_fields() -> Result<(), common::BoxError> {
-    let _serial = SERIAL.lock().await;
-    common::approval_submit::run("claimed-identity").await
-}
-
 #[test]
 fn notification_checks_reject_swapped_or_missing_actions() {
     use common::approval_notify::check_notification;
     let approve = "https://mail.test/approvals/email/approved";
     let deny = "https://mail.test/approvals/email/denied";
     let message = |links: &str| {
-        format!("<h2>Approval Request</h2><p>Leave &lt;notify&gt;</p>{links}<p>This approval request expires Sun, 01 Nov 2099 12:00:00 UTC.</p>")
+        format!("<h2>Approval Request</h2><p>Message &lt;notify&gt;</p>{links}<p>This approval request expires Sun, 01 Nov 2099 12:00:00 UTC.</p>")
     };
     let buttons = |yes: &str, no: &str| {
         message(&format!(
@@ -588,4 +557,171 @@ fn notification_checks_reject_swapped_or_missing_actions() {
     assert!(check_notification(&plain, approve, deny).is_err());
     let extra = buttons(approve, deny) + r#"<a href="/other">Approve</a>"#;
     assert!(check_notification(&extra, approve, deny).is_err());
+}
+
+#[tokio::test]
+async fn email_requires_current_bound_claims_and_explicit_consent() -> Result<(), common::BoxError>
+{
+    let _serial = SERIAL.lock().await;
+    common::approvals::link_constraints().await
+}
+
+#[tokio::test]
+async fn notification_checks_the_live_request_before_delivery() -> Result<(), common::BoxError> {
+    let _serial = SERIAL.lock().await;
+    for case in [
+        "guest",
+        "mismatched",
+        "expired",
+        "resolved",
+        "account-disabled",
+        "mailbox-disabled",
+        "self",
+    ] {
+        common::approval_notify::run_case(case).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn retired_submission_route_is_absent() -> Result<(), common::BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("retired-approval-route") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let actor = fixture::account(&owner, "retired-approval-route").await?;
+    let (addr, server) = common::approval_admin::serve(&db).await?;
+    let result = async {
+        let window = admin::Window::open(&db, &owner).await?;
+        let receipts = common::approval_admin::receipt_ids(&owner).await?;
+        for body in [
+            r#"{"kind":"hr.leave","form":{}}"#,
+            r#"{"kind":"hr.expense","form":{},"user_id":0}"#,
+            "{",
+        ] {
+            let reply = admin::Reply::read(
+                common::send(
+                    addr,
+                    Request::post("/api/me/approvals/hr")
+                        .header("host", "mail.test")
+                        .header("origin", "http://mail.test")
+                        .header(
+                            "authorization",
+                            format!("Bearer {}", common::recovery_token(actor.user)),
+                        )
+                        .header("content-type", "application/json")
+                        .body(common::full(body))?,
+                )
+                .await,
+            )
+            .await?;
+            assert_eq!(reply.status, 404);
+        }
+        assert!(owner
+            .query(
+                "SELECT id FROM approval_requests WHERE requester_user_id=$1",
+                &[&actor.user]
+            )
+            .await?
+            .is_empty());
+        assert_eq!(receipts, common::approval_admin::receipt_ids(&owner).await?);
+        window.collect().await?.verify(&[], &[])?;
+        Ok::<_, common::BoxError>(())
+    }
+    .await;
+    server.abort();
+    common::remove_blob_account(&owner, &actor).await?;
+    result
+}
+
+#[tokio::test]
+async fn decision_and_cancel_reject_invalid_fields_before_mutation() -> Result<(), common::BoxError>
+{
+    let _serial = SERIAL.lock().await;
+    for kind in [
+        "null-comment",
+        "escaped-alias",
+        "foreign-field",
+        "drive-access-invalid-epoch",
+        "drive-access-invalid-timestamp",
+        "drive-access-invalid-number",
+    ] {
+        common::approvals::request_case("decide", kind).await?;
+    }
+    common::approvals::request_case("cancel", "body").await
+}
+
+#[tokio::test]
+async fn policy_audit_and_intent_failure_roll_back_all_commands() -> Result<(), common::BoxError> {
+    let _serial = SERIAL.lock().await;
+    for action in ["create", "update", "delete", "reorder"] {
+        for fault in ["audit-fault", "intent-fault"] {
+            common::approval_admin::policies_case(action, fault).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn policy_commit_loss_has_no_retry_or_receipt() -> Result<(), common::BoxError> {
+    let _serial = SERIAL.lock().await;
+    for action in ["create", "update", "delete", "reorder"] {
+        for fault in ["cut-before", "cut-after"] {
+            common::approval_admin::policies_case(action, fault).await?;
+        }
+    }
+    Ok(())
+}
+
+#[path = "common/approval_mail.rs"]
+mod held_mail;
+
+#[tokio::test]
+async fn external_send_rechecks_dlp_and_receipts_only_a_real_release(
+) -> Result<(), common::BoxError> {
+    let _serial = SERIAL.lock().await;
+    held_mail::external().await
+}
+
+#[tokio::test]
+async fn moderation_delivery_and_receipt_commit_together() -> Result<(), common::BoxError> {
+    let _serial = SERIAL.lock().await;
+    held_mail::moderation().await
+}
+
+#[path = "common/approval_governance.rs"]
+mod governance;
+
+#[tokio::test]
+async fn governance_rejects_invalid_json_and_inexact_sets_without_side_effects(
+) -> Result<(), common::BoxError> {
+    let _serial = SERIAL.lock().await;
+    governance::check_policy_inputs().await
+}
+
+#[tokio::test]
+async fn live_policy_permissions_and_protected_requests_remain_distinct(
+) -> Result<(), common::BoxError> {
+    let _serial = SERIAL.lock().await;
+    governance::check_permissions().await
+}
+
+#[path = "common/approval_faults.rs"]
+mod faults;
+
+#[tokio::test]
+async fn projection_failures_never_publish_partial_success_or_commit(
+) -> Result<(), common::BoxError> {
+    let _serial = SERIAL.lock().await;
+    faults::projections().await
+}
+
+#[tokio::test]
+async fn drive_email_decisions_keep_the_signed_user_scope() -> Result<(), common::BoxError> {
+    let _serial = SERIAL.lock().await;
+    for kind in ["consumer-drive-export", "consumer-drive-share"] {
+        common::approvals::request_case("email-post", kind).await?;
+    }
+    Ok(())
 }
