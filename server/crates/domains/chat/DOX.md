@@ -12,11 +12,11 @@ The Chat domain has no family-to-family dependencies. Rust HTTP adapters authent
 
 The three adapters serve specific registrations. Presence uses the shared WebSocket/SSE connection registry (#318/#319/#418). Translation runs in `crates/http-adapters/src/translate.rs` after Chat feature, entitlement and authentication checks. See [Static and Assist](../static/DOX.md) for provider behavior. The `members::translate_egress` call audits provider access.
 
-The `suite_chat` integration target starts the real host on loopback with disposable PostgreSQL data. Its `chat_admin`, `chat_channels` and `chat_messages` tests compare HTTP status, headers, decoded values or original bytes and framing. Each step checks both principals' rows, absence of F12 operation receipts, channel and admin audit chains, and ordered notifications. Tests exercise first and repeated requests separately. Object tests use a local HTTP peer that verifies each signed request.
+The `suite_chat` integration target starts the real host on loopback with disposable PostgreSQL data. Its `chat_admin`, `chat_channels` and `chat_messages` tests compare HTTP status, headers, decoded values or original bytes and framing. Each step checks both principals' rows, an unchanged set of operation receipts, channel and admin audit chains, and ordered notifications. Tests exercise first and repeated requests separately. Object tests use a local HTTP peer that verifies each signed request.
 
 ## Authority and transactions
 
-Authenticate with shared authz. Actor identity comes from the verified user regardless of request body, path or query parameters. Resource IDs and participant IDs select targets. The request pool uses the constrained application role. End-user reads use scoped read-only transactions. Writes call the shared write executor. The real primary mailbox supplies `$1`, the verified actor supplies `$2` and `app.current_user_id`, and the server operation ID supplies `$3`.
+Authenticate with shared authz. Actor identity comes from the verified user regardless of request body, path or query parameters. Resource IDs and participant IDs select targets. The request pool uses the constrained application role. End-user reads use scoped read-only transactions. Scoped writes use the real primary mailbox, the verified actor and `app.current_user_id`. Chat writes, including unfurl claims, cache writes and preview updates, leave operation receipts unchanged.
 
 Guest proofs pass through the host's program and route checks (#188). When a guest has no mailbox, user-only scope uses zero for the reducer mailbox argument and sets no mailbox GUC. Conversation `attachmentsEnabled` is always false for guests. Membership checks and the guest admission rules still apply. The guest-domain tests include read and denied-create responses.
 
@@ -27,12 +27,21 @@ fresh connection.
 
 ## Compliance console (#266)
 
-The console checks current database grants after token verification. A signed admin claim alone grants no access. A denied caller receives 403 and a separate best-effort `console.denied` audit. A permitted administrator can act on another user's channels across membership and domain boundaries. The explicit worker credential serves this organization-wide path. The request credential calls reducers. Both executors bind the configured protected audit keys. No role switching occurs.
+The console checks current database grants after token verification. A signed admin claim alone grants no access. A denied caller receives 403 and a separate best-effort `console.denied` audit. A permitted administrator can act on another user's channels across membership and domain boundaries. Organization-wide reads and classification use the explicit worker credential. Hold and retention use the scoped application credential. Both executors bind the configured protected audit keys. No role switching occurs.
 
-Hold and retention changes use their existing reducers. Classification must
-validate the verified actor's `chat.compliance_manage` authority, retention
-and WORM mode under the target lock. Apply the preset, classification and
-chunk retention together. A rejection must leave the preset unchanged.
+The console accepts closed JSON objects. Hold requires a boolean `on` and
+allows an optional `reason`. Retention requires `retentionDays`, with an
+explicit null to clear the override. Classification requires `classification`
+set to `gxp`, positive integer `retentionDays` and `wormMode` set to
+`governance` or `compliance`.
+
+The worker calls [rust_chat_classify_channel](../../../../sql/reducers/rust_chat_classify_channel.sql)
+once. Under the channel lock it checks the transition, verifies the enabled
+actor's active `chat.compliance_manage` grant and locks the granting rows.
+The retention and WORM preset, feature and federation checks, classification,
+channel audit and attachment chunk retention share one transaction. A failure
+rolls back the entire change. A revoked grant produces an audited 403.
+
 These console routes leave mailbox state unchanged and emit no notifications.
 Listing channels and reading the audit log issue independent best-effort core
 audits. Verification emits none.

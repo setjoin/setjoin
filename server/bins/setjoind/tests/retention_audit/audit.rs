@@ -15,6 +15,10 @@ impl Call<'_> {
         let current = json!({"level":"lean","reasonRequiredAreas":["audit"]});
         let expected = match (self.action, self.label) {
             ("audit_policy", "invalid" | "success" | "probe") => Expected::json(200, current),
+            ("audit_policy", "updated") => Expected::json(
+                200,
+                json!({"level":"full","reasonRequiredAreas":["roles","audit"]}),
+            ),
             ("audit_policy", "empty-areas") => {
                 Expected::json(200, json!({"level":"lean","reasonRequiredAreas":[]}))
             }
@@ -36,9 +40,7 @@ impl Call<'_> {
                 );
                 log["ip"] = json!("127.0.0.1");
                 log["notes"] = json!("audit.export");
-                Expected::error(400, "reason_required")
-                    .command("audit.reason_missing")
-                    .audit(log)
+                Expected::error(400, "reason_required").audit(log)
             }
             ("audit_set", "body-reason") => Expected::error(400, "reason_required"),
             ("audit_set", "level") => Expected::error(400, "level must be 'lean' or 'full'"),
@@ -61,9 +63,7 @@ impl Call<'_> {
                 log["after_state"] = next.clone();
                 log["ip"] = json!("127.0.0.1");
                 log["notes"] = json!("Policy <change>");
-                Expected::json(200, next)
-                    .command("audit.policy.set")
-                    .audit(log)
+                Expected::json(200, next).audit(log)
             }
             ("audit_list", "invalid-utf8") => Expected::error(400, "invalid URL encoding"),
             ("audit_list", "invalid") => Expected::error(400, "invalid user_id"),

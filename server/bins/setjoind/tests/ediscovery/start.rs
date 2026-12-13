@@ -180,6 +180,6 @@ impl Call<'_> {
                 json!({"search_id":id,"message_id":message,"bound_at":completed}),
             )?;
         }
-        Ok(Expected::json(202, json!({"id":id,"status":"pending"})).command("search.start"))
+        Ok(Expected::json(202, json!({"id":id,"status":"pending"})))
     }
 }

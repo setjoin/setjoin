@@ -32,7 +32,7 @@ route tables leave the authentication peer untouched.
 
 Every request compares status, headers, body, application and worker effects,
 audit chains, case policy and hold rows, both principals' mailbox state,
-ordered notifications and operation receipts. Verify the GET before HEAD
+ordered notifications and an unchanged receipt set. Verify the GET before HEAD
 and each call of a repeat separately. Keep the client-specific 409 object
 with `code` equal to `exposure` and the exact `exposedChannels` count.
 A repeated unchanged policy update preserves the existing deadline.
@@ -41,9 +41,9 @@ A global actor may place a custodian hold with no matching channels.
 A failed mandatory chain insert rolls back the hold. Optional audit failures
 leave the authorized operation intact.
 
-Sixteen before/after COMMIT cases require HTTP 503 and an operation handle.
-Resolve that handle under the caller's identity, check the durable state
-once, then issue a different command over a fresh connection. An uncertain
+Sixteen before/after COMMIT cases require HTTP 503 without an operation ID.
+Check durable state once. On a fresh connection, verify the caller's view
+of the affected resource and issue a different request. An uncertain
 export may produce neither an archive response nor object requests.
 
 ## Evidence ZIP

@@ -1,4 +1,4 @@
-//! Faults confined to the admin worker's per-test PostgreSQL schema.
+//! Query and write faults scoped to the disposable chat console fixture.
 use super::{BoxError, Client};
 
 pub(super) async fn install(
@@ -91,4 +91,119 @@ pub(super) async fn install(
         "{separator}options=-csearch_path%3D{schema}%2Cpublic"
     ));
     Ok(Some(schema))
+}
+
+pub(super) struct WriteFault {
+    name: String,
+    table: &'static str,
+    existing_receipt: Option<String>,
+}
+
+impl WriteFault {
+    pub(super) async fn install(
+        owner: &mut Client,
+        case: &str,
+        actor: i64,
+        channel: i64,
+    ) -> Result<Option<Self>, BoxError> {
+        let (table, predicate) = match case {
+            "audit-fault" => (
+                "admin_audit_log",
+                format!("NEW.user_id={actor} AND NEW.action='chat_channel_admin_list'"),
+            ),
+            "rollback" | "deferred-fault" => {
+                ("chat_audit_log", format!("NEW.channel_id={channel}"))
+            }
+            "receipt-fault" => ("rust_operation_receipts", "true".into()),
+            _ => return Ok(None),
+        };
+        let name = format!("test_chat1_fault_{actor}");
+        let trigger = if case == "deferred-fault" {
+            format!("CREATE CONSTRAINT TRIGGER {name} AFTER INSERT ON public.{table} DEFERRABLE INITIALLY DEFERRED")
+        } else {
+            format!("CREATE TRIGGER {name} BEFORE INSERT ON public.{table}")
+        };
+        let tx = owner.transaction().await?;
+        let existing_receipt = if case == "receipt-fault" {
+            let row = tx
+                .query_one(
+                    "INSERT INTO rust_operation_receipts(operation_id, family, command)
+                     VALUES (gen_random_uuid(), 'smtp', 'submission') RETURNING operation_id::text",
+                    &[],
+                )
+                .await?;
+            Some(row.try_get(0)?)
+        } else {
+            None
+        };
+        // Sequence increments survive a statement or deferred COMMIT refusal.
+        tx.batch_execute(&format!(
+            "CREATE SEQUENCE public.{name}_attempt;
+             GRANT USAGE ON SEQUENCE public.{name}_attempt TO setjoin_app, setjoin_worker;
+             CREATE FUNCTION public.{name}() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF {predicate} THEN
+                     PERFORM nextval('public.{name}_attempt');
+                     RAISE EXCEPTION 'chat console fault' USING ERRCODE='23514';
+                 END IF;
+                 RETURN NEW;
+             END $$;
+             {trigger} FOR EACH ROW EXECUTE FUNCTION public.{name}();"
+        ))
+        .await?;
+        tx.commit().await?;
+        Ok(Some(Self {
+            name,
+            table,
+            existing_receipt,
+        }))
+    }
+
+    pub(super) async fn finish(self, owner: &Client) -> Result<(), BoxError> {
+        let Self {
+            name,
+            table,
+            existing_receipt,
+        } = self;
+        if existing_receipt.is_some() {
+            // The only rejected insertion must be this positive control.
+            let probe = owner
+                .execute(
+                    "INSERT INTO rust_operation_receipts(operation_id, family, command)
+                     VALUES (gen_random_uuid(), 'smtp', 'submission')",
+                    &[],
+                )
+                .await
+                .expect_err("receipt fault was not armed");
+            assert_eq!(probe.code().map(|s| s.code()), Some("23514"));
+        }
+        let fired: bool = owner
+            .query_one(
+                &format!("SELECT is_called AND last_value=1 FROM public.{name}_attempt"),
+                &[],
+            )
+            .await?
+            .try_get(0)?;
+        owner
+            .batch_execute(&format!(
+                "DROP TRIGGER {name} ON public.{table};
+             DROP FUNCTION public.{name}();
+             DROP SEQUENCE public.{name}_attempt;"
+            ))
+            .await?;
+        if let Some(id) = existing_receipt {
+            assert_eq!(
+                owner
+                    .execute(
+                        "DELETE FROM rust_operation_receipts WHERE operation_id=$1::text::uuid
+                         AND family='smtp' AND command='submission'",
+                        &[&id]
+                    )
+                    .await?,
+                1
+            );
+        }
+        assert!(fired, "{table} fault must fire exactly once");
+        Ok(())
+    }
 }

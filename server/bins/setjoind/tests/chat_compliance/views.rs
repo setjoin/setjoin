@@ -16,15 +16,54 @@ impl Call<'_> {
         audit["notes"] = json!(self.path);
         audit["before_state"] =
             json!({"actor":"compl3@test","target":self.path,"missingPermission":permission});
-        Expected::error(403, "Forbidden")
-            .command("console.denied")
-            .audit(audit)
+        Expected::error(403, "Forbidden").audit(audit)
     }
 
     pub(super) fn view(&self) -> Result<Expected, BoxError> {
         let expected = match (self.action, self.label) {
             (_, "query-failure" | "last-invalid" | "last-null") => {
                 self.error(500, "database error")
+            }
+            // Project the exact rows already verified on the previous call.
+            ("policies", "readback") => {
+                let mut list = Vec::new();
+                for row in self.before["policies"].as_array().ok_or("policies")? {
+                    list.push(json!({
+                        "id":row["id"], "name":row["name"], "appliesTo":row["applies_to"],
+                        "durationDays":row["duration_days"], "enabled":row["enabled"],
+                        "effectiveAt":policies::effective_at(&row["effective_at"])?,
+                        "createdAt":policies::effective_at(&row["created_at"])?,
+                        "updatedAt":policies::effective_at(&row["updated_at"])?
+                    }));
+                }
+                Expected::json(200, Value::Array(list))
+            }
+            ("cases", "readback") => Expected::json(
+                200,
+                json!([
+                    {"id":970002,"name":"Follow-up","status":"active"},
+                    {"id":970001,"name":"Investigation","status":"active"}
+                ]),
+            ),
+            ("holds", "readback") => {
+                let mut list = Vec::new();
+                for row in self.before["holds"].as_array().ok_or("holds")? {
+                    let mut hold = json!({
+                        "id":965101, "caseId":970001, "channelId":961001, "reason":row["reason"],
+                        "createdBy":self.f.a.user, "createdAt":timestamp(&row["created_at"])?.to_string(),
+                        "channels":1
+                    });
+                    if !row["released_at"].is_null() {
+                        hold["releasedAt"] = json!(timestamp(&row["released_at"])?.to_string());
+                        hold["releasedBy"] = json!(self.f.a.user);
+                    }
+                    list.push(hold);
+                }
+                Expected::json(200, Value::Array(list)).audit(self.core(
+                    "chat_case_hold_list",
+                    "ediscovery_case",
+                    970001,
+                ))
             }
             ("policies", "success" | "invalid" | "head") => Expected::json(
                 200,
@@ -37,9 +76,11 @@ impl Call<'_> {
                 200,
                 json!([{"id":970001,"name":"Investigation","status":"active"}]),
             ),
-            ("holds", "fresh") => Expected::json(200, json!([]))
-                .command("chat.audit")
-                .audit(self.core("chat_case_hold_list", "ediscovery_case", 970002)),
+            ("holds", "fresh") => Expected::json(200, json!([])).audit(self.core(
+                "chat_case_hold_list",
+                "ediscovery_case",
+                970002,
+            )),
             ("holds", "invalid") => self.error(400, "caseId is required"),
             ("holds", "success" | "repeat" | "head" | "audit-failure") => {
                 let created = timestamp(&self.before["holds"][0]["created_at"])?;
@@ -53,11 +94,7 @@ impl Call<'_> {
                 if self.label == "audit-failure" {
                     list
                 } else {
-                    list.command("chat.audit").audit(self.core(
-                        "chat_case_hold_list",
-                        "ediscovery_case",
-                        970001,
-                    ))
+                    list.audit(self.core("chat_case_hold_list", "ediscovery_case", 970001))
                 }
             }
             ("preview", "success" | "invalid" | "head") => Expected::json(

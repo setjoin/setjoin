@@ -27,11 +27,12 @@ Twelve routes belong to eDiscovery.
 
 The tests check each request, including the first request of a repeat and the
 GET paired with a HEAD. They compare scoped database rows before and after,
-verify the audit chain, inspect operation receipts and listen for notifications.
-A domain-scoped principal gets an audited 403 before dispatch. Eight tests
-interrupt COMMIT before delivery or after acknowledgement and resolve the
-returned handle through the caller's scoped lookup, then issue a distinct
-operation on a fresh connection. A 503 for export leaves storage untouched.
+verify the audit chain, require unchanged operation receipts and listen for
+notifications. A domain-scoped principal gets an audited 403 before dispatch.
+Eight tests interrupt COMMIT before delivery or before acknowledgement.
+Each requires 503 without an operation ID, then checks the caller's case list
+and issues a distinct update on a fresh connection. A 503 for export leaves
+storage untouched.
 
 The signed object peer verifies requests against the fixture bytes. The MBOX
 check reconstructs custody headers and message content from case, message and

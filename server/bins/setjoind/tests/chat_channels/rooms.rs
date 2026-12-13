@@ -15,7 +15,7 @@ fn uuid_suffix(value: &Value, prefix: &str) -> Result<String, BoxError> {
 impl Call<'_> {
     pub(super) fn federation(&mut self) -> Result<(), BoxError> {
         let channel = self.fixture.channel;
-        let (command, action, room, data) = match (self.fixture.route, self.case) {
+        let (action, room, data) = match (self.fixture.route, self.case) {
             ("federation_bind", "success") => {
                 let stored = &self.after["federation_rooms"][0];
                 let room = stored["room_id"].as_str().ok_or("no room created")?;
@@ -36,7 +36,6 @@ impl Call<'_> {
                     }),
                 )?;
                 (
-                    "federation_room_create",
                     "federation.room_create",
                     room,
                     json!({"roomId":room,"channelId":channel}),
@@ -101,17 +100,12 @@ impl Call<'_> {
                 self.effects
                     .outbox
                     .push(json!({"peerDomain":PEER,"peerSeq":seq}));
-                let (command, action) = if invite {
-                    ("federation_room_invite", "federation.room_invite")
+                let action = if invite {
+                    "federation.room_invite"
                 } else {
-                    ("federation_room_remove", "federation.room_remove")
+                    "federation.room_remove"
                 };
-                (
-                    command,
-                    action,
-                    ROOM,
-                    json!({"roomId":ROOM,"memberDomain":PEER}),
-                )
+                (action, ROOM, json!({"roomId":ROOM,"memberDomain":PEER}))
             }
             _ => return Err("unhandled room operation".into()),
         };
@@ -119,13 +113,11 @@ impl Call<'_> {
         row["after_state"] = data;
         row["notes"] = json!(room);
         self.effects.audits.push(row);
-        self.effects.commands.push(command);
         self.effects.sync.push(format!("channel:{channel}:0"));
         Ok(())
     }
 
     pub(super) fn space(&mut self) -> Result<(), BoxError> {
-        self.effects.commands.push("chat_space_ensure");
         let stored = &self.after["drive_spaces"][0];
         if self.case == "repeat" {
             let first = self.before["drive_spaces"][0]["id"]

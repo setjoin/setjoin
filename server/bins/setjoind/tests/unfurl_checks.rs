@@ -172,25 +172,7 @@ impl Preview<'_> {
         }
     }
 
-    pub async fn database(
-        &self,
-        owner: &tokio_postgres::Client,
-        previous: &[String],
-    ) -> Result<(), BoxError> {
-        let receipts=owner.query("SELECT command FROM rust_operation_receipts WHERE family='F12' AND NOT(operation_id::text=ANY($1)) ORDER BY command",&[&previous]).await?;
-        let actual: Vec<_> = receipts.iter().map(|r| r.get::<_, &str>(0)).collect();
-        let mut required = vec![];
-        if !matches!(self.case, "cached" | "pending" | "error") {
-            required.extend(["chat_link_preview_cache_write", "chat_link_preview_claim"]);
-        }
-        if self.applied() {
-            required.push("chat_message_unfurl_apply");
-        }
-        if self.case == "image" {
-            required.push("chat_unfurl_blob_insert");
-        }
-        assert_eq!(actual, required, "{} committed transactions", self.case);
-
+    pub async fn database(&self, owner: &tokio_postgres::Client) -> Result<(), BoxError> {
         let (status, title, description) = match self.case {
             "cached" => ("ok", Some("Cached title"), Some("Cached description")),
             "pending" | "error" => (self.case, Some("Cached title"), Some("Cached description")),

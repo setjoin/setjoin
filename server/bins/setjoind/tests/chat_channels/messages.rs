@@ -114,7 +114,6 @@ impl Call<'_> {
                 "dedup_key":uuid,"mailbox_id":null,"created_at":created,"updated_at":created
             }),
         )?;
-        self.effects.commands.push("chat_schedule_message");
         Ok(())
     }
 
@@ -228,23 +227,14 @@ impl Call<'_> {
         if self.case != "commit-after" {
             self.reply.json(REQUEST_ID, 201, &response, &[])?;
         }
-        self.effects.commands.push(if kind == "poll" {
-            "chat_poll_create"
-        } else {
-            "chat_message_send"
-        });
         self.effects.sync.push(format!("channel:{channel}:{seq}"));
         match self.case {
             "url_cached" | "url_repeat" | "other_url" => {
                 payload = json!({"preview":{"url":body,"title":"Cached URL title","description":"Cached URL description",
                     "imageSha256":null,"appliedBy":"chat_message_unfurl_apply"}});
-                self.effects.commands.push("chat_message_unfurl_apply");
                 self.effects.sync.push(format!("channel:{channel}:0"));
             }
             "url_claim" | "url_raw_query" => {
-                self.effects
-                    .commands
-                    .extend(["chat_link_preview_claim", "chat_link_preview_cache_write"]);
                 let fetched = self
                     .window
                     .generated(&self.after["previews"][0]["fetched_at"])?;

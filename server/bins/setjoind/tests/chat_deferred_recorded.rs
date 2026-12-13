@@ -1,4 +1,4 @@
-//! Live chat presence with a real listener, isolated users and storage receipts.
+//! Live chat presence with a real listener, isolated users and no durable effects.
 use crate::common;
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 use common::BoxError;
@@ -85,6 +85,7 @@ async fn run(case: &str) -> Result<(), BoxError> {
         owner.execute("INSERT INTO system_config(key,value) VALUES($1,to_jsonb($2::text)) ON CONFLICT(key) DO UPDATE SET value=excluded.value",&[key,value]).await?;
     }
     let before = deferred_state(&owner, channel, message).await?;
+    let receipts = common::operation_receipts(&owner).await?;
     let mut notifications = db.listen(&format!("chat:{}", actor.user)).await?;
     let result = async {
         let uri = match case {
@@ -177,6 +178,7 @@ async fn run(case: &str) -> Result<(), BoxError> {
             "application/json"
         };
         check::header(&headers, "content-type", Some(mime))?;
+        check::header(&headers, "x-operation-id", None)?;
         let bytes = common::body_bytes(response).await;
         check::header(&headers, "content-length", Some(&bytes.len().to_string()))?;
         check::same("presence", &want, &serde_json::from_slice(&bytes)?)?;
@@ -197,6 +199,7 @@ async fn run(case: &str) -> Result<(), BoxError> {
         let audit=owner.query("SELECT jsonb_build_object('action',action,'after',after_state-'_checksum'-'_prev_checksum','targetType',target_type)::text FROM chat_audit_log WHERE channel_id=$1 ORDER BY id",&[&channel]).await?.into_iter().map(|r|serde_json::from_str::<Value>(r.get::<_,&str>(0))).collect::<Result<Vec<_>,_>>()?;
         let notify = notifications.drain(&owner).await?;
         check::same("unchanged chat state", &before, &after)?;
+        assert_eq!(common::operation_receipts(&owner).await?, receipts);
         if !audit.is_empty() || !notify.is_empty() || !provider_seen.lock().unwrap().is_empty() {
             return Err("presence emitted a side effect".into());
         }

@@ -103,44 +103,13 @@ pub const CHANNEL_SET_RETENTION: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const CLASSIFICATION_KNOBS: SqlContract = SqlContract {
-    id: "chat.classification_knobs",
-    domain: "chat",
-    sql: "WITH changed AS (\
-            UPDATE chat_channels SET retention_days=$2,worm_mode=$3 \
-             WHERE id=$1 \
-               AND EXISTS(SELECT 1 FROM admin_role_assignments ra \
-                 JOIN admin_role_groups rg ON rg.id=ra.role_group_id \
-                WHERE ra.user_id=$4 AND 'chat.compliance_manage'=ANY(rg.permissions) \
-                  AND (ra.expires_at IS NULL OR ra.expires_at>now()) \
-                  AND admin_assignment_active(ra.eligible,ra.activated_until)) \
-             RETURNING id\
-          ) \
-          SELECT (SELECT count(*) FROM changed) \
-           WHERE EXISTS(SELECT 1 FROM admin_role_assignments ra \
-             JOIN admin_role_groups rg ON rg.id=ra.role_group_id \
-            WHERE ra.user_id=$4 AND 'chat.compliance_manage'=ANY(rg.permissions) \
-              AND (ra.expires_at IS NULL OR ra.expires_at>now()) \
-              AND admin_assignment_active(ra.eligible,ra.activated_until))",
-    params: &[Type::INT8, Type::INT4, Type::TEXT, Type::INT8],
-    columns: &[ColumnSpec::unnamed(Type::INT8)],
-    scope: SqlScope::WorkerBypass,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const CHANNEL_SET_CLASSIFICATION: SqlContract = SqlContract {
     id: "chat.channel_set_classification",
     domain: "chat",
-    sql: "SELECT chat_channel_set_classification($1,$2,$3) \
-          WHERE EXISTS(SELECT 1 FROM admin_role_assignments ra \
-            JOIN admin_role_groups rg ON rg.id=ra.role_group_id \
-           WHERE ra.user_id=$1 AND 'chat.compliance_manage'=ANY(rg.permissions) \
-             AND (ra.expires_at IS NULL OR ra.expires_at>now()) \
-             AND admin_assignment_active(ra.eligible,ra.activated_until))",
-    params: &[Type::INT8, Type::INT8, Type::TEXT],
-    columns: &[ColumnSpec::unnamed(Type::VOID)],
-    scope: SqlScope::UserScoped,
+    sql: "SELECT public.rust_chat_classify_channel($1,$2,$3,$4,$5)",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT4, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::INT8)],
+    scope: SqlScope::WorkerBypass,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
 };
@@ -999,7 +968,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     AUDIT_READ,
     CHANNEL_SET_HOLD,
     CHANNEL_SET_RETENTION,
-    CLASSIFICATION_KNOBS,
     CHANNEL_SET_CLASSIFICATION,
     LIST_CHANNELS,
     AUDIT_LIST,

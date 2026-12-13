@@ -453,7 +453,6 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                 .await?;
         }
     }
-    let receipts = chat_contract::Receipts::open(&owner, "F12").await?;
     let mut app_dsn = db.app_dsn().to_owned();
     let mut cut_task = if case.starts_with("commit-") {
         let (dsn, task) = common::commit::commit_cut_proxy(
@@ -554,6 +553,19 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             chat_contract::on_host(
                 gateway(db.app_dsn(), "success", None)?,
                 |address| async move {
+                    let conversations = Fixture {
+                        address,
+                        route: "conversations",
+                        method: "GET",
+                        path: "/api/chat/conversations",
+                        ..fixture
+                    };
+                    let view = if case == "commit-after" {
+                        "committed"
+                    } else {
+                        "success"
+                    };
+                    conversations.call(view, "", conversations.user).await?;
                     let path = format!("/api/chat/channels/{channel}/typing");
                     let next = Fixture {
                         address,
@@ -624,7 +636,6 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                 account.user, foreign.user, account.user, foreign.user, account.user, foreign.user
             ))
             .await?;
-        receipts.cleanup(&owner).await?;
     }
     owner
         .execute(
@@ -808,7 +819,6 @@ impl Fixture<'_> {
 
     async fn call(&self, case: &str, body: &str, actor: i64) -> Result<(), BoxError> {
         let mut before = self.snapshot().await?;
-        let receipts = chat_contract::Receipts::open(self.owner, "F12").await?;
         let channels = self.channels();
         let window = Window::open(self.db, self.owner, &channels).await?;
         let request = Request::builder()
@@ -855,23 +865,6 @@ impl Fixture<'_> {
                 _ => call.members()?,
             }
         }
-        let operation = if case.starts_with("commit-") {
-            receipts
-                .resolve_mailbox(
-                    self.db,
-                    actor,
-                    "chat_message_send",
-                    &reply,
-                    case == "commit-after",
-                )
-                .await?;
-            Some(reply.operation()?)
-        } else {
-            None
-        };
-        receipts
-            .check(self.owner, &window, &effects.commands, operation)
-            .await?;
         effects.verify(self, window, &mut before, &after).await
     }
 

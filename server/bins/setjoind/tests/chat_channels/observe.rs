@@ -86,10 +86,9 @@ impl Fixture<'_> {
 }
 
 /// The notification contract is per committed call. A repeated operation
-/// can legitimately suppress an audit and a wakeup while leaving a receipt.
+/// can legitimately suppress an audit and a wakeup when the requested state is already current.
 #[derive(Default)]
 pub(super) struct Effects {
-    pub(super) commands: Vec<&'static str>,
     pub(super) audits: Vec<Value>,
     pub(super) sync: Vec<String>,
     pub(super) work: Vec<String>,

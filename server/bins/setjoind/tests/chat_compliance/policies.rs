@@ -3,10 +3,9 @@ use super::*;
 use chat_contract::append;
 use views::timestamp;
 
-const POLICY: &str = "chat.policy";
 const FIRST: i64 = 962001;
 
-fn effective_at(value: &Value) -> Result<String, BoxError> {
+pub(super) fn effective_at(value: &Value) -> Result<String, BoxError> {
     let utc = timestamp(value)?.to_string();
     Ok(utc.trim_end_matches('Z').replace('T', " ") + "+00")
 }
@@ -28,19 +27,17 @@ impl Call<'_> {
             }
             (_, "zero-days") => self.error(422, "durationDays must be a positive integer"),
             ("create", "empty-name") => self.error(422, "name is required"),
-            ("update", "missing") => self.error(404, "policy not found").command(POLICY),
-            ("delete", "repeat") if self.index > 0 => {
-                self.error(404, "policy not found").command(POLICY)
-            }
+            ("update", "missing") => self.error(404, "policy not found"),
+            ("delete", "repeat") if self.index > 0 => self.error(404, "policy not found"),
             ("delete", "exposure" | "wrong-confirm") => {
-                Expected::json(409, json!({"code":"exposure","exposedChannels":1})).command(POLICY)
+                Expected::json(409, json!({"code":"exposure","exposedChannels":1}))
             }
             ("delete", "success" | "commit-after" | "confirm" | "repeat" | "audit-failure") => {
                 self.before["policies"]
                     .as_array_mut()
                     .ok_or("policies")?
                     .retain(|p| p["id"] != FIRST);
-                self.policy_result(Expected::empty(POLICY), FIRST, Value::Null)
+                self.policy_result(Expected::empty(), FIRST, Value::Null)
             }
             ("create", "success" | "commit-after" | "audit-failure" | "repeat") => self.create()?,
             (
@@ -84,7 +81,7 @@ impl Call<'_> {
         )?;
         let body = json!({"id":id,"effectiveAt":effective_at(&effective)?});
         Ok(self.policy_result(
-            Expected::json(201, body).command(POLICY),
+            Expected::json(201, body),
             id,
             json!({
                 "id":id,"name":"Policy <A>","appliesTo":"all","durationDays":30,"enabled":true
@@ -115,7 +112,7 @@ impl Call<'_> {
             row["effective_at"] = week_later(&row["updated_at"])?;
         }
         let body = json!({"effectiveAt":effective_at(&row["effective_at"])?});
-        Ok(self.policy_result(Expected::json(200,body).command(POLICY),FIRST,json!({
+        Ok(self.policy_result(Expected::json(200,body),FIRST,json!({
             "id":FIRST,"name":name,"appliesTo":"channel","durationDays":days,"enabled":enabled,"moreDestructive":more
         })))
     }

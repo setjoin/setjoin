@@ -172,7 +172,6 @@ impl Call<'_> {
                 )
             }
         };
-        self.effects.commands.push(command);
         if matches!(f.route, "create" | "dm" | "federated_dm") {
             return self.create();
         }
@@ -247,7 +246,7 @@ impl Call<'_> {
                 self.effects.revoked.push(id.to_string());
                 self.effects.sync.push(bell);
             }
-            _ => return Err("unhandled membership receipt".into()),
+            _ => return Err("unhandled membership effect".into()),
         }
         Ok(())
     }

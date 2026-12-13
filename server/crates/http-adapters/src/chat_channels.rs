@@ -1003,9 +1003,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                         *response.status_mut() = hyper::StatusCode::CREATED;
                         response
                     }
-                    setjoin_pg::CommandOutcome::Unknown { operation, .. } => {
-                        unknown(operation, &path, &c, id, &language)
-                    }
+                    setjoin_pg::CommandOutcome::Unknown { .. } => unknown(&path, &c, id, &language),
                     setjoin_pg::CommandOutcome::RolledBack(error) => {
                         rejected(&error, &path, &c, id, &language)
                     }
@@ -1350,7 +1348,7 @@ pub(crate) async fn read_body(r: &mut Request<Body>) -> Result<Vec<u8>, ReadErro
     }
     Ok(out)
 }
-pub(crate) fn decode_fields(bytes: &[u8]) -> Result<crate::chat::Fields, ()> {
+pub(crate) fn decode_fields(bytes: &[u8]) -> Result<setjoin_http_wire::input::Fields, ()> {
     setjoin_http_wire::input::parse_json(bytes).map_err(|_| ())
 }
 pub(crate) use setjoin_http_wire::input::text_field;
@@ -1368,21 +1366,8 @@ fn rejected(
         _ => problem(500, "request failed", path, c, id, language),
     }
 }
-fn unknown(
-    operation: setjoin_contracts::ids::OperationId,
-    path: &str,
-    c: &RequestContext,
-    id: String,
-    language: &str,
-) -> Response<Body> {
-    let mut response = problem(503, "chat command outcome unknown", path, c, id, language);
-    response.headers_mut().insert(
-        "x-operation-id",
-        setjoin_pg::operation_hex(operation)
-            .parse()
-            .expect("opaque operation ID"),
-    );
-    response
+fn unknown(path: &str, c: &RequestContext, id: String, language: &str) -> Response<Body> {
+    problem(503, "chat command outcome unknown", path, c, id, language)
 }
 
 fn void_response(
@@ -1396,9 +1381,7 @@ fn void_response(
         setjoin_pg::CommandOutcome::Committed(()) => {
             setjoin_http_wire::response::no_content(c.identity.proto, &id)
         }
-        setjoin_pg::CommandOutcome::Unknown { operation, .. } => {
-            unknown(operation, path, c, id, language)
-        }
+        setjoin_pg::CommandOutcome::Unknown { .. } => unknown(path, c, id, language),
         setjoin_pg::CommandOutcome::RolledBack(error) => rejected(&error, path, c, id, language),
     }
 }
@@ -1422,9 +1405,7 @@ fn scalar_response(
             *response.status_mut() = hyper::StatusCode::from_u16(status).expect("static status");
             response
         }
-        setjoin_pg::CommandOutcome::Unknown { operation, .. } => {
-            unknown(operation, path, c, id, language)
-        }
+        setjoin_pg::CommandOutcome::Unknown { .. } => unknown(path, c, id, language),
         setjoin_pg::CommandOutcome::RolledBack(error) => rejected(&error, path, c, id, language),
     }
 }
@@ -1446,9 +1427,7 @@ fn json_response(
             *response.status_mut() = hyper::StatusCode::from_u16(status).expect("static status");
             response
         }
-        setjoin_pg::CommandOutcome::Unknown { operation, .. } => {
-            unknown(operation, path, c, id, language)
-        }
+        setjoin_pg::CommandOutcome::Unknown { .. } => unknown(path, c, id, language),
         setjoin_pg::CommandOutcome::RolledBack(error) => rejected(&error, path, c, id, language),
     }
 }

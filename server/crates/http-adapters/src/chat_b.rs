@@ -224,8 +224,8 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                     setjoin_pg::CommandOutcome::RolledBack(ref error) => {
                         rejection(error, path, &c, id)
                     }
-                    setjoin_pg::CommandOutcome::Unknown { operation } => {
-                        super::chat::unknown(operation, path, &c, id)
+                    setjoin_pg::CommandOutcome::Unknown { .. } => {
+                        super::chat::unknown(path, &c, id)
                     }
                 };
             }
@@ -248,8 +248,8 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                     setjoin_pg::CommandOutcome::RolledBack(ref error) => {
                         rejection(error, path, &c, id)
                     }
-                    setjoin_pg::CommandOutcome::Unknown { operation } => {
-                        super::chat::unknown(operation, path, &c, id)
+                    setjoin_pg::CommandOutcome::Unknown { .. } => {
+                        super::chat::unknown(path, &c, id)
                     }
                 };
             }
@@ -281,8 +281,8 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                     setjoin_pg::CommandOutcome::RolledBack(ref error) => {
                         rejection(error, path, &c, id)
                     }
-                    setjoin_pg::CommandOutcome::Unknown { operation } => {
-                        super::chat::unknown(operation, path, &c, id)
+                    setjoin_pg::CommandOutcome::Unknown { .. } => {
+                        super::chat::unknown(path, &c, id)
                     }
                 };
             }
@@ -303,8 +303,8 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                     setjoin_pg::CommandOutcome::RolledBack(ref error) => {
                         rejection(error, path, &c, id)
                     }
-                    setjoin_pg::CommandOutcome::Unknown { operation } => {
-                        super::chat::unknown(operation, path, &c, id)
+                    setjoin_pg::CommandOutcome::Unknown { .. } => {
+                        super::chat::unknown(path, &c, id)
                     }
                 };
             }
@@ -412,8 +412,8 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                     setjoin_pg::CommandOutcome::RolledBack(ref error) => {
                         rejection(error, path, &c, id)
                     }
-                    setjoin_pg::CommandOutcome::Unknown { operation } => {
-                        super::chat::unknown(operation, path, &c, id)
+                    setjoin_pg::CommandOutcome::Unknown { .. } => {
+                        super::chat::unknown(path, &c, id)
                     }
                 };
             }
@@ -432,8 +432,8 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                     setjoin_pg::CommandOutcome::RolledBack(ref error) => {
                         rejection(error, path, &c, id)
                     }
-                    setjoin_pg::CommandOutcome::Unknown { operation } => {
-                        super::chat::unknown(operation, path, &c, id)
+                    setjoin_pg::CommandOutcome::Unknown { .. } => {
+                        super::chat::unknown(path, &c, id)
                     }
                 };
             }
@@ -457,8 +457,8 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                     setjoin_pg::CommandOutcome::RolledBack(ref error) => {
                         rejection(error, path, &c, id)
                     }
-                    setjoin_pg::CommandOutcome::Unknown { operation } => {
-                        super::chat::unknown(operation, path, &c, id)
+                    setjoin_pg::CommandOutcome::Unknown { .. } => {
+                        super::chat::unknown(path, &c, id)
                     }
                 };
             }
@@ -478,8 +478,8 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                     setjoin_pg::CommandOutcome::RolledBack(ref error) => {
                         rejection(error, path, &c, id)
                     }
-                    setjoin_pg::CommandOutcome::Unknown { operation } => {
-                        super::chat::unknown(operation, path, &c, id)
+                    setjoin_pg::CommandOutcome::Unknown { .. } => {
+                        super::chat::unknown(path, &c, id)
                     }
                 };
             }

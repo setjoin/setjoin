@@ -11,7 +11,6 @@ pub(super) async fn verify() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("discovery-worm").ok_or("database required")?;
     let owner = db.connect().await?;
-    let receipts = Receipts::open(&owner, "F04").await?;
     struct Cleanup {
         account: Option<fixture::Account>,
         role: Option<i64>,
@@ -103,7 +102,6 @@ pub(super) async fn verify() -> Result<(), BoxError> {
             ))
             .await?;
     }
-    receipts.cleanup(&owner).await?;
     if let Some(role) = cleanup.role {
         owner
             .execute("DELETE FROM admin_role_groups WHERE id=$1", &[&role])
@@ -217,7 +215,6 @@ impl Session<'_> {
         let a = self.a;
         let c = self.owner;
         let mut before = snapshot(c, a).await?;
-        let receipts = Receipts::open(c, "F04").await?;
         let window = Window::open(
             self.db,
             c,
@@ -237,7 +234,10 @@ impl Session<'_> {
             .body(common::full(body))?;
         let reply = Reply::receive(common::send(self.address, request).await).await;
         let id = reply.header("x-request-id")?;
-        if setjoin_contracts::ids::parse_nonzero_uuid(id).as_deref() != Some(id) {
+        if setjoin_contracts::ids::parse_nonzero_uuid(id).as_deref() != Some(id)
+            || id.as_bytes()[14] != b'4'
+            || !b"89ab".contains(&id.as_bytes()[19])
+        {
             return Err("expected generated request ID".into());
         }
         expected.check(id, &reply, None, &[])?;
@@ -245,26 +245,6 @@ impl Session<'_> {
             before["messages"][0]["held"] = json!(action == "hold");
         }
         check::same(action, &before, &snapshot(c, a).await?)?;
-        receipts.check(c, &window, &expected.commands, None).await?;
-        if let Some(command) = expected.commands.first() {
-            // Request IDs are the operation UUID with the UUIDv4 version
-            // and variant bits set. All remaining bytes must match.
-            let operation: String = c
-                .query_one(
-                    "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F04'
-                     AND command=$1 ORDER BY committed_at DESC LIMIT 1",
-                    &[command],
-                )
-                .await?
-                .get(0);
-            let mut bytes = operation.into_bytes();
-            bytes[14] = b'4';
-            bytes[19] =
-                b"89ab"[((bytes[19] as char).to_digit(16).ok_or("receipt UUID")? & 3) as usize];
-            if bytes != id.as_bytes() {
-                return Err("generated HTTP ID does not match receipt".into());
-            }
-        }
         window.audit(c, &expected.audits).await?;
         window.quiet(c).await?;
         let seen = std::mem::take(&mut *self.events.lock().unwrap());
@@ -275,16 +255,14 @@ impl Session<'_> {
     async fn change(&self, on: bool, count: usize, events: &[Value]) -> Result<(), BoxError> {
         let a = self.a;
         let ids = json!([a.two_labels]);
-        let (command, request, action, body) = if on {
+        let (request, action, body) = if on {
             (
-                "message.hold",
                 "hold",
                 "ediscovery_hold",
                 json!({"held":1,"legal_hold_objects":count,"total":1}),
             )
         } else {
             (
-                "message.release",
                 "release",
                 "ediscovery_release",
                 json!({"released":1,"total":1}),
@@ -297,7 +275,7 @@ impl Session<'_> {
         self.call(
             request,
             json!({"ids":ids}).to_string(),
-            Expected::json(200, body).command(command).audit(log),
+            Expected::json(200, body).audit(log),
             events,
         )
         .await

@@ -139,7 +139,6 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
     };
     let image_hash = format!("{:x}", Sha256::digest(&image));
 
-    let original_receipts = chat_contract::Receipts::open(&owner, "F12").await?;
     let (account, foreign) = principal_pair(&owner, "chat3-actor", "chat3-foreign").await?;
     let previous: Option<bool> = owner
         .query_opt(
@@ -303,7 +302,6 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                         variant
                     };
                     let mut expected = seed.snapshot(&owner).await?;
-                    let receipts = chat_contract::Receipts::open(&owner, "F12").await?;
                     let mut window = Window::open(&db, &owner, &channels).await?;
                     let response =
                         Reply::receive(common::send(address, request(method, body.clone())?).await)
@@ -320,9 +318,6 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                     };
                     let changes = call.check(&response, &mut expected, &got, &events)?;
                     check::same("message state", &expected, &got)?;
-                    receipts
-                        .check(&owner, &window, changes.command.as_slice(), None)
-                        .await?;
                     window.audit(&owner, &changes.audits).await?;
                     let bells = window.drain(&owner, "sync").await?;
                     let wanted: Vec<_> = changes
@@ -338,7 +333,6 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                             "storage_missing" | "storage_partial" | "no_cache" | "image_query_fault"
                         )
                     {
-                        let receipts = chat_contract::Receipts::open(&owner, "F12").await?;
                         let window = Window::open(&db, &owner, &channels).await?;
                         let head = Reply::receive(
                             common::send(address, request("HEAD", String::new())?).await,
@@ -362,7 +356,6 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                         };
                         check::same("preview HEAD calls", &calls, &json!(storage.take()))?;
                         check::same("preview HEAD state", &got, &seed.snapshot(&owner).await?)?;
-                        receipts.check(&owner, &window, &[], None).await?;
                         window.audit(&owner, &[]).await?;
                         window.quiet(&owner).await?;
                     }
@@ -414,7 +407,6 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             &[&channel, &account.user],
         )
         .await?;
-    original_receipts.cleanup(&owner).await?;
     match previous {
         Some(v) => {
             owner
@@ -646,7 +638,6 @@ struct Call<'a> {
 
 #[derive(Default)]
 struct Changes {
-    command: Option<&'static str>,
     audits: Vec<Value>,
     bell: Option<i64>,
 }
@@ -749,7 +740,6 @@ impl Call<'_> {
                 &extra,
             )?;
             if self.case == "app_denied" {
-                effects.command = Some("app_blocked");
                 let mut audit = chat_contract::audit(Some(seed.user), "app_blocked", "app", None);
                 audit["ip"] = json!("127.0.0.1");
                 audit["notes"] = json!("chat");
@@ -757,17 +747,6 @@ impl Call<'_> {
             }
             return Ok(effects);
         }
-        effects.command = match self.route {
-            "save" => Some("chat_save_toggle"),
-            "edit" => Some("chat_message_edit"),
-            "delete" => Some("chat_message_delete"),
-            "reaction" => Some("chat_reaction_toggle"),
-            "pin" => Some("chat_pin_toggle"),
-            "cancel" => Some("chat_scheduled_cancel"),
-            "poll_vote" => Some("chat_poll_vote"),
-            "poll_close" => Some("chat_poll_close"),
-            _ => None,
-        };
         let repeat = self.case == "repeat";
         let message = seed.message;
         let channel = seed.channel;

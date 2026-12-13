@@ -148,24 +148,15 @@ pub async fn retention(
     .await
 }
 
-pub async fn classification(
-    factory: &TxFactory,
-    user: &UserPrincipal,
-    _proof: &AdminPermissionProof,
-    channel: i64,
-    class: &str,
-    operation: [u8; 16],
-) -> CommandOutcome<(), StatementFailure> {
-    let actor = user.user().get();
-    compliance_command(
-        factory,
-        user,
-        "chat_channel_set_classification",
-        operation,
-        &sql::CHANNEL_SET_CLASSIFICATION,
-        &[&actor, &channel, &class],
-    )
-    .await
+/// The worker rolls back unless the reducer confirms exactly the locked target.
+pub fn classified_channel(rows: &[setjoin_pg::Row], channel: i64) -> Result<(), StatementFailure> {
+    let [row] = rows else {
+        return Err(result_error());
+    };
+    if row.try_get::<_, i64>(0).map_err(|_| result_error())? != channel {
+        return Err(result_error());
+    }
+    Ok(())
 }
 
 pub async fn list(

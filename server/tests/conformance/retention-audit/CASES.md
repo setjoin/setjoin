@@ -50,7 +50,7 @@ state, `destroyed` journal entries, admin audit and both tag channels.
 
 The route sweep verifies local dispatch for all 14 registrations. Fourteen
 COMMIT cuts cover both sides of seven write forms. Each returns HTTP 503
-with an operation handle, resolves that handle under the caller's identity
-and checks the exact committed or rolled-back effects. A fresh operation
-exercises the next connection without repeating the uncertain write.
+without an operation ID. Check exact committed or rolled-back effects and an
+unchanged receipt set. Read the affected resource as the original caller on a
+fresh connection, then issue a different request without replaying the write.
 See `sql/tests/rust_retention_audit.pg` for the reducer checks.

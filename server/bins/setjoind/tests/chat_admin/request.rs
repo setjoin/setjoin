@@ -32,14 +32,32 @@ pub(super) fn body(route: &str, case: &str) -> Vec<u8> {
             return bytes;
         }
         (_, "bad-json") => "{",
+        ("retention", "missing-key") => "{}",
+        ("retention", "clear") => r#"{"retentionDays":null}"#,
         ("retention", "gxp-floor") => r#"{"retentionDays":5}"#,
         ("hold", "unknown-number") => r#"{"on":true,"reason":"chat1-matter","future":1e400}"#,
         ("hold", "surrogate") => r#"{"on":true,"reason":"\ud800"}"#,
         ("hold", "ambiguous-keys") => {
             r#"{"ON":true,"on":null,"rea\u017fon":"chat1-matter","userId":0}"#
         }
+        ("hold", "null-on") => r#"{"on":null,"reason":"chat1-matter"}"#,
         ("hold", "invalid") => r#"{"on":false}"#,
         ("hold", _) => r#"{"on":true,"reason":"chat1-matter"}"#,
+        ("classification", "different") => {
+            r#"{"classification":"gxp","retentionDays":90,"wormMode":"compliance"}"#
+        }
+        ("classification", "identity") => {
+            r#"{"classification":"gxp","retentionDays":30,"wormMode":"governance","actorId":7}"#
+        }
+        ("classification", "duplicate") => {
+            r#"{"classification":"gxp","retentionDays":30,"retention\u0044ays":90,"wormMode":"governance"}"#
+        }
+        ("classification", "null-days") => {
+            r#"{"classification":"gxp","retentionDays":null,"wormMode":"governance"}"#
+        }
+        ("classification", "trailing") => {
+            r#"{"classification":"gxp","retentionDays":30,"wormMode":"governance"} {}"#
+        }
         ("classification", "pg-range") => {
             r#"{"classification":"gxp","retentionDays":2147483648,"wormMode":"governance"}"#
         }

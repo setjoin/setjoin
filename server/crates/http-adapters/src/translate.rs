@@ -2,11 +2,11 @@
 //! Called by `ChatBRoute` after its feature, entitlement and authentication
 //! chain, which is the chain Go's chat mount applies before the handler.
 //! Mirrors `mailserver/internal/chat/translate.go`.
-use setjoin_http_wire::json_string;
 use crate::assist::{feature_on, typed_problem};
 use crate::{Body, RequestContext};
 use hyper::{Request, Response};
 use setjoin_authz::Authorized;
+use setjoin_http_wire::json_string;
 use setjoin_pg::AppPool;
 use setjoin_static::assist as logic;
 
@@ -125,8 +125,8 @@ pub(crate) async fn serve(
                 setjoin_pg::CommandOutcome::RolledBack(_) => {
                     return crate::chat::problem(500, "request failed", path, c, id)
                 }
-                setjoin_pg::CommandOutcome::Unknown { operation } => {
-                    return crate::chat::unknown(operation, path, c, id)
+                setjoin_pg::CommandOutcome::Unknown { .. } => {
+                    return crate::chat::unknown(path, c, id)
                 }
             }
         }

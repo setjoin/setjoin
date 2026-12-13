@@ -51,7 +51,6 @@ impl Fixture<'_> {
                             .replace("{sha256}", &"a".repeat(64))
                     );
                     let before = self.snapshot(owner).await?;
-                    let receipts = chat_contract::Receipts::open(owner, "F12").await?;
                     let window = Window::open(db, owner, channels).await?;
                     let request = Request::builder()
                         .method(method)
@@ -85,7 +84,6 @@ impl Fixture<'_> {
                             .map_err(|error| format!("{method} {path}: {error}"))?;
                     }
                     check::same("member dispatch", &before, &self.snapshot(owner).await?)?;
-                    receipts.check(owner, &window, &[], None).await?;
                     window.audit(owner, &[]).await?;
                     window.quiet(owner).await?;
                 }

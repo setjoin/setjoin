@@ -48,7 +48,6 @@ impl Call<'_> {
         kind: &str,
         target: i64,
     ) -> Expected {
-        let result = result.command("chat.oversight");
         if self.label == "audit-failure" {
             return result;
         }

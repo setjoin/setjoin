@@ -1,6 +1,6 @@
 //! Local, organization-wide eDiscovery HTTP requests, audit and durable state.
 use crate::{
-    chat_contract::{self, Expected, Receipts, Reply, Window, SERIAL},
+    chat_contract::{self, Expected, Reply, Window, SERIAL},
     common::{self, BoxError},
 };
 use hyper::{Request, Response};
@@ -521,7 +521,6 @@ async fn run(action: &str, label: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("discovery").ok_or("database required")?;
     let owner = db.connect().await?;
-    let receipts = Receipts::open(&owner, "F04").await?;
     let a = fixture::account(&owner, "compl1-admin").await?;
     let role: i64 = owner
         .query_one(
@@ -583,11 +582,17 @@ async fn run(action: &str, label: &str) -> Result<(), BoxError> {
         if label.starts_with("commit-") {
             let normal = host(db.app_dsn(), db.worker_dsn(), db.worker_dsn(), store)?;
             chat_contract::on_host(normal, |address| async move {
-                let next = Fixture {
+                let read = Fixture {
                     address,
+                    action: "list",
+                    input: request::request(fixture.account, "list", "success")?,
+                    ..fixture
+                };
+                read.call("readback", None).await?;
+                let next = Fixture {
                     action: "update",
                     input: request::request(fixture.account, "update", "success")?,
-                    ..fixture
+                    ..read
                 };
                 next.call("success", None).await?;
                 Ok(())
@@ -641,7 +646,6 @@ async fn run(action: &str, label: &str) -> Result<(), BoxError> {
             a.user
         ))
         .await?;
-    receipts.cleanup(&owner).await?;
     owner
         .execute(
             "UPDATE messages SET held=false WHERE mailbox_id=$1",
@@ -706,7 +710,6 @@ impl Fixture<'_> {
             )
             .body(common::full(input.body.clone()))?;
         let mut before = snapshot(self.owner, self.account).await?;
-        let receipts = Receipts::open(self.owner, "F04").await?;
         let channels = [
             "admin:alert".into(),
             format!("tag:{}", self.account.mailbox),
@@ -740,40 +743,13 @@ impl Fixture<'_> {
             "commit-after" => call.expected()?.unknown(),
             _ => call.expected()?,
         };
-        let operation = label
-            .starts_with("commit-")
-            .then(|| reply.operation())
-            .transpose()?;
-        if let Some(handle) = operation {
-            let command = match self.action {
-                "create" => "case.create",
-                "close" => "case.close",
-                "hold" => "message.hold",
-                "export" => "export.authorize",
-                _ => return Err("unknown eDiscovery receipt".into()),
-            };
-            receipts
-                .resolve(
-                    self.db,
-                    token(self.account.user),
-                    command,
-                    handle,
-                    label == "commit-after",
-                )
-                .await?;
-        }
-        let extra = operation.map(|id| ("x-operation-id", id));
-
         if self.action == "export" && expected.status == 200 {
             call.mbox(&reply, head)?;
         } else {
-            expected.check(REQUEST_ID, &reply, head, extra.as_slice())?;
+            expected.check(REQUEST_ID, &reply, head, &[])?;
         }
         export::objects(&self.calls, self.action, label, expected.status, head)?;
         check::same(label, &before, &after)?;
-        receipts
-            .check(self.owner, &window, &expected.commands, operation)
-            .await?;
         window.audit(self.owner, &expected.audits).await?;
         window.quiet(self.owner).await?;
         Ok(reply.bytes.len())
@@ -793,7 +769,6 @@ async fn all_twelve_routes_stay_local_with_remote_auth() -> Result<(), BoxError>
     let a = fixture::account(&owner, "discovery-routes").await?;
     let outcome = async {
         let before = snapshot(&owner, &a).await?;
-        let receipts = Receipts::open(&owner, "F04").await?;
         let window = Window::open(
             &db,
             &owner,
@@ -817,7 +792,6 @@ async fn all_twelve_routes_stay_local_with_remote_auth() -> Result<(), BoxError>
             &before,
             &snapshot(&owner, &a).await?,
         )?;
-        receipts.check(&owner, &window, &[], None).await?;
         window.audit(&owner, &[]).await?;
         window.quiet(&owner).await?;
         Ok::<_, BoxError>(())

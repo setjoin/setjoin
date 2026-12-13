@@ -43,8 +43,8 @@ Read both users' complete rows before the request. Derive each change from
 the fixture and compare all columns. Include memberships, messages, mentions,
 attachments, changes, counters, push intents, polls and votes, scheduled
 actions, Drive spaces, ACL generations, members, audits, federation and
-preview state as applicable. Verify channel audit chains, operation
-receipts, admin actions and ordered notification payloads after every
+preview state as applicable. Verify channel audit chains, an unchanged set of
+operation receipts, admin actions and ordered notification payloads after every
 step, including repeats and refused requests. Typing remains local when
 federation is enabled (#347).
 
@@ -53,6 +53,7 @@ foreign and invalid-type denials, malformed path escapes, raw query escapes
 and repeats (#418). After 30 ordinary sends, the first sender must skip
 enrichment while a second member can still enrich. The test waits for
 detached cache and apply effects before comparing them. Both COMMIT cuts
-send a cached URL and require 503 plus caller-scoped resolution without
-enrichment. A fresh typing request exercises the next connection.
+send a cached URL and require 503 without an operation ID or enrichment.
+On a fresh connection, verify the sender's conversation list and send a
+typing request.
 See [worker cases](../chat-b/WORKERS.md) for the independent fetch tests.

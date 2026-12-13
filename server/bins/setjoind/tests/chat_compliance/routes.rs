@@ -27,7 +27,6 @@ impl Fixture<'_> {
             return Err("invalid authentication endpoint accepted".into());
         }
         let before = self.state().await?;
-        let receipts = Receipts::open(self.owner, "F04").await?;
         let window = Window::open(self.db, self.owner, &self.channels()).await?;
         for family_only in [false, true] {
             let host = build()?.with_rust_auth_upstream(format!("http://{remote}").parse()?)?;
@@ -48,7 +47,6 @@ impl Fixture<'_> {
             return Err("local challenge reached remote authentication".into());
         }
         self.objects("challenge")?;
-        receipts.check(self.owner, &window, &[], None).await?;
         window.audit(self.owner, &[]).await?;
         window.quiet(self.owner).await
     }
