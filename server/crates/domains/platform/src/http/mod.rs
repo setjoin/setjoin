@@ -7,7 +7,6 @@ pub mod jobs;
 pub mod office_response;
 pub mod terms;
 pub mod updates;
-pub mod upgrades;
 pub mod webhooks;
 
 use crate::{config, features, health, system as db, welcome};
@@ -875,7 +874,13 @@ pub async fn handle_authorized(
     };
     match what {
         Action::Reload => unreachable!("reload handled before command dispatch"),
-        Action::Version => reply(db::version(), 200),
+        Action::Version => {
+            let paths = r
+                .extensions_mut()
+                .remove::<db::ReleaseStatusPaths>()
+                .unwrap_or_default();
+            reply(db::version(&paths).await, 200)
+        }
         Action::Status | Action::Health => reply(db::status(&process()), 200),
         Action::SchemaVersion => match db::schema_version(factory, admin_proof).await {
             Ok(body) => reply(body, 200),

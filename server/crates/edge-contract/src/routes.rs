@@ -248,20 +248,64 @@ mod tests {
     fn mail_reingestion_is_absent_from_both_listeners() {
         for route in edge_routes() {
             let path = route.path.strip_prefix("/api").unwrap_or(route.path);
-            for root in ["/admin/system/recovery", "/recovery", "/jmap/recovery-raw"] {
+            for root in [
+                "/admin/system/recovery",
+                "/admin/system/upgrades",
+                "/operator/backup",
+                "/recovery",
+                "/jmap/recovery-raw",
+            ] {
                 assert!(
                     path != root && !path.starts_with(&format!("{root}/")),
                     "retired route {route:?}"
                 );
             }
         }
-        for (method, path) in [
-            ("GET", "/admin/system/upgrades/recovery-context"),
-            ("POST", "/admin/system/upgrades/recovery-sets"),
-            ("POST", "/admin/system/upgrades/restore-proofs"),
+    }
+
+    #[test]
+    fn no_public_upgrade_console_or_operator_backup() {
+        for path in [
+            "/admin/system/upgrades",
+            "/admin/system/upgrades/preview",
+            "/admin/system/upgrades/challenges",
+            "/admin/system/upgrades/challenges/complete",
+            "/admin/system/upgrades/intents",
+            "/admin/system/upgrades/intents/42",
+            "/admin/system/upgrades/intents/42/cancel",
+            "/admin/system/upgrades/intents/42/diagnostics",
+            "/admin/system/upgrades/recovery-context",
+            "/admin/system/upgrades/recovery-sets",
+            "/admin/system/upgrades/restore-proofs",
+            "/operator/backup/context",
+            "/operator/backup/recovery-sets",
+            "/operator/backup/recovery-sets/aaaaaaaa-0000-4000-8000-000000000001",
+            "/operator/backup/restore-proofs",
         ] {
-            let route = match_route(method, &format!("/api{path}")).expect("backup evidence");
-            assert_eq!(route.path, path);
+            for method in ["GET", "HEAD", "POST"] {
+                assert!(
+                    match_route(method, &format!("/api{path}"))
+                        .is_none_or(|route| route.scope == Scope::Root),
+                    "{method} /api{path}"
+                );
+                assert!(
+                    match_route(method, path).is_none_or(|route| route.scope == Scope::Root),
+                    "{method} {path}"
+                );
+                assert!(match_mux(method, path, None).is_none());
+            }
+            assert!(allow_header(path, None).is_none());
+        }
+        for path in [
+            "/api/admin/system/version",
+            "/api/admin/system/upgrade/status",
+            "/api/updates/appcast",
+            "/api/updates/linux-amd64/bundle.bin",
+        ] {
+            assert!(
+                match_route("GET", path).is_some_and(|route| !route.scope.fallback()),
+                "{path}"
+            );
         }
     }
 

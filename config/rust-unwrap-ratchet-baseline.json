@@ -91,11 +91,6 @@
       "expect": 0,
       "panic": 0
     },
-    "server/bins/release/src/main.rs": {
-      "unwrap": 3,
-      "expect": 0,
-      "panic": 0
-    },
     "server/bins/setjoind/src/router.rs": {
       "unwrap": 0,
       "expect": 6,
@@ -109,46 +104,6 @@
     "server/bins/setjoind/src/smtp_runtime.rs": {
       "unwrap": 0,
       "expect": 1,
-      "panic": 0
-    },
-    "server/bins/updater/src/adopt.rs": {
-      "unwrap": 1,
-      "expect": 0,
-      "panic": 0
-    },
-    "server/bins/updater/src/files.rs": {
-      "unwrap": 2,
-      "expect": 0,
-      "panic": 0
-    },
-    "server/bins/updater/src/host.rs": {
-      "unwrap": 1,
-      "expect": 0,
-      "panic": 0
-    },
-    "server/bins/updater/src/install.rs": {
-      "unwrap": 2,
-      "expect": 0,
-      "panic": 0
-    },
-    "server/bins/updater/src/journal.rs": {
-      "unwrap": 1,
-      "expect": 0,
-      "panic": 0
-    },
-    "server/bins/updater/src/migration.rs": {
-      "unwrap": 3,
-      "expect": 0,
-      "panic": 0
-    },
-    "server/bins/updater/src/recovery.rs": {
-      "unwrap": 5,
-      "expect": 0,
-      "panic": 0
-    },
-    "server/bins/updater/src/run.rs": {
-      "unwrap": 7,
-      "expect": 0,
       "panic": 0
     },
     "server/crates/admin-adapters/src/admin_access_reviews.rs": {
@@ -753,11 +708,6 @@
     },
     "server/crates/push/src/webpush.rs": {
       "unwrap": 2,
-      "expect": 0,
-      "panic": 0
-    },
-    "server/crates/release-format/src/validation.rs": {
-      "unwrap": 6,
       "expect": 0,
       "panic": 0
     },

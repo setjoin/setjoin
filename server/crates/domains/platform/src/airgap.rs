@@ -1,7 +1,8 @@
 //! Offline update store. Only authenticated metadata can advertise bytes.
 use jiff::{tz::Offset, Timestamp};
 use serde::{Deserialize, Serialize};
-use setjoin_release_format::{marshal_go, Purpose, TrustStore};
+mod offline;
+use offline::{marshal_go, TrustStore};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -88,7 +89,7 @@ fn floor_path(dir: &Path) -> PathBuf {
 }
 fn read_floor(dir: &Path) -> Result<BTreeMap<String, u64>, String> {
     match std::fs::read(floor_path(dir)) {
-        Ok(raw) => serde_json::from_slice(&raw).map_err(|e| e.to_string()),
+        Ok(raw) => setjoin_contracts::json::parse_json(&raw).map_err(|e| e.to_string()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
         Err(error) => Err(error.to_string()),
     }
@@ -107,8 +108,8 @@ fn write_floor(dir: &Path, floor: &BTreeMap<String, u64>) -> std::io::Result<()>
 }
 impl Target {
     fn parse(raw: &str) -> Result<(Self, (Timestamp, Offset)), String> {
-        let target: Self =
-            serde_json::from_str(raw).map_err(|_| "invalid offline target metadata")?;
+        let target: Self = setjoin_contracts::json::parse_json(raw.as_bytes())
+            .map_err(|_| "invalid offline target metadata")?;
         if target.schema_version != 1
             || target.metadata_version == 0
             || target.slug.is_empty()
@@ -152,7 +153,7 @@ impl Store {
         use std::os::unix::fs::DirBuilderExt;
         let trust = match std::fs::read(root) {
             Ok(raw) => Some(
-                TrustStore::parse_roots(&raw, Purpose::OfflineUpdate, false)
+                TrustStore::parse_roots(&raw)
                     .map_err(|e| format!("updates: parse offline trust roots: {e}"))?,
             ),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -224,12 +225,7 @@ impl Store {
             .ok_or("air-gap bundle lacks authenticated target metadata")?;
         let (target, expiry) = Target::parse(&bundle.target_metadata)?;
         trust
-            .verify_detached(
-                Purpose::OfflineUpdate,
-                &target.key_id,
-                &target.canonical()?,
-                &target.signature,
-            )
+            .verify_detached(&target.key_id, &target.canonical()?, &target.signature)
             .map_err(|e| e.to_string())?;
         if target.slug != bundle.slug
             || target.filename != bundle.filename
@@ -373,7 +369,6 @@ impl Store {
         }
         trust
             .verify_detached(
-                Purpose::OfflineUpdate,
                 &target.key_id,
                 &target.canonical().map_err(internal)?,
                 &target.signature,

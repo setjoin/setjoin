@@ -1,8 +1,10 @@
 //! Setup control requests share the unix listener's original validation order.
 //! The caller must supply storage and the worker-backed restore operations.
+mod operator;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{header, Method, Request, Response, StatusCode};
+pub use operator::operator_backup;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use setjoin_backup::{restore, store::Store};
@@ -68,6 +70,14 @@ fn problem(status: u16, detail: &str) -> Resp {
             setjoin_http_wire::problem::Problem::new(status, detail).body(),
         )),
     )
+}
+
+pub fn operator_unavailable(peer_allowed: bool) -> Resp {
+    if peer_allowed {
+        problem(503, "operator authentication unavailable")
+    } else {
+        problem(403, "operator peer required")
+    }
 }
 
 fn json_response(status: u16, value: &Value) -> Resp {

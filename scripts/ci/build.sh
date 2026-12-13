@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 source "$(dirname "$0")/../_base.sh"
 
-echo "==> Building Rust server binaries (setjoind, mailctl, asrbotd, setjoin-updater)"
-(cd "$ROOT/server" && cargo build --release --locked -p setjoind -p setjoin-mailctl -p setjoin-asrbot -p setjoin-updater)
+echo "==> Building Rust server binaries (setjoind, mailctl, asrbotd)"
+(cd "$ROOT/server" && cargo build --release --locked -p setjoind -p setjoin-mailctl -p setjoin-asrbot)
 rust_target="${CARGO_TARGET_DIR:-$ROOT/server/target}"
 install -m 0755 "$rust_target/release/setjoind" "$ROOT/server/setjoind"
 install -m 0755 "$rust_target/release/mailctl" "$ROOT/server/mailctl"
 install -m 0755 "$rust_target/release/asrbotd" "$ROOT/server/asrbotd"
-install -m 0755 "$rust_target/release/setjoin-updater" "$ROOT/server/setjoin-updater"
 
 # Production webmail bundle (2026-07-18 test-suite review): svelte-check and
 # vitest ran in the gate but the actual vite production build did not — a

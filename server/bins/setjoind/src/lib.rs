@@ -188,7 +188,7 @@ pub fn run_cli() -> ExitCode {
         std::env::var_os("SETJOIND_SUBSYSTEMS").map(|value| value.to_string_lossy().into_owned());
     let subsystems = match parse_cli(args, env_subsystems.as_deref()) {
         Ok(CliAction::Version) => {
-            println!("setjoind {}", env!("CARGO_PKG_VERSION"));
+            println!("setjoind {}", setjoin_schema::BUILD_VERSION);
             return ExitCode::SUCCESS;
         }
         Ok(CliAction::Run(subsystems)) => subsystems,

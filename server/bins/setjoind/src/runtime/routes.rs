@@ -210,6 +210,9 @@ async fn build_with_keys<K: KeySource + 'static>(
     let worker_exec = shared_worker_pool.clone();
     let tx_factory = tx_factory.ok_or("gateway routes require a shared transaction factory")?;
     let issuer = env("JWT_ISSUER").unwrap_or_else(|| "mailserver".into());
+    if super::workers::listed("RUST_WORKERS_ON", crate::setup_control::NAME) {
+        crate::setup_control::share_admin_auth(tx_factory.clone(), keys.clone(), issuer.clone())?;
+    }
     eprintln!("setjoin-gateway: native JMAP mark-read route installed");
     let family = crate::f16::F16Config::from_env(
         exec.clone(),

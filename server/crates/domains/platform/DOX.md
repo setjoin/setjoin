@@ -28,13 +28,13 @@ interfaces. `suite_serial_platform` and `suite_serial_drain` in
 | Slice | Routes | State |
 | --- | --- | --- |
 | `system-features` (#299, this crate) | 27: `/admin/system/{version,schema-version,status,health,backup*,config*,welcome-email*,jit-defaults}`, `/admin/health`, `/admin/features*`, `/admin/dengbao/sod-mode`, `/admin/auth/methods*` | groups below |
-| `updates-deploy` (#300; security fixes: [updates-security.DOX.md](updates-security.DOX.md)) | 28: `/admin/system/upgrade*`, `/admin/system/upgrades*`, auto-update, maintenance window, `/admin/updates/*`, `/updates/*`, `/admin/deploy/*` | ON: all 28 registrations (#300, #455) |
+| `updates-deploy` (#300; security fixes: [updates-security.DOX.md](updates-security.DOX.md)) | 9 client update and deployment operations, 1 history read and 7 compatibility responses | 17 registrations |
 | `jobs-storage` (#301) | 14: `/admin/jobs/*`, `/admin/storage/*` | 14 active. Queue reads propagate failed rows. See the native checks and storage execution contract in [storage.DOX.md](storage.DOX.md) |
 | `webhooks` (#302) | 6: `/admin/webhooks*` | ON (`src/webhooks.rs`, `webhook_secret.rs`) |
 | `terms-remaining` (#303, `src/http/terms/mod.rs`) | 29: terms, domains, branding, federation peers, DNS, alerts, apps, monitor, reports, `/setup/status`, `/terms/*` | 29 ON (27 platform + 2 `rust-auth` #363) |
 | `configuration` (#414, `src/http/mod.rs`) | 1: `POST /admin/reload` | ON; [gateway configuration contract](../../../bins/setjoind/DOX.md#gateway-configuration-414) |
 | `secevents` (#304) | none: worker-only slice | n/a |
-| `acme-control` (#305) | Local Unix socket for `POST /setup/preflight` and `POST /setup/restore`. ACME retired in #560. | Two local routes |
+| `acme-control` (#305) | Local Unix socket for setup, restore and operator backup evidence. ACME retired in #560. | Six local routes |
 
 Queue filters accept one status, one limit from 1 through 200 and one
 offset from 0 through 1,000,000. Ambiguous filters return 400. A failed
@@ -42,8 +42,9 @@ read or retry transaction returns a database error. A no-op retry rolls
 back with no new receipt. See [storage execution](storage.DOX.md) for
 inventory, migration and recovery evidence.
 
-F08 admin routes mount at `/api` (pinned in Go: `/setup`, `/updates`, `/terms`, `/.well-known`
-stay at the root); `inventory.rs` mounts family 8's `/admin/` entries accordingly.
+The platform admin intercepts mount at `/api/admin/`. The client feed and
+file intercepts use `/api/updates/`. Keep pinned compatibility paths in
+sync with `scripts/api-pinned-prefixes.txt`.
 
 ## Slice `system-features` groups
 
@@ -60,7 +61,21 @@ stay at the root); `inventory.rs` mounts family 8's `/admin/` entries accordingl
   `backup.write`. The adapter persists `console.denied` before returning 403.
 - Status and health expose process metrics. The HTTP tests check the process ID,
   counters and start time against live measurements. Schema version reports
-  applied and compiled migrations and surfaces database errors.
+  applied and compiled migrations and surfaces database errors. Only an
+  exact ordered ledger matching the compiled head is up to date.
+- GET and HEAD `/api/admin/system/version` require `SYSTEM_CONSOLE`.
+  `version` always comes from `setjoin_schema::BUILD_VERSION`. Each request
+  reads the host-published `/var/lib/setjoin/release-status.json` (16 KiB
+  limit, override `SETJOIN_RELEASE_STATUS_FILE`). The service only reads
+  the projection. It never activates a package or fetches a feed.
+  Show `stagedVersion` only for a matching running build with a newer
+  version, lowercase SHA-256 and unexpired staging metadata. Compare the
+  advisory channel to `/etc/setjoin/update-channel` (override
+  `SETJOIN_UPDATE_CHANNEL_FILE`, default `community` when absent).
+  A fresh match is `current` and a newer version is `update_available`.
+  Expired advisory metadata remains visible as `stale`. Missing, malformed,
+  mismatched, older or future metadata gives `unknown` with null fields.
+  The unpublished `0.0.0` build cannot be current.
 - Backup enqueue accepts an empty body or an empty JSON object. A single
   receipted statement queues the job and notifies its worker. List returns
   nullable counts and timestamps. Download and delete remain 501 responses.
@@ -211,14 +226,16 @@ scope, input handling, remote command fencing and rollback floors.
 ## Slice `updates-deploy` (#300)
 
 `src/http/updates.rs` handles a separate intercept with disjoint actions
-from `system-features`. `src/http/upgrades.rs` owns the upgrade console.
+from `system-features`. The public transactional upgrade console was
+removed in #778. Host packages and `setjoinctl upgrade` own activation.
+The deploy wizard has no package activation privileges.
 The `setjoind` target `suite_serial_platform` uses the live gateway and PostgreSQL
 fixtures in `tests/platform_oracle/updates.rs`. Check the `platform_updates`
 cases for admin responses, database state, receipts, audit, notifications
 and successful reads on the same gateway after a failed request.
 History, summary and device reads require a System console permission.
 Auto-update and maintenance-window writes require `system.config`.
-Client push and upgrade actions require `system.upgrade`. Deploy and airgap
+Client push and retired check/apply/rollback calls require `system.upgrade`. Deploy and airgap
 upload also require organization-wide reach under [the route gates](updates-security.DOX.md).
 The separate [storage operations](storage.DOX.md) require an organization-wide
 `system.config` grant for scan, reconcile, migrate and cancel (#539).
@@ -227,11 +244,10 @@ The separate [storage operations](storage.DOX.md) require an organization-wide
 | --- | --- | --- |
 | `retired` (`platform_retired`) | auto-update and maintenance-window GET/PUT, upgrade check/apply/rollback: Go's typed 410 (7) | ON |
 | `updates` (`src/updates.rs`, `platform_updates`) | upgrade history, `/admin/updates/{summary,devices,push}` (4) | ON |
-| `upgrades` (`src/upgrades.rs`, `platform_upgrades`) | console, recovery-context, intent read/diagnostics/cancel/request, preview, challenge issue and complete, recovery-set, restore-proof (11) | ON |
 | deploy wizard (3), appcast, airgap upload, `/updates/{slug}/{filename}` (#455) | 6 | ON |
 
 - `retired`: the 410 problem carries Go's type, title, `instance` (the path without `/api`),
-  remediation and `Content-Language` from `Accept-Language`.
+  host package instructions and `Content-Language` from `Accept-Language`.
 - `GET /api/admin/system/upgrade/status` returns the 50 newest attempts
   across the organization. An empty history is `[]`. A NULL `downtime_ms`
   renders as zero and a NULL `completed_at` stays null.
@@ -252,18 +268,6 @@ The separate [storage operations](storage.DOX.md) require an organization-wide
   One atomic worker statement enqueues a durable `updates.push_notify` job
   via `work_enqueue` and emits `pg_notify('update_available', <count>)`.
   The response is 204 on commit, 500 on rollback and 503 on unknown outcome.
-- `upgrades`: every route calls one `upgrade_*` reducer with the verified actor (never a
-  request field) and writes its JSONB verbatim, no trailing newline; SQL NULL is an empty 200
-  body. Writes are one receipted statement. Updater codes BZ242-BZ251 classify like
-  `reducererr.WriteClassified`; any other fault is the fixed 500. `requireReason` reads
-  `audit_policy.reason_required_areas` for `system` and writes the durable
-  `sensitive_action.reason_missing` row before its 400. Read one object
-  up to 64 KiB with exact fields, RFC 3339 times and strict UUIDs.
-  `platform_upgrades` checks preview and rejection paths. Challenges
-  and intents bind to the digest of a live preview. `challenges/complete`
-  verifies fresh AAL2 over the token (`acr` aal2, `jti`, `iat` within 5 min, `mfa`
-  marker, two known factors, at most 16 distinct `amr`) and the SHA-256 session and factor
-  bindings, so it needs no new token plumbing.
 
 ## Slice `jobs-storage` (#301)
 
@@ -295,7 +299,7 @@ queue reads and the storage reads, `requireQueueWrite` for the journal retry,
 never mounts these handlers publicly. The listener in
 `crates/http-adapters/src/setup_control.rs` uses a 0600 socket, tightens a
 loose directory to 0750 and refuses relative paths, non-socket files and
-active sockets. An unset setup token returns 503. The handler checks
+active sockets. For the two setup operations an unset token returns 503. The handler checks
 `X-Setup-Token` before reading the body. Both operations refuse a populated
 system and require primary storage.
 
@@ -314,6 +318,27 @@ the 200 response and mark the job failed. See
 [the Unix socket tests](../../../bins/setjoind/tests/setup_control_recorded.rs)
 for response, job, quarantine, notification and object checks against
 disposable PostgreSQL and local storage.
+
+### Operator backup evidence (#778)
+
+The same Unix listener exclusively serves `GET /operator/backup/context`,
+`GET /operator/backup/recovery-sets/{id}`, `POST /operator/backup/recovery-sets`
+and `POST /operator/backup/restore-proofs`. The setup token, empty-system
+gate and primary store apply only to setup. The operator dispatcher requires
+kernel peer UID 0 or the service effective UID and one verified admin bearer.
+The HTTP host shares its verifier and transaction factory at startup. A
+workers-only process needs `AUTHSERVER_JWKS_URL` and `DB_DSN` in addition to
+the worker credential. Missing authentication configuration fails closed.
+
+Require live, unconfined global `system.upgrade` authority. Each reducer
+rechecks that authority. The authenticated principal binds the actor.
+Return the compiled `sourceReleaseId` in context. A missing UUID returns
+404. Accept canonical nonzero UUIDs and one strict JSON object up to 64 KiB
+per write. Require the exact same 8 to 1024 safe characters in `reason` and
+`X-Audit-Reason`. PostgreSQL owns freshness, exact replay, audit and
+notification. Verify the committed tuple through a separate read. The
+operator CLI owns full backup verification. A recovery point alone cannot
+attest to an isolated restore.
 
 The built-in ACME listener, `setjoin-acme.socket`, `crates/acme` and the
 `acme-renewal` worker were retired in Release N+1 (#560). `src/acme.rs`
@@ -363,20 +388,20 @@ The local S3 fixture records the bytes sent by the branding handler.
 for a scoped grant, otherwise 0). Count only devices within reach through
 `admin_can_reach_perm` and `SYSTEM_CONSOLE`. Use `suite_misc` group
 `secfix6::update_devices_are_confined_to_the_callers_reach`.
-Upgrade intents are system objects and stay readable by any
-`system.upgrade` holder.
 
 ## Airgap updates (#455)
 
 `airgap::Store` owns the local `/var/lib/setjoin/updates` index. Startup reads the trimmed
 `OFFLINE_UPDATE_TRUST_ROOTS` path (default `/etc/setjoin/offline-update-roots.json`), using
-foundation `release-format` for purpose-separated Ed25519 verification. Missing roots
+`src/airgap/offline.rs` for detached Ed25519 verification of Go-compatible
+canonical target bytes. Only production `offline-update` roots are accepted.
+Server package roots have no role here. Missing roots
 leave an empty readable store; malformed roots disable the store. Sidecars enter the
 servable map only after signed metadata matches every persisted target field. Authenticated
 expired sidecars still raise the per-slug rollback floor. Consumption checks expiry again.
 The public appcast rejects HEAD with 405. The file adapter resolves only
 the admitted slug and filename, rechecks expiry and supports conditional
-requests, HEAD and single and multipart ranges. Stream at most 64 KiB per
+requests and single and multipart ranges. HEAD returns 405. Stream at most 64 KiB per
 frame. Dropping the body closes the file.
 
 Upload requires an organization-wide `system.upgrade` grant. Read at most
@@ -442,10 +467,10 @@ gateway after each fault. Run `platform_updates::push_fault_` in
 `suite_serial_platform` on isolated databases.
 
 Airgap fixtures accept `GOFREE_AIRGAP_FIXTURE_ROOT` as the temporary
-parent. Each case owns its directory and cleanup. Recovery-set and
-restore-proof UUIDs come from explicit fixture inputs. Verify their exact
-relationships in rows, audit and notifications. The [upgrade checks](../../../bins/setjoind/tests/platform_oracle/updates/upgrades.rs)
-compare response `schemaVersion` to the live `schema_migrations` maximum.
-Keep the request and recovery-set schema fields exact.
+parent. Each case owns its directory and cleanup.
+The [Unix socket tests](../../../bins/setjoind/tests/setup_control_recorded.rs)
+exercise role changes, denied peers, replay, read-back, proof linkage and
+the verified actor. The [retirement tests](../../../bins/setjoind/tests/platform_retired.rs)
+check public rejection through the host.
 
 Storage execution additions (#459): [storage contract](storage.DOX.md).

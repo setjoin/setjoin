@@ -20,6 +20,10 @@ owner-approved fixes of 2026-11-05 with `setjoind` target
   the failure and retry persistence before admitting another run.
   After resolving the remote state, the table owner can clear the fence.
   App and worker roles cannot delete it. The next start sees the change.
+- Authenticate client targets against `/etc/setjoin/offline-update-roots.json`
+  only. Check schema 1, purpose `offline-update`, key IDs, Ed25519 keys and
+  signatures. Reject test roots and other purposes. Verify signed size,
+  digest and expiry before publication in `/var/lib/setjoin/updates`.
 - Persist the per-slug rollback floor atomically in `<store dir>.floor`
   before exposing an upload. On startup use the maximum of the durable
   floor and surviving sidecars. Pruning never lowers it. Disable the

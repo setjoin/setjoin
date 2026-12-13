@@ -6,7 +6,7 @@ use hyper::{body::Incoming, Request, Response};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use setjoin_conformance::{check, fixture, harness::Db};
-use setjoin_http_adapters::setup_control::{bind, serve, Control};
+use setjoin_http_adapters::setup_control::{bind, serve, share_admin_auth, Control};
 use setjoin_pg::WorkerPool;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Mutex};
@@ -70,6 +70,18 @@ impl Socket {
         token: Option<&str>,
         body: &[u8],
     ) -> Result<Response<Incoming>, BoxError> {
+        self.request(method, path, token, None, None, body).await
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        bearer: Option<&str>,
+        reason: Option<&str>,
+        body: &[u8],
+    ) -> Result<Response<Incoming>, BoxError> {
         let stream = tokio::net::UnixStream::connect(&self.path).await?;
         let (mut sender, conn) =
             hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
@@ -84,6 +96,12 @@ impl Socket {
             .header("content-type", "application/json");
         if let Some(value) = token {
             request = request.header("x-setup-token", value);
+        }
+        if let Some(value) = bearer {
+            request = request.header("authorization", format!("Bearer {value}"));
+        }
+        if let Some(value) = reason {
+            request = request.header("x-audit-reason", value);
         }
         Ok(sender
             .send_request(request.body(common::full(body.to_vec()))?)
@@ -1201,4 +1219,287 @@ async fn an_unconfigured_token_fails_closed() -> Result<(), BoxError> {
         }
     }
     socket.close().await
+}
+
+const CONTEXT: &str = "/operator/backup/context";
+const SETS: &str = "/operator/backup/recovery-sets";
+const PROOFS: &str = "/operator/backup/restore-proofs";
+const REASON: &str = "verify the recovery point";
+
+impl Socket {
+    async fn operator(
+        &self,
+        path: &str,
+        token: &str,
+        post: Option<&Value>,
+        reason: Option<&str>,
+        expected: u16,
+    ) -> Result<Value, BoxError> {
+        let method = if post.is_some() { "POST" } else { "GET" };
+        let raw = post.map(Value::to_string).unwrap_or_default();
+        let response = self
+            .request(method, path, None, Some(token), reason, raw.as_bytes())
+            .await?;
+        if response.status() != expected {
+            return Err(format!(
+                "{method} {path}: expected {expected}, got {}",
+                response.status()
+            )
+            .into());
+        }
+        check::header(
+            response.headers(),
+            "content-type",
+            Some(if expected == 200 {
+                "application/json"
+            } else {
+                "application/problem+json"
+            }),
+        )?;
+        let body = common::body_bytes_unchecked(response).await;
+        Ok(setjoin_http_wire::input::parse_json(&body)?)
+    }
+}
+
+#[tokio::test]
+async fn operator_backup_uses_live_actor_and_private_socket() -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    let db =
+        Db::for_case("operator-backup").ok_or("operator test requires disposable PostgreSQL")?;
+    let owner = db.connect().await?;
+    let account = fixture::account(&owner, "operator-backup").await?;
+    let user = account.user;
+    let role = format!("backup-operator-{user}");
+    let worker =
+        WorkerPool::from_dsn(db.worker_dsn(), 3)?.with_audit_keys("22".repeat(32), String::new());
+    let app = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 3)?
+        .with_audit_keys("22".repeat(32), String::new());
+    let factory =
+        setjoin_authz::principals::TxFactory::without_listener(app, Some(worker.admin_pool()));
+    let keys = Arc::new(common::recovery_keys());
+    share_admin_auth(factory.clone(), keys.clone(), "mailserver".into())?;
+    let socket = Socket::start(Control {
+        pool: worker,
+        primary: None,
+        token: TOKEN.into(),
+    })?;
+    let token = common::recovery_token_with(user, json!({"admin":true,"perms":["system.upgrade"]}));
+    let ids = owner
+        .query_one(
+            "SELECT gen_random_uuid()::text, gen_random_uuid()::text",
+            &[],
+        )
+        .await?;
+    let id = ids.get::<_, String>(0);
+    let proof_id = ids.get::<_, String>(1);
+    use futures_util::FutureExt;
+    let result = std::panic::AssertUnwindSafe(async {
+        let denied = socket.send("GET", CONTEXT, Some(TOKEN), b"").await?;
+        assert_eq!(denied.status(), 401);
+        socket.operator(CONTEXT, "invalid", None, None, 401).await?;
+        socket.operator(CONTEXT, &token, None, None, 403).await?;
+        owner
+            .execute(
+                "INSERT INTO admin_role_groups(name,permissions,domain_scope)
+             VALUES($1,ARRAY['system.upgrade'],$2)",
+                &[&role, &account.domain],
+            )
+            .await?;
+        owner
+            .execute(
+                "INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by,eligible)
+             SELECT $1,id,$1,false FROM admin_role_groups WHERE name=$2",
+                &[&user, &role],
+            )
+            .await?;
+        socket.operator(CONTEXT, &token, None, None, 403).await?;
+        owner
+            .execute(
+                "UPDATE admin_role_groups SET domain_scope=NULL WHERE name=$1",
+                &[&role],
+            )
+            .await?;
+        let refused = setjoin_platform::setup_control::operator_backup(
+            Request::get(CONTEXT)
+                .header("authorization", format!("Bearer {token}"))
+                .body(common::full(""))?,
+            false,
+            &factory,
+            &keys,
+            "mailserver",
+        )
+        .await;
+        assert_eq!(refused.status(), 403);
+        verify_evidence(&socket, &owner, &token, &id, &proof_id, user).await
+    })
+    .catch_unwind()
+    .await;
+    socket.close().await?;
+    owner
+        .execute(
+            "DELETE FROM backup_restore_proofs WHERE proof_id=$1::text::uuid",
+            &[&proof_id],
+        )
+        .await?;
+    owner
+        .execute(
+            "DELETE FROM backup_recovery_sets WHERE recovery_set_id=$1::text::uuid",
+            &[&id],
+        )
+        .await?;
+    owner
+        .execute(
+            "DELETE FROM notify_intents
+          WHERE channel IN ('backup_recovery_set_changed','backup_restore_proof_changed')
+            AND position($1::text in payload)>0",
+            &[&id],
+        )
+        .await?;
+    owner
+        .execute(
+            "DELETE FROM admin_role_assignments WHERE user_id=$1",
+            &[&user],
+        )
+        .await?;
+    owner
+        .execute("DELETE FROM admin_role_groups WHERE name=$1", &[&role])
+        .await?;
+    owner
+        .batch_execute(&format!(
+            "BEGIN; SET LOCAL session_replication_role=replica;
+        DELETE FROM admin_audit_log WHERE user_id={user}; COMMIT;"
+        ))
+        .await?;
+    common::remove_blob_account(&owner, &account).await?;
+    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+async fn verify_evidence(
+    socket: &Socket,
+    owner: &Client,
+    token: &str,
+    id: &str,
+    proof_id: &str,
+    user: i64,
+) -> Result<(), BoxError> {
+    let path = format!("{SETS}/{id}");
+    let context = socket.operator(CONTEXT, token, None, None, 200).await?;
+    assert_eq!(context["sourceReleaseId"], setjoin_schema::BUILD_VERSION);
+    let version: i32 = owner
+        .query_one("SELECT max(version)::int FROM schema_migrations", &[])
+        .await?
+        .get(0);
+    assert_eq!(context["schemaVersion"], version);
+    assert!(context["counts"]["users"]
+        .as_i64()
+        .is_some_and(|count| count > 0));
+    assert!(context["representativeIds"].is_array());
+    socket.operator(&path, token, None, None, 404).await?;
+    for bad in [
+        "00000000-0000-0000-0000-000000000000",
+        "not-an-id",
+        "AAAAAAAA-0000-4000-8000-000000000001",
+    ] {
+        socket
+            .operator(&format!("{SETS}/{bad}"), token, None, None, 400)
+            .await?;
+    }
+    let created = now(owner).await?;
+    let set = json!({"recoverySetId":id,"timelineId":context["timelineId"],"sourceReleaseId":setjoin_schema::BUILD_VERSION,
+            "schemaVersion":version,"manifestDigest":"a".repeat(64),
+            "checks":{"database":true,"databaseRestoreList":true,"blobs":true,"configuration":true,"protectedKey":true,"featureToggles":true,"hmac":true},
+            "createdAt":created.to_string(),"expiresAt":(created+jiff::SignedDuration::from_hours(2)).to_string(),"reason":REASON});
+    for reason in [None, Some("different reason")] {
+        socket
+            .operator(SETS, token, Some(&set), reason, 400)
+            .await?;
+    }
+    let mut forged = set.clone();
+    forged["actor"] = json!(user);
+    socket
+        .operator(SETS, token, Some(&forged), Some(REASON), 400)
+        .await?;
+    socket.operator(&path, token, None, None, 404).await?;
+    for replay in [false, true] {
+        let ack = socket
+            .operator(SETS, token, Some(&set), Some(REASON), 200)
+            .await?;
+        assert_eq!(ack["replayed"], replay);
+        assert_eq!(ack["recoverySetId"], id);
+    }
+    let mut changed = set.clone();
+    changed["manifestDigest"] = json!("b".repeat(64));
+    socket
+        .operator(SETS, token, Some(&changed), Some(REASON), 422)
+        .await?;
+    let read = socket.operator(&path, token, None, None, 200).await?;
+    assert_eq!(read["manifestDigest"], set["manifestDigest"]);
+    assert_eq!(read["fresh"], true);
+    assert_eq!(read["installationId"], context["installationId"]);
+    assert!(read["restoreProof"].is_null());
+    let proof = json!({"proofId":proof_id,"recoverySetId":id,"targetId":"isolated-test",
+            "checks":{"isolated":true,"schema":true,"login":true,"mail":true,"blob":true,"productionEndpointsAbsent":true},
+            "provedAt":now(owner).await?.to_string(),"reason":REASON});
+    socket
+        .operator(PROOFS, token, Some(&proof), None, 400)
+        .await?;
+    let mut spoof = proof.clone();
+    spoof["actorId"] = json!(user);
+    socket
+        .operator(PROOFS, token, Some(&spoof), Some(REASON), 400)
+        .await?;
+    for _ in 0..2 {
+        let ack = socket
+            .operator(PROOFS, token, Some(&proof), Some(REASON), 200)
+            .await?;
+        assert_eq!(ack["proofId"], proof_id);
+    }
+    let read = socket.operator(&path, token, None, None, 200).await?;
+    assert_eq!(read["restoreProof"]["proofId"], proof_id);
+    assert_eq!(read["restoreProof"]["staleWarning"], false);
+    let actors = owner
+        .query_one(
+            "SELECT s.recorded_by_user_id,p.recorded_by_user_id
+          FROM backup_recovery_sets s JOIN backup_restore_proofs p USING(recovery_set_id)
+         WHERE s.recovery_set_id=$1::text::uuid",
+            &[&id],
+        )
+        .await?;
+    assert_eq!(
+        (actors.get::<_, i64>(0), actors.get::<_, i64>(1)),
+        (user, user)
+    );
+    let audits: i64 = owner
+        .query_one(
+            "SELECT count(*) FROM admin_audit_log WHERE user_id=$1
+             AND action IN ('backup_recovery_set_verified','backup_restore_proof_recorded')",
+            &[&user],
+        )
+        .await?
+        .get(0);
+    assert_eq!(audits, 2);
+    let intents = owner
+        .query(
+            "SELECT channel FROM notify_intents
+              WHERE channel IN ('backup_recovery_set_changed','backup_restore_proof_changed')
+                AND position($1::text in payload)>0 ORDER BY channel",
+            &[&id],
+        )
+        .await?;
+    let channels: Vec<&str> = intents.iter().map(|r| r.get(0)).collect();
+    assert_eq!(
+        channels,
+        [
+            "backup_recovery_set_changed",
+            "backup_restore_proof_changed"
+        ]
+    );
+    owner
+        .execute(
+            "DELETE FROM admin_role_assignments WHERE user_id=$1",
+            &[&user],
+        )
+        .await?;
+    socket.operator(CONTEXT, token, None, None, 403).await?;
+    Ok(())
 }

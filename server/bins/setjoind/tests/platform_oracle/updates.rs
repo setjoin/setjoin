@@ -17,10 +17,9 @@ use tokio_postgres::Client;
 
 mod cases;
 mod clients;
-mod upgrades;
 mod wizard;
-use cases::{specs, token, Case};
-pub use upgrades::verify_schema;
+use super::admin_token;
+use cases::{specs, Case};
 
 struct Attempt<'a> {
     action: &'a str,
@@ -33,42 +32,10 @@ struct Attempt<'a> {
     window: &'a admin::Window<'a>,
     reply: &'a admin::Reply,
     after: &'a Value,
-    repeat: bool,
     fault: Option<&'a str>,
 }
 
 impl Attempt<'_> {
-    /// A listener check alone cannot establish that each notification was
-    /// durably enqueued once, or catch a duplicate coalesced at commit.
-    async fn intents(&self, expected: &mut Value, effects: &Effects) -> Result<(), BoxError> {
-        let Some(rows) = expected.get_mut("notify_intents") else {
-            return Ok(());
-        };
-        let prior = rows.as_array_mut().ok_or("prior notification intents")?;
-        let observed = self.after["notify_intents"]
-            .as_array()
-            .ok_or("notification intents")?;
-        for event in &effects.notify {
-            let seen = observed
-                .get(prior.len())
-                .ok_or("missing durable notification intent")?;
-            let id = seen["id"].as_i64().ok_or("intent ID")?;
-            if id <= prior.last().and_then(|row| row["id"].as_i64()).unwrap_or(0) {
-                return Err("notification intent ID did not advance".into());
-            }
-            let raw = seen["payload"].as_str().ok_or("missing intent payload")?;
-            let payload = if event["payload"].is_string() {
-                json!(raw)
-            } else {
-                setjoin_http_wire::input::parse_json::<Value>(raw.as_bytes())?
-            };
-            check::same("notification intent", &event["payload"], &payload)?;
-            prior.push(json!({"id":id,"channel":event["channel"],"payload":raw,
-                "created_at":self.window.timestamp(&seen["created_at"]).await?}));
-        }
-        Ok(())
-    }
-
     async fn verify(&self, expected: &mut Value, effects: &mut Effects) -> Result<(), BoxError> {
         if self.case.query.contains("%zz") || self.label == "invalid-encoding" {
             return self
@@ -89,7 +56,6 @@ impl Attempt<'_> {
         }
         match self.action.split_once('-').map(|(group, _)| group) {
             Some("deploy") => self.deployment(),
-            Some("upgrades") => self.upgrades(expected, effects).await,
             // The offline fixture checks the reply and every file together.
             Some("airgap") => Ok(()),
             Some("retired") => self.retired(),
@@ -106,11 +72,13 @@ async fn snapshot(
     b: &Account,
 ) -> Result<Value, BoxError> {
     let mut tables = json!({});
-    let mut queries = vec![(
-        "upgrade_history",
-        "SELECT to_jsonb(h)::text FROM upgrade_history h ORDER BY id".to_owned(),
-    )];
-    if action.starts_with("updates-") {
+    let mut queries = Vec::new();
+    if action == "updates-history" {
+        queries.push((
+            "upgrade_history",
+            "SELECT to_jsonb(h)::text FROM upgrade_history h ORDER BY id".to_owned(),
+        ));
+    } else if action.starts_with("updates-") {
         queries.push((
             "devices",
             format!(
@@ -127,10 +95,6 @@ async fn snapshot(
     }
     if action.starts_with("deploy-") {
         wizard::tables(&mut queries);
-    }
-    if action.starts_with("upgrades-") {
-        queries.push(("notify_intents",format!("SELECT to_jsonb(r)::text FROM notify_intents r WHERE channel IN ('tag:{}','tag:{}','sync','upgrade_recovery_set_changed','upgrade_intent_changed','upgrade_changed') ORDER BY id",a.mailbox,b.mailbox)));
-        upgrades::tables(&mut queries);
     }
     for (name, sql) in queries {
         tables[name] = json!(super::rows(owner, &sql)
@@ -155,17 +119,6 @@ fn append_id<'a>(before: &Value, after: &'a Value, table: &str) -> Result<&'a Va
         return Err(format!("expected an increasing {table} ID").into());
     }
     Ok(added)
-}
-
-async fn pg_time(db: &Client, value: &str, offset: &str) -> Result<Value, BoxError> {
-    let text: String = db
-        .query_one(
-            "SELECT to_jsonb($1::text::timestamptz + $2::text::interval)::text",
-            &[&value, &offset],
-        )
-        .await?
-        .get(0);
-    Ok(serde_json::from_str(&text)?)
 }
 
 fn event(channel: &str, payload: impl serde::Serialize) -> Value {
@@ -346,13 +299,6 @@ impl Route<'_> {
         if action.starts_with("updates-") {
             channels.extend(["update_available".into(), "work".into()]);
         }
-        if action.starts_with("upgrades-") {
-            channels.extend([
-                "upgrade_recovery_set_changed".into(),
-                "upgrade_changed".into(),
-                "upgrade_intent_changed".into(),
-            ]);
-        }
         let mut listeners = vec![];
         for name in channels {
             listeners.push((name.clone(), db.listen(&name).await?));
@@ -402,11 +348,9 @@ impl Route<'_> {
             window: &observed,
             reply: &reply,
             after: &after,
-            repeat: turn > 0,
             fault,
         };
         attempt.verify(&mut before, &mut effects).await?;
-        attempt.intents(&mut before, &effects).await?;
         if let Some(store) = self.airgap {
             store.verify(
                 airgap::Request {
@@ -468,35 +412,7 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
     } else {
         None
     };
-    let control = owner
-        .query_opt(
-            "SELECT installation_id::text,timeline_id::text FROM upgrade_control_state",
-            &[],
-        )
-        .await?
-        .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)));
-    // Resolve `{{timeline}}` and `{{now[+-]Nh}}` in a request body.
     let mut sent_body = case.body.clone();
-    if let Some((_, timeline)) = &control {
-        sent_body = sent_body.replace("{{timeline}}", timeline);
-    }
-    while let Some(start) = sent_body.find("{{now") {
-        let end = sent_body[start..].find("}}").ok_or("unterminated token")? + start;
-        let offset = sent_body[start + 5..end].trim_end_matches('h').to_owned();
-        let hours: i64 = if offset.is_empty() {
-            0
-        } else {
-            offset.parse()?
-        };
-        let moment: String = owner
-            .query_one(
-                "SELECT to_char((now() + make_interval(hours => $1::int)) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')",
-                &[&(hours as i32)],
-            )
-            .await?
-            .get(0);
-        sent_body.replace_range(start..end + 2, &moment);
-    }
     let (permissions, scope): (Vec<&str>, Option<i64>) = match label {
         "denied" => (vec!["users.read"], None),
         "scoped" => (vec![case.perm], Some(b.domain)),
@@ -571,7 +487,7 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
             );
             owner.batch_execute(&injection).await?;
         }
-        let bearer = token(a.user, &case.claims);
+        let bearer = admin_token(a.user);
         let request = Route {
             db: &db,
             owner: &owner,

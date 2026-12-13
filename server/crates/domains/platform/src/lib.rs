@@ -36,7 +36,6 @@ pub mod system;
 pub mod telemetry;
 pub mod terms;
 pub mod updates;
-pub mod upgrades;
 pub mod webhook;
 pub mod webhook_secret;
 pub mod webhooks;

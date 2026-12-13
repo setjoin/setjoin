@@ -4,6 +4,73 @@ use super::{admin, check, rows, BoxError, Client, Effects, SEEDS};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext};
+use setjoin_platform::system::ReleaseStatusPaths;
+
+// Keep the real adapter and DB lock in the same process. Provide the status
+// file through a trusted request extension without mutating shared env vars.
+struct VersionRoute<R> {
+    inner: R,
+    _dir: tempfile::TempDir,
+    paths: ReleaseStatusPaths,
+}
+
+impl<R: Intercept> Intercept for VersionRoute<R> {
+    fn requires_session(&self, req: &hyper::Request<Body>) -> bool {
+        self.inner.requires_session(req)
+    }
+    fn matches(&self, req: &hyper::Request<Body>) -> bool {
+        self.inner.matches(req)
+    }
+    fn admits_member(&self, headers: hyper::HeaderMap, scheme: &'static str) -> BoxFuture<bool> {
+        self.inner.admits_member(headers, scheme)
+    }
+    fn handle(
+        &self,
+        mut req: hyper::Request<Body>,
+        ctx: RequestContext,
+    ) -> BoxFuture<hyper::Response<Body>> {
+        req.extensions_mut().insert(self.paths.clone());
+        self.inner.handle(req, ctx)
+    }
+}
+
+pub(super) fn version_route(
+    inner: impl Intercept,
+    label: &str,
+) -> Result<impl Intercept, BoxError> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("release-status.json");
+    let channel = dir.path().join("channel");
+    std::fs::write(&channel, "community\n")?;
+    if matches!(label, "staged" | "stale" | "denied") {
+        let expires = if label == "stale" {
+            "2000-02-01T00:00:00Z"
+        } else {
+            "9999-02-01T00:00:00Z"
+        };
+        let state = serde_json::json!({"runningVersion":setjoin_schema::BUILD_VERSION,"stagedVersion":"9999.12.0",
+            "stagedManifestSha256":"a".repeat(64),"stagedExpiresAt":expires,
+            "advisory":{"channel":"community","latestVersion":"9999.12.0","publishedAt":"2000-01-01T00:00:00Z","expiresAt":expires}});
+        std::fs::write(&path, state.to_string())?;
+    } else if label == "active" {
+        std::fs::write(
+            &path,
+            serde_json::json!({"runningVersion":setjoin_schema::BUILD_VERSION,"stagedVersion":null,
+            "stagedManifestSha256":null,"stagedExpiresAt":null,"advisory":null})
+            .to_string(),
+        )?;
+    }
+    Ok(VersionRoute {
+        inner,
+        _dir: dir,
+        paths: ReleaseStatusPaths {
+            status: path,
+            channel,
+        },
+    })
+}
+
 pub(super) struct State {
     pub(super) config: BTreeMap<String, Value>,
     backups: BTreeMap<i64, Value>,
@@ -119,7 +186,22 @@ impl State {
             );
         }
         match action {
-            "version" => reply.expect(200, &json!({"version":"v2.1.3"})),
+            "version" => {
+                let mut expected = json!({"version":setjoin_schema::BUILD_VERSION,"stagedVersion":null,
+                    "advisory":{"status":"unknown","latestVersion":null,"publishedAt":null,"expiresAt":null}});
+                if matches!(label, "staged" | "stale") {
+                    let expired = label == "stale";
+                    expected["advisory"] = json!({
+                        "status": if expired {"stale"} else {"update_available"},
+                        "latestVersion":"9999.12.0", "publishedAt":"2000-01-01T00:00:00Z",
+                        "expiresAt": if expired {"2000-02-01T00:00:00Z"} else {"9999-02-01T00:00:00Z"}
+                    });
+                    if !expired {
+                        expected["stagedVersion"] = json!("9999.12.0");
+                    }
+                }
+                reply.expect(200, &expected)
+            }
             "schema-version" => {
                 let all = setjoin_schema::MIGRATIONS;
                 let expected = all.last().ok_or("migration set")?.0;
