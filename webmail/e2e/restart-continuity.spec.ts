@@ -1,9 +1,14 @@
+import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer, type ServerResponse } from 'node:http';
+import { promisify } from 'node:util';
 import type { WebSocketRoute } from '@playwright/test';
 import type { ChatMessage } from '../src/lib/chat/api';
 import { expect, test } from './fixtures/test';
 import { createStaticSpaServer } from './scripts/static-spa-server.mjs';
+
+const execFileAsync = promisify(execFile);
+const restartCommand = process.env.E2E_RESTART_CMD?.trim() ?? '';
 
 // Browser-harness continuity check (loopback HTTP listener + Playwright routeWebSocket).
 // Runs in both the static PR gate (playwright.pr-browser.config.ts) and main to verify
@@ -142,10 +147,14 @@ test.describe('Restart continuity (browser harness) @user', () => {
 // Live setjoind SyncCoordinator continuity check (runs in main against live setjoind + PostgreSQL;
 // excluded from the static PR gate by playwright.pr-browser.config.ts's grep).
 // Uses Playwright's WebSocket proxy (`socket.connectToServer()`) to observe real ScopeAttachResponse
-// and SyncWakeup frames from setjoind across a dropped WebSocket connection, committing a gap message
-// via the live API before reconnection so SyncCoordinator must recover it by cursor.
+// and SyncWakeup frames from setjoind. When E2E_RESTART_CMD is set, executes that real server restart
+// command while the browser session holds active SyncCoordinator subscriptions and waits for /health;
+// otherwise closes the live socket to exercise the browser-level disconnect/reconnect path. In both
+// modes a gap message is committed before reconnection so SyncCoordinator must recover it by cursor.
 test.describe('Live server SyncCoordinator continuity @user', () => {
 	test('member reconnects to live setjoind WebSocket and advances chat cursor without gaps or duplicates', async ({ page }) => {
+		if (restartCommand) test.setTimeout(120_000);
+		const gapBody = restartCommand ? 'During restart' : 'During disconnect';
 		const channelName = `E2E continuity ${Date.now()}`;
 		const createRes = await page.request.post('/api/chat/channels', {
 			data: { name: channelName, visibility: 'private' },
@@ -160,6 +169,7 @@ test.describe('Live server SyncCoordinator continuity @user', () => {
 		const sinceReplay: Array<{ since: number; cursor: number; seqs: number[] }> = [];
 		let gapMessage: { messageId: number; seq: number } | null = null;
 		let disconnect: (() => Promise<void>) | undefined;
+		let restartGate: Promise<void> | null = null;
 
 		page.on('response', (res) => {
 			const url = new URL(res.url());
@@ -180,9 +190,10 @@ test.describe('Live server SyncCoordinator continuity @user', () => {
 		await page.routeWebSocket('**/jmap/ws', async (socket) => {
 			const generation = ++connections;
 			if (generation === 2) {
+				if (restartGate) await restartGate;
 				// Commit a message against live setjoind before the replacement socket connects.
 				const gapRes = await page.request.post(`/api/chat/channels/${channelId}/messages`, {
-					data: { body: 'During disconnect' },
+					data: { body: gapBody },
 				});
 				expect(gapRes.ok()).toBe(true);
 				gapMessage = (await gapRes.json()) as { messageId: number; seq: number };
@@ -241,10 +252,23 @@ test.describe('Live server SyncCoordinator continuity @user', () => {
 			await expect(page.getByTestId(`msg-${firstMessage.messageId}`)).toContainText('Before disconnect');
 			await expect.poll(() => serverWakeups.includes(1)).toBe(true);
 
-			await disconnect!();
+			if (restartCommand) {
+				restartGate = (async () => {
+					await execFileAsync('sh', ['-c', restartCommand], { timeout: 60_000 });
+					await expect
+						.poll(
+							async () => (await page.request.get('/health').catch(() => null))?.status() ?? 0,
+							{ timeout: 60_000, intervals: [250, 500, 1000] },
+						)
+						.toBe(200);
+				})();
+				await restartGate;
+			} else {
+				await disconnect!();
+			}
 			await expect.poll(() => serverAttaches.length).toBe(2);
 			expect(gapMessage).not.toBeNull();
-			await expect(page.getByTestId(`msg-${gapMessage!.messageId}`)).toContainText('During disconnect');
+			await expect(page.getByTestId(`msg-${gapMessage!.messageId}`)).toContainText(gapBody);
 
 			const thirdRes = await page.request.post(`/api/chat/channels/${channelId}/messages`, {
 				data: { body: 'After reconnect' },
@@ -256,7 +280,7 @@ test.describe('Live server SyncCoordinator continuity @user', () => {
 
 			await expect(page.getByTestId('message-list-scroll').getByTestId(/^msg-/)).toHaveText([
 				/Before disconnect/,
-				/During disconnect/,
+				restartCommand ? /During restart/ : /During disconnect/,
 				/After reconnect/,
 			]);
 

@@ -249,9 +249,9 @@ def validate_legacy_sources(release):
         tree = item["treeSha256"]
         require(
             type(source_id) is str
-            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", source_id)
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", source_id)
             and type(schema) is int
-            and floor <= schema < limit
+            and floor <= schema <= limit
             and type(tree) is str
             and re.fullmatch(r"[a-f0-9]{64}", tree)
             and tree not in trees,

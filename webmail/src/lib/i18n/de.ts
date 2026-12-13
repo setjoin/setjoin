@@ -6457,7 +6457,6 @@ const de: Record<string, string> = {
   "admin.office.active": "Aktiv",
   "admin.office.inactive": "Inaktiv",
   "admin.office.connect_existing": "Vorhandenen Editor verbinden",
-  "admin.office.install_test_editor": "Test-Editor installieren",
   "admin.office.generation": "Generation",
   "admin.office.qualification": "Qualifizierung",
   "admin.office.not_qualified": "Nicht qualifiziert",
@@ -6469,7 +6468,6 @@ const de: Record<string, string> = {
   "admin.office.activated": "Office-Routing aktiviert",
   "admin.office.activate_failed":
     "Office-Routing konnte nicht aktiviert werden",
-  "admin.office.managed_delivery": "Verwaltete CODE-Bereitstellung",
   "admin.office.connect_title": "Vorhandenes Collabora verbinden",
   "admin.office.step_endpoint":
     "1. Öffentliche Collabora- und Setjoin-WOPI-Endpunkte eingeben.",

@@ -547,7 +547,44 @@ def owner(dest):
                 child.kill()
 
 
+@contextlib.contextmanager
+def activation_lock():
+    import errno
+    import fcntl
+
+    ancestry(STATE)
+    lock_path = STATE / ".activation-lock"
+    if present(lock_path):
+        s = controlled(lock_path)
+        require(stat.S_IMODE(s.st_mode) == 0o600, f"expected mode 0600 on {lock_path}")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        s = os.fstat(fd)
+        require(
+            stat.S_ISREG(s.st_mode)
+            and s.st_nlink == 1
+            and s.st_uid == 0
+            and stat.S_IMODE(s.st_mode) == 0o600,
+            f"unsafe {lock_path}",
+        )
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                raise ValueError("package activation already in progress") from exc
+            raise
+        yield
+    finally:
+        os.close(fd)
+
+
 def activate(data, pending, active, dest, legacy):
+    with activation_lock():
+        _activate_locked(data, pending, active, dest, legacy)
+
+
+def _activate_locked(data, pending, active, dest, legacy):
     sha = data["manifestSha256"]
     head = data["schemaVersion"]
     names = listeners()

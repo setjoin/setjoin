@@ -109,7 +109,6 @@ def options():
         "conflict list|conflict show|events list|people list|people show|source list|source show|transition list|transition show|upgrade retirement-check|upgrade status",
     )
     add("office", "doctor|diagnostics", "json quiet")
-    add("office", "recover", "operation generation reason")
     add(
         "office",
         "configure",
@@ -121,11 +120,6 @@ def options():
         "provider generation synthetic-receipt build-digest route-revision reason",
     )
     add("office", "activate", "provider generation qualification scope reason")
-    add(
-        "office",
-        "install",
-        "provider generation profile ingress reason idempotency-key",
-    )
     add("audit", "export", "out")
     add("audit", "verify-chain", "from to")
     add("approval", "list|reorder|export", "consumer-type")
@@ -152,16 +146,14 @@ EARLY_EXIT = {
     "approval reorder",
 }
 OFFICE_USAGE = {
-    "office recover": "--operation UUID --generation N --reason TEXT --yes",
     "office configure": "--generation N --discovery-url URL --wopi-base-url URL --editor-url URL --reason TEXT [--profile existing-provider]",
     "office qualify": "--generation N --synthetic-receipt ID --reason TEXT [--build-digest sha256:...]",
     "office activate": "--generation N --qualification UUID --scope JSON --reason TEXT --yes",
-    "office install": "--generation N --profile managed-customer-proxy --ingress JSON --reason TEXT --yes",
 }
 
 
 def verify_flags(case, got):
-    assert set(OPTIONS) == set(DEFINITIONS) and len(OPTIONS) == 93
+    assert set(OPTIONS) == set(DEFINITIONS) and len(OPTIONS) == 91
     args = case["args"]
     command = next(
         (k for k in OPTIONS if k and args[: len(k.split())] == k.split()), ""
@@ -215,7 +207,7 @@ def unknown(group, op, got):
         "policy": "list set group template",
         "quarantine": "list stats preview release reject",
         "feature": "list get set",
-        "office": "doctor diagnostics status configure qualify activate install recover",
+        "office": "doctor diagnostics status configure qualify activate",
         "audit": "export verify-chain",
         "approval": "list create update delete reorder export apply diff audit",
         "role": "list create update delete grant revoke export apply diff",

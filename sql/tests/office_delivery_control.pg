@@ -1,6 +1,6 @@
 -- Office qualification/activation and managed-CODE operation authority.
 BEGIN;
-SELECT plan(51);
+SELECT plan(55);
 
 SELECT has_table('public','office_provider_qualifications','qualification receipts are durable');
 SELECT has_table('public','office_provider_health_observations','provider health observations are durable');
@@ -163,6 +163,15 @@ INSERT INTO office_app_operations(
 RETURNING id,lease_id AS old_lease \gset
 SELECT throws_ok(format($sql$SELECT office_app_operation_recover_request(%s,%L::uuid,5,'operator approved recovery')$sql$,:u,:'id'),
   'BZ327',NULL,'managed Office recovery requests are retired');
+UPDATE public.feature_toggles SET enabled=true WHERE key='feature.office_managed_delivery';
+SELECT is((office_admin_list(:u)->'features'->>'officeManagedDelivery'),'false',
+  'office_admin_list keeps officeManagedDelivery disabled even when historical toggle is on');
+SELECT is((office_admin_list(:u)->'operations'->0->>'state'),'paused_recoverable',
+  'office_admin_list retains historical paused_recoverable operation read-only');
+SELECT is((office_admin_list(:u)->'operations'->0->'allowedActions')::text,'[]',
+  'office_admin_list advertises no recovery actions for paused_recoverable operation');
+SELECT is((office_admin_list(:u)->'operations'->0->'recovery')::text,'null',
+  'office_admin_list omits recovery remediation object under ARCH-042 retirement');
 UPDATE public.office_app_operations
    SET state_generation=state_generation+1,phase='recovery_requested',
        lease_expires_at=statement_timestamp()-interval '1 second',

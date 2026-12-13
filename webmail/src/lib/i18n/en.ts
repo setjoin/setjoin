@@ -6277,7 +6277,6 @@ const en: Record<string, string> = {
   "admin.office.active": "Active",
   "admin.office.inactive": "Inactive",
   "admin.office.connect_existing": "Connect existing editor",
-  "admin.office.install_test_editor": "Install test editor",
   "admin.office.generation": "Generation",
   "admin.office.qualification": "Qualification",
   "admin.office.not_qualified": "Not qualified",
@@ -6288,7 +6287,6 @@ const en: Record<string, string> = {
     "This is the only action that sends new Office sessions to this provider.",
   "admin.office.activated": "Office routing activated",
   "admin.office.activate_failed": "Could not activate Office routing",
-  "admin.office.managed_delivery": "Managed CODE delivery",
   "admin.office.connect_title": "Connect an existing Collabora provider",
   "admin.office.step_endpoint":
     "1. Enter the public Collabora and Setjoin WOPI endpoints.",

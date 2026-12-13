@@ -944,4 +944,55 @@ printf '%s\n' "$_perm_out" | grep -Fq -- 'PERMISSIVE_DSN was retired' || {
   exit 1
 }
 
+# R2-P1 + R2-P3: verify authserver.public_url runs before unset PGPASSWORD and
+# development bootstrap installs write bootstrap.json before hashing.
+(
+  pub_block="$(sed -n '/^if \[ -L "\$INSTALL_DIR\/current" \]; then persist_db_credentials; fi$/,/^info "Database ready\."$/p' "$INSTALL")"
+  printf '%s\n' "$pub_block" | grep -Fq "authserver.public_url" || {
+    echo "install provision render: missing authserver.public_url block" >&2
+    exit 1
+  }
+  unset_line="$(printf '%s\n' "$pub_block" | grep -n '^unset PGPASSWORD$' | tail -n 1 | cut -d: -f1)"
+  sql_end_line="$(printf '%s\n' "$pub_block" | grep -n '^SQL$' | head -n 1 | cut -d: -f1)"
+  [ -n "$unset_line" ] && [ -n "$sql_end_line" ] && [ "$unset_line" -gt "$sql_end_line" ] || {
+    echo "install provision render: unset PGPASSWORD ran before authserver.public_url SQL completed" >&2
+    exit 1
+  }
+  [ "$(printf '%s\n' "$pub_block" | grep -c '^unset PGPASSWORD$')" -eq 1 ] || {
+    echo "install provision render: unexpected duplicate unset PGPASSWORD" >&2
+    exit 1
+  }
+  mkdir -p "$tmp/pg-bin"
+  cat >"$tmp/pg-bin/psql" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+[ -n "${PGPASSWORD:-}" ] || { echo "missing PGPASSWORD for authserver.public_url" >&2; exit 1; }
+cat >/dev/null
+SH
+  chmod 0755 "$tmp/pg-bin/psql"
+  printf '%s\n' "$pub_block" | sed -n '/^psql -h "\$DB_HOST"/,/^unset PGPASSWORD$/p' >"$tmp/pub-sql.sh"
+  grep -Fq "authserver.public_url" "$tmp/pub-sql.sh" || {
+    echo "install provision render: failed to isolate authserver.public_url SQL" >&2
+    exit 1
+  }
+  PATH="$tmp/pg-bin:$PATH" PGPASSWORD="scram-test-pw" DB_HOST="127.0.0.1" DB_PORT="5432" \
+    DB_USER="setjoin_owner" DB_NAME="setjoin" HOSTNAME="mail.example.com" \
+    bash -c '
+      set -euo pipefail
+      source "$1"
+      [ -z "${PGPASSWORD+x}" ] || { echo "PGPASSWORD still set after SQL" >&2; exit 1; }
+    ' _ "$tmp/pub-sql.sh"
+  boot_block="$(sed -n '/if \[ -z "\$PACKAGE_RELEASE" \]; then/,/mv -T "\$generation" "\$dest"/p' "$INSTALL")"
+  printf '%s\n' "$boot_block" | grep -Fq 'setjoin.bootstrap.v1' || {
+    echo "install provision render: missing bootstrap.json metadata" >&2
+    exit 1
+  }
+  boot_line="$(printf '%s\n' "$boot_block" | grep -n 'bootstrap\.json' | head -n 1 | cut -d: -f1)"
+  hash_line="$(printf '%s\n' "$boot_block" | grep -n 'sha256sum' | head -n 1 | cut -d: -f1)"
+  [ -n "$boot_line" ] && [ -n "$hash_line" ] && [ "$boot_line" -lt "$hash_line" ] || {
+    echo "install provision render: bootstrap.json must be written before hashing" >&2
+    exit 1
+  }
+)
+
 echo "install provision render: PASS"

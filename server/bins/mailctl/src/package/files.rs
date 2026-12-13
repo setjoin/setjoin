@@ -403,13 +403,34 @@ fn retain(p: &Package) -> Result<()> {
     result
 }
 
-fn check_pending_receipt(receipt: Option<&Receipt>, version: &str, digest: &str) -> Result<()> {
+fn check_pending_receipt(
+    receipt: Option<&Receipt>,
+    version: &str,
+    digest: &str,
+    activation_busy: bool,
+) -> Result<()> {
     if let Some(r) = receipt {
-        if r.phase != "staged" && (r.to_release_id != version || r.manifest_sha256 != digest) {
+        if (r.phase != "staged" || activation_busy)
+            && (r.to_release_id != version || r.manifest_sha256 != digest)
+        {
             return Err("conflicting in-progress package receipt".into());
         }
     }
     Ok(())
+}
+
+fn activation_locked(state_dir: &Path, require_root: bool) -> Result<bool> {
+    let path = state_dir.join(".activation-lock");
+    if !exists(&path)? {
+        return Ok(false);
+    }
+    controlled_mode(&path, false, require_root)?;
+    let file = File::open(&path).map_err(|e| e.to_string())?;
+    match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(fs::TryLockError::WouldBlock) => Ok(true),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 fn advance_in(
@@ -427,7 +448,8 @@ fn advance_in(
     let lock = File::open(state_dir).map_err(|e| e.to_string())?;
     lock.try_lock().map_err(|_| "package state busy")?;
     let pending = receipt_at(receipt_path, require_root)?;
-    check_pending_receipt(pending.as_ref(), p.version(), &p.digest)?;
+    let busy = activation_locked(state_dir, require_root)?;
+    check_pending_receipt(pending.as_ref(), p.version(), &p.digest, busy)?;
     let path = state_dir.join("release-high-water.json");
     let mut mark = if exists(&path)? {
         let old: Watermark = strict(&read_checked(&path, 4096, require_root)?)?;
@@ -562,6 +584,37 @@ pub(crate) fn active_path() -> Result<Option<PathBuf>> {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct BootstrapMarker {
+    format: String,
+    schema_version: i32,
+}
+
+pub(super) fn bootstrap_at(path: &Path, require_root: bool) -> Result<bool> {
+    let marker = path.join("bootstrap.json");
+    if !exists(&marker)? {
+        return Ok(false);
+    }
+    if require_root {
+        ancestry(path)?;
+    } else {
+        controlled_mode(path, true, false)?;
+    }
+    if !path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.starts_with("bootstrap-"))
+    {
+        return Err("unexpected source bootstrap directory".into());
+    }
+    let doc: BootstrapMarker = strict(&read_checked(&marker, 4096, require_root)?)?;
+    if doc.format != "setjoin.bootstrap.v1" || doc.schema_version < 336 {
+        return Err("unsupported source bootstrap marker".into());
+    }
+    Ok(true)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Receipt {
     format: String,
     pub phase: String,
@@ -651,13 +704,15 @@ mod tests {
                 advisory: None,
             }
         }
-        let dir = std::env::temp_dir().join(format!(
-            "sj-p8-{}",
-            crate::part_b::new_uuid().unwrap()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("sj-p8-{}", crate::part_b::new_uuid().unwrap()));
         let _guard = Scratch(dir.clone());
         let state_dir = dir.join("state");
-        fs::DirBuilder::new().recursive(true).mode(0o755).create(&state_dir).unwrap();
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(&state_dir)
+            .unwrap();
         let receipt_path = dir.join(".package-pending");
         let digest_2 = "2".repeat(64);
         let digest_3 = "3".repeat(64);
@@ -692,10 +747,14 @@ mod tests {
                 "newer release must be rejected during {phase}"
             );
             assert!(!retained, "retain must not run when {phase} conflicts");
-            let wm: Watermark =
-                strict(&read_checked(&state_dir.join("release-high-water.json"), 4096, false).unwrap())
-                    .unwrap();
-            assert_eq!(wm.version, "2027.2.0", "watermark stayed at 2027.2.0 during {phase}");
+            let wm: Watermark = strict(
+                &read_checked(&state_dir.join("release-high-water.json"), 4096, false).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                wm.version, "2027.2.0",
+                "watermark stayed at 2027.2.0 during {phase}"
+            );
             assert_eq!(wm.manifest_sha256, digest_2);
             advance_in(&mut p2, &state_dir, &receipt_path, false, |_| Ok(())).unwrap();
         }
@@ -720,6 +779,21 @@ mod tests {
         assert!(advance_in(&mut p1, &state_dir, &receipt_path, false, |_| Ok(())).is_err());
         let mut p2_eq = stub_pkg("2027.2.0", &"b".repeat(64));
         assert!(advance_in(&mut p2_eq, &state_dir, &receipt_path, false, |_| Ok(())).is_err());
+
+        // While staged transition holds .activation-lock, admitting N+1 fails closed
+        // without clobbering the staged release watermark, while re-admitting N works.
+        let act_lock_path = state_dir.join(".activation-lock");
+        private(&act_lock_path, b"").unwrap();
+        let act_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&act_lock_path)
+            .unwrap();
+        act_lock.lock().unwrap();
+        assert!(advance_in(&mut p3, &state_dir, &receipt_path, false, |_| Ok(())).is_err());
+        advance_in(&mut p2, &state_dir, &receipt_path, false, |_| Ok(())).unwrap();
+        drop(act_lock);
+
         advance_in(&mut p3, &state_dir, &receipt_path, false, |_| Ok(())).unwrap();
         let wm: Watermark =
             strict(&read_checked(&state_dir.join("release-high-water.json"), 4096, false).unwrap())

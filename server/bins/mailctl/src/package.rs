@@ -165,7 +165,7 @@ fn identifier(s: &str) -> bool {
     (1..=128).contains(&s.len())
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c))
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 type Version = (u16, u8, u16);
 fn version(raw: &str) -> Result<Version> {
@@ -237,7 +237,8 @@ impl Release {
             if !hex(&source.tree_sha256, 64)
                 || !trees.insert(&source.tree_sha256)
                 || !identifier(&source.source_release_id)
-                || !(self.schema_floor..336).contains(&source.schema_version)
+                || !(self.schema_floor..=336.min(self.schema_version))
+                    .contains(&source.schema_version)
                 || !MIGRATIONS.iter().any(|m| m.0 == source.schema_version)
             {
                 return Err("invalid legacy source".into());

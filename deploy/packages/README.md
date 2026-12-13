@@ -27,15 +27,22 @@ CalVer, a matching `vYYYY.M.P` Git tag and committed review data in
 * `legacySources` is optional (default `[]`) and lists reviewed pre-package
   installations eligible for V336 adoption. Each entry must supply exact keys
   `sourceReleaseId` (safe release identifier), `schemaVersion` (integer in
-  `[schemaFloor, min(336, schemaVersion))`), and a unique 64-lowercase-hex
+  `[schemaFloor, min(336, schemaVersion)]`), and a unique 64-lowercase-hex
   `treeSha256` matching the pre-package tree inventory hash.
 
 ```sh
-bash scripts/deploy/package-server-release.sh amd64 server/target/release/setjoind \
-  server/target/release/mailctl webmail/build payload --asrbotd server/target/release/asrbotd
+bin_stage="$(mktemp -d)"
+for bin in setjoind mailctl asrbotd; do
+  install -m 0755 "server/target/release/$bin" "$bin_stage/$bin"
+  [[ "$(stat -c '%h' "$bin_stage/$bin")" == 1 ]]
+done
+bash scripts/deploy/package-server-release.sh amd64 "$bin_stage/setjoind" \
+  "$bin_stage/mailctl" webmail/build payload --asrbotd "$bin_stage/asrbotd"
 ```
 
-Omit the last option to exclude captions. The output is a new directory.
+Stage binaries into a temporary directory with `install -m 0755` so every input
+is a single-link file (`st_nlink == 1`) before packaging; omit `--asrbotd` to
+exclude captions. The output is a new directory.
 The native version probes run **only** on locally built inputs. The inventory
 uses root-level binaries and `webmail/` as expected by the private hook.
 Keep file modes during artifact transfer.
@@ -87,9 +94,14 @@ python3 -EBs /usr/local/lib/setjoin/bootstrap/delivery.py /root/incoming communi
 Use `rpm` or `tar.gz` for the corresponding file. For OCI use `candidate`
 or `runtime` with `--image-digest "sha256:$DIGEST"` from the resolved image.
 Only proceed on success. Keep rejected inputs isolated in that directory.
-The verifier records a private rejection receipt and preserves the previous
-high-water mark. An identical authenticated retry is permitted. Serialize
-verification and installation and use the exact verified file. Also require
+Before verifying state, `delivery.py` ensures `/var/lib/setjoin` is root-owned
+mode 0755 (migrating legacy `setjoin`-owned directories without disturbing
+subdirectories) and acquires `.activation-lock` while checking `.package-pending`,
+refusing to advance the delivery high-water mark to a different release while
+an activation is active or interrupted past `staged`. The verifier records a
+private rejection receipt and preserves the previous high-water mark. An
+identical authenticated retry is permitted. Serialize verification and
+installation and use the exact verified file. Also require
 signed APT Release metadata and matching package hashes, or DNF repository
 and RPM signature checks against independently pinned repository keys.
 Never bypass the package manager's trust checks.

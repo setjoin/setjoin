@@ -62,11 +62,11 @@ describe("curated Collabora app", () => {
         },
       },
       revisions: [],
-      operations: [],
+      operations: [recoverableOperation],
     });
   });
 
-  it("retires managed install controls even when apps.manage and server install action exist, and gates Office link on office permissions", async () => {
+  it("retires managed install and recovery controls even when apps.manage and server actions exist, and gates Office link on office permissions", async () => {
     await renderAsUser(Page, {}, { isAdmin: true });
     grant(["apps.manage"]);
     expect(
@@ -83,7 +83,11 @@ describe("curated Collabora app", () => {
     expect(
       screen.queryByRole("button", { name: "Install" }),
     ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /recover/i }),
+    ).not.toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByText("operation-1")).toBeInTheDocument();
   });
 
   it("links to /admin/office when office.view is granted and keeps revisions and operation history readable", async () => {

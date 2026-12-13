@@ -1583,11 +1583,7 @@
       "--reason",
       "operator request"
     ],
-    "responses": [
-      {
-        "body": "{\"accepted\":true}"
-      }
-    ]
+    "responses": []
   },
   {
     "name": "b-office-recover",
@@ -1603,11 +1599,7 @@
       "--reason",
       "operator request"
     ],
-    "responses": [
-      {
-        "body": "{\"accepted\":true}"
-      }
-    ]
+    "responses": []
   },
   {
     "name": "b-office-doctor",
@@ -4661,30 +4653,6 @@
     ]
   },
   {
-    "name": "b-flag-help-office-recover",
-    "args": [
-      "office",
-      "recover",
-      "--help"
-    ]
-  },
-  {
-    "name": "b-flag-unknown-office-recover",
-    "args": [
-      "office",
-      "recover",
-      "--unrecognized-option"
-    ]
-  },
-  {
-    "name": "b-flag-int64-office-recover",
-    "args": [
-      "office",
-      "recover",
-      "--generation=not-an-integer"
-    ]
-  },
-  {
     "name": "b-flag-help-office-configure",
     "args": [
       "office",
@@ -4753,30 +4721,6 @@
     "args": [
       "office",
       "activate",
-      "--generation=not-an-integer"
-    ]
-  },
-  {
-    "name": "b-flag-help-office-install",
-    "args": [
-      "office",
-      "install",
-      "--help"
-    ]
-  },
-  {
-    "name": "b-flag-unknown-office-install",
-    "args": [
-      "office",
-      "install",
-      "--unrecognized-option"
-    ]
-  },
-  {
-    "name": "b-flag-int64-office-install",
-    "args": [
-      "office",
-      "install",
       "--generation=not-an-integer"
     ]
   },
@@ -8307,94 +8251,6 @@
     "responses": [
       {
         "body": "{\"active\":true}"
-      }
-    ]
-  },
-  {
-    "name": "b-json-office-install",
-    "args": [
-      "office",
-      "install",
-      "--json",
-      "--yes",
-      "--",
-      "--generation",
-      "1",
-      "--ingress",
-      "{\"hostname\":\"office.example.test\"}",
-      "--idempotency-key",
-      "00000000-0000-4000-8000-000000000001",
-      "--reason",
-      "operator request"
-    ],
-    "responses": [
-      {
-        "body": "{\"accepted\":true}"
-      }
-    ]
-  },
-  {
-    "name": "b-quiet-office-install",
-    "args": [
-      "office",
-      "install",
-      "--quiet",
-      "--yes",
-      "--",
-      "--generation",
-      "1",
-      "--ingress",
-      "{\"hostname\":\"office.example.test\"}",
-      "--idempotency-key",
-      "00000000-0000-4000-8000-000000000001",
-      "--reason",
-      "operator request"
-    ],
-    "responses": [
-      {
-        "body": "{\"accepted\":true}"
-      }
-    ]
-  },
-  {
-    "name": "b-json-office-recover",
-    "args": [
-      "office",
-      "recover",
-      "--json",
-      "--yes",
-      "--",
-      "--operation",
-      "00000000-0000-4000-8000-000000000001",
-      "--generation",
-      "1",
-      "--reason",
-      "operator request"
-    ],
-    "responses": [
-      {
-        "body": "{\"accepted\":true}"
-      }
-    ]
-  },
-  {
-    "name": "b-quiet-office-recover",
-    "args": [
-      "office",
-      "recover",
-      "--quiet",
-      "--yes",
-      "--",
-      "--operation",
-      "00000000-0000-4000-8000-000000000001",
-      "--generation",
-      "1",
-      "--reason",
-      "operator request"
-    ],
-    "responses": [
-      {
-        "body": "{\"accepted\":true}"
       }
     ]
   },
@@ -12556,58 +12412,6 @@
     ]
   },
   {
-    "name": "b-denial-office-install",
-    "args": [
-      "office",
-      "install",
-      "--yes",
-      "--",
-      "--generation",
-      "1",
-      "--ingress",
-      "{\"hostname\":\"office.example.test\"}",
-      "--idempotency-key",
-      "00000000-0000-4000-8000-000000000001",
-      "--reason",
-      "operator request"
-    ],
-    "responses": [
-      {
-        "status": 403,
-        "headers": {
-          "Content-Type": "application/problem+json",
-          "Retry-After": "7"
-        },
-        "body": "{\"status\": 500, \"code\": \"AUTH_DENIED\", \"detail\": \"Access denied\", \"remediation\": \"Ask an administrator\", \"retryAfter\": \"3\"}"
-      }
-    ]
-  },
-  {
-    "name": "b-denial-office-recover",
-    "args": [
-      "office",
-      "recover",
-      "--yes",
-      "--",
-      "--operation",
-      "00000000-0000-4000-8000-000000000001",
-      "--generation",
-      "1",
-      "--reason",
-      "operator request"
-    ],
-    "responses": [
-      {
-        "status": 403,
-        "headers": {
-          "Content-Type": "application/problem+json",
-          "Retry-After": "7"
-        },
-        "body": "{\"status\": 500, \"code\": \"AUTH_DENIED\", \"detail\": \"Access denied\", \"remediation\": \"Ask an administrator\", \"retryAfter\": \"3\"}"
-      }
-    ]
-  },
-  {
     "name": "b-denial-office-diagnostics",
     "args": [
       "office",
@@ -14494,13 +14298,6 @@
     ]
   },
   {
-    "name": "b-missing-office-recover",
-    "args": [
-      "office",
-      "recover"
-    ]
-  },
-  {
     "name": "b-missing-office-configure",
     "args": [
       "office",
@@ -14519,13 +14316,6 @@
     "args": [
       "office",
       "activate"
-    ]
-  },
-  {
-    "name": "b-missing-office-install",
-    "args": [
-      "office",
-      "install"
     ]
   },
   {

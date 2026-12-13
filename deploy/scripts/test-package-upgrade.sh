@@ -258,6 +258,14 @@ def exercise(tmp):
         refuses(h["run"])
         assert actions[-1] == "restart setjoind.service"
         assert h["receipt"]()["phase"] == "confirming"
+        import fcntl
+        lock_fd = os.open(h["STATE"] / ".activation-lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            host.update(bad="")
+            refuses(h["run"])
+        finally:
+            os.close(lock_fd)
         host.update(bad="ack")
         refuses(h["run"])
         host.update(bad="")

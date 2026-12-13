@@ -11,7 +11,14 @@ UPGRADE_SH="$SCRIPT_DIR/compose-upgrade.sh"
   exit 1
 }
 
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/sj-oci-upgrade.XXXXXX")"
+TEST_BASE="${HOME:-}/.cache/setjoin-test"
+if [ -z "${HOME:-}" ] || [ ! -d "$HOME" ]; then
+  TEST_BASE="$REPO_ROOT/.cache/setjoin-test"
+fi
+mkdir -p "$TEST_BASE"
+chmod 0700 "$TEST_BASE"
+TMP="$(mktemp -d "$TEST_BASE/sj-oci-upgrade.XXXXXX")"
+chmod 0700 "$TMP"
 HTTP_PID=""
 cleanup() {
   if [ -n "$HTTP_PID" ]; then
@@ -419,7 +426,11 @@ def run_upgrade(cand_digest: str, *args: str, expect_ok: bool = True) -> sp.Comp
 
 # 1. Additive transition 2027.8.1 -> 2027.9.0 (schema 337): preserves socket invocation IDs.
 sha_9, cand_9 = register_candidate("2027.9.0", 337)
+idle_before = run_upgrade(cand_9, "status")
+assert idle_before.stdout.strip() == "package: idle"
 run_upgrade(cand_9)
+idle_after = run_upgrade(cand_9, "status")
+assert idle_after.stdout.strip() == "package: idle"
 assert os.readlink(tmp / "opt/setjoin/current") == f"releases/2027.9.0-{sha_9}"
 assert os.readlink(tmp / "opt/setjoin/previous") == f"releases/2027.8.1-{sha_8}"
 assert not (tmp / "opt/setjoin/.package-pending").exists()
@@ -447,6 +458,23 @@ assert os.readlink(tmp / "opt/setjoin/current") == f"releases/2027.9.0-{sha_9}"
 assert not (tmp / "opt/setjoin/.package-maintenance").exists()
 pending_expired = json.loads((tmp / "opt/setjoin/.package-pending").read_text())
 assert pending_expired["phase"] == "staged" and pending_expired["recoverySetId"] is None
+blocked_staged_status = run_upgrade(cand_10, "status", expect_ok=False)
+assert blocked_staged_status.stdout.strip() == "package: blocked staged 2027.10.0"
+(tmp / "opt/setjoin/.package-blocked").unlink()
+staged_status = run_upgrade(cand_10, "status")
+assert staged_status.stdout.strip() == "package: pending staged 2027.10.0"
+
+# Contention on .activation-lock must fail closed without mutating current or pending.
+import fcntl
+
+lock_fd = os.open(tmp / "var/lib/setjoin/.activation-lock", os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    lock_fail = run_upgrade(cand_10, expect_ok=False)
+    assert "activation already in progress" in lock_fail.stderr
+    assert os.readlink(tmp / "opt/setjoin/current") == f"releases/2027.9.0-{sha_9}"
+finally:
+    os.close(lock_fd)
 
 import datetime as dt
 
@@ -572,6 +600,13 @@ run_upgrade(cand_12)
 assert not (tmp / "opt/setjoin/.package-pending").exists()
 assert json.loads(state_file.read_text())["pid"] == 104
 assert not any("restart setjoind.service" in l for l in log_file.read_text().splitlines())
+
+# 4. Orphaned .package-maintenance fence without .package-pending must fail status.
+(tmp / "opt/setjoin/.package-maintenance").write_text("{}\n")
+(tmp / "opt/setjoin/.package-maintenance").chmod(0o600)
+orphan_status = run_upgrade(cand_12, "status", expect_ok=False)
+assert "orphaned maintenance interlock" in orphan_status.stderr
+(tmp / "opt/setjoin/.package-maintenance").unlink()
 
 print("OCI Compose upgrade tests passed (additive, recovery-gated/maintenance, interrupted resume)")
 PY

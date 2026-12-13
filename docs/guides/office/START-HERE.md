@@ -52,9 +52,9 @@ authority but remain separate operations:
 
 ```bash
 mailctl office status
-mailctl office configure --provider collabora --base-url https://office.example.test --reason "lab setup"
-mailctl office qualify --provider collabora --reason "lab qualification"
-mailctl office activate --provider collabora --reason "approved lab route"
+mailctl office configure --generation 0 --discovery-url https://office.example.test/hosting/discovery --wopi-base-url https://mail.example.test --editor-url https://office.example.test --reason "lab setup"
+mailctl office qualify --generation 1 --synthetic-receipt 1 --reason "lab qualification"
+mailctl office activate --generation 2 --qualification 00000000-0000-0000-0000-000000000000 --scope '{}' --reason "approved lab route" --yes
 ```
 
 Use a separately provisioned provider. Managed delivery is unavailable.

@@ -5941,7 +5941,6 @@ const zh: Record<string, string> = {
   "admin.office.active": "已启用",
   "admin.office.inactive": "未启用",
   "admin.office.connect_existing": "连接现有编辑器",
-  "admin.office.install_test_editor": "安装测试编辑器",
   "admin.office.generation": "代次",
   "admin.office.qualification": "资格验证",
   "admin.office.not_qualified": "尚未验证",
@@ -5952,7 +5951,6 @@ const zh: Record<string, string> = {
     "只有这个操作会把新的 Office 会话路由到该提供商。",
   "admin.office.activated": "Office 路由已启用",
   "admin.office.activate_failed": "无法启用 Office 路由",
-  "admin.office.managed_delivery": "托管 CODE 安装",
   "admin.office.connect_title": "连接现有 Collabora",
   "admin.office.step_endpoint":
     "1. 输入 Collabora 和 Setjoin WOPI 的公开地址。",

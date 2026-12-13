@@ -99,7 +99,7 @@ Commands:
   feature get <key>  Show a single feature toggle
   feature set <key> <on|off>
                      Set a feature toggle (confirms for security-family flags)
-  office doctor|diagnostics|status|configure|qualify|activate|install
+  office doctor|diagnostics|status|configure|qualify|activate
                      Check Office/Drive History feature readiness without reading provider secrets
   sources status|doctor
                      Inspect Collabora, external-provider, and Ubuntu source posture without host writes

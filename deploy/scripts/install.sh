@@ -1320,7 +1320,6 @@ if [ "$_preflight_rc" -ne 0 ]; then
 fi
 
 if [ -L "$INSTALL_DIR/current" ]; then persist_db_credentials; fi
-unset PGPASSWORD
 
 # Dedicated Ed25519 continuity key. It is deliberately separate from JWT,
 # release, entitlement, organization, and recovery-set keys. Re-runs preserve
@@ -1346,6 +1345,7 @@ INSERT INTO public.system_config (key, value, encrypted, updated_at)
 VALUES ('authserver.public_url', to_jsonb(:'public_url'::text), FALSE, now())
 ON CONFLICT (key) DO NOTHING;
 SQL
+unset PGPASSWORD
 info "Database ready."
 
 # ── 6. Write config.env + install binaries/webmail ───────────────────────────
@@ -1367,14 +1367,18 @@ if [ "$MEET_CAPTIONS_ENABLED" = "true" ]; then
 fi
 if [ ! -L "$INSTALL_DIR/current" ]; then
   if [ -z "$PACKAGE_RELEASE" ]; then
-    # Development builds have no signed release metadata. They require an
-    # explicit signed legacySources match before any package transition.
+    # Development builds have no signed release metadata. Write bootstrap.json
+    # so mailctl distinguishes V336 source bootstrap installs from pre-V336
+    # legacy predecessors while still requiring a matching legacySources entry.
     (
       generation=$(mktemp -d "$INSTALL_DIR/releases/.bootstrap.XXXXXXXX")
       trap 'rm -rf -- "$generation"' EXIT
       install -m 0755 "$ROOT/server/mailctl" "$generation/mailctl"
       install -o root -g root -m 0755 "$SETJOIND_SOURCE" "$generation/setjoind"
       cp -R "$WEB_BUILD" "$generation/webmail"
+      bootstrap_schema=$(printf '%s\n' "$ROOT"/sql/dbschema/V*__*.sql | sed -n 's#.*/V0*\([0-9][0-9]*\)__.*#\1#p' | sort -n | tail -n 1)
+      [[ "$bootstrap_schema" =~ ^[1-9][0-9]*$ ]] || die "cannot determine bootstrap schema version"
+      printf '{"format":"setjoin.bootstrap.v1","schemaVersion":%s}\n' "$bootstrap_schema" >"$generation/bootstrap.json"
       ! find "$generation" -type l -print -quit | grep -q . || die "symlink in development build"
       chown -R root:root "$generation"
       chmod -R u=rwX,go=rX "$generation"

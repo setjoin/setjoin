@@ -19,6 +19,12 @@ def verify_group(case, got):
         or name == "b-role-apply-requires-reason-before-file"
     ) and (error := missing(command)):
         return failed(got, error)
+    if name in ("b-office-install", "b-office-recover"):
+        op = args[1]
+        return failed(
+            got,
+            f"managed Office {op} is retired under ARCH-042; configure an external provider with `mailctl office configure`, `qualify`, and `activate`",
+        )
     import access
     import group_contract as group
     import identity

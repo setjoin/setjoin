@@ -208,7 +208,6 @@ def office(t):
     headers = {"x-audit-reason": t.flag("reason")}
     method = "POST"
     provider = "office/providers/collabora"
-    operations = "apps/collabora-code/operations"
     if op == "configure":
         method = "PUT"
         path = provider
@@ -235,33 +234,12 @@ def office(t):
             "routeRevision": 1,
             "syntheticReceiptId": int(t.flag("synthetic-receipt")),
         }
-    elif op == "activate":
-        assert t.yes
+    else:
+        assert op == "activate" and t.yes
         path = provider + "/activate"
         body = {
             "expectedGeneration": generation,
             "qualificationId": t.flag("qualification"),
             "scope": json.loads(t.flag("scope")),
-        }
-    elif op == "recover":
-        assert t.yes
-        path = operations + "/" + t.flag("operation") + "/recover"
-        body = {"expectedGeneration": generation}
-    else:
-        assert op == "install" and t.yes
-        path = operations
-        key = t.flag("idempotency-key")
-        headers["idempotency-key"] = key
-        request = {
-            "catalogRevision": 1,
-            "ingress": json.loads(t.flag("ingress")),
-            "profile": "managed-customer-proxy",
-        }
-        body = {
-            "expectedProviderGeneration": generation,
-            "idempotencyKey": key,
-            "kind": op,
-            "providerId": "collabora",
-            "request": request,
         }
     return t.render(t.request(method, path, ordered(body), headers=headers))

@@ -3520,7 +3520,8 @@ paths:
       - { name: appId, in: path, required: true, schema: { type: string, enum: [collabora-code] } }
     post:
       tags: [office]
-      summary: Request one closed managed Collabora CODE lifecycle operation
+      deprecated: true
+      summary: Retired managed Collabora CODE lifecycle operation endpoint (returns 410 Gone)
       parameters:
         - { name: X-Audit-Reason, in: header, required: true, schema: { type: string, maxLength: 1024 } }
         - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
@@ -3547,11 +3548,10 @@ paths:
                     catalogRevision: { type: integer, format: int64, minimum: 1 }
                     rollbackRevision: { type: integer, format: int64, minimum: 1 }
       responses:
-        "202": { description: New or idempotently replayed lifecycle operation }
+        "410": { description: "Managed Office delivery is retired under ARCH-042; configure an external provider instead" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
-        "409": { description: "Feature disabled, stale provider generation, or another active operation" }
 
   /api/admin/apps/{appId}/operations/{operationId}/recover:
     x-visibility: admin
@@ -3560,7 +3560,8 @@ paths:
       - { name: operationId, in: path, required: true, schema: { type: string, format: uuid } }
     post:
       tags: [office]
-      summary: Request guarded recovery of a paused managed Collabora operation
+      deprecated: true
+      summary: Retired managed Collabora operation recovery endpoint (returns 410 Gone)
       parameters:
         - { name: X-Audit-Reason, in: header, required: true, schema: { type: string, maxLength: 1024 } }
       requestBody:
@@ -3574,11 +3575,10 @@ paths:
               properties:
                 expectedGeneration: { type: integer, format: int64, minimum: 1 }
       responses:
-        "202": { description: Recovery request accepted for worker re-inventory }
+        "410": { description: "Managed Office delivery is retired under ARCH-042; configure an external provider instead" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
-        "409": { description: Operation is stale or not paused-recoverable }
 
   /api/admin/health:
     x-visibility: admin

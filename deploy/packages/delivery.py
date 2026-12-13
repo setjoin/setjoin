@@ -1,10 +1,13 @@
 """Independent host admission. This module never executes a delivered file."""
 
 import argparse
+import contextlib
+import errno
 import hashlib
 import os
 import platform
 import re
+import stat
 import tarfile
 import tempfile
 from pathlib import Path
@@ -13,6 +16,7 @@ from inventory import SIGNED, allowed, calver, mode, validate
 from trust import controlled, digest, encode, fields, host_keys, parse, read, regular, require, signed
 
 STATE = Path("/var/lib/setjoin")
+PENDING = Path("/opt/setjoin/.package-pending")
 TRANSPORTS = ("deb", "rpm", "tar.gz")
 IMAGES = ("candidate", "runtime")
 
@@ -85,37 +89,112 @@ def verify(root, keys, arch, channel, kind, image=None):
     return index
 
 
-def advance(state, index):
-    mark = state / "delivery-high-water.json"
-    for path in (state / "release-high-water.json", mark):
-        if not os.path.lexists(path):
-            continue
-        old = parse(read(path, 4096))
-        current = calver(index["version"])
-        prior = calver(old["version"])
+def prepare_state(state=STATE, *, setjoin_uid=None, owner_uid=0, check_parent=True):
+    if check_parent:
+        controlled(state.parent)
+    if os.path.lexists(state):
+        s = state.lstat()
+        require(stat.S_ISDIR(s.st_mode), "invalid state directory")
+        if s.st_uid != owner_uid or s.st_mode & 0o022:
+            if setjoin_uid is None:
+                import pwd
+
+                setjoin_uid = pwd.getpwnam("setjoin").pw_uid
+            require(s.st_uid == setjoin_uid, "unexpected state owner")
+            os.chown(state, owner_uid, owner_uid)
+            os.chmod(state, 0o755)
+    else:
+        state.mkdir(mode=0o755)
+
+
+@contextlib.contextmanager
+def _activation_lock(state):
+    import fcntl
+
+    lock_path = state / ".activation-lock"
+    expected_uid = 0 if os.geteuid() == 0 else os.geteuid()
+    if os.path.lexists(lock_path):
+        s = regular(lock_path)
+        require(s.st_uid == expected_uid and stat.S_IMODE(s.st_mode) == 0o600, "unsafe activation lock")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        st = os.fstat(fd)
         require(
-            current > prior
-            or (
-                current == prior
-                and old["manifestSha256"] == index["manifestSha256"]
-                and (path != mark or old == index)
-            ),
-            "downgrade or same-version equivocation",
+            stat.S_ISREG(st.st_mode)
+            and st.st_nlink == 1
+            and st.st_uid == expected_uid
+            and stat.S_IMODE(st.st_mode) == 0o600,
+            "unsafe activation lock",
         )
-    with tempfile.TemporaryDirectory(dir=state) as tmp:
-        pending = Path(tmp) / "mark"
-        with pending.open("xb") as f:
-            pending.chmod(0o600)
-            f.write(encode(index))
-            f.flush()
-            os.fsync(f)
-        os.replace(pending, mark)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                raise ValueError("package activation is in progress") from exc
+            raise
+        yield
+    finally:
+        os.close(fd)
 
 
-def admit(root, keys, arch, channel, kind, image, state):
+def _check_pending(pending_path, index):
+    if not os.path.lexists(pending_path):
+        return
+    s = regular(pending_path)
+    if os.geteuid() == 0:
+        require(s.st_uid == 0, "unsafe package receipt")
+    require(stat.S_IMODE(s.st_mode) == 0o600, "expected mode 0600 on package receipt")
+    pending = parse(read(pending_path, 16384))
+    fields(
+        pending,
+        "format phase fromReleaseId fromSchema toReleaseId manifestSha256 recoverySetId",
+    )
+    require(
+        pending["phase"] in ("staged", "draining", "applying", "activating", "confirming"),
+        "invalid package receipt",
+    )
+    same = (pending["toReleaseId"], pending["manifestSha256"]) == (
+        index["version"],
+        index["manifestSha256"],
+    )
+    require(same or pending["phase"] == "staged", "incomplete package activation blocks delivery")
+
+
+def advance(state, index, *, pending_path=None):
+    pending_file = PENDING if pending_path is None else pending_path
+    with _activation_lock(state):
+        _check_pending(pending_file, index)
+        mark = state / "delivery-high-water.json"
+        for path in (state / "release-high-water.json", mark):
+            if not os.path.lexists(path):
+                continue
+            old = parse(read(path, 4096))
+            current = calver(index["version"])
+            prior = calver(old["version"])
+            require(
+                current > prior
+                or (
+                    current == prior
+                    and old["manifestSha256"] == index["manifestSha256"]
+                    and (path != mark or old == index)
+                ),
+                "downgrade or same-version equivocation",
+            )
+        with tempfile.TemporaryDirectory(dir=state) as tmp:
+            pending = Path(tmp) / "mark"
+            with pending.open("xb") as f:
+                pending.chmod(0o600)
+                f.write(encode(index))
+                f.flush()
+                os.fsync(f)
+            os.replace(pending, mark)
+
+
+def admit(root, keys, arch, channel, kind, image, state, *, pending_path=None):
     try:
         index = verify(root, keys, arch, channel, kind, image)
-        advance(state, index)
+        advance(state, index, pending_path=pending_path)
         return index
     except Exception:
         # Downloads stay non-executable in the original private incoming directory.
@@ -139,6 +218,7 @@ def main():
     parser.add_argument("--image-digest")
     args = parser.parse_args()
     arch = {"x86_64": "amd64", "aarch64": "arm64", "loongarch64": "loong64"}[platform.machine()]
+    prepare_state(STATE)
     controlled(STATE)
     controlled(args.incoming)
     require(args.incoming.stat().st_mode & 0o077 == 0, "private incoming directory required")

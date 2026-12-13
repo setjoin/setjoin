@@ -32,8 +32,22 @@ this topology. Provide a matching service UID and writable search directory.
 * Place only the six runtime environment projections and referenced runtime
   certificates in `/etc/setjoin/oci/projections`. The separate private
   `owner/db-credentials.env` contains the direct DB_OWNER_DSN and is mounted
-  read-only only during migration. Provide root-only recovery files named
-  `access`, `secret`, `hmac` and `encryption` under `/etc/setjoin/oci/recovery`.
+  read-only only during migration. Keep `/etc/setjoin/oci/backup` separate for
+  `backup` service worker credentials, mount `/run/setjoin` between `runtime`
+  and `backup` for the operator control socket, and provide root-only recovery
+  files named `access`, `secret`, `hmac` and `encryption` under
+  `/etc/setjoin/oci/recovery`.
+* Take pre-upgrade recovery points and record restore proofs using the
+  `backup` Compose profile against the running `runtime` control socket:
+
+```sh
+docker compose -f deploy/oci/compose.yml --profile backup run --rm backup \
+  backup create --pre-upgrade --json --reason "create pre-upgrade recovery point"
+docker compose -f deploy/oci/compose.yml --profile backup run --rm backup \
+  backup verify "$RECOVERY_SET_ID" --json
+docker compose -f deploy/oci/compose.yml --profile backup run --rm backup \
+  backup record-restore-proof --file "$PROOF_JSON" --json
+```
 * Stage the verified candidate under `/opt/setjoin/releases` using the host
   controller. The runtime sees the parent mount so relative symlink changes
   appear without a new container. Preserve its existing systemd PID 1.

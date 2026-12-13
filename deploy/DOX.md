@@ -304,8 +304,12 @@ python3 scripts/deploy/test-socket-handoff.py --disposable-guest \
 
 For package evidence replace the command after `--` with the actual
 installation command. Add `--staged` before `--` to require the same PID for
-an opted-out upgrade. Enable `feature.device_telemetry` on the disposable
-database. The probe holds a telemetry request body after HTTP 100 Continue
+an opted-out upgrade. Both `--disposable-guest` and `--local-binary` run live
+`SyncContinuity` WebSocket and SSE checks by default (`--disposable-guest` reads
+`--sync-worker-dsn`, `DB_WORKER_DSN`, or `/etc/setjoin/config.env`; pass
+`--skip-sync` only when continuity DB seeding is unavailable). Enable
+`feature.device_telemetry` on the disposable database. The probe holds a telemetry
+request body after HTTP 100 Continue
 and sends incomplete JSON to verify the request finishes with the expected
 400 response before any device verification or storage. It also completes a
 protocol exchange on every port before, during and after the transaction.

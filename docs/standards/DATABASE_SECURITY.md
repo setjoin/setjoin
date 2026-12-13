@@ -188,9 +188,9 @@ keyed on transaction-scoped `set_config` GUCs injected by `ScopedTx` / `PolicyGa
 is the **mandatory fail-closed runtime control**. `scripts/provision-roles.sql` and
 `mailctl schema provision-roles` provision the constrained `setjoin_app` (`NOSUPERUSER
 NOBYPASSRLS`, owns nothing), `setjoin_worker` (`BYPASSRLS`, cross-tenant workers),
-`setjoin_owner` (DDL/migrations), and `setjoin_updater` roles.
+and `setjoin_owner` (DDL/migrations) roles.
 
-`setjoind`, `mailctl schema preflight`, `setjoin-updater`,
+`setjoind`, `mailctl schema preflight`,
 `install.sh`, and `upgrade.sh` all enforce Release N+1 (`FailClosedReleaseNPlus1`)
 unconditionally with zero production bypass flags (guarded by
 `scripts/guards/check-rls-fail-closed.sh`). Single-DSN permissive installs and

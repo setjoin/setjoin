@@ -383,10 +383,15 @@ class ServerRelease(unittest.TestCase):
         }
         valid_entries = [
             {
-                "sourceReleaseId": "2027.7.0-legacy_1:rc",
+                "sourceReleaseId": "2027.7.0-legacy_1.rc",
                 "schemaVersion": 335,
                 "treeSha256": "b" * 64,
-            }
+            },
+            {
+                "sourceReleaseId": "2027.8.0-bootstrap",
+                "schemaVersion": 336,
+                "treeSha256": "c" * 64,
+            },
         ]
         release, advisory = build.manifest(
             self.root, "amd64", SHA, LAST, "a" * 64, review | {"legacySources": valid_entries}
@@ -405,12 +410,12 @@ class ServerRelease(unittest.TestCase):
             [{**valid_entries[0], "extra": True}],
             [{**valid_entries[0], "sourceReleaseId": ""}],
             [{**valid_entries[0], "sourceReleaseId": "-bad"}],
+            [{**valid_entries[0], "sourceReleaseId": "2027.7.0-legacy_1:rc"}],
             [{**valid_entries[0], "sourceReleaseId": "bad/path"}],
             [{**valid_entries[0], "sourceReleaseId": "a" * 129}],
             [{**valid_entries[0], "schemaVersion": True}],
             [{**valid_entries[0], "schemaVersion": "335"}],
             [{**valid_entries[0], "schemaVersion": 334}],
-            [{**valid_entries[0], "schemaVersion": 336}],
             [{**valid_entries[0], "schemaVersion": 337}],
             [{**valid_entries[0], "treeSha256": "B" * 64}],
             [{**valid_entries[0], "treeSha256": "b" * 63}],
@@ -465,6 +470,78 @@ class ServerRelease(unittest.TestCase):
                 delivery.admit(last, self.keys, "amd64", "community", kind, None, state)
         self.assertEqual(mark.read_bytes(), accepted)
         self.assertEqual(len(list(state.glob("quarantine-*/rejection.json"))), 7)
+
+    def test_delivery_prepare_state_and_activation_coordination(self):
+        import fcntl
+
+        parent = self.tmp / "var-lib"
+        parent.mkdir()
+        pristine = parent / "setjoin"
+        delivery.prepare_state(pristine, owner_uid=os.getuid(), check_parent=False)
+        self.assertTrue(pristine.is_dir())
+        self.assertEqual(pristine.stat().st_mode & 0o777, 0o755)
+
+        legacy = self.tmp / "v335-state"
+        legacy.mkdir(mode=0o775)
+        sub = legacy / "backups"
+        sub.mkdir(mode=0o700)
+        (sub / "keep").write_text("ok")
+        with patch.object(os, "chown") as chown_mock:
+            delivery.prepare_state(
+                legacy, setjoin_uid=os.getuid(), owner_uid=os.getuid() + 1, check_parent=False
+            )
+            chown_mock.assert_called_once_with(legacy, os.getuid() + 1, os.getuid() + 1)
+        self.assertEqual(legacy.stat().st_mode & 0o777, 0o755)
+        self.assertEqual((sub / "keep").read_text(), "ok")
+
+        with self.assertRaisesRegex(ValueError, "unexpected state owner"):
+            delivery.prepare_state(
+                legacy, setjoin_uid=os.getuid() + 2, owner_uid=os.getuid() + 1, check_parent=False
+            )
+        symlink_state = parent / "symlink-state"
+        symlink_state.symlink_to(pristine)
+        with self.assertRaisesRegex(ValueError, "invalid state directory"):
+            delivery.prepare_state(symlink_state, owner_uid=os.getuid(), check_parent=False)
+
+        state = self.tmp / "state-coord"
+        state.mkdir()
+        pending_file = self.tmp / ".package-pending"
+        other_index = {
+            "format": "setjoin.delivery.v1",
+            "version": LAST,
+            "sourceCommit": SHA,
+            "arch": "amd64",
+            "channel": "community",
+            "manifestSha256": "c" * 64,
+            "publishedAt": timestamp(-1),
+            "expiresAt": timestamp(1),
+            "sha256": {k: "1" * 64 for k in ("deb", "rpm", "tar.gz", "candidate", "runtime")},
+        }
+        receipt = {
+            "format": "setjoin.package-pending.v1",
+            "phase": "applying",
+            "fromReleaseId": FIRST,
+            "fromSchema": 336,
+            "toReleaseId": "2027.9.0",
+            "manifestSha256": "d" * 64,
+            "recoverySetId": None,
+        }
+        write(pending_file, receipt, 0o600)
+        with self.assertRaisesRegex(ValueError, "incomplete package activation"):
+            delivery.advance(state, other_index, pending_path=pending_file)
+
+        write(pending_file, receipt | {"phase": "staged"}, 0o600)
+        lock_file = state / ".activation-lock"
+        fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(ValueError, "activation is in progress"):
+                delivery.advance(state, other_index, pending_path=pending_file)
+        finally:
+            os.close(fd)
+
+        delivery.advance(state, other_index, pending_path=pending_file)
+        self.assertEqual(json.loads((state / "delivery-high-water.json").read_text()), other_index)
 
     def test_native_packages(self):
         kinds = [k for k, cmd in (("deb", "dpkg-deb"), ("rpm", "rpmbuild")) if shutil.which(cmd)]

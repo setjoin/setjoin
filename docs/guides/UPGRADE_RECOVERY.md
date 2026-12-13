@@ -1,6 +1,7 @@
 # Package upgrade recovery
 
-Preserve `/opt/setjoin/.package-pending`, the package-manager result, active and
+Preserve `/opt/setjoin/.package-pending`, `/var/lib/setjoin/.activation-lock`
+coordination, the package-manager result, active and
 previous link targets, signed inventories, protected recovery evidence and
 `journalctl -u setjoind.service`. Record the phase, release IDs, manifest
 digest, schema version, PID and listener state. Redact credentials, tokens
@@ -43,7 +44,7 @@ the database and resolve all active intents and pending upgrade approvals.
 Include work requiring recovery. Preserve an independent copy of historical
 events and audit records before retirement. The first adoption requires a
 reviewed `legacySources` entry (`sourceReleaseId`, `schemaVersion` in
-`[schemaFloor, min(336, schemaVersion))`, and unique `treeSha256`) in the
+`[schemaFloor, min(336, schemaVersion)]`, and unique `treeSha256`) in the
 signed `release.json` matching the pre-package installation tree, a
 qualified dedicated DDL owner and fresh proof. If the active installation
 lacks `release.json` and is not listed in `legacySources`, admission refuses

@@ -116,7 +116,11 @@ FENCE = ROOT / ".package-maintenance"
 CONTAINER_FENCE = CONTAINER_ROOT / ".package-maintenance"
 SERVICE = "setjoind.service"
 FORMAT = "setjoin.package-pending.v1"
-REMEDY = "mailctl backup create && deploy/oci/compose-upgrade.sh"
+REMEDY = (
+    "docker compose -f deploy/oci/compose.yml --profile backup run --rm backup "
+    "backup create --pre-upgrade --json --reason 'create pre-upgrade recovery point' "
+    "&& deploy/oci/compose-upgrade.sh"
+)
 LIMIT = 16 * 1024
 VERSION = r"[0-9]{4}\.(?:[1-9]|1[0-2])\.(?:0|[1-9][0-9]*)"
 HASH = r"[0-9a-f]{64}"
@@ -738,7 +742,44 @@ def active_path():
     return path
 
 
+@contextlib.contextmanager
+def activation_lock():
+    import errno
+    import fcntl
+
+    ancestry(STATE)
+    lock_path = STATE / ".activation-lock"
+    if present(lock_path):
+        s = controlled(lock_path)
+        require(stat.S_IMODE(s.st_mode) == 0o600, f"expected mode 0600 on {lock_path}")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        s = os.fstat(fd)
+        require(
+            stat.S_ISREG(s.st_mode)
+            and s.st_nlink == 1
+            and s.st_uid == OWNER_UID
+            and stat.S_IMODE(s.st_mode) == 0o600,
+            f"unsafe {lock_path}",
+        )
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                raise ValueError("package activation already in progress") from exc
+            raise
+        yield
+    finally:
+        os.close(fd)
+
+
 def activate(data, pending, active, dest, legacy):
+    with activation_lock():
+        _activate_locked(data, pending, active, dest, legacy)
+
+
+def _activate_locked(data, pending, active, dest, legacy):
     sha = data["manifestSha256"]
     head = data["schemaVersion"]
     names = listeners()
@@ -846,7 +887,10 @@ def prepare_state():
 
 
 def show():
-    require(present(PENDING), "maintenance interlock without a package receipt")
+    if not present(PENDING) and not present(FENCE):
+        print("package: idle")
+        return 0
+    require(present(PENDING), "orphaned maintenance interlock")
     pending = receipt()
     phase = pending["phase"]
     dest = target(pending)

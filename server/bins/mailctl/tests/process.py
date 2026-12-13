@@ -307,7 +307,7 @@ def observe(binary, case):
 
 def load_cases():
     cases = []
-    for name, count in [("cases", 274), ("cases-b", 998), ("cases-c", 31)]:
+    for name, count in [("cases", 274), ("cases-b", 984), ("cases-c", 31)]:
         group = json.loads((ROOT / (name + ".json")).read_text())
         assert len(group) == count, f"{name} fixture count"
         cases.extend(group)
@@ -386,7 +386,7 @@ def main():
         from commands import verify
 
         cases = [case for case in cases if not case.get("isolated_user")]
-        assert len(cases) == 1295
+        assert len(cases) == 1281
         assert not (
             Path(pwd.getpwuid(os.geteuid()).pw_dir) / ".mailctl/config.yaml"
         ).exists(), "use an account without mailctl configuration"

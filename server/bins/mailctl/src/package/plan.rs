@@ -49,21 +49,29 @@ impl Package {
     }
 }
 
-/// Use the predecessor API only when the adjacent signed candidate explicitly
-/// admits the complete active tree. No HTTP error selects this mode.
-pub(crate) fn legacy_source() -> Result<Option<Active>> {
-    let Some(path) = active_path()? else {
-        return Ok(None);
-    };
-    if files::exists(&path.join("release.json"))? {
+/// Use the predecessor API only when the active tree is neither a signed
+/// package (`release.json`) nor a V336+ source bootstrap (`bootstrap.json`).
+fn legacy_source_in(
+    path: &Path,
+    require_root: bool,
+    admit: impl FnOnce() -> Result<Package>,
+) -> Result<Option<Active>> {
+    if files::exists(&path.join("release.json"))? || files::bootstrap_at(path, require_root)? {
         return Ok(None);
     }
-    let candidate = Package::admit(directory("")?)?;
+    let candidate = admit()?;
     let source = candidate.active()?;
     if !source.legacy {
         return Err("active generation changed".into());
     }
     Ok(Some(source))
+}
+
+pub(crate) fn legacy_source() -> Result<Option<Active>> {
+    let Some(path) = active_path()? else {
+        return Ok(None);
+    };
+    legacy_source_in(&path, true, || Package::admit(directory("")?))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -160,11 +168,16 @@ impl PackagePlan {
             }
         }
         let resumed = ledger.current > active.schema;
-        if resumed
+        let missing_suffix = resumed
             && MIGRATIONS
                 .iter()
-                .any(|m| m.0 > active.schema && m.0 <= ledger.current && !seen.contains(&m.0))
-        {
+                .any(|m| m.0 > active.schema && m.0 <= ledger.current && !seen.contains(&m.0));
+        let missing_packaged_provenance = !active.legacy
+            && ledger.current >= 336
+            && MIGRATIONS
+                .iter()
+                .any(|m| m.0 >= 336 && m.0 <= ledger.current && !seen.contains(&m.0));
+        if missing_suffix || missing_packaged_provenance {
             return Err("incomplete committed migration evidence".into());
         }
         let versions = MIGRATIONS[installed.len()..].iter().map(|m| m.0).collect();
@@ -238,7 +251,7 @@ fn crossings(active: &Active, r: &Release) -> Result<(Vec<i32>, Vec<String>)> {
             releases.push(b.clone())
         }
     }
-    if active.legacy && !steps.contains(&336) {
+    if active.legacy && active.schema < 336 && !steps.contains(&336) {
         return Err("legacy cutover requires V336".into());
     }
     Ok((steps, releases))
@@ -416,20 +429,23 @@ mod tests {
             )
             .unwrap()
         };
-        let plan_same = PackagePlan::derive_with(&active, &pkg_same, make_ledger_336(), &evidence, |_| {
-            Ok(prior.clone())
-        })
-        .unwrap();
+        let plan_same =
+            PackagePlan::derive_with(&active, &pkg_same, make_ledger_336(), &evidence, |_| {
+                Ok(prior.clone())
+            })
+            .unwrap();
         assert!(plan_same.versions.is_empty());
         assert!(!plan_same.requires_recovery());
 
         // Case 2: tampered file digest in prior release inventory or evidence is rejected.
         let mut tampered_prior = prior.clone();
         tampered_prior.files[0].sha256 = "0".repeat(64);
-        assert!(PackagePlan::derive_with(&active, &pkg_same, make_ledger_336(), &evidence, |_| {
-            Ok(tampered_prior.clone())
-        })
-        .is_err());
+        assert!(
+            PackagePlan::derive_with(&active, &pkg_same, make_ledger_336(), &evidence, |_| {
+                Ok(tampered_prior.clone())
+            })
+            .is_err()
+        );
 
         let tampered_evidence = vec![MigrationEvidence {
             schema_version: evidence[0].schema_version,
@@ -438,12 +454,14 @@ mod tests {
             migration_id: evidence[0].migration_id.clone(),
             migration_sha256: "0".repeat(64),
         }];
-        assert!(
-            PackagePlan::derive_with(&active, &pkg_same, make_ledger_336(), &tampered_evidence, |_| {
-                Ok(prior.clone())
-            })
-            .is_err()
-        );
+        assert!(PackagePlan::derive_with(
+            &active,
+            &pkg_same,
+            make_ledger_336(),
+            &tampered_evidence,
+            |_| { Ok(prior.clone()) }
+        )
+        .is_err());
 
         // Case 3: n > prior.schema_floor requires matching prior.migrations classification,
         // and a hypothetical V337 step checks its own classification against prior.migrations.
@@ -515,5 +533,75 @@ mod tests {
             check_prior_migration(&unlisted_337, &active_337, &evidence_337, 337, v337_name)
                 .is_err()
         );
+
+        // R2-S1: packaged >= V336 installations must reject missing evidence or missing
+        // prior manifests even on same-schema preflight (ledger.current == active.schema).
+        assert!(
+            PackagePlan::derive_with(&active, &pkg_same, make_ledger_336(), &[], |_| {
+                Ok(prior.clone())
+            })
+            .is_err()
+        );
+        assert!(
+            PackagePlan::derive_with(&active, &pkg_same, make_ledger_336(), &evidence, |_| Err(
+                "missing historical manifest".into()
+            ),)
+            .is_err()
+        );
+
+        // Unsigned bootstrap at V336 remains explicitly allowed before package adoption.
+        let legacy_336 = Active {
+            version: "2027.1.0-bootstrap".into(),
+            schema: 336,
+            registry: COMPILED_REGISTRY_DIGEST.into(),
+            legacy: true,
+            digest: "a".repeat(64),
+        };
+        assert!(PackagePlan::derive_with(
+            &legacy_336,
+            &pkg_same,
+            make_ledger_336(),
+            &[],
+            |_| unreachable!("legacy bootstrap should not load historical manifest"),
+        )
+        .is_ok());
+
+        // R2-S2 / R2-P3: reject ':' in legacy sourceReleaseId and admit schemaVersion 336.
+        let mut legacy_rel = prior.clone();
+        legacy_rel.version = "2027.2.0".into();
+        legacy_rel.legacy_sources = vec![Legacy {
+            source_release_id: "2027.1.0-legacy_1.rc".into(),
+            schema_version: 336,
+            tree_sha256: "a".repeat(64),
+        }];
+        legacy_rel.validate(false).unwrap();
+        legacy_rel.legacy_sources[0].source_release_id = "2027.1.0-legacy_1:rc".into();
+        assert!(legacy_rel.validate(false).is_err());
+
+        // R2-P3: V336 bootstrap-* directory with bootstrap.json returns Ok(None) without
+        // invoking Package::admit; pre-V336 directory without bootstrap.json triggers admit.
+        let base_dir =
+            std::env::temp_dir().join(format!("sj-p3-{}", crate::part_b::new_uuid().unwrap()));
+        let boot_dir = base_dir.join("bootstrap-abcd");
+        let legacy_dir = base_dir.join("source-v335");
+        std::fs::create_dir_all(&boot_dir).unwrap();
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(
+            boot_dir.join("bootstrap.json"),
+            r#"{"format":"setjoin.bootstrap.v1","schemaVersion":336}"#,
+        )
+        .unwrap();
+        let mut admitted = false;
+        assert_eq!(
+            legacy_source_in(&boot_dir, false, || {
+                admitted = true;
+                Err("unexpected admit".into())
+            })
+            .unwrap(),
+            None
+        );
+        assert!(!admitted);
+        assert!(legacy_source_in(&legacy_dir, false, || Err("admit invoked".into())).is_err());
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

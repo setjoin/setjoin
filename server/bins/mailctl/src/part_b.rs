@@ -3044,93 +3044,16 @@ fn office(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), F
             serde_json::json!({"expectedGeneration":generation,"qualificationId":f.get("qualification"),"scope":scope}),
         );
     }
-    if action == "install" {
-        let f = crate::flags::parse(
-            "office install",
-            args,
-            &[
-                "provider",
-                "generation",
-                "profile",
-                "ingress",
-                "reason",
-                "idempotency-key",
-            ],
-            &[],
-            false,
-        );
-        let generation = f.get("generation").parse::<i64>().unwrap_or(0);
-        if !f.positional.is_empty() || generation <= 0 {
-            return Err("usage: mailctl office install --generation N --profile managed-customer-proxy --ingress JSON --reason TEXT --yes".into());
-        }
-        if !o.yes {
-            return Err(
-                "managed CODE installation changes the local container runtime; re-run with --yes"
-                    .into(),
-            );
-        }
-        let key = if f.get("idempotency-key").is_empty() {
-            new_uuid()?
-        } else {
-            f.get("idempotency-key").into()
-        };
-        if uuid(&key).is_none_or(|s| s != key) {
-            return Err("--idempotency-key must be one canonical UUID".into());
-        }
-        let ingress = json_object(
-            flag_default(&f, "ingress", "{}"),
-            "--ingress must be a JSON object: ",
-        )?;
-        return office_mutation(
-            api,
-            o,
-            "POST",
-            "/admin/apps/collabora-code/operations",
-            f.get("reason"),
-            &key,
-            serde_json::json!({"kind":"install","providerId":flag_default(&f,"provider","collabora"),"expectedProviderGeneration":generation,"idempotencyKey":key,"request":{"profile":flag_default(&f,"profile","managed-customer-proxy"),"ingress":ingress,"catalogRevision":1}}),
-        );
-    }
-    if action == "recover" {
-        let f = crate::flags::parse(
-            "office recover",
-            args,
-            &["operation", "generation", "reason"],
-            &[],
-            false,
-        );
-        let generation = f.get("generation").parse::<i64>().unwrap_or(0);
-        if !f.positional.is_empty() || generation <= 0 {
-            return Err(
-                "usage: mailctl office recover --operation UUID --generation N --reason TEXT --yes"
-                    .into(),
-            );
-        }
-        let operation = f.get("operation");
-        if uuid(operation).is_none_or(|s| s != operation) {
-            return Err("--operation must be one canonical UUID".into());
-        }
-        if !o.yes {
-            return Err(
-                "managed CODE recovery re-inventories local runtime state; re-run with --yes"
-                    .into(),
-            );
-        }
-        return office_mutation(
-            api,
-            o,
-            "POST",
-            &format!("/admin/apps/collabora-code/operations/{operation}/recover"),
-            f.get("reason"),
-            "",
-            serde_json::json!({"expectedGeneration":generation}),
-        );
+    if action == "install" || action == "recover" {
+        return Err(format!(
+            "managed Office {action} is retired under ARCH-042; configure an external provider with `mailctl office configure`, `qualify`, and `activate`"
+        ).into());
     }
     if action == "doctor" || action == "diagnostics" {
         return office_report(api, o, action, args);
     }
     // office actions
-    Err(format!("unknown office action: {action} (try: doctor, diagnostics, status, configure, qualify, activate, install, recover)").into())
+    Err(format!("unknown office action: {action} (try: doctor, diagnostics, status, configure, qualify, activate)").into())
 }
 
 pub(super) fn flag_default<'a>(f: &'a crate::flags::Flags, key: &str, default: &'a str) -> &'a str {

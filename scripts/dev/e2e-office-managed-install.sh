@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Disposable browser-to-reducer-to-updater-to-Docker Collabora install lane.
+# Disposable browser-to-reducer retired-managed-install boundary E2E lane.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -9,7 +9,6 @@ DB_NAME="${E2E_DB_NAME:-mailserver_office_install_e2e}"
 GATEWAY_PORT="${E2E_GATEWAY_PORT:-8188}"
 BASE="http://127.0.0.1:${GATEWAY_PORT}"
 RESULTS="$WEBMAIL/test-results/office-managed-install"
-UPDATER_BIN="${TMPDIR:-/tmp}/setjoin-e2e-${DB_NAME}-${GATEWAY_PORT}/setjoin-updater"
 STACK_PID=""
 
 cleanup() {
@@ -45,7 +44,7 @@ psql "postgres://mail@127.0.0.1:5432/${DB_NAME}?sslmode=disable" -X -v ON_ERROR_
 (cd "$WEBMAIL" && \
   E2E_MANAGED_OFFICE=1 E2E_SERVER="$BASE" E2E_DB_NAME="$DB_NAME" E2E_GATEWAY_PORT="$GATEWAY_PORT" \
   E2E_DB_DSN="postgres://mail@127.0.0.1:5432/${DB_NAME}?sslmode=disable" \
-  SETJOIN_UPDATER_BIN="$UPDATER_BIN" PLAYWRIGHT_JSON_OUTPUT_FILE="$RESULTS/playwright.json" \
+  PLAYWRIGHT_JSON_OUTPUT_FILE="$RESULTS/playwright.json" \
   bash "$ROOT/scripts/ci/playwright-supported.sh" -- npx playwright test \
     e2e/office-managed-install.spec.ts --project=admin-chromium)
 

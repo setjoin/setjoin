@@ -5,8 +5,7 @@ bottom; each step names the exact command and the expected output.
 
 > **Architecture in one line:** business logic lives in PL/pgSQL reducers
 > under `sql/reducers/`. The canonical Rust
-> server (`server/`: `setjoind`, `mailctl`, `asrbotd`,
-> `setjoin-updater`) translates protocols and orchestrates requests (Go deleted in
+> server (`server/`: `setjoind`, `mailctl`, `asrbotd`) translates protocols and orchestrates requests (Go deleted in
 > `#142`, [`ARCH-031`](docs/adr/ARCH-031-go-is-deleted.md)).
 > Read [`AGENTS.md`](AGENTS.md) (project rules + the per-area doc index) and
 > [`CONTEXT.md`](CONTEXT.md) (the domain glossary) before changing code.
@@ -17,7 +16,7 @@ Versions match `server/Cargo.toml` and the build scripts — install at least th
 
 | Tool         | Version | Why                                              |
 |--------------|---------|--------------------------------------------------|
-| Rust (`cargo` + `rustfmt` + `clippy` + `llvm-tools`) | 1.97.1+ (CI: 1.99+) | canonical server binaries (`setjoind`, `mailctl`, `asrbotd`, `setjoin-updater`) and client native crates |
+| Rust (`cargo` + `rustfmt` + `clippy` + `llvm-tools`) | 1.97.1+ (CI: 1.99+) | canonical server binaries (`setjoind`, `mailctl`, `asrbotd`) and client native crates |
 | Node + npm   | 20+     | webmail (Svelte 5 / Vite 8)                       |
 | PostgreSQL   | 18+     | server **and** `psql` client; all data + logic   |
 | pg_prove     | any     | pgTAP runner (`cpan TAP::Parser::SourceHandler::pgTAP`) |
@@ -136,7 +135,7 @@ bash scripts/ci/worktree-gate.sh mailserver_test2
 ## Other commands
 
 ```bash
-bash scripts/ci/build.sh            # build setjoin-server, setjoin-auth, mailctl, asrbotd, setjoin-updater
+bash scripts/ci/build.sh            # build setjoind, mailctl, asrbotd
 bash scripts/guards/check-server-rust.sh # run Rust server workspace + conformance gates
 bash scripts/ci/lint.sh             # Rust + web type/ESLint/Stylelint checks
 bash scripts/ci/quality.sh fast     # all authored-language change-time checks
@@ -208,7 +207,7 @@ npm test           # Vitest
 |-----------------|--------------------------------|
 | Project rules + index | [`AGENTS.md`](AGENTS.md)  |
 | Domain glossary | [`CONTEXT.md`](CONTEXT.md)      |
-| Rust server (`setjoind`, `mailctl`, `asrbotd`, `setjoin-updater`) | [`server/AGENTS.md`](server/AGENTS.md) |
+| Rust server (`setjoind`, `mailctl`, `asrbotd`) | [`server/AGENTS.md`](server/AGENTS.md) |
 | SQL schema, reducers & pgTAP | [`sql/AGENTS.md`](sql/AGENTS.md) |
 | Webmail SvelteKit SPA | [`webmail/AGENTS.md`](webmail/AGENTS.md) |
 | Deployment templates & scripts | [`deploy/AGENTS.md`](deploy/AGENTS.md) |
