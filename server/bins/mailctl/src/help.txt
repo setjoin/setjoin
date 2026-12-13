@@ -23,14 +23,18 @@ Commands:
           purge-schedule|purge-approve|purge-deny|purge-cancel|purge-execute
   schema check|apply|preflight|provision-roles
   bootstrap-admin    Create the first administrator through the local database authority
-  backup run|list|create --pre-upgrade|verify --pre-upgrade <id>
+  package verify [--package DIR] --json
+    schema preflight [--package DIR] [--json]
+    schema apply --yes [--handoff] [--package DIR]
+  backup run|list|create|verify|record-restore-proof
+    backup create [--pre-upgrade] [--json] [--unix-socket PATH]
+    backup verify [--pre-upgrade] [--json] [--unix-socket PATH] <id>
+    backup record-restore-proof --file FILE [--json] [--unix-socket PATH]
   backup-db          Operator pg_dump -> backup bucket (no gateway)
   restore            Restore through the local filesystem-permissioned control socket
   entitlement import|show  Verify and atomically install an offline Enterprise entitlement
   exchange-a0        Internal read-only A0/v0 Exchange discovery reports and attestations
   exchange assess    V1A Exchange replacement assessment (preflight/sample/collect/inspect/report/import/diagnose)
-  upgrade status|watch|cancel|history|diagnostics
-  auto-update status|enable|disable
   system status|restart|stop
   dane generate      Generate TLSA DNS record from server certificate
   tls status         Show TLS certificate status and expiry

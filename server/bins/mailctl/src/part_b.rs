@@ -108,7 +108,6 @@ pub(super) fn execute(
         "eap" => eap(api, o, action, args),
         "mailbox" => mailbox(api, o, action, args),
         "audit" => audit(api, o, action, args),
-        "upgrade" => upgrade(api, o, action, args),
         "quarantine" => quarantine(api, o, action, args),
         "feature" => feature(api, o, action, args),
         "device" => device(api, o, action, args),
@@ -596,187 +595,8 @@ pub(super) fn owns(cmd: &str) -> bool {
     }
     matches!(
         cmd,
-        "feature"
-            | "device"
-            | "policy"
-            | "quarantine"
-            | "upgrade"
-            | "audit"
-            | "mailbox"
-            | "eap"
-            | "ca"
+        "feature" | "device" | "policy" | "quarantine" | "audit" | "mailbox" | "eap" | "ca"
     )
-}
-
-fn upgrade(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Failure> {
-    if action == "status" {
-        let v = api.with_headers("GET", "/admin/system/upgrades", None, true, &[], 2 << 20)?;
-        o.output(&v);
-        return Ok(());
-    }
-    if action == "history" {
-        let v = api.with_headers("GET", "/admin/system/upgrades", None, true, &[], 2 << 20)?;
-        if o.json {
-            o.output(&v["history"]);
-        } else {
-            for t in array(&v["history"]) {
-                println!(
-                    "{}  {}  {}  {}",
-                    crate::client::display_value(&t["createdAt"]),
-                    crate::client::display_value(&t["intentId"]),
-                    crate::client::display_value(&t["releaseId"]),
-                    crate::client::display_value(&t["state"])
-                );
-            }
-        }
-        return Ok(());
-    }
-    if action == "watch" {
-        let id = canonical(
-            &need(
-                args,
-                1,
-                "usage: mailctl upgrade watch <intent-id> [--interval 2s] [--timeout 10m]",
-            )?[0],
-        )?;
-        let fs = crate::flags::parse(
-            "upgrade watch",
-            &args[1..],
-            &["interval", "timeout"],
-            &[],
-            false,
-        );
-        let interval = duration(if fs.set("interval") {
-            fs.get("interval")
-        } else {
-            "2s"
-        });
-        let timeout = duration(if fs.set("timeout") {
-            fs.get("timeout")
-        } else {
-            "10m"
-        });
-        if !fs.positional.is_empty()
-            || interval.is_none_or(|d| d.as_secs_f64() < 0.25 || d.as_secs() > 60)
-            || timeout.is_none_or(|d| d.is_zero() || d.as_secs() > 86400)
-        {
-            return Err("invalid watch interval or timeout".into());
-        }
-        let interval = interval.unwrap();
-        let timeout = timeout.unwrap();
-        let deadline = std::time::Instant::now() + timeout;
-        let mut prior = String::new();
-        loop {
-            let v = api.with_headers(
-                "GET",
-                &format!("/admin/system/upgrades/intents/{id}"),
-                None,
-                true,
-                &[],
-                1 << 20,
-            )?;
-            let state = text(&v, "state");
-            if state != prior {
-                if o.json {
-                    o.output(&v);
-                } else {
-                    println!("{}  {state}", crate::client::display_value(&v["updatedAt"]));
-                }
-                prior = state.into();
-            }
-            if [
-                "verified",
-                "rolled_back",
-                "failed",
-                "recovery_required",
-                "cancelled",
-                "expired",
-            ]
-            .contains(&state)
-            {
-                return if ["verified", "rolled_back", "cancelled"].contains(&state) {
-                    Ok(())
-                } else {
-                    Err(format!("upgrade reached terminal state {state}").into())
-                };
-            }
-            if std::time::Instant::now() + interval > deadline {
-                return Err(
-                    format!("upgrade watch timed out after {}", duration_text(timeout)).into(),
-                );
-            }
-            #[allow(
-                clippy::disallowed_methods,
-                reason = "synchronous mailctl CLI upgrade watch polling loop"
-            )]
-            std::thread::sleep(interval);
-        }
-    }
-    if action == "cancel" {
-        let id = canonical(
-            &need(
-                args,
-                1,
-                "usage: mailctl upgrade cancel <intent-id> --generation <n> --reason <text>",
-            )?[0],
-        )?;
-        let fs = crate::flags::parse(
-            "upgrade cancel",
-            &args[1..],
-            &["generation", "reason"],
-            &[],
-            false,
-        );
-        if !fs.positional.is_empty() {
-            return Err("invalid cancel arguments".into());
-        }
-        canonical(fs.get("generation")).map_err(|_| "invalid --generation")?;
-        let reason = fs.get("reason");
-        if reason.len() < 8 || reason.len() > 1024 {
-            return Err("--reason must contain 8-1024 characters".into());
-        }
-        let v = api.with_headers(
-            "POST",
-            &format!("/admin/system/upgrades/intents/{id}/cancel"),
-            Some(serde_json::json!({"expectedGeneration":fs.get("generation"),"reason":reason})),
-            true,
-            &[("X-Audit-Reason", reason.into())],
-            0,
-        )?;
-        o.output(&v);
-        return Ok(());
-    }
-    if action == "diagnostics" {
-        let id = canonical(
-            &need(
-                args,
-                1,
-                "usage: mailctl upgrade diagnostics <intent-id> --output <file>",
-            )?[0],
-        )?;
-        let fs = crate::flags::parse("upgrade diagnostics", &args[1..], &["output"], &[], false);
-        if !fs.positional.is_empty() || fs.get("output").is_empty() {
-            return Err("--output is required".into());
-        }
-        let v = api.with_headers(
-            "GET",
-            &format!("/admin/system/upgrades/intents/{id}/diagnostics"),
-            None,
-            true,
-            &[],
-            1 << 20,
-        )?;
-        let data = format!("{}\n", crate::client::json_text(&v, true));
-        publish_new(fs.get("output"), data.as_bytes())
-            .map_err(|e| format!("write diagnostics output: {e}"))?;
-        println!("Sanitized diagnostics written to {}", fs.get("output"));
-        return Ok(());
-    }
-    // upgrade actions
-    Err(format!(
-        "unknown upgrade action: {action} (try: status, watch, cancel, history, diagnostics)"
-    )
-    .into())
 }
 
 fn audit(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Failure> {
@@ -849,16 +669,6 @@ fn audit(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), Fa
     Err(format!("unknown audit action: {action} (try: export, verify-chain)").into())
 }
 
-fn canonical(raw: &str) -> Result<String, Failure> {
-    if raw
-        .parse::<i64>()
-        .is_ok_and(|n| n > 0 && n.to_string() == raw)
-    {
-        Ok(raw.into())
-    } else {
-        Err(format!("invalid decimal identifier {raw:?}").into())
-    }
-}
 pub(super) fn duration(raw: &str) -> Option<std::time::Duration> {
     let mut s = raw;
     let mut total = 0.0;

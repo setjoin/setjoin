@@ -25,9 +25,6 @@ def options():
     add("mailbox", "purge-schedule", "generation preview-digest approver-user reason")
     add("mailbox", "purge-approve|purge-deny", "comment")
     add("mailbox", "purge-cancel|purge-execute", "reason")
-    add("upgrade", "watch", "interval timeout")
-    add("upgrade", "cancel", "generation reason")
-    add("upgrade", "diagnostics", "output")
     for group, opts in [
         ("ca", "name desc state enabled scope target conditions actions"),
         (
@@ -164,7 +161,7 @@ OFFICE_USAGE = {
 
 
 def verify_flags(case, got):
-    assert set(OPTIONS) == set(DEFINITIONS) and len(OPTIONS) == 96
+    assert set(OPTIONS) == set(DEFINITIONS) and len(OPTIONS) == 93
     args = case["args"]
     command = next(
         (k for k in OPTIONS if k and args[: len(k.split())] == k.split()), ""
@@ -201,12 +198,7 @@ def verify_flags(case, got):
     output = (error + "\n" if error else "") + doc
     if command in EARLY_EXIT:
         return check(got, err=output, code=2 if error else 0)
-    reasons = {
-        "upgrade watch": "invalid watch interval or timeout",
-        "upgrade cancel": "invalid cancel arguments",
-        "upgrade diagnostics": "--output is required",
-    }
-    reasons.update({k: f"usage: mailctl {k} {v}" for k, v in OFFICE_USAGE.items()})
+    reasons = {k: f"usage: mailctl {k} {v}" for k, v in OFFICE_USAGE.items()}
     failed(got, reasons.get(command, error or "flag: help requested"), prefix=output)
 
 
@@ -217,7 +209,6 @@ def unknown(group, op, got):
         )
     actions = {
         "mailbox": "",
-        "upgrade": "status watch cancel history diagnostics",
         "ca": "list create update delete reorder export import validate apply diff plan fmt migrate promote init why simulate coverage doctor explain install-pack pack signin-log",
         "eap": "list create update delete apply reorder",
         "device": "list show events policy lock unlock wipe",
@@ -296,9 +287,6 @@ def missing(command):
             "mailbox purge-" + op: "<purge-id> --reason TEXT"
             for op in ("cancel", "execute")
         },
-        "upgrade watch": "<intent-id> [--interval 2s] [--timeout 10m]",
-        "upgrade cancel": "<intent-id> --generation <n> --reason <text>",
-        "upgrade diagnostics": "<intent-id> --output <file>",
         "ca validate": "[--strict] <file.json>",
         "ca why": "<email-or-user-id>",
         "device wipe": "<device_id> [--level account|device]",

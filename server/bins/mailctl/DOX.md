@@ -5,10 +5,10 @@ for operator database access. Server-family dependencies belong in the server.
 
 ## Commands
 
-- Part A (#352), 13 groups, all actions `user`, `domain`, `health`, `webhook`,
-  `config`, `migration`, `auto-update`, `system`, `tls`, `spam`, `storage`, `ad`,
+- Part A (#352), 12 groups, all actions `user`, `domain`, `health`, `webhook`,
+  `config`, `migration`, `system`, `tls`, `spam`, `storage`, `ad`,
   `ldap`. Also the argv/help/version shell and shared REST/config reader.
-- Part B (#353), 13 groups, all actions `mailbox`, `upgrade`, `ca`, `eap`,
+- Part B (#353), 12 groups, all actions `mailbox`, `ca`, `eap`,
   `device`, `policy`, `quarantine`, `identity`, `feature`, `office`, `audit`,
   `approval`, `role`, plus `login` and `logout` (credential configuration).
 - #354: direct DB (`schema`, `bootstrap-admin`, `scim`, `smime`, `push`, `sources`).
@@ -42,11 +42,11 @@ polling, structured problem exits and bounded downloads run through the API.
 `identity_checks.rs` and `identity_source_doc.rs` validate identity documents.
 Exports and diagnostics verify checksums and refuse non-regular destinations
 and symlinks. Publication uses a same-directory temporary file, chmod 0600,
-fsync, atomic publication and cleanup. Upgrade diagnostics are create-only.
+fsync, atomic publication and cleanup.
 
 `wire_b.rs` defines typed output fields, null defaults, omissions and raw JSON
 slots. Edit it and the runtime flag declarations directly. `flags_b.json`
-defines 96 local flag sets. Keep flag type, help, exit code and stream behavior
+defines 93 local flag sets. Keep flag type, help, exit code and stream behavior
 covered for each command. `ca_schema.rs` owns offline CA validation and
 `ca_errors.json` supplies the operator diagnostics.
 
@@ -86,7 +86,7 @@ only synthetic credentials. Do not run against an existing operator config.
 
 `tests/process.py` accepts `commands`, `accounts`, `wire` and `self-test`
 followed by the absolute binary path. The three input files `cases.json`,
-`cases-b.json` and `cases-c.json` supply 270, 1030 and 31 invocations.
+`cases-b.json` and `cases-c.json` supply 274, 998 and 31 invocations.
 The command checks use loopback HTTP peers and verify the method, route,
 authorization, content type, audit and idempotency headers, exact request
 bytes, exit code, streams and file effects. Host, port and HTTP transport
@@ -188,28 +188,80 @@ See the [backup crate](../../crates/backup/DOX.md) for
 the separate disposable DSN, capacity preflight and real pg_dump tests.
 Other CLI database checks retain `TEST_DB_DSN`.
 
-`backup create/verify --pre-upgrade` binds authenticated installation/timeline,
-immutable gateway blob/config backup, a repeatable-read exported owner snapshot,
-restore list, counts, feature-toggle digest and external protected-key evidence.
-Every artifact and inventory blob is read and hashed before the HMAC manifest is
-published last. Verification enforces identity and 24-hour freshness before
-registering evidence through the authenticated API. No PostgreSQL tools or DSN
-are needed to verify. `tests/recovery.py` restores the exported dump and tests
-independently signed sets, HMAC, timeline, installation, locator, freshness,
-component, blob and protected-key failures. Only verified sets are registered.
-PostgreSQL child processes receive credentials through their environment.
+Use `backup create [--json]` and `backup verify [--json] <uuid>`. Both still
+accept `--pre-upgrade`. Create requires a separate direct `DB_BACKUP_DSN` for
+a read-only `setjoin_worker` snapshot. It compares the gateway backup with
+the exported snapshot, runs pg_dump and pg_restore --list and verifies the
+uploaded components before publishing the signed manifest. Verify needs no
+PostgreSQL tools or DSNs. It can register a fully verified set after interrupted
+publication. Check the registration acknowledgement and read back the tuple.
 
-The owner schema-reset/exported-snapshot connection honors PGPASSFILE and the
-operator's default .pgpass, matching external PostgreSQL tools. The credential
-file stays in the environment. Keep passwords out of argv. A protocol peer
-checks this fallback without querying or mutating a database.
+Use an authenticated operator account with unconfined `system.upgrade` and
+the private `/operator/backup/` API on `/run/setjoin/control.sock`. Override
+the socket with `--unix-socket` or `SETJOIN_CONTROL_SOCKET`. Only an adjacent
+signed candidate matching the complete pre-V336 installation tree selects
+the legacy API. The predecessor command is
+`mailctl backup create --pre-upgrade --json --reason "create pre-upgrade recovery point"`.
+Transport and authorization errors fail the command.
+`backup record-restore-proof --file FILE [--json]` submits an operator's
+isolated rehearsal evidence. Include proofId, recoverySetId, targetId,
+provedAt, reason and true checks for isolated, schema, login, mail, blob,
+protectedConfig and productionEndpointsAbsent. Recording evidence does
+not perform a rehearsal. See [the process cases](tests/recovery.py).
+
+Keep `BACKUP_ENDPOINT`, `BACKUP_REGION`, `BACKUP_BUCKET`, `BACKUP_ACCESS_KEY_FILE`,
+`BACKUP_SECRET_KEY_FILE`, `RECOVERY_SET_HMAC_KEY_FILE` and `DB_ENCRYPTION_KEY_FILE`
+in the operator profile. Set `RECOVERY_PROTECTED_KEY_ID` there if the key ID
+differs from `db-encryption-key`. Keep private files mode 0600. PostgreSQL clients can
+use PGPASSFILE or the operator's default .pgpass. Keep passwords out of argv.
+
+## Package verification and schema handoff (#778)
+
+`version` prints the shared build version. Run the candidate's
+`package verify [--package DIR] --json` under the host install lock.
+The default inventory is adjacent to the CLI. The verifier needs no account
+or database. It verifies two independent Ed25519 signatures with
+`/etc/setjoin/release-roots.json`, the exact release inventory, webmail build,
+embedded SQL classifications and compiled registry. A separately signed
+advisory is optional. Discard invalid or rolled-back advisory metadata and
+retain authenticated expired dates for the stale status. The root-controlled
+`/var/lib/setjoin` holds the durable release-high-water.json and private
+quarantine directories. Keep signed release metadata in digest-keyed
+`release-<sha256>` directories there even after payload pruning. V336 and
+later migration rows are checked against their original manifests. Rejections retain safe metadata and copy regular
+payloads from `/usr/lib/setjoin/packages/<generation>` without execute bits.
+The host owns staging, the pending receipt and switching `/opt/setjoin/current`
+to a relative `releases/<generation>` target.
+
+`schema preflight` retains the RLS report. With `--package DIR --json` it
+prints the locked migration plan. Exit 0 means ready, 1 means a validation
+or operational failure and 2 means missing or unusable recovery evidence.
+For exit 2 run `mailctl backup create && setjoinctl upgrade`. The migration
+job reads registered evidence directly without an admin token. Legacy
+selection additionally needs the isolated backup worker connection.
+
+Use direct `DB_OWNER_DSN` for DDL. A legacy split store must provide its
+direct `DB_DIRECT_OWNER_DSN` when the owner URL is pooled. The login must
+be the database owner setjoin_owner without superuser or RLS bypass.
+Managed changes use `schema apply --yes --handoff --package DIR`. One session
+holds advisory lock (21322, 21840) through provisioning and activation.
+Each NDJSON line is limited to 16 KiB. Match manifestSha256 on prepared,
+continue, schemaReady and activated, in that order. Diagnostics go to stderr.
+The first legacy cutover, major or destructive SQL and crossed major releases
+require a verified recovery point. Recheck the registration and clocks after
+drain. Apply the protected range atomically. Independent additive steps can
+resume only with exact package evidence. Retry provisioning after a committed
+range without repeating its SQL.
 
 ## Schema and upgrade rehearsals
 
 The setjoin-schema crate embeds migrations from `sql/dbschema`. Direct schema
 tests derive the current and previous migrations from that catalog, check CLI
 output, preflight diagnostics and committed versions, and require rollback.
-The direct suite rebuilds the actual predecessor from the numbered files in
+Use `TEST_OWNER_DSN` for a provisioned login. A dormant owner with no password
+is enabled temporarily under the same advisory lock (21322, 545) used by
+the pg role tests. The fixture restores its prior database ownership and
+dormant login on cleanup. The direct suite rebuilds the actual predecessor from the numbered files in
 [an isolated fixture](tests/schema_preimage.py) on the assigned loopback
 `TEST_DB_DSN`. It checks the database name, test marker and complete versions,
 preserves and restores the fixture, and requires eight client tables at V332

@@ -407,7 +407,7 @@
     ]
   },
   {
-    "name": "c-backup-create-pre-upgrade-required",
+    "name": "c-backup-create-worker-required",
     "args": [
       "backup",
       "create"

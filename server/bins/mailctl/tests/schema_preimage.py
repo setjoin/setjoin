@@ -1,8 +1,11 @@
 """Build the actual previous catalog on the assigned disposable CLI fixture."""
 
+import contextlib
+import fcntl
 import json
 import os
 import re
+import secrets
 import subprocess
 import tempfile
 import urllib.parse
@@ -39,6 +42,91 @@ def require_fixture(dsn):
         )
 
 
+@contextlib.contextmanager
+def advisory_lock(dsn, number):
+    with subprocess.Popen(
+        ["psql", clean_dsn(dsn), "-XwqAt", "-v", "ON_ERROR_STOP=1"],
+        env=pg_env(dsn),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as lock:
+        try:
+            lock.stdin.write(
+                "SET statement_timeout='60s'; "
+                f"SELECT 'locked' FROM pg_advisory_lock(21322,{number});\n"
+            )
+            lock.stdin.flush()
+            assert lock.stdout.readline().strip() == "locked"
+            yield
+        finally:
+            lock.stdin.close()
+            assert lock.wait(timeout=10) == 0
+
+
+@contextlib.contextmanager
+def migration_owner(dsn):
+    """Never overwrite a login or password shared by another fixture."""
+    require_fixture(dsn)
+    target = urllib.parse.urlsplit(clean_dsn(dsn))
+    owner = os.environ.get("TEST_OWNER_DSN")
+    # Share the PG role fixture lock with pg/tests/rls_preflight.rs.
+    with (
+        open("/tmp/setjoin-test-dormant-owner.lock", "a") as guard,
+        advisory_lock(dsn, 545),
+    ):
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        temporary = not owner
+        if temporary:
+            if sql(
+                dsn,
+                """SELECT NOT rolcanlogin AND rolpassword IS NULL
+                   FROM pg_authid WHERE rolname='setjoin_owner'""",
+            ) != "t":
+                raise RuntimeError("existing owner login requires TEST_OWNER_DSN")
+            password = secrets.token_hex(24)
+            host = target.netloc.rsplit("@", 1)[-1]
+            owner = target._replace(
+                netloc=f"setjoin_owner:{password}@{host}"
+            ).geturl()
+        info = urllib.parse.urlsplit(clean_dsn(owner))
+        assert info.username == "setjoin_owner"
+        assert (info.hostname, info.port, info.path, info.query) == (
+            target.hostname, target.port, target.path, target.query
+        )
+        database = urllib.parse.unquote(target.path[1:])
+        previous = sql(
+            dsn,
+            "SELECT quote_ident(pg_get_userbyid(datdba)) FROM pg_database "
+            "WHERE datname=current_database()",
+        )
+        if temporary:
+            # Pass the ephemeral credential only on stdin, never in argv.
+            subprocess.run(
+                ["psql", clean_dsn(dsn), "-Xwq", "-v", "ON_ERROR_STOP=1"],
+                env=pg_env(dsn),
+                input=f"ALTER ROLE setjoin_owner LOGIN PASSWORD '{password}';\n",
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+        try:
+            assert sql(
+                owner,
+                """SELECT current_user=session_user AND current_user='setjoin_owner'
+                   AND NOT rolsuper AND NOT rolbypassrls FROM pg_roles
+                   WHERE rolname=current_user""",
+            ) == "t"
+            sql(dsn, f'ALTER DATABASE "{database}" OWNER TO setjoin_owner')
+            try:
+                yield owner
+            finally:
+                sql(dsn, f'ALTER DATABASE "{database}" OWNER TO {previous}')
+        finally:
+            if temporary:
+                sql(dsn, "ALTER ROLE setjoin_owner NOLOGIN PASSWORD NULL")
+
+
 def load_previous(dsn):
     # Replay with the loader's transaction boundaries. Today's reducers do not
     # belong in a historical database. Cluster-global roles are already present.
@@ -61,6 +149,54 @@ def load_previous(dsn):
     for version, filename in CATALOG[:-1]:
         flags = ["--single-transaction"] if version >= 333 else []
         load(*flags, "--file", filename)
+    load(stdin=local)
+    # Narrow handover of the freshly replayed fixture. Preserve extension
+    # members and the worker-owned definers installed by provisioning.
+    load(
+        stdin="""DO $fixture$
+DECLARE
+    object record;
+BEGIN
+    IF EXISTS (SELECT FROM public.users)
+       OR NOT EXISTS (SELECT FROM pg_database WHERE datname=current_database()
+          AND datdba='setjoin_owner'::regrole)
+    THEN RAISE EXCEPTION 'fixture must be a fresh owner database';
+    END IF;
+    FOR object IN
+        SELECT c.oid::regclass AS name,
+          CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW'
+              WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END AS kind
+        FROM pg_catalog.pg_class c
+        WHERE c.relnamespace='public'::regnamespace
+          AND c.relowner=current_user::regrole
+          AND c.relkind IN ('p','r','v','m','S')
+          AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid='pg_class'::regclass
+               AND d.objid=c.oid AND (d.deptype='e' OR (c.relkind='S' AND d.deptype IN ('a','i'))))
+    LOOP
+        EXECUTE format('ALTER %s %s OWNER TO setjoin_owner', object.kind, object.name);
+    END LOOP;
+    FOR object IN
+        SELECT p.oid::regprocedure AS name FROM pg_catalog.pg_proc p
+        WHERE p.pronamespace='public'::regnamespace
+          AND p.proowner=current_user::regrole
+          AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid='pg_proc'::regclass
+               AND d.objid=p.oid AND d.deptype='e')
+    LOOP
+        EXECUTE format('ALTER ROUTINE %s OWNER TO setjoin_owner', object.name);
+    END LOOP;
+    FOR object IN
+        SELECT t.oid::regtype AS name FROM pg_catalog.pg_type t
+        WHERE t.typnamespace='public'::regnamespace AND t.typowner=current_user::regrole
+          AND (t.typtype IN ('e','d','r') OR t.typrelid IN (SELECT oid FROM pg_class WHERE relkind='c'))
+          AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid='pg_type'::regclass
+               AND d.objid=t.oid AND d.deptype='e')
+    LOOP
+        EXECUTE format('ALTER TYPE %s OWNER TO setjoin_owner', object.name);
+    END LOOP;
+END
+$fixture$;
+"""
+    )
 
 
 def check_catalog(dsn, catalog):
@@ -80,7 +216,64 @@ def check_catalog(dsn, catalog):
     assert retired == ("8" if catalog[-1][0] < 333 else "0"), retired
 
 
-def exercise_upgrades(dsn, pending, exercise):
+def owner_refusals(binary, dsn, owner):
+    """A current ledger must not bypass the lock or failed owner checks."""
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith(("DB_", "MAILCTL_", "TEST_"))
+    }
+
+    def refused(action, reason, **credentials):
+        proc = subprocess.run(
+            [binary, "schema", action, "--yes"],
+            env=env | credentials,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert proc.returncode == 1 and not proc.stdout
+        assert reason in proc.stderr, proc.stderr
+
+    refused("apply", "direct DB_OWNER_DSN", DB_DSN=dsn)
+    refused("apply", "setjoin_owner", DB_OWNER_DSN=dsn)
+    url = urllib.parse.urlsplit(owner)
+    host = url.hostname if ":" not in url.hostname else f"[{url.hostname}]"
+    pooled = url._replace(netloc=f"setjoin_owner@{host}:6432").geturl()
+    refused("apply", "direct setjoin_owner", DB_OWNER_DSN=pooled)
+    refused("apply", "separate setjoin_app", DB_OWNER_DSN=owner, DB_DSN=owner)
+    with advisory_lock(dsn, 21840):
+        for action in ("apply", "provision-roles"):
+            refused(action, "schema migration lock is held", DB_OWNER_DSN=owner)
+        refused(
+            "apply",
+            "schema migration lock is held",
+            DB_OWNER_DSN=pooled,
+            DB_DIRECT_OWNER_DSN=owner,
+        )
+
+    # A gap with unchanged MAX and a phantom version are both corrupt.
+    for bad in (136, CATALOG[-1][0] + 1):
+        sql(dsn, f"INSERT INTO schema_migrations(version) VALUES ({bad})")
+        try:
+            reason = "ahead" if bad > CATALOG[-1][0] else "invalid schema ledger"
+            refused("apply", reason, DB_OWNER_DSN=owner)
+        finally:
+            sql(dsn, f"DELETE FROM schema_migrations WHERE version={bad}")
+    saved = sql(dsn, "SELECT row_to_json(m) FROM schema_migrations m WHERE version=178")
+    sql(dsn, "DELETE FROM schema_migrations WHERE version=178")
+    try:
+        refused("apply", "invalid schema ledger", DB_OWNER_DSN=owner)
+    finally:
+        escaped = saved.replace("'", "''")
+        sql(
+            dsn,
+            "INSERT INTO schema_migrations SELECT * FROM "
+            f"json_populate_record(NULL::schema_migrations, '{escaped}')",
+        )
+
+
+def exercise_upgrades(binary, dsn, pending, exercise):
     """Check, cancel and fail on one predecessor. Each successful apply consumes it."""
     require_fixture(dsn)
     check_catalog(dsn, CATALOG)
@@ -88,15 +281,21 @@ def exercise_upgrades(dsn, pending, exercise):
     assert successes.issubset(case["name"] for case in pending)
     with (
         tempfile.TemporaryDirectory(prefix="gofree-mctl3-upgrade-") as tmp,
+        migration_owner(dsn) as owner,
         preserve_database(dsn, Path(tmp)),
     ):
         rebuild = True
-        for case in sorted(pending, key=lambda c: c["name"] in successes):
+        current = next(c for c in pending if c["name"] == "schema-apply-current")
+        behind = [c for c in pending if c is not current]
+        for case in sorted(behind, key=lambda c: c["name"] in successes):
             if rebuild:
                 load_previous(dsn)
             check_catalog(dsn, CATALOG[:-1])
-            exercise(case)
+            exercise(case, owner)
             rebuild = case["name"] in successes
             check_catalog(dsn, CATALOG if rebuild else CATALOG[:-1])
+        owner_refusals(binary, dsn, owner)
+        exercise(current, owner)
+        check_catalog(dsn, CATALOG)
     require_fixture(dsn)
     check_catalog(dsn, CATALOG)

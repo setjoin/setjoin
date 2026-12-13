@@ -16,7 +16,7 @@ import tempfile
 import urllib.parse
 from pathlib import Path
 
-from backup_support import reset_public_fixture
+from backup_support import clean_dsn, pg_env, reset_public_fixture
 from db_snapshot import diff, snapshot
 from direct_cases import cases
 from direct_checks import SCHEMA_LATEST, verify
@@ -30,8 +30,8 @@ def sql(statement):
     return subprocess.check_output(
         [
             "psql",
-            DSN,
-            "-XAt",
+            clean_dsn(DSN),
+            "-XwAt",
             "--set",
             "VERBOSITY=terse",
             "-v",
@@ -39,6 +39,7 @@ def sql(statement):
             "-c",
             statement,
         ],
+        env=pg_env(DSN),
         text=True,
     ).strip()
 
@@ -73,6 +74,7 @@ def prepare_schema(case):
             [
                 """CREATE FUNCTION gofree_mctl3_schema_fail() RETURNS trigger LANGUAGE plpgsql
                AS $$ BEGIN RAISE EXCEPTION 'fixture migration failure'; END $$""",
+                "ALTER FUNCTION gofree_mctl3_schema_fail() OWNER TO setjoin_owner",
                 f"""CREATE TRIGGER gofree_mctl3_schema_fail BEFORE INSERT ON {ledger}
                 FOR EACH ROW EXECUTE FUNCTION gofree_mctl3_schema_fail()""",
             ]
@@ -285,7 +287,7 @@ def fixture(case):
             signal.pthread_sigmask(signal.SIG_SETMASK, pending)
 
 
-def run(binary, case):
+def run(binary, case, owner=None):
     env = {
         k: v
         for k, v in os.environ.items()
@@ -305,7 +307,10 @@ def run(binary, case):
             )
         )
     }
-    env.update(DB_DSN=DSN, DB_DIRECT_DSN=DSN)
+    if owner:
+        env["DB_OWNER_DSN"] = owner
+    else:
+        env.update(DB_DSN=DSN, DB_DIRECT_DSN=DSN)
     if case.get("service_object"):
         proxy = case["service_object"].url
         if case.get("apns_loopback"):
@@ -538,7 +543,7 @@ def verify_v314_upgrade(binary, database_name):
         == "setjoin_owner|f|f|t"
     )
     env = {k: v for k, v in os.environ.items() if not k.startswith(("DB_", "MAILCTL_"))}
-    env["DB_DIRECT_OWNER_DSN"] = DSN
+    env["DB_OWNER_DSN"] = DSN
 
     def mailctl(*args):
         return subprocess.run(
@@ -636,10 +641,10 @@ if __name__ == "__main__":
         selected = cases()
         assert len(selected) == len({c["name"] for c in selected}) == 121
 
-        def exercise(case):
+        def exercise(case, owner=None):
             try:
                 with fixture(case):
-                    result = run(a.binary, case)
+                    result = run(a.binary, case, owner)
                 verify(case, result)
             except Exception as error:
                 raise AssertionError(f"direct database case {case['name']}") from error
@@ -647,8 +652,8 @@ if __name__ == "__main__":
 
         pending = []
         for case in selected:
-            if case.get("schema") == "behind":
+            if case.get("schema") or case["name"] == "schema-apply-current":
                 pending.append(case)
             else:
                 exercise(case)
-        exercise_upgrades(DSN, pending, exercise)
+        exercise_upgrades(str(Path(a.binary).resolve()), DSN, pending, exercise)

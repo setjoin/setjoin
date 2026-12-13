@@ -436,32 +436,6 @@
     ]
   },
   {
-    "name": "auto-update-status",
-    "args": [
-      "auto-update",
-      "status"
-    ],
-    "responses": [
-      {
-        "body": "{\"enabled\":true,\"channel\":\"stable\",\"check_interval\":\"daily\",\"auto_apply_safe\":false}"
-      }
-    ]
-  },
-  {
-    "name": "auto-update-enable",
-    "args": [
-      "auto-update",
-      "enable"
-    ]
-  },
-  {
-    "name": "auto-update-disable",
-    "args": [
-      "auto-update",
-      "disable"
-    ]
-  },
-  {
     "name": "tls-set",
     "args": [
       "tls",
@@ -1058,64 +1032,6 @@
     ]
   },
   {
-    "name": "auto-update-status-json",
-    "args": [
-      "auto-update",
-      "status",
-      "--json"
-    ],
-    "responses": [
-      {
-        "body": "{\"enabled\":true,\"channel\":\"stable\",\"check_interval\":\"daily\",\"auto_apply_safe\":false}"
-      }
-    ]
-  },
-  {
-    "name": "auto-update-status-quiet",
-    "args": [
-      "auto-update",
-      "status",
-      "--quiet"
-    ],
-    "responses": [
-      {
-        "body": "{\"enabled\":true,\"channel\":\"stable\",\"check_interval\":\"daily\",\"auto_apply_safe\":false}"
-      }
-    ]
-  },
-  {
-    "name": "auto-update-enable-json",
-    "args": [
-      "auto-update",
-      "enable",
-      "--json"
-    ]
-  },
-  {
-    "name": "auto-update-enable-quiet",
-    "args": [
-      "auto-update",
-      "enable",
-      "--quiet"
-    ]
-  },
-  {
-    "name": "auto-update-disable-json",
-    "args": [
-      "auto-update",
-      "disable",
-      "--json"
-    ]
-  },
-  {
-    "name": "auto-update-disable-quiet",
-    "args": [
-      "auto-update",
-      "disable",
-      "--quiet"
-    ]
-  },
-  {
     "name": "tls-set-json",
     "args": [
       "tls",
@@ -1497,26 +1413,6 @@
     "name": "migration-invalid",
     "args": [
       "migration",
-      "bogus"
-    ]
-  },
-  {
-    "name": "auto-update-bare",
-    "args": [
-      "auto-update"
-    ]
-  },
-  {
-    "name": "auto-update-help",
-    "args": [
-      "auto-update",
-      "--help"
-    ]
-  },
-  {
-    "name": "auto-update-invalid",
-    "args": [
-      "auto-update",
       "bogus"
     ]
   },
@@ -2309,19 +2205,6 @@
       "system",
       "stop",
       "--yes"
-    ],
-    "responses": [
-      {
-        "status": 403,
-        "body": "{\"code\":\"denied\",\"detail\":\"outside scope\",\"remediation\":\"use scoped token\"}"
-      }
-    ]
-  },
-  {
-    "name": "auto-update-status-denied",
-    "args": [
-      "auto-update",
-      "status"
     ],
     "responses": [
       {
@@ -3273,6 +3156,141 @@
       {
         "body": "{\"quotaBytes\":1073741824,\"fraction\":0.00001}"
       }
+    ]
+  },
+  {
+    "name": "retired-upgrade-status",
+    "args": [
+      "upgrade",
+      "status"
+    ]
+  },
+  {
+    "name": "retired-upgrade-watch",
+    "args": [
+      "upgrade",
+      "watch"
+    ]
+  },
+  {
+    "name": "retired-upgrade-cancel",
+    "args": [
+      "upgrade",
+      "cancel"
+    ]
+  },
+  {
+    "name": "retired-upgrade-history",
+    "args": [
+      "upgrade",
+      "history"
+    ]
+  },
+  {
+    "name": "retired-upgrade-diagnostics",
+    "args": [
+      "upgrade",
+      "diagnostics"
+    ]
+  },
+  {
+    "name": "retired-auto-update-status",
+    "args": [
+      "auto-update",
+      "status"
+    ]
+  },
+  {
+    "name": "retired-auto-update-enable",
+    "args": [
+      "auto-update",
+      "enable"
+    ]
+  },
+  {
+    "name": "retired-auto-update-disable",
+    "args": [
+      "auto-update",
+      "disable"
+    ]
+  },
+  {
+    "name": "package-help",
+    "args": [
+      "package",
+      "help"
+    ]
+  },
+  {
+    "name": "package-verify-help",
+    "args": [
+      "package",
+      "verify",
+      "--help"
+    ]
+  },
+  {
+    "name": "package-unknown",
+    "args": [
+      "package",
+      "install"
+    ]
+  },
+  {
+    "name": "schema-handoff-needs-yes",
+    "args": [
+      "schema",
+      "apply",
+      "--handoff"
+    ]
+  },
+  {
+    "name": "schema-package-empty",
+    "args": [
+      "schema",
+      "preflight",
+      "--package=",
+      "--json"
+    ]
+  },
+  {
+    "name": "backup-proof-needs-file",
+    "args": [
+      "backup",
+      "record-restore-proof",
+      "--json"
+    ]
+  },
+  {
+    "name": "package-verify-empty",
+    "args": [
+      "package",
+      "verify",
+      "--package=",
+      "--json"
+    ],
+    "env": {
+      "MAILCTL_TOKEN": "",
+      "MAILCTL_SERVER": ""
+    }
+  },
+  {
+    "name": "schema-package-needs-yes",
+    "args": [
+      "schema",
+      "apply",
+      "--package",
+      "$HOME"
+    ]
+  },
+  {
+    "name": "schema-handoff-empty",
+    "args": [
+      "schema",
+      "apply",
+      "--yes",
+      "--handoff",
+      "--package="
     ]
   }
 ]

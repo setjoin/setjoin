@@ -36,7 +36,6 @@ def verify_group(case, got):
         "policy": group.policy,
         "quarantine": group.quarantine,
         "audit": group.audit,
-        "upgrade": group.upgrade,
         "mailbox": group.mailbox,
     }
     group.Contract(case).verify(got, handlers[args[0]])

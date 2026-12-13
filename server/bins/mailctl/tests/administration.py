@@ -229,8 +229,6 @@ def format_success(command, data, arg, args):
         return "Restarting: {status} (mode: {mode})\n".format(**data)
     if command == "system stop":
         return "Stopping: {status}\n".format(**data)
-    if command == "auto-update status":
-        return f"Enabled:       {str(data['enabled']).lower()}\nChannel:       {data['channel']}\nInterval:      {data['check_interval']}\nAuto-apply:    {str(data['auto_apply_safe']).lower()}\n"
     if command == "tls status":
         assert data["enabled"]
         return (
@@ -304,7 +302,6 @@ def verify_admin(case, got, actions):
         "migration status": f"migration/jobs/{arg}",
         "storage status": "storage/status",
         "system status": "system/status",
-        "auto-update status": "system/auto-update",
         "tls status": "tls/status",
         "spam status": "spam",
     }
@@ -375,17 +372,6 @@ def verify_admin(case, got, actions):
         request = admin("POST", "system/restart", {"mode": mode})
     elif command == "system stop":
         request = admin("POST", "system/stop", {"drain_timeout_sec": 30})
-    elif group == "auto-update":
-        settings = {"enabled": op == "enable"}
-        if settings["enabled"]:
-            settings.update(
-                auto_apply_safe=False,
-                channel="stable",
-                check_interval="daily",
-                notify_admin=True,
-                require_confirm_breaking=True,
-            )
-        request = admin("PUT", "system/auto-update", ordered(settings))
     else:
         assert command == "tls set"
         config = {

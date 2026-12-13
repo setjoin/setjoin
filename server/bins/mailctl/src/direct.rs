@@ -2,6 +2,7 @@
 use setjoin_pg::operator::{LockedSchema, OperatorConnection};
 use std::collections::BTreeMap;
 mod bootstrap;
+mod migration;
 mod push;
 pub mod rls;
 mod scim;
@@ -34,31 +35,115 @@ async fn database(owner: bool) -> Result<OperatorConnection, String> {
     OperatorConnection::connect(&dsn).await
 }
 
-/// A split credential store may also carry a pooled owner endpoint. Only
-/// the explicit direct owner tier is eligible when both are configured.
-fn owner_input() -> Result<(String, String), String> {
-    let direct = env("DB_DIRECT_OWNER_DSN");
-    let pooled = env("DB_OWNER_DSN");
-    let selected = if direct.is_empty() { &pooled } else { &direct };
-    if selected.is_empty() {
-        return Err("schema changes require a direct DB_OWNER_DSN or DB_DIRECT_OWNER_DSN".into());
+/// Explicit single-host PostgreSQL URI. Reject overrides understood
+/// differently by libpq and the operator driver, including service files.
+pub(crate) fn endpoint(raw: &str, role: &str) -> Result<url::Url, String> {
+    let url = url::Url::parse(raw).map_err(|_| "expected a direct PostgreSQL URL")?;
+    if !matches!(url.scheme(), "postgres" | "postgresql")
+        || url.username() != role
+        || url.host_str().is_none_or(|s| s.contains([',', '%']))
+        || url.port() == Some(6432)
+        || url.path().len() < 2
+        || url.path()[1..].contains('/')
+        || url.fragment().is_some()
+        || url.query_pairs().any(|(k, _)| {
+            !matches!(
+                k.as_ref(),
+                "sslmode" | "connect_timeout" | "application_name" | "password" | "channel_binding"
+            )
+        })
+    {
+        return Err(format!("direct {role} PostgreSQL URL required"));
     }
+    Ok(url)
+}
+fn owner_input() -> Result<(String, String), String> {
+    let mut direct = env("DB_DIRECT_OWNER_DSN");
+    let mut owner = env("DB_OWNER_DSN");
+    let mut imported = false;
+    let dir = std::path::Path::new("/etc/setjoin");
+    let file = dir.join("db-credentials.d/db-credentials.env");
+    if owner.is_empty()
+        && direct.is_empty()
+        && file
+            .try_exists()
+            .map_err(|_| "cannot inspect owner credential store")?
+    {
+        crate::package::ancestry(&dir.join("db-credentials.d"))?;
+        rls::validate_deploy004_namespace(dir)?;
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::symlink_metadata(&file)
+            .map_err(|_| "missing owner store")?
+            .uid()
+            != 0
+        {
+            return Err("owner credential store must be root-owned".into());
+        }
+        let store = rls::read_env_map_nofollow(&file)?;
+        owner = store.get("DB_OWNER_DSN").cloned().unwrap_or_default();
+        direct = store
+            .get("DB_DIRECT_OWNER_DSN")
+            .cloned()
+            .unwrap_or_default();
+        imported = true;
+    }
+    if owner.is_empty() {
+        return Err("schema changes require a direct DB_OWNER_DSN".into());
+    }
+    let selected = if direct.is_empty() { &owner } else { &direct };
     let database = setjoin_pg::operator::schema_database(selected)?;
-    if !pooled.is_empty() && !direct.is_empty() && setjoin_pg::operator::schema_database(&pooled)? != database {
-        return Err("DB_DIRECT_OWNER_DSN and DB_OWNER_DSN target different databases".into());
+    let target = endpoint(selected, "setjoin_owner")?;
+    if !direct.is_empty() {
+        let old = url::Url::parse(&owner).map_err(|_| "invalid split owner DSN")?;
+        if setjoin_pg::operator::schema_database(&owner)? != database
+            || old.host_str() != target.host_str()
+            || (!imported && owner != direct && old.port() != Some(6432))
+        {
+            return Err("contradictory split owner credentials".into());
+        }
+    }
+    for (key, role) in [
+        ("DB_DSN", "setjoin_app"),
+        ("DB_DIRECT_DSN", "setjoin_app"),
+        ("DB_WORKER_DSN", "setjoin_worker"),
+    ] {
+        let raw = env(key);
+        if !raw.is_empty() {
+            let other = url::Url::parse(&raw).map_err(|_| format!("invalid {key}"))?;
+            if other.username() != role
+                || other.path() != target.path()
+                || (key == "DB_DIRECT_DSN"
+                    && (other.host_str() != target.host_str()
+                        || other.port().unwrap_or(5432) != target.port().unwrap_or(5432)))
+            {
+                return Err(format!(
+                    "{key} must use the separate {role} role on the target database"
+                ));
+            }
+        }
     }
     Ok((selected.clone(), database))
 }
 
 pub(crate) async fn lock_owner() -> Result<LockedSchema, String> {
     let (dsn, database) = owner_input()?;
-    for (key, role) in [("DB_DSN", "setjoin_app"), ("DB_WORKER_DSN", "setjoin_worker")] {
-        let value = env(key);
-        if !value.is_empty() && setjoin_pg::rls_preflight::dsn_username(&value).as_deref() != Some(role) {
-            return Err(format!("{key} must use the separate {role} role"));
-        }
+    let mut db = OperatorConnection::connect(&dsn)
+        .await?
+        .lock_schema(&database)
+        .await?;
+    let tx = db.read_only().await?;
+    let rows = tx
+        .query(
+            "SELECT datdba=current_user::regrole
+           FROM pg_catalog.pg_database WHERE datname=current_database()",
+            &[],
+        )
+        .await?;
+    if rows.len() != 1 || rows[0].try_get::<_, bool>(0).ok() != Some(true) {
+        return Err("setjoin_owner must own the target database".into());
     }
-    OperatorConnection::connect(&dsn).await?.lock_schema(&database).await
+    tx.commit().await?;
+    Ok(db)
 }
 
 pub fn run(cmd: &str, action: &str, args: &[String]) -> i32 {
@@ -103,9 +188,24 @@ async fn execute(cmd: &str, action: &str, args: &[String]) -> Result<i32, String
         }
         ("search", _) => search::execute(action, args).await,
         ("schema", "apply") => {
-            let fs = crate::flags::parse("schema apply", args, &[], &["yes", "y"], false);
+            let fs = crate::flags::parse(
+                "schema apply",
+                args,
+                &["package"],
+                &["yes", "y", "handoff"],
+                false,
+            );
             if !fs.positional.is_empty() {
                 return Err("schema apply does not accept positional arguments".into());
+            }
+            if fs.boolean("handoff") && !fs.boolean("yes") && !fs.boolean("y") {
+                return Err("--handoff requires --yes".into());
+            }
+            if fs.set("package") && !fs.boolean("yes") && !fs.boolean("y") {
+                return Err("package apply requires --yes".into());
+            }
+            if fs.set("package") || fs.boolean("handoff") {
+                return migration::execute(&fs, true).await;
             }
             let mut db = lock_owner().await?;
             let state = db.ledger().await?;
@@ -114,6 +214,12 @@ async fn execute(cmd: &str, action: &str, args: &[String]) -> Result<i32, String
                 db.provision_and_verify().await?;
                 println!("database schema is up to date (version {current})");
                 return Ok(0);
+            }
+            if crate::package::managed()? {
+                return Err(
+                    "managed schema changes require a verified package and setjoinctl upgrade"
+                        .into(),
+                );
             }
             println!(
                 "pending (current={current} → target={expected}): {}",
@@ -140,7 +246,11 @@ async fn execute(cmd: &str, action: &str, args: &[String]) -> Result<i32, String
         ("schema", "check") => {
             let fs = crate::flags::parse("schema check", args, &[], &["json"], false);
             let db = database(true).await?;
-            let setjoin_schema::SchemaState { current, expected, pending } = db.schema_status().await?;
+            let setjoin_schema::SchemaState {
+                current,
+                expected,
+                pending,
+            } = db.schema_status().await?;
             let advisory = rls::advisory_check(&db).await;
             if fs.boolean("json") {
                 println!(
