@@ -64,7 +64,7 @@ async fn receipt(
         .cloned()
         .collect();
     assert_eq!(delta.len(), 1);
-    let recorded:String=owner.query_one("SELECT command FROM rust_operation_receipts WHERE family='F10' AND operation_id=$1::text::uuid",&[&delta[0]]).await?.get(0);
+    let recorded:String=owner.query_one("SELECT command FROM rust_operation_receipts WHERE family='mail' AND operation_id=$1::text::uuid",&[&delta[0]]).await?.get(0);
     assert_eq!(recorded, command);
     Ok(delta[0].replace('-', ""))
 }
@@ -78,7 +78,7 @@ async fn cleanup(owner: &Client, ids: &[i64], receipts: &[String]) -> Result<(),
         .await?;
     owner.execute("DELETE FROM admin_audit_log WHERE target_id=ANY($1) AND target_type='approval_request'",&[&ids]).await?;
     owner.batch_execute("COMMIT").await?;
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F10' AND replace(operation_id::text,'-','')=ANY($1)",&[&receipts]).await?;
+    owner.execute("DELETE FROM rust_operation_receipts WHERE family='mail' AND replace(operation_id::text,'-','')=ANY($1)",&[&receipts]).await?;
     Ok(())
 }
 
@@ -165,7 +165,7 @@ pub async fn external() -> Result<(), BoxError> {
         let schema = format!("approval_marker_{}", sender.user);
         owner.batch_execute(&format!("CREATE SCHEMA {schema};
             CREATE FUNCTION {schema}.suppress() RETURNS trigger LANGUAGE plpgsql AS $f$
-            BEGIN IF NEW.family='F10' AND NEW.command='mail_external_approval_decide' THEN RETURN NULL; END IF; RETURN NEW; END;
+            BEGIN IF NEW.family='mail' AND NEW.command='external_send' THEN RETURN NULL; END IF; RETURN NEW; END;
             $f$;
             CREATE TRIGGER {schema} BEFORE INSERT ON rust_operation_receipts FOR EACH ROW EXECUTE FUNCTION {schema}.suppress();")).await?;
         let refused = decide(addr, reviewer.user, id, "approve").await;
@@ -186,7 +186,7 @@ pub async fn external() -> Result<(), BoxError> {
             decide(addr, reviewer.user, id, "approve").await?.status,
             409
         );
-        receipts.push(receipt(&owner, &before, "mail_external_approval_decide").await?);
+        receipts.push(receipt(&owner, &before, "external_send").await?);
         assert_state(&owner, id, "applied").await?;
         assert_eq!(delivery().await?, (1, 1, 1));
         assert_eq!(events.drain(&owner).await?.len(), 1);
@@ -405,7 +405,7 @@ pub async fn moderation() -> Result<(), BoxError> {
             let arrivals=owner.query("SELECT dmarc_result,smime_status,smime_signer_email FROM messages WHERE mailbox_id=$1 AND raw_ref=$2",&[&member.mailbox,&reference]).await?;
             assert_eq!(arrivals.len(), usize::from(delivery));
             if delivery {
-                let marker = receipt(&owner, &before, "group_moderation_approval_decide").await?;
+                let marker = receipt(&owner, &before, "group_moderation").await?;
                 if cut.is_some() {
                     assert_eq!(reply.headers["x-operation-id"].to_str()?, marker)
                 }

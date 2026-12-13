@@ -804,13 +804,13 @@ async fn worker_decide_mail(
             body.comment.as_deref(),
         ),
     };
-    let (cmd, contract) = match consumer {
+    let (effect, contract) = match consumer {
         "mail.external_send" => (
-            "mail_external_approval_decide",
+            setjoin_pg::MailEffect::ExternalSendRelease,
             &setjoin_approvals::sql::DECIDE_MAIL_EXTERNAL,
         ),
         "mail.group_moderation" => (
-            "group_moderation_approval_decide",
+            setjoin_pg::MailEffect::GroupModerationRelease,
             &setjoin_approvals::sql::DECIDE_GROUP_MODERATION,
         ),
         _ => {
@@ -839,45 +839,13 @@ async fn worker_decide_mail(
         let status =
             setjoin_approvals::validated_status(setjoin_approvals::result_text(&rows)?, decision)?;
         if status == "applied" {
-            let op_hex = setjoin_pg::operation_hex(op);
-            let count = tx
-                .execute(
-                    "INSERT INTO public.rust_operation_receipts(operation_id, family, command) \
-                 VALUES ($1::text::uuid, $2, $3)",
-                    &[
-                        (&op_hex, setjoin_pg::Type::TEXT),
-                        (&"F10", setjoin_pg::Type::TEXT),
-                        (&cmd, setjoin_pg::Type::TEXT),
-                    ],
-                )
-                .await?;
-            if count != 1 {
-                return Err(setjoin_pg::StatementFailure {
-                    sqlstate: None,
-                    hint: None,
-                    message: "mail release receipt missing".into(),
-                });
-            }
+            tx.record_effect(op, effect).await?;
         }
         Ok(status)
     }
     .await;
     match body {
-        Ok(status) => match tx.commit().await {
-            Ok(()) => setjoin_pg::CommandOutcome::Committed(status),
-            Err(e) => {
-                if let Some(code) = e.sqlstate.as_deref() {
-                    if setjoin_pg::commit_failure_observation(Some(code))
-                        == setjoin_contracts::command::CommitObservation::RolledBack
-                    {
-                        return setjoin_pg::CommandOutcome::RolledBack(
-                            setjoin_pg::Rejection::CommitRefused(code.to_owned()),
-                        );
-                    }
-                }
-                setjoin_pg::CommandOutcome::Unknown { operation: op }
-            }
-        },
+        Ok(status) => tx.commit_outcome(op, status).await,
         Err(e) => {
             let _ = tx.rollback().await;
             setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e))

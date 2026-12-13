@@ -517,17 +517,10 @@ async fn execute(
                         .await
                         .map_err(|error| format!("mint mailbox failed: {error:?}"))?;
                     let cap = mb
-                        .require_read()
-                        .map_err(|error| format!("read cap failed: {error:?}"))?;
+                        .require_submit()
+                        .map_err(|error| format!("submit cap failed: {error:?}"))?;
                     let outcome = factory
-                        .lookup_mailbox_command(
-                            &cap,
-                            setjoin_contracts::ids::OperationId(operation),
-                            setjoin_pg::ReceiptCommand {
-                                family: "jmap",
-                                command: "submission.set",
-                            },
-                        )
+                        .lookup_submission(&cap, setjoin_contracts::ids::OperationId(operation))
                         .await
                         .map_err(|error| format!("receipt lookup failed: {error:?}"))?;
                     let expected = if cut == common::commit::CommitCut::AfterCommit {

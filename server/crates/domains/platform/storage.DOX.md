@@ -11,18 +11,17 @@ migration requires an organization-wide `system.config` grant (#539).
 `storage_org_wide` and `storage_read_org_wide` use `admin_org_wide_grant`.
 A restricted grant produces HTTP 403 and a `console.denied` audit entry.
 Request bodies never supply ownership.
-The sealed actor binds request transactions and operation receipts. Background
+The sealed actor binds request transactions. Background
 maintenance uses a dedicated worker credential.
 
 Reconciliation commits reactivation, reimport and the final count separately.
 A known rollback for one blob leaves earlier successful imports intact.
-The S3 staging key and the `F08` receipt for `storage.reactivate_blob_v2` use the
-same operation ID. The receipt commits with the GC state and any delayed
-`blob.promote_verify` job. An unknown commit stops reconciliation before any
-further imports or count update. HTTP returns 503 and the affected
-`X-Operation-ID` for lookup under the verified actor. Keep the staged copy
-available because the verification job may have committed.
-
+The S3 staging key uses a fresh internal identifier. Reactivation commits the
+GC state and any delayed `blob.promote_verify` work together. An uncertain commit
+or malformed result stops reconciliation before any further imports or count
+update. HTTP returns 503 without an operation ID. Keep the staged copy for the
+possible verification job. Check the authorized scan, the blob state and the
+verification job for that exact hash and staging key before retrying.
 
 The status handler in `src/storage_runtime/status.rs` queries the cluster and
 directory with a 30-second client timeout. It supports map and DataCenters

@@ -446,7 +446,7 @@ pub async fn receipt_ids(
 ) -> Result<std::collections::BTreeSet<String>, BoxError> {
     Ok(owner
         .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F10'",
+            "SELECT operation_id::text FROM rust_operation_receipts",
             &[],
         )
         .await?

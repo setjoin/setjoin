@@ -10,9 +10,7 @@ use setjoin_admin_adapters::{
     platform_storage::{MigrationConfig, Runtime},
 };
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_contracts::ids::OperationId;
 use setjoin_http_adapters::TrustedProxies;
-use setjoin_pg::{OperationLookup, ReceiptCommand};
 use setjoin_worker_adapters::blob_store::S3Store;
 use setjoind::{Config, Gateway, RouteTable};
 use std::{
@@ -26,6 +24,7 @@ struct Storage {
     address: SocketAddr,
     bearer: String,
     app: setjoin_pg::AppPool,
+    worker: setjoin_pg::WorkerPool,
 }
 
 impl Storage {
@@ -54,37 +53,33 @@ impl Storage {
         ))
     }
 
-    async fn lookup_reactivation(&self, operation: &str) -> Result<OperationLookup, BoxError> {
-        let mut bytes = [0; 16];
-        if operation.len() != 32 || !operation.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("invalid X-Operation-ID".into());
-        }
-        for (i, value) in bytes.iter_mut().enumerate() {
-            *value = u8::from_str_radix(&operation[i * 2..i * 2 + 2], 16)?;
-        }
+    async fn read_scan(&self, id: i64) -> Result<Value, BoxError> {
         let mut headers = hyper::HeaderMap::new();
         headers.insert("authorization", self.bearer.parse()?);
         let keys = Arc::new(common::recovery_keys());
         let auth =
             setjoin_authz::authorize_request(&self.app, &keys, "mailserver", &headers, "http")
                 .await
-                .ok_or("receipt lookup authentication failed")?;
-        let factory = common::tx_factory(&self.app, None);
-        let user = factory
-            .mint_user_from_authorized(&auth, "127.0.0.1")
+                .ok_or("scan authentication failed")?;
+        let factory = common::tx_factory_with(&self.app, &self.worker);
+        let admin = factory
+            .mint_admin_from_authorized(&auth, "127.0.0.1")
             .await
-            .map_err(|e| format!("receipt lookup principal: {e:?}"))?;
-        factory
-            .lookup_user_command(
-                &user,
-                OperationId(bytes),
-                ReceiptCommand {
-                    family: "F08",
-                    command: "storage.reactivate_blob_v2",
-                },
-            )
+            .map_err(|e| format!("scan principal: {e:?}"))?;
+        let permission = admin
+            .require_permission("domains.read")
+            .map_err(|e| format!("scan permission: {e:?}"))?;
+        if !setjoin_platform::storage_read_org_wide(&factory, &permission)
             .await
-            .map_err(|e| e.message.into())
+            .map_err(|e| e.message)?
+        {
+            return Err("missing organization-wide storage read".into());
+        }
+        let scan = setjoin_platform::storage::dr_scan_get(&factory, &permission, id)
+            .await
+            .map_err(|e| e.message)?
+            .ok_or("missing scan after lost COMMIT")?;
+        Ok(serde_json::from_str(&scan)?)
     }
 }
 
@@ -98,8 +93,7 @@ async fn with_storage(
     let owner = db.connect().await?;
     let prior: Vec<String> = owner
         .query_one(
-            "SELECT ARRAY(SELECT operation_id::text FROM rust_operation_receipts
-                      WHERE family='F08' AND command LIKE 'storage.%')",
+            "SELECT ARRAY(SELECT operation_id::text FROM rust_operation_receipts ORDER BY 1)",
             &[],
         )
         .await?
@@ -160,6 +154,7 @@ async fn with_storage(
         address,
         bearer,
         app,
+        worker,
     };
     let (stop, cancel) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(gateway.serve_until(listener, async {
@@ -169,14 +164,14 @@ async fn with_storage(
     let _ = stop.send(());
     server.await?;
     runtime.shutdown().await;
-    storage
+    let after: Vec<String> = storage
         .owner
-        .execute(
-            "DELETE FROM rust_operation_receipts WHERE family='F08' AND command LIKE 'storage.%'
-         AND operation_id::text <> ALL($1)",
-            &[&prior],
+        .query_one(
+            "SELECT ARRAY(SELECT operation_id::text FROM rust_operation_receipts ORDER BY 1)",
+            &[],
         )
-        .await?;
+        .await?
+        .get(0);
     storage
         .owner
         .execute(
@@ -189,10 +184,15 @@ async fn with_storage(
         .execute("DELETE FROM admin_role_groups WHERE name=$1", &[&role])
         .await?;
     fixture::remove(&storage.owner, &actor).await?;
-    result
+    result?;
+    assert_eq!(
+        after, prior,
+        "storage commands must preserve the receipt set"
+    );
+    Ok(())
 }
 
-async fn reactivation_loss(cut: CommitCut) -> Result<(), BoxError> {
+async fn reactivation_failure(cut: Option<CommitCut>) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("platform-storage-reactivation") else {
         return Ok(());
@@ -205,9 +205,14 @@ async fn reactivation_loss(cut: CommitCut) -> Result<(), BoxError> {
             if req.uri().query().is_some_and(|q| q.contains("location")) {
                 return Response::new(common::full("<LocationConstraint/>"));
             }
-            seen.lock()
-                .unwrap()
-                .push((req.method().clone(), req.uri().path().to_owned()));
+            seen.lock().unwrap().push((
+                req.method().clone(),
+                req.uri().path().to_owned(),
+                req.headers()
+                    .get("x-amz-copy-source")
+                    .and_then(|h| h.to_str().ok())
+                    .map(str::to_owned),
+            ));
             if req.method() == Method::PUT && req.headers().contains_key("x-amz-copy-source") {
                 return Response::new(common::full(
                     "<CopyObjectResult><ETag>\"copy\"</ETag></CopyObjectResult>",
@@ -220,7 +225,12 @@ async fn reactivation_loss(cut: CommitCut) -> Result<(), BoxError> {
         }
     })
     .await;
-    let (dsn, mut proxy) = common::commit::commit_cut_proxy(db.app_dsn(), cut).await;
+    let (dsn, mut proxy) = if let Some(cut) = cut {
+        let (dsn, task) = common::commit::commit_cut_proxy(db.app_dsn(), cut).await;
+        (dsn, Some(task))
+    } else {
+        (db.app_dsn().to_owned(), None)
+    };
     let result = with_storage(&db, &dsn, s3, None, async |storage| {
         let owner = &storage.owner;
         let sha = setjoin_backup::digest(b"storage-reactivation");
@@ -247,25 +257,62 @@ async fn reactivation_loss(cut: CommitCut) -> Result<(), BoxError> {
             )
             .await?
             .get(0);
+        // Keep the real work item and GC state change. Only corrupt the
+        // result seen by the client after the pipelined COMMIT.
+        let original = if cut.is_none() {
+            let sql: String = owner.query_one(
+                "SELECT pg_get_functiondef('public.blob_gc_reactivate_v2(text,text)'::regprocedure)", &[],
+            ).await?.get(0);
+            let broken = sql.replace("'was_purging', v_was_purging", "'was_purging', NULL");
+            assert_ne!(sql, broken);
+            owner.batch_execute(&broken).await?;
+            Some(sql)
+        } else {
+            None
+        };
         let outcome =
             async {
                 let (code, headers, body) = storage
                     .request(Method::POST, &format!("dr-scan/{id}/reconcile"))
                     .await?;
-                let observed = tokio::time::timeout(std::time::Duration::from_secs(10), &mut proxy)
-                    .await???;
+                let observed = match &mut proxy {
+                    Some(task) => Some(tokio::time::timeout(std::time::Duration::from_secs(10), task).await???),
+                    None => None,
+                };
                 if observed != cut || code != 503 || body["detail"] != "operation outcome unknown" {
                     return Err(format!("{observed:?} returned HTTP {code}: {body}").into());
                 }
-                let operation = headers
-                    .get("x-operation-id")
-                    .ok_or("missing X-Operation-ID")?
-                    .to_str()?;
-                let staging = format!("tmp/blob-upload/{operation}");
-                if *requests.lock().unwrap() != [(Method::PUT, format!("/mailblobs/{staging}"))] {
-                    return Err("the staged copy must survive either unknown outcome".into());
+                if headers.contains_key("x-operation-id") {
+                    return Err("ordinary reactivation exposed an operation ID".into());
                 }
-                let lookup = storage.lookup_reactivation(operation).await?;
+                let staging = {
+                    let calls = requests.lock().unwrap();
+                    let [(method, path, Some(source))] = calls.as_slice() else {
+                        return Err("expected a single staged copy and no deletion".into());
+                    };
+                    let key = path.strip_prefix("/mailblobs/").ok_or("wrong bucket")?;
+                    let suffix = key
+                        .strip_prefix("tmp/blob-upload/")
+                        .ok_or("wrong staging prefix")?;
+                    if method != Method::PUT
+                        || source.trim_start_matches('/') != format!("mailblobs/{sha}")
+                        || suffix.len() != 32
+                        || !suffix.bytes().all(|c| c.is_ascii_hexdigit())
+                    {
+                        return Err("staging copy must preserve the expected blob".into());
+                    }
+                    key.to_owned()
+                };
+                let scan = storage.read_scan(id).await?;
+                if scan["id"] != id
+                    || scan["reimportedCount"] != 7
+                    || scan["status"] != "completed"
+                    || scan["details"] != serde_json::from_str::<Value>(&details)?
+                {
+                    return Err(
+                        "authorized scan changed across a lost reactivation acknowledgment".into(),
+                    );
+                }
                 let row = owner.query_one(
                 "SELECT gc_state, (SELECT reimported_count FROM storage_dr_scans WHERE id=$2),
                     (SELECT count(*) FROM work_items WHERE kind='blob.promote_verify'
@@ -273,24 +320,26 @@ async fn reactivation_loss(cut: CommitCut) -> Result<(), BoxError> {
                  FROM blob_gc_state WHERE blob_sha256=$1", &[&sha, &id, &staging],
             ).await?;
                 let actual = (
-                    lookup,
                     row.get::<_, &str>(0),
                     row.get::<_, i64>(1),
                     row.get::<_, i64>(2),
                 );
                 let expected = match cut {
-                    CommitCut::BeforeCommit => (OperationLookup::Absent, "purging", 7, 0),
-                    CommitCut::AfterCommit => (OperationLookup::Committed, "active", 7, 1),
+                    Some(CommitCut::BeforeCommit) => ("purging", 7, 0),
+                    Some(CommitCut::AfterCommit) | None => ("active", 7, 1),
                 };
                 if actual != expected {
                     return Err(format!(
-                        "receipt, GC, scan count and verification: {actual:?} != {expected:?}"
+                        "GC, scan count and verification: {actual:?} != {expected:?}"
                     )
                     .into());
                 }
                 Ok::<_, BoxError>(())
             }
             .await;
+        if let Some(original) = original {
+            owner.batch_execute(&original).await?;
+        }
         owner
             .execute(
                 "DELETE FROM work_items WHERE kind='blob.promote_verify' AND payload->>'sha256'=$1",
@@ -306,23 +355,27 @@ async fn reactivation_loss(cut: CommitCut) -> Result<(), BoxError> {
         outcome
     })
     .await;
-    if !proxy.is_finished() {
-        proxy.abort();
-        let _ = proxy.await;
+    if let Some(task) = proxy.filter(|task| !task.is_finished()) {
+        task.abort();
+        let _ = task.await;
     }
     result
 }
 
 #[tokio::test]
-async fn reactivation_lost_commit_ack_keeps_staging_and_returns_resolvable_id(
-) -> Result<(), BoxError> {
-    reactivation_loss(CommitCut::AfterCommit).await
+async fn malformed_reactivation_result_keeps_the_staged_copy() -> Result<(), BoxError> {
+    reactivation_failure(None).await
 }
 
 #[tokio::test]
-async fn reactivation_lost_before_commit_keeps_staging_and_resolves_absent() -> Result<(), BoxError>
+async fn reactivation_lost_commit_ack_keeps_staging_for_verification() -> Result<(), BoxError> {
+    reactivation_failure(Some(CommitCut::AfterCommit)).await
+}
+
+#[tokio::test]
+async fn reactivation_lost_before_commit_keeps_staging_without_verification() -> Result<(), BoxError>
 {
-    reactivation_loss(CommitCut::BeforeCommit).await
+    reactivation_failure(Some(CommitCut::BeforeCommit)).await
 }
 
 impl Storage {

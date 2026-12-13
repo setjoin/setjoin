@@ -188,13 +188,24 @@ pub async fn migrate_status(
     Ok(Some(done(format!("{{{}}}", fields.join(",")))))
 }
 
-pub async fn reactivate_blob_v2(
+/// The caller may delete the staging copy only after a complete, coherent
+/// response. A projection error after a pipelined COMMIT is indeterminate.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Reactivation {
+    pub(crate) reactivated: bool,
+    pub(crate) was_purging: bool,
+    purging_at: Option<String>,
+    verify_work_item_id: Option<i64>,
+}
+
+pub(crate) async fn reactivate_blob_v2(
     factory: &TxFactory,
     user: &UserPrincipal,
     operation: [u8; 16],
     sha: &str,
-    staging_key: Option<&str>,
-) -> CommandOutcome<String, StatementFailure> {
+    staging_key: &str,
+) -> CommandOutcome<Reactivation, StatementFailure> {
     let env = super::envelope(
         user.user(),
         user.generation(),
@@ -209,9 +220,20 @@ pub async fn reactivate_blob_v2(
             &sql::STORAGE_REACTIVATE_BLOB_V2,
             &[&sha, &staging_key],
             |rows| {
-                rows.first()
-                    .and_then(|r| r.try_get::<_, String>(0).ok())
-                    .ok_or_else(invalid)
+                let [row] = rows.as_slice() else {
+                    return Err(invalid());
+                };
+                let raw: &str = row.try_get(0).map_err(|_| invalid())?;
+                let result: Reactivation = serde_json::from_str(raw).map_err(|_| invalid())?;
+                match (result.was_purging, result.verify_work_item_id) {
+                    (true, Some(id))
+                        if id > 0 && result.reactivated && result.purging_at.is_some() =>
+                    {
+                        Ok(result)
+                    }
+                    (false, None) if result.purging_at.is_none() => Ok(result),
+                    _ => Err(invalid()),
+                }
             },
         )
         .await

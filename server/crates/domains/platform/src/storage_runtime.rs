@@ -249,12 +249,12 @@ impl StorageRuntime {
                 let Ok(staging_key) = self.objects.stage_reactivation(sha, op).await else {
                     continue;
                 };
-                let raw = match crate::storage::reactivate_blob_v2(
+                let result = match crate::storage::reactivate_blob_v2(
                     factory,
                     user,
                     op,
                     sha,
-                    Some(staging_key.as_str()),
+                    staging_key.as_str(),
                 )
                 .await
                 {
@@ -265,16 +265,8 @@ impl StorageRuntime {
                         return Err(StorageFailure::Unknown(operation))
                     }
                 };
-                let parsed = serde_json::from_str::<Value>(&raw).ok();
-                already_present = parsed
-                    .as_ref()
-                    .and_then(|v| v.get("reactivated").and_then(Value::as_bool))
-                    .unwrap_or(false);
-                let was_purging = parsed
-                    .as_ref()
-                    .and_then(|v| v.get("was_purging").and_then(Value::as_bool))
-                    .unwrap_or(false);
-                if !was_purging {
+                already_present = result.reactivated;
+                if !result.was_purging {
                     let _ = self.objects.delete_staging(&staging_key).await;
                 }
             }
