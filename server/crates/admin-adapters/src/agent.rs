@@ -50,7 +50,9 @@ use setjoin_authz::{
     token::KeySource,
 };
 use setjoin_contracts::ids::ActorId;
+use setjoin_http_wire::{input, problem::Problem, response};
 use setjoin_pg::{AppPool, WorkerPool};
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 const MAX_BODY_BYTES: usize = 1 << 20;
@@ -254,6 +256,15 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
         Box::pin(async move {
             let path = req.uri().path().to_owned();
             let method = req.method().clone();
+            let id = response::request_id(
+                req.headers().get("x-request-id"),
+                response::random_operation().unwrap_or([0; 16]),
+            );
+            let problems = AgentProblems {
+                instance: &path,
+                scheme: ctx.identity.proto,
+                request_id: &id,
+            };
             let client_ip = ctx.identity.client_ip.to_string();
             let origin = request_origin(req.headers(), ctx.identity.proto);
 
@@ -265,7 +276,7 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                     drive_store,
                     req,
                     ctx,
-                    &path,
+                    problems,
                     &method,
                     &client_ip,
                     &origin,
@@ -280,8 +291,7 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                     | "/.well-known/oauth-authorization-server/api/v1/agent/oauth"
             ) && matches!(method, Method::GET | Method::HEAD)
             {
-                return handle_oauth_discovery(tx, &path, &method, &origin, ctx.identity.proto)
-                    .await;
+                return handle_oauth_discovery(tx, problems, &method, &origin).await;
             }
 
             if path == "/api/v1/agent/oauth/register" && method == Method::POST {
@@ -306,21 +316,13 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                                 && a.auth_kind() == AuthKind::JwtBearer
                         })
                     else {
-                        return json_error(
-                            401,
-                            "unauthorized",
-                            "Human session required",
-                            &path,
-                            ctx.identity.proto,
-                        );
+                        return problems.error(401, "unauthorized", "Human session required");
                     };
                     if admission.is_guest() {
-                        return json_error(
+                        return problems.error(
                             403,
                             "guest_refused",
                             "Guests cannot manage agent grants",
-                            &path,
-                            ctx.identity.proto,
                         );
                     }
                     if matches!(method, Method::GET | Method::HEAD) {
@@ -330,12 +332,12 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                         .await
                         {
                             Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
-                            Err(e) => map_agent_error(e, &path, ctx.identity.proto),
+                            Err(e) => problems.agent_error(e),
                         };
                     }
                     if method == Method::POST {
                         let payload: AgentConfirmDecisionRequest =
-                            match read_agent_json(&mut req, &path, ctx.identity.proto).await {
+                            match read_agent_json(&mut req, problems).await {
                                 Ok(p) => p,
                                 Err(resp) => return resp,
                             };
@@ -390,16 +392,10 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                                 }
                                 json_ok(200, &outcome.response, ctx.identity.proto)
                             }
-                            Err(e) => map_agent_error(e, &path, ctx.identity.proto),
+                            Err(e) => problems.agent_error(e),
                         };
                     }
-                    return json_error(
-                        405,
-                        "method_not_allowed",
-                        "Method not allowed",
-                        &path,
-                        ctx.identity.proto,
-                    );
+                    return problems.error(405, "method_not_allowed", "Method not allowed");
                 }
             }
 
@@ -413,22 +409,10 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                     Err(refusal) => return crate::deny::answer(refusal, req, &ctx).await,
                 };
             if auth.context().is_guest() {
-                return json_error(
-                    403,
-                    "guest_refused",
-                    "Guests cannot manage agent grants",
-                    &path,
-                    ctx.identity.proto,
-                );
+                return problems.error(403, "guest_refused", "Guests cannot manage agent grants");
             }
             let Ok(user) = tx.mint_user_from_authorized(&auth, &client_ip).await else {
-                return json_error(
-                    500,
-                    "database_error",
-                    "Failed to bind user scope",
-                    &path,
-                    ctx.identity.proto,
-                );
+                return problems.error(500, "database_error", "Failed to bind user scope");
             };
 
             let session_claims = json!({
@@ -452,7 +436,7 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                     &method,
                     &client_ip,
                     &origin,
-                    ctx.identity.proto,
+                    problems,
                 )
                 .await;
             }
@@ -460,29 +444,15 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
             if path == "/api/v1/agent/grants" && matches!(method, Method::GET | Method::HEAD) {
                 return match setjoin_agent::grants::list_grants(&tx, &user).await {
                     Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
-                    Err(e) => map_agent_error(e, &path, ctx.identity.proto),
+                    Err(e) => problems.agent_error(e),
                 };
             }
             if path == "/api/v1/agent/grants" && method == Method::POST {
-                let Some(body_bytes) = read_body_bounded(&mut req).await else {
-                    return json_error(
-                        400,
-                        "invalid_request",
-                        "Request body too large or unreadable",
-                        &path,
-                        ctx.identity.proto,
-                    );
-                };
-                let Ok(payload) = serde_json::from_slice::<CreateAgentGrantRequest>(&body_bytes)
-                else {
-                    return json_error(
-                        400,
-                        "invalid_json",
-                        "Invalid JSON payload",
-                        &path,
-                        ctx.identity.proto,
-                    );
-                };
+                let payload: CreateAgentGrantRequest =
+                    match read_agent_json(&mut req, problems).await {
+                        Ok(p) => p,
+                        Err(resp) => return resp,
+                    };
                 let reauth = reauth_header.or_else(|| payload.reauth_token.clone());
                 return match setjoin_agent::grants::create_grant(
                     &tx,
@@ -495,33 +465,18 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                 .await
                 {
                     Ok(resp) => json_ok(201, &resp, ctx.identity.proto),
-                    Err(e) => map_agent_error(e, &path, ctx.identity.proto),
+                    Err(e) => problems.agent_error(e),
                 };
             }
             if let Some(grant_id) = path.strip_prefix("/api/v1/agent/grants/") {
                 if !grant_id.is_empty() && !grant_id.contains('/') {
                     let grant_id = grant_id.to_owned();
                     if method == Method::PATCH {
-                        let Some(body_bytes) = read_body_bounded(&mut req).await else {
-                            return json_error(
-                                400,
-                                "invalid_request",
-                                "Request body too large or unreadable",
-                                &path,
-                                ctx.identity.proto,
-                            );
-                        };
-                        let Ok(payload) =
-                            serde_json::from_slice::<UpdateAgentGrantRequest>(&body_bytes)
-                        else {
-                            return json_error(
-                                400,
-                                "invalid_json",
-                                "Invalid JSON payload",
-                                &path,
-                                ctx.identity.proto,
-                            );
-                        };
+                        let payload: UpdateAgentGrantRequest =
+                            match read_agent_json(&mut req, problems).await {
+                                Ok(p) => p,
+                                Err(resp) => return resp,
+                            };
                         let reauth = reauth_header.or_else(|| payload.reauth_token.clone());
                         return match setjoin_agent::grants::update_grant(
                             &tx,
@@ -535,7 +490,7 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                         .await
                         {
                             Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
-                            Err(e) => map_agent_error(e, &path, ctx.identity.proto),
+                            Err(e) => problems.agent_error(e),
                         };
                     }
                     if method == Method::DELETE {
@@ -545,39 +500,40 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                         .await
                         {
                             Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
-                            Err(e) => map_agent_error(e, &path, ctx.identity.proto),
+                            Err(e) => problems.agent_error(e),
                         };
                     }
                 }
             }
-            if path == "/api/v1/agent/audit" && matches!(method, Method::GET | Method::HEAD) {
-                let limit = req.uri().query().and_then(|q| {
-                    q.split('&')
-                        .find_map(|kv| kv.strip_prefix("limit="))
-                        .and_then(|v| v.parse::<i64>().ok())
-                });
-                return match setjoin_agent::grants::list_audit(&tx, &user, limit).await {
-                    Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
-                    Err(e) => map_agent_error(e, &path, ctx.identity.proto),
+            if matches!(
+                path.as_str(),
+                "/api/v1/agent/audit" | "/api/v1/agent/actions"
+            ) && matches!(method, Method::GET | Method::HEAD)
+            {
+                let Ok(query) = AgentQuery::read(&req) else {
+                    return problems.invalid_query();
                 };
-            }
-            if path == "/api/v1/agent/actions" && matches!(method, Method::GET | Method::HEAD) {
-                let status_filter = query_param_str(req.uri().query(), "status");
-                let limit = query_param_i64(req.uri().query(), "limit");
+                let limit = query.limit.map(i64::from);
+                if path == "/api/v1/agent/audit" {
+                    return match setjoin_agent::grants::list_audit(&tx, &user, limit).await {
+                        Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+                        Err(e) => problems.agent_error(e),
+                    };
+                }
                 return match setjoin_agent::actions::list_user_pending_actions(
                     &tx,
                     &user,
-                    status_filter.as_deref(),
+                    query.text.get("status").map(String::as_str),
                     limit,
                 )
                 .await
                 {
                     Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
-                    Err(e) => map_agent_error(e, &path, ctx.identity.proto),
+                    Err(e) => problems.agent_error(e),
                 };
             }
 
-            json_error(404, "not_found", "Not found", &path, ctx.identity.proto)
+            problems.error(404, "not_found", "Not found")
         })
     }
 }
@@ -619,23 +575,18 @@ async fn worker_claim_and_execute_mail_send(
 
 async fn handle_oauth_discovery(
     tx: setjoin_authz::principals::TxFactory,
-    path: &str,
+    problems: AgentProblems<'_>,
     method: &Method,
     origin: &str,
-    proto: &'static str,
 ) -> Response<Body> {
+    let path = problems.instance;
+    let proto = problems.scheme;
     match setjoin_agent::is_feature_enabled(&tx).await {
         Ok(true) => {}
         Ok(false) => {
-            return json_error(
-                403,
-                "agent_access_disabled",
-                "Agent access is disabled",
-                path,
-                proto,
-            );
+            return problems.error(403, "agent_access_disabled", "Agent access is disabled");
         }
-        Err(e) => return map_agent_error(e, path, proto),
+        Err(e) => return problems.agent_error(e),
     }
 
     let doc = if path == "/.well-known/oauth-authorization-server/api/v1/agent/oauth" {
@@ -677,8 +628,9 @@ async fn handle_oauth_authorize(
     method: &Method,
     client_ip: &str,
     origin: &str,
-    proto: &'static str,
+    problems: AgentProblems<'_>,
 ) -> Response<Body> {
+    let proto = problems.scheme;
     let Ok(cimd) = shared_cimd_client() else {
         return oauth_error_response(
             OAuthError::server_error("CIMD client initialization failed"),
@@ -689,30 +641,20 @@ async fn handle_oauth_authorize(
 
     if matches!(*method, Method::GET | Method::HEAD) {
         let query = req.uri().query().unwrap_or("");
-        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        let get = |name: &str| -> String {
-            pairs
-                .iter()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| v.clone())
-                .unwrap_or_default()
+        let AuthorizeParams {
+            response_type,
+            code_challenge_method,
+            code_challenge,
+            resource,
+            client_id,
+            redirect_uri,
+            scope,
+            state,
+            ..
+        } = match parse_authorize_params(true, query.as_bytes()) {
+            Ok(params) => params,
+            Err(err) => return oauth_error_response(err, proto),
         };
-        let get_opt = |name: &str| -> Option<String> {
-            pairs
-                .iter()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| v.clone())
-                .filter(|s| !s.trim().is_empty())
-        };
-
-        let response_type = get("response_type");
-        let code_challenge_method = get("code_challenge_method");
-        let code_challenge = get("code_challenge");
-        let resource = get("resource");
-        let client_id = get("client_id");
-        let redirect_uri = get("redirect_uri");
         if response_type != "code" {
             return oauth_error_response(
                 OAuthError::invalid_request("response_type must be 'code'"),
@@ -747,7 +689,7 @@ async fn handle_oauth_authorize(
                 proto,
             );
         }
-        let preview_scopes: Vec<String> = match get_opt("scope") {
+        let preview_scopes: Vec<String> = match scope {
             Some(s) => s.split_whitespace().map(str::to_owned).collect(),
             None => client.allowed_scopes.clone(),
         };
@@ -759,7 +701,7 @@ async fn handle_oauth_authorize(
                 "redirectUri": redirect_uri,
                 "resource": resource,
                 "scopes": preview_scopes,
-                "state": get_opt("state"),
+                "state": state,
                 "codeChallengeMethod": "S256",
             }),
             proto,
@@ -771,13 +713,7 @@ async fn handle_oauth_authorize(
     }
 
     if *method != Method::POST {
-        return json_error(
-            405,
-            "method_not_allowed",
-            "Method not allowed",
-            "/api/v1/agent/oauth/authorize",
-            proto,
-        );
+        return problems.error(405, "method_not_allowed", "Method not allowed");
     }
 
     let content_type = req
@@ -793,14 +729,17 @@ async fn handle_oauth_authorize(
         .is_some_and(|a| a.contains("application/json"))
         || content_type.starts_with("application/json");
 
-    let Some(body_bytes) = read_body_bounded(&mut req).await else {
+    let Ok(body_bytes) = input::read_body(&mut req, MAX_BODY_BYTES).await else {
         return oauth_error_response(
             OAuthError::invalid_request("request body too large or unreadable"),
             proto,
         );
     };
 
-    let mut params = match parse_authorize_post_params(&content_type, &body_bytes) {
+    let mut params = match parse_authorize_params(
+        content_type.starts_with("application/x-www-form-urlencoded"),
+        &body_bytes,
+    ) {
         Ok(p) => p,
         Err(err) => return oauth_error_response(err, proto),
     };
@@ -822,14 +761,10 @@ async fn handle_oauth_authorize(
             reason,
             required_factors,
         }) => {
-            return map_agent_error(
-                AgentError::StepUpRequired {
-                    reason,
-                    required_factors,
-                },
-                "/api/v1/agent/oauth/authorize",
-                proto,
-            );
+            return problems.agent_error(AgentError::StepUpRequired {
+                reason,
+                required_factors,
+            });
         }
         Err(AuthorizeError::OAuth(err)) => return oauth_error_response(err, proto),
     };
@@ -877,80 +812,38 @@ async fn handle_oauth_authorize(
     res
 }
 
-fn parse_authorize_post_params(
-    content_type: &str,
-    body_bytes: &[u8],
-) -> Result<AuthorizeParams, OAuthError> {
-    if content_type.starts_with("application/x-www-form-urlencoded") {
-        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(body_bytes)
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-        let get = |k: &str| -> String {
-            pairs
-                .iter()
-                .find(|(key, _)| key == k)
-                .map(|(_, v)| v.clone())
-                .unwrap_or_default()
-        };
-        let get_opt = |k: &str| -> Option<String> {
-            pairs
-                .iter()
-                .find(|(key, _)| key == k)
-                .map(|(_, v)| v.clone())
-                .filter(|s| !s.trim().is_empty())
-        };
-        let allow_delegated = matches!(
-            get("allow_delegated_mailboxes").as_str(),
-            "true" | "1" | "on"
-        );
-        return Ok(AuthorizeParams {
-            client_id: get("client_id"),
-            redirect_uri: get("redirect_uri"),
-            response_type: get("response_type"),
-            resource: get("resource"),
-            code_challenge: get("code_challenge"),
-            code_challenge_method: get("code_challenge_method"),
-            scope: get_opt("scope"),
-            state: get_opt("state"),
-            allow_delegated_mailboxes: allow_delegated,
-            reauth_token: get_opt("reauth_token").or_else(|| get_opt("reauthToken")),
-        });
+fn parse_authorize_params(form: bool, bytes: &[u8]) -> Result<AuthorizeParams, OAuthError> {
+    let invalid = || OAuthError::invalid_request("invalid authorization request");
+    let mut params = if form {
+        let fields = setjoin_identity::issuance::form(bytes).map_err(|_| invalid())?;
+        let mut object = serde_json::Map::new();
+        for (key, value) in fields {
+            let value = match key.as_str() {
+                "allow_delegated_mailboxes" | "allowDelegatedMailboxes" => match value.as_str() {
+                    "true" | "1" | "on" => Value::Bool(true),
+                    "false" | "0" | "off" => Value::Bool(false),
+                    _ => return Err(invalid()),
+                },
+                _ => Value::String(value),
+            };
+            object.insert(key, value);
+        }
+        serde_json::from_value(Value::Object(object)).map_err(|_| invalid())?
+    } else {
+        input::parse_json::<input::Object<AuthorizeParams>>(bytes)
+            .map_err(|_| invalid())?
+            .0
+    };
+    for field in [
+        &mut params.scope,
+        &mut params.state,
+        &mut params.reauth_token,
+    ] {
+        if field.as_ref().is_some_and(|s| s.trim().is_empty()) {
+            *field = None;
+        }
     }
-
-    let v: Value = serde_json::from_slice(body_bytes)
-        .map_err(|_| OAuthError::invalid_request("invalid JSON authorization request"))?;
-    let str_either = |snake: &str, camel: &str| -> String {
-        v.get(snake)
-            .or_else(|| v.get(camel))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let opt_either = |snake: &str, camel: &str| -> Option<String> {
-        v.get(snake)
-            .or_else(|| v.get(camel))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .filter(|s| !s.trim().is_empty())
-    };
-    let allow_delegated = v
-        .get("allow_delegated_mailboxes")
-        .or_else(|| v.get("allowDelegatedMailboxes"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    Ok(AuthorizeParams {
-        client_id: str_either("client_id", "clientId"),
-        redirect_uri: str_either("redirect_uri", "redirectUri"),
-        response_type: str_either("response_type", "responseType"),
-        resource: str_either("resource", "resource"),
-        code_challenge: str_either("code_challenge", "codeChallenge"),
-        code_challenge_method: str_either("code_challenge_method", "codeChallengeMethod"),
-        scope: opt_either("scope", "scope"),
-        state: opt_either("state", "state"),
-        allow_delegated_mailboxes: allow_delegated,
-        reauth_token: opt_either("reauth_token", "reauthToken"),
-    })
+    Ok(params)
 }
 
 async fn handle_oauth_token(
@@ -991,7 +884,7 @@ async fn handle_oauth_token(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let Some(body_bytes) = read_body_bounded(&mut req).await else {
+    let Ok(body_bytes) = input::read_body(&mut req, MAX_BODY_BYTES).await else {
         return oauth_error_response(
             OAuthError::invalid_request("request body too large or unreadable"),
             proto,
@@ -1025,6 +918,7 @@ async fn handle_oauth_token(
     let grant_type = get("grant_type");
 
     match grant_type.as_str() {
+        "" => oauth_error_response(OAuthError::invalid_request("grant_type is required"), proto),
         "authorization_code" => {
             let code = get("code");
             let redirect_uri = get("redirect_uri");
@@ -1165,24 +1059,20 @@ fn parse_token_pairs(
     content_type: &str,
     body_bytes: &[u8],
 ) -> Result<Vec<(String, String)>, OAuthError> {
+    let invalid = || OAuthError::invalid_request("invalid token request");
     if content_type.starts_with("application/json") {
-        let obj = serde_json::from_slice::<Value>(body_bytes)
-            .ok()
-            .and_then(|v| v.as_object().cloned())
-            .ok_or_else(|| OAuthError::invalid_request("invalid JSON token request"))?;
-        let mut pairs = Vec::with_capacity(obj.len());
-        for (k, v) in obj {
-            let s = v
-                .as_str()
-                .ok_or_else(|| OAuthError::invalid_request("token parameters must be strings"))?;
-            pairs.push((k, s.to_owned()));
-        }
-        return Ok(pairs);
+        let fields: BTreeMap<String, Option<String>> =
+            input::parse_json(body_bytes).map_err(|_| invalid())?;
+        // Null optional parameters behave like empty form fields. Keep the
+        // names so the token-passthrough check also sees null values.
+        return Ok(fields
+            .into_iter()
+            .map(|(key, value)| (key, value.unwrap_or_default()))
+            .collect());
     }
 
-    Ok(url::form_urlencoded::parse(body_bytes)
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect())
+    let fields = setjoin_identity::issuance::form(body_bytes).map_err(|_| invalid())?;
+    Ok(fields.into_iter().collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1193,11 +1083,12 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     drive_store: Option<Arc<crate::recovery_worker::S3Store>>,
     mut req: Request<Body>,
     ctx: RequestContext,
-    path: &str,
+    problems: AgentProblems<'_>,
     method: &Method,
     client_ip: &str,
     origin: &str,
 ) -> Response<Body> {
+    let path = problems.instance;
     let raw_token = extract_bearer_token(req.headers()).unwrap_or("");
     let expected_resource = canonical_mcp_resource(origin);
     let credential = if raw_token.is_empty() || raw_token.starts_with("sja_") {
@@ -1236,27 +1127,15 @@ async fn handle_agent_surface<K: KeySource + 'static>(
 
     let admission = match gate.admit(&gate_req).await {
         Ok(adm) => adm,
-        Err(denial) => {
-            return map_gate_denial(
-                denial,
-                path,
-                ctx.identity.proto,
-                origin,
-                raw_token.is_empty(),
-            )
-        }
+        Err(denial) => return problems.gate_denial(denial, origin, raw_token.is_empty()),
     };
     let agent = match admission.mint_agent(&tx).await {
         Ok(agent) => agent,
-        Err(_) => {
-            return json_error(
-                403,
-                "forbidden",
-                "Agent principal denied",
-                path,
-                ctx.identity.proto,
-            )
-        }
+        Err(_) => return problems.error(403, "forbidden", "Agent principal denied"),
+    };
+
+    let Ok(query) = AgentQuery::read(&req) else {
+        return problems.invalid_query();
     };
 
     let wants_sse = req
@@ -1271,23 +1150,9 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     }
 
     if path == "/api/v1/agent/mail/search" && *method == Method::POST {
-        let Some(body_bytes) = read_body_bounded(&mut req).await else {
-            return json_error(
-                400,
-                "invalid_request",
-                "Request body too large or unreadable",
-                path,
-                ctx.identity.proto,
-            );
-        };
-        let Ok(payload) = serde_json::from_slice::<AgentMailSearchRequest>(&body_bytes) else {
-            return json_error(
-                400,
-                "invalid_json",
-                "Invalid JSON payload",
-                path,
-                ctx.identity.proto,
-            );
+        let payload: AgentMailSearchRequest = match read_agent_json(&mut req, problems).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
         };
         return match setjoin_agent::mail::mail_search(
             &tx, &admission, &agent, client_ip, "rest", payload,
@@ -1295,7 +1160,7 @@ async fn handle_agent_surface<K: KeySource + 'static>(
         .await
         {
             Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
-            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+            Err(e) => problems.agent_error(e),
         };
     }
 
@@ -1304,82 +1169,76 @@ async fn handle_agent_surface<K: KeySource + 'static>(
             && !thread_id.contains('/')
             && matches!(*method, Method::GET | Method::HEAD)
         {
-            let mailbox_id = query_param_i64(req.uri().query(), "mailboxId");
-            let decoded = percent_encoding::percent_decode_str(thread_id)
-                .decode_utf8_lossy()
-                .into_owned();
+            let mailbox_id = query.mailbox_id;
+            let decoded = setjoin_http_wire::query::path_text(thread_id);
             return match setjoin_agent::mail::mail_get_thread(
                 &tx, &admission, &agent, client_ip, "rest", &decoded, mailbox_id,
             )
             .await
             {
                 Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
-                Err(e) => map_agent_error(e, path, ctx.identity.proto),
+                Err(e) => problems.agent_error(e),
             };
         }
     }
 
     if path == "/api/v1/agent/mail/drafts" && *method == Method::POST {
-        let payload: AgentMailUpsertDraftRequest =
-            match read_agent_json(&mut req, path, ctx.identity.proto).await {
-                Ok(p) => p,
-                Err(resp) => return resp,
-            };
+        let payload: AgentMailUpsertDraftRequest = match read_agent_json(&mut req, problems).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
         return match setjoin_agent::mail::mail_upsert_draft(
             &tx, &admission, &agent, client_ip, "rest", payload,
         )
         .await
         {
             Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
-            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+            Err(e) => problems.agent_error(e),
         };
     }
 
     if path == "/api/v1/agent/mail/organize" && *method == Method::POST {
-        let payload: AgentMailOrganizeRequest =
-            match read_agent_json(&mut req, path, ctx.identity.proto).await {
-                Ok(p) => p,
-                Err(resp) => return resp,
-            };
+        let payload: AgentMailOrganizeRequest = match read_agent_json(&mut req, problems).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
         return match setjoin_agent::mail::mail_organize(
             &tx, &admission, &agent, client_ip, "rest", payload,
         )
         .await
         {
             Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
-            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+            Err(e) => problems.agent_error(e),
         };
     }
 
     if path == "/api/v1/agent/mail/send" && *method == Method::POST {
-        let payload: AgentMailSendRequest =
-            match read_agent_json(&mut req, path, ctx.identity.proto).await {
-                Ok(p) => p,
-                Err(resp) => return resp,
-            };
+        let payload: AgentMailSendRequest = match read_agent_json(&mut req, problems).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
         return match setjoin_agent::mail::mail_send(
             &tx, &admission, &agent, client_ip, "rest", origin, payload,
         )
         .await
         {
             Ok(ticket) => json_ok(202, &ticket, ctx.identity.proto),
-            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+            Err(e) => problems.agent_error(e),
         };
     }
 
     if path == "/api/v1/agent/mail/trash" && *method == Method::POST {
-        let payload: AgentMailTrashRequest =
-            match read_agent_json(&mut req, path, ctx.identity.proto).await {
-                Ok(p) => p,
-                Err(resp) => return resp,
-            };
+        let payload: AgentMailTrashRequest = match read_agent_json(&mut req, problems).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
         return match setjoin_agent::mail::mail_trash(
             &tx, &admission, &agent, client_ip, "rest", origin, payload,
         )
         .await
         {
             Ok(ticket) => json_ok(202, &ticket, ctx.identity.proto),
-            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+            Err(e) => problems.agent_error(e),
         };
     }
 
@@ -1392,22 +1251,21 @@ async fn handle_agent_surface<K: KeySource + 'static>(
                 .await
             {
                 Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
-                Err(e) => map_agent_error(e, path, ctx.identity.proto),
+                Err(e) => problems.agent_error(e),
             };
         }
     }
 
     if path == "/api/v1/agent/calendar/list" && matches!(*method, Method::GET | Method::HEAD) {
-        let q = req.uri().query();
         let params = CalendarListQuery {
-            calendar_id: query_param_i64(q, "calendarId"),
-            owner_email: query_param_str(q, "ownerEmail"),
-            mailbox_id: query_param_i64(q, "mailboxId"),
-            after: query_param_str(q, "after"),
-            before: query_param_str(q, "before"),
-            query: query_param_str(q, "query"),
-            limit: query_param_i64(q, "limit").and_then(|v| i32::try_from(v).ok()),
-            offset: query_param_i64(q, "offset").and_then(|v| i32::try_from(v).ok()),
+            calendar_id: query.calendar_id,
+            owner_email: query.text.get("ownerEmail").cloned(),
+            mailbox_id: query.mailbox_id,
+            after: query.text.get("after").cloned(),
+            before: query.text.get("before").cloned(),
+            query: query.text.get("query").cloned(),
+            limit: query.limit,
+            offset: query.offset,
         };
         return match setjoin_agent::calendar::calendar_list(
             &tx, &admission, &agent, client_ip, "rest", params,
@@ -1415,16 +1273,15 @@ async fn handle_agent_surface<K: KeySource + 'static>(
         .await
         {
             Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
-            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+            Err(e) => problems.agent_error(e),
         };
     }
 
     if path == "/api/v1/agent/calendar/events" && *method == Method::POST {
-        let payload: AgentCalendarMutateRequest =
-            match read_agent_json(&mut req, path, ctx.identity.proto).await {
-                Ok(p) => p,
-                Err(resp) => return resp,
-            };
+        let payload: AgentCalendarMutateRequest = match read_agent_json(&mut req, problems).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
         return match setjoin_agent::calendar::calendar_propose_mutate(
             &tx, &admission, &agent, client_ip, "rest", origin, payload,
         )
@@ -1436,7 +1293,7 @@ async fn handle_agent_surface<K: KeySource + 'static>(
             Ok(AgentCalendarMutateOutcome::ConfirmationRequired(ticket)) => {
                 json_ok(202, &ticket, ctx.identity.proto)
             }
-            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+            Err(e) => problems.agent_error(e),
         };
     }
 
@@ -1445,9 +1302,8 @@ async fn handle_agent_surface<K: KeySource + 'static>(
             && !event_id.contains('/')
             && matches!(*method, Method::GET | Method::HEAD)
         {
-            let q = req.uri().query();
-            let owner_email = query_param_str(q, "ownerEmail");
-            let mailbox_id = query_param_i64(q, "mailboxId");
+            let owner_email = query.text.get("ownerEmail").cloned();
+            let mailbox_id = query.mailbox_id;
             return match setjoin_agent::calendar::calendar_get(
                 &tx,
                 &admission,
@@ -1461,30 +1317,16 @@ async fn handle_agent_surface<K: KeySource + 'static>(
             .await
             {
                 Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
-                Err(e) => map_agent_error(e, path, ctx.identity.proto),
+                Err(e) => problems.agent_error(e),
             };
         }
     }
 
     if path == "/api/v1/agent/calendar/freebusy" && *method == Method::POST {
-        let Some(body_bytes) = read_body_bounded(&mut req).await else {
-            return json_error(
-                400,
-                "invalid_request",
-                "Request body too large or unreadable",
-                path,
-                ctx.identity.proto,
-            );
-        };
-        let Ok(payload) = serde_json::from_slice::<AgentCalendarFreeBusyRequest>(&body_bytes)
-        else {
-            return json_error(
-                400,
-                "invalid_json",
-                "Invalid JSON payload",
-                path,
-                ctx.identity.proto,
-            );
+        let payload: AgentCalendarFreeBusyRequest = match read_agent_json(&mut req, problems).await
+        {
+            Ok(p) => p,
+            Err(resp) => return resp,
         };
         return match setjoin_agent::calendar::calendar_freebusy(
             &tx, &admission, &agent, client_ip, "rest", payload,
@@ -1492,7 +1334,7 @@ async fn handle_agent_surface<K: KeySource + 'static>(
         .await
         {
             Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
-            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+            Err(e) => problems.agent_error(e),
         };
     }
 
@@ -1503,11 +1345,10 @@ async fn handle_agent_surface<K: KeySource + 'static>(
         drive_reader.as_ref().map(|r| r as &dyn DriveBlobWriter);
 
     if path == "/api/v1/agent/drive/drafts" && *method == Method::POST {
-        let payload: AgentDriveWriteDraftRequest =
-            match read_agent_json(&mut req, path, ctx.identity.proto).await {
-                Ok(p) => p,
-                Err(resp) => return resp,
-            };
+        let payload: AgentDriveWriteDraftRequest = match read_agent_json(&mut req, problems).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
         return match setjoin_agent::drive::drive_write_draft(
             &tx,
             drive_writer,
@@ -1519,66 +1360,50 @@ async fn handle_agent_surface<K: KeySource + 'static>(
         .await
         {
             Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
-            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+            Err(e) => problems.agent_error(e),
         };
     }
 
     if path == "/api/v1/agent/drive/share" && *method == Method::POST {
-        let payload: AgentDriveShareRequest =
-            match read_agent_json(&mut req, path, ctx.identity.proto).await {
-                Ok(p) => p,
-                Err(resp) => return resp,
-            };
+        let payload: AgentDriveShareRequest = match read_agent_json(&mut req, problems).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
         return match setjoin_agent::drive::drive_share(
             &tx, &agent, client_ip, "rest", origin, payload,
         )
         .await
         {
             Ok(ticket) => json_ok(202, &ticket, ctx.identity.proto),
-            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+            Err(e) => problems.agent_error(e),
         };
     }
 
     if path == "/api/v1/agent/drive/delete" && *method == Method::POST {
-        let payload: AgentDriveDeleteRequest =
-            match read_agent_json(&mut req, path, ctx.identity.proto).await {
-                Ok(p) => p,
-                Err(resp) => return resp,
-            };
+        let payload: AgentDriveDeleteRequest = match read_agent_json(&mut req, problems).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
         return match setjoin_agent::drive::drive_delete(
             &tx, &agent, client_ip, "rest", origin, payload,
         )
         .await
         {
             Ok(ticket) => json_ok(202, &ticket, ctx.identity.proto),
-            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+            Err(e) => problems.agent_error(e),
         };
     }
 
     if path == "/api/v1/agent/drive/search" && *method == Method::POST {
-        let Some(body_bytes) = read_body_bounded(&mut req).await else {
-            return json_error(
-                400,
-                "invalid_request",
-                "Request body too large or unreadable",
-                path,
-                ctx.identity.proto,
-            );
-        };
-        let Ok(payload) = serde_json::from_slice::<AgentDriveSearchRequest>(&body_bytes) else {
-            return json_error(
-                400,
-                "invalid_json",
-                "Invalid JSON payload",
-                path,
-                ctx.identity.proto,
-            );
+        let payload: AgentDriveSearchRequest = match read_agent_json(&mut req, problems).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
         };
         return match setjoin_agent::drive::drive_search(&tx, &agent, client_ip, "rest", payload)
             .await
         {
             Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
-            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+            Err(e) => problems.agent_error(e),
         };
     }
 
@@ -1589,15 +1414,13 @@ async fn handle_agent_surface<K: KeySource + 'static>(
                 && matches!(*method, Method::GET | Method::HEAD)
             {
                 let Ok(node_id) = raw_node_id.parse::<i64>() else {
-                    return json_error(
+                    return problems.error(
                         400,
                         "invalid_arguments",
                         "nodeId must be a valid integer",
-                        path,
-                        ctx.identity.proto,
                     );
                 };
-                let version_id = query_param_i64(req.uri().query(), "versionId");
+                let version_id = query.version_id;
                 return match setjoin_agent::drive::drive_read_text(
                     &tx,
                     &agent,
@@ -1610,40 +1433,38 @@ async fn handle_agent_surface<K: KeySource + 'static>(
                 .await
                 {
                     Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
-                    Err(e) => map_agent_error(e, path, ctx.identity.proto),
+                    Err(e) => problems.agent_error(e),
                 };
             }
         }
     }
 
     if path == "/api/v1/agent/chat/channels" && matches!(*method, Method::GET | Method::HEAD) {
-        let q = req.uri().query();
         let params = ChatChannelListQuery {
-            query: query_param_str(q, "query"),
-            limit: query_param_i64(q, "limit").and_then(|v| i32::try_from(v).ok()),
-            offset: query_param_i64(q, "offset").and_then(|v| i32::try_from(v).ok()),
+            query: query.text.get("query").cloned(),
+            limit: query.limit,
+            offset: query.offset,
         };
         return match setjoin_agent::chat::chat_list_channels(&tx, &agent, client_ip, "rest", params)
             .await
         {
             Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
-            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+            Err(e) => problems.agent_error(e),
         };
     }
 
     if path == "/api/v1/agent/chat/messages" && *method == Method::POST {
-        let payload: AgentChatPostMessageRequest =
-            match read_agent_json(&mut req, path, ctx.identity.proto).await {
-                Ok(p) => p,
-                Err(resp) => return resp,
-            };
+        let payload: AgentChatPostMessageRequest = match read_agent_json(&mut req, problems).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
         return match setjoin_agent::chat::chat_post_message(
             &tx, &agent, client_ip, "rest", origin, payload,
         )
         .await
         {
             Ok(ticket) => json_ok(202, &ticket, ctx.identity.proto),
-            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+            Err(e) => problems.agent_error(e),
         };
     }
 
@@ -1654,20 +1475,17 @@ async fn handle_agent_surface<K: KeySource + 'static>(
                 && matches!(*method, Method::GET | Method::HEAD)
             {
                 let Ok(channel_id) = raw_channel_id.parse::<i64>() else {
-                    return json_error(
+                    return problems.error(
                         400,
                         "invalid_arguments",
                         "channelId must be a valid integer",
-                        path,
-                        ctx.identity.proto,
                     );
                 };
-                let q = req.uri().query();
                 let params = ChatReadMessagesQuery {
                     channel_id,
-                    before_seq: query_param_i64(q, "beforeSeq"),
-                    around_seq: query_param_i64(q, "aroundSeq"),
-                    limit: query_param_i64(q, "limit").and_then(|v| i32::try_from(v).ok()),
+                    before_seq: query.before_seq,
+                    around_seq: query.around_seq,
+                    limit: query.limit,
                 };
                 return match setjoin_agent::chat::chat_read_messages(
                     &tx, &agent, client_ip, "rest", params,
@@ -1675,7 +1493,7 @@ async fn handle_agent_surface<K: KeySource + 'static>(
                 .await
                 {
                     Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
-                    Err(e) => map_agent_error(e, path, ctx.identity.proto),
+                    Err(e) => problems.agent_error(e),
                 };
             }
         }
@@ -1697,13 +1515,11 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     }
 
     if path == "/mcp" && *method == Method::POST {
-        let Some(body_bytes) = read_body_bounded(&mut req).await else {
-            return json_error(
+        let Ok(body_bytes) = input::read_body(&mut req, MAX_BODY_BYTES).await else {
+            return problems.error(
                 400,
                 "invalid_request",
                 "Request body too large or unreadable",
-                path,
-                ctx.identity.proto,
             );
         };
         match setjoin_agent::mcp::handle_jsonrpc(
@@ -1723,7 +1539,10 @@ async fn handle_agent_surface<K: KeySource + 'static>(
                 *res.status_mut() = StatusCode::ACCEPTED;
                 res.headers_mut()
                     .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                setjoin_http_wire::response::security_headers(res.headers_mut(), ctx.identity.proto);
+                setjoin_http_wire::response::security_headers(
+                    res.headers_mut(),
+                    ctx.identity.proto,
+                );
                 return res;
             }
             setjoin_agent::mcp::McpDispatch::JsonResponse(val) => {
@@ -1738,13 +1557,7 @@ async fn handle_agent_surface<K: KeySource + 'static>(
         }
     }
 
-    json_error(
-        405,
-        "method_not_allowed",
-        "Method not allowed",
-        path,
-        ctx.identity.proto,
-    )
+    problems.error(405, "method_not_allowed", "Method not allowed")
 }
 
 fn request_origin(headers: &hyper::HeaderMap, proto: &'static str) -> String {
@@ -1762,15 +1575,48 @@ fn request_origin(headers: &hyper::HeaderMap, proto: &'static str) -> String {
     format!("{proto}://{raw_host}")
 }
 
-fn query_param_str(query: Option<&str>, key: &str) -> Option<String> {
-    let q = query?;
-    url::form_urlencoded::parse(q.as_bytes())
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.into_owned())
+/// Decode REST query parameters once. Numeric filters must fit their Edge
+/// types before the domain may apply defaults to absent parameters.
+#[derive(Default)]
+struct AgentQuery {
+    text: BTreeMap<String, String>,
+    limit: Option<i32>,
+    offset: Option<i32>,
+    calendar_id: Option<i64>,
+    mailbox_id: Option<i64>,
+    version_id: Option<i64>,
+    before_seq: Option<i64>,
+    around_seq: Option<i64>,
 }
 
-fn query_param_i64(query: Option<&str>, key: &str) -> Option<i64> {
-    query_param_str(query, key).and_then(|v| v.trim().parse::<i64>().ok())
+impl AgentQuery {
+    fn read(req: &Request<Body>) -> Result<Self, &'static str> {
+        let Some(raw) = req.uri().query() else {
+            return Ok(Self::default());
+        };
+        if req.uri().path() == "/mcp" || !matches!(*req.method(), Method::GET | Method::HEAD) {
+            return Ok(Self::default());
+        }
+        let mut text = setjoin_identity::issuance::form(raw.as_bytes())?;
+        fn number<T: std::str::FromStr>(
+            text: &mut BTreeMap<String, String>,
+            name: &str,
+        ) -> Result<Option<T>, &'static str> {
+            text.remove(name)
+                .map(|v| v.parse().map_err(|_| "invalid integer"))
+                .transpose()
+        }
+        Ok(Self {
+            limit: number(&mut text, "limit")?,
+            offset: number(&mut text, "offset")?,
+            calendar_id: number(&mut text, "calendarId")?,
+            mailbox_id: number(&mut text, "mailboxId")?,
+            version_id: number(&mut text, "versionId")?,
+            before_seq: number(&mut text, "beforeSeq")?,
+            around_seq: number(&mut text, "aroundSeq")?,
+            text,
+        })
+    }
 }
 
 fn extract_bearer_token(headers: &hyper::HeaderMap) -> Option<&str> {
@@ -1781,40 +1627,33 @@ fn extract_bearer_token(headers: &hyper::HeaderMap) -> Option<&str> {
     }
 }
 
-async fn read_body_bounded(req: &mut Request<Body>) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    while let Some(frame) = req.body_mut().frame().await {
-        match frame {
-            Ok(f) => {
-                if let Some(data) = f.data_ref() {
-                    if out.len().saturating_add(data.len()) > MAX_BODY_BYTES {
-                        return None;
-                    }
-                    out.extend_from_slice(data);
-                }
-            }
-            Err(_) => return None,
-        }
-    }
-    Some(out)
-}
-
 async fn read_agent_json<T: serde::de::DeserializeOwned>(
     req: &mut Request<Body>,
-    instance: &str,
-    proto: &'static str,
+    problems: AgentProblems<'_>,
 ) -> Result<T, Response<Body>> {
-    let Some(body_bytes) = read_body_bounded(req).await else {
-        return Err(json_error(
+    let Ok(body_bytes) = input::read_body(req, MAX_BODY_BYTES).await else {
+        return Err(problems.error(
             400,
             "invalid_request",
             "Request body too large or unreadable",
-            instance,
-            proto,
         ));
     };
-    serde_json::from_slice::<T>(&body_bytes)
-        .map_err(|_| json_error(400, "invalid_json", "Invalid JSON payload", instance, proto))
+    let invalid = || problems.error(400, "invalid_json", "Invalid JSON payload");
+    let value: Value = input::parse_json(&body_bytes).map_err(|_| invalid())?;
+    // Generated address and attendee structs also accept positional arrays.
+    // Require named rows while keeping optional lists nullable.
+    for key in ["to", "cc", "bcc", "attendees"] {
+        if value
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|rows| rows.iter().any(|row| !row.is_object()))
+        {
+            return Err(invalid());
+        }
+    }
+    serde_json::from_value::<input::Object<T>>(value)
+        .map(|object| object.0)
+        .map_err(|_| invalid())
 }
 
 fn full_body(bytes: Vec<u8>) -> Body {
@@ -1835,8 +1674,20 @@ fn raw_json_response(status: u16, json_body: String, proto: &'static str) -> Res
 }
 
 fn oauth_error_response(err: OAuthError, proto: &'static str) -> Response<Body> {
+    let operation = err.operation;
+    let err = if err.status >= 500 && operation.is_none() {
+        OAuthError::server_error(setjoin_agent::SERVICE_UNAVAILABLE_DETAIL)
+    } else {
+        err
+    };
     let (status, body) = err.into_json();
-    raw_json_response(status, body, proto)
+    let mut response = raw_json_response(status, body, proto);
+    if let Some(operation) = operation {
+        if let Ok(value) = HeaderValue::from_str(&setjoin_pg::operation_hex(operation)) {
+            response.headers_mut().insert("x-operation-id", value);
+        }
+    }
+    response
 }
 
 fn sse_response(payload: String, proto: &'static str) -> Response<Body> {
@@ -1864,146 +1715,132 @@ fn json_ok<T: serde::Serialize>(status: u16, body: &T, proto: &'static str) -> R
     res
 }
 
-fn json_error(
-    status: u16,
-    code: &str,
-    detail: &str,
-    instance: &str,
-    proto: &'static str,
-) -> Response<Body> {
-    let bytes = crate::problem::Problem::new(status, detail)
-        .kind(code)
-        .code(code)
-        .instance(instance)
-        .body()
-        .into_bytes();
-    let mut res = Response::new(full_body(bytes));
-    *res.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    res.headers_mut().insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("application/problem+json"),
-    );
-    res.headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    setjoin_http_wire::response::security_headers(res.headers_mut(), proto);
-    res
+#[derive(Clone, Copy)]
+struct AgentProblems<'a> {
+    instance: &'a str,
+    scheme: &'static str,
+    request_id: &'a str,
 }
 
-fn map_agent_error(
-    err: setjoin_agent::AgentError,
-    instance: &str,
-    proto: &'static str,
-) -> Response<Body> {
-    use setjoin_agent::AgentError;
-    match err {
-        AgentError::FeatureDisabled => json_error(
-            403,
-            "agent_access_disabled",
-            "Agent access is disabled",
-            instance,
-            proto,
-        ),
-        AgentError::StepUpRequired {
-            reason,
-            required_factors,
-        } => {
-            let body = setjoin_agent::step_up_problem_json(&reason, &required_factors, instance)
-                .into_bytes();
-            let mut res = Response::new(full_body(body));
-            *res.status_mut() = StatusCode::FORBIDDEN;
-            res.headers_mut().insert(
-                CONTENT_TYPE,
-                HeaderValue::from_static("application/problem+json"),
-            );
-            res.headers_mut()
-                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            setjoin_http_wire::response::security_headers(res.headers_mut(), proto);
-            res
-        }
-        AgentError::InvalidArgument(msg) => {
-            json_error(400, "invalid_arguments", &msg, instance, proto)
-        }
-        AgentError::Forbidden(msg) => json_error(403, "forbidden", &msg, instance, proto),
-        AgentError::NotFound(msg) => json_error(404, "not_found", &msg, instance, proto),
-        AgentError::Conflict(msg) => json_error(409, "conflict", &msg, instance, proto),
-        AgentError::Unavailable(msg) => json_error(503, "unavailable", &msg, instance, proto),
+#[derive(serde::Serialize)]
+struct StepUpProblem {
+    #[serde(flatten)]
+    problem: Problem,
+    required_factors: Value,
+}
+
+impl AgentProblems<'_> {
+    fn invalid_query(self) -> Response<Body> {
+        self.error(400, "invalid_arguments", "Invalid query parameters")
     }
-}
 
-fn map_gate_denial(
-    denial: GateDenial,
-    instance: &str,
-    proto: &'static str,
-    origin: &str,
-    missing_token: bool,
-) -> Response<Body> {
-    let resource_meta = format!("{origin}/.well-known/oauth-protected-resource/mcp");
-    match denial {
-        GateDenial::CsrfOrOriginRejected => json_error(
-            403,
-            "origin_rejected",
-            "Origin or Sec-Fetch-Site validation failed",
-            instance,
-            proto,
-        ),
-        GateDenial::AgentAccessDisabled => json_error(
-            403,
-            "agent_access_disabled",
-            "Agent access is disabled",
-            instance,
-            proto,
-        ),
-        GateDenial::EdgeRateLimited | GateDenial::ThreatRateLimited => {
-            json_error(429, "rate_limited", "Rate limit exceeded", instance, proto)
-        }
-        GateDenial::GuestRefused | GateDenial::GuestInactive | GateDenial::GuestNotFound => {
-            json_error(
-                403,
-                "guest_refused",
-                "Guest accounts cannot access agent endpoints",
-                instance,
-                proto,
-            )
-        }
-        GateDenial::EntitlementDenied(app) => {
-            let mut res = json_error(
-                403,
-                "entitlement_denied",
-                &format!("Missing entitlement or scope: {app}"),
-                instance,
-                proto,
-            );
-            let hdr = format!(
-                "Bearer error=\"insufficient_scope\", resource_metadata=\"{resource_meta}\""
-            );
-            if let Ok(v) = HeaderValue::from_str(&hdr) {
-                res.headers_mut().insert(WWW_AUTHENTICATE, v);
+    fn error(self, status: u16, code: &str, detail: &str) -> Response<Body> {
+        let problem = Problem::new(status, detail)
+            .kind(code)
+            .code(code)
+            .instance(self.instance);
+        response::render_problem(&problem, None, self.scheme, self.request_id)
+    }
+
+    fn agent_error(self, err: AgentError) -> Response<Body> {
+        match err {
+            AgentError::FeatureDisabled => {
+                self.error(403, "agent_access_disabled", "Agent access is disabled")
             }
-            res
-        }
-        GateDenial::PolicyBlocked { reason, .. } => {
-            json_error(403, "policy_blocked", &reason, instance, proto)
-        }
-        GateDenial::InvalidCredential | GateDenial::SessionRevoked => {
-            let mut res = json_error(
-                401,
-                "unauthorized",
-                "Invalid or revoked agent token",
-                instance,
-                proto,
-            );
-            let hdr = if missing_token {
-                format!("Bearer resource_metadata=\"{resource_meta}\"")
-            } else {
-                format!("Bearer error=\"invalid_token\", resource_metadata=\"{resource_meta}\"")
-            };
-            if let Ok(v) = HeaderValue::from_str(&hdr) {
-                res.headers_mut().insert(WWW_AUTHENTICATE, v);
+            AgentError::StepUpRequired {
+                reason,
+                required_factors,
+            } => {
+                let step_up = StepUpProblem {
+                    problem: Problem::new(403, &reason)
+                        .kind("reauth_required")
+                        .title("Fresh interactive step-up verification required")
+                        .instance(self.instance),
+                    required_factors,
+                };
+                let Ok(body) = serde_json::to_string(&step_up) else {
+                    return self.error(500, "internal_error", "Cannot encode step-up challenge");
+                };
+                response::problem_response(
+                    body,
+                    step_up.problem.status(),
+                    None,
+                    self.scheme,
+                    self.request_id,
+                )
             }
-            res
+            AgentError::InvalidArgument(msg) => self.error(400, "invalid_arguments", &msg),
+            AgentError::Forbidden(msg) => self.error(403, "forbidden", &msg),
+            AgentError::NotFound(msg) => self.error(404, "not_found", &msg),
+            AgentError::Conflict(msg) => self.error(409, "conflict", &msg),
+            AgentError::UnknownOutcome(operation) => response::unknown_outcome(
+                &setjoin_pg::operation_hex(operation),
+                self.scheme,
+                self.request_id,
+            ),
+            AgentError::Unavailable(_) => self.error(
+                503,
+                "unavailable",
+                setjoin_agent::SERVICE_UNAVAILABLE_DETAIL,
+            ),
         }
-        GateDenial::Unavailable(msg) => json_error(503, "unavailable", &msg, instance, proto),
-        other => json_error(403, "forbidden", &format!("{other}"), instance, proto),
+    }
+
+    fn gate_denial(self, denial: GateDenial, origin: &str, missing_token: bool) -> Response<Body> {
+        let resource_meta = format!("{origin}/.well-known/oauth-protected-resource/mcp");
+        match denial {
+            GateDenial::CsrfOrOriginRejected => self.error(
+                403,
+                "origin_rejected",
+                "Origin or Sec-Fetch-Site validation failed",
+            ),
+            GateDenial::AgentAccessDisabled => {
+                self.error(403, "agent_access_disabled", "Agent access is disabled")
+            }
+            GateDenial::EdgeRateLimited | GateDenial::ThreatRateLimited => {
+                self.error(429, "rate_limited", "Rate limit exceeded")
+            }
+            GateDenial::GuestRefused | GateDenial::GuestInactive | GateDenial::GuestNotFound => {
+                self.error(
+                    403,
+                    "guest_refused",
+                    "Guest accounts cannot access agent endpoints",
+                )
+            }
+            GateDenial::EntitlementDenied(app) => {
+                let mut res = self.error(
+                    403,
+                    "entitlement_denied",
+                    &format!("Missing entitlement or scope: {app}"),
+                );
+                let hdr = format!(
+                    "Bearer error=\"insufficient_scope\", resource_metadata=\"{resource_meta}\""
+                );
+                if let Ok(v) = HeaderValue::from_str(&hdr) {
+                    res.headers_mut().insert(WWW_AUTHENTICATE, v);
+                }
+                res
+            }
+            GateDenial::PolicyBlocked { reason, .. } => self.error(403, "policy_blocked", &reason),
+            GateDenial::InvalidCredential | GateDenial::SessionRevoked => {
+                let mut res = self.error(401, "unauthorized", "Invalid or revoked agent token");
+                let hdr = if missing_token {
+                    format!("Bearer resource_metadata=\"{resource_meta}\"")
+                } else {
+                    format!("Bearer error=\"invalid_token\", resource_metadata=\"{resource_meta}\"")
+                };
+                if let Ok(v) = HeaderValue::from_str(&hdr) {
+                    res.headers_mut().insert(WWW_AUTHENTICATE, v);
+                }
+                res
+            }
+            GateDenial::Unavailable(_) => self.error(
+                503,
+                "unavailable",
+                setjoin_agent::SERVICE_UNAVAILABLE_DETAIL,
+            ),
+            other => self.error(403, "forbidden", &format!("{other}")),
+        }
     }
 }
 
@@ -2012,14 +1849,47 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn non_oauth_errors_emit_rfc7807_problem_json() {
-        let resp = json_error(
-            409,
-            "conflict",
-            "already decided",
-            "/api/v1/agent/confirm/abc",
-            "https",
+    async fn unknown_agent_commit_exposes_operation_id_and_request_id_separately() {
+        let operation = setjoin_contracts::ids::OperationId([0xab; 16]);
+        let response = AgentProblems {
+            instance: "/api/v1/agent/grants",
+            scheme: "https",
+            request_id: "create-grant",
+        }
+        .agent_error(AgentError::UnknownOutcome(operation));
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["x-request-id"], "create-grant");
+        assert_eq!(response.headers()["x-operation-id"], "ab".repeat(16));
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/problem+json");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let problem: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(problem["status"], 503);
+        assert_eq!(problem["detail"], "operation outcome unknown");
+    }
+
+    #[tokio::test]
+    async fn unknown_token_exchange_preserves_oauth_error_and_operation_header() {
+        let operation = setjoin_contracts::ids::OperationId([0x6e; 16]);
+        let response = oauth_error_response(OAuthError::unknown_outcome(operation), "https");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["x-operation-id"], "6e".repeat(16));
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            error,
+            json!({"error":"server_error","error_description":"operation outcome unknown"})
         );
+    }
+
+    #[tokio::test]
+    async fn non_oauth_errors_emit_rfc7807_problem_json() {
+        let problems = AgentProblems {
+            instance: "/api/v1/agent/confirm/abc",
+            scheme: "https",
+            request_id: "conflict",
+        };
+        let resp = problems.error(409, "conflict", "already decided");
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         assert_eq!(
             resp.headers()
@@ -2035,14 +1905,14 @@ mod tests {
         assert_eq!(v["detail"], "already decided");
         assert_eq!(v["instance"], "/api/v1/agent/confirm/abc");
 
-        let step_up = map_agent_error(
-            AgentError::StepUpRequired {
-                reason: "step_up_required".into(),
-                required_factors: json!(["password"]),
-            },
-            "/api/v1/agent/grants",
-            "https",
-        );
+        let step_up = AgentProblems {
+            instance: "/api/v1/agent/grants",
+            ..problems
+        }
+        .agent_error(AgentError::StepUpRequired {
+            reason: "step_up_required".into(),
+            required_factors: json!(["password"]),
+        });
         assert_eq!(step_up.status(), StatusCode::FORBIDDEN);
         assert_eq!(
             step_up
@@ -2061,6 +1931,7 @@ mod tests {
         assert_eq!(v["status"], 403);
         assert_eq!(v["detail"], "step_up_required");
         assert_eq!(v["instance"], "/api/v1/agent/grants");
+        assert_eq!(v["required_factors"], json!(["password"]));
     }
 
     #[tokio::test]
@@ -2113,14 +1984,24 @@ mod tests {
         };
         // /api/v1/agent/confirm/act-1 without GateAdmission fails closed with 401
         let req_confirm = Request::post("/api/v1/agent/confirm/act-1")
+            .header("x-request-id", "agent-confirm-denied")
             .body(empty_body())
             .unwrap();
         let resp = route.handle(req_confirm, ctx.clone()).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(resp.headers()["x-request-id"], "agent-confirm-denied");
+        assert_eq!(resp.headers()[CONTENT_TYPE], "application/problem+json");
+        assert_eq!(resp.headers()[CACHE_CONTROL], "no-store");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let problem: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(problem["code"], "unauthorized");
+        assert_eq!(problem["status"], 401);
+        assert_eq!(problem["instance"], "/api/v1/agent/confirm/act-1");
 
         // /mcp without live DB fails closed via handle_agent_surface (503/403)
         let resp_mcp = route.handle(req_mcp, ctx).await;
         assert!(resp_mcp.status().as_u16() >= 400);
+        assert!(!resp_mcp.headers()["x-request-id"].is_empty());
     }
 
     #[tokio::test]
@@ -2222,6 +2103,17 @@ mod tests {
                 .unwrap();
             let resp = route.handle(req, ctx.clone()).await;
             assert_eq!(resp.status(), expected_status, "{method} {path}");
+            if expected_status.is_server_error() {
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                let error: Value = serde_json::from_slice(&body).unwrap();
+                if path == "/api/v1/agent/oauth/token" {
+                    assert_eq!(error["error"], "server_error");
+                    assert_eq!(error["error_description"], "Agent service unavailable");
+                } else {
+                    assert_eq!(error["code"], "unavailable");
+                    assert_eq!(error["detail"], "Agent service unavailable");
+                }
+            }
         }
     }
 }

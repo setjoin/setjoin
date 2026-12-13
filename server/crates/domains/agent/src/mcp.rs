@@ -11,12 +11,13 @@ use setjoin_authz::{
     policy_gate::GateAdmission,
     principals::{AgentPrincipal, TxFactory},
 };
+use setjoin_contracts::json::{parse_json, Object};
 use setjoin_edge_contract::generated::{
-    AgentCalendarAttendeeInput, AgentCalendarFreeBusyRequest, AgentCalendarMutateRequest,
-    AgentChatPostMessageRequest, AgentConfirmationRequiredPayload, AgentDriveDeleteRequest,
-    AgentDriveSearchRequest, AgentDriveShareRequest, AgentDriveWriteDraftRequest,
-    AgentMailAddressInput, AgentMailOrganizeRequest, AgentMailSearchRequest, AgentMailSendRequest,
-    AgentMailTrashRequest, AgentMailUpsertDraftRequest, AgentMeResponse,
+    AgentCalendarFreeBusyRequest, AgentCalendarMutateRequest, AgentChatPostMessageRequest,
+    AgentConfirmationRequiredPayload, AgentDriveDeleteRequest, AgentDriveSearchRequest,
+    AgentDriveShareRequest, AgentDriveWriteDraftRequest, AgentMailOrganizeRequest,
+    AgentMailSearchRequest, AgentMailSendRequest, AgentMailTrashRequest,
+    AgentMailUpsertDraftRequest, AgentMeResponse,
 };
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -49,7 +50,7 @@ pub async fn handle_jsonrpc(
     origin: &str,
     body: &[u8],
 ) -> McpDispatch {
-    let Ok(req) = serde_json::from_slice::<Value>(body) else {
+    let Ok(req) = parse_json::<Value>(body) else {
         let _ = record_agent_audit(
             tx,
             agent,
@@ -154,11 +155,14 @@ pub async fn handle_jsonrpc(
             McpDispatch::JsonResponse(rpc_ok(rpc_id, json!({ "tools": tools })))
         }
         "tools/call" => {
-            let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+                return McpDispatch::JsonResponse(rpc_error(rpc_id, -32602, "Invalid params"));
+            };
+            let args = match params.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(args) if args.is_object() => args.clone(),
+                _ => return McpDispatch::JsonResponse(rpc_error(rpc_id, -32602, "Invalid params")),
+            };
             dispatch_tool_call(
                 tx,
                 admission,
@@ -389,15 +393,15 @@ async fn dispatch_tool_call(
             }
         }
         "mail_upsert_draft" => {
-            let to = match arg_addr_inputs(&args, &["to"]) {
+            let to = match arg_object_list(&args, "to", "address") {
                 Ok(v) => v,
                 Err(err) => return tool_err(rpc_id, err),
             };
-            let cc = match arg_addr_inputs(&args, &["cc"]) {
+            let cc = match arg_object_list(&args, "cc", "address") {
                 Ok(v) => v,
                 Err(err) => return tool_err(rpc_id, err),
             };
-            let bcc = match arg_addr_inputs(&args, &["bcc"]) {
+            let bcc = match arg_object_list(&args, "bcc", "address") {
                 Ok(v) => v,
                 Err(err) => return tool_err(rpc_id, err),
             };
@@ -448,7 +452,7 @@ async fn dispatch_tool_call(
                     AgentError::InvalidArgument("action is required".into()),
                 );
             };
-            let attendees = match arg_attendee_inputs(&args, &["attendees"]) {
+            let attendees = match arg_object_list(&args, "attendees", "attendee") {
                 Ok(v) => v,
                 Err(err) => return tool_err(rpc_id, err),
             };
@@ -485,15 +489,15 @@ async fn dispatch_tool_call(
             }
         }
         "mail_send" => {
-            let to = match arg_addr_inputs(&args, &["to"]) {
+            let to = match arg_object_list(&args, "to", "address") {
                 Ok(v) => v,
                 Err(err) => return tool_err(rpc_id, err),
             };
-            let cc = match arg_addr_inputs(&args, &["cc"]) {
+            let cc = match arg_object_list(&args, "cc", "address") {
                 Ok(v) => v,
                 Err(err) => return tool_err(rpc_id, err),
             };
-            let bcc = match arg_addr_inputs(&args, &["bcc"]) {
+            let bcc = match arg_object_list(&args, "bcc", "address") {
                 Ok(v) => v,
                 Err(err) => return tool_err(rpc_id, err),
             };
@@ -681,6 +685,7 @@ fn tool_elicitation(rpc_id: Value, ticket: &AgentConfirmationRequiredPayload) ->
 }
 
 fn tool_err(rpc_id: Value, err: AgentError) -> McpDispatch {
+    let mut operation = None;
     let (code, message) = match err {
         AgentError::FeatureDisabled => ("agent_access_disabled", "Agent access is disabled".into()),
         AgentError::StepUpRequired { reason, .. } => ("step_up_required", reason),
@@ -688,9 +693,17 @@ fn tool_err(rpc_id: Value, err: AgentError) -> McpDispatch {
         AgentError::Forbidden(m) => ("forbidden", m),
         AgentError::NotFound(m) => ("not_found", m),
         AgentError::Conflict(m) => ("conflict", m),
-        AgentError::Unavailable(m) => ("unavailable", m),
+        AgentError::UnknownOutcome(id) => {
+            operation = Some(id);
+            ("unknown_outcome", "operation outcome unknown".into())
+        }
+        AgentError::Unavailable(_) => ("unavailable", crate::SERVICE_UNAVAILABLE_DETAIL.into()),
     };
-    let text = json!({ "error": code, "message": message }).to_string();
+    let mut detail = json!({ "error": code, "message": message });
+    if let Some(operation) = operation {
+        detail["operation_id"] = Value::String(setjoin_pg::operation_hex(operation));
+    }
+    let text = detail.to_string();
     McpDispatch::JsonResponse(rpc_ok(
         rpc_id,
         json!({
@@ -799,38 +812,17 @@ fn arg_str_or_int_vec(args: &Value, keys: &[&str]) -> Option<Vec<String>> {
     None
 }
 
-fn arg_addr_inputs(
+fn arg_object_list<T: serde::de::DeserializeOwned>(
     args: &Value,
-    keys: &[&str],
-) -> Result<Option<Vec<AgentMailAddressInput>>, AgentError> {
-    for k in keys {
-        if let Some(v) = args.get(*k) {
-            if v.is_null() {
-                return Ok(None);
-            }
-            let list: Vec<AgentMailAddressInput> = serde_json::from_value(v.clone())
-                .map_err(|_| AgentError::InvalidArgument(format!("{k} must be address list")))?;
-            return Ok(Some(list));
-        }
-    }
-    Ok(None)
-}
-
-fn arg_attendee_inputs(
-    args: &Value,
-    keys: &[&str],
-) -> Result<Option<Vec<AgentCalendarAttendeeInput>>, AgentError> {
-    for k in keys {
-        if let Some(v) = args.get(*k) {
-            if v.is_null() {
-                return Ok(None);
-            }
-            let list: Vec<AgentCalendarAttendeeInput> = serde_json::from_value(v.clone())
-                .map_err(|_| AgentError::InvalidArgument(format!("{k} must be attendee list")))?;
-            return Ok(Some(list));
-        }
-    }
-    Ok(None)
+    key: &str,
+    kind: &str,
+) -> Result<Option<Vec<T>>, AgentError> {
+    let Some(value) = args.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let rows: Vec<Object<T>> = serde_json::from_value(value.clone())
+        .map_err(|_| AgentError::InvalidArgument(format!("{key} must be {kind} list")))?;
+    Ok(Some(rows.into_iter().map(|row| row.0).collect()))
 }
 
 fn readonly_annotations() -> Value {
@@ -1332,6 +1324,40 @@ pub fn format_sse_message(payload: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_tool_commit_retains_a_lookup_id_in_the_tool_error() {
+        let operation = setjoin_contracts::ids::OperationId([0xad; 16]);
+        let response = tool_err(json!(19), AgentError::UnknownOutcome(operation));
+        let McpDispatch::JsonResponse(rpc) = response else {
+            panic!("missing tool error response");
+        };
+        assert_eq!(rpc["id"], 19);
+        assert_eq!(rpc["result"]["isError"], true);
+        let error: Value =
+            serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(error["error"], "unknown_outcome");
+        assert_eq!(error["operation_id"], "ad".repeat(16));
+    }
+
+    #[test]
+    fn unavailable_tool_omits_backend_details() {
+        let response = tool_err(
+            json!(42),
+            AgentError::Unavailable("private backend details".into()),
+        );
+        let McpDispatch::JsonResponse(rpc) = response else {
+            panic!("missing tool error response");
+        };
+        assert_eq!(rpc["id"], 42);
+        assert_eq!(rpc["result"]["isError"], true);
+        let error: Value =
+            serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            error,
+            json!({"error":"unavailable","message":"Agent service unavailable"})
+        );
+    }
 
     #[test]
     fn formats_sse_envelope_cleanly() {

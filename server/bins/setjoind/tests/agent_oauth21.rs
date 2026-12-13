@@ -30,6 +30,18 @@ fn decode_jwt_part(part: &str) -> Value {
     serde_json::from_slice(&bytes).expect("parse JWT JSON")
 }
 
+async fn assert_invalid_oauth(request: reqwest::RequestBuilder) {
+    let response = request.send().await.expect("invalid OAuth request");
+    assert_eq!(response.status(), 400, "{}", response.url().path());
+    assert_eq!(response.headers()["content-type"], "application/json");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["error"], "invalid_request");
+    assert!(error["error_description"].is_string());
+    assert!(error.get("type").is_none());
+    assert!(!error.to_string().contains("private-marker"));
+}
+
 async fn mint_oauth_stepup(
     client: &reqwest::Client,
     base: &str,
@@ -364,6 +376,7 @@ async fn agent_oauth21_end_to_end() {
     let no_stepup = client
         .post(format!("{base}/api/v1/agent/oauth/authorize"))
         .header("authorization", format!("Bearer {human_jwt}"))
+        .header("x-request-id", "agent-oauth-consent")
         .header("content-type", "application/json")
         .body(
             json!({
@@ -380,11 +393,54 @@ async fn agent_oauth21_end_to_end() {
         .await
         .unwrap();
     assert_eq!(no_stepup.status(), 403);
+    assert_eq!(no_stepup.headers()["x-request-id"], "agent-oauth-consent");
+    assert_eq!(
+        no_stepup.headers()["content-type"],
+        "application/problem+json"
+    );
     let no_stepup_json: Value = no_stepup.json().await.unwrap();
     assert_eq!(no_stepup_json["type"], "reauth_required");
+    assert_eq!(no_stepup_json["required_factors"], json!([]));
 
     // 5. Form-POST /authorize issues 302 redirect; wrong PKCE verifier burns the code
     let stepup_1 = mint_oauth_stepup(&client, &base, &human_jwt, password).await;
+    let authorize = format!("{base}/api/v1/agent/oauth/authorize");
+    let auth_fields = format!(
+        "client_id=test-mcp-cli&redirect_uri=http://127.0.0.1:4199/callback&response_type=code&resource={resource}&code_challenge={PKCE_CHALLENGE}&code_challenge_method=S256"
+    );
+    assert_invalid_oauth(
+        client
+            .get(format!(
+                "{authorize}?{auth_fields}&%63lient_id=private-marker"
+            ))
+            .bearer_auth(&human_jwt),
+    )
+    .await;
+    // All these form parameters follow a complete authorization command.
+    // Only the subsequent valid request may consume the proof.
+    for suffix in [
+        b"&%63lient_id=private-marker".as_slice(),
+        b"&state=private-marker%GG",
+        b"&state=%C3%28",
+        b"&extension=\xff",
+        b"&extension=private-marker;other",
+        b"&allow_delegated_mailboxes=unknown",
+        b"&reauth_token=private-marker&reauthToken=duplicate",
+    ] {
+        assert_invalid_oauth(
+            client
+                .post(&authorize)
+                .bearer_auth(&human_jwt)
+                .header("x-reauth-token", &stepup_1)
+                .header("origin", &base)
+                .header(
+                    "content-type",
+                    "application/x-www-form-urlencoded; charset=utf-8",
+                )
+                .body([auth_fields.as_bytes(), suffix].concat()),
+        )
+        .await;
+    }
     let form_authz = client
         .post(format!("{base}/api/v1/agent/oauth/authorize"))
         .header("authorization", format!("Bearer {human_jwt}"))
@@ -398,6 +454,8 @@ async fn agent_oauth21_end_to_end() {
             ("code_challenge", PKCE_CHALLENGE),
             ("code_challenge_method", "S256"),
             ("state", "st-302"),
+            ("ui_locales", "de en"),
+            ("allow_delegated_mailboxes", "off"),
         ])
         .send()
         .await
@@ -464,34 +522,111 @@ async fn agent_oauth21_end_to_end() {
     assert_eq!(preview.status(), 200);
 
     let stepup_2 = mint_oauth_stepup(&client, &base, &human_jwt, password).await;
+    let consent = json!({
+        "clientId":"test-mcp-cli",
+        "redirectUri":"http://127.0.0.1:4299/callback",
+        "responseType":"code",
+        "resource":resource,
+        "codeChallenge":PKCE_CHALLENGE,
+        "codeChallengeMethod":"S256",
+        "scope":"mail:read drive:read",
+        "state":"st-ok",
+        "allowDelegatedMailboxes":null,
+        "extension":{"locale":"de"}
+    });
+    let mut prefix = consent.to_string();
+    assert_eq!(prefix.pop(), Some('}'));
+    for suffix in [
+        r#","client_id":"private-marker"}"#,
+        r#","sta\u0074e":"private-marker"}"#,
+        r#","other":{"x":0,"\u0078":1}}"#,
+        r#","reauthToken":true}"#,
+        r#","allow_delegated_mailboxes":true}"#,
+        r#"} {}"#,
+    ] {
+        assert_invalid_oauth(
+            client
+                .post(&authorize)
+                .bearer_auth(&human_jwt)
+                .header("x-reauth-token", &stepup_2)
+                .header("content-type", "application/json")
+                .body(format!("{prefix}{suffix}")),
+        )
+        .await;
+    }
     let authz_json: Value = client
         .post(format!("{base}/api/v1/agent/oauth/authorize"))
         .header("authorization", format!("Bearer {human_jwt}"))
         .header("x-reauth-token", stepup_2)
         .header("content-type", "application/json")
-        .body(
-            json!({
-                "client_id": "test-mcp-cli",
-                "redirect_uri": "http://127.0.0.1:4299/callback",
-                "response_type": "code",
-                "resource": resource,
-                "code_challenge": PKCE_CHALLENGE,
-                "code_challenge_method": "S256",
-                "scope": "mail:read drive:read",
-                "state": "st-ok",
-            })
-            .to_string(),
-        )
+        .body(consent.to_string())
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
+    assert_eq!(authz_json["state"], "st-ok");
     let code = authz_json["code"].as_str().expect("code").to_owned();
 
+    // A malformed exchange must fail before redemption. Both encodings use
+    // the same live code as the successful request below.
+    let token = format!("{base}/api/v1/agent/oauth/token");
+    let exchange = format!(
+        "grant_type=authorization_code&code={code}&redirect_uri=http://127.0.0.1:4299/callback&client_id=test-mcp-cli&resource={resource}&code_verifier={PKCE_VERIFIER}"
+    );
+    for suffix in [
+        b"&%67rant_type=private-marker".as_slice(),
+        b"&locale=private-marker%2G",
+        b"&%FF=1",
+        b"&locale=\xff",
+        b"&locale=de;other",
+    ] {
+        assert_invalid_oauth(
+            client
+                .post(&token)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body([exchange.as_bytes(), suffix].concat()),
+        )
+        .await;
+    }
+    let mut exchange_json = json!({
+        "grant_type":"authorization_code",
+        "code":code,
+        "redirect_uri":"http://127.0.0.1:4299/callback",
+        "client_id":"test-mcp-cli",
+        "resource":resource,
+        "code_verifier":PKCE_VERIFIER,
+    })
+    .to_string();
+    assert_eq!(exchange_json.pop(), Some('}'));
+    for suffix in [
+        r#","grant_\u0074ype":"authorization_code"}"#,
+        r#","locale":"de","locale":"en"}"#,
+        r#","extra":"\uD800"}"#,
+        r#","refresh_token":false}"#,
+        r#","subject_token":null}"#,
+        r#"} []"#,
+    ] {
+        assert_invalid_oauth(
+            client
+                .post(&token)
+                .header("content-type", "application/json")
+                .body(format!("{exchange_json}{suffix}")),
+        )
+        .await;
+    }
+    for body in [r#"["authorization_code"]"#, "{}", r#"{"grant_type":null}"#] {
+        assert_invalid_oauth(
+            client
+                .post(&token)
+                .header("content-type", "application/json")
+                .body(body),
+        )
+        .await;
+    }
     let tok_resp = client
-        .post(format!("{base}/api/v1/agent/oauth/token"))
+        .post(&token)
         .form(&[
             ("grant_type", "authorization_code"),
             ("code", code.as_str()),
@@ -499,6 +634,7 @@ async fn agent_oauth21_end_to_end() {
             ("client_id", "test-mcp-cli"),
             ("resource", resource.as_str()),
             ("code_verifier", PKCE_VERIFIER),
+            ("locale", "de"),
         ])
         .send()
         .await
@@ -569,12 +705,19 @@ async fn agent_oauth21_end_to_end() {
 
     // 7. Refresh rotation R1 -> R2, then R1 reuse revokes ENTIRE family AND bound AgentGrant
     let rot_resp = client
-        .post(format!("{base}/api/v1/agent/oauth/token"))
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", r1.as_str()),
-            ("client_id", "test-mcp-cli"),
-        ])
+        .post(&token)
+        .header("content-type", "application/json; charset=utf-8")
+        .body(
+            json!({
+                "grant_type":"refresh_token",
+                "refresh_token":r1,
+                "client_id":"test-mcp-cli",
+                "resource":null,
+                "scope":null,
+                "locale":"de",
+            })
+            .to_string(),
+        )
         .send()
         .await
         .unwrap();

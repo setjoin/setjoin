@@ -17501,6 +17501,15 @@ export interface operations {
                     "application/json": components["schemas"]["Agent.AgentAuditListResponse"];
                 };
             };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
             /** @description Access is unauthorized. */
             401: {
                 headers: {

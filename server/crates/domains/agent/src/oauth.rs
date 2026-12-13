@@ -15,6 +15,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Value};
 use setjoin_authz::auth_authority::{AgentTokenMintRequest, AuthAuthority};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
+use setjoin_contracts::ids::OperationId;
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq;
 
@@ -52,14 +53,25 @@ pub struct OAuthError {
     pub status: u16,
     pub error: &'static str,
     pub description: String,
+    pub operation: Option<OperationId>,
 }
 
 impl OAuthError {
+    pub fn unknown_outcome(operation: OperationId) -> Self {
+        Self {
+            status: 503,
+            error: "server_error",
+            description: "operation outcome unknown".into(),
+            operation: Some(operation),
+        }
+    }
+
     pub fn invalid_request(desc: impl Into<String>) -> Self {
         Self {
             status: 400,
             error: "invalid_request",
             description: desc.into(),
+            operation: None,
         }
     }
 
@@ -68,6 +80,7 @@ impl OAuthError {
             status: 401,
             error: "invalid_client",
             description: desc.into(),
+            operation: None,
         }
     }
 
@@ -76,6 +89,7 @@ impl OAuthError {
             status: 403,
             error: "unauthorized_client",
             description: desc.into(),
+            operation: None,
         }
     }
 
@@ -84,6 +98,7 @@ impl OAuthError {
             status: 400,
             error: "invalid_grant",
             description: desc.into(),
+            operation: None,
         }
     }
 
@@ -92,6 +107,7 @@ impl OAuthError {
             status: 400,
             error: "invalid_scope",
             description: desc.into(),
+            operation: None,
         }
     }
 
@@ -100,6 +116,7 @@ impl OAuthError {
             status: 400,
             error: "unsupported_grant_type",
             description: desc.into(),
+            operation: None,
         }
     }
 
@@ -108,6 +125,7 @@ impl OAuthError {
             status,
             error: "access_denied",
             description: desc.into(),
+            operation: None,
         }
     }
 
@@ -116,6 +134,7 @@ impl OAuthError {
             status: 500,
             error: "server_error",
             description: desc.into(),
+            operation: None,
         }
     }
 
@@ -138,7 +157,8 @@ impl OAuthError {
             }
             AgentError::NotFound(msg) => Self::invalid_grant(msg),
             AgentError::StepUpRequired { .. } => Self::access_denied(403, "step-up required"),
-            AgentError::Unavailable(msg) => Self::server_error(msg),
+            AgentError::UnknownOutcome(operation) => Self::unknown_outcome(operation),
+            AgentError::Unavailable(_) => Self::server_error(crate::SERVICE_UNAVAILABLE_DETAIL),
         }
     }
 
@@ -223,18 +243,36 @@ pub struct ResolvedOAuthClient {
     pub source_kind: String,
 }
 
-#[derive(Clone, Debug)]
+// Consent accepts both OAuth parameter names and the browser's Edge JSON
+// spellings. Aliases share one slot, so supplying both is a duplicate.
+#[derive(Clone, Debug, serde::Deserialize)]
 pub struct AuthorizeParams {
+    #[serde(alias = "clientId")]
     pub client_id: String,
+    #[serde(alias = "redirectUri")]
     pub redirect_uri: String,
+    #[serde(alias = "responseType")]
     pub response_type: String,
     pub resource: String,
+    #[serde(alias = "codeChallenge")]
     pub code_challenge: String,
+    #[serde(alias = "codeChallengeMethod")]
     pub code_challenge_method: String,
     pub scope: Option<String>,
     pub state: Option<String>,
+    #[serde(
+        default,
+        alias = "allowDelegatedMailboxes",
+        deserialize_with = "optional_delegation"
+    )]
     pub allow_delegated_mailboxes: bool,
+    #[serde(alias = "reauthToken")]
     pub reauth_token: Option<String>,
+}
+
+fn optional_delegation<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let value: Option<bool> = serde::Deserialize::deserialize(d)?;
+    Ok(value.unwrap_or(false))
 }
 
 #[derive(Clone, Debug)]
@@ -899,6 +937,18 @@ async fn finish_token_minting(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_consent_outcome_is_distinct_from_a_failed_request() {
+        let operation = setjoin_contracts::ids::OperationId([0xab; 16]);
+        let error = unwrap_user_outcome::<()>(setjoin_pg::CommandOutcome::Unknown { operation })
+            .expect_err("unknown commit is never success");
+        let oauth = OAuthError::from_agent_error(error);
+        assert_eq!(oauth.status, 503);
+        assert_eq!(oauth.operation, Some(operation));
+        assert_eq!(oauth.error, "server_error");
+        assert_eq!(oauth.description, "operation outcome unknown");
+    }
 
     #[test]
     fn pkce_s256_challenge_and_constant_time_verify() {
