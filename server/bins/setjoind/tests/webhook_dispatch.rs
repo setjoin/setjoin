@@ -8,9 +8,9 @@ use common::BoxError;
 use hyper::Response;
 use setjoin_config_secret::CryptoProfile;
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_worker_adapters::webhook::{pool_timeouts, CloudEvent, Dispatcher};
 use setjoin_pg::WorkerPool;
 use setjoin_platform::webhook_secret::SecretCodec;
+use setjoin_worker_adapters::webhook::{pool_timeouts, CloudEvent, Dispatcher};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -220,7 +220,7 @@ async fn scoped_dispatch_and_durable_enqueue_follow_the_matching_rules() -> Resu
     );
     // Durable enqueue: organization subscriptions only, one pending row each, delivered
     // at once; the same event id again changes nothing at the subscriber.
-    let event = CloudEvent::new("t", "user.updated", serde_json::json!({"n": 1}));
+    let mut event = CloudEvent::new("t", "user.updated", serde_json::json!({"n": 1}));
     let before = rows(&owner, org).await?.len();
     dispatcher.enqueue_durable(&event).await?;
     dispatcher.quiesce().await;
@@ -238,6 +238,19 @@ async fn scoped_dispatch_and_durable_enqueue_follow_the_matching_rules() -> Resu
     dispatcher.enqueue_durable(&event).await?;
     dispatcher.quiesce().await;
     assert!(taken(&seen).is_empty(), "a replayed event id is a no-op");
+    assert_eq!(rows(&owner, org).await?.len(), before + 1);
+    let late = subscribe(&owner, &format!("http://{hook}/late"), "organization", None).await?;
+    event.data = serde_json::json!({"n": 2});
+    assert!(
+        dispatcher.enqueue_durable(&event).await.is_err(),
+        "a changed payload cannot reuse a subscription's event key"
+    );
+    dispatcher.quiesce().await;
+    assert!(
+        taken(&seen).is_empty(),
+        "no partial fanout of a rejected payload"
+    );
+    assert!(rows(&owner, late).await?.is_empty());
     assert_eq!(rows(&owner, org).await?.len(), before + 1);
     assert!(rows(&owner, self_a).await?.iter().all(|r| r.0 == "success"));
     assert_eq!(rows(&owner, self_b).await?.len(), 0);
@@ -500,6 +513,269 @@ async fn multi_chunk_error_body_is_accumulated_up_to_limit() -> Result<(), BoxEr
     dispatcher.shutdown().await;
     owner
         .batch_execute("DELETE FROM webhook_deliveries; DELETE FROM webhook_subscriptions")
+        .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_legacy_egress_is_sent_and_receipted_once_per_subscription(
+) -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("webhook-legacy-receipt") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    owner
+        .batch_execute("DELETE FROM webhook_deliveries; DELETE FROM webhook_subscriptions")
+        .await?;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let hook = common::fake_upstream(move |_| {
+        let counter = counter.clone();
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Response::builder()
+                .status(201)
+                .body(common::full("accepted"))
+                .unwrap()
+        }
+    })
+    .await;
+    let sub = subscribe(
+        &owner,
+        &format!("http://{hook}/event"),
+        "organization",
+        None,
+    )
+    .await?;
+    let one = Dispatcher::unguarded_for_tests(
+        WorkerPool::from_dsn_with(db.worker_dsn(), 4, pool_timeouts())?,
+        codec(),
+    );
+    let two = Dispatcher::unguarded_for_tests(
+        WorkerPool::from_dsn_with(db.worker_dsn(), 4, pool_timeouts())?,
+        codec(),
+    );
+    let mut event = CloudEvent::new("test", "user.updated", serde_json::json!({"n": 1}));
+    tokio::join!(one.dispatch(&event), two.dispatch(&event));
+    tokio::join!(one.quiesce(), two.quiesce());
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "one outbound POST across two workers"
+    );
+    one.dispatch(&event).await;
+    event.data = serde_json::json!({"n": 2});
+    two.dispatch(&event).await;
+    tokio::join!(one.quiesce(), two.quiesce());
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "no replay or replacement for an existing key"
+    );
+    let receipt = owner
+        .query_one(
+            "SELECT d.status, d.request_body->'data'->>'n', r.family, r.command
+         FROM webhook_deliveries d JOIN rust_operation_receipts r
+           ON r.operation_id=webhook_delivery_operation(d)
+         WHERE d.subscription_id=$1 AND d.event_id=$2",
+            &[&sub, &event.id],
+        )
+        .await?;
+    assert_eq!(receipt.get::<_, &str>(0), "success");
+    assert_eq!(receipt.get::<_, &str>(1), "1");
+    assert_eq!(receipt.get::<_, &str>(2), "webhook");
+    assert_eq!(receipt.get::<_, &str>(3), "dispatch");
+
+    // The receipt can outlive the delivery log. Neither path may send again.
+    event.data = serde_json::json!({"n": 1});
+    assert_eq!(
+        owner
+            .execute(
+                "DELETE FROM webhook_deliveries WHERE subscription_id=$1 AND event_id=$2",
+                &[&sub, &event.id],
+            )
+            .await?,
+        1
+    );
+    one.dispatch(&event).await;
+    one.quiesce().await;
+    assert!(rows(&owner, sub).await?.is_empty());
+    two.enqueue_durable(&event).await?;
+    two.quiesce().await;
+    assert!(rows(&owner, sub).await?.is_empty());
+
+    // A publication can also recreate a pending row independently of enqueue.
+    owner
+        .execute(
+            "INSERT INTO webhook_deliveries(subscription_id,event_id,event_type,request_body,attempt,status)
+             VALUES($1,$2,'user.updated',$3::text::jsonb,0,'pending')",
+            &[&sub, &event.id, &event.marshal()],
+        )
+        .await?;
+    two.deliver_pending_event(&event.id).await;
+    two.quiesce().await;
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "retained receipt blocks replay"
+    );
+    tokio::join!(one.shutdown(), two.shutdown());
+    owner
+        .execute("DELETE FROM webhook_subscriptions WHERE id=$1", &[&sub])
+        .await?;
+    Ok(())
+}
+
+#[path = "common/egress_commit.rs"]
+mod egress_commit;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webhook_settlement_recovers_both_commit_cuts_without_reposting() -> Result<(), BoxError> {
+    use egress_commit::{Cut, Proxy};
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("webhook-receipt-commit-cuts") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    owner
+        .batch_execute("DELETE FROM webhook_deliveries; DELETE FROM webhook_subscriptions")
+        .await?;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let hook = common::fake_upstream(move |_| {
+        let counter = counter.clone();
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Response::builder()
+                .status(204)
+                .body(common::full(""))
+                .unwrap()
+        }
+    })
+    .await;
+    let sub = subscribe(
+        &owner,
+        &format!("http://{hook}/event"),
+        "organization",
+        None,
+    )
+    .await?;
+    for legacy in [false, true] {
+        for cut in [Cut::BeforeCommit, Cut::AfterCommit] {
+            let mut proxy = Proxy::start(db.worker_dsn(), "webhook_delivery_settle(", cut).await;
+            let dispatcher = Dispatcher::unguarded_for_tests(
+                WorkerPool::from_dsn_with(&proxy.dsn, 1, pool_timeouts())?,
+                codec(),
+            );
+            let event = CloudEvent::new("test", "user.updated", serde_json::json!({}));
+            if legacy {
+                dispatcher.dispatch(&event).await;
+            } else {
+                dispatcher.enqueue_durable(&event).await?;
+            }
+            dispatcher.quiesce().await;
+            proxy.assert_cut(cut).await;
+            let row = owner
+                .query_one(
+                    "SELECT d.status, d.attempt, d.response_code, d.lease_owner IS NULL,
+                        r.family, r.command
+                   FROM webhook_deliveries d LEFT JOIN rust_operation_receipts r
+                     ON r.operation_id=webhook_delivery_operation(d)
+                  WHERE d.subscription_id=$1 AND d.event_id=$2",
+                    &[&sub, &event.id],
+                )
+                .await?;
+            assert_eq!(row.get::<_, &str>(0), "success", "{cut:?} legacy={legacy}");
+            assert_eq!(row.get::<_, i32>(1), 1);
+            assert_eq!(row.get::<_, i32>(2), 204);
+            assert!(row.get::<_, bool>(3));
+            assert_eq!(row.get::<_, &str>(4), "webhook");
+            assert_eq!(row.get::<_, &str>(5), "dispatch");
+            proxy.assert_reconnected().await;
+            dispatcher.retry_pending().await;
+            dispatcher.quiesce().await;
+            assert_eq!(hits.swap(0, Ordering::SeqCst), 1, "{cut:?} legacy={legacy}");
+            dispatcher.shutdown().await;
+        }
+    }
+    owner
+        .execute("DELETE FROM webhook_subscriptions WHERE id=$1", &[&sub])
+        .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_late_subscription_blocks_partial_dispatch() -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("webhook-invalid-member") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    owner
+        .batch_execute("DELETE FROM webhook_deliveries; DELETE FROM webhook_subscriptions")
+        .await?;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let hook = common::fake_upstream(move |_| {
+        let counter = counter.clone();
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Response::builder()
+                .status(200)
+                .body(common::full("ok"))
+                .unwrap()
+        }
+    })
+    .await;
+    let first = subscribe(
+        &owner,
+        &format!("http://{hook}/valid"),
+        "organization",
+        None,
+    )
+    .await?;
+    let second = subscribe(&owner, &format!("http://{hook}/late"), "organization", None).await?;
+    owner
+        .batch_execute(
+            "ALTER TABLE webhook_subscriptions RENAME TO webhook_subscriptions_fixture;
+         CREATE VIEW webhook_subscriptions AS
+          SELECT id, CASE WHEN url LIKE '%/late' THEN NULL ELSE url END AS url,
+                 event_types,scope,user_id,secret_enc,secret_key_id,is_active
+            FROM webhook_subscriptions_fixture;
+         GRANT SELECT ON webhook_subscriptions TO setjoin_worker",
+        )
+        .await?;
+    let dispatcher = Dispatcher::unguarded_for_tests(
+        WorkerPool::from_dsn_with(db.worker_dsn(), 2, pool_timeouts())?,
+        codec(),
+    );
+    dispatcher
+        .dispatch(&CloudEvent::new(
+            "test",
+            "user.updated",
+            serde_json::json!({}),
+        ))
+        .await;
+    dispatcher.shutdown().await;
+    owner
+        .batch_execute(
+            "DROP VIEW webhook_subscriptions;
+         ALTER TABLE webhook_subscriptions_fixture RENAME TO webhook_subscriptions",
+        )
+        .await?;
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "a partial subscription list must never send"
+    );
+    assert!(rows(&owner, first).await?.is_empty());
+    assert!(rows(&owner, second).await?.is_empty());
+    owner
+        .execute(
+            "DELETE FROM webhook_subscriptions WHERE id IN ($1,$2)",
+            &[&first, &second],
+        )
         .await?;
     Ok(())
 }

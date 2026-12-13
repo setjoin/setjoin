@@ -32,6 +32,20 @@ requires at least `dm` scope.
 - `Receiver::apply_redacted_applied` sanitizes NUL bytes in `stanzaId`/`contentType` to U+FFFD before binding to PostgreSQL `TEXT`/`JSONB`, so NUL frames consume their sequence via the redacted stand-in and ack without closing the stream.
 - `stream::dial` shares a single `connect_timeout` deadline across TCP+TLS connect and the hello write/read exchange.
 
+## Durable outbox acknowledgements (#779)
+
+The sender binds each peer sequence to the exact frame sent. The first ACK
+for that frame records a `federation/outbox` receipt in the same transaction
+as the outbox update, monotonic peer cursor and any eligible direct-chat
+delivery tick. Duplicate ACKs and ephemeral typing add no receipts.
+
+After an uncertain commit, lock the matching frame in a fresh transaction
+and read the peer cursor and scoped receipt again. Confirmation requires
+an acknowledged row, its receipt and a cursor at or beyond the sequence.
+Only an unchanged, unacknowledged frame without a receipt permits repeating
+the local ACK. Missing or conflicting evidence is an error. Recovery never
+resends the frame. [Replay tests](tests/replay.rs) exercise both commit cuts.
+
 ## Layout
 
 - `src/wire.rs` and the shared `setjoin_contracts::json` decoder — codec, `Frame`, `Hello`, `MsgEnvelope`.

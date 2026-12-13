@@ -12,6 +12,25 @@ New mail-work webhooks preserve integer mailbox IDs and generations through dura
 
 Admin jobs claim queued work with the worker credential. A running bulk role or address policy job can belong to a peer. Never reset those rows at startup. Identity diagnostics store a compact manifest and sanitized evidence in a ZIP with a digest and an audit record. The [admin job tests](../../bins/setjoind/tests/admin_job_workers_recorded.rs) check durable rows, queue recovery, notices, artifacts and LiveKit effects.
 
+## Webhook egress (#779)
+
+Decode every selected subscription ID and URL before loading any signing secret.
+A malformed row fails the selection. Legacy dispatch reserves the subscription
+and event once. Durable admission rechecks the active URL, body, operation and
+live lease immediately before HTTP. A retained `webhook/dispatch` receipt
+blocks the same subscription, event ID, type and body even after log pruning.
+Durable enqueue rejects a changed payload for an existing key. A mail-work
+retry may regenerate only the envelope time and keeps the original stored body.
+
+After an uncertain 2xx settlement commit, lock the exact delivery and attempt
+in a fresh transaction and read its receipt in a new statement. Confirm the
+matching terminal response with its receipt or repeat only local settlement
+under the original live lease with no receipt. Inconclusive evidence fails
+closed. [Dispatch tests](../../bins/setjoind/tests/webhook_dispatch.rs) cover
+both commit cuts, replay and malformed selections.
+
+## Maintenance and verification
+
 The `blob_store` module re-exports [shared S3 storage](../domains/blobs/DOX.md).
 Keep object deletion under the active GC worker and its schedule lease.
 

@@ -84,6 +84,13 @@ async fn exec_all(owner: &Client, sql: &str) {
         .unwrap_or_else(|e| panic!("{sql}: {e}"));
 }
 
+async fn outbox_receipts(owner: &Client) -> i64 {
+    owner.query_one(
+        "SELECT count(*) FROM rust_operation_receipts WHERE family='federation' AND command='outbox'",
+        &[],
+    ).await.unwrap().get(0)
+}
+
 async fn run_case(
     db: &setjoin_conformance::harness::Db,
     owner: &Client,
@@ -93,6 +100,7 @@ async fn run_case(
 ) {
     let name = req["name"].as_str().unwrap();
     exec_all(owner, cleanup).await;
+    let before = outbox_receipts(owner).await;
     for s in req["sql"].as_array().unwrap() {
         exec_all(owner, s.as_str().unwrap()).await;
     }
@@ -309,6 +317,31 @@ async fn run_case(
         assert!(effects.insert(key.clone(), got).is_none());
     }
     contract.verify(name, &effects);
+    let expected = effects["outbox"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|o| o["acked"] == true)
+        .count() as i64;
+    let matched: i64 = owner
+        .query_one(
+            "SELECT count(*) FROM federation_outbox o
+           JOIN rust_operation_receipts r ON r.operation_id=federation_outbox_operation(o)
+          WHERE o.acked_at IS NOT NULL AND r.family='federation' AND r.command='outbox'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        matched, expected,
+        "{name}: exact acknowledged frame identities"
+    );
+    assert_eq!(
+        outbox_receipts(owner).await - before,
+        expected,
+        "{name}: no other outbox receipts"
+    );
 }
 
 /// The cases share fixed ids and one database: libtest's parallel threads must take turns.
@@ -537,4 +570,194 @@ async fn immediate_revocation_survives_slow_initial_notification_connection() {
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
+}
+
+async fn start_sender(
+    worker: &str,
+    peer: &str,
+) -> (
+    tokio::io::DuplexStream,
+    CancellationToken,
+    tokio::task::JoinHandle<Result<(), setjoin_federation::error::FedError>>,
+) {
+    use setjoin_federation::{
+        receiver::Receiver,
+        sender::Sender,
+        stream::PeerStream,
+        wire::{self, Hello},
+    };
+    let pool: Arc<dyn FedDb> =
+        Arc::new(WorkerPool::new(PgWorkerPool::from_dsn(worker, 1).unwrap()));
+    let flags: Arc<dyn Flags> = Arc::new(AtomicBool::new(true));
+    let (server, mut client) = tokio::io::duplex(65536);
+    let (read, write) = tokio::io::split(server);
+    let stream = Arc::new(PeerStream::new(peer, Hello::new(peer), read, write));
+    let receiver = Receiver::new(pool.clone(), flags.clone(), peer, Logger::discard());
+    let sender = Sender::new(pool, flags, peer, stream, receiver, Logger::discard());
+    let ctx = CancellationToken::new();
+    let run = tokio::spawn(sender.run(ctx.clone()));
+    let first = tokio::time::timeout(Duration::from_secs(5), wire::read_frame(&mut client))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.kind, wire::KIND_MSG);
+    assert_eq!(first.stanza_id, "probe");
+    assert_eq!(
+        wire::MsgEnvelope::decode(first.payload.as_deref())
+            .unwrap()
+            .peer_seq,
+        1
+    );
+    (client, ctx, run)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_ack_never_settles_changed_content_under_the_same_sequence() {
+    use setjoin_federation::wire::{self, Frame};
+    let _serial = SERIAL.lock().await;
+    let db = setjoin_conformance::harness::Db::for_case("federation-changed-outbox").unwrap();
+    let owner = db.connect().await.unwrap();
+    let cleanup = include_str!("../oracle/cleanup.sql");
+    exec_all(&owner, cleanup).await;
+    exec_all(
+        &owner,
+        "SELECT federation_enqueue('delta.test','probe','text/plain','{\"n\":1}')",
+    )
+    .await;
+    let (mut client, ctx, run) = start_sender(db.worker_dsn(), "delta.test").await;
+    exec_all(&owner,"UPDATE federation_outbox SET payload='{\"n\":2}' WHERE peer_domain='delta.test' AND peer_seq=1").await;
+    let ack = Frame::new(wire::KIND_ACK, "probe", Some(wire::encode_seq(1)));
+    wire::write_frame(&mut client, &ack).await.unwrap();
+    client.shutdown().await.unwrap();
+    let stopped = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stopped.is_err(), "peer stopped after the stream closed");
+    ctx.cancel();
+    let state=owner.query_one(
+        "SELECT o.acked_at IS NULL,p.last_acked_seq,
+                NOT EXISTS (SELECT FROM rust_operation_receipts r WHERE r.operation_id=federation_outbox_operation(o))
+           FROM federation_outbox o JOIN federation_peers p USING(peer_domain)
+          WHERE o.peer_domain='delta.test' AND o.peer_seq=1",&[]).await.unwrap();
+    assert!(
+        state.get::<_, bool>(0),
+        "a reused sequence cannot acknowledge different bytes"
+    );
+    assert_eq!(state.get::<_, i64>(1), 0);
+    assert!(state.get::<_, bool>(2));
+    exec_all(&owner, cleanup).await;
+}
+
+#[path = "../../../../bins/setjoind/tests/common/egress_commit.rs"]
+mod egress_commit;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn federation_ack_resolves_both_commit_cuts_without_replaying_a_frame() {
+    use egress_commit::{Cut, Proxy};
+    use setjoin_federation::wire::{self, Frame};
+    let _serial = SERIAL.lock().await;
+    let db = setjoin_conformance::harness::Db::for_case("federation-ack-commit-cuts").unwrap();
+    let owner = db.connect().await.unwrap();
+    let cleanup = include_str!("../oracle/cleanup.sql");
+    exec_all(&owner, cleanup).await;
+    for (peer, cut) in [
+        ("bravo.test", Cut::BeforeCommit),
+        ("delta.test", Cut::AfterCommit),
+    ] {
+        owner
+            .query_one(
+                "SELECT federation_enqueue($1,'probe','text/plain','{}')",
+                &[&peer],
+            )
+            .await
+            .unwrap();
+        let mut proxy = Proxy::start(db.worker_dsn(), "federation_ack(", cut).await;
+        let (mut client, ctx, run) = start_sender(&proxy.dsn, peer).await;
+        let ack = Frame::new(wire::KIND_ACK, "probe", Some(wire::encode_seq(1)));
+        wire::write_frame(&mut client, &ack).await.unwrap();
+        proxy.assert_cut(cut).await;
+        proxy.assert_reconnected().await;
+        // A redundant receipt remains harmless. The following future ACK must
+        // reach the original read loop and halt that same stream.
+        wire::write_frame(&mut client, &ack).await.unwrap();
+        let future = Frame::new(wire::KIND_ACK, "probe", Some(wire::encode_seq(2)));
+        wire::write_frame(&mut client, &future).await.unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("forged ack 2"), "{err}");
+        ctx.cancel();
+        assert_eq!(
+            client.read(&mut [0u8; 1]).await.unwrap(),
+            0,
+            "no second frame"
+        );
+        let row = owner
+            .query_one(
+                "SELECT o.acked_at IS NOT NULL,p.last_acked_seq,r.family,r.command
+             FROM federation_outbox o JOIN federation_peers p USING(peer_domain)
+             JOIN rust_operation_receipts r ON r.operation_id=federation_outbox_operation(o)
+             WHERE o.peer_domain=$1 AND o.peer_seq=1",
+                &[&peer],
+            )
+            .await
+            .unwrap();
+        assert!(row.get::<_, bool>(0));
+        assert_eq!(row.get::<_, i64>(1), 1);
+        assert_eq!(row.get::<_, &str>(2), "federation");
+        assert_eq!(row.get::<_, &str>(3), "outbox");
+    }
+    exec_all(&owner, cleanup).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_acknowledgements_commit_one_receipt_and_never_cross_peers() {
+    let _serial = SERIAL.lock().await;
+    let db = setjoin_conformance::harness::Db::for_case("federation-concurrent-ack").unwrap();
+    let owner = db.connect().await.unwrap();
+    let cleanup = include_str!("../oracle/cleanup.sql");
+    exec_all(&owner, cleanup).await;
+    let before = outbox_receipts(&owner).await;
+    for peer in ["bravo.test", "delta.test"] {
+        owner
+            .query_one(
+                "SELECT federation_enqueue($1,'probe','text/plain','{}')",
+                &[&peer],
+            )
+            .await
+            .unwrap();
+    }
+    let operation: String = owner
+        .query_one(
+            "SELECT federation_outbox_operation(o)::text FROM federation_outbox o
+          WHERE peer_domain='bravo.test' AND peer_seq=1",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let pool = WorkerPool::new(PgWorkerPool::from_dsn(db.worker_dsn(), 2).unwrap());
+    let (first, second) = tokio::join!(
+        pool.acknowledge("bravo.test", 1, &operation),
+        pool.acknowledge("bravo.test", 1, &operation),
+    );
+    first.unwrap();
+    second.unwrap();
+    assert!(pool.acknowledge("delta.test", 1, &operation).await.is_err());
+    let state = owner
+        .query_one(
+            "SELECT o.acked_at IS NULL,p.last_acked_seq
+           FROM federation_outbox o JOIN federation_peers p USING(peer_domain)
+          WHERE o.peer_domain='delta.test' AND o.peer_seq=1",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(state.get::<_, bool>(0));
+    assert_eq!(state.get::<_, i64>(1), 0);
+    assert_eq!(outbox_receipts(&owner).await - before, 1);
+    exec_all(&owner, cleanup).await;
 }

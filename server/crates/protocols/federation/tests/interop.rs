@@ -91,7 +91,10 @@ async fn assert_inbox_gap_free(owner: &Client, peer: &str, expected: i64) {
     assert!(gaps.is_empty(), "inbox gaps for {peer}: {gaps:?}");
     let receipts: Vec<i64> = owner
         .query(
-            "SELECT peer_seq FROM federation_outbox WHERE peer_domain = $1 AND acked_at IS NOT NULL ORDER BY peer_seq",
+            "SELECT peer_seq FROM federation_outbox o
+             JOIN rust_operation_receipts r ON r.operation_id=federation_outbox_operation(o)
+             WHERE peer_domain = $1 AND acked_at IS NOT NULL
+               AND r.family='federation' AND r.command='outbox' ORDER BY peer_seq",
             &[&peer],
         )
         .await

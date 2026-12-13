@@ -177,9 +177,16 @@ scheme and destination checks (#240).
   enters SQL), so no new reducer and no bypass follow-up.
 - `src/webhook.rs` owns dispatch, execution and both workers. Durable claims
   must fit the executor's available slots and commit successfully before
-  secret lookup or delivery. Malformed batches roll back. If confirmation
-  fails, a committed lease follows normal retry and expiry rules. The
+  secret lookup or delivery. Validate every ID, attempt, operation UUID and
+  request body before commit. A malformed late claim rolls back the batch.
+  If confirmation fails, a committed lease follows normal retry and expiry rules. The
   gateway supplies SQL, sealed-secret decoding and the outbound HTTP client.
+- Legacy and durable delivery perform HTTP outside database locks. Under a
+  live lease, `webhook_delivery_settle` records a `webhook/dispatch` receipt
+  atomically with a 2xx success. An unfollowed 302 ends delivery successfully
+  without a receipt. Refusals and failures never prove acceptance. The
+  [worker tests](../../../bins/setjoind/tests/webhook_workers_recorded.rs)
+  check each response and the total number of receipts per tick.
 - Webhook payloads keep JSON numbers and string content intact. Delivery
   previews store up to 1024 bytes of UTF-8. They drop a partial character
   at the byte limit and use `[non-text response]` for malformed or NUL data.

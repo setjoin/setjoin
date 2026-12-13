@@ -1,12 +1,15 @@
 //! A durable claim cannot spend permits or read a signing secret before COMMIT.
 use setjoin_platform::webhook::{
-    BoxFuture, DispatcherRunner, DurableClaim, WebhookStore, WebhookTxHandle,
+    BoxFuture, DeliveryLease, DeliveryOutcome, DeliveryTarget, DispatcherRunner, DurableClaim,
+    WebhookStore, WebhookTxHandle,
 };
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy)]
 enum Scenario {
     Malformed,
+    InvalidOperation,
+    InvalidBody,
     OverCapacity,
     CommitFailed,
     Timeout,
@@ -70,9 +73,19 @@ impl WebhookStore for ClaimStore {
         reserved: i32,
         _event_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<DurableClaim>, String>> {
-        let claim = serde_json::json!({"id":1,"subscription_id":2,"event_id":"event-3","event_type":"system.health_alert","request_body":{},"attempt":1,"url":"https://unused.invalid"});
+        let claim = serde_json::json!({"id":1,"operation":"5e51ec42-9584-4241-a0d9-61c3b7b9e09c","subscription_id":2,"event_id":"event-3","event_type":"system.health_alert","request_body":{},"attempt":1,"url":"https://unused.invalid"});
         let raw = match self.scenario {
             Scenario::Malformed => "{".into(),
+            Scenario::InvalidOperation | Scenario::InvalidBody => {
+                let mut late = claim.clone();
+                late["id"] = serde_json::json!(2);
+                if matches!(self.scenario, Scenario::InvalidOperation) {
+                    late["operation"] = serde_json::json!("invalid");
+                } else {
+                    late["request_body"] = serde_json::json!([]);
+                }
+                serde_json::json!([claim, late]).to_string()
+            }
             Scenario::OverCapacity => {
                 serde_json::Value::Array(vec![claim; reserved as usize + 1]).to_string()
             }
@@ -85,36 +98,20 @@ impl WebhookStore for ClaimStore {
         Box::pin(async move { Ok(Some((raw, tx))) })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn complete_durable<'a>(
+    fn admit_delivery<'a>(
         &'a self,
-        _delivery: i64,
-        _worker_id: &'a str,
-        _succeeded: bool,
-        _retryable: bool,
-        _code: i32,
-        _body: &'a str,
-        _latency: i32,
-        _error: &'a str,
-    ) -> BoxFuture<'a, Result<bool, String>> {
-        panic!("uncommitted delivery must not call complete_durable")
+        _target: DeliveryTarget<'a>,
+        _lease: Option<&'a DeliveryLease>,
+    ) -> BoxFuture<'a, Result<Option<DeliveryLease>, String>> {
+        panic!("uncommitted delivery must not be admitted")
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn log_delivery<'a>(
+    fn settle_delivery<'a>(
         &'a self,
-        _sub: i64,
-        _event_id: &'a str,
-        _event_type: &'a str,
-        _body: &'a str,
-        _code: i32,
-        _resp_body: &'a str,
-        _latency: i32,
-        _attempt: i32,
-        _status: &'a str,
-        _error: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>> {
-        panic!("uncommitted delivery must not call log_delivery")
+        _lease: &'a DeliveryLease,
+        _outcome: DeliveryOutcome<'a>,
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        panic!("uncommitted delivery must not be settled")
     }
 
     fn claim_publications<'a>(
@@ -169,5 +166,7 @@ async fn uncertain_webhook_commit_never_dispatches_or_loads_secrets() {
 #[tokio::test]
 async fn malformed_or_over_capacity_webhook_claims_roll_back() {
     assert_no_dispatch(Scenario::Malformed, "rollback").await;
+    assert_no_dispatch(Scenario::InvalidOperation, "rollback").await;
+    assert_no_dispatch(Scenario::InvalidBody, "rollback").await;
     assert_no_dispatch(Scenario::OverCapacity, "rollback").await;
 }
