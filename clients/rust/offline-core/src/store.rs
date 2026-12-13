@@ -1,11 +1,9 @@
 /// Generic SQLCipher store — schema-agnostic.
 ///
-/// The mail schema is NOT Rust: it is applied as TS migrations through the
-/// bridge (Task 8). offline-core opens an empty keyed DB and executes what
-/// the TS layer sends: `exec`/`query` run SINGLE allowlisted statements only;
-/// a multi-statement DDL batch is accepted exclusively through
-/// `exec_schema_init` — the authorized, one-shot-per-connection schema
-/// initialization path (med-offcore-sqlguard-001 r2).
+/// Ordinary `exec` and `query` calls run single allowlisted statements.
+/// Only unmanaged stores accept an authorized, one-shot schema batch.
+/// The shell installs the bundled mail schema in `migrations.rs` before
+/// making the connection available to the renderer.
 ///
 /// The SQLCipher key is NEVER returned to JS or over the bridge — it is
 /// applied in-process here only.
@@ -373,9 +371,7 @@ pub fn exec_transaction_batch(
     let max_statements = budget.max_statements.unwrap_or(0);
     let max_param_bytes = budget.max_param_bytes.unwrap_or(0);
     if statements.is_empty() {
-        return Err(OfflineError::Database(
-            "batch rejected: empty batch".into(),
-        ));
+        return Err(OfflineError::Database("batch rejected: empty batch".into()));
     }
     if max_statements == 0 || max_param_bytes == 0 {
         return Err(OfflineError::Database(

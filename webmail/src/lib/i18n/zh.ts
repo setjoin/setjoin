@@ -1082,7 +1082,6 @@ const zh: Record<string, string> = {
   "admin.sidebar.title": "管理后台",
   "admin.sidebar.dashboard": "仪表盘",
   "admin.sidebar.system": "系统",
-  "admin.sidebar.recovery": "邮件恢复",
   "admin.sidebar.deploy": "部署",
   "admin.sidebar.users": "用户",
   "admin.sidebar.mailboxes": "邮箱",
@@ -3686,76 +3685,6 @@ const zh: Record<string, string> = {
   "settings.offline.reason.denied": "管理员已拒绝此设备使用离线邮件。",
   "settings.offline.reason.revoked": "此设备的离线访问权限已被吊销。",
   "settings.offline.reason.default": "离线邮件已被策略禁用或未为此设备启用。",
-  "settings.recovery.title": "邮件恢复副本",
-  "settings.recovery.description":
-    "在此设备上保留已完整下载邮件的签名加密副本。若服务器回滚导致邮件丢失，你可以选择将合格副本提供给管理员审核的恢复事件；系统不会自动上传。",
-  "settings.recovery.opt_in": "在此设备上保留恢复副本",
-  "settings.recovery.coverage": "已覆盖 {count} 封邮件 · {bytes}",
-  "settings.recovery.on_announce": "此设备已开启邮件恢复副本。",
-  "settings.recovery.off_announce":
-    "此设备已关闭邮件恢复副本。现有加密副本会按正常保留策略清理。",
-  "settings.recovery.incident": "管理员已审核的恢复请求：",
-  "settings.recovery.incident_expiry":
-    "可用至 {date}。除非你选择下方副本，否则不会发送任何内容。",
-  "settings.recovery.message_copy": "邮件 {id} · {bytes}",
-  "settings.recovery.offer": "提供此加密副本",
-  "settings.recovery.cancel": "取消上传",
-
-  // ── 管理 → 客户端辅助邮件恢复 ──
-  "admin.recovery.title": "邮件恢复",
-  "admin.recovery.subtitle":
-    "审核外部回滚证据，开启范围受限的恢复事件，并且只接收已扫描且经用户同意的副本。",
-  "admin.recovery.refresh": "刷新",
-  "admin.recovery.loading": "正在加载恢复证据",
-  "admin.recovery.evidence_title": "连续性证据",
-  "admin.recovery.local_timeline": "本地时间线",
-  "admin.recovery.installation": "安装实例",
-  "admin.recovery.no_newer_timeline": "没有可信的较新时间线",
-  "admin.recovery.clock_not_enough":
-    "仅有时钟异常不能开启邮件接收。必须由已认证客户端提交来自较新服务器状态的签名证据。",
-  "admin.recovery.signal_detail":
-    "邮箱 {mailbox} · 时间线 {timeline} · 观察时间 {observed}",
-  "admin.recovery.audit_reason": "审计原因",
-  "admin.recovery.expiry_hours": "有效小时数（1–168）",
-  "admin.recovery.require_second_admin": "需要第二位管理员批准",
-  "admin.recovery.open_incident": "开启恢复事件",
-  "admin.recovery.incident_history": "恢复事件历史",
-  "admin.recovery.action_reason": "下一次批准、关闭或接收操作的原因",
-  "admin.recovery.no_incidents": "没有恢复事件",
-  "admin.recovery.no_incidents_help":
-    "审核可信的较新时间线信号后，恢复事件会显示在这里。",
-  "admin.recovery.incident_detail":
-    "{mailboxes} 个邮箱 · {quarantined} 项待审核 · {accepted} 项已接收 · 到期时间 {expires}",
-  "admin.recovery.review_artifacts": "审核副本",
-  "admin.recovery.approve": "批准",
-  "admin.recovery.close": "关闭",
-  "admin.recovery.quarantine_review": "隔离区审核",
-  "admin.recovery.no_artifacts": "没有已上传的副本",
-  "admin.recovery.no_artifacts_help":
-    "受影响用户必须主动提供设备上已覆盖的恢复副本，此处才会显示内容。",
-  "admin.recovery.no_subject": "（无主题）",
-  "admin.recovery.unknown_sender": "未知发件人",
-  "admin.recovery.artifact_detail": "邮箱 {mailbox} · {bytes} 字节",
-  "admin.recovery.artifact_provenance":
-    "时间线 {timeline} · 恶意软件扫描 {malware}",
-  "admin.recovery.accept_fork": "将已获同意的分叉接收为恢复副本",
-  "admin.recovery.accept": "接收为恢复副本",
-  "admin.recovery.default_reason": "审核服务器回滚恢复",
-  "admin.recovery.default_action_reason": "已审核恢复证据和隔离结果",
-  "admin.recovery.step_up_help":
-    "如果需要新的双因素授权，请使用两个已验证因素重新登录后重试。",
-  "admin.recovery.status.open": "进行中",
-  "admin.recovery.status.closed": "已关闭",
-  "admin.recovery.status.expired": "已过期",
-  "admin.recovery.status.uploading": "上传中",
-  "admin.recovery.status.quarantined": "已隔离",
-  "admin.recovery.status.accepted": "已接收",
-  "admin.recovery.status.rejected": "已拒绝",
-  "admin.recovery.status.deduplicated": "已去重",
-  "admin.recovery.status.fork_conflict": "分叉冲突",
-  "admin.recovery.status.tampered": "已篡改",
-  "admin.recovery.status.infected": "检测到恶意内容",
-  "admin.recovery.status.clean": "安全",
 
   // ── Settings → Storage (#1b T7) ──
   "settings.storage.title": "存储",

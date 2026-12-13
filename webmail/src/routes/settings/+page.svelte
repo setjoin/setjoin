@@ -6,7 +6,6 @@
 	import { user, checkAuth, authIdentity, authGeneration } from '$lib/stores/auth';
 	import { effectiveCaps, jmapSession } from '$lib/stores/session';
 	import { agentPendingStore } from '$lib/stores/agentPending.svelte';
-	import { formatBytes } from '$lib/utils/display';
 	import { fetchPasskeyCredentials, setupTOTP, confirmTOTP, beginTOTPRemoval, removeTOTP, enrollPasskey, ReauthRequiredError, type PasskeyCredential, type MFAReauthOperation } from '$lib/stores/auth';
 	import MfaReauthHandoff, { type ReauthProofMethod } from '$lib/components/MfaReauthHandoff.svelte';
 	import { logger } from '$lib/logger';
@@ -24,18 +23,6 @@
 	import { saveOfflineWindow } from '$lib/api/offline';
 	import { isOfflineAvailable } from '$lib/offline/store';
 	import { offlineOptIn } from '$lib/admin/client';
-	import { getStore } from '$lib/offline/store';
-	import {
-		recoveryCoverage,
-		recoveryOptedIn as loadRecoveryOptIn,
-		recoverableArtifacts,
-		offerRecoveryArtifact,
-		cancelRecoveryOffer,
-		setRecoveryOptIn,
-		type RecoverableArtifactSummary,
-		type RecoveryCoverage,
-	} from '$lib/offline/recovery';
-	import { recoveryIncidentOffers, type RecoveryIncidentOffer } from '$lib/jmap/client';
 	import { e5ui } from '$lib/offline/e5ui.svelte';
 	import { parsePreviewProjection, type E5PreviewProjection } from '$lib/offline/e5AdminPreview';
 	import type { EffectiveCapabilitiesPayload } from '$lib/types/jmap';
@@ -93,17 +80,6 @@
 	let optInBusy    = $state(false);
 	let optInError   = $state(''); // inline error on BZ100/409 from opt-in endpoint
 	let offlineLive  = $state(''); // aria-live polite for status changes
-	let recoveryEnabled = $state(false);
-	let recoveryBusy = $state(false);
-	let recoveryError = $state('');
-	let recoveryStats = $state<RecoveryCoverage>({ count: 0, bytes: 0, oldestAt: null, newestAt: null });
-	let recoveryOffers = $state<RecoveryIncidentOffer[]>([]);
-	let recoveryCandidates = $state<Record<string, RecoverableArtifactSummary[]>>({});
-	let recoveryUploading = $state('');
-	let recoveryOfferStatus = $state<Record<string, string>>({});
-	const recoveryAvailable = $derived(
-		bridgePresent && typeof window !== 'undefined' && !!window.setjoinNative?.db && !!window.setjoinNative?.recoveryBlob,
-	);
 	// offlineReasonKey: i18n key returned by offlineReason(); translated at render time
 	const offlineReasonKey = $derived(offlineReason(offlineCaps, bridgePresent));
 
@@ -338,67 +314,7 @@
 		} finally {
 			passkeysLoading = false;
 		}
-
-		if (recoveryAvailable) {
-			try {
-				const store = getStore();
-				await store?.init();
-				const db = window.setjoinNative!.db!;
-				recoveryEnabled = await loadRecoveryOptIn(db);
-				recoveryStats = await recoveryCoverage(db);
-				if (recoveryEnabled) await refreshRecoveryOffers();
-			} catch (err) {
-				logger.warn('settings: failed to load recovery coverage', err);
-			}
-		}
 	});
-
-	async function toggleRecovery(enabled: boolean) {
-		if (!recoveryAvailable) return;
-		recoveryBusy = true;
-		recoveryError = '';
-		try {
-			await setRecoveryOptIn(window.setjoinNative!.db!, enabled);
-			recoveryEnabled = enabled;
-			if (enabled) await refreshRecoveryOffers();
-			offlineLive = enabled ? t('settings.recovery.on_announce') : t('settings.recovery.off_announce');
-		} catch (err) {
-			recoveryError = parseError(err).message;
-		} finally {
-			recoveryBusy = false;
-		}
-	}
-
-	async function refreshRecoveryOffers() {
-		if (!recoveryAvailable) return;
-		try {
-			recoveryOffers = await recoveryIncidentOffers();
-			const next: Record<string, RecoverableArtifactSummary[]> = {};
-			for (const incident of recoveryOffers) {
-				next[incident.id] = await recoverableArtifacts(window.setjoinNative!.db!, incident);
-			}
-			recoveryCandidates = next;
-		} catch {
-			// Intake and receipt flags are independent. An OFF/404 intake is the
-			// expected default and does not affect encrypted local coverage.
-			recoveryOffers = [];
-			recoveryCandidates = {};
-		}
-	}
-
-	async function offerRecoveryCopy(incident: RecoveryIncidentOffer, artifact: RecoverableArtifactSummary) {
-		recoveryUploading = artifact.artifactIdentity;
-		recoveryError = '';
-		try {
-			const result = await offerRecoveryArtifact(artifact.artifactIdentity, incident.id);
-			recoveryOfferStatus = { ...recoveryOfferStatus, [artifact.artifactIdentity]: result.status };
-		} catch (err) {
-			recoveryError = parseError(err).message;
-		} finally {
-			recoveryUploading = '';
-		}
-	}
-
 
 	// ── Profile ──
 	async function saveProfile() {
@@ -1054,49 +970,6 @@
 						{#if optInError}
 							<p role="alert" class="sj-offline-card__opt-in-error">{optInError}</p>
 						{/if}
-						{#if recoveryAvailable}
-							<div class="sj-recovery-setting">
-								<div>
-									<p class="sj-recovery-setting__title">{t('settings.recovery.title')}</p>
-									<p class="sj-offline-card__helper">{t('settings.recovery.description')}</p>
-								</div>
-								<Switch
-									label={t('settings.recovery.opt_in')}
-									checked={recoveryEnabled}
-									disabled={recoveryBusy}
-									onchange={(event) => toggleRecovery(event.currentTarget.checked)}
-								/>
-								{#if recoveryEnabled}
-									<p class="sj-offline-card__caption">
-										{t('settings.recovery.coverage', {
-											count: String(recoveryStats.count),
-											bytes: formatBytes(recoveryStats.bytes),
-										})}
-									</p>
-									{#each recoveryOffers as incident (incident.id)}
-										<div class="sj-recovery-incident">
-											<p><strong>{t('settings.recovery.incident')}</strong> {incident.reason}</p>
-											<p class="sj-offline-card__helper">{t('settings.recovery.incident_expiry', { date: new Date(incident.expiresAt).toLocaleString() })}</p>
-											{#each recoveryCandidates[incident.id] ?? [] as artifact (artifact.artifactIdentity)}
-												<div class="sj-recovery-offer-row">
-													<span>{t('settings.recovery.message_copy', { id: artifact.messageId, bytes: formatBytes(artifact.bytes) })}</span>
-													{#if recoveryOfferStatus[artifact.artifactIdentity]}
-														<Badge variant="success" label={recoveryOfferStatus[artifact.artifactIdentity]} />
-													{:else}
-														{#if recoveryUploading === artifact.artifactIdentity}
-															<Button size="sm" variant="danger" onclick={() => cancelRecoveryOffer(artifact.artifactIdentity)}>{t('settings.recovery.cancel')}</Button>
-														{:else}
-															<Button size="sm" variant="secondary" disabled={!!recoveryUploading} onclick={() => offerRecoveryCopy(incident, artifact)}>{t('settings.recovery.offer')}</Button>
-														{/if}
-													{/if}
-												</div>
-											{/each}
-										</div>
-									{/each}
-								{/if}
-								{#if recoveryError}<p role="alert" class="sj-offline-card__opt-in-error">{recoveryError}</p>{/if}
-							</div>
-						{/if}
 					</div>
 				{:else if offlineCaps.approvalState === 'pending'}
 					<!-- PENDING: hopeful, actionable — NOT an error -->
@@ -1161,37 +1034,6 @@
 		height: 100%;
 		overflow-y: auto;
 		background: var(--surface-page);
-	}
-
-	.sj-recovery-setting {
-		margin-top: var(--space-4);
-		padding-top: var(--space-4);
-		border-top: 1px solid var(--border-subtle);
-		display: grid;
-		gap: var(--space-3);
-	}
-
-	.sj-recovery-setting__title {
-		margin: 0 0 var(--space-1);
-		font-weight: var(--font-weight-semibold);
-	}
-
-	.sj-recovery-incident {
-		padding: var(--space-3);
-		border: 1px solid var(--border-subtle);
-		border-radius: var(--radius-md);
-		display: grid;
-		gap: var(--space-2);
-	}
-
-	.sj-recovery-incident p { margin: 0; }
-
-	.sj-recovery-offer-row {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: var(--space-3);
-		flex-wrap: wrap;
 	}
 
 	.sj-settings-inner {

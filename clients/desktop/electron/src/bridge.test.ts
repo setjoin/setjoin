@@ -21,7 +21,7 @@ const C0_NATIVE_CAPABILITIES = [
   "deviceProof",
   "driveMirror",
   "drive",
-  "recoveryBlob",
+  "attachmentCache",
 ];
 
 function recordingInvoke() {
@@ -43,7 +43,7 @@ function recordingInvoke() {
       case "db_query":
         return '[{"x":1}]';
       case "db_migrate_store":
-        return '{"version":2}';
+        return '{"version":3}';
       case "device_proof":
         return { hmac: "deadbeef" };
       default:
@@ -54,6 +54,11 @@ function recordingInvoke() {
 }
 
 describe("bridge contract", () => {
+  it("does not expose the retired MIME cache after a restart", () => {
+    const bridge = buildBridge(async () => undefined);
+    expect(bridge).not.toHaveProperty("recoveryBlob");
+    expect(bridge.capabilities).not.toContain("recoveryBlob");
+  });
   it("defines every SetjoinNativeBridge member (mirrors bridge_js_defines_contract_methods)", () => {
     const b = buildBridge(async () => undefined) as Record<string, unknown>;
     for (const member of [
@@ -72,16 +77,16 @@ describe("bridge contract", () => {
       "deviceProof",
       "driveMirror",
       "drive",
-      "recoveryBlob",
+      "attachmentCache",
     ]) {
       expect(b[member], `bridge missing ${member}`).toBeDefined();
     }
   });
 
-  it("version is 1 and capabilities is the desktop capability set", () => {
+  it("version is 2 and capabilities is the desktop capability set", () => {
     const b = buildBridge(async () => undefined);
     expect(b.version).toBe(BRIDGE_VERSION);
-    expect(b.version).toBe(1);
+    expect(b.version).toBe(2);
     expect(b.capabilities).toEqual([
       "secureStore",
       "vault",
@@ -93,7 +98,7 @@ describe("bridge contract", () => {
       "deviceProof",
       "driveMirror",
       "drive",
-      "recoveryBlob",
+      "attachmentCache",
     ]);
   });
 
@@ -121,24 +126,18 @@ describe("bridge contract", () => {
     await b.db.isOpen("mail");
     await b.db.exec("mail", "SELECT 1");
     // Authorized one-shot schema-init seam (med-offcore-sqlguard-001 r3).
-    await b.db.execSchemaInit("mail", "CREATE TABLE t(x);");
+    await b.db.execSchemaInit("drive", "CREATE TABLE t(x);");
     // E4-I native transaction freeze entries.
     await b.db.transactionBatch("mail", [{ sql: "UPDATE t SET x = ?" }], {
       maxStatements: 64,
       maxParamBytes: 1048576,
     });
-    await b.db.migrateStore("mail", 2);
+    await b.db.migrateStore("mail", 3);
     await b.db.query("mail", "SELECT 1");
     await b.db.wipe("mail");
-    await b.recoveryBlob.writeBegin("a".repeat(64), 1);
-    await b.recoveryBlob.writeChunk("h", 0, new Uint8Array([1]));
-    await b.recoveryBlob.writeCommit("h");
-    await b.recoveryBlob.writeAbort("h");
-    await b.recoveryBlob.readOpen("a".repeat(64));
-    await b.recoveryBlob.readChunk("r", 0, 1);
-    await b.recoveryBlob.readClose("r");
-    await b.recoveryBlob.ref("a".repeat(64));
-    await b.recoveryBlob.unref("a".repeat(64));
+    await b.attachmentCache.offset("a".repeat(64), 1);
+    await b.attachmentCache.stage("request", "https://example.test", { accountId: "1", sha: "a".repeat(64), size: 1, start: 0, length: 1 }, "proof");
+    await b.attachmentCache.commit("request");
     await b.deviceProof({ deviceId: "1", timestamp: "2" });
     await b.driveMirror.status();
     await b.driveMirror.configure({ serverOrigin: "http://x", spaces: [] });
@@ -167,6 +166,9 @@ describe("bridge contract", () => {
       "open_external",
       "pick_file",
       "notify",
+      "attachment_cache_offset",
+      "attachment_cache_stage",
+      "attachment_cache_commit",
       "db_open",
       "db_is_open",
       "db_exec",
@@ -252,8 +254,8 @@ describe("bridge contract", () => {
       budget,
     ]);
     // migrateStore parses the native {"version":N} JSON like db.query does.
-    expect(await b.db.migrateStore("mail", 2)).toEqual({ version: 2 });
-    expect(calls.find((c) => c.channel === "db_migrate_store")?.args).toEqual(["mail", 2]);
+    expect(await b.db.migrateStore("mail", 3)).toEqual({ version: 3 });
+    expect(calls.find((c) => c.channel === "db_migrate_store")?.args).toEqual(["mail", 3]);
   });
 
   // ER5 occ_84092b66054634ea88d3b489 / occ_f10aa5892bfc1a7769b17b49: the

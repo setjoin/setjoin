@@ -11,14 +11,8 @@ import { executeBatch } from "./nativeBatch";
 import { RestoreAtomicityUnavailableError } from "./storeErrors";
 import { createNativeMailPageCommit } from "./mailPagePersistence";
 
-// E4-I: the single best-effort MAIL_SCHEMA block is replaced by versioned,
-// transactional TS-owned migrations (`migrations.ts`). The one-shot authorized
-// init seam still applies the SAME statements for shells without the E4-I
-// native entries (idempotent IF NOT EXISTS; the U6 dev-store upgrade replays
-// inside the same authorized batch), while shells exposing the native batch /
-// migration entries get atomic per-step commits with version rows. Ordinary
-// `exec` still refuses multi-statement payloads, so this can never ride the
-// renderer-reachable statement path.
+// Opening and upgrading a mail store is a native transaction. Older shells
+// cannot safely infer the disposition of legacy bytes from renderer SQL.
 
 interface MsgRow {
   id: string;
@@ -204,29 +198,9 @@ export function makeNativeStore(db: OfflineDbBridge): OfflineStore {
         assertActive?.();
         await db.open(A, profile);
       }
-      // E4-I: apply the versioned TS-owned migrations through an authorized
-      // path only — native `migrateStore` (bundled manifest), else the
-      // historical one-shot `execSchemaInit` seam with the same composed
-      // statements. DDL never rides `transactionBatch` (the frozen N66 batch
-      // contract prohibits it), and an already-current store re-opens without
-      // consuming the one-shot seam. The detection query is a plain SELECT
-      // over sqlite_master — the store's own schema metadata — because PRAGMA
-      // reads were rejected by every shell gate (med-offcore-sqlguard-001 r4).
-      // Shells without any authorized seam fail closed BEFORE any statement
-      // is issued.
       assertActive?.();
-      if (db.execSchemaInit || db.transactionBatch || db.migrateStore) {
-        await applyMailMigrations(db);
-      } else {
-        // Keep the exact historical failure contract for shells that have
-        // not projected any authorized seam.
-        throw new Error(
-          "offline store init: this shell does not expose the authorized schema-init seam " +
-            "(db.execSchemaInit) nor the E4-I native migration entries; the versioned " +
-            "mail migrations cannot run through exec (refused by the sql guard). The " +
-            "native shell must project db_exec_schema_init from the shared native_impl.rs.",
-        );
-      }
+      await applyMailMigrations(db);
+      assertActive?.();
     },
 
     isOpen: () => db.isOpen(A),

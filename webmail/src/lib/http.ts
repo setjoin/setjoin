@@ -23,9 +23,9 @@ import { parseError, translateWithFallback, type TransportError } from '$lib/err
 import { touRemediation } from '$lib/stores/touRemediation';
 import { riskRemediation } from '$lib/stores/riskRemediation';
 import { peekDpopKey, peekDpopKeySync, accessTokenForProofs, recoverAccessTokenForProofs } from '$lib/auth/dpop';
-import { downloadAttachmentRange, attachmentMintPath } from '$lib/offline/attachmentRange';
+import { downloadAttachmentRange, attachmentMintPath, type AttachmentRange } from '$lib/offline/attachmentRange';
 import { getNative } from '$lib/native';
-import type { AttachmentTransferBridge } from '$lib/native/types';
+import type { AttachmentCacheBridge, AttachmentTransferBridge } from '$lib/native/types';
 import { isNativeMailReadPath } from '$lib/native/mailRead';
 import { logger } from '$lib/logger';
 import { captureDraftSnapshotBeforeRedirect } from '$lib/stores/draftRecovery';
@@ -63,8 +63,6 @@ function copyTransportMeta(target: Error, source: unknown): Error {
 export const DEFAULT_TIMEOUT_MS = 30000;
 
 export interface HttpOptions extends Omit<RequestInit, 'signal'> {
-	/** An absolute receipt source must still belong to this gateway when main admits the request. */
-	nativeReceiptOrigin?: string;
 	/** Caller AbortSignal, merged with the internal timeout controller. */
 	signal?: AbortSignal | null;
 	/** Override the timeout (ms). Defaults to {@link DEFAULT_TIMEOUT_MS}. */
@@ -224,7 +222,6 @@ function asDpopRecoveryError(err: unknown): (Error & { reason: string }) | null 
 export async function httpRequest(input: string, opts: HttpOptions = {}): Promise<Response> {
 	const {
 		signal: externalSignal,
-		nativeReceiptOrigin,
 		timeoutMs = DEFAULT_TIMEOUT_MS,
 		loginRedirect = '/?reason=session_expired',
 		unauthorizedMessage = translateWithFallback('errors.session_expired', 'Session expired — please log in again'),
@@ -315,7 +312,7 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 						path: input, method, headers: Object.fromEntries(headers), body: typeof init.body === 'string' ? init.body : undefined,
 					});
 					return new Response(reply.bytes, { status: reply.status, headers: reply.headers });
-				}, nativeReceiptOrigin);
+				});
 			}
 			if (typeof location !== 'undefined') {
 				const sync = peekDpopKeySync();
@@ -514,7 +511,7 @@ async function withNativeMailSession<T>(
 	const transfer = getNative().attachmentTransfer;
 	if (!transfer) throw new Error('native mail transport unavailable');
 	const { origin, ath } = await transfer.context();
-	if (expectedOrigin !== undefined && origin !== expectedOrigin) throw new Error('Recovery download failed');
+	if (expectedOrigin !== undefined && origin !== expectedOrigin) throw new Error('native attachment server changed');
 	const key = await peekDpopKey();
 	const proof = await key?.sign(method, origin + path.split('?')[0], { hash: ath });
 	signal.throwIfAborted();
@@ -543,6 +540,23 @@ export async function fetchAttachmentRange(
 	}
 	return withNativeMailSession(attachmentMintPath, 'POST', signal,
 		(transfer, id, origin, proof) => transfer.read(id, origin, range, proof));
+}
+
+/** Stage only an authenticated range in main. Recheck the active grant after
+ * the network await and before committing, even when the shell hosts HTTPS. */
+export function cacheAttachmentRange(
+	cache: AttachmentCacheBridge, range: AttachmentRange, signal: AbortSignal, mayCommit: () => Promise<boolean>,
+): Promise<number | null> {
+	return withNativeMailSession(attachmentMintPath, 'POST', signal, async (transfer, id, origin, proof) => {
+		await cache.stage(id, origin, range, proof);
+		try {
+			if (!await mayCommit()) return null;
+			signal.throwIfAborted();
+			return await cache.commit(id);
+		} finally {
+			await transfer.cancel(id);
+		}
+	}, location.protocol === 'file:' ? undefined : location.origin);
 }
 
 const PROBLEM_STANDARD_FIELDS = new Set(['type', 'title', 'status', 'detail', 'instance', 'code']);

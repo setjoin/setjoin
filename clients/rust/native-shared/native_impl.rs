@@ -170,16 +170,9 @@ pub fn secure_store_remove(key: String) -> napi::Result<()> {
 
 // ── Offline encrypted store (window.setjoinNative.db, generic per-appKey) ────
 //
-// Trust boundary (corrected per NATIVE-STALE-TRUST-BOUNDARY-DOC — the old note
-// understated the native floor as "allowlist + path resolution live in the TS
-// layer"): the SQL statement allowlist is NOT TS-only. offline-core (`store.rs`,
-// med-offcore-sqlguard-001 r2/r3) natively enforces a first-keyword allowlist,
-// refuses multi-statement payloads in `exec`/`query` unconditionally, and admits
-// batches ONLY through the authorized one-shot `db_exec_schema_init` seam below.
-// The TS layer stacks its own (redundant) checks on top of that floor.
-// This crate only transports open/exec/query/wipe plus the schema-init seam;
-// `db_path` is caller-supplied (each shell resolves its own private storage
-// directory) and no path authorization happens in this crate.
+// Offline-core enforces SQL allowlists, bounded native job transactions and
+// the one-shot initialization gate for unmanaged stores. Managed mail admits
+// only bundled migration SQL. Shells resolve their own private storage paths.
 
 /// Open (or create) the SQLCipher store for `app_key` at `db_path`. The key is
 /// provisioned by guard-core in-process — it never crosses the bridge. Throws
@@ -229,8 +222,8 @@ pub fn db_query(app_key: String, sql: String, params_json: String) -> napi::Resu
         .map_err(session_err)
 }
 
-/// Authorized schema-initialization seam (med-offcore-sqlguard-001 r3): the
-/// ONLY way a multi-statement batch executes. Ordinary `db_exec` refuses
+/// One-shot schema initialization for unmanaged stores. Mail refuses this
+/// entry. Ordinary `db_exec` refuses
 /// multi-statement payloads unconditionally; a batch sent here is validated
 /// statement-by-statement INSIDE offline-core (per-statement allowlist;
 /// PRAGMA/ATTACH/DETACH/VACUUM, reads and transaction control are never
@@ -282,9 +275,8 @@ pub fn db_transaction_batch(
 /// (`offline_core::migrations` — the installer/application-update trust-path
 /// copy compiled into the artifact; there is no runtime register entry).
 /// Refuses apps the manifest does not cover and unknown/ahead/downgrade
-/// targets, then commits each declared transactional step plus its version
-/// row atomically under the same per-store serialization as every other
-/// entry; an interrupted step rolls back and can retry. Returns the resulting
+/// targets. The upgrade and version marker commit together. An interrupted
+/// upgrade rolls back and can retry. Returns the resulting
 /// version as a `{"version":N}` JSON string, mirroring `db_query`'s
 /// JSON-string convention (the shell bridge parses before resolving).
 #[napi]
@@ -305,103 +297,44 @@ pub fn db_wipe(app_key: String) -> napi::Result<()> {
         .map_err(session_err)
 }
 
-// ── Generic recovery blob plane (offline-core blob.rs) ────────────────────────
-//
-// Every call is bounded to one 256 KiB chunk or a small handle/metadata value.
-// Mail policy stays in TypeScript; this layer only transports generic
-// content-addressed bytes. The shell hard-binds app_key to "mail" so web
-// content cannot use this plane to reach another app's encrypted store.
-
 fn session_err(error: capability_session::SessionError) -> napi::Error {
     // Display-only (SEC-ERR-DETAIL-DISCLOSURE): every plane maps errors through
     // `error.to_string()` — no Debug-formatted internal state crosses to JS.
     napi::Error::from_reason(error.to_string())
 }
 
+// Host-only attachment cache operations. The registered IPC layer supplies
+// bytes from a validated download, never from the renderer.
 #[napi]
-pub fn recovery_blob_write_begin(
-    app_key: String,
-    sha256: String,
-    size: i64,
-) -> napi::Result<String> {
+pub fn attachment_cache_offset(sha256: String, size: i64) -> napi::Result<Option<f64>> {
     if size <= 0 {
-        return Err(napi::Error::from_reason("blob size must be positive"));
+        return Err(napi::Error::from_reason("attachment size must be positive"));
     }
-    session_slot().lock().map_err(|_| poisoned())?
-        .recovery_write_begin(app_key, sha256, size as u64)
+    session_slot()
+        .lock()
+        .map_err(|_| poisoned())?
+        .attachment_offset(&sha256, size as u64)
+        .map(|offset| offset.map(|value| value as f64))
         .map_err(session_err)
 }
 
 #[napi]
-pub fn recovery_blob_write_chunk(
-    app_key: String,
-    handle: String,
+pub fn attachment_cache_append(
+    sha256: String,
+    size: i64,
     offset: i64,
     bytes: Buffer,
 ) -> napi::Result<f64> {
-    if offset < 0 {
-        return Err(napi::Error::from_reason("blob offset must be non-negative"));
+    if size <= 0 || offset < 0 {
+        return Err(napi::Error::from_reason(
+            "invalid attachment size or offset",
+        ));
     }
-    session_slot().lock().map_err(|_| poisoned())?
-        .recovery_write_chunk(app_key, handle, offset as u64, bytes.to_vec())
+    session_slot()
+        .lock()
+        .map_err(|_| poisoned())?
+        .append_attachment(&sha256, size as u64, offset as u64, &bytes)
         .map(|next| next as f64)
-        .map_err(session_err)
-}
-
-#[napi]
-pub fn recovery_blob_write_commit(app_key: String, handle: String) -> napi::Result<String> {
-    session_slot().lock().map_err(|_| poisoned())?
-        .recovery_write_commit(app_key, handle)
-        .map_err(session_err)
-}
-
-#[napi]
-pub fn recovery_blob_write_abort(app_key: String, handle: String) -> napi::Result<()> {
-    session_slot().lock().map_err(|_| poisoned())?
-        .recovery_write_abort(app_key, handle).map_err(session_err)
-}
-
-#[napi]
-pub fn recovery_blob_read_open(app_key: String, sha256: String) -> napi::Result<String> {
-    session_slot().lock().map_err(|_| poisoned())?
-        .recovery_read_open(app_key, sha256).map_err(session_err)
-}
-
-#[napi]
-pub fn recovery_blob_read_chunk(
-    app_key: String,
-    handle: String,
-    offset: i64,
-    length: u32,
-) -> napi::Result<Buffer> {
-    if offset < 0 {
-        return Err(napi::Error::from_reason("blob offset must be non-negative"));
-    }
-    session_slot().lock().map_err(|_| poisoned())?
-        .recovery_read_chunk(app_key, handle, offset as u64, length)
-        .map(Buffer::from)
-        .map_err(session_err)
-}
-
-#[napi]
-pub fn recovery_blob_read_close(app_key: String, handle: String) -> napi::Result<()> {
-    session_slot().lock().map_err(|_| poisoned())?
-        .recovery_read_close(app_key, handle).map_err(session_err)
-}
-
-#[napi]
-pub fn recovery_blob_ref(app_key: String, sha256: String) -> napi::Result<f64> {
-    session_slot().lock().map_err(|_| poisoned())?
-        .recovery_ref(app_key, sha256)
-        .map(|refs| refs as f64)
-        .map_err(session_err)
-}
-
-#[napi]
-pub fn recovery_blob_unref(app_key: String, sha256: String) -> napi::Result<f64> {
-    session_slot().lock().map_err(|_| poisoned())?
-        .recovery_unref(app_key, sha256)
-        .map(|refs| refs as f64)
         .map_err(session_err)
 }
 

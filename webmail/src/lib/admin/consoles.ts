@@ -249,12 +249,6 @@ export const CONSOLES: ConsoleDef[] = [
       },
       { label: "admin.sidebar.roles", path: "/admin/roles", icon: "Key" },
       {
-        label: "admin.sidebar.recovery",
-        path: "/admin/recovery",
-        icon: "RotateCcw",
-        perm: "system.recovery",
-      },
-      {
         label: "admin.sidebar.guests",
         path: "/admin/guests",
         icon: "Users",

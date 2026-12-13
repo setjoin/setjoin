@@ -163,6 +163,17 @@ pub fn meta_set(
     Ok(())
 }
 
+pub(crate) fn meta_retire(conn: &Connection, key: &str, namespace: &str) -> Result<(), GuardError> {
+    if namespace.is_empty() {
+        return Err(GuardError::Database("missing secure namespace".into()));
+    }
+    conn.execute(
+        "DELETE FROM meta WHERE key=?1 OR (substr(key,1,length(?2))=?2 AND length(key)>length(?2))",
+        [meta_kv_key(key), meta_kv_key(namespace)],
+    )?;
+    Ok(())
+}
+
 /// Remove a secure store value. No-op if absent.
 pub fn meta_delete(conn: &Connection, name: &str) -> Result<(), GuardError> {
     conn.execute("DELETE FROM meta WHERE key = ?1", [meta_kv_key(name)])?;

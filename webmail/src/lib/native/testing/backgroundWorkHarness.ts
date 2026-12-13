@@ -39,6 +39,7 @@ import type {
 import { tokenizeStatement } from '$lib/offline/nativeBatch';
 import {
 	BUNDLED_MANIFEST_DIGEST,
+	migrationManifestDigest,
 	MAIL_MIGRATION_MANIFEST,
 	MAIL_SCHEMA_VERSION,
 } from '$lib/offline/migrations';
@@ -408,25 +409,21 @@ export function createContractBridge(options: {
 			if (!Number.isSafeInteger(targetVersion)) refuse('migrateStore', appKey, 'unknown-version');
 			if (targetVersion > MAIL_SCHEMA_VERSION) refuse('migrateStore', appKey, 'ahead-version');
 			const current = storeVersions.get(appKey) ?? 0;
-			if (targetVersion < current) refuse('migrateStore', appKey, 'downgrade');
-			// The bundled manifest is the only trusted source; a runtime caller
-			// cannot register or replace it (no register entry exists at all).
-			if (BUNDLED_MANIFEST_DIGEST !== BUNDLED_MANIFEST_DIGEST) refuse('migrateStore', appKey, 'digest-mismatch');
-			for (const step of MAIL_MIGRATION_MANIFEST.steps) {
-				if (step.targetVersion <= current) continue;
-				if (step.targetVersion > targetVersion) break;
-				if (fault.crashAfterMigrationVersion !== undefined
-					&& current < fault.crashAfterMigrationVersion
-					&& step.targetVersion > fault.crashAfterMigrationVersion) {
+			if (targetVersion < MAIL_SCHEMA_VERSION) refuse('migrateStore', appKey, 'downgrade');
+			if (migrationManifestDigest(MAIL_MIGRATION_MANIFEST) !== BUNDLED_MANIFEST_DIGEST) {
+				refuse('migrateStore', appKey, 'digest-mismatch');
+			}
+			if (current < targetVersion) {
+				if (fault.crashAfterMigrationVersion !== undefined && fault.crashAfterMigrationVersion < targetVersion) {
 					log.push({ entry: 'migrateStore', appKey, disposition: 'crashed', reason: `after-version=${fault.crashAfterMigrationVersion}` });
-					throw new Error('native migration crashed between steps; committed versions persist');
+					delete fault.crashAfterMigrationVersion;
+					throw new Error('native migration crashed between steps; transaction rolled back');
 				}
-				commitBatch(appKey, step.statements.map((sql) => ({ sql })));
-				commitBatch(appKey, [{
-					sql: 'INSERT OR REPLACE INTO meta_mail (key, value) VALUES (?, ?)',
-					params: ['schema_version', String(step.targetVersion)],
-				}]);
-				storeVersions.set(appKey, step.targetVersion);
+				commitBatch(appKey, [
+					...MAIL_MIGRATION_MANIFEST.steps.flatMap(step => step.statements.map(sql => ({ sql }))),
+					{ sql: 'INSERT OR REPLACE INTO meta_mail (key, value) VALUES (?, ?)', params: ['schema_version', String(targetVersion)] },
+				]);
+				storeVersions.set(appKey, targetVersion);
 			}
 			log.push({ entry: 'migrateStore', appKey, disposition: 'admitted', reason: `version=${storeVersions.get(appKey) ?? targetVersion}` });
 			return { version: storeVersions.get(appKey) ?? targetVersion };

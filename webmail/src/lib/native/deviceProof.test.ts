@@ -8,7 +8,7 @@ afterEach(() => {
 describe('attachDeviceProofHeaders', () => {
 	it('attaches X-Device-* when the bridge advertises deviceProof', async () => {
 		(window as unknown as { setjoinNative: unknown }).setjoinNative = {
-			version: 1,
+			version: 2,
 			capabilities: ['deviceProof'],
 			deviceProof: vi.fn(async () => ({ hmac: 'abc123' })),
 			secureStore: { get: async () => 'dev-7' }
@@ -28,7 +28,7 @@ describe('attachDeviceProofHeaders', () => {
 
 	it('swallows vault errors and attaches no headers (vault corruption resilience)', async () => {
 		(window as unknown as { setjoinNative: unknown }).setjoinNative = {
-			version: 1,
+			version: 2,
 			capabilities: ['deviceProof'],
 			deviceProof: vi.fn(async () => { throw new Error('i64 parse error: invalid device_id'); }),
 			secureStore: { get: async () => 'bad-id' }
