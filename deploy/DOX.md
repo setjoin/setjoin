@@ -267,6 +267,26 @@ by `validate_release_mirror_url` with no redirects on mirrors and local SHA-256 
 `download_pinned_asset`) accelerates pinned binary downloads with automatic origin fallback; no
 third-party proxy is shipped or recommended by default. Verification: `deploy/scripts/test-livekit-render.sh` (Cases 17–18).
 
+## OCI Compose deployment and recovery (#778)
+
+`deploy/oci/compose.yml` separates the long-lived systemd `runtime` container from the
+one-shot `migrate` (`upgrade` profile) and `backup` (`backup` profile, user
+`setjoin:setjoin`) services. Under `/etc/setjoin/oci/projections`, keep the
+six credential-separated environment projections plus the `0600` `setjoin:setjoin`
+`backup-signing-key` (`BACKUP_SIGNING_KEY_FILE=/etc/setjoin/backup-signing-key`);
+runtime `BACKUP_*` worker credentials and configuration belong exclusively in the
+private `0600` `setjoind-auth.env` projection, never in `setjoind.env`. Non-secret
+shared recovery-store metadata (`BACKUP_ENDPOINT`, `BACKUP_REGION`, `BACKUP_BUCKET`,
+and optional `RECOVERY_PROTECTED_KEY_ID`) lives in `/etc/setjoin/oci/recovery-store.env`
+and is loaded via `env_file` by both `migrate` and `backup` without competing
+Compose `environment` overrides. The `backup` profile also loads
+`/etc/setjoin/oci/backup/backup.env` (`DB_BACKUP_DSN`, explicit `MAILCTL_SERVER`
+with fallback to `/var/lib/setjoin/.mailctl/config.yaml`, optional bearer token)
+and private `/etc/setjoin/oci/backup/recovery/{access,secret,hmac,encryption}`.
+`deploy/oci/compose-upgrade.sh` passes explicit `-e KEY=VAL` overrides to `migrate`
+only when those backup variables are set non-empty in the controller environment,
+letting `recovery-store.env` supply unset values cleanly.
+
 ## Disposable guest verification
 
 Run `bash scripts/guards/check-upgrade-contracts.sh` for the shell behavior

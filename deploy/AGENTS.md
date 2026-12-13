@@ -15,6 +15,7 @@ Root `AGENTS.md` rules apply unchanged. Preserve credential-separated allowlist 
 - [Native SMTP deployment (#501 / #526)](DOX.md#native-smtp-deployment-501--526)
 - [Native IMAP deployment (#202)](DOX.md#native-imap-deployment-202)
 - [Mirror-agnostic image registry & release mirrors (#147)](DOX.md#mirror-agnostic-image-registry--release-mirrors-147)
+- [OCI Compose deployment and recovery (#778)](DOX.md#oci-compose-deployment-and-recovery-778)
 
 ## Verification
 

@@ -395,8 +395,15 @@ state = {
 state_file.write_text(json.dumps(state))
 
 runtime_digest = "c" * 64
+inherited_backup_keys = {
+    "BACKUP_ENDPOINT",
+    "BACKUP_REGION",
+    "BACKUP_BUCKET",
+    "RECOVERY_PROTECTED_KEY_ID",
+    "MAILCTL_SERVER",
+}
 base_env = {
-    **os.environ,
+    **{k: v for k, v in os.environ.items() if k not in inherited_backup_keys},
     "INSTALL_DIR": str(tmp / "opt/setjoin"),
     "STATE_DIR": str(tmp / "var/lib/setjoin"),
     "OCI_UNITS_DIR": str(tmp / "etc/setjoin/oci/units"),
@@ -742,43 +749,45 @@ run_upgrade(cand_15, extra_env={"BACKUP_BUCKET": "setjoin-override"})
 lines_15 = [l for l in log_file.read_text().splitlines() if "--profile upgrade run" in l and "migrate" in l and "package verify" not in l]
 assert any("-e BACKUP_BUCKET=setjoin-override" in l for l in lines_15), lines_15
 
-# Verify Compose env_file precedence when host vars are unset.
+# Verify Compose env_file precedence when host vars are unset (mandatory: fail closed if Docker Compose is unavailable).
 real_docker = shutil.which("docker")
-if real_docker and sp.run([real_docker, "compose", "version"], capture_output=True).returncode == 0:
-    compose_dir = tmp / "compose-check"
-    compose_dir.mkdir(exist_ok=True)
-    store_env = compose_dir / "recovery-store.env"
-    store_env.write_text(
-        "BACKUP_ENDPOINT=https://s3.internal.test:9000\n"
-        "BACKUP_REGION=eu-central-1\n"
-        "BACKUP_BUCKET=setjoin-rec\n"
-        "RECOVERY_PROTECTED_KEY_ID=db-encryption-key\n"
-    )
-    backup_env = compose_dir / "backup.env"
-    backup_env.write_text("MAILCTL_SERVER=http://127.0.0.1:18090\n")
-    compose_copy = compose_dir / "compose.yml"
-    compose_copy.write_text(
-        (repo_root / "deploy/oci/compose.yml")
-        .read_text()
-        .replace("/etc/setjoin/oci/recovery-store.env", str(store_env))
-        .replace("/etc/setjoin/oci/backup/backup.env", str(backup_env))
-    )
-    dc_env = dict(os.environ, RUNTIME_SHA256="c" * 64, CANDIDATE_SHA256="d" * 64)
-    for k in ("MAILCTL_SERVER", "BACKUP_ENDPOINT", "BACKUP_REGION", "BACKUP_BUCKET", "RECOVERY_PROTECTED_KEY_ID"):
-        dc_env.pop(k, None)
-    rendered = sp.check_output(
-        [real_docker, "compose", "-f", str(compose_copy), "--profile", "backup", "--profile", "upgrade", "config", "--format", "json"],
-        env=dc_env,
-        text=True,
-    )
-    cfg = json.loads(rendered)
-    for svc in ("migrate", "backup"):
-        senv = cfg["services"][svc]["environment"]
-        assert senv.get("BACKUP_ENDPOINT") == "https://s3.internal.test:9000", (svc, senv)
-        assert senv.get("BACKUP_REGION") == "eu-central-1", (svc, senv)
-        assert senv.get("BACKUP_BUCKET") == "setjoin-rec", (svc, senv)
-        assert senv.get("RECOVERY_PROTECTED_KEY_ID") == "db-encryption-key", (svc, senv)
-    assert cfg["services"]["backup"]["environment"].get("MAILCTL_SERVER") == "http://127.0.0.1:18090", cfg["services"]["backup"]["environment"]
+assert real_docker, "docker binary is required for OCI Compose precedence check"
+dc_ver = sp.run([real_docker, "compose", "version"], capture_output=True, text=True)
+assert dc_ver.returncode == 0, f"docker compose plugin is required: {dc_ver.stderr}"
+compose_dir = tmp / "compose-check"
+compose_dir.mkdir(exist_ok=True)
+store_env = compose_dir / "recovery-store.env"
+store_env.write_text(
+    "BACKUP_ENDPOINT=https://s3.internal.test:9000\n"
+    "BACKUP_REGION=eu-central-1\n"
+    "BACKUP_BUCKET=setjoin-rec\n"
+    "RECOVERY_PROTECTED_KEY_ID=db-encryption-key\n"
+)
+backup_env = compose_dir / "backup.env"
+backup_env.write_text("MAILCTL_SERVER=http://127.0.0.1:18090\n")
+compose_copy = compose_dir / "compose.yml"
+compose_copy.write_text(
+    (repo_root / "deploy/oci/compose.yml")
+    .read_text()
+    .replace("/etc/setjoin/oci/recovery-store.env", str(store_env))
+    .replace("/etc/setjoin/oci/backup/backup.env", str(backup_env))
+)
+dc_env = dict(os.environ, RUNTIME_SHA256="c" * 64, CANDIDATE_SHA256="d" * 64)
+for k in ("MAILCTL_SERVER", "BACKUP_ENDPOINT", "BACKUP_REGION", "BACKUP_BUCKET", "RECOVERY_PROTECTED_KEY_ID"):
+    dc_env.pop(k, None)
+rendered = sp.check_output(
+    [real_docker, "compose", "-f", str(compose_copy), "--profile", "backup", "--profile", "upgrade", "config", "--format", "json"],
+    env=dc_env,
+    text=True,
+)
+cfg = json.loads(rendered)
+for svc in ("migrate", "backup"):
+    senv = cfg["services"][svc]["environment"]
+    assert senv.get("BACKUP_ENDPOINT") == "https://s3.internal.test:9000", (svc, senv)
+    assert senv.get("BACKUP_REGION") == "eu-central-1", (svc, senv)
+    assert senv.get("BACKUP_BUCKET") == "setjoin-rec", (svc, senv)
+    assert senv.get("RECOVERY_PROTECTED_KEY_ID") == "db-encryption-key", (svc, senv)
+assert cfg["services"]["backup"]["environment"].get("MAILCTL_SERVER") == "http://127.0.0.1:18090", cfg["services"]["backup"]["environment"]
 
 print("OCI Compose upgrade tests passed (additive, recovery-gated/maintenance, interrupted resume, V336 bootstrap)")
 PY
