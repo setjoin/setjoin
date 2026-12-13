@@ -6,7 +6,6 @@ use super::{read_body, reply, MOUNT};
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
-use setjoin_http_wire::problem::Problem;
 use setjoin_http_wire::response::request_id;
 use setjoin_http_wire::response::status_problem;
 use setjoin_pg::CommandOutcome;
@@ -61,13 +60,10 @@ pub(super) async fn put(
         return reply(409, String::new(), None, c.scheme, id);
     };
     let uid = parts[1].strip_suffix(".ics").unwrap_or(&parts[1]);
-    if crate::dav::calendar(tx, user, calendar)
-        .await
-        .ok()
-        .flatten()
-        .is_none()
-    {
-        return reply(404, String::new(), None, c.scheme, id);
+    match crate::dav::calendar(tx, user, calendar).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return reply(404, String::new(), None, c.scheme, id),
+        Err(_) => return write_failed(&r, &c, id),
     }
     let bytes = match read_body(&mut r, 10 << 20).await {
         Ok(b) => b,
@@ -109,11 +105,9 @@ pub(super) async fn put(
     if event.uid != uid {
         return reply(403, String::new(), None, c.scheme, id);
     }
-    let existing = crate::dav::event(tx, user, calendar, uid)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let Ok(existing) = crate::dav::event(tx, user, calendar, uid).await else {
+        return write_failed(&r, &c, id);
+    };
     let if_match = r
         .headers()
         .get("if-match")
@@ -137,9 +131,20 @@ pub(super) async fn put(
     let Some(operation) = random_operation() else {
         return status_problem(503, "service unavailable", c.scheme, &id);
     };
+    // A failed occurrence lookup must not leave a changed series master.
+    let overrides = if existing.is_some() && !event.rrule.is_empty() {
+        let Ok(overrides) = crate::dav::overrides(tx, user, calendar, uid).await else {
+            return write_failed(&r, &c, id);
+        };
+        overrides
+    } else {
+        vec![]
+    };
     let mut value = object(event);
     let outcome = if let Some(existing) = &existing {
-        let event_id = existing["id"].as_i64().unwrap_or(0);
+        let Some(event_id) = existing["id"].as_i64() else {
+            return write_failed(&r, &c, id);
+        };
         let payload = json!({event_id.to_string():value}).to_string();
         crate::dav::update(tx, user, calendar, event_id, &payload, operation).await
     } else {
@@ -154,10 +159,12 @@ pub(super) async fn put(
         )
         .await
     };
-    let result = match outcome {
-        CommandOutcome::Committed(raw) => {
-            serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null)
-        }
+    let crate::dav::SavedEvent {
+        id: master,
+        mut etag,
+    } = match outcome {
+        CommandOutcome::Committed(Some(saved)) => saved,
+        CommandOutcome::Committed(None) => return write_failed(&r, &c, id),
         CommandOutcome::Unknown { operation } => {
             return crate::http::unknown_outcome(
                 &setjoin_pg::operation_hex(operation),
@@ -167,21 +174,6 @@ pub(super) async fn put(
         }
         CommandOutcome::RolledBack(_) => return write_failed(&r, &c, id),
     };
-    // A committed command can still report a per-item rejection. Require
-    // confirmation for this exact master before applying recurrence patches.
-    let master = if let Some(existing) = &existing {
-        existing["id"]
-            .as_i64()
-            .filter(|&key| result["updated"] == json!([key]) && result["notUpdated"] == json!({}))
-    } else {
-        result["created"]["k1"]
-            .as_str()
-            .and_then(|s| s.parse::<i64>().ok())
-            .filter(|_| result["notCreated"] == json!({}))
-    };
-    let Some(master) = master.filter(|&key| key > 0) else {
-        return write_failed(&r, &c, id);
-    };
     if !event.rrule.is_empty() {
         let mut exceptions = HashMap::new();
         for exception in objects.iter().skip(1) {
@@ -190,46 +182,39 @@ pub(super) async fn put(
             }
         }
         let exclusions: HashSet<i64> = event.exdates.iter().copied().collect();
-        let overrides = crate::dav::overrides(tx, user, calendar, uid).await;
-        // A failed list aborts only reconciliation, retaining the master result.
-        if let Ok(overrides) = overrides {
-            let mut patches = vec![];
-            for raw in overrides {
-                if let Ok(ov) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(instant) = ov["recurrence_override"]
-                        .as_str()
-                        .and_then(|s| s.parse::<jiff::Timestamp>().ok())
-                        .map(|t| t.as_second())
-                    {
-                        if !exceptions.contains_key(&instant) && !exclusions.contains(&instant) {
-                            patches.push((instant, json!({"excluded":true})));
-                        }
-                    }
-                }
+        let mut patches = vec![];
+        for ov in overrides {
+            let instant = ov.recurrence_id.as_second();
+            if !exceptions.contains_key(&instant) && !exclusions.contains(&instant) {
+                patches.push((instant, json!({"excluded":true})));
             }
-            for (&instant, exception) in &exceptions {
-                patches.push((instant,json!({"title":exception.title,"description":exception.description,"location":exception.location,"start":timestamp(exception.start),"end":timestamp(exception.end),"isAllDay":exception.all_day})));
+        }
+        for (&instant, exception) in &exceptions {
+            patches.push((instant,json!({"title":exception.title,"description":exception.description,"location":exception.location,"start":timestamp(exception.start),"end":timestamp(exception.end),"isAllDay":exception.all_day})));
+        }
+        for &instant in &exclusions {
+            if !exceptions.contains_key(&instant) {
+                patches.push((instant, json!({"excluded":true})));
             }
-            for &instant in &exclusions {
-                if !exceptions.contains_key(&instant) {
-                    patches.push((instant, json!({"excluded":true})));
-                }
-            }
-            for (instant, patch) in patches {
-                let Some(operation) = random_operation() else {
-                    return status_problem(503, "service unavailable", c.scheme, &id);
-                };
-                if let CommandOutcome::Unknown { operation } = crate::dav::occurrence(
-                    tx,
-                    user,
-                    calendar,
-                    master,
-                    &timestamp(Some(instant)),
-                    &patch.to_string(),
-                    operation,
-                )
-                .await
-                {
+        }
+        for (instant, patch) in patches {
+            let Some(operation) = random_operation() else {
+                return status_problem(503, "service unavailable", c.scheme, &id);
+            };
+            match crate::dav::occurrence(
+                tx,
+                user,
+                calendar,
+                master,
+                &timestamp(Some(instant)),
+                &patch.to_string(),
+                operation,
+            )
+            .await
+            {
+                CommandOutcome::Committed(version) => etag = version,
+                CommandOutcome::RolledBack(_) => {}
+                CommandOutcome::Unknown { operation } => {
                     return crate::http::unknown_outcome(
                         &setjoin_pg::operation_hex(operation),
                         c.scheme,
@@ -239,10 +224,6 @@ pub(super) async fn put(
             }
         }
     }
-    // Read the stored ETag for both create and update after reconciliation (#302).
-    let etag = crate::dav::event_etag(tx, user, master)
-        .await
-        .unwrap_or_default();
     let mut response = reply(
         if existing.is_some() { 204 } else { 201 },
         String::new(),
@@ -272,13 +253,10 @@ pub(super) async fn delete(
     }
     let calendar = parts[0].parse::<i64>().unwrap_or(0);
     let uid = parts[1].strip_suffix(".ics").unwrap_or(&parts[1]);
-    let Some(event) = crate::dav::event(tx, user, calendar, uid)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-    else {
-        return reply(404, String::new(), None, c.scheme, id);
+    let event = match crate::dav::event(tx, user, calendar, uid).await {
+        Ok(Some(event)) => event,
+        Ok(None) => return reply(404, String::new(), None, c.scheme, id),
+        Err(_) => return write_failed(&r, &c, id),
     };
     let if_match = r
         .headers()
@@ -291,13 +269,10 @@ pub(super) async fn delete(
     {
         return reply(412, String::new(), None, c.scheme, id);
     }
-    if crate::dav::calendar(tx, user, calendar)
-        .await
-        .ok()
-        .flatten()
-        .is_none()
-    {
-        return reply(404, String::new(), None, c.scheme, id);
+    match crate::dav::calendar(tx, user, calendar).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return reply(404, String::new(), None, c.scheme, id),
+        Err(_) => return write_failed(&r, &c, id),
     }
     let Some(operation) = random_operation() else {
         return status_problem(503, "service unavailable", c.scheme, &id);
@@ -322,15 +297,7 @@ pub(super) async fn delete(
 }
 
 fn write_failed(r: &Request<Body>, c: &RequestContext<'_>, id: String) -> Response<Body> {
-    reply(
-        500,
-        Problem::new(500, "request failed")
-            .instance(r.uri().path())
-            .body(),
-        Some("application/problem+json"),
-        c.scheme,
-        id,
-    )
+    crate::http::problem_reply(500, "request failed", r.uri().path(), None, c, &id)
 }
 
 fn dav_xml_error(

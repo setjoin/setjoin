@@ -1,29 +1,13 @@
-//! Frozen Go's one-item contact accounting over canonical reducers.
+//! CardDAV conditional writes and per-item reducer responses.
 use super::super::contacts_vcard;
 use super::{read_body, reply, MOUNT};
-use crate::carddav::{self, Operation};
+use crate::carddav::{self, ContactTarget, Operation, Publication};
 use crate::http::{random_operation, Body, RequestContext};
 use hyper::{Request, Response};
-use serde::Deserialize;
 use serde_json::{json, Value};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_http_wire::response::status_problem;
 use setjoin_pg::CommandOutcome;
-use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Set {
-    created: Option<HashMap<String, Value>>,
-    #[serde(rename = "notCreated")]
-    not_created: Option<HashMap<String, Value>>,
-    updated: Option<Vec<i64>>,
-    #[serde(rename = "notUpdated")]
-    not_updated: Option<HashMap<String, Value>>,
-    destroyed: Option<Vec<i64>>,
-    #[serde(rename = "notDestroyed")]
-    not_destroyed: Option<HashMap<String, Value>>,
-}
 fn failure(value: &Value) -> u16 {
     match value["type"].as_str() {
         Some("notFound") => 404,
@@ -76,8 +60,10 @@ pub(super) async fn handle(
         Err(_) => return empty(if put { 409 } else { 404 }, id),
     };
     let uid = parts[1].strip_suffix(".vcf").unwrap_or(&parts[1]);
-    if put && carddav::book(tx, user, book).await.ok().flatten().is_none() {
-        return empty(404, id);
+    match carddav::book(tx, user, book).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return empty(404, id),
+        Err(_) => return empty(500, id),
     }
     let vc = if put {
         let bytes = match read_body(&mut r, 10 << 20).await {
@@ -94,11 +80,15 @@ pub(super) async fn handle(
     } else {
         None
     };
-    let existing = carddav::get_contact(tx, user, book, uid)
-        .await
-        .ok()
-        .flatten()
-        .filter(|contact| contacts_vcard::render(&contact.row).is_some());
+    let Ok(existing) = carddav::get_contact(tx, user, book, uid).await else {
+        return empty(500, id);
+    };
+    if existing
+        .as_ref()
+        .is_some_and(|contact| contacts_vcard::render(&contact.row).is_none())
+    {
+        return empty(500, id);
+    }
     if !put && existing.is_none() {
         return empty(404, id);
     }
@@ -120,9 +110,6 @@ pub(super) async fn handle(
     {
         return empty(412, id);
     }
-    if !put && carddav::book(tx, user, book).await.ok().flatten().is_none() {
-        return empty(404, id);
-    }
     let (kind, key, contact) = match (put, &existing) {
         (false, Some(e)) => (Operation::Delete, e.id.to_string(), e.id),
         (false, None) => return empty(404, id),
@@ -136,8 +123,22 @@ pub(super) async fn handle(
     let Some(operation) = random_operation() else {
         return status_problem(503, "service unavailable", c.scheme, &id);
     };
-    let raw = match carddav::publish(tx, user, book, contact, &payload, kind, operation).await {
-        CommandOutcome::Committed(raw) => raw,
+    let target = ContactTarget {
+        book,
+        id: contact,
+        uid,
+    };
+    let etag = match carddav::publish(tx, user, target, &payload, kind, operation).await {
+        CommandOutcome::Committed(Publication::Stored(etag)) => etag,
+        CommandOutcome::Committed(Publication::Deleted) => return empty(204, id),
+        CommandOutcome::Committed(Publication::Rejected(result)) => {
+            let failures = match kind {
+                Operation::Create => "notCreated",
+                Operation::Update => "notUpdated",
+                Operation::Delete => "notDestroyed",
+            };
+            return empty(failure(&result[failures][&key]), id);
+        }
         CommandOutcome::Unknown { operation } => {
             return crate::http::unknown_outcome(
                 &setjoin_pg::operation_hex(operation),
@@ -147,43 +148,6 @@ pub(super) async fn handle(
         }
         CommandOutcome::RolledBack(_) => return empty(500, id),
     };
-    let Ok(set) = serde_json::from_str::<Set>(&raw) else {
-        return empty(500, id);
-    };
-    let (failed, acknowledged) = match kind {
-        Operation::Create => (
-            set.not_created.as_ref().and_then(|m| m.get(&key)),
-            set.created.as_ref().is_some_and(|m| m.contains_key(&key)),
-        ),
-        Operation::Update => (
-            set.not_updated.as_ref().and_then(|m| m.get(&key)),
-            set.updated
-                .as_ref()
-                .is_some_and(|ids| ids.contains(&contact)),
-        ),
-        Operation::Delete => (
-            set.not_destroyed.as_ref().and_then(|m| m.get(&key)),
-            set.destroyed
-                .as_ref()
-                .is_some_and(|ids| ids.contains(&contact)),
-        ),
-    };
-    if let Some(failed) = failed {
-        return empty(failure(failed), id);
-    }
-    if !acknowledged {
-        return empty(500, id);
-    }
-    if !put {
-        return empty(204, id);
-    }
-    let etag = carddav::get_contact(tx, user, book, uid)
-        .await
-        .ok()
-        .flatten()
-        .map(|c| c.etag)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("{:x}", Sha256::digest(raw.as_bytes())));
     let mut response = empty(
         if matches!(kind, Operation::Create) {
             201

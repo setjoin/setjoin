@@ -115,7 +115,7 @@ impl Driver<'_> {
 
 pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("cal4-http") else {
+    let Some(mut db) = Db::for_case("cal4-http") else {
         return Ok(());
     };
     let owner = Arc::new(db.connect().await?);
@@ -142,7 +142,7 @@ pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Resul
         .await?
         .get(0);
     let receipt_ids = receipts(&owner).await?;
-    let s = inputs::spec(route, label);
+    let mut s = inputs::spec(route, label);
     let mut restore = Vec::new();
     let result = async {
         if route == "entitlement" {
@@ -176,8 +176,17 @@ pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Resul
             let target = if label == "cross-tenant" { OTHER } else { CAL };
             owner.batch_execute(&format!("INSERT INTO calendar_events(id,calendar_id,uid,title,start_at,end_at,etag) VALUES(9942690,{target},'cal4-delete','Delete me','2100-01-02T10:00:00Z','2100-01-02T11:00:00Z','cal4-existing')")).await?;
         }
-        if route == "put" && matches!(label, "update" | "if-none" | "if-match") {
+        if route == "put" && (matches!(label, "update" | "if-none" | "if-match") || fault == Some("read-recurrence")) {
             owner.batch_execute(&format!("INSERT INTO calendar_events(id,calendar_id,uid,title,start_at,end_at,etag) VALUES(9942690,{CAL},'cal4-write','Existing event','2100-01-02T10:00:00Z','2100-01-02T11:00:00Z','cal4-existing')")).await?;
+        }
+        if route == "put" && fault == Some("read-recurrence") {
+            owner.execute(
+                "INSERT INTO calendar_events(id,calendar_id,uid,title,start_at,end_at,recurrence_override,etag)
+                 SELECT 3,calendar_id,uid,'Changed occurrence',start_at+interval '1 day',
+                   end_at+interval '1 day',start_at+interval '1 day','existing-override'
+                 FROM calendar_events WHERE id=9942690 AND calendar_id=$1",
+                &[&CAL],
+            ).await?;
         }
         if route == "get" && label == "cross-tenant" {
             owner.batch_execute(&format!("INSERT INTO calendar_events(id,calendar_id,uid,title,start_at,end_at,etag) VALUES(3,{OTHER},'cal4-event','Other owner event','2026-12-01T09:00:00Z','2026-12-01T10:00:00Z','other-etag')")).await?;
@@ -197,6 +206,66 @@ pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Resul
             }
         }
         restore = install_fault(&owner, fault).await?;
+        if fault == Some("partial-catalog") {
+            crate::dav_checks::read_fault(&owner, &mut db, &mut restore, "vt_timezone", "standard", "standard").await?;
+        }
+        if fault == Some("read-delta") {
+            crate::dav_checks::incomplete_sync(&owner, false, &mut restore).await?;
+            s.wanted = 500;
+        } else if matches!(fault, Some("read-busy" | "read-busy-interval")) {
+            let original: String = owner.query_one(
+                "SELECT pg_get_functiondef('calendar_free_busy(bigint,bigint[],timestamptz,timestamptz)'::regprocedure)",
+                &[],
+            ).await?.get(0);
+            let (head, _) = original.split_once("$function$").ok_or("free/busy function body")?;
+            let body = if fault == Some("read-busy") {
+                "RAISE EXCEPTION 'calendar unavailable'"
+            } else {
+                r#"RETURN jsonb_build_array(jsonb_build_object('userId', p_user_ids[1]::text,
+                   'intervals', '[
+                       {"status":"busy","start":"2026-12-01T09:00:00Z","end":"2026-12-01T10:00:00Z"},
+                       {"status":"busy","start":"2026-12-01T11:00:00Z","end":"2026-12-01T12:00:00Z[UTC]"}
+                   ]'::jsonb))"#
+            };
+            owner.batch_execute(&format!("{head}$function$ BEGIN {body}; END $function$")).await?;
+            restore.push(original);
+            s.wanted = 500;
+        } else if let Some(fault) = fault.filter(|name| name.starts_with("read-")) {
+            if matches!(fault, "read-late" | "read-attendees" | "read-unloaded" | "read-title") {
+                owner.execute(
+                    "INSERT INTO calendar_events(id,calendar_id,uid,title,start_at,end_at,etag)
+                     SELECT 3,calendar_id,'cal4-later','Later event',start_at+interval '1 hour',end_at+interval '1 hour','later'
+                     FROM calendar_events WHERE id=2 AND calendar_id=$1",
+                    &[&CAL],
+                ).await?;
+                if route == "multiget" {
+                    s.body = s.body.replace(
+                        "</r:calendar-multiget>",
+                        &format!("<d:href>/{CAL}/cal4-later.ics</d:href></r:calendar-multiget>"),
+                    );
+                }
+            }
+            let (table, column, expression) = match fault {
+                "read-late" | "read-overrides" => ("calendar_events", "etag", "CASE WHEN id=3 THEN (1/(id-3))::text ELSE etag END"),
+                "read-unloaded" => ("calendar_events", "uid", "NULLIF(uid,'cal4-later')"),
+                "read-title" => ("calendar_events", "title", "NULLIF(title,'Later event')"),
+                "read-recurrence" => ("calendar_events", "recurrence_override", "CASE WHEN id=3 THEN 'infinity'::timestamptz ELSE recurrence_override END"),
+                "read-event" => ("calendar_events", "etag", "(1/(id-id))::text"),
+                "read-calendar" => ("calendars", "name", "(1/(id-id))::text"),
+                "read-timezone" => ("vt_timezone", "standard", "to_jsonb(1/(id-id))"),
+                "read-attendees" => {
+                    owner.batch_execute("INSERT INTO event_attendees(event_id,email) VALUES (3,'later@example.test')").await?;
+                    ("event_attendees", "email", "(1/(event_id-event_id))::text")
+                }
+                _ => return Err("unknown calendar read fault".into()),
+            };
+            crate::dav_checks::read_fault(&owner, &mut db, &mut restore, table, column, expression).await?;
+            s.wanted = 500;
+        }
+        if fault == Some("missing-etag") {
+            crate::dav_checks::missing_etag(&owner, "calendar_events", &mut restore).await?;
+            s.wanted = 500;
+        }
         let app = db.app.as_deref().unwrap_or(&db.dsn);
         let cut = match fault {
             Some("commit-before") => Some(common::commit::CommitCut::BeforeCommit),
@@ -336,6 +405,21 @@ pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Resul
             driver
                 .exchange(&request, route, "timezone-cache", None)
                 .await?;
+            if fault == Some("partial-catalog") {
+                // Only the unscoped cache refresh sees the incomplete catalog.
+                // The verified owner can still load the new standard via RLS.
+                owner.batch_execute(&format!(r#"
+                    DROP VIEW dav_read_fault.vt_timezone;
+                    CREATE VIEW dav_read_fault.vt_timezone WITH (security_invoker=true) AS
+                        SELECT calendar_id,tzid,standard FROM public.vt_timezone
+                        UNION ALL
+                        SELECT * FROM (VALUES
+                            ({CAL}::bigint,'CAL4/Shared','{{"cal4":"partial"}}'::jsonb),
+                            ({CAL}::bigint,NULL,'{{}}'::jsonb)
+                        ) broken WHERE coalesce(current_setting('app.current_user_id',true),'')='';
+                    GRANT SELECT ON dav_read_fault.vt_timezone TO setjoin_app
+                "#)).await?;
+            }
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
             loop {
                 owner.batch_execute("NOTIFY timezone_changed").await?;

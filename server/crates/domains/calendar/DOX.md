@@ -116,7 +116,7 @@ feed. `booking_expiry_startup::` and `subscription_sync_startup::` run in
 ## CalDAV HTTP slice (#426)
 
 `src/http/dav_wire.rs` shares DAV mount matching, decoded paths, response
-headers and body errors. `/caldav/` and `/carddav/` live outside `/api`.
+headers, body errors and collection deltas. `/caldav/` and `/carddav/` live outside `/api`.
 `src/http/caldav/mod.rs` dispatches by HTTP method. DAV uses `DavBasicAuth`,
 `authorize_basic_member` and `DavBasicAuth::authenticate_negotiate` with
 terminal session admission. Each request uses verified user authority.
@@ -125,11 +125,18 @@ Calendar entitlement denial produces 403 and a best-effort audit.
 GET selects the owned master. Detached occurrences share its URI.
 `src/http/caldav/ical.rs` renders VEVENT, VTODO and stored VJOURNAL, including
 all-day values, timezone data, folded UTF-8 and detached occurrences.
-The projection omits organizer, attendees and VTODO priority, completion
-and due fields. REPORT accepts calendar-query and calendar-multiget for owned
-masters. Sync uses `caldav_changes` with the collection owner's mailbox GUC.
+The projection includes organizer, attendees and VTODO priority, completion
+and due fields when present. REPORT accepts calendar-query and
+calendar-multiget for owned masters. Sync uses `caldav_changes` with the collection owner's mailbox GUC.
 Free/busy returns VFREEBUSY for the owned target under the caller's primary
-mailbox. Foreign targets return an empty multistatus for free/busy.
+mailbox. The complete interval list must decode before rendering. Foreign
+targets return an empty multistatus for free/busy.
+
+GET, PROPFIND and REPORT require complete results. A failed calendar,
+event, attendee, detached occurrence, timezone or free/busy read returns
+a 500 Problem with the request ID and no event, multistatus or sync token.
+A missing event still returns 404 on GET. Multiget ignores missing hrefs.
+Sync accepts only a complete change set from the selected mailbox.
 
 PROPFIND lists up to 500 masters unless Depth is `0`. A resource path selects
 the master and its overrides. Malformed XML uses allprop. Foreign collections
@@ -151,8 +158,10 @@ mailbox journal. Calendar state and notifications still advance. A committed
 command must explicitly acknowledge the requested master ID or creation key,
 with no per-item failure. Rejection or missing accounting returns a 500
 Problem. No failed master request reconciles detached occurrences. Occurrence
-patches remain independent best-effort writes. Successful PUT reads the stored
-master ETag. Uncertain COMMIT returns 503 and `X-Operation-ID`.
+patches remain independent best-effort writes. PUT loads existing detached
+occurrences and validates each recurrence ID before changing a series.
+Each master or occurrence transaction reads the owned master ETag before
+COMMIT. A failed version read rolls back that transaction. Uncertain COMMIT returns 503 and `X-Operation-ID`.
 
 `MKCALENDAR` creates one collection directly under the calendar home. It
 requires mailbox mutation authority and records the `caldav-mkcalendar`
@@ -164,8 +173,10 @@ leave the outbound mail queue unchanged.
 TZID jointly identify each definition. Only the request pool reads it under
 verified ownership. The shared hub or direct listener receives
 `timezone_changed`, replaces the catalog and clears old entries. Shutdown
-or last-owner drop stops the task. Tests verify stale reads before notification,
-reloaded bytes afterward and isolation of a matching TZID in another calendar.
+or last-owner drop stops the task. A failed or incomplete catalog refresh
+invalidates cached entries so requests use the verified owner's database view.
+Tests cover stale reads before notification, normal and incomplete refreshes
+and isolation of a matching TZID in another calendar.
 
 `dav::lookup_operation` takes the actor/operation lock and checks the
 actor-hashed F17 receipt with fresh enabled-user authority and the expected

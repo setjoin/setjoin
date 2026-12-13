@@ -15,6 +15,13 @@ and the delegated Auth service. Return the request ID, no-store directive
 and API headers on success and on refusal. Keep the CSRF check before
 credential processing and forward PolicyGate challenges unchanged.
 
+The [CardDAV directory](../domains/calendar/carddav.DOX.md#global-address-list)
+uses the worker credential for visibility-filtered reads. Propagate query, row
+and rollback failures to the domain before returning members. A failed
+[CalDAV timezone refresh](../domains/calendar/DOX.md#caldav-http-slice-426)
+invalidates the whole cache so the next request reads the owned definition.
+Verify both paths with the `carddav` and `caldav` targets.
+
 Verify listener behavior through `setjoind` integration suites, including `suite_misc`, `suite_serial_mailsec_jmap` and `suite_calendar_mail`. Run the family-isolation guard and the library tests with their assigned database wrappers.
 
 ## Request and error contracts (#760)

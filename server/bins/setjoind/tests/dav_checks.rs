@@ -12,6 +12,108 @@ use tokio_postgres::Client;
 
 pub const XML: &str = "application/xml; charset=utf-8";
 
+/// A view is visible only to this case's request pool. The state and effect
+/// checks keep using the original tables through the independent owner connection.
+pub async fn read_fault(
+    owner: &Client,
+    db: &mut Db,
+    restore: &mut Vec<String>,
+    table: &'static str,
+    column: &'static str,
+    expression: &'static str,
+) -> Result<(), BoxError> {
+    let (role, dsn) = if table == "users" {
+        ("setjoin_worker", &mut db.worker)
+    } else {
+        ("setjoin_app", &mut db.app)
+    };
+    let dsn = dsn.as_mut().ok_or("missing DAV fixture pool")?;
+    let columns: String = owner
+        .query_one(
+            "SELECT string_agg(quote_ident(attname), ',' ORDER BY attnum)
+             FROM pg_attribute WHERE attrelid=$1::text::regclass
+               AND attnum > 0 AND NOT attisdropped AND attname <> $2",
+            &[&table, &column],
+        )
+        .await?
+        .get(0);
+    owner
+        .batch_execute(&format!(
+            "CREATE SCHEMA dav_read_fault;
+             GRANT USAGE ON SCHEMA dav_read_fault TO {role};
+             CREATE VIEW dav_read_fault.{table} WITH (security_invoker=true) AS
+                 SELECT {columns}, {expression} AS {column} FROM public.{table};
+             GRANT SELECT ON dav_read_fault.{table} TO {role}"
+        ))
+        .await?;
+    restore.push(format!(
+        "DROP VIEW dav_read_fault.{table}; DROP SCHEMA dav_read_fault"
+    ));
+    dsn.push(if dsn.contains('?') { '&' } else { '?' });
+    dsn.push_str("options=-csearch_path%3Ddav_read_fault%2Cpublic");
+    Ok(())
+}
+
+/// Simulate a reducer that wrote a row but cannot supply the required version.
+/// Missing ETags must abort the same transaction, including all its effects.
+pub async fn missing_etag(
+    owner: &Client,
+    table: &'static str,
+    restore: &mut Vec<String>,
+) -> Result<(), BoxError> {
+    owner
+        .batch_execute(&format!(
+            "CREATE FUNCTION dav_test_missing_etag() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN NEW.etag := ''; RETURN NEW; END $$;
+         CREATE TRIGGER dav_test_missing_etag BEFORE INSERT OR UPDATE ON {table}
+         FOR EACH ROW EXECUTE FUNCTION dav_test_missing_etag()"
+        ))
+        .await?;
+    restore.push(format!(
+        "DROP TRIGGER dav_test_missing_etag ON {table}; DROP FUNCTION dav_test_missing_etag()"
+    ));
+    Ok(())
+}
+
+/// The reducer returns an apparently valid next token with a malformed
+/// second change. A client must not be allowed to sync past that change.
+pub async fn incomplete_sync(
+    owner: &Client,
+    directory: bool,
+    restore: &mut Vec<String>,
+) -> Result<(), BoxError> {
+    let (signature, result) = if directory {
+        (
+            "gal_changes(bigint,bigint,bigint)",
+            json!({"resync":false,"newMicros":10,"newCount":2,
+                "changed":[{"id":1,"etag":"first"},{"id":2}],"removed":[]}),
+        )
+    } else {
+        (
+            "caldav_changes(bigint,text,bigint,text)",
+            json!({"resync":false,"newToken":"2",
+                "changed":[{"uid":"first","etag":"first"},{"uid":"second"}],"removed":[]}),
+        )
+    };
+    let original: String = owner
+        .query_one(
+            "SELECT pg_get_functiondef($1::text::regprocedure)",
+            &[&signature],
+        )
+        .await?
+        .get(0);
+    // Keep the real visibility journal writes. Corrupt only the final
+    // successful projection to exercise rollback at the result boundary.
+    let (body, _) = original
+        .rsplit_once("RETURN jsonb_build_object(")
+        .ok_or("sync result projection")?;
+    owner
+        .batch_execute(&format!("{body}RETURN '{result}'::jsonb; END $function$"))
+        .await?;
+    restore.push(original);
+    Ok(())
+}
+
 pub fn folded(line: &str) -> String {
     let mut length = 0;
     let mut result = String::new();

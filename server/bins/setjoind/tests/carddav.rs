@@ -6,6 +6,26 @@ mod dav_checks;
 mod dav_live;
 
 #[tokio::test]
+async fn incomplete_sync_returns_no_token() -> Result<(), common::BoxError> {
+    carddav_oracle::run("sync", "success", Some("read-delta")).await
+}
+
+#[tokio::test]
+async fn incomplete_directory_sync_returns_no_token() -> Result<(), common::BoxError> {
+    carddav_oracle::run("gal-sync", "success", Some("read-delta")).await
+}
+
+#[tokio::test]
+async fn create_rolls_back_without_a_stored_etag() -> Result<(), common::BoxError> {
+    carddav_oracle::run("put", "success", Some("missing-etag")).await
+}
+
+#[tokio::test]
+async fn update_rolls_back_without_a_stored_etag() -> Result<(), common::BoxError> {
+    carddav_oracle::run("put-update", "success", Some("missing-etag")).await
+}
+
+#[tokio::test]
 async fn options_success() -> Result<(), common::BoxError> {
     carddav_oracle::run("options", "success", None).await
 }
@@ -340,6 +360,50 @@ async fn real_client_sessions() -> Result<(), common::BoxError> {
 async fn executable_client_sessions() -> Result<(), common::BoxError> {
     carddav_oracle::run("client-executable", "vdirsyncer", None).await
 }
+case!(multiget_rejects_an_unreadable_vcard, "multiget", "bad-json");
+case!(query_rejects_an_unreadable_vcard, "query", "bad-json");
+case!(propfind_rejects_an_unreadable_vcard, "propfind", "bad-json");
+case!(
+    resource_rejects_an_unreadable_vcard,
+    "propfind",
+    "bad-resource"
+);
+case!(multiget_rejects_an_unloaded_contact, "multiget", "unloaded");
+case!(
+    multiget_rejects_a_late_contact_error,
+    "multiget",
+    "late-read"
+);
+case!(query_rejects_a_late_contact_error, "query", "late-read");
+case!(
+    propfind_rejects_a_late_contact_error,
+    "propfind",
+    "late-read"
+);
+case!(home_rejects_a_failed_book_list, "propfind", "book-fault");
+case!(query_rejects_a_failed_book_lookup, "query", "book-fault");
+case!(sync_rejects_a_failed_book_lookup, "sync", "book-fault");
+case!(
+    gal_multiget_rejects_partial_disclosure,
+    "gal-multiget",
+    "directory-fault"
+);
+case!(
+    gal_propfind_rejects_partial_disclosure,
+    "gal-propfind",
+    "directory-fault"
+);
+case!(
+    gal_query_rejects_partial_disclosure,
+    "gal-query",
+    "directory-fault"
+);
+case!(gal_get_rejects_failed_read, "gal-get", "directory-fault");
+case!(
+    gal_multiget_rejects_unloaded_revision,
+    "gal-multiget",
+    "missing-revision"
+);
 case!(fault_put_db_fault, "put", "db-fault");
 case!(fault_put_unaccounted, "put", "unaccounted");
 case!(fault_put_bad_accounting, "put", "bad-accounting");

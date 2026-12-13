@@ -58,6 +58,27 @@ impl Call<'_> {
             changes.blocked(self.a.user, "calendar");
             return forbidden(reply, path);
         }
+        if self.fault == Some("missing-etag") {
+            return reply.json(
+                REQUEST_ID,
+                500,
+                &check::problem(500, path, "request failed"),
+                &[],
+            );
+        }
+        if self.fault.is_some_and(|fault| fault.starts_with("read-")) {
+            let language = [("content-language", "en")];
+            return reply.json(
+                REQUEST_ID,
+                500,
+                &check::problem(500, path, "request failed"),
+                if matches!(self.route, "put" | "delete") {
+                    &[]
+                } else {
+                    &language
+                },
+            );
+        }
         if self.fault == Some("reject-item") {
             // The statement commits a per-item refusal alongside its receipt.
             // No event, counter or notification can change.

@@ -35,7 +35,7 @@ pub async fn stale() -> Result<(), BoxError> {
         owner
             .execute("DELETE FROM contacts WHERE id=$1", &[&contact])
             .await?;
-        use setjoin_calendar::carddav::{publish, Operation};
+        use setjoin_calendar::carddav::{publish, ContactTarget, Operation, Publication};
         for (kind, failed) in [
             (Operation::Update, "notUpdated"),
             (Operation::Delete, "notDestroyed"),
@@ -43,17 +43,17 @@ pub async fn stale() -> Result<(), BoxError> {
             let payload =
                 json!({contact.to_string():{"displayName":"Changed","addressbookId":book}})
                     .to_string();
-            let outcome = publish(&tx, &user, book, contact, &payload, kind, {
+            let target = ContactTarget { book, id: contact, uid: "cal5-stale" };
+            let outcome = publish(&tx, &user, target, &payload, kind, {
                 let mut id = [0; 16];
                 ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id)
                     .map_err(|_| "random operation")?;
                 id
             })
             .await;
-            let setjoin_pg::CommandOutcome::Committed(raw) = outcome else {
+            let setjoin_pg::CommandOutcome::Committed(Publication::Rejected(raw)) = outcome else {
                 return Err("canonical missing contact was not accounted".into());
             };
-            let raw: serde_json::Value = serde_json::from_str(&raw)?;
             if raw[failed][contact.to_string()]["type"] != "notFound" {
                 return Err(format!("missing contact lost per-item accounting: {raw}").into());
             }

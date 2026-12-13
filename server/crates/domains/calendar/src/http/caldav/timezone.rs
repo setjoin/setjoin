@@ -35,7 +35,7 @@ impl TimezoneCache {
         user: &UserPrincipal,
         calendar: i64,
         tzid: &str,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, setjoin_pg::StatementFailure> {
         if !tzid.is_empty() && tzid != "UTC" {
             if let Some(value) = self
                 .values
@@ -44,13 +44,11 @@ impl TimezoneCache {
                 .get(&key(calendar, tzid))
                 .cloned()
             {
-                return Some(value);
+                return Ok(Some(value));
             }
         }
         if let Some(standard) = crate::dav::owned_timezone(tx, user, calendar, tzid)
-            .await
-            .ok()
-            .flatten()
+            .await?
             .filter(|s| !s.is_empty())
         {
             let value = stored_timezone(tzid, &standard);
@@ -58,12 +56,12 @@ impl TimezoneCache {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(key(calendar, tzid), value.clone());
-            return Some(value);
+            return Ok(Some(value));
         }
         if !tzid.is_empty() && tzid != "UTC" {
-            super::ical::timezone(tzid)
+            Ok(super::ical::timezone(tzid))
         } else {
-            None
+            Ok(None)
         }
     }
 }

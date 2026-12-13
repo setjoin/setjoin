@@ -14,6 +14,10 @@ serializer. Property status blocks distinguish present, omitted and missing
 properties. REPORT requires the supported root and namespace. Query filters
 owned contacts. Multiget checks book and UID together for mounted and bare
 hrefs. Sync calls `caldav_changes` under the collection owner's mailbox GUC.
+A failed lookup, row decode, vCard projection or incomplete sync result
+returns an empty 500 response with the request ID. A missing or foreign
+contact still returns 404 on GET and is absent from multiget. PROPFIND
+and REPORT never return partial resources or tokens on read failure.
 
 PUT and DELETE use one canonical `jmap_contact_set_*` call with an F17
 receipt. The publication statement resolves the current owned book and
@@ -24,8 +28,10 @@ and sync notifications identify the change.
 
 Success requires per-item acknowledgment. Malformed or absent accounting
 and reducer exceptions return 500. A contact with unreadable stored JSON
-cannot be used for PUT or DELETE. Conditional writes check the current ETag.
-On PUT success the adapter reads the saved contact version. The parser
+cannot be used for PUT or DELETE. A failed pre-read returns 500 before
+a reducer runs. Conditional writes check the current ETag. PUT reads
+the saved contact version before COMMIT. An unavailable version rolls
+back the mutation and its receipt. The parser
 supports ROLE, PHOTO and CATEGORIES independently of CSV/vCard imports.
 
 ## Global Address List
@@ -39,8 +45,11 @@ revision-based ETag, primary and secondary addresses and profile data.
 Directory PUT and DELETE return the DAV read-only XML error.
 
 GET, member PROPFIND, query and multiget record disclosed members through
-`gal_visibility_record` on a best-effort basis. GAL sync uses `gal_changes`
+`gal_visibility_record` on a best-effort basis after all worker reads
+finish successfully. A failed query or missing member revision returns 500
+before recording any disclosure. GAL sync uses `gal_changes`
 in a receipted transaction and returns an opaque micros/count token.
+An incomplete delta rolls back both the visibility journal and receipt.
 Tombstones apply to previously visible members. A mismatched count or future
 token requires resync. CardDAV has no background worker.
 

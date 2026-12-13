@@ -31,9 +31,12 @@ impl Timezones {
         let rows = exec
             .run_public_read_pipelined(setjoin_calendar::sql::DAV_TIMEZONE_CATALOG.sql, &[])
             .await
-            .map(|r| setjoin_calendar::dav::decode_timezone_catalog(&r))
-            .unwrap_or_default();
-        self.cache.replace_catalog(rows);
+            .and_then(|r| setjoin_calendar::dav::decode_timezone_catalog(&r));
+        match rows {
+            Ok(catalog) => self.cache.replace_catalog(catalog),
+            // Invalidate old values and let each request load its owned definition.
+            Err(_) => self.cache.replace_catalog(Vec::new()),
+        }
     }
 
     pub fn listening(&self) -> bool {
