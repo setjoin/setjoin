@@ -54,6 +54,7 @@ services:
   backup:
     profiles: ["backup"]
     image: ghcr.io/setjoin/runtime@sha256:${RUNTIME_SHA256:?verified runtime digest required}
+    user: "setjoin:setjoin"
     entrypoint: ["/opt/setjoin/current/mailctl"]
     network_mode: host
     restart: "no"
@@ -63,9 +64,12 @@ services:
     security_opt: ["no-new-privileges:true"]
     tmpfs:
       - /tmp
+    env_file:
+      - path: /etc/setjoin/oci/backup/backup.env
+        required: false
     environment:
       SETJOIN_CONTROL_SOCKET: /run/setjoin/control.sock
-      DB_BACKUP_DSN: ${DB_BACKUP_DSN:-}
+      MAILCTL_SERVER: ${MAILCTL_SERVER:-http://127.0.0.1:8090}
       BACKUP_ENDPOINT: ${BACKUP_ENDPOINT:-}
       BACKUP_REGION: ${BACKUP_REGION:-}
       BACKUP_BUCKET: ${BACKUP_BUCKET:-}
@@ -77,5 +81,6 @@ services:
     volumes:
       - /opt/setjoin:/opt/setjoin:ro
       - /run/setjoin:/run/setjoin:rw
-      - /etc/setjoin/oci/backup:/etc/setjoin/db-credentials.d:ro
-      - /etc/setjoin/oci/recovery:/run/recovery:ro
+      - /etc/setjoin/oci/backup/mailctl:/var/lib/setjoin/.mailctl:ro
+      - /etc/setjoin/oci/backup/recovery:/run/recovery:ro
+      - /etc/setjoin/oci/backup/proofs:/run/proofs:ro

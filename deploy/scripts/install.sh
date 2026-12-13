@@ -1469,11 +1469,15 @@ case "$USE_EXTERNAL_IP" in
   *) die "USE_EXTERNAL_IP must be true or false (got '$USE_EXTERNAL_IP')." ;;
 esac
 
-# The federation reaper runs independently of the peering gate.
+# The federation reaper and local setup control socket run independently of peering.
 RUST_WORKERS_ON="${RUST_WORKERS_ON:-$(get_env RUST_WORKERS_ON)}"
 case ",$RUST_WORKERS_ON," in
   *,federation-residue-reap,*) ;;
   *) RUST_WORKERS_ON="${RUST_WORKERS_ON:+$RUST_WORKERS_ON,}federation-residue-reap" ;;
+esac
+case ",$RUST_WORKERS_ON," in
+  *,setup-control,*) ;;
+  *) RUST_WORKERS_ON="${RUST_WORKERS_ON:+$RUST_WORKERS_ON,}setup-control" ;;
 esac
 
 # Preserve configured loopback and trusted-proxy settings on reinstall.

@@ -59,7 +59,7 @@ fn roots(raw: &[u8], isolated: bool) -> Result<Trust> {
             || (k.test_only && !isolated)
             || key.len() != 32
             || !distinct.insert(key.clone())
-            || !identifier(&k.id)
+            || !signer_id(&k.id)
             || trust.insert(k.id, key).is_some()
         {
             return Err("invalid or duplicate release key".into());
@@ -161,7 +161,13 @@ fn hex(s: &str, n: usize) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-fn identifier(s: &str) -> bool {
+fn signer_id(s: &str) -> bool {
+    (1..=128).contains(&s.len())
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
+}
+fn release_identifier(s: &str) -> bool {
     (1..=128).contains(&s.len())
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes()
@@ -236,7 +242,7 @@ impl Release {
         for source in &self.legacy_sources {
             if !hex(&source.tree_sha256, 64)
                 || !trees.insert(&source.tree_sha256)
-                || !identifier(&source.source_release_id)
+                || !release_identifier(&source.source_release_id)
                 || !(self.schema_floor..=336.min(self.schema_version))
                     .contains(&source.schema_version)
                 || !MIGRATIONS.iter().any(|m| m.0 == source.schema_version)

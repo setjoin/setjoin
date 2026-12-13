@@ -46,7 +46,7 @@ fsync, atomic publication and cleanup.
 
 `wire_b.rs` defines typed output fields, null defaults, omissions and raw JSON
 slots. Edit it and the runtime flag declarations directly. `flags_b.json`
-defines 93 local flag sets. Keep flag type, help, exit code and stream behavior
+defines 91 local flag sets. Keep flag type, help, exit code and stream behavior
 covered for each command. `ca_schema.rs` owns offline CA validation and
 `ca_errors.json` supplies the operator diagnostics.
 
@@ -86,7 +86,7 @@ only synthetic credentials. Do not run against an existing operator config.
 
 `tests/process.py` accepts `commands`, `accounts`, `wire` and `self-test`
 followed by the absolute binary path. The three input files `cases.json`,
-`cases-b.json` and `cases-c.json` supply 274, 998 and 31 invocations.
+`cases-b.json` and `cases-c.json` supply 274, 984 and 31 invocations.
 The command checks use loopback HTTP peers and verify the method, route,
 authorization, content type, audit and idempotency headers, exact request
 bytes, exit code, streams and file effects. Host, port and HTTP transport

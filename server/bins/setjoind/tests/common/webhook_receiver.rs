@@ -6,9 +6,9 @@
 use super::{fake_upstream, full, BoxError};
 use serde_json::{json, Value};
 use setjoin_config_secret::{seal_column, CryptoProfile};
-use setjoin_worker_adapters::webhook::{pool_timeouts, Dispatcher};
 use setjoin_pg::WorkerPool;
 use setjoin_platform::webhook_secret::SecretCodec;
+use setjoin_worker_adapters::webhook::{pool_timeouts, Dispatcher};
 use std::sync::{Arc, Mutex};
 
 pub const MASTER: &str = "gofree-webhook-oracle-master";

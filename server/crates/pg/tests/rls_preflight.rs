@@ -328,6 +328,51 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
             locked.backup_upgrade_input().await.unwrap();
             locked.provision_and_verify().await.unwrap();
             assert_eq!(locked.backend_pid(), pid);
+
+            // R3-S1 / R3-P2: simulate unsigned V336 bootstrap (no V336 evidence row), record
+            // adoption provenance atomically, verify idempotent replay and conflict refusal.
+            super_client
+                .batch_execute(
+                    "DELETE FROM public.schema_migration_evidence WHERE schema_version = 336",
+                )
+                .await
+                .unwrap();
+            assert!(locked
+                .evidence()
+                .await
+                .unwrap()
+                .iter()
+                .all(|e| e.schema_version != 336));
+            let rel_a = setjoin_pg::operator::MigrationRelease {
+                release_id: "2027.2.0".into(),
+                manifest_digest: "e".repeat(64),
+                valid_until: std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+            };
+            locked
+                .apply_package_batch(&[336], &[], Some(&rel_a), |_| Ok(()))
+                .await
+                .unwrap();
+            assert!(locked
+                .evidence()
+                .await
+                .unwrap()
+                .iter()
+                .any(|e| e.schema_version == 336
+                    && e.release_id == "2027.2.0"
+                    && e.manifest_digest == "e".repeat(64)));
+            locked
+                .apply_package_batch(&[], &[], Some(&rel_a), |_| Ok(()))
+                .await
+                .unwrap();
+            let rel_b = setjoin_pg::operator::MigrationRelease {
+                release_id: "2027.3.0".into(),
+                manifest_digest: "f".repeat(64),
+                valid_until: std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+            };
+            assert!(locked
+                .apply_package_batch(&[336], &[], Some(&rel_b), |_| Ok(()))
+                .await
+                .is_err());
             let stopped: bool = super_client
                 .query_one(
                     "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity

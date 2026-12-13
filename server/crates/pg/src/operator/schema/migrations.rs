@@ -60,16 +60,58 @@ impl LockedSchema {
         &mut self,
         versions: &[i32],
         release: Option<&MigrationRelease>,
+        before_step: impl FnMut(i32) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if versions.is_empty() {
+            return Err(
+                "migration batch must be an exact nonempty prefix of the pending catalog".into(),
+            );
+        }
+        self.apply_package_batch(&[], versions, release, before_step)
+            .await
+    }
+
+    /// Commit V336+ adoption provenance for already-applied migrations and an
+    /// optional nonempty prefix of pending migrations in one transaction.
+    pub async fn apply_package_batch(
+        &mut self,
+        adoption_versions: &[i32],
+        versions: &[i32],
+        release: Option<&MigrationRelease>,
         mut before_step: impl FnMut(i32) -> Result<(), String>,
     ) -> Result<(), String> {
+        if adoption_versions.is_empty() && versions.is_empty() {
+            return Ok(());
+        }
         let state = self.verify_source().await?;
         let pending = &MIGRATIONS[MIGRATIONS.len() - state.pending.len()..];
-        let batch = pending
-            .get(..versions.len())
-            .filter(|steps| {
-                !steps.is_empty() && steps.iter().map(|m| m.0).eq(versions.iter().copied())
-            })
-            .ok_or("migration batch must be an exact nonempty prefix of the pending catalog")?;
+        let batch = if versions.is_empty() {
+            &[]
+        } else {
+            pending
+                .get(..versions.len())
+                .filter(|steps| {
+                    !steps.is_empty() && steps.iter().map(|m| m.0).eq(versions.iter().copied())
+                })
+                .ok_or("migration batch must be an exact nonempty prefix of the pending catalog")?
+        };
+        let mut adoption_steps = Vec::with_capacity(adoption_versions.len());
+        if !adoption_versions.is_empty() {
+            if release.is_none() {
+                return Err("release identity is required to record adoption provenance".into());
+            }
+            for &v in adoption_versions {
+                if v < 336 || v > state.current {
+                    return Err(format!("invalid adoption migration version V{v}"));
+                }
+                let step = MIGRATIONS
+                    .iter()
+                    .copied()
+                    .find(|m| m.0 == v)
+                    .ok_or("missing embedded adoption migration")?;
+                adoption_steps.push(step);
+            }
+        }
         let tx = self.db.client.transaction().await.map_err(error)?;
         check_session(&tx, self.pid, &self.database).await?;
         tx.batch_execute("LOCK TABLE public.schema_migrations IN SHARE ROW EXCLUSIVE MODE")
@@ -78,21 +120,20 @@ impl LockedSchema {
         if read_ledger(&tx).await? != state {
             return Err("schema changed after preflight, inspect again".into());
         }
+        for (version, name, raw) in adoption_steps {
+            before_step(version)?;
+            check_session(&tx, self.pid, &self.database).await?;
+            let rel =
+                release.ok_or("release identity is required to record adoption provenance")?;
+            check_release_valid(&tx, rel).await?;
+            record(&tx, rel, version, name, raw.as_bytes()).await?;
+        }
         for &(version, name, raw) in batch {
             let sql = migration_body(version).ok_or("missing embedded migration body")?;
             before_step(version)?;
             check_session(&tx, self.pid, &self.database).await?;
             if let Some(release) = release {
-                let row = tx
-                    .query_typed_one(
-                        "SELECT pg_catalog.clock_timestamp() < $1",
-                        &[(&release.valid_until, Type::TIMESTAMPTZ)],
-                    )
-                    .await
-                    .map_err(error)?;
-                if !row.try_get::<_, bool>(0).map_err(error)? {
-                    return Err("release or recovery evidence expired before migration".into());
-                }
+                check_release_valid(&tx, release).await?;
             }
             tx.batch_execute(sql).await.map_err(|e| {
                 format!(
@@ -113,6 +154,23 @@ impl LockedSchema {
             format!("migration COMMIT failed, inspect the locked ledger and evidence before retrying: {}", error(e)))?;
         self.check_lock().await
     }
+}
+
+async fn check_release_valid(
+    tx: &Transaction<'_>,
+    release: &MigrationRelease,
+) -> Result<(), String> {
+    let row = tx
+        .query_typed_one(
+            "SELECT pg_catalog.clock_timestamp() < $1",
+            &[(&release.valid_until, Type::TIMESTAMPTZ)],
+        )
+        .await
+        .map_err(error)?;
+    if !row.try_get::<_, bool>(0).map_err(error)? {
+        return Err("release or recovery evidence expired before migration".into());
+    }
+    Ok(())
 }
 
 async fn record(

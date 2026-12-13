@@ -82,11 +82,13 @@ pub(crate) struct PackagePlan {
     pub versions: Vec<i32>,
     pub crossed_migrations: Vec<i32>,
     pub crossed_releases: Vec<String>,
+    pub adoption_versions: Vec<i32>,
+    pub adoption: bool,
     pub committed: bool,
 }
 impl PackagePlan {
     pub fn requires_recovery(&self) -> bool {
-        !self.crossed_migrations.is_empty() || !self.crossed_releases.is_empty()
+        !self.crossed_migrations.is_empty() || !self.crossed_releases.is_empty() || self.adoption
     }
     // LockedSchema::ledger supplies a complete compare_ledger-checked prefix.
     pub fn derive(
@@ -152,13 +154,25 @@ impl PackagePlan {
             // Pre-cutover IDs retain their original spelling. From V336
             // onward, each committed file belongs to its own signed release.
             if n >= 336 && n <= active.schema {
-                let prior = match history.entry(&e.manifest_digest) {
-                    std::collections::btree_map::Entry::Vacant(slot) => {
-                        slot.insert(load_release(&e.manifest_digest)?)
+                if active.legacy {
+                    if e.release_id != r.version
+                        || e.manifest_digest != p.digest
+                        || e.migration_id != name
+                    {
+                        return Err("cannot resume a different package".into());
                     }
-                    std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
-                };
-                check_prior_migration(prior, active, e, n, name)?;
+                    if !release_carries_migration(r, n, name, &e.migration_sha256) {
+                        return Err("migration does not belong to the recorded release".into());
+                    }
+                } else {
+                    let prior = match history.entry(&e.manifest_digest) {
+                        std::collections::btree_map::Entry::Vacant(slot) => {
+                            slot.insert(load_release(&e.manifest_digest)?)
+                        }
+                        std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+                    };
+                    check_prior_migration(prior, active, e, n, name)?;
+                }
             }
             if !active.legacy
                 && e.release_id == active.version
@@ -167,7 +181,33 @@ impl PackagePlan {
                 return Err("conflicting active migration provenance".into());
             }
         }
+        let adoption_versions = if active.legacy && active.schema >= 336 {
+            MIGRATIONS
+                .iter()
+                .filter(|m| m.0 >= 336 && m.0 <= active.schema && !seen.contains(&m.0))
+                .map(|m| m.0)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for &v in &adoption_versions {
+            let &(_, name, raw) = MIGRATIONS
+                .iter()
+                .find(|m| m.0 == v)
+                .ok_or("unknown adoption migration")?;
+            if !release_carries_migration(r, v, name, &digest(raw.as_bytes())) {
+                return Err(format!(
+                    "candidate release missing adoption migration {name}"
+                ));
+            }
+        }
         let resumed = ledger.current > active.schema;
+        let adoption_committed = active.legacy
+            && active.schema >= 336
+            && adoption_versions.is_empty()
+            && MIGRATIONS
+                .iter()
+                .any(|m| m.0 >= 336 && m.0 <= active.schema);
         let missing_suffix = resumed
             && MIGRATIONS
                 .iter()
@@ -181,9 +221,12 @@ impl PackagePlan {
             return Err("incomplete committed migration evidence".into());
         }
         let versions = MIGRATIONS[installed.len()..].iter().map(|m| m.0).collect();
-        let committed = resumed && ledger.current == ledger.expected;
+        let committed = (resumed || adoption_committed) && ledger.current == ledger.expected;
+        let adoption = active.legacy && !committed;
         let (mut crossed_migrations, mut crossed_releases) = crossings(active, r)?;
-        if resumed && (!crossed_migrations.is_empty() || !crossed_releases.is_empty()) {
+        if (resumed || adoption_committed)
+            && (!crossed_migrations.is_empty() || !crossed_releases.is_empty() || active.legacy)
+        {
             if !committed {
                 return Err("partial maintenance commit requires operator recovery".into());
             }
@@ -200,8 +243,23 @@ impl PackagePlan {
             versions,
             crossed_migrations,
             crossed_releases,
+            adoption_versions,
+            adoption,
             committed,
         })
+    }
+}
+fn release_carries_migration(r: &Release, n: i32, name: &str, sha256: &str) -> bool {
+    let expected_path = format!("sql/dbschema/{name}");
+    if n <= r.schema_floor {
+        n <= r.schema_version
+            && r.files
+                .iter()
+                .any(|f| f.path == expected_path && f.sha256 == sha256)
+    } else {
+        r.migrations
+            .iter()
+            .any(|m| m.version == n && m.file == name && m.sha256 == sha256)
     }
 }
 fn check_prior_migration(
@@ -211,19 +269,7 @@ fn check_prior_migration(
     n: i32,
     name: &str,
 ) -> Result<()> {
-    let expected_path = format!("sql/dbschema/{name}");
-    let provenance_matches = if n <= prior.schema_floor {
-        n <= prior.schema_version
-            && prior
-                .files
-                .iter()
-                .any(|f| f.path == expected_path && f.sha256 == e.migration_sha256)
-    } else {
-        prior
-            .migrations
-            .iter()
-            .any(|m| m.version == n && m.file == name && m.sha256 == e.migration_sha256)
-    };
+    let provenance_matches = release_carries_migration(prior, n, name, &e.migration_sha256);
     if prior.version != e.release_id
         || version(&prior.version)? > version(&active.version)?
         || e.migration_id != name
@@ -549,7 +595,8 @@ mod tests {
             .is_err()
         );
 
-        // Unsigned bootstrap at V336 remains explicitly allowed before package adoption.
+        // R3-S1 / R3-P2: Unsigned bootstrap at V336 requires adoption provenance + recovery,
+        // resumes cleanly once V336 evidence commits under candidate R1, and rejects conflicts.
         let legacy_336 = Active {
             version: "2027.1.0-bootstrap".into(),
             schema: 336,
@@ -557,16 +604,80 @@ mod tests {
             legacy: true,
             digest: "a".repeat(64),
         };
+        let adopt_plan =
+            PackagePlan::derive_with(&legacy_336, &pkg_same, make_ledger_336(), &[], |_| {
+                unreachable!("legacy bootstrap should not load historical manifest")
+            })
+            .unwrap();
+        assert!(adopt_plan.adoption);
+        assert_eq!(adopt_plan.adoption_versions, vec![336]);
+        assert!(adopt_plan.requires_recovery());
+        assert!(!adopt_plan.committed);
+
+        let adopt_ev = vec![MigrationEvidence {
+            schema_version: 336,
+            release_id: pkg_same.version().into(),
+            manifest_digest: pkg_same.digest.clone(),
+            migration_id: v336_name.into(),
+            migration_sha256: digest(v336_sql.as_bytes()),
+        }];
+        let resume_adopt =
+            PackagePlan::derive_with(&legacy_336, &pkg_same, make_ledger_336(), &adopt_ev, |_| {
+                unreachable!("resumed adoption checks evidence against candidate package")
+            })
+            .unwrap();
+        assert!(resume_adopt.committed);
+        assert!(!resume_adopt.adoption);
+        assert!(resume_adopt.adoption_versions.is_empty());
+        assert!(!resume_adopt.requires_recovery());
+
+        let wrong_adopt_ev = vec![MigrationEvidence {
+            schema_version: 336,
+            release_id: "2027.99.0".into(),
+            manifest_digest: pkg_same.digest.clone(),
+            migration_id: v336_name.into(),
+            migration_sha256: digest(v336_sql.as_bytes()),
+        }];
         assert!(PackagePlan::derive_with(
             &legacy_336,
             &pkg_same,
             make_ledger_336(),
-            &[],
-            |_| unreachable!("legacy bootstrap should not load historical manifest"),
+            &wrong_adopt_ev,
+            |_| Ok(prior.clone()),
         )
-        .is_ok());
+        .is_err());
 
-        // R2-S2 / R2-P3: reject ':' in legacy sourceReleaseId and admit schemaVersion 336.
+        // Subsequent signed same-schema upgrade R1 -> R2 succeeds with R1's V336 evidence.
+        let active_r1 = Active {
+            version: pkg_same.version().into(),
+            schema: 336,
+            registry: COMPILED_REGISTRY_DIGEST.into(),
+            legacy: false,
+            digest: pkg_same.digest.clone(),
+        };
+        let mut r2_rel = prior.clone();
+        r2_rel.version = "2027.3.0".into();
+        r2_rel.validate(false).unwrap();
+        let pkg_r2 = Package {
+            root: PathBuf::new(),
+            release: r2_rel,
+            digest: "1".repeat(64),
+            advisory: None,
+        };
+        let r2_plan =
+            PackagePlan::derive_with(&active_r1, &pkg_r2, make_ledger_336(), &adopt_ev, |_| {
+                Ok(pkg_same.release.clone())
+            })
+            .unwrap();
+        assert!(!r2_plan.adoption);
+        assert!(!r2_plan.requires_recovery());
+        assert!(r2_plan.versions.is_empty());
+
+        // R2-S2 / R3-S2: signer_id allows ':', while release_identifier (legacySources) rejects ':'.
+        assert!(signer_id("release:key-1"));
+        assert!(!signer_id("release/key-1"));
+        assert!(!signer_id("release key"));
+        assert!(!release_identifier("2027.1.0-legacy_1:rc"));
         let mut legacy_rel = prior.clone();
         legacy_rel.version = "2027.2.0".into();
         legacy_rel.legacy_sources = vec![Legacy {

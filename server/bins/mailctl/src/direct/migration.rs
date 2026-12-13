@@ -35,7 +35,7 @@ async fn registration(
     source: &Active,
     ctx: &RecoveryContext,
 ) -> Result<Value, String> {
-    if !source.legacy {
+    if !source.legacy || source.schema >= 336 {
         // Slice A, owner-only backup_upgrade_input() at V336 and later.
         return crate::offline::strict(db.backup_upgrade_input().await?.as_bytes());
     }
@@ -85,7 +85,11 @@ async fn registration(
     Ok(row)
 }
 
-fn revalidate_fields(latest: &Value, env: &Envelope, fresh: Result<(), String>) -> Result<(), String> {
+fn revalidate_fields(
+    latest: &Value,
+    env: &Envelope,
+    fresh: Result<(), String>,
+) -> Result<(), String> {
     recovery::registered(latest, env).and_then(|()| fresh)
 }
 
@@ -97,7 +101,11 @@ async fn recheck(
 ) -> Result<Result<(), String>, String> {
     let latest = registration(db, source, ctx).await?;
     let now = clock(db).await?;
-    Ok(revalidate_fields(&latest, set.envelope(), set.check_fresh(now)))
+    Ok(revalidate_fields(
+        &latest,
+        set.envelope(),
+        set.check_fresh(now),
+    ))
 }
 
 fn admit_verified<T>(
@@ -252,21 +260,25 @@ pub(super) async fn execute(f: &Flags, apply: bool) -> Result<i32, String> {
         }
         Ok(())
     };
-    let batch = if required {
-        plan.versions.len().max(1)
+    if required {
+        db.apply_package_batch(
+            &plan.adoption_versions,
+            &plan.versions,
+            Some(&release),
+            before_step,
+        )
+        .await
+        .map_err(|e| {
+            if e.contains("expired") {
+                format!("{e}\n{REMEDY}")
+            } else {
+                e
+            }
+        })?;
     } else {
-        1
-    };
-    for steps in plan.versions.chunks(batch) {
-        db.apply_batch(steps, Some(&release), before_step)
-            .await
-            .map_err(|e| {
-                if required && e.contains("expired") {
-                    format!("{e}\n{REMEDY}")
-                } else {
-                    e
-                }
-            })?;
+        for steps in plan.versions.chunks(1) {
+            db.apply_batch(steps, Some(&release), before_step).await?;
+        }
     }
     db.provision_and_verify().await?;
     if db.recovery_context().await? != context {

@@ -995,4 +995,60 @@ SH
   }
 )
 
+# R3-P1: verify fresh default rendering sets SETJOIN_CONTROL_SOCKET and setup-control
+# in config.env and setjoind.env while federation.env filters setup-control out.
+(
+  workers_block="$(sed -n '/^RUST_WORKERS_ON="\${RUST_WORKERS_ON:-/,/^# Preserve configured loopback/p' "$INSTALL" | sed '$d')"
+  printf '%s\n' "$workers_block" >"$tmp/r3-workers.sh"
+  grep -Fq 'setup-control' "$tmp/r3-workers.sh" || {
+    echo "install provision render: RUST_WORKERS_ON block missing setup-control" >&2
+    exit 1
+  }
+  config_body="$(sed -n '/^cat > "\$CONFIG_ENV" <<ENV$/,/^ENV$/p' "$INSTALL")"
+  printf '%s\n' "$config_body" | grep -Fq 'SETJOIN_CONTROL_SOCKET=/run/setjoin/control.sock' || {
+    echo "install provision render: config.env heredoc missing SETJOIN_CONTROL_SOCKET=/run/setjoin/control.sock" >&2
+    exit 1
+  }
+
+  source "$ROOT/deploy/scripts/lib-livekit.sh"
+  source <(sed -n '/^get_env_from() {/,/^get_env() /p' "$INSTALL")
+  r3_dir="$tmp/r3-p1"
+  mkdir -p "$r3_dir"
+
+  # Fresh default rendering (no prior config.env, no RUST_WORKERS_ON override).
+  CONFIG_ENV="$r3_dir/config.env"
+  RUST_WORKERS_ON=""
+  source "$tmp/r3-workers.sh"
+  cat >"$CONFIG_ENV" <<ENV
+SETJOIN_CONTROL_SOCKET=/run/setjoin/control.sock
+RUST_WORKERS_ON=$RUST_WORKERS_ON
+ENV
+  grep -Fxq 'SETJOIN_CONTROL_SOCKET=/run/setjoin/control.sock' "$CONFIG_ENV"
+  grep -Fxq 'RUST_WORKERS_ON=federation-residue-reap,setup-control' "$CONFIG_ENV"
+
+  SETJOIND_ENV="$r3_dir/setjoind.env"
+  FEDERATION_ENV="$r3_dir/federation.env"
+  GATEWAY_LISTEN="127.0.0.1:8090"
+  GATEWAY_TRUSTED_PROXIES="127.0.0.1"
+  render_setjoind_env "$SETJOIND_ENV"
+  render_federation_env "$FEDERATION_ENV" "$CONFIG_ENV" "$r3_dir/missing-cred.env"
+
+  grep -Fxq 'SETJOIN_CONTROL_SOCKET=/run/setjoin/control.sock' "$SETJOIND_ENV"
+  grep -Fxq 'RUST_WORKERS_ON="federation-residue-reap,setup-control"' "$SETJOIND_ENV"
+  grep -Fxq 'RUST_WORKERS_ON=federation-residue-reap' "$FEDERATION_ENV"
+  if grep -Fq 'setup-control' "$FEDERATION_ENV" || grep -Fq 'SETJOIN_CONTROL_SOCKET' "$FEDERATION_ENV"; then
+    echo "install provision render: federation.env leaked setup-control or SETJOIN_CONTROL_SOCKET" >&2
+    exit 1
+  fi
+
+  # Re-run preserving operator-configured workers without duplicating setup-control.
+  printf 'RUST_WORKERS_ON=custom-worker,setup-control\n' >"$CONFIG_ENV"
+  RUST_WORKERS_ON=""
+  source "$tmp/r3-workers.sh"
+  [ "$RUST_WORKERS_ON" = "custom-worker,setup-control,federation-residue-reap" ] || {
+    echo "install provision render: unexpected preserved RUST_WORKERS_ON='$RUST_WORKERS_ON'" >&2
+    exit 1
+  }
+)
+
 echo "install provision render: PASS"

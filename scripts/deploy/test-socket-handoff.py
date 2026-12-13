@@ -7,7 +7,9 @@ to two real processes, with a private DB clone and no package or host changes.
 """
 
 import argparse
+import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -36,6 +38,43 @@ def stop_child(child):
             raise
 
 
+def discover_worker_dsn(
+    explicit="",
+    env=None,
+    cred_dir=Path("/etc/setjoin/db-credentials.d"),
+    config_env=Path("/etc/setjoin/config.env"),
+):
+    if explicit:
+        return explicit
+    source_env = os.environ if env is None else env
+    if dsn := source_env.get("DB_WORKER_DSN"):
+        return dsn
+
+    def read_worker_line(path):
+        if path.is_symlink() or not path.is_file():
+            return ""
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("DB_WORKER_DSN="):
+                val = line.split("=", 1)[1].strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                    val = val[1:-1]
+                return val
+        return ""
+
+    if cred_dir.is_dir() and not cred_dir.is_symlink():
+        primary = cred_dir / "db-credentials.env"
+        candidates = [primary] + sorted(
+            p for p in cred_dir.glob("*.env") if p.name != "db-credentials.env"
+        )
+        for candidate in candidates:
+            if dsn := read_worker_line(candidate):
+                return dsn
+
+    if dsn := read_worker_line(config_env):
+        return dsn
+    return ""
+
+
 class Package:
     owner = 1
 
@@ -51,7 +90,7 @@ class Package:
             )
         self.stack = stack
         self.command = args.command[1:]
-        self.worker_dsn = args.sync_worker_dsn or os.environ.get("DB_WORKER_DSN") or ""
+        self.worker_dsn = args.sync_worker_dsn or ""
         self.ports = {}
         for entry in args.ports.split(","):
             name, port = entry.split("=")
@@ -68,17 +107,10 @@ class Package:
         assert all(self.ids.values())
 
     def sync_continuity(self):
-        dsn = self.worker_dsn
-        if not dsn:
-            cfg = Path("/etc/setjoin/config.env")
-            if cfg.is_file():
-                for line in cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
-                    if line.startswith("DB_WORKER_DSN="):
-                        dsn = line.split("=", 1)[1].strip().strip('"').strip("'")
-                        break
+        dsn = discover_worker_dsn(self.worker_dsn)
         if not dsn:
             raise ValueError(
-                "--disposable-guest live sync verification requires --sync-worker-dsn, DB_WORKER_DSN, or --skip-sync"
+                "--disposable-guest live sync verification requires --sync-worker-dsn, DB_WORKER_DSN, /etc/setjoin/db-credentials.d, or --skip-sync"
             )
         return seed_sync_continuity(dsn, self.stack)
 
@@ -123,9 +155,89 @@ os.execv(sys.argv[1], [sys.argv[1], "--subsystems=all"])
 
 def seed_sync_continuity(worker_dsn, stack):
     tag = os.urandom(4).hex()
-    member_email = f"handoff-member-{tag}@handoff-sync.test"
+    assert re.fullmatch(r"[0-9a-f]{8}", tag)
+    member_domain = f"handoff-sync-{tag}.test"
+    member_email = f"handoff-member-{tag}@{member_domain}"
     guest_email = f"handoff-guest-{tag}@external.test"
     password = "Handoff-Sync-Passw0rd!1"
+
+    snap_sql = """
+SELECT json_build_object(
+  'guest_domain', EXISTS (SELECT 1 FROM domains WHERE name = 'guest.invalid'),
+  'chat', (SELECT enabled FROM feature_toggles WHERE key = 'feature.chat'),
+  'guest_accounts', (SELECT enabled FROM feature_toggles WHERE key = 'feature.guest_accounts'),
+  'mfa_present', EXISTS (SELECT 1 FROM system_config WHERE key = 'mfa_enforcement_mode'),
+  'mfa_value', (SELECT value::text FROM system_config WHERE key = 'mfa_enforcement_mode')
+)::text;
+"""
+    snap = json.loads(
+        subprocess.check_output(
+            ["psql", worker_dsn, "-X", "-v", "ON_ERROR_STOP=1", "-At", "-c", snap_sql],
+            text=True,
+        ).strip()
+    )
+
+    def cleanup_fixture():
+        chat_sql = "NULL" if snap["chat"] is None else ("true" if snap["chat"] else "false")
+        guest_acc_sql = (
+            "NULL"
+            if snap["guest_accounts"] is None
+            else ("true" if snap["guest_accounts"] else "false")
+        )
+        restore_mfa = (
+            "INSERT INTO system_config(key, value) VALUES ('mfa_enforcement_mode', "
+            + "'" + snap["mfa_value"].replace("'", "''") + "'::jsonb) "
+            + "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;"
+            if snap["mfa_present"]
+            else "DELETE FROM system_config WHERE key = 'mfa_enforcement_mode';"
+        )
+        drop_guest_domain = (
+            "" if snap["guest_domain"] else "DELETE FROM domains WHERE name = 'guest.invalid';"
+        )
+        cleanup_sql = f"""
+DO $$
+DECLARE
+  v_uids bigint[];
+  v_cids bigint[];
+BEGIN
+  SELECT coalesce(array_agg(id), ARRAY[]::bigint[]) INTO v_uids
+  FROM users WHERE email IN ('{member_email}', '{guest_email}');
+  SELECT coalesce(array_agg(id), ARRAY[]::bigint[]) INTO v_cids
+  FROM chat_channels WHERE created_by = ANY(v_uids);
+
+  IF cardinality(v_cids) > 0 THEN
+    DELETE FROM chat_messages WHERE channel_id = ANY(v_cids);
+    DELETE FROM chat_channel_members WHERE channel_id = ANY(v_cids);
+    DELETE FROM chat_channels WHERE id = ANY(v_cids);
+  END IF;
+  IF cardinality(v_uids) > 0 THEN
+    DELETE FROM chat_messages WHERE author_id = ANY(v_uids);
+    DELETE FROM chat_channel_members WHERE user_id = ANY(v_uids);
+    DELETE FROM user_app_entitlements WHERE user_id = ANY(v_uids);
+    DELETE FROM sessions WHERE user_id = ANY(v_uids);
+    DELETE FROM guest_accounts WHERE user_id = ANY(v_uids) OR invited_by = ANY(v_uids) OR invited_email = '{guest_email}';
+    DELETE FROM mailboxes WHERE user_id = ANY(v_uids) OR email = '{member_email}';
+    DELETE FROM users WHERE id = ANY(v_uids);
+  END IF;
+  DELETE FROM domains WHERE name = '{member_domain}';
+  {drop_guest_domain}
+  IF {chat_sql} IS NOT NULL THEN
+    UPDATE feature_toggles SET enabled = {chat_sql} WHERE key = 'feature.chat';
+  END IF;
+  IF {guest_acc_sql} IS NOT NULL THEN
+    UPDATE feature_toggles SET enabled = {guest_acc_sql} WHERE key = 'feature.guest_accounts';
+  END IF;
+  {restore_mfa}
+END $$;
+"""
+        subprocess.run(
+            ["psql", worker_dsn, "-X", "-v", "ON_ERROR_STOP=1", "-c", cleanup_sql],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+
+    stack.callback(cleanup_fixture)
+
     sql = f"""
 DO $$
 DECLARE
@@ -136,9 +248,8 @@ DECLARE
   v_hash text := crypt('{password}', gen_salt('bf', 6));
 BEGIN
   INSERT INTO domains(name, is_local, is_primary)
-  VALUES ('handoff-sync.test', true, false)
-  ON CONFLICT (name) DO NOTHING;
-  SELECT id INTO STRICT v_domain_id FROM domains WHERE name = 'handoff-sync.test';
+  VALUES ('{member_domain}', true, false);
+  SELECT id INTO STRICT v_domain_id FROM domains WHERE name = '{member_domain}';
 
   INSERT INTO domains(name, is_local, is_primary)
   VALUES ('guest.invalid', false, false)
@@ -177,21 +288,6 @@ SELECT id FROM users WHERE email = '{guest_email}';
         .strip()
         .splitlines()[-1]
     )
-
-    def cleanup_fixture():
-        cleanup_sql = f"""
-DELETE FROM guest_accounts WHERE invited_email = '{guest_email}';
-DELETE FROM mailboxes WHERE email = '{member_email}';
-DELETE FROM users WHERE email IN ('{member_email}', '{guest_email}');
-"""
-        subprocess.run(
-            ["psql", worker_dsn, "-X", "-v", "ON_ERROR_STOP=1", "-c", cleanup_sql],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-
-    stack.callback(cleanup_fixture)
     return SyncContinuity(member_email, password, guest_email, password, guest_id)
 
 

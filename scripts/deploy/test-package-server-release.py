@@ -296,6 +296,15 @@ class ServerRelease(unittest.TestCase):
             trust.public_keys(raw.replace(b"release", b"offline_update"), test_only=True)
         with self.assertRaises(ValueError):
             trust.public_keys(raw.replace(b'"second"', b'"first"'), test_only=True)
+        colon_roots = json.loads(raw)
+        colon_roots["keys"][0]["id"] = "release:key-1"
+        colon_keys = trust.public_keys(json.dumps(colon_roots).encode(), test_only=True)
+        self.assertIn("release:key-1", colon_keys)
+        for bad_id in ("release/key-1", "release key-1"):
+            bad_roots = json.loads(raw)
+            bad_roots["keys"][0]["id"] = bad_id
+            with self.assertRaises(ValueError):
+                trust.public_keys(json.dumps(bad_roots).encode(), test_only=True)
         with self.assertRaises(ValueError):
             trust.parse(b'{"keys":[{"id":"one","id":"two"}]}')
         with patch.dict(os.environ, SETJOIN_RELEASE_TRUST_ROOTS="inline"):
@@ -429,6 +438,10 @@ class ServerRelease(unittest.TestCase):
                 write(self.root / "release.json", release | {"legacySources": bad_sources})
                 with self.assertRaises(ValueError):
                     formats.verify(self.root)
+        with self.assertRaises(ValueError):
+            inventory.validate_legacy_sources(
+                release | {"legacySources": [{**valid_entries[0], "sourceReleaseId": "2027.7.0-legacy_1:rc"}]}
+            )
 
     def test_pair_delivery_and_replay(self):
         state = self.tmp / "state"

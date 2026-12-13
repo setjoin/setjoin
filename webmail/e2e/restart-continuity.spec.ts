@@ -303,9 +303,13 @@ test.describe('Live server SyncCoordinator continuity @user', () => {
 			expect(connections).toBe(2);
 			expect(await page.evaluate(() => performance.timeOrigin)).toBe(documentId);
 		} finally {
-			await page.request.patch(`/api/chat/channels/${channelId}`, {
+			const archiveResp = await page.request.patch(`/api/chat/channels/${channelId}`, {
 				data: { archived: true },
-			}).catch(() => null);
+			});
+			expect(
+				archiveResp.ok(),
+				`Failed to archive restart continuity test channel ${channelId}: ${archiveResp.status()}`,
+			).toBe(true);
 		}
 	});
 });

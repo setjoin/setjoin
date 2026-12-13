@@ -288,7 +288,7 @@ def source_info(active, data):
         require(active.name == old["version"] + "-" + old["manifestSha256"]
                 and re.fullmatch(VERSION, old["version"]), "active release identity mismatch")
         for record in old["files"]:
-            require(files.pop(record["path"]) == (int(record["mode"], 8), record["size"], record["sha256"]),
+            require(files.pop(record["path"], None) == (int(record["mode"], 8), record["size"], record["sha256"]),
                     "changed active release")
         require(files.keys() <= {"release.json", "release.json.sig", "advisory.json", "advisory.json.sig"},
                 "unexpected active release files")
@@ -657,7 +657,8 @@ def _activate_locked(data, pending, active, dest, legacy):
             pending["phase"] = "activating"
             atomic(PENDING, pending)
             if legacy:
-                pin_legacy(names)
+                if pending["fromSchema"] < 336:
+                    pin_legacy(names)
                 retire_legacy()
             point("previous", active)
             point("current", dest)

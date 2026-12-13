@@ -299,7 +299,7 @@ upgrade_sh = sys.argv[3]
 arch = {"x86_64": "amd64", "aarch64": "arm64", "loongarch64": "loong64"}[os.uname().machine]
 
 
-def make_release(target_dir: Path, version: str, schema: int) -> tuple[str, str]:
+def make_release(target_dir: Path, version: str, schema: int, legacy_sources=None) -> tuple[str, str]:
     target_dir.mkdir(parents=True, exist_ok=True)
     records = []
     webmail_build_id = f"web-{version}"
@@ -352,7 +352,7 @@ def make_release(target_dir: Path, version: str, schema: int) -> tuple[str, str]
         "majorBoundaries": [],
         "webmailBuildId": webmail_build_id,
         "files": records,
-        "legacySources": [],
+        "legacySources": list(legacy_sources or []),
     }
     raw_rel = (json.dumps(release) + "\n").encode()
     raw_adv = (json.dumps(advisory) + "\n").encode()
@@ -363,9 +363,9 @@ def make_release(target_dir: Path, version: str, schema: int) -> tuple[str, str]
     return hashlib.sha256(raw_rel).hexdigest(), f"sha256-{version}"
 
 
-def register_candidate(version: str, schema: int) -> tuple[str, str]:
+def register_candidate(version: str, schema: int, legacy_sources=None) -> tuple[str, str]:
     cand = tmp / "candidates" / version
-    sha, cand_digest = make_release(cand, version, schema)
+    sha, cand_digest = make_release(cand, version, schema, legacy_sources=legacy_sources)
     digest_hex = hashlib.sha256(f"oci-candidate-{version}".encode()).hexdigest()
     (tmp / "candidates" / digest_hex).symlink_to(cand)
     return sha, digest_hex
@@ -608,5 +608,127 @@ orphan_status = run_upgrade(cand_12, "status", expect_ok=False)
 assert "orphaned maintenance interlock" in orphan_status.stderr
 (tmp / "opt/setjoin/.package-maintenance").unlink()
 
-print("OCI Compose upgrade tests passed (additive, recovery-gated/maintenance, interrupted resume)")
+# 5. Unsigned V336 bootstrap-* adoption, interrupted resume after adoption commit,
+#    and subsequent signed same-schema upgrade (R1 -> R2).
+boot_dir = tmp / "opt/setjoin/releases/bootstrap-deadbeef"
+boot_dir.mkdir(parents=True)
+boot_webmail_id = "web-bootstrap"
+boot_files = (
+    ("setjoind", 0o755, b"setjoind-boot\n"),
+    ("mailctl", 0o755, b"mailctl-boot\n"),
+    ("webmail/index.html", 0o644, b"webmail-boot\n"),
+    ("webmail/_app/version.json", 0o644, json.dumps({"version": boot_webmail_id}).encode()),
+    ("webmail/static-representations.v1.json", 0o644, json.dumps({
+        "schemaVersion": 1,
+        "buildId": boot_webmail_id,
+        "parameters": {"gzip": {"level": 9, "mtime": 0}, "brotli": {"quality": 5}},
+        "assets": [],
+    }).encode()),
+    ("bootstrap.json", 0o644, b'{"format":"setjoin.bootstrap.v1","schemaVersion":336}\n'),
+)
+tree_h = hashlib.sha256()
+for rel, mode, body in sorted(boot_files, key=lambda r: r[0]):
+    p = boot_dir / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(body)
+    p.chmod(mode)
+    sha_b = hashlib.sha256(body).hexdigest()
+    tree_h.update(f"{rel}\0{mode:04o}\0{len(body)}\0{sha_b}\n".encode())
+boot_tree = tree_h.hexdigest()
+
+(tmp / "opt/setjoin/current").unlink()
+(tmp / "opt/setjoin/current").symlink_to("releases/bootstrap-deadbeef")
+if (tmp / "opt/setjoin/previous").is_symlink():
+    (tmp / "opt/setjoin/previous").unlink()
+
+sha_13, cand_13 = register_candidate(
+    "2027.12.1",
+    336,
+    legacy_sources=[{"sourceReleaseId": "2027.12.0-bootstrap", "schemaVersion": 336, "treeSha256": boot_tree}],
+)
+sha_14, cand_14 = register_candidate("2027.12.2", 336)
+
+s = json.loads(state_file.read_text())
+s.update(
+    pid=105,
+    next_pid=105,
+    running_release="bootstrap-deadbeef",
+    db_schema=336,
+    sockets={"setjoind.socket": True, "setjoin-imap.socket": True},
+    handoff_mode="expired-proof",
+    recovery_id="a19779ed-541a-40db-8733-e3cbfe3e90ae",
+    recovery_expires="2020-01-01T00:00:00Z",
+)
+state_file.write_text(json.dumps(s))
+res_boot_fail = run_upgrade(cand_13, expect_ok=False)
+assert "backup create --pre-upgrade" in res_boot_fail.stderr, res_boot_fail.stderr
+assert os.readlink(tmp / "opt/setjoin/current") == "releases/bootstrap-deadbeef"
+assert not (tmp / "opt/setjoin/.package-maintenance").exists()
+pending_boot = json.loads((tmp / "opt/setjoin/.package-pending").read_text())
+assert pending_boot["fromReleaseId"] == "2027.12.0-bootstrap"
+assert pending_boot["fromSchema"] == 336
+assert pending_boot["phase"] == "staged"
+
+s = json.loads(state_file.read_text())
+s.update(handoff_mode="maintenance", recovery_expires=fresh_exp)
+state_file.write_text(json.dumps(s))
+log_file.write_text("")
+run_upgrade(cand_13)
+assert os.readlink(tmp / "opt/setjoin/current") == f"releases/2027.12.1-{sha_13}"
+assert os.readlink(tmp / "opt/setjoin/previous") == "releases/bootstrap-deadbeef"
+assert not (tmp / "opt/setjoin/.package-pending").exists()
+assert not (tmp / "opt/setjoin/.package-maintenance").exists()
+assert json.loads(state_file.read_text())["pid"] == 106
+
+# Interrupted resume after V336 adoption commit at 'activating' (fenced, current == R1).
+pending_13_act = {
+    "format": "setjoin.package-pending.v1",
+    "phase": "activating",
+    "fromReleaseId": "2027.12.0-bootstrap",
+    "fromSchema": 336,
+    "toReleaseId": "2027.12.1",
+    "manifestSha256": sha_13,
+    "recoverySetId": "a19779ed-541a-40db-8733-e3cbfe3e90ae",
+}
+(tmp / "opt/setjoin/.package-pending").write_text(json.dumps(pending_13_act) + "\n")
+(tmp / "opt/setjoin/.package-pending").chmod(0o600)
+fence_13 = {"manifestSha256": sha_13, "listeners": ["setjoind.socket", "setjoin-imap.socket"]}
+(tmp / "opt/setjoin/.package-maintenance").write_text(json.dumps(fence_13) + "\n")
+(tmp / "opt/setjoin/.package-maintenance").chmod(0o600)
+for unit in ("setjoind.service", "setjoind.socket", "setjoin-imap.socket"):
+    d = tmp / "etc/setjoin/oci/units" / f"{unit}.d"
+    d.mkdir(parents=True, exist_ok=True)
+    c = d / "90-setjoin-maintenance.conf"
+    c.write_text("[Unit]\nConditionPathExists=!/opt/setjoin/.package-maintenance\n")
+    c.chmod(0o644)
+s = json.loads(state_file.read_text())
+s.update(
+    pid=0,
+    running_release="",
+    db_schema=336,
+    sockets={"setjoind.socket": False, "setjoin-imap.socket": False},
+    handoff_mode="additive",
+    recovery_id=None,
+    recovery_expires=None,
+)
+state_file.write_text(json.dumps(s))
+run_upgrade(cand_13)
+assert not (tmp / "opt/setjoin/.package-pending").exists()
+assert not (tmp / "opt/setjoin/.package-maintenance").exists()
+s_after_13 = json.loads(state_file.read_text())
+assert s_after_13["pid"] == 107
+
+# Subsequent signed same-schema upgrade R1 -> R2 (2027.12.1 -> 2027.12.2, schema 336 -> 336).
+inv_before_14 = dict(s_after_13["invocations"])
+log_file.write_text("")
+run_upgrade(cand_14)
+assert os.readlink(tmp / "opt/setjoin/current") == f"releases/2027.12.2-{sha_14}"
+assert os.readlink(tmp / "opt/setjoin/previous") == f"releases/2027.12.1-{sha_13}"
+assert not (tmp / "opt/setjoin/.package-pending").exists()
+s_after_14 = json.loads(state_file.read_text())
+assert s_after_14["pid"] == 108
+assert s_after_14["invocations"] == inv_before_14
+assert any("exec -T runtime systemctl restart setjoind.service" in l for l in log_file.read_text().splitlines())
+
+print("OCI Compose upgrade tests passed (additive, recovery-gated/maintenance, interrupted resume, V336 bootstrap)")
 PY

@@ -53,8 +53,9 @@ authority but remain separate operations:
 ```bash
 mailctl office status
 mailctl office configure --generation 0 --discovery-url https://office.example.test/hosting/discovery --wopi-base-url https://mail.example.test --editor-url https://office.example.test --reason "lab setup"
-mailctl office qualify --generation 1 --synthetic-receipt 1 --reason "lab qualification"
-mailctl office activate --generation 2 --qualification 00000000-0000-0000-0000-000000000000 --scope '{}' --reason "approved lab route" --yes
+# Reference an existing synthetic receipt on an isolated verification fixture:
+QUALIFICATION_ID="$(mailctl office qualify --json -- --generation 1 --synthetic-receipt "$SYNTHETIC_RECEIPT_ID" --reason "lab qualification" | jq -r '.qualificationId')"
+mailctl office activate --yes -- --generation 1 --qualification "$QUALIFICATION_ID" --scope '{}' --reason "approved lab route"
 ```
 
 Use a separately provisioned provider. Managed delivery is unavailable.

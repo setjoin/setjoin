@@ -12,9 +12,6 @@ RESULTS="$WEBMAIL/test-results/office-managed-install"
 STACK_PID=""
 
 cleanup() {
-  docker container rm --force setjoin-collabora-code >/dev/null 2>&1 || true
-  docker network rm setjoin-office >/dev/null 2>&1 || true
-  docker volume rm setjoin-collabora-config >/dev/null 2>&1 || true
   if [ -n "$STACK_PID" ]; then
     kill -TERM "$STACK_PID" 2>/dev/null || true
     wait "$STACK_PID" 2>/dev/null || true
@@ -22,7 +19,6 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-command -v docker >/dev/null 2>&1 || { echo "office-managed-install-e2e: Docker is required" >&2; exit 1; }
 mkdir -p "$RESULTS"
 cleanup
 E2E_MANAGED_OFFICE=1 E2E_SKIP_WEBMAIL_BUILD="${E2E_SKIP_WEBMAIL_BUILD:-0}" \
