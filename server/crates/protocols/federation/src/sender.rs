@@ -21,6 +21,7 @@ use crate::{
 };
 use setjoin_pg::Type;
 use std::{
+    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -80,6 +81,9 @@ struct Cursors {
     sent: i64,
     /// Highest seq the peer durably acked (mirror of federation_peers.last_acked_seq).
     acked: i64,
+    /// Bind acknowledgements to the exact sent content. Keep the active
+    /// window plus one prior window for late, out-of-order acknowledgements.
+    pending: BTreeMap<i64, String>,
 }
 
 pub struct Sender {
@@ -118,7 +122,11 @@ impl Sender {
             receiver,
             log,
             window: DEFAULT_WINDOW,
-            cursors: Mutex::new(Cursors { sent: 0, acked: 0 }),
+            cursors: Mutex::new(Cursors {
+                sent: 0,
+                acked: 0,
+                pending: BTreeMap::new(),
+            }),
             wake: Notify::new(),
             ephemeral_in: TokenBucket::new(EPHEMERAL_BUCKET, EPHEMERAL_REFILL),
             replay_in: TokenBucket::new(REPLAY_BUCKET, REPLAY_REFILL),
@@ -209,6 +217,7 @@ impl Sender {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         c.sent = acked;
         c.acked = acked;
+        c.pending.clear();
         Ok(())
     }
 
@@ -236,8 +245,8 @@ impl Sender {
             let rows = pg(self
                 .db
                 .query(
-                    "SELECT peer_seq, stanza_id, content_type, payload
-			   FROM federation_outbox
+                    "SELECT peer_seq, stanza_id, content_type, payload, public.federation_outbox_operation(o)::text
+			   FROM federation_outbox o
 			  WHERE peer_domain=$1 AND peer_seq > $2
 			  ORDER BY peer_seq
 			  LIMIT $3",
@@ -258,8 +267,17 @@ impl Sender {
                 let ct: String = row.try_get(2).map_err(|e| FedError::other(e.to_string()))?;
                 let payload: Option<JsonbText> =
                     row.try_get(3).map_err(|e| FedError::other(e.to_string()))?;
+                let operation: String =
+                    row.try_get(4).map_err(|e| FedError::other(e.to_string()))?;
                 if !self
-                    .send_outbox_row(seq, &stanza, &ct, payload.map(|p| p.0), &mut expected_sent)
+                    .send_outbox_row(
+                        seq,
+                        &stanza,
+                        &ct,
+                        payload.map(|p| p.0),
+                        operation,
+                        &mut expected_sent,
+                    )
                     .await?
                 {
                     break;
@@ -278,6 +296,7 @@ impl Sender {
         stanza: &str,
         ct: &str,
         payload: Option<Vec<u8>>,
+        operation: String,
         expected_sent: &mut i64,
     ) -> Result<bool, FedError> {
         let env = MsgEnvelope {
@@ -294,6 +313,12 @@ impl Sender {
             if c.sent < *expected_sent {
                 return Ok(false);
             }
+            if c.pending.get(&seq).is_some_and(|saved| *saved != operation) {
+                return Err(FedError::other(
+                    "federation: changed outbox frame on replay",
+                ));
+            }
+            c.pending.insert(seq, operation);
             let prev = c.sent;
             if seq > c.sent {
                 c.sent = seq;
@@ -366,32 +391,41 @@ impl Sender {
     /// next reconnect, so it is a protocol violation that halts the peer; the
     /// guard runs before the database is touched.
     async fn apply_ack(&self, peer_seq: i64) -> Result<(), FedError> {
-        let sent = self
-            .cursors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .sent;
-        if peer_seq < 0 || peer_seq > sent {
-            return Err(FedError::other(format!(
-                "federation: forged ack {peer_seq} from {}: beyond highest sent seq {sent} — stream halted",
-                self.peer
-            )));
-        }
+        let operation = {
+            let c = self
+                .cursors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let sent = c.sent;
+            if peer_seq < 0 || peer_seq > sent {
+                return Err(FedError::other(format!(
+                    "federation: forged ack {peer_seq} from {}: beyond highest sent seq {sent} — stream halted",
+                    self.peer
+                )));
+            }
+            match c.pending.get(&peer_seq) {
+                Some(operation) => operation.clone(),
+                None if peer_seq <= c.acked => return Ok(()),
+                None => return Err(FedError::other("federation: ack for an unsent frame")),
+            }
+        };
         self.db
-            .query(
-                "SELECT federation_ack($1,$2)",
-                &[(&self.peer, Type::TEXT), (&peer_seq, Type::INT8)],
-            )
+            .acknowledge(&self.peer, peer_seq, &operation)
             .await
             .map_err(|e| {
-                FedError::other(format!("federation: ack {peer_seq} for {}: {e}", self.peer))
+                FedError::other(format!(
+                    "federation: ack {peer_seq} for {} operation={operation}: {e}",
+                    self.peer
+                ))
             })?;
         let mut c = self
             .cursors
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        c.pending.remove(&peer_seq);
         if peer_seq > c.acked {
             c.acked = peer_seq;
+            c.pending.retain(|seq, _| *seq > peer_seq - self.window);
         }
         Ok(())
     }
@@ -605,6 +639,15 @@ mod tests {
 
     struct NoopDb;
     impl FedDb for NoopDb {
+        fn acknowledge<'a>(
+            &'a self,
+            _peer: &'a str,
+            _seq: i64,
+            _operation: &'a str,
+        ) -> BoxFut<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+
         fn query<'a>(
             &'a self,
             _sql: &'a str,
@@ -693,6 +736,7 @@ mod tests {
                 "s1",
                 "application/x-setjoin-chat",
                 Some(b"{}".to_vec()),
+                "opaque".into(),
                 &mut expected_sent,
             )
             .await

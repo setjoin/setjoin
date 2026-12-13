@@ -1,5 +1,7 @@
 BEGIN;
-SELECT plan(22);
+SELECT plan(27);
+SELECT count(*) AS webhook_baseline FROM rust_operation_receipts
+ WHERE family='webhook' AND command='dispatch' \gset
 
 SELECT mk_account('delivery-admission') AS mailbox_id \gset
 SELECT user_id FROM mailboxes WHERE id=:mailbox_id \gset
@@ -37,6 +39,10 @@ BEGIN
 END $$;
 SELECT is((SELECT count(*)::integer FROM _delivery_admission_seen),10000,
   '10k backlog is admitted completely without a hot-prefix starvation loop');
+SELECT is((SELECT count(*) FROM rust_operation_receipts
+            WHERE family='webhook' AND command='dispatch'),
+          :webhook_baseline::bigint+10000,
+          'every successful delivery records exactly one webhook dispatch receipt');
 SELECT is((SELECT min(attempt) FROM _delivery_admission_seen),1,
   'first admission increments every row exactly once');
 SELECT is((SELECT max(attempt) FROM _delivery_admission_seen),1,
@@ -59,6 +65,10 @@ SELECT gen_random_uuid() AS lease_worker_one \gset
 SELECT gen_random_uuid() AS lease_worker_two \gset
 SELECT webhook_delivery_claim(:'lease_worker_one',1,'inactive-head') AS first_claim \gset
 SELECT is(jsonb_array_length(:'first_claim'::jsonb),1,'first worker atomically owns the eligible row');
+SELECT is((:'first_claim'::jsonb->0->>'operation')::uuid,
+          (SELECT public.webhook_delivery_operation(d) FROM webhook_deliveries d
+            WHERE subscription_id=:subscription_id AND event_id='inactive-head'),
+          'claim identifies the exact body and subscription for later settlement');
 SELECT ok((SELECT lease_expires_at-statement_timestamp()>interval '40 seconds'
              FROM webhook_deliveries WHERE event_id='inactive-head'),
   '45 second database lease exceeds the 30 second HTTP plus 5 second settlement bounds');
@@ -66,9 +76,13 @@ SELECT is(jsonb_array_length(webhook_delivery_claim(:'lease_worker_two',1,'inact
   'second worker cannot concurrently admit an unexpired lease');
 UPDATE webhook_deliveries SET lease_expires_at=statement_timestamp()-interval '1 second'
  WHERE event_id='inactive-head';
+SELECT is(webhook_delivery_complete((:'first_claim'::jsonb->0->>'id')::bigint,:'lease_worker_one',true,false,204,NULL,1,NULL),
+          false, 'an expired lease cannot settle even before another worker reclaims it');
 SELECT webhook_delivery_claim(:'lease_worker_two',1,'inactive-head') AS reclaimed \gset
 SELECT is((:'reclaimed'::jsonb->0->>'attempt')::integer,2,
   'expired crash lease is reclaimed with monotonic attempt metadata');
+SELECT is(:'reclaimed'::jsonb->0->>'operation', :'first_claim'::jsonb->0->>'operation',
+          'the same logical event keeps its operation across leases');
 SELECT ok(webhook_delivery_complete((:'reclaimed'::jsonb->0->>'id')::bigint,:'lease_worker_two',false,true,503,NULL,1,'retry'),
   'retryable settlement is fenced by the current lease owner');
 SELECT is((SELECT status FROM webhook_deliveries WHERE event_id='inactive-head'),'failed',
@@ -92,6 +106,11 @@ SELECT is((SELECT status FROM webhook_deliveries WHERE event_id='expired-no-retr
   'retry-disabled crash residue terminates instead of remaining a pending hot row');
 SELECT throws_ok($$SELECT webhook_delivery_claim(NULL,1,NULL)$$,'BZ301',NULL,
   'claim rejects missing worker identity');
+
+SELECT is((SELECT count(*) FROM rust_operation_receipts
+            WHERE family='webhook' AND command='dispatch'),
+          :webhook_baseline::bigint+10000,
+          'inactive, crashed, refused and retryable attempts add no receipts');
 
 SELECT * FROM finish();
 ROLLBACK;

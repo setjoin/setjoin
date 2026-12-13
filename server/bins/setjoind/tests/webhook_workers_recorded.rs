@@ -537,6 +537,7 @@ type DeliveryKey = (i64, String);
 /// Retain original row contents to prove that filtered, delayed and terminal work
 /// and subscription key material are untouched, including generated identifiers.
 struct Seed {
+    receipts: i64,
     subscriptions: Vec<String>,
     deliveries: BTreeMap<DeliveryKey, String>,
     publications: BTreeMap<String, String>,
@@ -570,7 +571,12 @@ async fn snapshot(owner: &Client) -> Result<Seed, BoxError> {
         .iter()
         .map(|row| (row.get(0), row.get(1)))
         .collect();
+    let receipts = owner.query_one(
+        "SELECT count(*) FROM rust_operation_receipts WHERE family='webhook' AND command='dispatch'",
+        &[],
+    ).await?.get(0);
     Ok(Seed {
+        receipts,
         subscriptions,
         deliveries,
         publications,
@@ -695,6 +701,12 @@ fn check_dispatch(
         assert_eq!(error, (status != "success").then_some(""));
         (status, code, response)
     };
+    assert_eq!(
+        row.get::<_, bool>("receipted"),
+        (200..300).contains(&code),
+        "only an accepted POST is receipted for {}",
+        sub.path
+    );
     assert_eq!(row.get::<_, i32>("response_code"), code);
     assert_eq!(row.get::<_, &str>("response_body"), response);
     assert!(row.get::<_, i32>("latency_ms") >= 0);
@@ -713,8 +725,10 @@ async fn check_delivery(
         "SELECT event_type, request_body::text, response_code, response_body, latency_ms, attempt, status, error_message, \
         lease_owner IS NULL AND lease_expires_at IS NULL AS unleased, completed_at IS NOT NULL AS completed, \
         round(extract(epoch FROM next_attempt_at-completed_at)*1000)::bigint AS delay, \
-        hashtextextended(event_id,0) AS hash, next_attempt_at<=now()+interval '5 minutes' AS due \
-        FROM webhook_deliveries WHERE subscription_id=$1 AND event_id=$2", &[&id,&d.event]).await?;
+        hashtextextended(event_id,0) AS hash, next_attempt_at<=now()+interval '5 minutes' AS due, \
+        EXISTS(SELECT 1 FROM rust_operation_receipts r WHERE r.operation_id=webhook_delivery_operation(d) \
+          AND r.family='webhook' AND r.command='dispatch') AS receipted \
+        FROM webhook_deliveries d WHERE subscription_id=$1 AND event_id=$2", &[&id,&d.event]).await?;
     assert_eq!(row.get::<_, &str>("event_type"), "user.updated");
     let body = row.get::<_, &str>("request_body");
     let mut event =
@@ -731,6 +745,7 @@ async fn check_delivery(
     assert!(row.get::<_, bool>("completed") && row.get::<_, bool>("unleased"));
     assert!(row.get::<_, bool>("due"));
     if d.lease.is_some() && !sub.retry {
+        assert!(!row.get::<_, bool>("receipted"));
         assert_eq!(row.get::<_, i32>("attempt"), d.attempt);
         assert_eq!(row.get::<_, &str>("status"), "exhausted");
         assert_eq!(
@@ -762,6 +777,20 @@ async fn check_tick(
 ) -> Result<(), BoxError> {
     let after = snapshot(owner).await?;
     assert_eq!(seed.subscriptions, after.subscriptions);
+    let accepted = requests
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.path.as_str(),
+                "/ok" | "/org" | "/self-a" | "/created" | "/big"
+            )
+        })
+        .count() as i64;
+    assert_eq!(
+        after.receipts - seed.receipts,
+        accepted,
+        "one receipt per accepted POST"
+    );
     check_publications(owner, case, &seed, &after).await?;
     let mut count = 0;
     for (&sub, &(id, label)) in case.subs.iter().zip(ids) {

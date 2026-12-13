@@ -1,0 +1,70 @@
+BEGIN;
+SELECT plan(16);
+SELECT count(*) AS webhook_baseline FROM rust_operation_receipts
+ WHERE family='webhook' AND command='dispatch' \gset
+
+INSERT INTO webhook_subscriptions(url,secret,event_types,scope)
+VALUES('https://delivery.example/first','fixture','["user.deleted"]','organization')
+RETURNING id AS first_sub \gset
+INSERT INTO webhook_subscriptions(url,secret,event_types,scope)
+VALUES('https://delivery.example/second','fixture','["user.deleted"]','organization')
+RETURNING id AS second_sub \gset
+INSERT INTO webhook_deliveries(subscription_id,event_id,event_type,request_body,attempt,status)
+SELECT id,'event','user.deleted','{"id":"event","data":{"test":1}}',0,'pending'
+  FROM webhook_subscriptions WHERE id IN (:first_sub,:second_sub);
+
+SELECT gen_random_uuid() AS worker \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT webhook_delivery_claim(:'worker',2,'event') AS claimed \gset
+RESET ROLE;
+SELECT (:'claimed'::jsonb->0->>'id')::bigint AS delivery,
+       (:'claimed'::jsonb->0->>'operation')::uuid AS operation,
+       (:'claimed'::jsonb->1->>'id')::bigint AS other_delivery,
+       (:'claimed'::jsonb->1->>'operation')::uuid AS other_operation \gset
+
+SELECT isnt(:'operation'::uuid, :'other_operation'::uuid, 'an event shared by two subscriptions has distinct operation IDs');
+SELECT is(has_function_privilege('setjoin_app',
+  'webhook_delivery_settle(bigint,uuid,boolean,boolean,integer,text,integer,text,uuid,boolean)','EXECUTE'),
+  false,'the app cannot submit an external delivery outcome');
+SELECT is(has_function_privilege('setjoin_app',
+  'webhook_delivery_complete(bigint,uuid,boolean,boolean,integer,text,integer,text)','EXECUTE'),
+  false,'the original settlement API also requires worker authority');
+SELECT is(webhook_delivery_settle(:delivery,:'worker',true,false,201,'ok',1,'',:'other_operation',false),
+          false,'another subscription cannot supply the receipt identity');
+SELECT is(webhook_delivery_settle(:delivery,:'worker',true,false,500,NULL,1,'',:'operation',false),
+          false,'no successful settlement for a refusal');
+UPDATE webhook_deliveries SET request_body='{"changed":true}' WHERE id=:delivery;
+SELECT is(webhook_delivery_settle(:delivery,:'worker',true,false,201,'ok',1,'',:'operation',false),
+          false,'a changed body cannot be settled under a reused event key');
+UPDATE webhook_deliveries SET request_body='{"id":"event","data":{"test":1}}' WHERE id=:delivery;
+SELECT is((SELECT count(*) FROM rust_operation_receipts WHERE family='webhook' AND command='dispatch'),
+          :webhook_baseline::bigint,'claims and refusals do not record dispatch');
+
+CREATE FUNCTION pg_temp.suppress_dispatch_receipt() RETURNS trigger
+LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+CREATE TRIGGER suppress_dispatch_receipt BEFORE INSERT ON rust_operation_receipts
+ FOR EACH ROW WHEN (NEW.family='webhook') EXECUTE FUNCTION pg_temp.suppress_dispatch_receipt();
+SELECT throws_ok(format('SELECT webhook_delivery_settle(%s,%L,true,false,201,NULL,1,NULL,%L,false)',
+          :delivery,:'worker',:'operation'), 'BZ301',NULL,'an ignored receipt insert fails the settlement');
+SELECT ok((SELECT status='pending' AND lease_owner=:'worker' AND completed_at IS NULL
+            FROM webhook_deliveries WHERE id=:delivery), 'failed insertion preserves the entire claim');
+DROP TRIGGER suppress_dispatch_receipt ON rust_operation_receipts;
+
+SET LOCAL ROLE setjoin_worker;
+SELECT ok(webhook_delivery_settle(:delivery,:'worker',true,false,201,'ok',1,'',:'operation',true),
+          'a worker can settle the original legacy delivery');
+SELECT is(webhook_delivery_settle(:delivery,:'worker',true,false,201,'ok',1,'',:'operation',true),
+          false,'a second settlement cannot reuse a consumed lease');
+SELECT ok(webhook_delivery_settle(:other_delivery,:'worker',true,false,302,'',1,'',:'other_operation',false),
+          'redirect remains terminal and unfollowed');
+RESET ROLE;
+SELECT ok((SELECT status='success' AND response_code=201 AND error_message='' AND lease_owner IS NULL
+            FROM webhook_deliveries WHERE id=:delivery),'the legacy log keeps its existing success projection');
+SELECT ok((SELECT status='success' AND response_code=302 AND error_message IS NULL AND lease_owner IS NULL
+            FROM webhook_deliveries WHERE id=:other_delivery),'redirect retains its existing terminal log status');
+SELECT ok(EXISTS(SELECT 1 FROM rust_operation_receipts WHERE family='webhook' AND command='dispatch'
+          AND operation_id=:'operation'), 'the receipt proves the exact accepted delivery');
+SELECT is((SELECT count(*) FROM rust_operation_receipts WHERE family='webhook' AND command='dispatch'),
+          :webhook_baseline::bigint+1,'no positive acceptance receipt for a redirect or a duplicate');
+SELECT * FROM finish();
+ROLLBACK;

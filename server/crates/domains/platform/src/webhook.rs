@@ -5,9 +5,8 @@
 //! One [`Dispatcher`] per process. Its fixed executor (8 delivery tasks, a queue of 8, 16
 //! admission tokens) starts lazily on the first submit or claim, so Rust request
 //! handlers can dispatch without owning the durable workers. Durable rows are claimed
-//! through `webhook_delivery_claim` and settled through `webhook_delivery_complete`
-//! (leases and SKIP LOCKED make several processes safe); legacy best-effort events keep
-//! Go's upsert log. The signing secret is opened per delivery through the process codec
+//! through `webhook_delivery_claim`. Best-effort events reserve the subscription and
+//! event just before sending. Both settle through `webhook_delivery_settle`. The signing secret is opened per delivery through the process codec
 //! (never copied into a claim); a subscription whose secret cannot be opened is skipped
 //! (legacy) or settled retryable (durable), and nothing is sent. Outbound HTTP refuses
 //! non-public addresses at dial time (the guard that also defeats DNS rebinding) and
@@ -59,6 +58,36 @@ pub trait WebhookTxHandle: Send {
 
 pub type DurableClaim = (String, Box<dyn WebhookTxHandle>);
 
+/// Bind one accepted delivery to the original subscription, event and bytes.
+/// The owner changes at every claim, including reclaims by the same process.
+#[derive(Clone)]
+pub struct DeliveryLease {
+    pub id: i64,
+    pub owner: String,
+    pub attempt: i32,
+    pub operation: String,
+    pub legacy: bool,
+}
+
+pub struct DeliveryTarget<'a> {
+    pub subscription: i64,
+    pub url: &'a str,
+    pub event_id: &'a str,
+    pub event_type: &'a str,
+    pub body: &'a str,
+    pub user: Option<i64>,
+    pub mailbox: Option<i64>,
+}
+
+pub struct DeliveryOutcome<'a> {
+    pub succeeded: bool,
+    pub retryable: bool,
+    pub code: i32,
+    pub body: &'a str,
+    pub latency: i32,
+    pub error: &'a str,
+}
+
 pub trait WebhookStore: Send + Sync {
     fn load_subscription_secret<'a>(
         &'a self,
@@ -87,33 +116,18 @@ pub trait WebhookStore: Send + Sync {
         event_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<DurableClaim>, String>>;
 
-    #[allow(clippy::too_many_arguments)]
-    fn complete_durable<'a>(
+    /// Revalidate an existing lease or acquire a fresh legacy lease before I/O.
+    fn admit_delivery<'a>(
         &'a self,
-        delivery: i64,
-        worker_id: &'a str,
-        succeeded: bool,
-        retryable: bool,
-        code: i32,
-        body: &'a str,
-        latency: i32,
-        error: &'a str,
-    ) -> BoxFuture<'a, Result<bool, String>>;
+        target: DeliveryTarget<'a>,
+        lease: Option<&'a DeliveryLease>,
+    ) -> BoxFuture<'a, Result<Option<DeliveryLease>, String>>;
 
-    #[allow(clippy::too_many_arguments)]
-    fn log_delivery<'a>(
+    fn settle_delivery<'a>(
         &'a self,
-        sub: i64,
-        event_id: &'a str,
-        event_type: &'a str,
-        body: &'a str,
-        code: i32,
-        resp_body: &'a str,
-        latency: i32,
-        attempt: i32,
-        status: &'a str,
-        error: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>>;
+        lease: &'a DeliveryLease,
+        outcome: DeliveryOutcome<'a>,
+    ) -> BoxFuture<'a, Result<bool, String>>;
 
     fn claim_publications<'a>(
         &'a self,
@@ -286,14 +300,7 @@ fn uuid_v4() -> String {
 }
 
 struct Task {
-    sub: i64,
-    url: String,
-    secret: String,
-    event_id: String,
-    event_type: String,
-    body: String,
-    attempt: i32,
-    durable: Option<i64>,
+    pending: PendingTask,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -338,12 +345,35 @@ fn decode_claims<T: serde::de::DeserializeOwned>(
 #[derive(Deserialize)]
 struct Claim {
     id: i64,
+    operation: String,
     subscription_id: i64,
     event_id: String,
     event_type: String,
     request_body: Box<RawValue>,
     attempt: i32,
     url: String,
+}
+
+impl Claim {
+    fn decode_batch(raw: &str, limit: usize) -> Result<Vec<Self>, serde_json::Error> {
+        let claims = decode_claims::<Self>(raw, limit)?;
+        if !claims.iter().all(Self::is_valid) {
+            return Err(serde::de::Error::custom("invalid durable delivery claim"));
+        }
+        Ok(claims)
+    }
+
+    fn is_valid(&self) -> bool {
+        self.id > 0
+            && self.subscription_id > 0
+            && self.attempt > 0
+            && setjoin_contracts::ids::parse_nonzero_uuid(&self.operation).as_deref()
+                == Some(self.operation.as_str())
+            && matches!(
+                serde_json::from_str::<Value>(self.request_body.get()),
+                Ok(Value::Object(_) | Value::Null)
+            )
+    }
 }
 
 struct PendingTask {
@@ -353,20 +383,15 @@ struct PendingTask {
     event_id: String,
     event_type: String,
     body: String,
-    attempt: i32,
+    lease: Option<DeliveryLease>,
+    user: Option<i64>,
+    mailbox: Option<i64>,
 }
 
 impl PendingTask {
-    fn into_task(self, permit: OwnedSemaphorePermit, durable: Option<i64>) -> Task {
+    fn into_task(self, permit: OwnedSemaphorePermit) -> Task {
         Task {
-            sub: self.sub,
-            url: self.url,
-            secret: self.secret,
-            event_id: self.event_id,
-            event_type: self.event_type,
-            body: self.body,
-            attempt: self.attempt,
-            durable,
+            pending: self,
             _permit: permit,
         }
     }
@@ -376,7 +401,6 @@ struct Inner {
     store: Arc<dyn WebhookStore>,
     client: reqwest::Client,
     breakers: CircuitBreaker,
-    worker_id: String,
     admission: Arc<Semaphore>,
     claim_turn: tokio::sync::Mutex<()>,
     executor: Mutex<Option<Executor>>,
@@ -400,7 +424,6 @@ impl DispatcherRunner {
                 store,
                 client,
                 breakers: CircuitBreaker::default(),
-                worker_id: uuid_v4(),
                 admission: Arc::new(Semaphore::new(WORKERS + QUEUE)),
                 claim_turn: tokio::sync::Mutex::new(()),
                 executor: Mutex::new(None),
@@ -433,7 +456,7 @@ impl DispatcherRunner {
                         loop {
                             let next = rx.lock().await.recv().await;
                             let Some(task) = next else { return };
-                            me.deliver(&task).await;
+                            me.deliver(&task.pending).await;
                         }
                     })
                 })
@@ -484,7 +507,7 @@ impl DispatcherRunner {
                 );
                 continue;
             };
-            if tx.try_send(pending.into_task(permit, None)).is_ok() {
+            if tx.try_send(pending.into_task(permit)).is_ok() {
                 accepted += 1;
             } else {
                 warn("delivery executor saturated", format!("durable={durable}"));
@@ -528,7 +551,9 @@ impl DispatcherRunner {
                     event_id: event.id.clone(),
                     event_type: event.kind.clone(),
                     body: body.clone(),
-                    attempt: 1,
+                    lease: None,
+                    user,
+                    mailbox,
                 }),
                 Err(e) => warn(
                     "dispatch: signing secret unavailable, skipping subscription (fail-closed)",
@@ -581,7 +606,7 @@ impl DispatcherRunner {
             return 0;
         }
         let reserved = permits.len() as i32;
-        let worker = self.inner.worker_id.clone();
+        let worker = uuid_v4();
         let claimed = tokio::time::timeout(
             CLAIM_TIMEOUT,
             self.inner
@@ -598,7 +623,7 @@ impl DispatcherRunner {
                 return 0;
             }
         };
-        let claims: Vec<Claim> = match decode_claims(&raw, permits.len()) {
+        let claims = match Claim::decode_batch(&raw, permits.len()) {
             Ok(c) => c,
             Err(e) => {
                 drop(_turn);
@@ -622,23 +647,13 @@ impl DispatcherRunner {
         let mut accepted = 0;
         for claim in claims {
             let Some(permit) = permits.pop() else { break };
-            let event_ok = matches!(
-                serde_json::from_str::<Value>(claim.request_body.get()),
-                Ok(Value::Object(_) | Value::Null)
-            );
-            if claim.id <= 0 || claim.subscription_id <= 0 || claim.attempt < 1 || !event_ok {
-                self.complete_durable(
-                    claim.id,
-                    false,
-                    false,
-                    0,
-                    "",
-                    0,
-                    "invalid durable delivery claim",
-                )
-                .await;
-                continue;
-            }
+            let lease = DeliveryLease {
+                id: claim.id,
+                owner: worker.clone(),
+                attempt: claim.attempt,
+                operation: claim.operation,
+                legacy: false,
+            };
             let secret = match self.secret_of(claim.subscription_id).await {
                 Ok(secret) => secret,
                 Err(e) => {
@@ -646,8 +661,8 @@ impl DispatcherRunner {
                         "delivery: signing secret unavailable, failing delivery retryable (fail-closed, no HTTP)",
                         format!("subscription_id={} delivery_id={}: {e}", claim.subscription_id, claim.id),
                     );
-                    self.complete_durable(
-                        claim.id,
+                    self.complete(
+                        &lease,
                         false,
                         true,
                         0,
@@ -666,9 +681,11 @@ impl DispatcherRunner {
                 event_id: claim.event_id,
                 event_type: claim.event_type,
                 body: claim.request_body.get().to_owned(),
-                attempt: claim.attempt,
+                lease: Some(lease),
+                user: None,
+                mailbox: None,
             }
-            .into_task(permit, Some(claim.id));
+            .into_task(permit);
             if tx.send(task).await.is_err() {
                 break;
             }
@@ -678,9 +695,9 @@ impl DispatcherRunner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn complete_durable(
+    async fn complete(
         &self,
-        delivery: i64,
+        lease: &DeliveryLease,
         succeeded: bool,
         retryable: bool,
         code: i32,
@@ -688,44 +705,49 @@ impl DispatcherRunner {
         latency: i32,
         error: &str,
     ) {
+        let delivery = lease.id;
         if delivery <= 0 {
             return;
         }
-        let settle = self.inner.store.complete_durable(
-            delivery,
-            &self.inner.worker_id,
-            succeeded,
-            retryable,
-            code,
-            body,
-            latency,
-            error,
+        let settle = self.inner.store.settle_delivery(
+            lease,
+            DeliveryOutcome {
+                succeeded,
+                retryable,
+                code,
+                body,
+                latency,
+                error,
+            },
         );
         match tokio::time::timeout(SETTLEMENT_TIMEOUT, settle).await {
             Ok(Ok(true)) => {}
             Ok(Ok(false)) => warn(
-                "durable delivery settlement failed",
+                "delivery settlement failed",
                 format!("delivery_id={delivery} completed=false"),
             ),
             Ok(Err(e)) => warn(
-                "durable delivery settlement failed",
-                format!("delivery_id={delivery}: {e}"),
+                "delivery settlement failed",
+                format!("delivery_id={delivery} operation={}: {e}", lease.operation),
             ),
             Err(_) => warn(
-                "durable delivery settlement failed",
-                format!("delivery_id={delivery}: timeout"),
+                "delivery settlement failed",
+                format!(
+                    "delivery_id={delivery} operation={}: timeout",
+                    lease.operation
+                ),
             ),
         }
     }
 
-    async fn deliver(&self, task: &Task) {
+    async fn deliver(&self, task: &PendingTask) {
         if !self.inner.breakers.allow(task.sub) {
             warn(
                 "circuit breaker open, skipping delivery",
                 format!("subscription_id={}", task.sub),
             );
-            if let Some(id) = task.durable {
-                self.complete_durable(id, false, true, 0, "", 0, "circuit breaker open")
+            if let Some(lease) = &task.lease {
+                self.complete(lease, false, true, 0, "", 0, "circuit breaker open")
                     .await;
             }
             return;
@@ -738,8 +760,8 @@ impl DispatcherRunner {
                     "delivery: signing secret rejected, failing delivery (fail-closed)",
                     format!("subscription_id={}: {e}", task.sub),
                 );
-                if let Some(id) = task.durable {
-                    self.complete_durable(id, false, false, 0, "", 0, &e).await;
+                if let Some(lease) = &task.lease {
+                    self.complete(lease, false, false, 0, "", 0, &e).await;
                 }
                 return;
             }
@@ -755,12 +777,28 @@ impl DispatcherRunner {
         {
             Ok(r) => r,
             Err(e) => {
-                if let Some(id) = task.durable {
-                    self.complete_durable(id, false, false, 0, "", 0, &error_text(&task.url, &e))
+                if let Some(lease) = &task.lease {
+                    self.complete(lease, false, false, 0, "", 0, &error_text(&task.url, &e))
                         .await;
                 }
                 return;
             }
+        };
+        let target = DeliveryTarget {
+            subscription: task.sub,
+            url: &task.url,
+            event_id: &task.event_id,
+            event_type: &task.event_type,
+            body: &task.body,
+            user: task.user,
+            mailbox: task.mailbox,
+        };
+        let admission = self.inner.store.admit_delivery(target, task.lease.as_ref());
+        let lease = match tokio::time::timeout(CLAIM_TIMEOUT, admission).await {
+            Ok(Ok(Some(lease))) => lease,
+            Ok(Ok(None)) => return,
+            Ok(Err(e)) => return warn("delivery admission failed", e),
+            Err(_) => return warn("delivery admission timed out", "no delivery dispatched"),
         };
         let start = Instant::now();
         let refused = self.inner.guard_literals
@@ -810,39 +848,16 @@ impl DispatcherRunner {
                 }
             }
         }
-        if let Some(id) = task.durable {
-            self.complete_durable(
-                id,
-                status == "success",
-                status == "failed",
-                code,
-                &body,
-                latency,
-                &error,
-            )
-            .await;
-        } else if let Err(e) = self
-            .inner
-            .store
-            .log_delivery(
-                task.sub,
-                &task.event_id,
-                &task.event_type,
-                &task.body,
-                code,
-                &body,
-                latency,
-                task.attempt,
-                status,
-                &error,
-            )
-            .await
-        {
-            warn(
-                "delivery log write failed",
-                format!("sub_id={} event_id={}: {e}", task.sub, task.event_id),
-            );
-        }
+        self.complete(
+            &lease,
+            status == "success",
+            status == "failed",
+            code,
+            &body,
+            latency,
+            &error,
+        )
+        .await;
         if status == "success" {
             self.inner.breakers.record_success(task.sub);
         } else {

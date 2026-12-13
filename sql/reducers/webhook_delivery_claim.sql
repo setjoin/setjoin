@@ -1,4 +1,4 @@
-CREATE OR REPLACE FUNCTION webhook_delivery_claim(
+CREATE OR REPLACE FUNCTION public.webhook_delivery_claim(
   p_worker_id uuid,
   p_limit integer DEFAULT 16,
   p_event_id text DEFAULT NULL
@@ -46,16 +46,13 @@ BEGIN
            attempt=d.attempt+1
       FROM candidates c
      WHERE d.id=c.id
-    RETURNING d.id,d.subscription_id,d.event_id,d.event_type,d.request_body,d.attempt
+    RETURNING d.id,d.subscription_id,d.event_id,d.event_type,d.request_body,d.attempt,
+              public.webhook_delivery_operation(d) AS operation
   )
   SELECT COALESCE(jsonb_agg(
            to_jsonb(claimed)
-           -- D6/DBSCHEMA-005: the signing secret is NOT copied into the claim
-           -- envelope. It is stored as an AES-256-GCM _enc envelope SQL cannot
-           -- open (the master key never enters the database); the dispatcher
-           -- loads and opens it per claim via the process codec
-           -- (shared/webhook LoadSubscriptionSecret), which also lazily
-           -- re-seals a legacy plaintext row on first delivery.
+           -- The dispatcher opens the sealed signing secret per attempt.
+           -- The claim never contains the secret or the key envelope.
            || jsonb_build_object('url',s.url)
            ORDER BY claimed.id
          ),'[]'::jsonb)
@@ -65,7 +62,7 @@ BEGIN
   RETURN v_rows;
 END $$;
 
-ALTER FUNCTION webhook_delivery_claim(uuid,integer,text) OWNER TO setjoin_worker;
-REVOKE ALL ON FUNCTION webhook_delivery_claim(uuid,integer,text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION webhook_delivery_claim(uuid,integer,text) FROM setjoin_app;
-GRANT EXECUTE ON FUNCTION webhook_delivery_claim(uuid,integer,text) TO setjoin_worker;
+ALTER FUNCTION public.webhook_delivery_claim(uuid,integer,text) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.webhook_delivery_claim(uuid,integer,text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.webhook_delivery_claim(uuid,integer,text) FROM setjoin_app;
+GRANT EXECUTE ON FUNCTION public.webhook_delivery_claim(uuid,integer,text) TO setjoin_worker;

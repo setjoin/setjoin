@@ -4,6 +4,9 @@ DELETE FROM chat_channel_members WHERE channel_id IN (SELECT id FROM chat_channe
 DELETE FROM chat_channels WHERE federated_peer_domain IS NOT NULL OR federated_room_id IS NOT NULL;
 DELETE FROM federation_room_members;
 DELETE FROM federation_rooms;
+DELETE FROM rust_operation_receipts r USING federation_outbox o
+ WHERE r.family='federation' AND r.command='outbox'
+   AND r.operation_id=public.federation_outbox_operation(o);
 DELETE FROM federation_outbox;
 DELETE FROM federation_peers;
 DELETE FROM federation_inbox;
