@@ -26,9 +26,9 @@ cargo nextest run --profile lane --locked -p setjoind \
 
 | Suite | Behavior |
 | --- | --- |
-| `suite_jmap_family` | Calendar, contacts, tasks, drafts, mail work, reminders, vendor mail and continuity. [WebSocket and presence](push/README.md) share a connection budget with [EventSource](sse/README.md). |
+| `suite_jmap_family` | Calendar, contacts, tasks, drafts, mail work, reminders and vendor mail. [WebSocket and presence](push/README.md) share a connection budget with [EventSource](sse/README.md). |
 | `suite_serial_mailsec_jmap` | Email, mailbox, thread, identity, discovery, blob transfers, REST actions, submissions and interrupted commits |
-| `suite_misc` | Public batch execution, delegation, read state, filters, recovery receipts, MIME processing and [push profiles](push-profiles/README.md) |
+| `suite_misc` | Public batch execution, delegation, read state, filters, retired method behavior, MIME processing and [push profiles](push-profiles/README.md) |
 
 A test owns its request templates, seed rows, app grants and any intermediate
 changes. Give the user and mailbox different IDs. Keep foreign and delegated

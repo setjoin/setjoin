@@ -40,7 +40,6 @@ pub struct EdgeLimit {
     meet_read: Limiter,
     meet_write: Limiter,
     setup: Limiter,
-    recovery: Limiter,
     telemetry: Limiter,
     link_protect: Limiter,
     scim: Limiter,
@@ -58,7 +57,6 @@ impl EdgeLimit {
             meet_read: Limiter::new(120, 60),
             meet_write: Limiter::new(20, 15 * 60),
             setup: Limiter::new(60, 60),
-            recovery: Limiter::new(2400, 60),
             telemetry: Limiter::new(30, 60),
             link_protect: Limiter::new(60, 60),
             scim: Limiter::new(120, 60),
@@ -92,7 +90,6 @@ impl EdgeLimit {
         self.meet_read = env_limiter("MEET_GUEST_READ_RATE_LIMIT", 120, 60);
         self.meet_write = env_limiter("MEET_GUEST_WRITE_RATE_LIMIT", 20, 15 * 60);
         self.setup = env_limiter("SETUP_RATE_LIMIT", 60, 60);
-        self.recovery = env_limiter("RECOVERY_UPLOAD_RATE_LIMIT", 2400, 60);
         self.telemetry = env_limiter("TELEMETRY_RATE_LIMIT", 30, 60);
         self.link_protect = env_limiter("LINK_PROTECT_RATE_LIMIT", 60, 60);
         self.scim = env_limiter("SCIM_RATE_LIMIT", 120, 60);
@@ -122,7 +119,6 @@ impl EdgeLimit {
                 self.meet_write.allow_key(&key, now)
             }
             Some(RouteLimit::Setup) => self.setup.allow(ip, now),
-            Some(RouteLimit::Recovery) => self.recovery.allow(ip, now),
             Some(RouteLimit::Telemetry) => self.telemetry.allow(ip, now),
             Some(RouteLimit::LinkProtect) => self.link_protect.allow(ip, now),
             None => true,

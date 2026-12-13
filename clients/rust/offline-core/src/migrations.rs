@@ -1,31 +1,18 @@
-//! E4-I bundled per-app migration manifest — the NATIVE trust-path copy.
-//!
-//! Authority: retired-docs:verification/2026-09-08-connectivity-native-transaction-freeze.md
-//! ("Registered migrations, not caller registration"). The manifest is a finite,
-//! bundled constant compiled into the application artifact; `migrate_store`
-//! loads THIS copy through the installer/application-update trust path — never
-//! from a WebView request, arbitrary URL, filesystem path or a runtime
-//! `register` call (no register entry exists). Ordinary job callers cannot
-//! register/replace migrations, supply migration SQL or grant themselves DDL
-//! rights. The TS mirror (`$lib/offline/migrations.ts`) owns the schema
-//! definitions; this file is its byte-for-byte SQL transcription, versioned in
-//! lock-step (v1 base schema, v2 optional-work tables — content-minimal).
-//!
-//! Detection mirrors the TS `detectMailSchemaVersion` exactly: sqlite_master
-//! DDL is the source of truth (the historical U6 probe's source, kept because
-//! PRAGMA reads are refused by every shell gate). Each applied step commits its
-//! statements plus the `meta_mail.schema_version` row in ONE transaction; an
-//! interrupted step rolls back and can retry; jobs cannot interleave migration
-//! (the caller holds the per-store connection for the whole plan).
+//! Bundled, native-only mail migrations. The Webmail schema describes the
+//! retained v1 base, v2 work queues and v3 attachment cache. Only the native
+//! copy can upgrade an encrypted store. A renderer never chooses the SQL.
+//! ARCH-042 #777 additionally requires positive identification of the legacy
+//! schema before dropping anything, in the same transaction as migration.
 
 use crate::store::OfflineError;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 /// Current mail schema version produced by this bundled manifest.
-pub const MAIL_SCHEMA_VERSION: i64 = 2;
+pub const MAIL_SCHEMA_VERSION: i64 = 3;
 
-/// The `meta_mail` key carrying the migration version row (audit/observability;
-/// detection itself reads sqlite_master DDL, never this row).
 const SCHEMA_VERSION_KEY: &str = "schema_version";
 
 /// One declared migration step: schema version AFTER this step commits.
@@ -36,8 +23,6 @@ pub struct MailMigrationStep {
     pub statements: &'static [&'static str],
 }
 
-/// The bundled mail manifest steps (v1 base, v2 optional work) — the SQL
-/// transcription of `MAIL_MIGRATION_MANIFEST` in `$lib/offline/migrations.ts`.
 pub const MAIL_MANIFEST_STEPS: &[MailMigrationStep] = &[
     MailMigrationStep {
         id: "mail-v1-base",
@@ -103,47 +88,6 @@ pub const MAIL_MANIFEST_STEPS: &[MailMigrationStep] = &[
   created_at INTEGER NOT NULL DEFAULT 0
 )",
             "CREATE INDEX IF NOT EXISTS idx_action_queue_status ON action_queue(status, created_at)",
-            "CREATE TABLE IF NOT EXISTS recovery_artifacts (
-  artifact_identity TEXT PRIMARY KEY,
-  message_id TEXT NOT NULL,
-  account_id TEXT NOT NULL,
-  mailbox_id TEXT NOT NULL,
-  installation_id TEXT NOT NULL,
-  raw_sha256 TEXT NOT NULL,
-  raw_size INTEGER NOT NULL,
-  received_at INTEGER NOT NULL,
-  timeline_generation TEXT NOT NULL,
-  boot_epoch TEXT NOT NULL,
-  state_watermark TEXT NOT NULL,
-  receipt TEXT NOT NULL,
-  eligibility TEXT NOT NULL DEFAULT 'received',
-  verified_at INTEGER NOT NULL,
-  retained_until INTEGER,
-  status TEXT NOT NULL DEFAULT 'covered'
-)",
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_recovery_artifacts_message ON recovery_artifacts(account_id, message_id, raw_sha256)",
-            "CREATE INDEX IF NOT EXISTS idx_recovery_artifacts_received ON recovery_artifacts(received_at DESC)",
-            "CREATE TABLE IF NOT EXISTS recovery_artifact_items (
-  artifact_identity TEXT NOT NULL,
-  item_id TEXT NOT NULL,
-  sha256 TEXT NOT NULL,
-  size INTEGER NOT NULL,
-  role TEXT NOT NULL,
-  PRIMARY KEY (artifact_identity, item_id),
-  FOREIGN KEY (artifact_identity) REFERENCES recovery_artifacts(artifact_identity) ON DELETE CASCADE
-)",
-            "CREATE TABLE IF NOT EXISTS recovery_uploads (
-  artifact_identity TEXT NOT NULL,
-  incident_id TEXT NOT NULL,
-  session_id TEXT NOT NULL,
-  idempotency_key TEXT NOT NULL,
-  device_id TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending',
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY (artifact_identity, incident_id),
-  UNIQUE (session_id),
-  FOREIGN KEY (artifact_identity) REFERENCES recovery_artifacts(artifact_identity) ON DELETE CASCADE
-)",
             "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   id UNINDEXED, subject, body, addrs, tokenize = 'unicode61'
 )",
@@ -190,41 +134,180 @@ pub const MAIL_MANIFEST_STEPS: &[MailMigrationStep] = &[
             "CREATE INDEX IF NOT EXISTS idx_attachment_transfers_account ON attachment_transfers(account_id, state)",
         ],
     },
+    MailMigrationStep {
+        id: "mail-v3-attachments",
+        target_version: 3,
+        statements: &[
+            "CREATE TABLE IF NOT EXISTS oc_attachments (
+  sha256 TEXT PRIMARY KEY, size INTEGER NOT NULL, created_at INTEGER NOT NULL
+)",
+            "CREATE TABLE IF NOT EXISTS oc_attachment_chunks (
+  sha256 TEXT NOT NULL, offset INTEGER NOT NULL, bytes BLOB NOT NULL,
+  PRIMARY KEY(sha256,offset)
+)",
+            "CREATE TABLE IF NOT EXISTS oc_attachment_writes (
+  sha256 TEXT PRIMARY KEY, size INTEGER NOT NULL,
+  next_offset INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+)",
+            "CREATE TABLE IF NOT EXISTS oc_attachment_parts (
+  sha256 TEXT NOT NULL, offset INTEGER NOT NULL, bytes BLOB NOT NULL,
+  PRIMARY KEY(sha256,offset)
+)",
+        ],
+    },
 ];
 
-/// Detection of the current on-disk schema generation (mirror of the TS
-/// `DetectedSchema`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DetectedSchema {
     pub version: i64,
 }
 
-/// Detect the schema generation from the store's own `sqlite_master` DDL — the
-/// exact algorithm of TS `detectMailSchemaVersion`:
-/// - v2 is reported ONLY when BOTH optional-work tables exist (a partially
-///   migrated store must recover by replaying the v2 step).
-pub fn detect_schema_version(conn: &Connection) -> Result<DetectedSchema, OfflineError> {
+type Catalog = BTreeMap<String, String>;
+
+fn catalog(conn: &Connection) -> Result<Catalog, OfflineError> {
     let mut stmt = conn.prepare(
-        "SELECT name FROM sqlite_master WHERE type IN ('table') \
-         AND name IN ('recovery_artifacts','optional_jobs','attachment_transfers')",
+        "SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'",
     )?;
-    let mut names: Vec<String> = Vec::new();
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        names.push(row.get(0)?);
+    let entries = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(entries.collect::<rusqlite::Result<_>>()?)
+}
+
+fn unexpected() -> OfflineError {
+    OfflineError::Database("migration refused: unknown or incomplete mail schema".into())
+}
+
+// SQLite stores a canonical spelling of each CREATE statement, including FTS
+// shadow tables. Build the expected shapes from the same bundled statements
+// with the same SQLite engine. No SQL from the on-disk catalog is executed.
+fn match_group(
+    disk: &mut Catalog,
+    expected: &Catalog,
+    partial: bool,
+) -> Result<usize, OfflineError> {
+    let mut found = 0;
+    for (name, ddl) in expected {
+        if let Some(sql) = disk.remove(name) {
+            if &sql != ddl {
+                return Err(unexpected());
+            }
+            found += 1;
+        }
     }
-    let has = |n: &str| names.iter().any(|x| x == n);
-    if has("optional_jobs") && has("attachment_transfers") {
-        return Ok(DetectedSchema {
-            version: MAIL_SCHEMA_VERSION,
-        });
+    if !partial && found != 0 && found != expected.len() {
+        return Err(unexpected());
     }
-    if has("recovery_artifacts") {
-        // A store at v1 (or an interrupted v2 with one optional table) replays
-        // the v2 step; every statement is idempotent IF NOT EXISTS.
-        return Ok(DetectedSchema { version: 1 });
+    Ok(found)
+}
+
+// Exact predecessor catalog fingerprints, in object-name order with LF
+// separators (tests/fixtures/legacy_{capture,blobs}.sql). No active schema
+// carries these declarations. A missing or extended table is not disposable.
+fn legacy_group(disk: &mut Catalog, names: &[&str], digest: &str) -> Result<bool, OfflineError> {
+    if !names.iter().any(|k| disk.contains_key(*k)) {
+        return Ok(false);
     }
-    Ok(DetectedSchema { version: 0 })
+    let mut hash = Sha256::new();
+    for name in names {
+        hash.update(disk.remove(*name).ok_or_else(unexpected)?.as_bytes());
+        hash.update(b"\n");
+    }
+    if hex::encode(hash.finalize()) != digest {
+        return Err(unexpected());
+    }
+    Ok(true)
+}
+
+fn expected_group(step: &MailMigrationStep) -> Result<Catalog, OfflineError> {
+    let db = Connection::open_in_memory()?;
+    for sql in step.statements {
+        db.execute_batch(sql)?;
+    }
+    catalog(&db)
+}
+
+struct BundledCatalogs {
+    generic: Catalog,
+    base: Catalog,
+    queues: Catalog,
+    attachments: Catalog,
+}
+
+// Every sync page can request a version acknowledgement. Build these fixed
+// catalogs only once per SQLite engine, but always inspect the on-disk shape.
+// A failed initialization leaves the cell unset for a later retry.
+fn bundled_catalogs() -> Result<&'static BundledCatalogs, OfflineError> {
+    static CATALOGS: OnceLock<BundledCatalogs> = OnceLock::new();
+    if let Some(catalogs) = CATALOGS.get() {
+        return Ok(catalogs);
+    }
+    let generic = Connection::open_in_memory()?;
+    crate::schema::apply_generic(&generic)?;
+    let catalogs = BundledCatalogs {
+        generic: catalog(&generic)?,
+        base: expected_group(&MAIL_MANIFEST_STEPS[0])?,
+        queues: expected_group(&MAIL_MANIFEST_STEPS[1])?,
+        attachments: expected_group(&MAIL_MANIFEST_STEPS[2])?,
+    };
+    Ok(CATALOGS.get_or_init(|| catalogs))
+}
+
+pub fn detect_schema_version(conn: &Connection) -> Result<DetectedSchema, OfflineError> {
+    if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 0 {
+        return Err(unexpected());
+    }
+    let mut disk = catalog(conn)?;
+    let bundled = bundled_catalogs()?;
+    match_group(&mut disk, &bundled.generic, false)?;
+    if disk.is_empty() {
+        return Ok(DetectedSchema { version: 0 });
+    }
+    if match_group(&mut disk, &bundled.base, false)? == 0 {
+        return Err(unexpected());
+    }
+    let optional_count = match_group(&mut disk, &bundled.queues, true)?;
+    let current = match_group(&mut disk, &bundled.attachments, false)? > 0;
+    let capture = legacy_group(
+        &mut disk,
+        &[
+            "idx_recovery_artifacts_message",
+            "idx_recovery_artifacts_received",
+            "recovery_artifact_items",
+            "recovery_artifacts",
+            "recovery_uploads",
+        ],
+        "383433e6037997573c56b58c47b43dd1614e0f849d0ee7aeaba20b9a44cdb549",
+    )?;
+    let blobs = legacy_group(
+        &mut disk,
+        &[
+            "oc_blob_read_handles",
+            "oc_blob_write_chunks",
+            "oc_blob_write_handles",
+            "oc_recovery_blob_chunks",
+            "oc_recovery_blobs",
+        ],
+        "58812430798da16514f4f49f1db5f8f316e140b9a570d308877d39dc02346183",
+    )?;
+    if !disk.is_empty() || current == capture || (current && blobs) {
+        return Err(unexpected());
+    }
+    let marker: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta_mail WHERE key=?1",
+            [SCHEMA_VERSION_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    // Unversioned one-shot stores may have completed just part of v2. Only a
+    // subset of the exact bundled v2 statements can be safely replayed.
+    let full_v2 = optional_count == bundled.queues.len();
+    let version = match (current, full_v2, marker.as_deref()) {
+        (true, true, Some("3")) => 3,
+        (false, true, Some("2") | None) => 2,
+        (false, false, Some("1") | None) => 1,
+        _ => return Err(unexpected()),
+    };
+    Ok(DetectedSchema { version })
 }
 
 /// Admission refusal causes (mirror of the TS `MigrationRefusalReason`; the
@@ -278,68 +361,145 @@ pub fn plan_migration(
     if target_version < 1 {
         return Err(MigrationRefusal::UnknownVersion);
     }
-    if target_version < detected.version {
+    if target_version < MAIL_SCHEMA_VERSION || target_version < detected.version {
         return Err(MigrationRefusal::Downgrade);
     }
-    let mut steps: Vec<&'static MailMigrationStep> = Vec::new();
-    if detected.version < 1 {
-        steps.push(&MAIL_MANIFEST_STEPS[0]);
-    }
-    if detected.version < 2 && target_version >= 2 {
-        steps.push(&MAIL_MANIFEST_STEPS[1]);
-    }
+    let steps = MAIL_MANIFEST_STEPS
+        .iter()
+        .filter(|s| s.target_version > detected.version && s.target_version <= target_version)
+        .collect::<Vec<_>>();
     let resulting_version = steps
         .last()
         .map(|s| s.target_version)
         .unwrap_or(detected.version.max(target_version));
-    Ok(MigrationPlan { steps, resulting_version })
+    Ok(MigrationPlan {
+        steps,
+        resulting_version,
+    })
 }
 
-/// Commit ONE transaction: the given statements plus the version row.
-fn commit_step(
-    conn: &Connection,
-    statements: &[&str],
-    version_row: Option<i64>,
-) -> Result<(), OfflineError> {
-    conn.execute_batch("BEGIN IMMEDIATE")?;
-    let exec_all = || -> Result<(), OfflineError> {
-        for statement in statements {
-            conn.execute_batch(statement)?;
-        }
-        if let Some(v) = version_row {
-            conn.execute(
-                "INSERT OR REPLACE INTO meta_mail (key, value) VALUES (?1, ?2)",
-                rusqlite::params![SCHEMA_VERSION_KEY, v.to_string()],
-            )?;
-        }
-        Ok(())
-    };
-    match exec_all() {
-        Ok(()) => conn.execute_batch("COMMIT")?,
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            return Err(e);
+fn preservation_required() -> OfflineError {
+    OfflineError::Integrity(
+        "legacy cache requires protected preservation and review before retry".into(),
+    )
+}
+
+/// The old vault stored both attachments and MIME. A ref count of zero
+/// proves neither purpose nor disposability. A positive attachment binding
+/// and every byte of the verified payload must survive the transaction.
+fn migrate_cached_attachments(tx: &Transaction<'_>) -> Result<(), OfflineError> {
+    let unresolved: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM oc_blob_write_chunks)
+             OR EXISTS(SELECT 1 FROM oc_blob_write_handles WHERE next_offset<>0)
+             OR EXISTS(SELECT 1 FROM oc_recovery_blob_chunks c
+                       WHERE NOT EXISTS (SELECT 1 FROM oc_recovery_blobs b WHERE b.sha256=c.sha256))
+             OR EXISTS(SELECT 1 FROM oc_recovery_blobs b WHERE
+                 NOT EXISTS(SELECT 1 FROM attachment_transfers t
+                    WHERE t.account_id<>'' AND t.blob_sha256=b.sha256
+                      AND t.expected_sha256=b.sha256 AND t.expected_size=b.size
+                      AND t.state='complete' AND t.committed_bytes=b.size)
+                 AND NOT EXISTS(SELECT 1 FROM recovery_artifact_items i
+                    JOIN recovery_artifacts a USING(artifact_identity)
+                    WHERE a.account_id<>'' AND i.role IN ('attachment','inline')
+                      AND i.item_id<>'raw' AND i.sha256=b.sha256 AND i.size=b.size))",
+        [],
+        |r| r.get(0),
+    )?;
+    if unresolved {
+        return Err(preservation_required());
+    }
+    {
+        let mut inventory = tx.prepare("SELECT sha256,size FROM oc_recovery_blobs")?;
+        let mut chunks = tx.prepare(
+            "SELECT offset,bytes FROM oc_recovery_blob_chunks WHERE sha256=?1 ORDER BY offset",
+        )?;
+        let mut rows = inventory.query([])?;
+        while let Some(row) = rows.next()? {
+            let sha: String = row.get(0).map_err(|_| preservation_required())?;
+            let size: i64 = row.get(1).map_err(|_| preservation_required())?;
+            crate::blob::verify_chunks(chunks.query([&sha])?, &sha, size as u64)
+                .map_err(|_| preservation_required())?;
         }
     }
+    tx.execute_batch(
+        "INSERT INTO oc_attachments SELECT sha256,size,created_at FROM oc_recovery_blobs;
+         INSERT INTO oc_attachment_chunks SELECT sha256,offset,bytes FROM oc_recovery_blob_chunks;
+         DROP TABLE oc_blob_read_handles;
+         DROP TABLE oc_blob_write_chunks;
+         DROP TABLE oc_blob_write_handles;
+         DROP TABLE oc_recovery_blob_chunks;
+         DROP TABLE oc_recovery_blobs;",
+    )?;
     Ok(())
 }
 
-/// Apply the bundled mail migrations to `target_version` under the same
-/// per-store serialization as every other store entry. Each declared step
-/// commits its statements plus its version row atomically; the legacy
-/// eligibility replay commits atomically AFTER the steps it rides with. An
-/// interrupted step rolls back entirely and can retry. Returns the resulting
-/// schema version.
+/// The entire cutover, including validation and the version marker, commits once.
+/// Transaction::drop rolls back on every error, including a failed COMMIT.
 pub fn apply_migrations(
     conn: &Connection,
     app_key: &str,
     target_version: i64,
 ) -> Result<i64, OfflineError> {
-    let detected = detect_schema_version(conn)?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let version = migrate(&tx, app_key, target_version)?;
+    tx.commit()?;
+    Ok(version)
+}
+
+/// Check the existing profile before touching generic metadata. Never invoke
+/// profile-flip recreation on a store awaiting review. Publish no connection
+/// to the shell until the full transaction succeeds.
+pub(crate) fn open_registered(conn: &Connection, profile: &str) -> Result<(), OfflineError> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let fresh = catalog(&tx)?.is_empty();
+    if !fresh {
+        let stored: String = tx.query_row(
+            "SELECT value FROM oc_meta WHERE key='cryptoProfile'",
+            [],
+            |r| r.get(0),
+        )?;
+        if stored != profile {
+            return Err(OfflineError::Integrity("mail profile mismatch".into()));
+        }
+    }
+    migrate(&tx, "mail", MAIL_SCHEMA_VERSION)?;
+    if fresh {
+        crate::schema::apply_generic(&tx)?;
+        tx.execute(
+            "INSERT INTO oc_meta(key,value) VALUES('cryptoProfile',?1)",
+            [profile],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate(tx: &Transaction<'_>, app_key: &str, target_version: i64) -> Result<i64, OfflineError> {
+    let detected = detect_schema_version(tx)?;
     let plan = plan_migration(app_key, &detected, target_version)
         .map_err(|r| OfflineError::Database(format!("migration refused: {r}")))?;
     for step in &plan.steps {
-        commit_step(conn, step.statements, Some(step.target_version))?;
+        for statement in step.statements {
+            tx.execute_batch(statement)?;
+        }
+    }
+    if matches!(detected.version, 1 | 2) {
+        if catalog(tx)?.contains_key("oc_recovery_blobs") {
+            migrate_cached_attachments(tx)?;
+        }
+        tx.execute_batch(
+            "DELETE FROM meta_mail WHERE key='recovery.optedIn.v1' OR key GLOB 'recovery.raw.etag:?*';
+             DELETE FROM optional_jobs WHERE job_id='recovery-capture:' || account_id;
+             DROP TABLE recovery_uploads;
+             DROP TABLE recovery_artifact_items;
+             DROP TABLE recovery_artifacts;",
+        )?;
+    }
+    if !plan.steps.is_empty() {
+        tx.execute(
+            "INSERT INTO meta_mail (key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [SCHEMA_VERSION_KEY, &plan.resulting_version.to_string()],
+        )?;
     }
     Ok(plan.resulting_version)
 }
@@ -350,8 +510,11 @@ mod tests {
 
     #[test]
     fn bundled_manifest_is_finite_ordered_and_content_minimal() {
-        let versions: Vec<i64> = MAIL_MANIFEST_STEPS.iter().map(|s| s.target_version).collect();
-        assert_eq!(versions, vec![1, 2]);
+        let versions: Vec<i64> = MAIL_MANIFEST_STEPS
+            .iter()
+            .map(|s| s.target_version)
+            .collect();
+        assert_eq!(versions, vec![1, 2, 3]);
         assert_eq!(MAIL_MANIFEST_STEPS[0].id, "mail-v1-base");
         assert_eq!(MAIL_MANIFEST_STEPS[1].id, "mail-v2-optional-work");
         // The optional-work tables stay content-minimal (no bearer/subject/URL
@@ -360,7 +523,9 @@ mod tests {
             .statements
             .join("\n")
             .to_ascii_lowercase();
-        for forbidden in ["bearer", "token", "subject", "sender", "filename", "body", "url"] {
+        for forbidden in [
+            "bearer", "token", "subject", "sender", "filename", "body", "url",
+        ] {
             assert!(!v2.contains(forbidden), "column leak: {forbidden}");
         }
     }
@@ -368,36 +533,60 @@ mod tests {
     #[test]
     fn planner_refuses_unknown_ahead_downgrade_and_foreign_apps() {
         let fresh = DetectedSchema { version: 0 };
-        assert_eq!(plan_migration("drive", &fresh, 2), Err(MigrationRefusal::ForeignApp));
-        assert_eq!(plan_migration("mail", &fresh, 0), Err(MigrationRefusal::UnknownVersion));
-        assert_eq!(plan_migration("mail", &fresh, 3), Err(MigrationRefusal::AheadVersion));
-        let current = DetectedSchema { version: 2 };
-        assert_eq!(plan_migration("mail", &current, 1), Err(MigrationRefusal::Downgrade));
+        assert_eq!(
+            plan_migration("drive", &fresh, 3),
+            Err(MigrationRefusal::ForeignApp)
+        );
+        assert_eq!(
+            plan_migration("mail", &fresh, 0),
+            Err(MigrationRefusal::UnknownVersion)
+        );
+        assert_eq!(
+            plan_migration("mail", &fresh, 4),
+            Err(MigrationRefusal::AheadVersion)
+        );
+        let current = DetectedSchema { version: 3 };
+        assert_eq!(
+            plan_migration("mail", &current, 1),
+            Err(MigrationRefusal::Downgrade)
+        );
     }
 
     #[test]
     fn planner_plans_fresh_v1_and_current_stores() {
         let fresh = DetectedSchema { version: 0 };
-        let plan = plan_migration("mail", &fresh, 2).expect("fresh plan");
-        assert_eq!(plan.steps.iter().map(|s| s.target_version).collect::<Vec<_>>(), vec![1, 2]);
-        assert_eq!(plan.resulting_version, 2);
+        let plan = plan_migration("mail", &fresh, 3).expect("fresh plan");
+        assert_eq!(
+            plan.steps
+                .iter()
+                .map(|s| s.target_version)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(plan.resulting_version, 3);
 
         let v1 = DetectedSchema { version: 1 };
-        let plan = plan_migration("mail", &v1, 2).expect("v1 plan");
-        assert_eq!(plan.steps.iter().map(|s| s.target_version).collect::<Vec<_>>(), vec![2]);
+        let plan = plan_migration("mail", &v1, 3).expect("v1 plan");
+        assert_eq!(
+            plan.steps
+                .iter()
+                .map(|s| s.target_version)
+                .collect::<Vec<_>>(),
+            vec![2, 3]
+        );
 
-        let current = DetectedSchema { version: 2 };
-        let plan = plan_migration("mail", &current, 2).expect("current plan");
+        let current = DetectedSchema { version: 3 };
+        let plan = plan_migration("mail", &current, 3).expect("current plan");
         assert!(plan.steps.is_empty());
-        assert_eq!(plan.resulting_version, 2);
+        assert_eq!(plan.resulting_version, 3);
     }
 
     #[test]
     fn apply_migrations_creates_the_full_schema_and_version_row_atomically() {
         let dir = tempfile::tempdir().expect("tmpdir");
         let c = Connection::open(dir.path().join("m.db")).expect("open");
-        let v = apply_migrations(&c, "mail", 2).expect("apply to 2");
-        assert_eq!(v, 2);
+        let v = apply_migrations(&c, "mail", 3).expect("apply to 3");
+        assert_eq!(v, 3);
         for table in [
             "messages",
             "message_tags",
@@ -406,9 +595,10 @@ mod tests {
             "sync_issues",
             "meta_mail",
             "action_queue",
-            "recovery_artifacts",
-            "recovery_artifact_items",
-            "recovery_uploads",
+            "oc_attachments",
+            "oc_attachment_chunks",
+            "oc_attachment_writes",
+            "oc_attachment_parts",
             "optional_jobs",
             "attachment_transfers",
         ] {
@@ -429,7 +619,7 @@ mod tests {
                 |r| r.get(0),
             )
             .expect("version row");
-        assert_eq!(row, "2");
+        assert_eq!(row, "3");
         let fts: i64 = c
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='messages_fts'",
@@ -439,36 +629,38 @@ mod tests {
             .expect("fts");
         assert_eq!(fts, 1);
         // Re-applying on a current store is a clean no-op at the same version.
-        let again = apply_migrations(&c, "mail", 2).expect("idempotent reopen");
-        assert_eq!(again, 2);
+        let again = apply_migrations(&c, "mail", 3).expect("idempotent reopen");
+        assert_eq!(again, 3);
     }
 
     #[test]
     fn interrupted_step_rolls_back_and_retries() {
         let dir = tempfile::tempdir().expect("tmpdir");
         let c = Connection::open(dir.path().join("m.db")).expect("open");
-        // A store at v1 (apply only the v1 step through the public path by
-        // targeting a manifest version… the public entry always targets the
-        // bundled version, so simulate v1 by applying step 0 alone).
-        commit_step(&c, MAIL_MANIFEST_STEPS[0].statements, Some(1)).expect("v1");
+        for statement in MAIL_MANIFEST_STEPS[0].statements {
+            c.execute_batch(statement).unwrap();
+        }
+        c.execute_batch(include_str!("../tests/fixtures/legacy_capture.sql"))
+            .unwrap();
         let detected = detect_schema_version(&c).expect("detect");
         assert_eq!(detected.version, 1, "v1-only store is detected at v1");
         // Simulate an interrupted v2: optional_jobs exists, attachment_transfers
         // does not. Detection must report v1 (replayable), never a phantom v2.
-        c.execute_batch(MAIL_MANIFEST_STEPS[1].statements[0]).expect("partial v2");
+        c.execute_batch(MAIL_MANIFEST_STEPS[1].statements[0])
+            .expect("partial v2");
         let detected = detect_schema_version(&c).expect("detect");
         assert_eq!(detected.version, 1, "partial v2 must stay recoverable");
-        let v = apply_migrations(&c, "mail", 2).expect("recovery apply");
-        assert_eq!(v, 2);
+        let v = apply_migrations(&c, "mail", 3).expect("recovery apply");
+        assert_eq!(v, 3);
         let detected = detect_schema_version(&c).expect("detect");
-        assert_eq!(detected.version, 2);
+        assert_eq!(detected.version, 3);
     }
 
     #[test]
     fn downgrade_and_ahead_targets_are_refused_without_effects() {
         let dir = tempfile::tempdir().expect("tmpdir");
         let c = Connection::open(dir.path().join("m.db")).expect("open");
-        apply_migrations(&c, "mail", 2).expect("apply");
+        apply_migrations(&c, "mail", 3).expect("apply");
         let err = apply_migrations(&c, "mail", 1).expect_err("downgrade refused");
         assert!(err.to_string().contains("downgrade"), "{err}");
         let err = apply_migrations(&c, "mail", 9).expect_err("ahead refused");
@@ -477,6 +669,6 @@ mod tests {
         assert!(err.to_string().contains("foreign-app"), "{err}");
         // The store is untouched and still current.
         let detected = detect_schema_version(&c).expect("detect");
-        assert_eq!(detected.version, 2);
+        assert_eq!(detected.version, 3);
     }
 }

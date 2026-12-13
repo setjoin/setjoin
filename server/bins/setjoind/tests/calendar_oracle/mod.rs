@@ -552,7 +552,7 @@ async fn run_inner(route: &str, label: &str, fault: Option<&str>) -> Result<(), 
             keys: Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),
             store: Some(Arc::new(
-                setjoin_worker_adapters::recovery_worker::S3Store::new(
+                setjoin_worker_adapters::blob_store::S3Store::new(
                     &format!("http://{s3}"),
                     "mailblobs",
                     "test-access",

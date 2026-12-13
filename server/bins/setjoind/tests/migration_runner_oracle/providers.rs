@@ -83,7 +83,7 @@ impl Providers {
         s3: &fake_s3::DriveS3,
         label: &str,
     ) -> Result<(), BoxError> {
-        use setjoin_worker_adapters::recovery_worker::{ObjectStore, S3Store};
+        use setjoin_worker_adapters::blob_store::{ObjectStore, S3Store};
         let phase = if label.contains("compound") {
             "imap|ics|vcf"
         } else if label.contains("ics") {

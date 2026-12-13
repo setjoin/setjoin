@@ -210,6 +210,16 @@ impl GuardCore {
         db::store::meta_set(&conn, &self.key, &key, &value)
     }
 
+    /// Retire one key and the non-empty suffixes of a reserved namespace
+    /// atomically. Only trusted native callers can request this operation.
+    pub fn meta_retire(&self, key: &str, namespace: &str) -> Result<(), GuardError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| GuardError::Database("lock".into()))?;
+        db::store::meta_retire(&conn, key, namespace)
+    }
+
     /// Secure key/value remove — deletes the value if present.
     pub fn meta_delete(&self, key: String) -> Result<(), GuardError> {
         let conn = self

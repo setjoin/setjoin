@@ -1,6 +1,6 @@
 //! The content byte plane. Authorization completes before a lazy storage stream.
 use super::*;
-use crate::recovery_worker::S3Store;
+use crate::blob_store::S3Store;
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 pub(super) fn matches(r: &Request<Body>) -> bool {
     matches!(r.method().as_str(), "GET" | "HEAD")

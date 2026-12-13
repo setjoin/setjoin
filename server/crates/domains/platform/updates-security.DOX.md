@@ -31,6 +31,5 @@ invalid UTF-8 and redaction. Verify that database hosts exclude their
 ports and standby checks use the corresponding credentials. The
 [airgap cases](../../../bins/setjoind/tests/platform_airgap.rs) check
 backslash rejection and recovery of the previous bundle on a failed
-publish. Recovery requests with invalid idempotency return one 400
-problem. BZ003 maps to `access denied`.
+publish.
 Cases that run the wizard delete `deploy_remote_fence` before and after (the fence is durable).

@@ -1,6 +1,6 @@
 -- pgTAP: Issue #481 — Mailbox delete vs journaled mutation lock ordering & cascade 23503 fix.
 BEGIN;
-SELECT plan(47);
+SELECT plan(46);
 
 -- ───────────────────────────────────────────────────────────────────────────
 -- Fixture: divergent user_id != mailbox_id accounts with populated calendars,
@@ -400,13 +400,6 @@ SELECT ok(
   AND position('FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE' IN pg_get_functiondef('jmap_email_set_create(bigint,jsonb)'::regprocedure))
       < position('check_quota(' IN pg_get_functiondef('jmap_email_set_create(bigint,jsonb)'::regprocedure)),
   'jmap_email_set_create pre-locks mailboxes FOR UPDATE before check_quota'
-);
-
-SELECT ok(
-  position('FROM mailboxes WHERE id=v_prelock_mailbox_id FOR UPDATE' IN pg_get_functiondef('mail_recovery_artifact_ingest(bigint,uuid,text,text)'::regprocedure)) > 0
-  AND position('FROM mailboxes WHERE id=v_prelock_mailbox_id FOR UPDATE' IN pg_get_functiondef('mail_recovery_artifact_ingest(bigint,uuid,text,text)'::regprocedure))
-      < position('check_quota(' IN pg_get_functiondef('mail_recovery_artifact_ingest(bigint,uuid,text,text)'::regprocedure)),
-  'mail_recovery_artifact_ingest pre-locks mailboxes FOR UPDATE before check_quota'
 );
 
 SELECT ok(

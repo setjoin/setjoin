@@ -1,14 +1,14 @@
 # Blobs: receipts, protected audits and WORM retry qualification
 
-See the [Blobs contract](DOX.md) for the storage and recovery routes.
+See the [Blobs contract](DOX.md) for the blob and attachment routes.
 
 ## Recovery evidence and protected audits
 
 The [executor contract](../../pg/DOX.md#mail-effect-receipts-257265779)
 keeps F16 mutations in scoped transactions. They do not write
-`rust_operation_receipts`. Preserve signed continuity receipts, recovery
-inventory, idempotency and WORM retry state. On uncertain commit, retain
-the affected objects and withhold success. Never replay the command.
+`rust_operation_receipts`. Preserve upload accounting, promotion state
+and WORM retry state. On uncertain commit, retain staged objects and
+withhold success. Never replay the command.
 
 Check the absence of operation receipts separately from business rows. Assert the
 response, committed state, audit, notifications and external operations
@@ -19,10 +19,8 @@ The gateway's request and worker executors bind `DB_ENCRYPTION_KEY` and
 The scoped executor attaches trusted configuration to the verified transaction
 context and installs only those transaction-local settings. Request-controlled
 SET/set_config stays refused; pool reuse cannot carry another transaction's key.
-Recovery cleanup's `WorkerDatabase` also receives the trusted keys: its expiration
-reducer writes a protected core audit before the separate batch-selection and
-S3 phases. The [recovery worker test](../../../bins/setjoind/tests/recovery_worker.rs)
-checks the protected V3 checksum as well as the cleanup result.
+The [GC tests](../../../bins/setjoind/tests/blob_mark_and_sweep_gc.rs)
+check the worker's V3 audit writes when Object Lock refuses deletion.
 
 Use `setjoind` target `suite_blobs` for `attachment_transfer::`,
 `blob_download::` and `blob_read_conditions::`. Run them on the

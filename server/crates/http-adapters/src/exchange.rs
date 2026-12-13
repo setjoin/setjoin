@@ -674,7 +674,7 @@ fn language(headers: &hyper::HeaderMap) -> String {
 
 #[derive(Clone)]
 pub struct Artifacts {
-    pub store: Option<Arc<dyn crate::recovery_worker::ObjectStore>>,
+    pub store: Option<Arc<dyn crate::blob_store::ObjectStore>>,
     pub signer: Option<Arc<setjoin_mailboxes::exchange_artifact::ReceiptSigner>>,
     pub master: String,
     pub profile: setjoin_mailboxes::exchange_artifact::Profile,

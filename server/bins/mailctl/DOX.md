@@ -170,6 +170,11 @@ publication contracts. Validate the UUIDv4 header-only import key.
 
 ## Database backups and restore (#355)
 
+Unsynchronized rollback of a hypervisor database VM snapshot is unsupported.
+Use `mailctl backup` and `mailctl restore`, or use PostgreSQL WAL/PITR with
+coordinated blobs, configuration and keys. Verify the result on an isolated
+target. See the [evidence definitions](../../crates/backup/DOX.md#application-recovery).
+
 `backup-db` preserves owner-first DSN precedence, refuses argv secrets,
 separates URL/keyword conninfo passwords and sets only the child's PGPASSWORD.
 It validates a complete custom-format dump, uploads canonical and archival copies
@@ -204,10 +209,19 @@ checks this fallback without querying or mutating a database.
 The setjoin-schema crate embeds migrations from `sql/dbschema`. Direct schema
 tests derive the current and previous migrations from that catalog, check CLI
 output, preflight diagnostics and committed versions, and require rollback.
-When V314 is pending, the fixture installs the two worker-owned Office shims.
-Both must survive a check, cancellation and a version-insert failure, and both
-must disappear after a successful apply. Teardown restores the saved ledger
-rows with their original timestamps.
+The direct suite rebuilds the actual predecessor from the numbered files in
+[an isolated fixture](tests/schema_preimage.py) on the assigned loopback
+`TEST_DB_DSN`. It checks the database name, test marker and complete versions,
+preserves and restores the fixture, and requires eight client tables at V332
+and zero at V333. Never simulate an older schema by deleting its latest stamp.
+For the historical V314 rehearsal, verify both worker-owned Office shims,
+their OIDs and the ledger across rollback and success.
+
+Unsynchronized hypervisor DB VM snapshot rollback is unsupported. Use
+`mailctl backup`, [restore proof](../../../docs/guides/RESTORE_REHEARSAL.md)
+and coordinated PostgreSQL WAL/PITR. Check [V333 disposition](../../../docs/guides/UPGRADE_RECOVERY.md#before-crossing-v333)
+before destructive migration. Operator backup, restore and platform attestation
+are separate evidence. No client MIME upload participates in recovery.
 
 For the V313 upgrade rehearsal, run `python3 tests/direct_db.py v314-upgrade <mailctl>`
 from the mailctl crate with the V314 binary and an explicit `TEST_DB_DSN` for
@@ -242,7 +256,11 @@ conversion that retains the personal exception must fail, even with a global
 pipeline grant. Check all six V324 reducer blocks. The final ledger must
 reach the highest contiguous migration and remain unchanged on replay.
 Digests pin V321 and V322 history. Each current reducer is compared
-byte-for-byte with its latest `-- Source:` block in the forward migrations.
+byte-for-byte with its latest `-- Source:` block in the forward migrations,
+including each function in a partial-file delivery. A direct replay of V328
+must refuse to recreate the existing table and preserve its OID and the
+ledger. V333 must reject an unwrapped replay. Use one transaction so its
+opening lock protects all disposition checks.
 
 Bootstrap teardown uses the bounded fixture reset from `tests/backup_support.py`.
 Each generated drop runs in its own psql autocommit to release locks before

@@ -7,7 +7,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::args::{decode, Kind};
 use super::seam::{read, read_sql, resolve, write, write_sql, Type};
-use super::{always, Answer, Cx, Gate, Method, MethodError, Reply};
+use super::{Answer, Cx, Gate, Method, MethodError, Reply};
 
 pub(super) const METHODS: &[Method] = &[
     Method {
@@ -18,7 +18,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: false,
-        ready: always,
         run: get,
     },
     Method {
@@ -29,7 +28,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: true,
         state: false,
-        ready: always,
         run: open,
     },
     Method {
@@ -40,7 +38,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: true,
         state: true,
-        ready: always,
         run: lease,
     },
     Method {
@@ -51,7 +48,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: true,
         state: true,
-        ready: always,
         run: save,
     },
     Method {
@@ -62,7 +58,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: true,
         state: true,
-        ready: always,
         run: replace,
     },
     Method {
@@ -73,7 +68,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: false,
-        ready: always,
         run: comment_get,
     },
     Method {
@@ -84,7 +78,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: true,
         state: true,
-        ready: always,
         run: comment_set,
     },
 ];

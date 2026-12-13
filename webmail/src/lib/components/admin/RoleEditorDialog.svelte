@@ -99,7 +99,7 @@
 	 * or when global scope (no domain restriction) and any sensitive perm is selected.
 	 */
 	let requireType = $derived(
-		sensitiveKeys.some((k) => ['roles.manage', 'system.config', 'system.upgrade', 'system.recovery'].includes(k)) ||
+		sensitiveKeys.some((k) => ['roles.manage', 'system.config', 'system.upgrade'].includes(k)) ||
 			(domainScopeStr === '' && sensitiveKeys.length > 0)
 	);
 

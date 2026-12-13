@@ -6,7 +6,11 @@ test('Offline cache policy resumes a persisted native mailbox cursor on an allow
 		sessionStorage.setItem('linkCost', 'metered');
 		const db = {
 			isOpen: async () => true,
-			migrateStore: async () => ({ version: 2 }),
+			migrateStore: async (app: string, target: number) => {
+				if (app !== 'mail' || target !== 3) throw new Error('unexpected mail migration');
+				sessionStorage.setItem('mailSchema', String(target));
+				return { version: target };
+			},
 			query: async (_app: string, sql: string) => {
 				if (sql.includes('WHERE job_id = ?')) return [{
 					job_id: 'sync-mail:42', account_id: '42', coalescing_key: 'sync-mail:42', trigger_generation: 1,
@@ -23,7 +27,7 @@ test('Offline cache policy resumes a persisted native mailbox cursor on an allow
 			},
 		};
 		Object.defineProperty(window, 'setjoinNative', { value: {
-			version: 1, capabilities: ['mailDb'], db,
+			version: 2, capabilities: ['mailDb'], db,
 			secureStore: { get: async () => null }, deviceProof: async () => null,
 			networkCost: async () => {
 				sessionStorage.setItem('costObserved', 'true');
@@ -65,5 +69,6 @@ test('Offline cache policy resumes a persisted native mailbox cursor on an allow
 		window.dispatchEvent(new Event('focus'));
 	});
 	await expect.poll(() => page.evaluate(() => sessionStorage.getItem('cursor'))).toBe('days:30:delta:state:11');
+	expect(await page.evaluate(() => sessionStorage.getItem('mailSchema'))).toBe('3');
 	expect(syncCalls).toContainEqual({ accountId: '42', sinceState: '10', maxChanges: 64 });
 });

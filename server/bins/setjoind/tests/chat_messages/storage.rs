@@ -13,7 +13,7 @@ impl Storage {
         &self,
         image: Vec<u8>,
         case: &str,
-    ) -> Result<Arc<setjoin_worker_adapters::recovery_worker::S3Store>, BoxError> {
+    ) -> Result<Arc<setjoin_worker_adapters::blob_store::S3Store>, BoxError> {
         let requests = self.requests.clone();
         let missing = case == "storage_missing";
         let partial = case == "storage_partial";
@@ -54,7 +54,7 @@ impl Storage {
             }
         })
         .await;
-        let store = setjoin_worker_adapters::recovery_worker::S3Store::new(
+        let store = setjoin_worker_adapters::blob_store::S3Store::new(
             &format!("http://{endpoint}"),
             "mailblobs",
             "test-access",

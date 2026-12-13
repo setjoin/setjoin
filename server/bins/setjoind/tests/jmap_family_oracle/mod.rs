@@ -16,7 +16,6 @@ use setjoin_conformance::{
     fixture::{self, Account},
     harness::{BoxError, Db},
 };
-use setjoin_http_adapters::jmap::family::ContinuitySigner;
 use setjoin_http_adapters::jmap::push::WebSocketRoute;
 use setjoin_http_adapters::jmap::{JmapCommands, JmapRoute, JmapServices};
 use setjoin_http_adapters::TrustedProxies;
@@ -34,9 +33,6 @@ use expected::{Call, Step};
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub const CONTINUITY_KEY_ID: &str = "blobs1-test-continuity";
-pub const CONTINUITY_SEED: [u8; 32] = [0x22; 32];
-const BOOT: &str = "bba31885-d8f1-4c47-8753-56bf86e59807";
 const REQUEST_ID: &str = "jmap-live";
 
 type ResolveVariables = fn(&[String]) -> Result<Vec<(String, String)>, BoxError>;
@@ -60,7 +56,6 @@ pub struct Case {
     /// Values that must not occur in the observed response body.
     pub absent: &'static [&'static str],
     pub notify: &'static [&'static str],
-    pub restore_continuity: bool,
 }
 impl Case {
     /// A case with empty optional parts; fill the rest with struct update syntax.
@@ -85,7 +80,6 @@ impl Case {
             request,
             absent: &[],
             notify: &[],
-            restore_continuity: false,
         }
     }
 }
@@ -234,25 +228,6 @@ async fn ws_send(socket: &mut Socket, frame: &str) -> Result<String, BoxError> {
     }
 }
 
-type Continuity = (Option<String>, Option<String>, Option<String>);
-
-async fn save_continuity(owner: &Client) -> Result<Continuity, BoxError> {
-    let row = owner
-        .query_one(
-            "SELECT continuity_last_wall_clock::text, continuity_last_boot_epoch::text, \
-             continuity_last_boot_at::text FROM upgrade_control_state WHERE singleton",
-            &[],
-        )
-        .await?;
-    owner
-        .batch_execute(
-            "UPDATE upgrade_control_state SET continuity_last_wall_clock=NULL, \
-             continuity_last_boot_epoch=NULL, continuity_last_boot_at=NULL WHERE singleton",
-        )
-        .await?;
-    Ok((row.get(0), row.get(1), row.get(2)))
-}
-
 /// Keep account, mailbox and entity identifier spaces disjoint.
 pub const FLOORS: &[(&str, i64)] = &[
     ("users", 1_000_000),
@@ -305,11 +280,6 @@ pub async fn verify_journal(case: &Case, datatypes: &[&str]) -> Result<(), BoxEr
             .await?;
         toggles.push((*key, rows.first().map(|row| row.get::<_, bool>(0))));
     }
-    let continuity = if case.restore_continuity {
-        Some(save_continuity(&owner).await?)
-    } else {
-        None
-    };
     let mut fx = Fx {
         a,
         f,
@@ -335,7 +305,7 @@ pub async fn verify_journal(case: &Case, datatypes: &[&str]) -> Result<(), BoxEr
             .execute("UPDATE audit_policy SET level=$1 WHERE id=1", &[&level])
             .await?;
     }
-    let cleaned = cleanup(&owner, &fx, &toggles, continuity).await;
+    let cleaned = cleanup(&owner, &fx, &toggles).await;
     match outcome {
         Ok(res) => res?,
         Err(e) => std::panic::resume_unwind(e),
@@ -366,17 +336,11 @@ async fn execute(
             fx.seeds.push(id);
         }
     }
-    let mut services = JmapServices::new(
+    let services = JmapServices::new(
         common::patient_worker(db.worker.as_deref().ok_or("DB_WORKER_DSN required")?, 4)?,
         "mail.test".into(),
         52428800,
     );
-    services.continuity_boot = Some(BOOT.into());
-    services.continuity_signer = Some(Arc::new(ContinuitySigner::new(
-        CONTINUITY_KEY_ID.into(),
-        ring::signature::Ed25519KeyPair::from_seed_unchecked(&CONTINUITY_SEED)
-            .map_err(|_| "continuity key")?,
-    )));
     let denylist = common::loaded_denylist(db).await?;
     let commands = Arc::new({
         let exec = common::patient_exec(db.app.as_deref().ok_or("DB_APP_DSN required")?, 4)?;
@@ -507,15 +471,6 @@ impl Runner<'_> {
                 scope.mailbox(&["saved_searches", "quick_steps", "email_templates"]);
             }
             "reminder" => scope.mailbox(&["reminders"]),
-            "continuity" => {
-                scope.mailbox(&[
-                    "continuity_client_witnesses",
-                    "calendars",
-                    "tasks",
-                    "addressbooks",
-                ]);
-                scope.include("upgrade_control_state", "singleton");
-            }
             _ => return Err("missing family scope".into()),
         }
         Ok(scope)
@@ -602,9 +557,6 @@ impl Runner<'_> {
         for id in &scope.mailboxes {
             channels.insert(format!("{prefix}:{id}"));
         }
-        if self.case.restore_continuity {
-            channels.insert("continuity_signal_changed".to_owned());
-        }
         let mut socket = if frame_id.is_some() {
             Some(ws_open(self.address, token).await?)
         } else {
@@ -674,7 +626,7 @@ impl Runner<'_> {
             raw_args: raw.calls[0].1.get(),
         };
         let (name, args, created) = call
-            .expected(&mut effects, &actual)
+            .expected(&mut effects)
             .map_err(|err| format!("{} {step:?} {method}: {err}", self.case.name))?;
         let want = wire::answer(&state, frame_id, json!([[name, args, tuple[2]]]), created);
         check::same(
@@ -700,10 +652,7 @@ impl Runner<'_> {
                 return Err(format!("missing journal change for {kind}").into());
             }
         }
-        let quiet = effects.unchanged()
-            || self.case.kind == "entitlement-denied"
-            || method == "Continuity/get"
-            || (method == "Continuity/present" && self.case.kind == "invalid-input");
+        let quiet = effects.unchanged() || self.case.kind == "entitlement-denied";
         Ok((text, quiet))
     }
 }
@@ -718,7 +667,6 @@ async fn cleanup(
     owner: &Client,
     fx: &Fx,
     toggles: &[(&'static str, Option<bool>)],
-    continuity: Option<Continuity>,
 ) -> Result<(), BoxError> {
     let users = vec![fx.a.user, fx.f.user];
     let mailboxes = vec![fx.a.mailbox, fx.f.mailbox];
@@ -751,9 +699,8 @@ async fn cleanup(
     owner
         .batch_execute(&format!(
             "BEGIN; SET LOCAL session_replication_role=replica; \
-             DELETE FROM continuity_client_witnesses WHERE mailbox_id IN ({},{}); \
              DELETE FROM admin_audit_log WHERE user_id IN ({},{}); COMMIT;",
-            fx.a.mailbox, fx.f.mailbox, fx.a.user, fx.f.user
+            fx.a.user, fx.f.user
         ))
         .await?;
     for (key, value) in toggles {
@@ -775,16 +722,6 @@ async fn cleanup(
                     .await?;
             }
         }
-    }
-    if let Some((wall, boot, boot_at)) = continuity {
-        owner
-            .query_typed(
-                "UPDATE upgrade_control_state SET continuity_last_wall_clock = $1::text::timestamptz, \
-                 continuity_last_boot_epoch = $2::text::uuid, \
-                 continuity_last_boot_at = $3::text::timestamptz WHERE singleton",
-                &[(&wall, Type::TEXT), (&boot, Type::TEXT), (&boot_at, Type::TEXT)],
-            )
-            .await?;
     }
     // Shared (user-less) mailboxes a case seeded in the fixtures' domains
     // (#372, #374): their mail-work operations pin the fixture users

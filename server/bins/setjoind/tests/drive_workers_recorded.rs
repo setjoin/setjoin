@@ -5,8 +5,8 @@ use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
 use setjoin_pg::WorkerPool;
 use setjoin_worker_adapters::{
+    blob_store::S3Store,
     drive_workers::{DriveMaintenance, DrivePreview, PreviewBounds},
-    recovery_worker::S3Store,
 };
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};

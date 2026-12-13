@@ -267,7 +267,7 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 	it('shared-mailbox scope_revoked evicts ONLY InboxStore memory + sets accessRevoked=true without calling db.wipe("mail")', async () => {
 		const dbWipe = vi.fn();
 		window.setjoinNative = {
-			version: 1,
+			version: 2,
 			capabilities: ['mailDb'],
 			db: { open: vi.fn(), isOpen: vi.fn(), exec: vi.fn(), query: vi.fn(), wipe: dbWipe },
 		} as unknown as import('$lib/native/types').SetjoinNativeBridge;
@@ -862,7 +862,7 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 		const { __handleRawMessage, disconnect } = await import('$lib/jmap/websocket');
 		const wipeSpy = vi.fn(async () => {});
 		window.setjoinNative = {
-			version: 1,
+			version: 2,
 			capabilities: ['mailDb', 'drive', 'secureStore'],
 			secureStore: {
 				get: async (k: string) => (k === 'device_id' ? '42' : null),

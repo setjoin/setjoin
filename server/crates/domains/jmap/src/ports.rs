@@ -173,33 +173,10 @@ pub trait CalendarEgress: Send + Sync {
     fn send(&self, tx: TxFactory, actor: ActorId, method: &'static str, mail: Invitation);
 }
 
-/// A single object selected at HEAD. Applying the opaque ETag to the
-/// subsequent read prevents fetching a different representation.
-pub trait RecoveryObject: Send {
-    fn fetch<'a>(
-        self: Box<Self>,
-        reference: &'a str,
-        start: u64,
-        end: u64,
-        validator: hyper::header::HeaderValue,
-    ) -> BoxFuture<'a, Result<reqwest::Response, ()>>;
-}
-pub struct RecoveryHead {
-    pub size: u64,
-    pub etag: String,
-    pub object: Box<dyn RecoveryObject>,
-}
-
 pub trait JmapObjectStore: Send + Sync {
-    fn recovery_object<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<RecoveryHead, ()>>;
     fn stat_size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, String>>;
     fn read<'a>(&'a self, key: &'a str, max_bytes: usize)
         -> BoxFuture<'a, Result<Vec<u8>, String>>;
-    fn digest_object<'a>(
-        &'a self,
-        key: &'a str,
-        max_bytes: u64,
-    ) -> BoxFuture<'a, Result<(u64, String), String>>;
     fn stream_blob<'a>(
         &'a self,
         key: &'a str,

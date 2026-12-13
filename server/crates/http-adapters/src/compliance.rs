@@ -82,7 +82,7 @@ pub struct ComplianceRoute<K: KeySource + 'static> {
     pub exec: AppPool,
     pub worker: WorkerPool,
     pub jobs: SearchJobs,
-    pub store: Option<Arc<crate::recovery_worker::S3Store>>,
+    pub store: Option<Arc<crate::blob_store::S3Store>>,
     pub worm: Option<WormConfig>,
     pub keys: Arc<K>,
     pub issuer: String,
@@ -964,7 +964,7 @@ fn worm_legal_hold_enabled() -> bool {
 
 async fn apply_legal_hold(
     worker: &WorkerPool,
-    store: Option<&crate::recovery_worker::S3Store>,
+    store: Option<&crate::blob_store::S3Store>,
     held: &[db::HeldMessage],
     on: bool,
     legal_hold_enabled: bool,

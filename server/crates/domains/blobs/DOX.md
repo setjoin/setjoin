@@ -1,4 +1,4 @@
-# Blobs, attachments and recovery uploads (F16, #265)
+# Blobs and attachments (F16, #265)
 
 The Blobs crate owns F16 HTTP in `src/http/`, conditional streaming in
 `src/content.rs`, S3 in `src/store.rs`, retention in `src/retention.rs` and
@@ -7,16 +7,14 @@ credentials to the database interfaces. PL/pgSQL remains authoritative.
 
 ## Selection and admission
 
-Edge selects the ten F16 registrations. Blob and recovery paths mount under
-`/api` and `/mail-attachment` is root-pinned. GET also admits HEAD.
+Edge selects three F16 registrations. GET and PUT use `/api/blobs/{sha256}`.
+GET also serves `/mail-attachment/{sha256}` at the root. GET admits HEAD.
 No adapter forwards a consumed body or an attempted mutation.
 
 The host checks member admission and mints a scoped `UserPrincipal` through
-`TxFactory` before accepting uploads or opening bytes. Recovery also checks
-the session denylist. Missing, cold or revoked state denies the request before
-the readiness check. An unavailable control plane, missing storage on a
-storage-backed route or missing receipt verifier on begin returns 404 after
-admission. A verified raw item still needs a working scanner for finalization.
+`TxFactory` before accepting uploads or opening bytes. A client cache is
+never an authority for restoring mail after a database rollback. See the
+[backup contract](../../backup/DOX.md#application-recovery).
 
 `PolicyGateHttpAdapter` admits the dedicated attachment transfer surface.
 `admit_attachment` verifies its token. The handler checks the signed digest,
@@ -29,22 +27,11 @@ queries derive identity from verified context. Database rules R1–R4 apply.
 
 ## Transactions and storage
 
-HTTP mutations call scoped reducers through `TxFactory`. The trusted
-`$1` to `$3` bindings are mailbox, actor and internal operation ID.
-Targets start at `$4`. Data, audit, state and notifications commit
-together. A definite rollback uses the reducer's error classification.
-An unknown outcome returns 503 without a lookup ID. Deduplication or a
-no-op cannot by itself establish an earlier commit.
-
-| HTTP operation | Reducer and external effects |
-| --- | --- |
-| Blob PUT | Upload random `tmp/blob-upload/<32 hex>` object, verify measured SHA-256, call `blob_upload_account` (atomically enqueuing `blob.promote_recover` / `blob.promote_verify`), copy to canonical hash, cancel `blob.promote_recover`, remove temp object when no `blob.promote_verify` is pending. |
-| Recovery begin | Verify receipt and inventory, call `mail_recovery_upload_begin`. Session, items, reservation budgets, idempotency and consent audit commit atomically. |
-| Chunk PUT | Write deterministic quarantine key, call `mail_recovery_upload_chunk_record`. Row and both offsets are atomic. Exact replay writes nothing. |
-| Item commit | Assemble verified chunks to an exclusive 0600 file, upload canonical object, call `mail_recovery_upload_item_verify`. Remove quarantine keys only after acknowledged commit. |
-| Finalize | Read verified raw item, require scanner, parse MIME, call `mail_recovery_artifact_quarantine`. Artifact, session, ledger, audit and incident notification commit atomically. |
-| Abort | Call `mail_recovery_upload_abort`. Delete returned keys after acknowledged commit. Chunk rows remain for cleanup, including failed deletes. |
-| Fork consent | Call `mail_recovery_fork_consent`. Lock the artifact, check the device and affected-user or full-delegate authority, then record consent and audit. Repeat preserves the first consent. |
+The host passes a verified user, an operation ID and a typed
+`ACCOUNT_UPLOAD` contract to `run_user_write_contract_pipelined`.
+`blob_upload_account` commits the caller's charge, GC reactivation, durable
+promotion work and any state changes in one transaction. An unknown commit
+returns 503 without a lookup ID and retains staging for reconciliation.
 
 PUT uses a 100 MiB bounded exclusive 0600 spool, then streams the temporary
 object. Hash mismatch, reducer rollback or promote failure removes only that
@@ -59,31 +46,6 @@ arms Object Lock retention on the canonical key. The handler enqueues
 promotion. A successful lock records the expiry and a core audit. A refusal
 expedites the same work item for `WormArmConsumer` and keeps the successful 201
 response. Invalid mode or days returns `500 upload failed` before storage.
-
-Chunks accept the canonical signed-64-bit Content-Range grammar and at most
-256 KiB. Reads constrain session, item and chunk to the sealed uploading actor.
-After a known record rollback, probe the same owned coordinate. Only proven
-absence permits deletion. A failed probe or unknown commit retains the object.
-Item commit checks ordering, contiguity, every chunk digest/length and assembled
-digest/length. The temporary file is removed on return or cancellation.
-
-Finalization repeats the actor-owned raw-item read. A terminal replay returns the
-existing artifact without S3 or scanner I/O. Raw reads are bounded at 50 MiB.
-`ClamAV` mirrors `nINSTREAM`, 4096-byte frames, a 30-second deadline and connection
-cache, using TCP or Unix sockets. Scanner failure writes nothing. Infection and
-malformed MIME become rejected artifacts through the same reducer. The MIME
-projection retains raw transfer encoding, converts declared charset and
-bounds text/HTML fields at 64 KiB. Parsed message dates retain the existing validity window.
-
-Begin and fork commands accept one JSON object up to 1 MiB. Input names are
-case-sensitive. Reject unknown or duplicate fields, invalid UTF-8, unpaired
-surrogates, trailing input, positional arrays in place of objects and null
-strings. Apply the same rules to the receipt, its claims and blob digests,
-and inventory entries. The signed receipt retains its canonical representation.
-Parse nonzero UUIDs with `setjoin_contracts::ids::parse_nonzero_uuid`.
-Consent uses the shared BZ003 denial text. A foreign abort gets a generic
-500 and foreign chunk, commit and finalize get a generic 400. A terminal
-abort gets BZ002/403. A repeated abort retains the first audit and terminal state.
 
 ## Read paths
 
@@ -132,46 +94,31 @@ linked through the user's personal address book and verified by
 `blob_uploaded_by`. An upload alone gives no download authority. Deduplicated
 uploads record each additional uploader without a second quota charge. Only the
 linked contact is a GC root for its photo.
-JMAP HTTP upload/download/recovery reuse the same foundation read gate.
+JMAP HTTP upload and download reuse the same foundation read gate.
 The standard verifier never accepts this narrow token on ordinary routes.
 
-Recovery incident listing calls `mail_recovery_user_incident_list` with the
-verified principal through `TxFactory`. The handler ignores an invalid limit query.
-
-## Recovery cleanup worker
-
-The explicit `mail-recovery-cleanup` schedule runs at startup and hourly,
-independent of intake. The domain expires uploads and visits the oldest 256
-terminal chunks. The gateway locks the exact terminal row and verifies the
-schedule lease before a bounded S3 remove. Only an acknowledged removal
-permits `mail_recovery_chunk_cleanup_complete`. Deferred deletes and failed
-acknowledgements are reported to the supervisor and retry idempotently.
+## Object storage
 
 S3 uses `S3_ENDPOINT`, `S3_BUCKET` (mailblobs), `S3_ACCESS_KEY`, `S3_SECRET_KEY`,
 `S3_SECURE`, and corresponding `MINIO_*` fallbacks. Missing/partial credentials
 are anonymous. Scheme-less loopback defaults to HTTP. Remote
 endpoints require TLS. Scheme/secure conflicts fail startup. Private CAs use the
 system trust store. Object operations use bucket-region discovery and SigV4.
-Recovery readiness requires `CONTINUITY_SIGNING_KEY_FILE` (clean absolute path,
-one Ed25519 PKCS#8 PEM block) and `CONTINUITY_SIGNING_KEY_ID`. The receipt verifier
-uses canonical field order, sorted blob IDs and empty-blobs-null canonicalization,
-180-day maximum age plus five-minute skew, account/eligibility/artifact bindings
-and complete bounded inventory. `CLAMAV_ADDR` configures finalization's scanner.
 
 ## Verification
 
 Run `cargo test --locked -p setjoin-blobs` from `server/` for domain behavior.
-Run `suite_blobs` and `suite_recovery` through the server test lane with
+Run `suite_blobs` through the server test lane with
 `REQUIRE_DB=1` and disposable PG17 clones. The tests use loopback HTTP, the
 real adapters and reducers, distinct request and worker credentials and
-local storage and scanner peers. Each request checks the status, headers,
+a local storage peer. Each request checks the status, headers,
 bytes or JSON, scoped PostgreSQL rows, audit and notifications. Generated
 fields are bound to the request window, actor or related rows.
 
 The storage peer verifies signed object requests, staged bytes, promotions,
 cleanup and retention. Transfer cases check validator precedence, parts,
-stream interruption, cached reads and grant revocation. [Recovery incident tests](ORACLE.md) check user visibility. Other recovery cases
-check idempotency, reservations, artifact ownership and scanner frames.
+stream interruption, cached reads and grant revocation. [Storage tests](../../../bins/setjoind/tests/blob_store.rs)
+cover bucket regions, anonymous requests and isolated private CA trust.
 Use `suite_serial_drain` and the `suite_misc` GC, startup and dispatch
 cases for worker and router coverage.
 
@@ -192,7 +139,7 @@ settings stop the sweep.
 
 The host adapter `crates/worker-adapters/src/blob_gc.rs` commits the claim, then takes
 the digest advisory lock and `FOR UPDATE OF s, b`. A fresh READ COMMITTED
-statement checks live, quarantine, hold and retention roots. A new reference
+statement checks live, hold and retention roots. A new reference
 reactivates the row. The current schedule owner, fencing token and unexpired
 lease are checked under a shared row lock held through deletion. The domain
 bounds version-aware deletion at 5 seconds, HTTP at 4 seconds and the host

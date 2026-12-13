@@ -4,7 +4,7 @@ use super::seam::{
     not_found, parse_id_list, read, read_sql, resolve, set_batch, set_sql, since_state, write,
     write_sql, Cx, Type,
 };
-use super::{always, parse_arg, Answer, Gate, Method, MethodError, Reply};
+use super::{parse_arg, Answer, Gate, Method, MethodError, Reply};
 
 const CAPABILITY: &str = "urn:ietf:params:jmap:contacts";
 const APP: &str = "contacts";
@@ -23,7 +23,6 @@ const fn method(
         account: true,
         mutator,
         state,
-        ready: always,
         run,
     }
 }

@@ -28,7 +28,7 @@ describe('reconcile (over the store)', () => {
 
 	beforeEach(async () => {
 		vi.resetModules();
-		(window as never as { setjoinNative: { db: ReturnType<typeof fakeDb> } }).setjoinNative = { db: fakeDb() };
+		(window as unknown as { setjoinNative: object }).setjoinNative = { version: 2, capabilities: ['mailDb'], db: fakeDb() };
 		getStoreModule = await import('./store');
 		mod = await import('./reconcile');
 	});

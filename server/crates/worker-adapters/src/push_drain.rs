@@ -14,7 +14,7 @@
 //! Device tokens are decrypted in SQL (`push_decrypt_token`) under the session
 //! `app.encryption_key`, so the worker database must carry the audit keys.
 //! Provider transports and capability-URL scrubbing live in `setjoin-push`.
-use crate::{guest_mail, recovery_worker::ObjectStore};
+use crate::{blob_store::ObjectStore, guest_mail};
 use setjoin_pg::{Param, Row, Type, WorkerPool, WorkerTx};
 use std::{future::Future, sync::Arc, time::Duration};
 

@@ -1165,7 +1165,6 @@ const de: Record<string, string> = {
   "admin.sidebar.title": "Verwaltung",
   "admin.sidebar.dashboard": "Dashboard",
   "admin.sidebar.system": "System",
-  "admin.sidebar.recovery": "E-Mail-Wiederherstellung",
   "admin.sidebar.deploy": "Deployment",
   "admin.sidebar.users": "Benutzer",
   "admin.sidebar.mailboxes": "Postfächer",
@@ -4033,85 +4032,6 @@ const de: Record<string, string> = {
     "Der Offline-Zugriff für dieses Gerät wurde widerrufen.",
   "settings.offline.reason.default":
     "Offline-Mail ist durch eine Richtlinie deaktiviert oder für dieses Gerät nicht aktiviert.",
-
-  "settings.recovery.title": "E-Mail-Wiederherstellungskopie",
-  "settings.recovery.description":
-    "Bewahren Sie signierte, verschlüsselte Kopien vollständig geladener E-Mails auf diesem Gerät auf. Nach einem Server-Rollback entscheiden Sie, ob geeignete Kopien für einen administrativ geprüften Wiederherstellungsvorgang angeboten werden. Es wird nichts automatisch hochgeladen.",
-  "settings.recovery.opt_in":
-    "Wiederherstellungskopien auf diesem Gerät behalten",
-  "settings.recovery.coverage": "{count} E-Mails abgedeckt · {bytes}",
-  "settings.recovery.on_announce":
-    "E-Mail-Wiederherstellungskopien sind auf diesem Gerät aktiviert.",
-  "settings.recovery.off_announce":
-    "E-Mail-Wiederherstellungskopien sind deaktiviert. Vorhandene verschlüsselte Kopien bleiben bis zur regulären Aufbewahrungsbereinigung erhalten.",
-  "settings.recovery.incident":
-    "Administrativ geprüfte Wiederherstellungsanfrage:",
-  "settings.recovery.incident_expiry":
-    "Verfügbar bis {date}. Ohne Ihre Auswahl wird nichts gesendet.",
-  "settings.recovery.message_copy": "E-Mail {id} · {bytes}",
-  "settings.recovery.offer": "Diese verschlüsselte Kopie anbieten",
-  "settings.recovery.cancel": "Upload abbrechen",
-
-  // ── Admin → Client-gestützte E-Mail-Wiederherstellung ──
-  "admin.recovery.title": "E-Mail-Wiederherstellung",
-  "admin.recovery.subtitle":
-    "Prüfen Sie externe Rollback-Nachweise, öffnen Sie einen begrenzten Vorgang und akzeptieren Sie nur gescannte, freigegebene Artefakte.",
-  "admin.recovery.refresh": "Aktualisieren",
-  "admin.recovery.loading": "Wiederherstellungsnachweise werden geladen",
-  "admin.recovery.evidence_title": "Kontinuitätsnachweise",
-  "admin.recovery.local_timeline": "Lokale Zeitleiste",
-  "admin.recovery.installation": "Installation",
-  "admin.recovery.no_newer_timeline": "Keine glaubwürdige neuere Zeitleiste",
-  "admin.recovery.clock_not_enough":
-    "Eine reine Uhrabweichung kann die E-Mail-Annahme nicht öffnen. Ein authentifizierter Client muss signierte Nachweise eines neueren Serverstands vorlegen.",
-  "admin.recovery.signal_detail":
-    "Postfach {mailbox} · Zeitleiste {timeline} · beobachtet {observed}",
-  "admin.recovery.audit_reason": "Audit-Begründung",
-  "admin.recovery.expiry_hours": "Gültigkeit in Stunden (1–168)",
-  "admin.recovery.require_second_admin":
-    "Zweite Administratorin oder zweiten Administrator verlangen",
-  "admin.recovery.open_incident": "Wiederherstellungsvorgang öffnen",
-  "admin.recovery.incident_history": "Vorgangsverlauf",
-  "admin.recovery.action_reason":
-    "Begründung für die nächste Genehmigung, Schließung oder Annahme",
-  "admin.recovery.no_incidents": "Keine Wiederherstellungsvorgänge",
-  "admin.recovery.no_incidents_help":
-    "Vorgänge erscheinen hier, nachdem ein verifiziertes Signal einer neueren Zeitleiste geprüft wurde.",
-  "admin.recovery.incident_detail":
-    "{mailboxes} Postfächer · {quarantined} zur Prüfung · {accepted} angenommen · Ablauf {expires}",
-  "admin.recovery.review_artifacts": "Artefakte prüfen",
-  "admin.recovery.approve": "Genehmigen",
-  "admin.recovery.close": "Schließen",
-  "admin.recovery.quarantine_review": "Quarantäneprüfung",
-  "admin.recovery.no_artifacts": "Keine hochgeladenen Artefakte",
-  "admin.recovery.no_artifacts_help":
-    "Betroffene Personen müssen ausdrücklich eine abgedeckte native Wiederherstellungskopie anbieten, bevor hier etwas erscheint.",
-  "admin.recovery.no_subject": "(Kein Betreff)",
-  "admin.recovery.unknown_sender": "Unbekannter Absender",
-  "admin.recovery.artifact_detail": "Postfach {mailbox} · {bytes} Byte",
-  "admin.recovery.artifact_provenance":
-    "Zeitleiste {timeline} · Schadsoftware {malware}",
-  "admin.recovery.accept_fork":
-    "Zugelassenen Zweig als Wiederherstellungskopie annehmen",
-  "admin.recovery.accept": "Als Wiederherstellungskopie annehmen",
-  "admin.recovery.default_reason":
-    "Prüfung der Server-Rollback-Wiederherstellung",
-  "admin.recovery.default_action_reason":
-    "Wiederherstellungsnachweise und Quarantäneergebnis geprüft",
-  "admin.recovery.step_up_help":
-    "Wenn eine neue Zwei-Faktor-Autorisierung nötig ist, melden Sie sich mit zwei verifizierten Faktoren erneut an und versuchen Sie es noch einmal.",
-  "admin.recovery.status.open": "offen",
-  "admin.recovery.status.closed": "geschlossen",
-  "admin.recovery.status.expired": "abgelaufen",
-  "admin.recovery.status.uploading": "wird hochgeladen",
-  "admin.recovery.status.quarantined": "in Quarantäne",
-  "admin.recovery.status.accepted": "angenommen",
-  "admin.recovery.status.rejected": "abgelehnt",
-  "admin.recovery.status.deduplicated": "dedupliziert",
-  "admin.recovery.status.fork_conflict": "Zweigkonflikt",
-  "admin.recovery.status.tampered": "manipuliert",
-  "admin.recovery.status.infected": "infiziert",
-  "admin.recovery.status.clean": "unbedenklich",
 
   // ── Settings → Storage (#1b T7) ──
   "settings.storage.title": "Speicher",

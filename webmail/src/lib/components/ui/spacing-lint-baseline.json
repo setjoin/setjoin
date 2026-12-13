@@ -2426,9 +2426,6 @@
 		"width: min(520px,78vw)",
 		"width: min(600px,80vw)"
 	],
-	"routes/admin/(system)/recovery/+page.svelte": [
-		"max-width: 90rem"
-	],
 	"routes/admin/(system)/system/+page.svelte": [
 		"gap: 12px",
 		"gap: 12px",

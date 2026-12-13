@@ -35,8 +35,12 @@ mod approvals_startup;
 mod authz_defer_recorded;
 #[path = "blob_cleanup_startup.rs"]
 mod blob_cleanup_startup;
+#[path = "blob_dispatch.rs"]
+mod blob_dispatch;
 #[path = "blob_mark_and_sweep_gc.rs"]
 mod blob_mark_and_sweep_gc;
+#[path = "blob_store.rs"]
+mod blob_store;
 #[path = "booking_expiry_startup.rs"]
 mod booking_expiry_startup;
 #[path = "boot.rs"]
@@ -147,12 +151,6 @@ mod problem_bytes;
 mod proxy;
 #[path = "push_drain_startup.rs"]
 mod push_drain_startup;
-#[path = "recovery_dispatch.rs"]
-mod recovery_dispatch;
-#[path = "recovery_s3.rs"]
-mod recovery_s3;
-#[path = "recovery_worker.rs"]
-mod recovery_worker;
 #[path = "route_ownership.rs"]
 mod route_ownership;
 #[path = "rtc_unconfigured_recorded.rs"]

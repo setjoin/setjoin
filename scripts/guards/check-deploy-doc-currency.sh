@@ -139,6 +139,7 @@ declare -A NON_KOANF_ALLOW=(
 # configuration. Keep the exception narrow and self-verifying: each symbol is
 # accepted only while its canonical implementation source still contains it.
 declare -A DOCUMENTED_SYMBOL_SOURCE=(
+  [TEST_DB_DSN]="$ROOT/scripts/verify-all.sh"
   [REWIND_ATTEMPT]="$ROOT/scripts/deploy/transactional-upgrade-rehearsal.sh"
   [RUN_PREFIX]="$ROOT/scripts/deploy/unified-deployment-readiness.sh"
   [RAIL_APPS]="$ROOT/webmail/src/lib/nav/navConfig.ts"

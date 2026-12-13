@@ -39,9 +39,7 @@ function fakeDb() {
 		wipe: vi.fn(async (_a: string) => {
 			messages.clear(); meta.clear(); issues.length = 0; actionQueue.length = 0;
 		}),
-		// store-native init (r3 sql guard) applies MAIL_SCHEMA only through the
-		// authorized one-shot seam; ordinary exec refuses multi-statement batches.
-		execSchemaInit: vi.fn(async (_appKey: string, _schema: string) => {}),
+		migrateStore: vi.fn(async (_appKey: string, version: number) => ({ version })),
 		exec: vi.fn(async (_appKey: string, sql: string, params: unknown[] = []) => {
 			if (/^\s*CREATE/i.test(sql)) return 0;
 			if (/^\s*BEGIN\s*$/i.test(sql)) return 0;
@@ -123,7 +121,7 @@ describe('native outbox wiring', () => {
 		vi.resetAllMocks(); // clear persisted mock state (isOnline, client.emailSet, etc.) from prior test
 		vi.resetModules();
 		db = fakeDb();
-		(window as never as { setjoinNative: { db: ReturnType<typeof fakeDb> } }).setjoinNative = { db };
+		(window as unknown as { setjoinNative: object }).setjoinNative = { version: 2, capabilities: ['mailDb'], db };
 		client = await import('./client');
 		reconcile = await import('$lib/offline/reconcile');
 		offlineClient = await import('./offline-client');
@@ -211,7 +209,7 @@ describe('b1r2-011 offline account persistence', () => {
 		vi.resetAllMocks();
 		vi.resetModules();
 		db = fakeDb();
-		(window as never as { setjoinNative: { db: ReturnType<typeof fakeDb> } }).setjoinNative = { db };
+		(window as unknown as { setjoinNative: object }).setjoinNative = { version: 2, capabilities: ['mailDb'], db };
 		client = await import('./client');
 		offlineClient = await import('./offline-client');
 	});
@@ -418,7 +416,7 @@ describe('A8 drain wiring (bootstrap + reconnect)', () => {
 		vi.resetAllMocks(); // clear persisted mock state (isOnline, client.emailSet, etc.) from prior test
 		vi.resetModules();
 		db = fakeDb();
-		(window as never as { setjoinNative: { db: ReturnType<typeof fakeDb> } }).setjoinNative = { db };
+		(window as unknown as { setjoinNative: object }).setjoinNative = { version: 2, capabilities: ['mailDb'], db };
 		client = await import('./client');
 		offlineClient = await import('./offline-client');
 	});

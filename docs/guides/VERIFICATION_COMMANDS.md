@@ -4,6 +4,12 @@ Paths and commands below are relative to the repository root. Choose only the la
 relevant to the task and its required gates. Reuse valid unchanged evidence; this is a
 catalog, not an instruction to run every command after every edit.
 
+Run `bash scripts/verify-all.sh backup` for application backup, restore and
+upgrade checks. Supply an explicit, disposable loopback `TEST_DB_DSN` with the
+loaded schema and `max_locks_per_transaction >= 256`. The process tests replace
+and restore the test schema. Record [separate cluster proof](RESTORE_REHEARSAL.md)
+before claiming a working disaster recovery path.
+
 ## Review-boundary check discipline (owner 2026-09-23)
 
 Model review is gated on machine checks, not the reverse. Before handing a change to
@@ -35,7 +41,6 @@ configuration error is an evidence failure, not a clean result.
 - Server archive staging (no publishing): `scripts/deploy/package-server-release.sh` (stages Rust `setjoind`, `mailctl`, `asrbotd`, `setjoin-updater` and webmail); contract test `python3 scripts/deploy/test-package-server-release.py`
 - Toolchain-upgrade smoke: `bash scripts/deploy/post-upgrade-smoke.sh`
 - Three-stack deployment rehearsal: `RUN_PREFIX=<unique> bash scripts/deploy/unified-deployment-readiness.sh provision`; use `resume-provision` only for its guarded pre-install retry path.
-- Portable rewind after successful A/B provisioning and updater rehearsal: `RUN_PREFIX=<same> REWIND_ATTEMPT=<new> bash scripts/deploy/transactional-upgrade-rehearsal.sh rewind`.
 - Structural guards: `bash scripts/run-guards-selftest.sh && bash scripts/run-guards.sh --known-red scripts/guards-known-red.txt` (the lane's `guards` job; plain `run-guards.sh` treats every red guard as failure)
 - pgTAP suites: `bash scripts/ci/run-pgtap-lane.sh scripts/pgtap-known-red.txt -h HOST -p PORT -U USER -d DB` (the lane's `pgtap` job writes unified `sql/tests/*.pg` evidence to `test-results/pgtap/sql.tap`. Suites listed in `scripts/pgtap-known-red.txt` run and warn, and a listed suite that passes fails the ratchet)
 - Hot-context guard: `bash scripts/guards/check-agent-context-budget.sh` and `bash scripts/guards/check-agent-docs.sh`

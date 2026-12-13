@@ -2,18 +2,39 @@
 use crate::common;
 use hyper::{Request, Response};
 use serde_json::json;
+use setjoin_admin_adapters::platform_updates::PlatformUpdatesRoute;
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_http_adapters::{
     f16::{F16Config, F16Route},
-    recovery_begin::ReceiptKeys,
-    TrustedProxies,
+    jmap::{JmapCommands, JmapRoute, JmapServices},
+    Intercept, TrustedProxies,
 };
-use setjoin_worker_adapters::recovery_worker::S3Store;
+use setjoin_worker_adapters::blob_store::S3Store;
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
+// ARCH-042 §2. Verify each retired verb, implicit HEAD and method fallbacks
+// both at the adapter boundary and over the mounted HTTP listener.
+const RETIRED: &[(&str, &str)] = &[
+    ("GET", "/api/recovery/incidents"),
+    ("POST", "/api/recovery/uploads"),
+    ("DELETE", "/api/recovery/uploads/123"),
+    ("POST", "/api/recovery/uploads/123/finalize"),
+    ("PUT", "/api/recovery/uploads/123/items/raw"),
+    ("POST", "/api/recovery/uploads/123/items/raw/commit"),
+    ("POST", "/api/recovery/artifacts/123/fork-consent"),
+    ("GET", "/api/admin/system/recovery/incidents"),
+    ("POST", "/api/admin/system/recovery/incidents"),
+    ("GET", "/api/admin/system/recovery/signals"),
+    ("POST", "/api/admin/system/recovery/incidents/123/approve"),
+    ("POST", "/api/admin/system/recovery/incidents/123/close"),
+    ("GET", "/api/admin/system/recovery/incidents/123/artifacts"),
+    ("POST", "/api/admin/system/recovery/artifacts/123/accept"),
+    ("GET", "/jmap/recovery-raw/1/2"),
+];
+
 #[tokio::test]
 async fn every_f16_registration_dispatches_without_go() -> Result<(), common::BoxError> {
     run(false).await
@@ -31,7 +52,13 @@ async fn run(remote_auth: bool) -> Result<(), common::BoxError> {
     let a = fixture::account(&owner, "blobs1-dispatch").await?;
     let result = async {
         let denylist = common::loaded_denylist(&db).await?;
-        let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
+        let s3_hits = Arc::new(AtomicUsize::new(0));
+        let s3_counter = s3_hits.clone();
+        let s3 = common::fake_upstream(move |_| {
+            s3_counter.fetch_add(1, Ordering::SeqCst);
+            async { Response::new(common::full("")) }
+        })
+        .await;
         let count = Arc::new(AtomicUsize::new(0));
         let hits = count.clone();
         let go = common::fake_upstream(move |mut r| {
@@ -50,34 +77,70 @@ async fn run(remote_auth: bool) -> Result<(), common::BoxError> {
         .await;
         let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?;
-        let route = F16Route::new({
-            let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
-            F16Config {
-                tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
-                exec,
-                worker_exec: __tx_worker,
-                keys: Arc::new(common::recovery_keys()),
-                issuer: "mailserver".into(),
-                denylist: Some(denylist),
-                store: Arc::new(S3Store::new(
-                    &format!("http://{s3}"),
-                    "mailblobs",
-                    "test-access",
-                    "test-secret",
-                )?),
-                continuity: Some(Arc::new(ReceiptKeys::single("test", vec![0; 32]))),
-                scanner: None,
-                attachment_secret: b"blobs1-test-jwt-secret-for-recording".to_vec(),
-                attachment_previous_secret: None,
-            }
+        let worker = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
+        let store = Arc::new(S3Store::new(
+            &format!("http://{s3}"),
+            "mailblobs",
+            "test",
+            "test",
+        )?);
+        let keys = Arc::new(common::recovery_keys());
+        let factory = common::tx_factory_with(&exec, &worker);
+        let platform = PlatformUpdatesRoute::new(exec.clone(), keys.clone(), "mailserver".into())
+            .with_worker(worker.clone());
+        let mut services = JmapServices::new(worker.clone(), "mail.test".into(), 10 << 20);
+        services.store = Some(store.clone());
+        let jmap = JmapRoute::new(Arc::new(JmapCommands {
+            tx_factory: factory.clone(),
+            services: Some(Arc::new(services)),
+            worker: Some(worker.clone()),
+            exec: exec.clone(),
+            keys: keys.clone(),
+            issuer: "mailserver".into(),
+            denylist: Some(denylist),
+        }));
+        let route = F16Route::new(F16Config {
+            tx_factory: factory,
+            exec,
+            worker_exec: worker,
+            keys,
+            issuer: "mailserver".into(),
+            store,
+            attachment_secret: b"blobs1-test-jwt-secret-for-recording".to_vec(),
+            attachment_previous_secret: None,
         });
+        for &(method, path) in RETIRED {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(common::full(""))?;
+            assert!(
+                !route.matches(&request),
+                "F16 still matches {method} {path}"
+            );
+            assert!(
+                !platform.matches(&request),
+                "admin still matches {method} {path}"
+            );
+            assert!(
+                !jmap.matches(&request),
+                "JMAP still matches {method} {path}"
+            );
+        }
+        let mut member = hyper::HeaderMap::new();
+        assert!(!route.admits_member(member.clone(), "http").await);
+        member.insert(
+            "authorization",
+            format!("Bearer {}", common::recovery_token(a.user)).parse()?,
+        );
+        assert!(route.admits_member(member.clone(), "http").await);
         let g = Gateway::new(
             Config {
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::default().with(route),
+            RouteTable::default().with(route).with(platform).with(jmap),
         )?;
         let g = if remote_auth {
             let invalid = Gateway::new(
@@ -102,23 +165,6 @@ async fn run(remote_auth: bool) -> Result<(), common::BoxError> {
             ("GET", "/mail-attachment/invalid", "", 401),
             ("GET", "/api/blobs/invalid", "", 404),
             ("PUT", "/api/blobs/invalid", "", 400),
-            ("GET", "/api/recovery/incidents", "", 200),
-            ("POST", "/api/recovery/uploads", "{}", 400),
-            ("PUT", "/api/recovery/uploads/invalid/items/raw", "", 400),
-            (
-                "POST",
-                "/api/recovery/uploads/invalid/items/raw/commit",
-                "",
-                400,
-            ),
-            ("POST", "/api/recovery/uploads/invalid/finalize", "", 400),
-            ("DELETE", "/api/recovery/uploads/invalid", "", 400),
-            (
-                "POST",
-                "/api/recovery/artifacts/invalid/fork-consent",
-                "{}",
-                400,
-            ),
         ] {
             let response = common::send(
                 addr,
@@ -148,6 +194,27 @@ async fn run(remote_auth: bool) -> Result<(), common::BoxError> {
                 return Err(format!("{method} {path}: {actual} {bytes:?}").into());
             }
         }
+        for &(method, path) in RETIRED {
+            for verb in [method, "HEAD", "PATCH"] {
+                let request = Request::builder()
+                    .method(verb)
+                    .uri(path)
+                    .header("host", "mail.test")
+                    .header("origin", "http://mail.test")
+                    .header("authorization", &member["authorization"])
+                    .body(common::full(""))?;
+                let response = common::send(addr, request).await;
+                assert_eq!(response.status(), 404, "{verb} {path}");
+                assert!(!response.headers().contains_key("allow"), "{verb} {path}");
+                let body = common::body_bytes(response).await;
+                if verb == "HEAD" {
+                    assert!(body.is_empty(), "{verb} {path}");
+                } else {
+                    assert_eq!(body, "404 page not found\n", "{verb} {path}");
+                }
+            }
+        }
+        assert_eq!(s3_hits.load(Ordering::SeqCst), 0);
         let response = common::send(
             addr,
             Request::get("/_gateway/metrics").body(common::full(""))?,

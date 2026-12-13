@@ -67,6 +67,11 @@ mutation. Validate password policy before hashing.
 
 ## Roles and access governance (#278–281)
 
+Keep [known permissions and console access](src/roles.rs) aligned with the
+[sensitive permission list](src/idv2_ops.rs). The retired mail ingestion
+permission belongs to none of these lists. Operator backup and restore
+retain their own permissions.
+
 Role groups, memberships, effective permissions, access reviews and
 activation policy changes require `roles.manage`. Restrict scoped reads
 and writes to the assigned domain. Resolve effective permissions from

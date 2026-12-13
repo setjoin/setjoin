@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use super::args::{decode, Kind};
 use super::seam::{ics, read, read_sql, resolve, since_state, write, write_sql, Type};
-use super::{always, compact_json, Answer, Cx, Gate, Method, MethodError, Reply};
+use super::{compact_json, Answer, Cx, Gate, Method, MethodError, Reply};
 
 const MAIL_CAP: &str = "urn:ietf:params:jmap:mail";
 
@@ -22,7 +22,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: false,
-        ready: always,
         run: run_get,
     },
     Method {
@@ -33,7 +32,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: true,
-        ready: always,
         run: run_changes,
     },
     Method {
@@ -44,7 +42,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: true,
         state: true,
-        ready: always,
         run: run_set,
     },
     Method {
@@ -55,7 +52,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: true,
         state: true,
-        ready: always,
         run: run_action,
     },
     Method {
@@ -66,7 +62,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: false,
-        ready: always,
         run: run_collaborators_get,
     },
     Method {
@@ -77,7 +72,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: false,
-        ready: always,
         run: run_policy_get,
     },
     Method {
@@ -88,7 +82,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: true,
         state: true,
-        ready: always,
         run: run_policy_set,
     },
     Method {
@@ -99,7 +92,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: false,
-        ready: always,
         run: run_notification_preferences_get,
     },
     Method {
@@ -110,7 +102,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: true,
         state: true,
-        ready: always,
         run: run_notification_preferences_set,
     },
     Method {
@@ -121,7 +112,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: false,
-        ready: always,
         run: run_metrics_get,
     },
 ];

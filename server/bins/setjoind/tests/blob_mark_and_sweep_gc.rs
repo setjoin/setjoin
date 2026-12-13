@@ -5,9 +5,14 @@ use crate::common;
 
 use common::BoxError;
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_worker_adapters::{blob_cleanup::BlobCleanup, blob_gc::{BlobGcWorker, GcMode, PurgeOutcome, METRICS}, recovery_worker::{BlobDeleteOutcome, ObjectStore, S3Store}, supervisor::worm::{BlobPromoteConsumer, BlobReapRetryConsumer, WormArmConsumer}};
 use setjoin_http_adapters::blob_retention;
-use setjoin_pg::{AppPool, CommandOutcome, Type, WorkerPool};
+use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
+use setjoin_worker_adapters::{
+    blob_cleanup::BlobCleanup,
+    blob_gc::{BlobGcWorker, GcMode, PurgeOutcome, METRICS},
+    blob_store::{BlobDeleteOutcome, ObjectStore, S3Store},
+    supervisor::worm::{BlobPromoteConsumer, BlobReapRetryConsumer, WormArmConsumer},
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -205,7 +210,7 @@ impl ObjectStore for ControlledStore {
         _until: &'a str,
     ) -> Pin<
         Box<
-            dyn Future<Output = Result<(), setjoin_worker_adapters::recovery_worker::RetentionError>>
+            dyn Future<Output = Result<(), setjoin_worker_adapters::blob_store::RetentionError>>
                 + Send
                 + 'a,
         >,
@@ -214,7 +219,7 @@ impl ObjectStore for ControlledStore {
             if self.objects.lock().unwrap().contains_key(key) {
                 Ok(())
             } else {
-                Err(setjoin_worker_adapters::recovery_worker::RetentionError::NotFound)
+                Err(setjoin_worker_adapters::blob_store::RetentionError::NotFound)
             }
         })
     }
@@ -324,7 +329,7 @@ async fn mint_storage_admin(
 
 /// Scenario A: Tx 2B pauses inside fake-S3 DELETE while holding the per-sha256
 /// advisory lock. Concurrent uploaders (`blobs.rs` `account_upload`, `chat_unfurl`
-/// `unfurl_blob`, `recovery` `blob_gc_reactivate`, `storage::reimport_blob`) MUST
+/// `unfurl_blob`, `storage::reimport_blob`) MUST
 /// block on the advisory lock until Tx 2B finishes, then succeed cleanly after
 /// Tx 2B commits.
 #[tokio::test]
@@ -347,12 +352,7 @@ async fn scenario_a_uploaders_block_on_advisory_lock_during_tx2b_s3_delete() -> 
     let (admin_proof, admin_role_id) =
         mint_storage_admin(&owner, &app_factory, &app_exec, account.user, "race-a").await?;
 
-    for uploader in [
-        "blobs_put",
-        "chat_unfurl",
-        "recovery_verify",
-        "reimport_blob",
-    ] {
+    for uploader in ["blobs_put", "chat_unfurl", "reimport_blob"] {
         let digest = sha(&format!("scenario-a-{uploader}-{}", account.user));
         seed_purging_blob(&owner, &digest).await?;
         let store = ControlledStore::new();
@@ -371,7 +371,6 @@ async fn scenario_a_uploaders_block_on_advisory_lock_during_tx2b_s3_delete() -> 
             .map_err(|_| "pause channel closed")?;
 
         let app_f = app_factory.clone();
-        let worker_c = worker_exec.clone();
         let actor_c = actor.clone();
         let admin_c = admin_proof.clone();
         let sha_u = digest.clone();
@@ -411,16 +410,6 @@ async fn scenario_a_uploaders_block_on_advisory_lock_during_tx2b_s3_delete() -> 
                         "{uploader}: {out:?}"
                     );
                 }
-                "recovery_verify" => {
-                    let mut tx = worker_c.begin_read_write().await.expect("begin_read_write");
-                    tx.execute(
-                        "SELECT public.blob_gc_reactivate($1)",
-                        &[(&sha_u, Type::TEXT)],
-                    )
-                    .await
-                    .expect("recovery pre-put reactivate must succeed after Tx 2B commits");
-                    tx.commit().await.expect("commit recovery_verify");
-                }
                 "reimport_blob" => {
                     let out = setjoin_platform::storage::reimport_blob(
                         &app_f,
@@ -459,19 +448,17 @@ async fn scenario_a_uploaders_block_on_advisory_lock_during_tx2b_s3_delete() -> 
         );
         tokio::time::timeout(Duration::from_secs(5), uploader_task).await??;
 
-        if uploader != "recovery_verify" {
-            let exists: bool = owner
-                .query_one(
-                    "SELECT EXISTS (SELECT 1 FROM public.blobs WHERE sha256 = $1)",
-                    &[&digest],
-                )
-                .await?
-                .get(0);
-            assert!(
-                exists,
-                "{uploader}: fresh blobs row must exist after unblock"
-            );
-        }
+        let exists: bool = owner
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM public.blobs WHERE sha256 = $1)",
+                &[&digest],
+            )
+            .await?
+            .get(0);
+        assert!(
+            exists,
+            "{uploader}: fresh blobs row must exist after unblock"
+        );
         cleanup_blob(&owner, &digest).await;
     }
 
@@ -493,7 +480,7 @@ async fn scenario_a_uploaders_block_on_advisory_lock_during_tx2b_s3_delete() -> 
 
 /// Scenario B: Uploader interleaves BETWEEN Tx 2A (`claim_purging` -> `purging`)
 /// and Tx 2B (`purge_one`). Every uploader (`blobs.rs` `account_upload`,
-/// `chat_unfurl` `unfurl_blob`, `recovery` `verify_item`, `storage::reimport_blob`)
+/// `chat_unfurl` `unfurl_blob`, `storage::reimport_blob`)
 /// flips `blob_gc_state.gc_state` back to `active`, causing Tx 2B to abort with
 /// `AbortedReactivated` and perform **0 S3 deletes**.
 #[tokio::test]
@@ -517,12 +504,7 @@ async fn scenario_b_uploader_between_tx2a_and_tx2b_aborts_s3_delete() -> Result<
 
     let wdb = WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
 
-    for uploader in [
-        "blobs_put",
-        "chat_unfurl",
-        "recovery_verify",
-        "reimport_blob",
-    ] {
+    for uploader in ["blobs_put", "chat_unfurl", "reimport_blob"] {
         let digest = sha(&format!("scenario-b-{uploader}-{}", account.user));
         // Seed old unreferenced blob + mark eligible + run real Tx 2A claim_purging.
         owner
@@ -556,7 +538,6 @@ async fn scenario_b_uploader_between_tx2a_and_tx2b_aborts_s3_delete() -> Result<
 
         // Interleave uploader between Tx 2A and Tx 2B!
         let op = op_id(&format!("op-b-{uploader}-{digest}"));
-        let mut recovery_incident: Option<String> = None;
         match uploader {
             "blobs_put" => {
                 let out = setjoin_blobs::account_upload(
@@ -580,43 +561,6 @@ async fn scenario_b_uploader_between_tx2a_and_tx2b_aborts_s3_delete() -> Result<
                     &format!("mailblobs/{digest}"),
                     12,
                     "image/png",
-                    op,
-                )
-                .await;
-                assert!(matches!(out, CommandOutcome::Committed(_)), "{out:?}");
-            }
-            "recovery_verify" => {
-                let ids = owner
-                    .query_one(
-                        "SELECT gen_random_uuid()::text, gen_random_uuid()::text",
-                        &[],
-                    )
-                    .await?;
-                let incident: String = ids.get(0);
-                let session: String = ids.get(1);
-                recovery_incident = Some(incident.clone());
-                owner.execute(
-                    "INSERT INTO mail_recovery_incidents(id,installation_id,minimum_timeline,maximum_timeline,reason,opened_by,step_up_binding,expires_at,idempotency_key) \
-                     VALUES($1::text::uuid,gen_random_uuid(),1,1,'blob gc race test',$2,decode(repeat('aa',32),'hex'),now()+interval '1 day',gen_random_uuid())",
-                    &[&incident, &account.user],
-                ).await?;
-                owner.execute(
-                    "INSERT INTO mail_recovery_upload_sessions(id,incident_id,mailbox_id,uploading_user_id,device_id,artifact_identity,lineage_sha256,raw_mime_sha256,eligibility,declared_size,total_declared_size,next_offset,receipt,consented_at,expires_at,idempotency_key) \
-                     VALUES($1::text::uuid,$2::text::uuid,$3,$4,gen_random_uuid(),decode(repeat('aa',32),'hex'),decode(repeat('bb',32),'hex'),decode($5,'hex'),'received',12,12,12,'{}',now(),now()+interval '1 day',gen_random_uuid())",
-                    &[&session, &incident, &account.mailbox, &account.user, &digest],
-                ).await?;
-                owner.execute(
-                    "INSERT INTO mail_recovery_upload_items(session_id,item_id,role,sha256,declared_size,next_offset) \
-                     VALUES($1::text::uuid,'raw','raw',decode($2,'hex'),12,12)",
-                    &[&session, &digest],
-                ).await?;
-                let out = setjoin_blobs::verify_item(
-                    &app_factory,
-                    &actor,
-                    &session,
-                    "raw",
-                    &digest,
-                    None,
                     op,
                 )
                 .await;
@@ -668,14 +612,6 @@ async fn scenario_b_uploader_between_tx2a_and_tx2b_aborts_s3_delete() -> Result<
             "{uploader}: companion state must be active"
         );
 
-        if let Some(inc) = recovery_incident {
-            let _ = owner
-                .execute(
-                    "DELETE FROM mail_recovery_incidents WHERE id = $1::text::uuid",
-                    &[&inc],
-                )
-                .await;
-        }
         cleanup_blob(&owner, &digest).await;
     }
 
@@ -1966,12 +1902,8 @@ async fn supervisor_empty_cron_blob_cleanup_schedule_and_consumers() -> Result<(
         .with_drain_timeout(Duration::from_secs(5));
     let mut sup = setjoin_worker_adapters::supervisor::WorkerSupervisor::boot(sup_cfg).await?;
     // Exercise the REAL production schedule-registration builder with an empty `cron:` list!
-    let tasks = setjoind::runtime::build_supervised_schedule_tasks(
-        true,
-        "",
-        false,
-        Some(store.clone()),
-    )?;
+    let tasks =
+        setjoind::runtime::build_supervised_schedule_tasks(true, "", false, Some(store.clone()))?;
     let task_names: Vec<&str> = tasks.iter().map(|t| t.spec.task_name.as_str()).collect();
     assert_eq!(
         task_names,
@@ -2581,15 +2513,11 @@ async fn replaced_gc_claim_preserves_purging_bytes_until_the_current_worker_retr
         WorkerSupervisor::boot(SupervisorConfig::new(db.worker_dsn()).with_node_id("gc-worker"))
             .await?;
     let ctx = supervisor.ctx().clone();
-    let task = setjoind::runtime::build_supervised_schedule_tasks(
-        true,
-        "",
-        false,
-        Some(store.clone()),
-    )?
-    .into_iter()
-    .find(|task| task.spec.task_name == "blob-cleanup")
-    .ok_or("missing blob cleanup schedule")?;
+    let task =
+        setjoind::runtime::build_supervised_schedule_tasks(true, "", false, Some(store.clone()))?
+            .into_iter()
+            .find(|task| task.spec.task_name == "blob-cleanup")
+            .ok_or("missing blob cleanup schedule")?;
     let ScheduleHandler::Callback { handler, .. } = task.handler else {
         return Err("not a callback".into());
     };

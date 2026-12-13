@@ -6,9 +6,9 @@
 //! (`vault.open()`), `vault.unlockBiometric → honest false`, `vault.isEnrolled → honest false`.
 
 import type { NativeMailReply } from '../../../../webmail/src/lib/native/mailRead';
-import type { AttachmentTransferBridge } from '../../../../webmail/src/lib/native/types';
+import type { AttachmentCacheBridge, AttachmentTransferBridge } from '../../../../webmail/src/lib/native/types';
 
-export const BRIDGE_VERSION = 1;
+export const BRIDGE_VERSION = 2;
 
 /** Version of the `vault.*` sub-shape, independent of BRIDGE_VERSION (Model M
  *  OS-keystore custody; mirrors `webmail/src/lib/native/types.ts` VAULT_VERSION). */
@@ -29,7 +29,7 @@ export const DESKTOP_CAPABILITIES = [
   "deviceProof",
   "driveMirror",
   "drive",
-  "recoveryBlob",
+  "attachmentCache",
 ] as const;
 
 /** Drive P2's FolderMirror sub-shape version (mirrors DRIVE_MIRROR_VERSION in
@@ -123,8 +123,7 @@ export function buildBridge(invoke: Invoke) {
         invoke("db_is_open", appKey) as Promise<boolean>,
       exec: (appKey: string, sql: string, params: unknown[] = []) =>
         invoke("db_exec", appKey, sql, params) as Promise<number>,
-      // Authorized one-shot schema-init seam (med-offcore-sqlguard-001 r3):
-      // the only channel a multi-statement batch (MAIL_SCHEMA) may traverse.
+      // One-shot schema initialization for unmanaged stores. Mail requires v3.
       execSchemaInit: (appKey: string, sql: string) =>
         invoke("db_exec_schema_init", appKey, sql) as Promise<number>,
       // E4-I native transaction freeze: the authorized atomic job batch. The
@@ -160,42 +159,11 @@ export function buildBridge(invoke: Invoke) {
       cancel: (id) => invoke('attachment_transfer_cancel', id) as Promise<void>,
     } satisfies AttachmentTransferBridge,
 
-    recoveryBlob: {
-      writeBegin: (sha256: string, size: number) =>
-        invoke("recovery_blob_write_begin", sha256, size) as Promise<{
-          handle: string;
-          nextOffset: number;
-        }>,
-      writeChunk: (handle: string, offset: number, bytes: Uint8Array) =>
-        invoke(
-          "recovery_blob_write_chunk",
-          handle,
-          offset,
-          bytes,
-        ) as Promise<number>,
-      writeCommit: (handle: string) =>
-        invoke("recovery_blob_write_commit", handle) as Promise<string>,
-      writeAbort: (handle: string) =>
-        invoke("recovery_blob_write_abort", handle) as Promise<void>,
-      readOpen: (sha256: string) =>
-        invoke("recovery_blob_read_open", sha256) as Promise<{
-          handle: string;
-          size: number;
-        }>,
-      readChunk: (handle: string, offset: number, length: number) =>
-        invoke(
-          "recovery_blob_read_chunk",
-          handle,
-          offset,
-          length,
-        ) as Promise<Uint8Array>,
-      readClose: (handle: string) =>
-        invoke("recovery_blob_read_close", handle) as Promise<void>,
-      ref: (sha256: string) =>
-        invoke("recovery_blob_ref", sha256) as Promise<number>,
-      unref: (sha256: string) =>
-        invoke("recovery_blob_unref", sha256) as Promise<number>,
-    },
+    attachmentCache: {
+      offset: (sha256, size) => invoke("attachment_cache_offset", sha256, size) as Promise<number | null>,
+      stage: (id, origin, range, proof) => invoke("attachment_cache_stage", id, origin, range, proof) as Promise<void>,
+      commit: (id) => invoke("attachment_cache_commit", id) as Promise<number>,
+    } satisfies AttachmentCacheBridge,
 
     // HMAC secret is native-side only — JS receives { hmac } or null.
     deviceProof: (args: { deviceId: string; timestamp: string }) =>

@@ -10,9 +10,7 @@ use super::seam::{
     self, ics, not_found, parse_id_list, query, read, read_rows, read_sql, rsvp_on_behalf,
     send_imip, since_state, write, write_sql, ScopedQuery, Type,
 };
-use super::{
-    always, compact_json, parse_id, Answer, Cx, Gate, Handled, Method, MethodError, Reply,
-};
+use super::{compact_json, parse_id, Answer, Cx, Gate, Handled, Method, MethodError, Reply};
 
 const CAPABILITY: &str = "urn:ietf:params:jmap:calendars";
 const MAX_IMPORT_ICS_BYTES: usize = 1 << 20;
@@ -27,7 +25,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: false,
-        ready: always,
         run: get,
     },
     Method {
@@ -38,7 +35,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: false,
-        ready: always,
         run: query_events,
     },
     Method {
@@ -49,7 +45,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: true,
-        ready: always,
         run: changes,
     },
     Method {
@@ -60,7 +55,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: true,
         state: false,
-        ready: always,
         run: set,
     },
     Method {
@@ -71,7 +65,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: true,
         state: false,
-        ready: always,
         run: import_ics,
     },
     Method {
@@ -82,7 +75,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: false,
-        ready: always,
         run: free_busy,
     },
     Method {
@@ -93,7 +85,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: false,
-        ready: always,
         run: query_free_slots,
     },
     Method {
@@ -104,7 +95,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: true,
         state: false,
-        ready: always,
         run: rsvp,
     },
     Method {
@@ -115,7 +105,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: false,
-        ready: always,
         run: counter,
     },
     Method {
@@ -126,7 +115,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: false,
-        ready: always,
         run: get_shared,
     },
     Method {
@@ -137,7 +125,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: true,
         state: false,
-        ready: always,
         run: set_occurrence,
     },
     Method {
@@ -148,7 +135,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: false,
-        ready: always,
         run: resource_list,
     },
     Method {
@@ -159,7 +145,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: true,
         state: false,
-        ready: always,
         run: send_update,
     },
 ];

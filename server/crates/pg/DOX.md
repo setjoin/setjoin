@@ -138,11 +138,9 @@ atomic mailbox/user deletion. This also removes membership UID-ledger children,
 so subsequent standalone CLI dump/restore sees a valid schema and dataset.
 Provisioning's receipt ownership footer tolerates the loader's pre-baseline pass.
 
-`WorkerPool::with_audit_keys` uses that same named allowlist for recovery
-expiration's core audit. Keys are trusted worker deployment configuration;
-expiration commits before object selection and deletion in separate transactions.
-Workers use their own authority. The [recovery worker tests](../../bins/setjoind/tests/recovery_worker.rs)
-verify cleanup and require a V3 checksum on protected audits.
+`WorkerPool::with_audit_keys` accepts trusted worker configuration through
+the same named allowlist. The [blob GC tests](../../bins/setjoind/tests/blob_mark_and_sweep_gc.rs)
+exercise protected V3 audit writes when object retention prevents deletion.
 
 `AppPool::run_mailbox_effect_write` (#270) keeps the operation lock while
 allowing a bounded peripheral effect between transaction-scoped preflight
@@ -538,7 +536,7 @@ detect a reconnect even when they missed the intervening offline state.
     `session_revocations` and enforces strict `app.current_user_id` `TO setjoin_app` scoping.
   - `crates/pg/tests/rls_full_matrix.rs` reads `config/table-ownership-manifest.json`, asserts
     `0` pending RLS tables, `0` legacy cross-domain writes, and `open_pols.is_empty()` across all
-    197 scoped tables (68 `mailbox_scoped` + 129 `user_scoped`, including app SELECT-only `rule_applications` and SELECT/INSERT-only `blob_dedup_uploads`) with exact 1:1 coverage, refuses
+    190 scoped tables (61 `mailbox_scoped` + 129 `user_scoped`, including app SELECT-only `rule_applications` and SELECT/INSERT-only `blob_dedup_uploads`) with exact 1:1 coverage, refuses
     non-test databases unless explicitly opted in, serializes concurrent runs via
     `pg_advisory_lock`, and proves under live `setjoin_app` (`NOSUPERUSER NOBYPASSRLS`) with
     strictly divergent tenant IDs (`user_id != mailbox_id`): cross-tenant

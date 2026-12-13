@@ -50,8 +50,6 @@ mod platform_jobs_storage;
 mod platform_monitor;
 #[path = "platform_qualification.rs"]
 mod platform_qualification;
-#[path = "platform_recovery_admin.rs"]
-mod platform_recovery_admin;
 #[path = "platform_retired.rs"]
 mod platform_retired;
 #[path = "platform_setup.rs"]

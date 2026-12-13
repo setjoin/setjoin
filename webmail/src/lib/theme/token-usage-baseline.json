@@ -186,10 +186,6 @@
 		"routes/admin/(system)/office/+page.svelte": [
 			"--space-7"
 		],
-		"routes/admin/(system)/recovery/+page.svelte": [
-			"--surface-danger-subtle",
-			"--text-danger"
-		],
 		"routes/admin/mam/devices/+page.svelte": [
 			"--font-size-sm"
 		],
@@ -208,9 +204,6 @@
 		"routes/inbox/+page.svelte": [
 			"--surface-danger-subtle",
 			"--text-danger"
-		],
-		"routes/settings/+page.svelte": [
-			"--font-weight-semibold"
 		],
 		"routes/settings/booking/+page.svelte": [
 			"--surface-elevated"

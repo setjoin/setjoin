@@ -203,7 +203,6 @@ async fn executable_honors_route_budget_overrides_on_the_served_paths() {
         "MEET_GUEST_READ_RATE_LIMIT",
         "MEET_GUEST_WRITE_RATE_LIMIT",
         "SETUP_RATE_LIMIT",
-        "RECOVERY_UPLOAD_RATE_LIMIT",
         "TELEMETRY_RATE_LIMIT",
         "LINK_PROTECT_RATE_LIMIT",
     ] {
@@ -230,7 +229,6 @@ async fn executable_honors_route_budget_overrides_on_the_served_paths() {
         ("GET", "/api/public/meet/meeting/join-request/123"),
         ("POST", "/api/public/meet/meeting/join-request"),
         ("GET", "/setup/status"),
-        ("PUT", "/api/recovery/uploads/session/items/item"),
         ("POST", "/api/telemetry"),
         ("GET", "/link-protect"),
     ] {

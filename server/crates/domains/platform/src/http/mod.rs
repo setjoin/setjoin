@@ -5,7 +5,6 @@ pub mod deploy;
 pub mod input;
 pub mod jobs;
 pub mod office_response;
-pub mod recovery_admin;
 pub mod terms;
 pub mod updates;
 pub mod upgrades;

@@ -798,22 +798,7 @@ bypassing writer. BZ278–BZ281 registered in `reducererr.codeClass` +
 |----------|------|---------|----------------|----------------------|
 | `meeting_lobby_mint_fence` | meeting_lobby.sql | SECURITY DEFINER + worker ownership: the durable admitted re-mint window (the `identity_media_mint_fence` genre) behind `meeting_join_request_poll`'s BOTH admitted arms. Records the FIRST admitted mint per join request in `meeting_lobby_mint_fences` (one immutable row; CHECK-pinned 15-minute horizon = `admittedReMintWindow` = the V125 pending-expiry interval; the row derives `g:`/`u:` identity from the request itself, never the caller), fails closed BZ329 past the window (the poll catches it and answers its bare `{"state":"expired"}` shape), never extends, and never sweeps an expired row — the tombstone IS the closed marker, cascading with its request. `meeting_lobby_mint_fences` is FORCE RLS with ZERO policies (the `identity_media_admissions` deny-all posture) | join request id | none — the fence is a capability bound, not a business event (the admit decision was already pushed by `meeting_admit`) |
 
-## Client-assisted continuity and mail recovery (V180–V181; all flags default OFF)
-
-| Reducer | Purpose | Bound / authority |
-|---|---|---|
-| `continuity_admin_status` | Return sanitized local timeline/installation state and authenticated newer-timeline signals for the recovery console | `system.recovery`; bounded signal page; no mail content or client token |
-| `continuity_client_witness_record` | Verify account/installation scope and persist one replay-safe client witness observation | Account-bound token digest; newer timeline required for a credible signal |
-| `continuity_context_issue` | Issue the authoritative account/timeline/state/boot context used by compact client witnesses | Caller mailbox scope; dedicated continuity key metadata only |
-| `continuity_recovery_receipt_context` | Return exact immutable raw-MIME/blob inventory and timeline context before Go signs a receipt | Received or terminal-sent mail only; current owner/delegate scope |
-| `mail_recovery_authority` | Single internal authority helper for incident, user, mailbox, device, timeline, and approval admission | Intake flag, incident expiry/status, current ownership/delegation, and approval rechecked on every call |
-| `mail_recovery_incident_open`, `mail_recovery_incident_list`, `mail_recovery_incident_approve`, `mail_recovery_incident_close` | Open/list/approve/close a bounded recovery incident from credible witness digests | Unscoped `system.recovery`, reason, optional independent approver, ≤7-day expiry; close aborts incomplete sessions |
-| `mail_recovery_user_incident_list` | Show an affected user only approved/open incidents they may contribute to | Current user plus own/full-access mailbox scope; capped page |
-| `mail_recovery_upload_begin`, `mail_recovery_upload_chunk_record`, `mail_recovery_upload_item_verify`, `mail_recovery_upload_abort` | Idempotently admit a signed inventory, advance exact acknowledged offsets, verify item hashes, or abort | User/device/account/session/idempotency fenced; fixed-size/range/cumulative caps |
-| `mail_recovery_uploads_expire`, `mail_recovery_chunk_cleanup_complete` | Expire stale sessions and durably settle exact object-chunk cleanup | Worker-owned and safe while intake is OFF; terminal evidence retained |
-| `mail_recovery_artifact_quarantine`, `mail_recovery_artifact_list` | Classify verified exact bytes into quarantine and expose sanitized provenance for review | ClamAV-clean result required; tamper/dedup/fork classification is reducer-owned |
-| `mail_recovery_fork_consent` | Record explicit affected-user consent for one verified fork | Current user/mailbox authority; does not accept or ingest |
-| `mail_recovery_artifact_ingest` | Accept one verified quarantine artifact as a new recovered copy | Explicit admin resolution, user fork consent when needed, idempotent lineage; message/tag/state/audit/notify in one transaction; blob refcount trigger-owned |
+## Reducer errors
 
 All reducers use:
 ```sql

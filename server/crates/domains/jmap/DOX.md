@@ -159,12 +159,9 @@ before reading immutable metadata. An invalid account selector retains
 the owner's blob path. Preserve range framing, ETags and untrusted-content
 headers.
 
-Raw recovery and `Email/recoveryReceipt` commit global wall-clock and boot
-metadata via `continuity_recovery_receipt_context` in a scoped
-transaction. Release the transaction
-before bounded S3 verification and Ed25519 receipt signing. Resolve the
-primary or delegated mailbox separately. The global continuity row has
-no tenant owner. Recovery requires a valid operator signing key.
+The server does not issue or accept client ingestion receipts. Removed
+methods yield `unknownMethod` per call. The other calls in a valid HTTP or
+WebSocket batch still run. See the [batch tests](../../../bins/setjoind/tests/jmap_batch_delegate.rs).
 
 Attachment transfer accepts one JSON object of at most 4,096 bytes with
 exactly the string fields `accountId` and `sha256`. Reject repeated keys
@@ -277,8 +274,7 @@ more than 200 attachments with 413 and stops at 1 GiB.
 ## Wave 1.8c cutover (#546c)
 
 Keep typed `SqlContract` entries in [src/sql.rs](src/sql.rs).
-Use `TxFactory` with the required mailbox capability. `EMAIL_GET` and
-the continuity receipt operations use `SqlScope::MailboxAuditedRead`
+Use `TxFactory` with the required mailbox capability. `EMAIL_GET` uses `SqlScope::MailboxAuditedRead`
 through `run_mailbox_audited_read_contract`. Unsubscribe uses
 `rust_jmap_unsubscribe_record` bound to the current user. Submission
 prelocks the user, then the mailbox, before locking draft messages.

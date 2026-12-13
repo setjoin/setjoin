@@ -24,13 +24,8 @@ export interface NativeBinding {
   dbIsOpen(appKey: string): boolean;
   dbExec(appKey: string, sql: string, paramsJson: string): number;
   /**
-   * Authorized schema-initialization seam (med-offcore-sqlguard-001 r3): the
-   * ONLY way a multi-statement batch (e.g. MAIL_SCHEMA) executes. Ordinary
-   * `dbExec` refuses multi-statement payloads; the batch is validated
-   * statement-by-statement inside offline-core and the path is one-shot per
-   * open store connection. Required member: the shared native_impl.rs exports
-   * `db_exec_schema_init` in both napi twins — like `driveSetConfinement`, an
-   * optional projection could never supply the missing native export.
+   * One-shot validated schema batch for unmanaged stores. Managed mail
+   * opens through the native migration before the bridge can query it.
    */
   dbExecSchemaInit(appKey: string, sql: string): number;
   /**
@@ -61,25 +56,8 @@ export interface NativeBinding {
   dbMigrateStore(appKey: string, targetVersion: number): string;
   dbQuery(appKey: string, sql: string, paramsJson: string): string;
   dbWipe(appKey: string): void;
-  recoveryBlobWriteBegin?(appKey: string, sha256: string, size: number): string;
-  recoveryBlobWriteChunk?(
-    appKey: string,
-    handle: string,
-    offset: number,
-    bytes: Buffer,
-  ): number;
-  recoveryBlobWriteCommit?(appKey: string, handle: string): string;
-  recoveryBlobWriteAbort?(appKey: string, handle: string): void;
-  recoveryBlobReadOpen?(appKey: string, sha256: string): string;
-  recoveryBlobReadChunk?(
-    appKey: string,
-    handle: string,
-    offset: number,
-    length: number,
-  ): Buffer;
-  recoveryBlobReadClose?(appKey: string, handle: string): void;
-  recoveryBlobRef?(appKey: string, sha256: string): number;
-  recoveryBlobUnref?(appKey: string, sha256: string): number;
+  attachmentCacheOffset(sha256: string, size: number): number | null;
+  attachmentCacheAppend(sha256: string, size: number, offset: number, bytes: Buffer): number;
   // Drive P3 secure-vault byte plane (ARCH-017). The four that stream a whole
   // file/chunk are `AsyncTask`s on the Rust side — they resolve as real
   // Promises here, unlike every sync member above/below (a sync call would
@@ -126,8 +104,7 @@ export interface NativeBinding {
 /**
  * Load the built napi-rs module (`index.js` glue + platform `.node` produced by
  * `napi build` in `clients/rust/desktop-native/`). Throws a clear error when
- * the crate hasn't been built; handler code takes the binding as an injected
- * parameter, so tests never reach here.
+ * the crate hasn't been built; handler code also accepts an injected binding for tests.
  */
 export function loadNativeBinding(baseDirOverride?: string): NativeBinding {
   // Packaged: the napi glue (`index.js` + platform `.node`) is shipped as an
@@ -147,7 +124,16 @@ export function loadNativeBinding(baseDirOverride?: string): NativeBinding {
     );
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    return require(modulePath) as NativeBinding;
+    const binding = require(modulePath) as NativeBinding;
+    // A pre-v2 addon may open a managed store without the v3 cutover.
+    // Reject mixed packages before any mail file is touched.
+    if (
+      typeof binding.attachmentCacheOffset !== "function" ||
+      typeof binding.attachmentCacheAppend !== "function"
+    ) {
+      throw new Error("desktop-native is missing the v2 attachment cache");
+    }
+    return binding;
   } catch (e) {
     throw new Error(
       `desktop-native module not loadable from ${modulePath}: run \`napi build\` in clients/rust/desktop-native (${String(e)})`,

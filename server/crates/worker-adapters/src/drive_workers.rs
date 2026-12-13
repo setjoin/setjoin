@@ -8,7 +8,7 @@
 //! and the canonical-orphan reaper keep Go's two-transaction shape with the
 //! per-key advisory lock held across the storage delete (ARCH-028 exception:
 //! the unit spans an S3 call, so no reducer can own it).
-use crate::recovery_worker::{ListedObject, ObjectStore, S3Store};
+use crate::blob_store::{ListedObject, ObjectStore, S3Store};
 use setjoin_pg::{Type, WorkerPool, WorkerTx};
 use sha2::{Digest, Sha256};
 use std::{future::Future, sync::Arc, time::Duration};

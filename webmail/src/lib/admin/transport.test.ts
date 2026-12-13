@@ -114,11 +114,11 @@ describe('admin transport ownership boundaries', () => {
 			/^export(?:\s+type)?\s+\{([^}]+)\}\s+from/gm
 		)].flatMap((match) => match[1].split(',').map((name) => name.trim()));
 		const publicExports = [...directExports, ...compatibilityExports];
-		// 419: AdminRuleUpdateInput (#833 EdgeContract cutover for adminRuleUpdate)
-		// joined the public surface deliberately alongside adminPathSegment (418).
-		// Bump ONLY with a reviewed, named addition.
-		expect(publicExports).toHaveLength(419);
-		expect(new Set(publicExports).size).toBe(419);
+		// #777 removes the four MailRecovery DTOs and six adminMailRecovery
+		// functions from the 419 exports at #833. Keep the inventory exact.
+		expect(publicExports).toHaveLength(409);
+		expect(new Set(publicExports).size).toBe(409);
+		expect(publicExports.filter(name => /^(?:admin)?MailRecovery/.test(name))).toEqual([]);
 		expect(compatibilityExports).toEqual([
 			'adminFetch',
 			'adminHealth',

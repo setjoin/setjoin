@@ -21,10 +21,6 @@ function fakeDb() {
 	// action_queue: id -> { type, payload, status, attempts }
 	const actionQueue: Array<{ id: number; type: string; payload: string; status: string; attempts: number }> = [];
 	let aqSeq = 1;
-	// r4: init() probes sqlite_master for the stored recovery_artifacts DDL (U6
-	// upgrade check). null = fresh store (no row yet); a string = stored DDL.
-	let recoveryDdl: string | null = null;
-
 	// Parse "SET col = ?, col2 = ?" from an UPDATE statement and apply to row.
 	// Also parses "version = version + 1" (increment) and "dirty_fields = ?".
 	function applyUpdate(sql: string, params: unknown[], row: Record<string, unknown>): void {
@@ -52,9 +48,7 @@ function fakeDb() {
 	return {
 		open: vi.fn(async (_appKey: string) => {}),
 		isOpen: vi.fn(async (_appKey: string) => false), // force init() to open + migrate
-		// r3 sql guard: MAIL_SCHEMA is applied only through the authorized
-		// one-shot schema-init seam; the fake applies nothing (real DDL/FTS
-		// behaviour is covered by offline-core's store_test).
+		migrateStore: vi.fn(async (_appKey: string, version: number) => ({ version })),
 		execSchemaInit: vi.fn(async (_appKey: string, _schema: string) => 0),
 		exec: vi.fn(async (_appKey: string, sql: string, params: unknown[] = []) => {
 			if (/^\s*CREATE/i.test(sql)) return 0; // TS schema migration — no-op in the fake
@@ -148,13 +142,6 @@ function fakeDb() {
 			if (/FROM action_queue WHERE status\s*=\s*'pending'/i.test(sql)) {
 				return actionQueue.filter((r) => r.status === 'pending');
 			}
-			// init()'s schema-detection probe (r4 + E4-I versioned migrations):
-			// plain SELECT over the schema metadata. Rows carry {name, sql} so
-			// the E4-I detector can distinguish recovery_artifacts DDL from the
-			// optional_jobs/attachment_transfers tables in one probe.
-			if (/FROM sqlite_master/i.test(sql)) {
-				return recoveryDdl === null ? [] : [{ name: 'recovery_artifacts', sql: recoveryDdl }];
-			}
 			// r4: NO catch-all. An unrecognized statement must fail loudly so this
 			// suite catches any SQL the store issues that the fake (and the real
 			// bridge allowlists) have not vetted — the old `return []` here masked
@@ -162,10 +149,6 @@ function fakeDb() {
 			// (med-offcore-sqlguard-001 r4).
 			throw new Error(`fake db: unmatched query: ${sql}`);
 		}),
-		// Test hook for the U6-probe state (see recoveryDdl above).
-		setRecoveryDdl: (ddl: string | null) => {
-			recoveryDdl = ddl;
-		},
 		wipe: vi.fn(async (_appKey: string) => { messages.clear(); fts.clear(); meta.clear(); messageTags.clear(); actionQueue.length = 0; }),
 	};
 }
@@ -186,7 +169,7 @@ describe('offline store interface', () => {
 	});
 
 	it('native store upserts, lists, and body-searches', async () => {
-		(window as never as { setjoinNative: { db: ReturnType<typeof fakeDb> } }).setjoinNative = { db: fakeDb() };
+		(window as unknown as { setjoinNative: object }).setjoinNative = { version: 2, capabilities: ['mailDb'], db: fakeDb() };
 		const { isOfflineAvailable: check, getStore: gs } = await import('./store');
 		expect(check()).toBe(true);
 		const store = gs()!;
@@ -207,7 +190,7 @@ describe('offline store interface', () => {
 	// `SET col = ?` list + WHERE version) — the canonical regression is the
 	// mark-read-offline-while-tag-added case: neither change is lost.
 	it('mergeServerDelta merges only changed columns, never whole-record (F1)', async () => {
-		(window as never as { setjoinNative: { db: ReturnType<typeof fakeDb> } }).setjoinNative = { db: fakeDb() };
+		(window as unknown as { setjoinNative: object }).setjoinNative = { version: 2, capabilities: ['mailDb'], db: fakeDb() };
 		const { getStore: gs } = await import('./store');
 		const store = gs()!;
 		await store.init();
@@ -231,7 +214,7 @@ describe('offline store interface', () => {
 	});
 
 	it('mergeServerDelta skips a stale (lower-version) delta and reports absent (F4)', async () => {
-		(window as never as { setjoinNative: { db: ReturnType<typeof fakeDb> } }).setjoinNative = { db: fakeDb() };
+		(window as unknown as { setjoinNative: object }).setjoinNative = { version: 2, capabilities: ['mailDb'], db: fakeDb() };
 		const { getStore: gs } = await import('./store');
 		const store = gs()!;
 		await store.init();
@@ -245,7 +228,7 @@ describe('offline store interface', () => {
 	});
 
 	it('pendingMessageIds returns ids from action_queue (F2 seam)', async () => {
-		(window as never as { setjoinNative: { db: ReturnType<typeof fakeDb> } }).setjoinNative = { db: fakeDb() };
+		(window as unknown as { setjoinNative: object }).setjoinNative = { version: 2, capabilities: ['mailDb'], db: fakeDb() };
 		const { getStore: gs } = await import('./store');
 		const store = gs()!;
 		await store.init();
@@ -259,7 +242,7 @@ describe('offline store interface', () => {
 	});
 
 	it('listPendingOps returns full action objects; ackOp removes them; failOp increments attempts', async () => {
-		(window as never as { setjoinNative: { db: ReturnType<typeof fakeDb> } }).setjoinNative = { db: fakeDb() };
+		(window as unknown as { setjoinNative: object }).setjoinNative = { version: 2, capabilities: ['mailDb'], db: fakeDb() };
 		const { getStore: gs } = await import('./store');
 		const store = gs()!;
 		await store.init();
@@ -287,7 +270,7 @@ describe('offline store interface', () => {
 	it('init() passes a crypto profile as the second arg to db.open (A4 delta)', async () => {
 		// Default stub returns empty JSON → fetchCryptoProfile yields 'standard'.
 		const fake = fakeDb();
-		(window as never as { setjoinNative: { db: ReturnType<typeof fakeDb> } }).setjoinNative = { db: fake };
+		(window as unknown as { setjoinNative: object }).setjoinNative = { version: 2, capabilities: ['mailDb'], db: fake };
 		const { getStore: gs } = await import('./store');
 		await gs()!.init();
 		// db.open is called with (appKey, profile) — profile must be 'standard' or 'SMx'.
@@ -296,62 +279,30 @@ describe('offline store interface', () => {
 		expect(['standard', 'SMx']).toContain(openCalls[0][1]);
 	});
 
-	it('init() applies MAIL_SCHEMA through the authorized execSchemaInit seam, never exec (r3 sql guard)', async () => {
+	it('initializes only through native v3 and never supplies schema SQL or PRAGMAs', async () => {
 		const fake = fakeDb();
-		(window as never as { setjoinNative: { db: ReturnType<typeof fakeDb> } }).setjoinNative = { db: fake };
+		(window as unknown as { setjoinNative: object }).setjoinNative = { version: 2, capabilities: ['mailDb'], db: fake };
 		const { getStore: gs } = await import('./store');
 		await gs()!.init();
-		// Exactly one schema-init call carrying the multi-statement DDL…
-		const initCalls = fake.execSchemaInit.mock.calls as unknown[][];
-		expect(initCalls).toHaveLength(1);
-		expect(initCalls[0][0]).toBe('mail');
-		expect(String(initCalls[0][1])).toContain('CREATE TABLE IF NOT EXISTS messages');
-		// …and ordinary exec must never see a multi-statement payload.
-		for (const [sql] of fake.exec.mock.calls as unknown[][]) {
-			expect(String(sql).split(';').filter((part) => part.trim().length > 0)).toHaveLength(1);
-		}
-	});
-
-	it('init() probes sqlite_master via a plain SELECT and never issues PRAGMA (r4)', async () => {
-		const fake = fakeDb();
-		(window as never as { setjoinNative: { db: ReturnType<typeof fakeDb> } }).setjoinNative = { db: fake };
-		const { getStore: gs } = await import('./store');
-		await gs()!.init();
-		// The ONLY query init() issues is the sqlite_master probe — the old
-		// `PRAGMA table_info(recovery_artifacts)` read was rejected by every
-		// shell gate (Electron db_query allowlist, offline-core allowlist) and
-		// made every real initialization fail (med-offcore-sqlguard-001 r4).
-		const queryCalls = fake.query.mock.calls as unknown[][];
-		expect(queryCalls).toHaveLength(1);
-		expect(String(queryCalls[0][1])).toMatch(/FROM sqlite_master/);
-		// Fresh store: the authorized batch carries NO upgrade ALTER.
-		const initCalls = fake.execSchemaInit.mock.calls as unknown[][];
-		expect(initCalls).toHaveLength(1);
-		expect(String(initCalls[0][1])).not.toContain('ALTER TABLE');
-		// No PRAGMA anywhere, on any bridge call init() makes.
-		const allSql = [
-			...queryCalls.map((c) => c[1]),
-			...initCalls.map((c) => c[1]),
-			...(fake.exec.mock.calls as unknown[][]).map((c) => c[1]),
-		];
-		for (const sql of allSql) {
-			expect(String(sql)).not.toMatch(/PRAGMA/i);
-		}
+		expect(fake.migrateStore).toHaveBeenCalledExactlyOnceWith('mail', 3);
+		expect(fake.execSchemaInit).not.toHaveBeenCalled();
+		expect(fake.query).not.toHaveBeenCalled();
+		expect(fake.exec).not.toHaveBeenCalled();
 	});
 
 	it('fake db rejects unmatched queries instead of masking them (r4)', async () => {
 		const fake = fakeDb();
 		await expect(
-			fake.query('mail', 'PRAGMA table_info(recovery_artifacts)'),
+			fake.query('mail', 'PRAGMA table_info(messages)'),
 		).rejects.toThrow(/unmatched query/);
 	});
 
 	it('init() fails closed when a shell lacks the authorized schema-init seam', async () => {
 		const fake = fakeDb();
-		delete (fake as Partial<{ execSchemaInit: unknown }>).execSchemaInit;
-		(window as never as { setjoinNative: { db: ReturnType<typeof fakeDb> } }).setjoinNative = { db: fake };
+		delete (fake as Partial<{ migrateStore: unknown }>).migrateStore;
+		(window as unknown as { setjoinNative: object }).setjoinNative = { version: 2, capabilities: ['mailDb'], db: fake };
 		const { getStore: gs } = await import('./store');
-		await expect(gs()!.init()).rejects.toThrow(/execSchemaInit/);
+		await expect(gs()!.init()).rejects.toThrow(/migrateStore/);
 		// Fail-closed: the multi-statement batch never went through ordinary exec.
 		for (const [sql] of fake.exec.mock.calls as unknown[][]) {
 			expect(String(sql)).not.toContain(';');
@@ -363,7 +314,7 @@ describe('offline store interface', () => {
 		// commits: make the INSERT throw. enqueueOptimisticEdit must issue ROLLBACK,
 		// so neither the optimistic edit nor a dangling op survives — all-or-nothing.
 		const fake = fakeDb();
-		(window as never as { setjoinNative: { db: ReturnType<typeof fakeDb> } }).setjoinNative = { db: fake };
+		(window as unknown as { setjoinNative: object }).setjoinNative = { version: 2, capabilities: ['mailDb'], db: fake };
 		const { getStore: gs } = await import('./store');
 		const store = gs()!;
 		await store.init();

@@ -10,6 +10,9 @@ Edge-only plain `serde` DTOs generated from `contracts/edge/openapi/edge.v1.yaml
 - Split URI segments before decoding percent escapes. A literal `/api/` mounts the API. Dual registrations also accept the root spelling. Concrete operations outrank their structural fallback. Explicit HEAD outranks implicit GET handling, followed by wildcard methods.
 - `match_mux` and `allow_header` use the same router selection. The gateway checks app authentication and entitlement before resolving inner Chat, Drive or Meet errors. Allow values are sorted, include HEAD for GET and omit wildcard methods. A wildcard or an unknown path yields no Allow header.
 - [Auth](../../bins/auth/DOX.md) owns concrete GET routes for `/auth/oidc/providers`, `/auth/oidc/link/complete` and `/auth/saml/{idp}/link/complete`. The Auth listener and the combined listener resolve the same operations. Only GET may complete a link.
+- ARCH-042 §2 removed all client ingestion endpoints and their upload budget.
+  Keep the [catalog regression](src/routes.rs) and [live dispatcher tests](../../bins/setjoind/tests/f16_dispatch.rs)
+  aligned. Unregistered paths must stay absent from method and Allow resolution.
 - Native rule previews use `Scope::Endpoint` on the API mount. Both Admin previews require the Admin budget and a session. The personal preview requires a session.
 - Host tests resolve each generated operation and check listener ownership, distinct patterns, session requirements and rate limits. The API namespace and coverage guards compile this same registration source. `setjoind` refuses a nonempty `GATEWAY_ROUTE_INVENTORY`.
 - `#![forbid(unsafe_code)]`.

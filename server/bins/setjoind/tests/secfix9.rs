@@ -4,16 +4,16 @@ use crate::common;
 use crate::fake_microsoft;
 use common::BoxError;
 use serde_json::json;
-use setjoin_conformance::{fixture, harness::Db};
 use setjoin_admin_adapters::migration_runner::{
     m365::{M365Config, M365Connector},
     Change, Config as RunnerConfig, Dialer, ItemKind, Orchestrator, SourceItem,
 };
+use setjoin_conformance::{fixture, harness::Db};
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 use tokio_postgres::Client;
 
 struct NoStore;
-impl setjoin_worker_adapters::recovery_worker::ObjectStore for NoStore {
+impl setjoin_worker_adapters::blob_store::ObjectStore for NoStore {
     fn remove<'a>(
         &'a self,
         _key: &'a str,

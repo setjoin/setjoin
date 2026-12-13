@@ -76,10 +76,10 @@ pub struct AgentRoute<K: KeySource + 'static> {
     pub production: bool,
     pub policy_gate: Arc<PolicyGate<K>>,
     pub auth_authority: Option<Arc<dyn AuthAuthority>>,
-    pub drive_store: Option<Arc<crate::recovery_worker::S3Store>>,
+    pub drive_store: Option<Arc<crate::blob_store::S3Store>>,
 }
 
-struct GatewayDriveBlobReader(Arc<crate::recovery_worker::S3Store>);
+struct GatewayDriveBlobReader(Arc<crate::blob_store::S3Store>);
 
 impl DriveBlobReader for GatewayDriveBlobReader {
     fn open_chunk_stream<'a>(
@@ -134,7 +134,7 @@ impl DriveBlobWriter for GatewayDriveBlobReader {
         content_type: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AgentError>> + Send + 'a>>
     {
-        use crate::recovery_worker::ObjectStore as _;
+        use crate::blob_store::ObjectStore as _;
         Box::pin(async move {
             self.0
                 .put(storage_ref, bytes, content_type)
@@ -1080,7 +1080,7 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     tx: setjoin_authz::principals::TxFactory,
     gate: Arc<PolicyGate<K>>,
     production: bool,
-    drive_store: Option<Arc<crate::recovery_worker::S3Store>>,
+    drive_store: Option<Arc<crate::blob_store::S3Store>>,
     mut req: Request<Body>,
     ctx: RequestContext,
     problems: AgentProblems<'_>,

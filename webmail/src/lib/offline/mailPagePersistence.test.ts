@@ -4,7 +4,7 @@ import { writeFileSync } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { OfflineDbBridge, NativeBatchStatement } from '$lib/native/types';
 import type { Email } from '$lib/types/jmap';
-import { MAIL_MIGRATION_MANIFEST } from './migrations';
+import { MAIL_MIGRATION_MANIFEST, MAIL_SCHEMA_VERSION } from './migrations';
 import { makeNativeStore } from './store-native';
 import { createDurableJobPersistence, type OptionalJobRecord } from './jobStore';
 import { createMailPagePersistence, mailPageStatements, MailPageCapacityError } from './mailPagePersistence';
@@ -37,6 +37,7 @@ async function fixture() {
 	const batches: NativeBatchStatement[][] = [];
 	const bridge = {
 		isOpen: async () => true,
+		migrateStore: async () => ({ version: MAIL_SCHEMA_VERSION }),
 		query: async (_app: string, sql: string, params: unknown[] = []) => sqlite.prepare(sql).all(...params as never[]),
 		exec: async (_app: string, sql: string, params: unknown[] = []) => Number(sqlite.prepare(sql).run(...params as never[]).changes),
 		transactionBatch: async (_app: string, statements: readonly NativeBatchStatement[]) => {

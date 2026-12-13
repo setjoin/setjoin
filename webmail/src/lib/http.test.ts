@@ -967,7 +967,7 @@ describe('native attachment transport', () => {
 		const sign = vi.fn(async () => 'bound-proof');
 		vi.mocked(peekDpopKey).mockResolvedValue({ jwk: {}, sign });
 		const read = vi.fn().mockResolvedValue(new Uint8Array([2]));
-		window.setjoinNative = { version: 1, capabilities: [], attachmentTransfer: {
+		window.setjoinNative = { version: 2, capabilities: [], attachmentTransfer: {
 			context: async () => ({ origin, ath: 'cookie-digest' }), read, cancel: vi.fn(),
 		} } as unknown as NonNullable<Window['setjoinNative']>;
 		const wire = vi.fn();
@@ -980,24 +980,24 @@ describe('native attachment transport', () => {
 		expect(wire).not.toHaveBeenCalled();
 	});
 
-	it('reads mail discovery and recovery bytes through the enrolled file transport', async () => {
+	it('reads mail discovery through the enrolled file transport without a capture API', async () => {
 		vi.stubGlobal('location', new URL('file:///application/webmail/index.html'));
 		const sign = vi.fn(async () => 'bound-proof');
 		vi.mocked(peekDpopKey).mockResolvedValue({ jwk: {}, sign });
-		const mailRead = vi.fn().mockResolvedValueOnce({status:200, headers:{}, bytes:new TextEncoder().encode('{}')})
-			.mockResolvedValueOnce({status:206,headers:{etag:'"v"', 'content-range':'bytes 2-3/4'},bytes:new Uint8Array([3,4])});
-		window.setjoinNative = { version:1, capabilities:[], attachmentTransfer: {
+		const mailRead = vi.fn().mockResolvedValueOnce({status:200, headers:{}, bytes:new TextEncoder().encode('{}')});
+		window.setjoinNative = { version:2, capabilities:[], attachmentTransfer: {
 			context:async () => ({origin,ath:'active-cookie-digest'}), mailRead, cancel:vi.fn(),
 		} } as unknown as NonNullable<Window['setjoinNative']>;
 		await expect((await httpRequest('/.well-known/jmap')).json()).resolves.toEqual({});
-		const path = '/jmap/recovery-raw/12/44';
-		const { fetchRecoveryBytes } = await import('$lib/jmap/client');
-		const response = await fetchRecoveryBytes(origin + path, undefined, {Range:'bytes=2-3','If-Match':'"v"'});
-		expect(response.status).toBe(206);
-		expect(new Uint8Array(await response.arrayBuffer())).toEqual(new Uint8Array([3,4]));
-		expect(mailRead).toHaveBeenLastCalledWith(expect.any(String),origin,{path,method:'GET',headers:{
-			range:'bytes=2-3','if-match':'"v"',dpop:'bound-proof'},body:undefined});
-		expect(sign).toHaveBeenLastCalledWith('GET',origin + path,{hash:'active-cookie-digest'});
+		expect(mailRead).toHaveBeenCalledExactlyOnceWith(expect.any(String), origin, {
+			path: '/.well-known/jmap', method: 'GET', headers: { dpop: 'bound-proof' }, body: undefined,
+		});
+		expect(sign).toHaveBeenLastCalledWith('GET',origin + '/.well-known/jmap',{hash:'active-cookie-digest'});
+		const client = await import('$lib/jmap/client');
+		for (const name of ['fetchRecoveryBytes','recoveryReceiptGet','recoveryUploadBegin','recoveryIncidentOffers',
+			'recoveryUploadChunk','recoveryUploadCommit','recoveryUploadFinalize','recoveryUploadAbort','continuityGet','continuityPresent']) {
+			expect(client).not.toHaveProperty(name);
+		}
 	});
 
 	it('cancels the pending packaged request with its own IPC id', async () => {
@@ -1006,7 +1006,7 @@ describe('native attachment transport', () => {
 		const pending = Promise.withResolvers<never>();
 		const started = Promise.withResolvers<string>();
 		const cancel = vi.fn(() => { pending.reject(new Error('cancelled request')); return Promise.resolve(); });
-		window.setjoinNative = { version:1, capabilities:[], attachmentTransfer: {
+		window.setjoinNative = { version:2, capabilities:[], attachmentTransfer: {
 			context:async () => ({origin,ath:'active-cookie-digest'}),
 			mailRead:(id:string) => { started.resolve(id); return pending.promise; }, cancel,
 		} } as unknown as NonNullable<Window['setjoinNative']>;

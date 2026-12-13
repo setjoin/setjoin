@@ -39,7 +39,7 @@ describe("bridge contract", () => {
 
   it("declares a numeric version", () => {
     expect(typeof BRIDGE_VERSION).toBe("number");
-    expect(BRIDGE_VERSION).toBeGreaterThanOrEqual(1);
+    expect(BRIDGE_VERSION).toBe(2);
   });
   it("lists the capability keys the shell may advertise", () => {
     expect(NATIVE_CAPABILITIES).toEqual([
@@ -55,7 +55,7 @@ describe("bridge contract", () => {
       "deviceProof",
       "driveMirror",
       "drive",
-      "recoveryBlob",
+      "attachmentCache",
     ]);
   });
 

@@ -9,7 +9,7 @@ use setjoin_http_adapters::{
     TrustedProxies,
 };
 use setjoin_pg::WorkerPool;
-use setjoin_worker_adapters::{recovery_worker::S3Store, supervisor::worm::WormArmConsumer};
+use setjoin_worker_adapters::{blob_store::S3Store, supervisor::worm::WormArmConsumer};
 use setjoin_workqueue::WorkQueue;
 use setjoind::{Config, Gateway, RouteTable};
 use sha2::{Digest, Sha256};

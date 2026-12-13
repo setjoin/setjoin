@@ -50,7 +50,6 @@ import {
 import {
 	applyMailMigrations,
 	detectMailSchemaVersion,
-	legacySchemaInitSql,
 	MAIL_MIGRATION_MANIFEST,
 	migrationManifestDigest,
 	planMigration,
@@ -104,7 +103,7 @@ function collectDenials(bridge: ContractBridge): void {
  *  production-composition oracle drives the REAL store (makeNativeStore),
  *  whose writes recompute FTS — pass `withFts` to keep the virtual table. */
 function embeddedInitSql(options: { withFts?: boolean } = {}): string {
-	const sql = legacySchemaInitSql({ version: 0 });
+	const sql = MAIL_MIGRATION_MANIFEST.steps.flatMap(step => step.statements).join(';\n');
 	const statements = sql.split(';\n');
 	const filtered = options.withFts
 		? statements
@@ -137,6 +136,19 @@ function createSqliteBridge(options: { withSchemaInit?: boolean; withFts?: boole
 				}
 				db.exec('COMMIT');
 				return changes;
+			} catch (error) {
+				db.exec('ROLLBACK');
+				throw error;
+			}
+		},
+		async migrateStore(appKey, target) {
+			if (appKey !== 'mail' || target !== 3) throw new Error('unsupported migration');
+			db.exec('BEGIN');
+			try {
+				db.exec(embeddedInitSql({withFts:options.withFts}));
+				db.exec("INSERT OR IGNORE INTO meta_mail(key,value) VALUES('schema_version','3')");
+				db.exec('COMMIT');
+				return { version: 3 };
 			} catch (error) {
 				db.exec('ROLLBACK');
 				throw error;
@@ -307,15 +319,15 @@ describe('CAS-E4I-PERSISTENCE-RECOVERY', () => {
 		const bridge = createContractBridge({ fault: { crashAfterMigrationVersion: 1 } });
 		const migrateStore = bridge.migrateStore!.bind(bridge) as NonNullable<typeof bridge.migrateStore>;
 		await bridge.open('mail');
-		await expect(migrateStore('mail', 2)).rejects.toThrow(/crashed between steps/);
-		// v1 committed; v2 did not interleave.
+		await expect(migrateStore('mail', 3)).rejects.toThrow(/crashed between steps/);
+		// No partial version or schema can become visible.
 		const detected = await detectMailSchemaVersion(bridge);
-		expect(detected.version).toBe(1);
+		expect(detected.version).toBe(0);
 		// Retry completes the remaining step under the same serialization.
-		const result = await migrateStore('mail', 2);
-		expect(result.version).toBe(2);
+		const result = await migrateStore('mail', 3);
+		expect(result.version).toBe(3);
 		const after = await detectMailSchemaVersion(bridge);
-		expect(after.version).toBe(2);
+		expect(after.version).toBe(3);
 	});
 
 	it('version skew: unknown, ahead, and downgrade targets are refused before mutation', async () => {
@@ -324,7 +336,7 @@ describe('CAS-E4I-PERSISTENCE-RECOVERY', () => {
 		await bridge.open('mail');
 		await expect(migrateStore('mail', 99)).rejects.toThrow(/ahead-version/);
 		await expect(migrateStore('mail', Number.NaN)).rejects.toThrow(/unknown-version/);
-		await migrateStore('mail', 2);
+		await migrateStore('mail', 3);
 		await expect(migrateStore('mail', 1)).rejects.toThrow(/downgrade/);
 	});
 
@@ -397,10 +409,10 @@ describe('CAS-E4I-PERSISTENCE-RECOVERY', () => {
 			kind: 'refused',
 			reason: 'foreign-app',
 		});
-		// The bundled manifest applies through both authorized paths.
-		expect(planMigration({ version: 1 }, 2)).toEqual({
+		// The bundled manifest advances from v1 through the native path.
+		expect(planMigration({ version: 1 }, 3)).toEqual({
 			kind: 'ok',
-			steps: [MAIL_MIGRATION_MANIFEST.steps[1]],
+			steps: MAIL_MIGRATION_MANIFEST.steps.slice(1),
 		});
 	});
 
@@ -696,24 +708,13 @@ describe('CAS-E4I-PERSISTENCE-RECOVERY', () => {
 		expect(durable).toBeTruthy();
 	});
 
-	it('legacy composition preserves the historical one-shot SQL contract', async () => {
-		const fresh = legacySchemaInitSql({ version: 0 });
-		expect(fresh).toContain('CREATE TABLE IF NOT EXISTS messages');
-		expect(fresh).toContain('CREATE TABLE IF NOT EXISTS optional_jobs');
-		expect(fresh).not.toContain('ALTER TABLE');
-		const current = legacySchemaInitSql({ version: 2 });
-		expect(current).toBe('');
-		// The execSchemaInit path applies the composed SQL through the seam on a
-		// shell that lacks the E4-I native entries.
-		const bareBridge = createContractBridge();
-		const legacyShell = Object.create(bareBridge) as typeof bareBridge;
-		Object.defineProperty(legacyShell, 'transactionBatch', { value: undefined });
-		Object.defineProperty(legacyShell, 'migrateStore', { value: undefined });
-		await legacyShell.open('mail');
-		const result = await applyMailMigrations(legacyShell);
-		expect(result.via).toBe('execSchemaInit');
-		const detected = await detectMailSchemaVersion(legacyShell);
-		expect(detected.version).toBe(2);
+	it('refuses a shell offering only renderer-driven schema creation', async () => {
+		const bridge = createContractBridge();
+		Object.defineProperty(bridge, 'migrateStore', { value: undefined });
+		await bridge.open('mail');
+		await expect(applyMailMigrations(bridge)).rejects.toThrow(/migrateStore/);
+		expect(bridge.log.filter(entry => entry.entry === 'execSchemaInit')).toHaveLength(0);
+		expect(await detectMailSchemaVersion(bridge)).toEqual({ version: 0 });
 	});
 
 	it('planted faults produce the pinned FAIL text with distinct finite causes', () => {
@@ -957,12 +958,12 @@ sqliteDescribe('CAS-E4I-PERSISTENCE-RECOVERY: durable store over real SQLite', (
 		const bridge = createSqliteBridge();
 		await bridge.open('mail');
 		const first = await applyMailMigrations(bridge);
-		expect(first.via).toBe('execSchemaInit');
+		expect(first.via).toBe('migrateStore');
 		const reopen = await applyMailMigrations(bridge);
-		expect(reopen).toEqual({ version: 2, via: 'current' });
-		// The one-shot seam was consumed EXACTLY once across both opens.
-		expect(bridge.execSchemaInitCalls()).toBe(1);
-		expect((await detectMailSchemaVersion(bridge)).version).toBe(2);
+		expect(reopen).toEqual({ version: 3, via: 'migrateStore' });
+		// The renderer never submitted schema SQL on either open.
+		expect(bridge.execSchemaInitCalls()).toBe(0);
+		expect((await detectMailSchemaVersion(bridge)).version).toBe(3);
 	});
 
 	it('the composed commit is failure-atomic: an injected checkpoint failure exposes neither page nor checkpoint', async () => {

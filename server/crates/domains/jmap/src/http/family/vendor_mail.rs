@@ -6,7 +6,7 @@ use serde_json::value::RawValue;
 
 use super::args::{self, Kind};
 use super::seam::{query, read, read_sql, resolve, write, write_sql, ScopedQuery, Type};
-use super::{always, go_map, parse_id, Answer, Cx, Gate, Handled, Method, MethodError, Reply};
+use super::{go_map, parse_id, Answer, Cx, Gate, Handled, Method, MethodError, Reply};
 
 const VENDOR_MAIL: &str = "urn:setjoin:params:jmap:mail";
 
@@ -23,7 +23,6 @@ const fn vendor_method(
         account: true,
         mutator,
         state: false,
-        ready: always,
         run,
     }
 }
@@ -335,8 +334,8 @@ mod tests {
             assert_eq!(method.mutator, expected_mutator, "{}", method.name);
         }
         let ok = br#"{"using":["urn:setjoin:params:jmap:mail"],"methodCalls":[["QuickStep/get",{"accountId":"1"},"c1"]]}"#;
-        assert!(crate::http::family::classify(ok, None).is_some());
+        assert!(crate::http::family::classify(ok).is_some());
         let core_only = br#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":[["QuickStep/get",{"accountId":"1"},"c1"]]}"#;
-        assert!(crate::http::family::classify(core_only, None).is_none());
+        assert!(crate::http::family::classify(core_only).is_none());
     }
 }

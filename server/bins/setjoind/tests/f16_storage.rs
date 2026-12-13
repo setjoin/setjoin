@@ -1,4 +1,4 @@
-//! Disposable unversioned storage for HTTP upload and recovery tests. Verify
+//! Disposable unversioned storage for blob transfer tests. Verify
 //! signed writes and reads, then compare the full operation order and contents.
 use crate::common::{self, BoxError};
 use http_body_util::BodyExt;

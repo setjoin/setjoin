@@ -1,5 +1,5 @@
 //! The outbound queue's object-store and process wiring.
-use crate::recovery_worker::S3Store;
+use crate::blob_store::S3Store;
 use futures_util::future::BoxFuture;
 
 pub struct BlobSource(pub S3Store);

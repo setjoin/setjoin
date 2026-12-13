@@ -1,5 +1,5 @@
 //! Gateway `ObjectStore` + `WorkerPool` adapters over `setjoin_calendar::booking_mail`.
-use crate::recovery_worker::ObjectStore;
+use crate::blob_store::ObjectStore;
 pub use setjoin_calendar::booking_mail::{
     invite, sha256_hex, system_mime, token, valid_address, Invite,
 };

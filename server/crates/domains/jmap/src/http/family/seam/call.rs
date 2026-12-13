@@ -316,27 +316,7 @@ async fn scoped_write(
                 })
                 .await
         }
-        Gate::Read => {
-            let cap = principal.require_read().map_err(|_| forbidden())?;
-            let contract = [
-                &crate::sql::FAMILY_CONTINUITY_CONTEXT_ISSUE,
-                &crate::sql::FAMILY_CONTINUITY_CLIENT_WITNESS_RECORD,
-            ]
-            .into_iter()
-            .find(|contract| contract.sql == sql)
-            .ok_or_else(forbidden)?;
-            let values: Vec<_> = bindings.iter().map(|(value, _)| *value).collect();
-            tx_factory
-                .run_mailbox_audited_read_contract(
-                    &cap,
-                    &envelope,
-                    deadline,
-                    contract,
-                    &values,
-                    |rows| first_text(&rows),
-                )
-                .await
-        }
+        Gate::Read => return Err(forbidden()),
     };
     settle(outcome, project)
 }
@@ -1241,7 +1221,7 @@ mod tests {
     use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
 
     use super::*;
-    use crate::http::family::{always, Gate, Method, Reply};
+    use crate::http::family::{Gate, Method, Reply};
 
     const METHOD_METADATA: &str =
         include_str!("../../../../../../../bins/setjoind/data/jmap_methods.tsv");
@@ -1537,7 +1517,6 @@ mod tests {
         account: true,
         mutator: true,
         state: false,
-        ready: always,
         run: run_none,
     };
 
@@ -1549,7 +1528,6 @@ mod tests {
         account: false,
         mutator: false,
         state: false,
-        ready: always,
         run: run_none,
     };
 
@@ -1561,7 +1539,6 @@ mod tests {
         account: true,
         mutator: true,
         state: false,
-        ready: always,
         run: run_none,
     };
 
@@ -1573,7 +1550,6 @@ mod tests {
         account: true,
         mutator: false,
         state: false,
-        ready: always,
         run: run_none,
     };
 
@@ -1905,7 +1881,7 @@ mod db {
     use super::super::literals;
     use super::super::resolve;
     use super::*;
-    use crate::http::family::{always, Gate, Method, Reply};
+    use crate::http::family::{Gate, Method, Reply};
 
     /// Reducer parameters that carry the acting user's authority. A scoped
     /// statement passes `$2` there and nowhere else; a worker statement `$1`.
@@ -2476,13 +2452,6 @@ mod db {
         ("reminder_dismiss", "p_reminder_id", "reminders_actions.sql:55: updated only WHERE id = p_reminder_id AND mailbox_id = p_mailbox_id"),
         ("reminder_snooze", "p_reminder_id", "reminders_actions.sql:113: updated only WHERE id = p_reminder_id AND mailbox_id = p_mailbox_id"),
         ("reminder_snooze", "p_until", "reminders_actions.sql:104-112: future snooze timestamp payload"),
-        ("continuity_context_issue", "p_boot_epoch", "continuity_context_issue.sql:33-35: server boot epoch UUID recorded in singleton upgrade_control_state"),
-        ("continuity_client_witness_record", "p_token_sha256", "continuity_client_witness_record.sql:50-51,61: SHA-256 hex digest of verified witness token, scoped by mailbox_id = p_mailbox_id"),
-        ("continuity_client_witness_record", "p_installation_id", "continuity_client_witness_record.sql:31: verified token installation UUID compared against singleton upgrade_control_state"),
-        ("continuity_client_witness_record", "p_timeline_generation", "continuity_client_witness_record.sql:46-47,61: timeline generation counter from verified witness token"),
-        ("continuity_client_witness_record", "p_state_watermark", "continuity_client_witness_record.sql:47,62: state watermark counter from verified witness token"),
-        ("continuity_client_witness_record", "p_issued_at", "continuity_client_witness_record.sql:25-26,62: token issuance timestamp within bounded freshness window"),
-        ("continuity_client_witness_record", "p_boot_epoch", "continuity_client_witness_record.sql:26,62: boot epoch UUID from verified witness token"),
         (
             "mail_draft_get",
             "p_ids",
@@ -3347,7 +3316,6 @@ mod db {
             account: true,
             mutator,
             state: false,
-            ready: always,
             run: run_none,
         }
     }

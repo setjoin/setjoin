@@ -20,7 +20,7 @@ use setjoin_search::{
     TantivySearchEngine, WORK_KIND_SEARCH_EXTRACT, WORK_KIND_SEARCH_INDEX_BATCH,
 };
 use setjoin_worker_adapters::blob_gc::{BlobGcWorker, GcMode};
-use setjoin_worker_adapters::recovery_worker::ObjectStore;
+use setjoin_worker_adapters::blob_store::ObjectStore;
 use setjoin_worker_adapters::supervisor::search_worker::{
     ObjectStoreByteReader, SearchEdiscoveryConsumer, SearchExtractConsumer, SearchIndexConsumer,
     SearchPurgeConsumer, WorkerPoolSearchDb,
