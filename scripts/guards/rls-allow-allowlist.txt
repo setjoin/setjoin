@@ -10,8 +10,8 @@
 # BYPASSRLS-only writes — e.g. user_risk, session_activity), needs NO entry
 # at all: it is auto-excluded every run, nothing to hand-maintain.
 #
-# This file only says, per REQUIRED table, whether a genuine as-setjoin_app
-# ALLOW-flow proof exists yet, and if so, where.
+# Each required table needs one entry. Additional proofs for live FORCE
+# targets are verified even if no current reducer writes the table.
 #
 # An "allow-flow proof" is NOT "the policy exists" or "a foreign tenant is
 # denied" (that's check-rls-denial.sh's job) — it is a pgTAP case that runs
@@ -39,8 +39,8 @@
 #                   name the bug and point at the owning file/reducer).
 #
 # The guard verifies, for every COVERED row: <file> exists under
-# sql/tests/, contains <substring>, AND contains a SET [LOCAL]
-# ROLE line — a deleted/gutted/renamed test re-fails the guard.
+# sql/tests/, contains <substring> in a SQL literal, and switches to
+# setjoin_app. A deleted or renamed test fails the guard.
 #
 # PENDING rows do NOT fail the guard (that is how a fresh gap is seeded
 # green — same convention as rls-denial-allowlist.txt); they DO show up in
@@ -212,3 +212,29 @@ agent_pending_actions	COVERED	agent_pending_actions.pg	Alice has 10 open pending
 
 # ── V304 Rule template visibility admin allow-flow (#833). ────────────────────
 rule_template_visibility	COVERED	rule_personal_and_template_crud.pg	ALLOW rule_template_visibility: setjoin_app admin write succeeds	V304 (#833): admin-authorized setjoin_app write and read-back on rule_template_visibility under FORCE RLS.
+
+# V114 Drive. The app creator and an unrelated account use the installed grants.
+drive_spaces	COVERED	rls_drive_flows.pg	creator reads the new private space	drive_space_create establishes the user as owner.
+drive_space_members	COVERED	rls_drive_flows.pg	creator reads the seeded manager membership	drive_space_create seeds the owner as manager.
+drive_nodes	COVERED	rls_drive_flows.pg	creator reads the new file node	drive_node_create creates the private file.
+drive_files	COVERED	rls_drive_flows.pg	creator reads the advanced file head	drive_file_put_version advances the new file head.
+drive_file_versions	COVERED	rls_drive_flows.pg	creator reads the saved version digest	drive_file_put_version stores the content digest.
+drive_chunks	COVERED	rls_drive_flows.pg	uploader reads the registered chunk	App calls worker-owned drive_chunk_register and reads the registered chunk before claim consumption.
+drive_version_chunks	COVERED	rls_drive_flows.pg	creator reads the first manifest entry	drive_file_put_version maps the first manifest entry to the chunk.
+drive_upload_claims	COVERED	rls_drive_flows.pg	uploader reads the new claim	App calls worker-owned drive_chunk_register and reads the claim before the version consumes it.
+drive_changes	COVERED	rls_drive_flows.pg	creator reads the file creation change	drive_notify_change journals the file write.
+drive_watches	COVERED	rls_drive_flows.pg	creator reads the new watch	drive_watch_set creates a private subscription.
+drive_audit_log	COVERED	rls_drive_flows.pg	creator reads the version audit attribution	drive_file_put_version records the author through drive_access_audit.
+
+# V201 policies restrict both predicates to setjoin_worker. These write-capable
+# tables still qualify under the guard rule. A worker write is not an app flow.
+sender_feedback_outbox	PENDING	-	-	V201 sender_feedback_outbox_owner admits only setjoin_worker. No legitimate setjoin_app write and readback exists. See the denial in rls_sender_work.pg.
+mail_work_outbox	PENDING	-	-	V201 mail_work_outbox_owner admits only setjoin_worker. No legitimate setjoin_app write and readback exists. See the denial in rls_sender_work.pg.
+mail_work_notification_deliveries	PENDING	-	-	V201 mail_work_notification_deliveries_owner admits only setjoin_worker. No legitimate setjoin_app write and readback exists. See the denial in rls_sender_work.pg.
+mail_work_notification_rate_windows	PENDING	-	-	V201 mail_work_notification_rate_windows_owner admits only setjoin_worker. No legitimate setjoin_app write and readback exists. See the denial in rls_sender_work.pg.
+mail_work_consumer_effects	PENDING	-	-	V201 mail_work_consumer_effects_owner admits only setjoin_worker. No legitimate setjoin_app write and readback exists. See the denial in rls_sender_work.pg.
+mail_work_metric_conversations	PENDING	-	-	V201 mail_work_metric_conversations_owner admits only setjoin_worker. No legitimate setjoin_app write and readback exists. See the denial in rls_sender_work.pg.
+mail_work_metric_actors	PENDING	-	-	V201 mail_work_metric_actors_owner admits only setjoin_worker. No legitimate setjoin_app write and readback exists. See the denial in rls_sender_work.pg.
+
+# V328 ContactCard photo provenance.
+blob_dedup_uploads	COVERED	jmap_contact_photo.pg	uploader sees one deduplicated upload with their own user ID	The second uploader calls blob_upload_account and reads the dedup receipt as setjoin_app.

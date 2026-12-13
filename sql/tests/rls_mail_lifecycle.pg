@@ -1,0 +1,74 @@
+-- V199 exposes lifecycle state only to the scoped mailbox. A and B each
+-- read their own complete fixture and independently prove the other is hidden.
+BEGIN;
+SELECT plan(16);
+SELECT mk_account('life-a') AS a, mk_account('life-b') AS b,
+       gen_random_uuid() AS op_a, gen_random_uuid() AS op_b \gset
+SELECT user_id AS u FROM mailboxes WHERE id = :a \gset
+SELECT user_id AS v FROM mailboxes WHERE id = :b \gset
+-- The mailbox insert triggers seed lifecycle and primary address claims.
+SET LOCAL ROLE setjoin_worker;
+INSERT INTO mailbox_binding_history(mailbox_id, to_user_id, operation_id, evidence_kind,
+  actor_user_id, actor_auth_time, reason) VALUES
+  (:a, :u, :'op_a', 'initial', :u, now(), 'initial binding'),
+  (:b, :v, :'op_b', 'initial', :v, now(), 'initial binding');
+INSERT INTO mailbox_lifecycle_operations(operation_id, mailbox_id, action, actor_user_id,
+  expected_generation, request_digest, before_digest, after_digest, result)
+SELECT operation_id, mailbox_id, 'suspend', actor_user_id, 1,
+       repeat('a',64), repeat('b',64), repeat('c',64), '{}'
+FROM mailbox_binding_history WHERE operation_id IN (:'op_a', :'op_b');
+INSERT INTO mailbox_lifecycle_effects(operation_id, mailbox_id, effect_kind)
+VALUES (:'op_a', :a, 'evict_media'), (:'op_b', :b, 'evict_media');
+INSERT INTO mailbox_lifecycle_effect_targets(operation_id, room_name, identity)
+VALUES (:'op_a', 'room-a', :u::text), (:'op_b', 'room-b', :v::text);
+INSERT INTO mailbox_purge_requests(mailbox_id, operation_id, lifecycle_generation,
+  preview_digest, requested_by, eligible_at, reason)
+SELECT mailbox_id, gen_random_uuid(), 1, repeat('d',64), actor_user_id,
+       now() + interval '7 days', 'pending review'
+FROM mailbox_lifecycle_operations WHERE operation_id IN (:'op_a', :'op_b');
+INSERT INTO mailbox_lifecycle_outbox(operation_id, event_kind, dedupe_key, payload)
+SELECT operation_id, 'mailbox.suspended', operation_id::text, jsonb_build_object('mailboxId', mailbox_id)
+FROM mailbox_lifecycle_operations WHERE operation_id IN (:'op_a', :'op_b');
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :u::text, true);
+SELECT set_config('app.current_mailbox_id', :a::text, true);
+SELECT is(ARRAY(SELECT mailbox_id FROM mailbox_lifecycle WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:a::bigint], 'A sees only its own mailbox_lifecycle row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mailbox_binding_history WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:a::bigint], 'A sees only its own mailbox_binding_history row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mailbox_address_claims WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:a::bigint], 'A sees only its own mailbox_address_claims row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mailbox_lifecycle_operations WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:a::bigint], 'A sees only its own mailbox_lifecycle_operations row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mailbox_lifecycle_effects WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:a::bigint], 'A sees only its own mailbox_lifecycle_effects row');
+SELECT is(ARRAY(SELECT operation_id FROM mailbox_lifecycle_effect_targets WHERE operation_id IN (:'op_a', :'op_b')),
+  ARRAY[:'op_a'::uuid], 'A sees only its own mailbox_lifecycle_effect_targets row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mailbox_purge_requests WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:a::bigint], 'A sees only its own mailbox_purge_requests row');
+SELECT is(ARRAY(SELECT operation_id FROM mailbox_lifecycle_outbox WHERE operation_id IN (:'op_a', :'op_b')),
+  ARRAY[:'op_a'::uuid], 'A sees only its own mailbox_lifecycle_outbox row');
+
+SELECT set_config('app.current_user_id', :v::text, true);
+SELECT set_config('app.current_mailbox_id', :b::text, true);
+SELECT is(ARRAY(SELECT mailbox_id FROM mailbox_lifecycle WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:b::bigint], 'B sees only its own mailbox_lifecycle row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mailbox_binding_history WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:b::bigint], 'B sees only its own mailbox_binding_history row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mailbox_address_claims WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:b::bigint], 'B sees only its own mailbox_address_claims row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mailbox_lifecycle_operations WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:b::bigint], 'B sees only its own mailbox_lifecycle_operations row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mailbox_lifecycle_effects WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:b::bigint], 'B sees only its own mailbox_lifecycle_effects row');
+SELECT is(ARRAY(SELECT operation_id FROM mailbox_lifecycle_effect_targets WHERE operation_id IN (:'op_a', :'op_b')),
+  ARRAY[:'op_b'::uuid], 'B sees only its own mailbox_lifecycle_effect_targets row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mailbox_purge_requests WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:b::bigint], 'B sees only its own mailbox_purge_requests row');
+SELECT is(ARRAY(SELECT operation_id FROM mailbox_lifecycle_outbox WHERE operation_id IN (:'op_a', :'op_b')),
+  ARRAY[:'op_b'::uuid], 'B sees only its own mailbox_lifecycle_outbox row');
+
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;
