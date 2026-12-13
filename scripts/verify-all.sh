@@ -43,16 +43,14 @@ Modes and boundaries:
   onboarding Disposable uninitialized-stack browser journey. Uses loopback
             ports 18081/18444/19001 and database mailserver_onboarding_e2e by
             default; never targets an external origin.
-  continuity
-            U5-U8 server, reducer, native-vault, Web, OpenAPI, lifecycle, and
-            OFF-by-default contract gates. Uses a unique local evidence prefix
-            unless RUN_PREFIX is explicitly supplied; never closes future
-            physical-device release gates.
+  backup    Run the backup library, serial mailctl backup/restore process
+            suite and upgrade contracts. Requires an explicit disposable
+            loopback TEST_DB_DSN with max_locks_per_transaction >= 256.
   performance
             Real Rust-gateway Webmail readiness/compression/cache browser lane.
             Uses the disposable mailserver_performance_e2e database and loopback
             ports; defaults to the five-sample CI surrogate.
-  all       static + core + clients + protocol + continuity. Does not silently
+  all       static + core + clients + protocol + backup. Does not silently
             select a URL.
   extended  all + browser. Requires explicit E2E_SERVER; fails closed when unavailable.
 
@@ -194,11 +192,16 @@ run_browser_complete() {
   bash "$ROOT/scripts/dev/e2e-browser-complete.sh"
 }
 
-run_continuity() {
-  local prefix="${RUN_PREFIX:-continuity-$(date -u +%Y%m%d-%H%M%S)-$$}"
-  echo "==> [continuity] prefix=$prefix"
-  RUN_PREFIX="$prefix" FORCE="${FORCE:-1}" \
-    bash "$ROOT/scripts/deploy/transactional-upgrade-rehearsal.sh" deterministic
+run_backup() {
+  : "${TEST_DB_DSN:?backup requires a dedicated disposable loopback TEST_DB_DSN}"
+  echo "==> [backup] backup, restore and upgrade contracts"
+  (
+    cd "$ROOT/server"
+    REQUIRE_DB=1 cargo test --locked -p setjoin-backup
+    REQUIRE_DB=1 cargo test --locked -p setjoin-mailctl --test suite_serial_mailctl -- --test-threads=1
+  )
+  bash "$ROOT/scripts/guards/check-upgrade-contracts.sh"
+  bash "$ROOT/scripts/guards/check-agent-context-budget.sh"
 }
 
 run_performance() {
@@ -211,7 +214,7 @@ run_all() {
   run_core
   run_clients
   run_protocol
-  run_continuity
+  run_backup
 }
 
 case "$MODE" in
@@ -224,7 +227,7 @@ case "$MODE" in
   browser) run_browser ;;
   browser-complete) run_browser_complete ;;
   onboarding) run_onboarding ;;
-  continuity) run_continuity ;;
+  backup) run_backup ;;
   performance) run_performance ;;
   all) run_all ;;
   extended)

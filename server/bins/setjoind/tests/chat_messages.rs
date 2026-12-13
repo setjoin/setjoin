@@ -477,7 +477,7 @@ fn canonical(route: &str) -> &'static str {
 
 fn host(
     db: &Db,
-    store: Option<std::sync::Arc<setjoin_worker_adapters::recovery_worker::S3Store>>,
+    store: Option<std::sync::Arc<setjoin_worker_adapters::blob_store::S3Store>>,
 ) -> Result<Gateway, BoxError> {
     let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 1)
         .map_err(|e| e.0)?

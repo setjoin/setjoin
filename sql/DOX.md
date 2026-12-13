@@ -18,11 +18,10 @@ Authentication, threat processing and mail share one schema, one migration chain
   a post-cutover non-`v3:` row fails verification; a mutable row prefix cannot
   select the weaker algorithm.
 
-### Transactional updater and client continuity authority (V178–V182)
+### Upgrade and application recovery
 
-- V178 owns signed catalog/readiness, challenge/elevation, intent state and event
-  authority, approval/claim/progress/cancel/complete/recover, and all five rollout
-  flags seeded OFF.
+- V178 established the original catalog, approval, intent and event authority.
+  V311 retired its five rollout flags. Never re-enable client intake.
 - V179 adds a durable `upgrade_control_state.timeline_id`, authoritative
   application recovery sets and isolated restore proofs, plus exact nullable
   recovery UUID/digest binding on intents. A recovery record must match the
@@ -31,20 +30,19 @@ Authentication, threat processing and mail share one schema, one migration chain
   feature toggles, HMAC). `upgrade_recovery_context_read` returns only aggregate
   counts and opaque IDs; it never returns content, addresses, configuration,
   credentials, DSNs, or object keys.
-- V180 adds the dedicated continuity key catalog, signed client-witness replay
-  ledger, and exact recovery-receipt context. Witness/receipt functions are
-  worker-owned because FORCE-RLS control state is not visible to the schema
-  owner; they remain account/installation/timeline/state/boot scoped.
-- V181 adds FORCE-RLS recovery incidents, sessions/items, quarantine artifacts,
-  provenance/lineage ledger, and the `system.recovery` permission. Reducers own
-  incident authority, exact-range upload state, expiry/cleanup, quarantine,
-  user/admin fork consent, dedup/tamper classification, and one-transaction
-  recovered-copy ingestion with audit/state/notify. Upload admission requires
-  request eligibility to equal the signed receipt claim and is serialized per
-  installation across fixed cumulative reservations: device 8 sessions/16 GiB,
-  mailbox 16/32 GiB, incident 256/256 GiB, installation 4096/1 TiB. Terminal
-  sessions retain their reservation while staged chunks await exact cleanup.
-  Blob refcounts remain trigger-owned.
+- V333 retires the client ledger, witnesses, staged uploads, incidents and
+  receipt verification added in V180–V181. Historical migrations remain
+  immutable. Apply V333 and later migrations in a caller-owned transaction
+  (`psql --single-transaction` for each file). The first lock rejects bare
+  autocommit. Check the exact predecessor, function identities, dependency
+  graph, privileges, holds, leases and terminal disposition before any drop.
+- On installed systems, complete the [retirement checklist](../docs/guides/UPGRADE_RECOVERY.md#before-crossing-v333)
+  and record owner-approved retention first. Preserve accepted mail, ordinary
+  attachments and operator restore evidence. Unresolved holds, staging data,
+  missing or inconsistent references and unclassified dependencies block
+  retirement. Reconcile object bytes outside SQL. Only reference-aware GC
+  may reclaim them. Unsynchronized hypervisor DB VM snapshot rollback is unsupported.
+  Use `mailctl backup` and coordinated PostgreSQL WAL/PITR.
 - V182 repairs `trg_message_tags_counters` so tag total, unread, and byte counters
   change atomically on every membership add/remove, then backfills existing rows.
   Mailbox quota recovery sums each live message once; it must never sum tag
@@ -52,10 +50,9 @@ Authentication, threat processing and mail share one schema, one migration chain
 - `transactional_upgrade_control.pg` is the exact state/authority/replay/timeline/
   recovery contract. Reducers remain the sole business authority; API and updater
   code may not recreate these decisions.
-- `mail_recovery_continuity.pg` now carries 58 assertions, including a real
-  `SET LOCAL ROLE setjoin_app` continuity-witness write and denial proofs for all
-  eight V180/V181 FORCE-RLS tables. Guest exclusion must use
-  `is_guest_account()`; raw `guest_accounts` reads are forbidden.
+- [Retirement assertions](tests/V333__retire_client_ingest.pg) check the active
+  catalog. Also run [blob GC](tests/blob_mark_and_sweep_gc.pg), the direct CLI
+  predecessor and rollback cases, and the [restore rehearsal](../docs/guides/RESTORE_REHEARSAL.md).
 
 ---
 
@@ -103,8 +100,40 @@ This doc owns everything under `sql/`:
 - Triggers follow naming convention `trg_<table>_<action>` / `trg_<function>`.
 - **FORCE-RLS scope-helper recipe** — [ARCH-018](../docs/adr/ARCH-018-force-rls-scope-helper-recipe.md) is the canonical write-up (used 8×: `drive_member_role`/`drive_space_owner`/`drive_has_admin_perm`/`drive_user_can_write_regular`, `chat_member_role`, `meeting_member_role`, `chat_hold_active`, `meeting_attendee_role`). A policy on FORCE-RLS table `T` may never subquery `T` (or a table whose policy re-enters `T`) as the invoker — that's `infinite recursion detected in policy`. Resolve it through a `SECURITY DEFINER STABLE` helper owned by `setjoin_worker` (`apply_worker_ownership()`), **always** pinning `SET search_path = pg_catalog, public` (the SECURITY DEFINER search_path escalation foot-gun). The ADR's 8-row table is the reference for which liveness filter (`left_at`/`banned_at`/none) each helper applies and why; do not add a ninth helper (Pillar C) without reading it first. **Arch review #A3/#A6 (2026-07-16):** `drive_user_can_write_regular` (V135) shipped inlining all 3 `drive_member_role` arms verbatim, VOLATILE, app-only EXECUTE, per an undiagnosed "nested DEFINER call silently returns no rows" workaround claim — re-investigated and root-caused as a red herring (the real, reproduced failure is PostgreSQL's `INSERT ... ON CONFLICT` anti-oracle requiring the tentative row to satisfy the table's SELECT policy too, orthogonal to nesting; see the ADR's row-8 postmortem). Now delegates to `drive_member_role`, normalized (STABLE, `apply_worker_ownership` trio). **All 8 bodies now live in `reducers/*.sql`** (`drive_scope_helper.sql`, `chat_scope_helper.sql`, `meeting_scope_helper.sql`), not scattered across migrations — the historical migrations (V114/V119/V120/V125/V126/V127/V129/V133/V135) keep only their original CREATE as a record; reducer reload's fixed-point `CREATE OR REPLACE` wins, so a future pin/logic fix belongs in the reducer source and a forward migration for upgrades.
 - **Chat/meet authorize-preamble seam (arch review #A9)** — `chat_require_role(p_channel_id, p_user_id, VARIADIC p_min_roles)` (`reducers/chat_require_role.sql`) and `meeting_require_authority(p_meeting_id, p_user_id)` (`reducers/meeting_require_authority.sql`) single-home the "fetch this user's role, raise BZ163/BZ186 if absent (or, for chat, not one of the required roles)" idiom that was hand-rolled at ~15 chat sites and 13 meet sites. Both return the role (ARCH-018 §5 shape, though neither is an ARCH-018 scope helper — they're app-layer authorize code called BY reducers, same invoker-rights posture as the inline code they replace, never referenced from a policy body) so a caller needing a STRICTER check (e.g. `meeting_set_role`/`meeting_end`'s host-only gate on top of the host/cohost floor) captures the return and compares further. Deliberately NOT swept: sites where the role fetch is FUSED into a larger JOIN pulling other required columns in the same statement (would cost a second round-trip or a second helper), sites reusing the BZ code for a genuinely different predicate (chat_channel.sql's org-default-leave HINT, meeting_create.sql's chat-membership check, meeting_join.sql's banned-participant check), and chat_channel.sql's BZ161 owner/admin-required sites (a different code family, out of this pass's scope) — see each helper file's header comment for the precise boundary.
-- **RLS DENIAL vs ALLOW coverage (arch review #A4)** — two orthogonal machine guards over `FORCE ROW LEVEL SECURITY` tables, neither subsumes the other. `scripts/guards/check-rls-denial.sh` + `scripts/guards/rls-denial-allowlist.txt` prove a FORCE'd table's policy DENIES a foreign tenant's row (a two-tenant pgTAP case under `SET LOCAL ROLE setjoin_app`). `scripts/guards/check-rls-allow.sh` + `scripts/guards/rls-allow-allowlist.txt` prove the MIRROR: that the table's own reducer writer's LEGITIMATE write actually SUCCEEDS under the same constrained role — a table can ship a policy that denies everyone (including its owner) and the denial guard alone would call that a pass. This is not hypothetical: both V125 (`meetings` shipped SELECT-only — `meeting_create` 500'd live) and V135 (the `drive_chunks` INSERT WITH CHECK denied every chat-derived member) were exactly this shape, and both escaped the full pgTAP suite until a live VM caught them. The allow guard computes its required set live (FORCE'd ∩ has-a-reducer-writer ∩ has-a-write-capable-policy) — nothing to hand-maintain when a table has no legitimate app-role write path (worker/BYPASSRLS-only, e.g. `user_risk`/`session_activity`). New proofs live in `sql/tests/rls_allow_backfill.pg` (never edit `rls_meet.pg`/`rls_chat.pg`/`rls_drive.pg` for this — those are reducer-owner-maintained; add new files). Building the ALLOW backfill found a REAL latent flip-blocker of the same shape, left PENDING rather than faked: `hr_request_create` (SECURITY INVOKER) reads the admin-only-RLS'd `approval_policies` table to match a policy, so a non-admin employee — its only realistic caller — silently gets no match and a NULL return the moment native-RLS goes live on the app pool; see the `hr_expense_receipts` row in `rls-allow-allowlist.txt` for the full account.
 - **Audit-chain hand-clone parity (arch review #A7)** — `reducers/chat_access_audit.sql` is a hand-transcribed clone of `reducers/drive_access_audit.sql` (writer + verifier, both files), differing only in five documented tokens (table, scope column, action-catalog fn, BZ code, advisory-lock prefix) plus the bare domain word in the RAISE EXCEPTION text. `scripts/guards/check-audit-chain-parity.sh` byte-normalizes both sides (strip comments/whitespace, substitute the documented tokens) and fails if the two clone pairs diverge beyond that — the next pillar's audit-chain clone #3 (Pillar C) inherits this guard for free by matching the same shape, or extends the substitution set with a comment explaining the new legitimate difference. `reducers/audit_write.sql` (the `admin_audit_log` "global" chain, trigger-based — `trg_admin_audit_checksum`) is a structurally different mechanism and deliberately out of this guard's scope, not an oversight.
+
+
+### Live RLS coverage
+
+[Schema replay](../scripts/guards/sql_schema.py) applies numbered migrations in
+order. Table renames carry policies forward. Dropping a table clears its state.
+A new table with the same name must establish its own policies. Reconcile changes
+with the public catalog on both a fresh load and a real upgrade.
+
+For dynamic policy changes use a literal statement or the supported finite
+`FOREACH` and `%I` expansion. Keep reducer write targets explicit in SQL or in
+the literal prefix passed to `EXECUTE`. Deriving a table name at runtime requires
+a separate caller and catalog check. A COVERED classification cites a literal
+pgTAP description and a file with an application role switch. Verify the actual
+role at the read or write in the live test, including when a later assertion
+checks committed effects as the owner.
+
+- [Denial](../scripts/guards/check-rls-denial.sh) classifies every live FORCE
+  target, including a table missing ENABLE. Exercise a second tenant under a
+  constrained role. [Ownership](../scripts/guards/check-table-ownership-manifest.py)
+  checks the required ENABLE and FORCE pair separately.
+- [Allow](../scripts/guards/check-rls-allow.sh) also requires a reducer writer and
+  a live write policy. Only the exact paired schema-owner predicate in USING and
+  WITH CHECK is excluded. Test the legitimate write as `setjoin_app`. Foreign
+  denial alone missed legitimate writes blocked by the V125 meetings and V135
+  Drive chunk policies.
+- A COVERED entry names a pgTAP file and the assertion text under the constrained
+  role. Record PENDING when there is no such proof, including worker-only writes
+  with no legitimate app flow. See the [denial list](../scripts/guards/rls-denial-allowlist.txt)
+  and [allow list](../scripts/guards/rls-allow-allowlist.txt). Keep the owner
+  suites intact and add focused tests. Examples include [Drive](tests/rls_drive_flows.pg),
+  [mail](tests/rls_mail_lifecycle.pg), [work](tests/rls_sender_work.pg),
+  [Exchange](tests/rls_exchange_assessments.pg) and [photo uploads](tests/jmap_contact_photo.pg).
 
 ### Queue failure contract (F1 — enforced by scripts/guards/check-queue-contract.sh)
 

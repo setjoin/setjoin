@@ -23,7 +23,6 @@ import { makeSecureStoreHandlers } from "./handlers/securestore";
 import { makeDbHandlers } from "./handlers/db";
 import type { Session } from "electron";
 import { makeAttachmentTransferHandlers } from "./handlers/attachmentTransfer";
-import { makeRecoveryBlobHandlers } from "./handlers/recoveryBlob";
 import { makeDriveHandlers } from "./handlers/drive";
 import { makeOsHandlers } from "./handlers/os";
 import { makeMamHandlers } from "./mam";
@@ -57,7 +56,7 @@ const groupProperty: Record<string, string> = {
   VaultBridge: "vault",
   OfflineDbBridge: "db",
   AttachmentTransferBridge: "attachmentTransfer",
-  RecoveryBlobBridge: "recoveryBlob",
+  AttachmentCacheBridge: "attachmentCache",
   DriveMirrorBridge: "driveMirror",
   DriveBridge: "drive",
 };
@@ -67,10 +66,6 @@ function nativeStub(): NativeBinding {
     {},
     {
       get: (_target, property) => {
-        if (property === "recoveryBlobWriteBegin")
-          return () => '{"handle":"h","nextOffset":0}';
-        if (property === "recoveryBlobReadOpen")
-          return () => '{"handle":"h","size":1}';
         if (property === "driveImportFile" || property === "driveServeStart")
           return async () => "{}";
         if (property === "driveFetchChunk" || property === "drivePushChunk")
@@ -86,7 +81,6 @@ function registerProductionHandlerMaps(): Set<string> {
   registerHandlers(makeVaultHandlers(native, "/tmp/setjoin-contract"));
   registerHandlers(makeSecureStoreHandlers(native));
   registerHandlers(makeDbHandlers(native, "/tmp/setjoin-contract"));
-  registerHandlers(makeRecoveryBlobHandlers(native));
   registerHandlers(makeAttachmentTransferHandlers(native, {} as Session));
   registerHandlers(makeDriveHandlers(native));
   registerHandlers(
@@ -129,8 +123,6 @@ function argsFor(path: string, arity: number): unknown[] {
     return [true];
   if (path === "driveMirror.notifyScopeRevoked")
     return [{ scopeKind: "space", scopeId: "1" }];
-  if (path === "recoveryBlob.writeChunk")
-    return ["handle", 0, new Uint8Array([1])];
   return Array.from({ length: arity }, () => "x");
 }
 

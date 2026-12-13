@@ -1,9 +1,8 @@
 use crate::store::OfflineError;
 /// Generic offline-core schema — tables every encrypted store carries.
 ///
-/// Mail app schema (mc_messages / mc_bodies / mc_search) is NOT here; it is
-/// applied by the TS layer through the bridge (Task 8 migrations). These three
-/// tables are offline-core infrastructure, independent of the application.
+/// The three shared tables are independent of any app. The managed mail
+/// catalog and cutover live in `migrations.rs`.
 use rusqlite::Connection;
 
 /// Create the generic offline-core tables inside the encrypted store.

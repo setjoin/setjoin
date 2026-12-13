@@ -11,7 +11,7 @@ use reference::{SparseModel, WIDTH};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_pg::WorkerPool;
-use setjoin_worker_adapters::{recovery_worker::S3Store, spam_trainer::SpamTrainer};
+use setjoin_worker_adapters::{blob_store::S3Store, spam_trainer::SpamTrainer};
 use std::{
     convert::Infallible,
     sync::{Arc, Mutex},

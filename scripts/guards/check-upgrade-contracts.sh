@@ -7,8 +7,6 @@ GUIDE="${UPGRADE_GUIDE:-$ROOT/docs/guides/UPGRADE.md}"
 RECOVERY_GUIDE="${UPGRADE_RECOVERY_GUIDE:-$ROOT/docs/guides/UPGRADE_RECOVERY.md}"
 RESTORE_GUIDE="${RESTORE_REHEARSAL_GUIDE:-$ROOT/docs/guides/RESTORE_REHEARSAL.md}"
 REHEARSAL="$ROOT/scripts/deploy/transactional-updater-rehearsal.sh"
-CONTINUITY_REHEARSAL="$ROOT/scripts/deploy/transactional-upgrade-rehearsal.sh"
-REWIND_REHEARSAL="$ROOT/scripts/deploy/transactional-continuity-rewind.sh"
 CONTINUITY_VERIFICATION="${CONTINUITY_VERIFICATION:-$ROOT/docs/verification/2026-08-02-transactional-continuity-u5-u8.md}"
 REHEARSAL_CHARACTERIZATION="${REHEARSAL_CHARACTERIZATION:-$ROOT/docs/audit/architecture-r2-rehearsal-characterization.md}"
 
@@ -40,6 +38,15 @@ check_units() {
   done
 }
 
+check_retired_routes() {
+  local spec="$1"
+  [ -s "$spec" ] || { echo "[upgrade-contract] missing API catalog" >&2; return 1; }
+  if grep -Eq '^[[:space:]]*/api/(admin/system/)?recovery/(incidents|signals|uploads|artifacts)(/|:)' "$spec"; then
+    echo "[upgrade-contract] retired MIME intake is still registered in $spec" >&2
+    return 1
+  fi
+}
+
 check_guide() {
   local guide="$1"
   local failed=0
@@ -51,6 +58,8 @@ check_guide() {
     "mailctl backup verify --pre-upgrade"
     "Exit \`0\` with \`status=verified\` is the install gate"
     "RESTORE_REHEARSAL.md"
+    "Unsynchronized hypervisor DB VM snapshot rollback is unsupported."
+    "PostgreSQL WAL/PITR"
     "managed-layout Admin Portal is the release-first authorization and observation"
     "root-owned execution config all permit it"
     "installations seed those gates OFF"
@@ -75,6 +84,9 @@ check_restore_guide() {
   local required=(
     "newly created PostgreSQL **cluster**"
     "system_identifier"
+    "Recovery point created"
+    "Restore proven"
+    "Platform snapshot"
     "production endpoints remain unreachable/absent"
     "POST /api/admin/system/upgrades/restore-proofs"
     "successful backup never implies a successful restore"
@@ -94,6 +106,8 @@ check_recovery_guide() {
   local failed=0
   local required=(
     "Never restore PostgreSQL"
+    "Unsynchronized hypervisor DB VM snapshot rollback is unsupported."
+    "PostgreSQL WAL/PITR"
     "recovery_required"
     "Application recovery is a separate, destructive incident"
     "rust-tip.json"
@@ -195,6 +209,15 @@ if [ "${1:-}" = "--self-test" ]; then
     echo "upgrade contract self-test failed: incomplete restore guide passed" >&2
     exit 1
   fi
+  printf '%s\n' '  /api/admin/system/upgrades/restore-proofs:' > "$tmp/api.yaml"
+  check_retired_routes "$tmp/api.yaml"
+  for retired in 'admin/system/recovery/incidents/{id}/approve' 'recovery/uploads'; do
+    printf '  /api/%s:\n' "$retired" > "$tmp/api.yaml"
+    if check_retired_routes "$tmp/api.yaml" >/dev/null 2>&1; then
+      echo "upgrade contract self-test failed: retired route passed" >&2
+      exit 1
+    fi
+  done
   original_characterization="$REHEARSAL_CHARACTERIZATION"
   REHEARSAL_CHARACTERIZATION="$tmp/REHEARSAL.md"
   if check_rehearsal_characterization >/dev/null 2>&1; then
@@ -256,10 +279,6 @@ routes=(
   "/admin/system/upgrades/recovery-context"
   "/admin/system/upgrades/recovery-sets"
   "/admin/system/upgrades/restore-proofs"
-  "/admin/system/recovery/incidents"
-  "/admin/system/recovery/signals"
-  "/recovery/incidents"
-  "/recovery/uploads"
 )
 for route in "${routes[@]}"; do
   grep -Fq "/api$route:" "$ROOT/server/crates/domains/static/assets/openapi.full.yaml" || {
@@ -314,55 +333,13 @@ for gate in \
   }
 done
 bash "$REHEARSAL" self-test >/dev/null
-RUN_PREFIX=continuity-contract bash "$CONTINUITY_REHEARSAL" self-test >/dev/null
-RUN_PREFIX=rewind-contract bash "$REWIND_REHEARSAL" self-test >/dev/null
-for contract in \
-  'full)' \
-  'rewind)' \
-  'physical_device_gate=OPEN' \
-  'scripts/deploy/unified-deployment-readiness.sh" cleanup'; do
-  grep -Fq "$contract" "$CONTINUITY_REHEARSAL" || {
-    echo "[upgrade-contract] U5-U8 rehearsal is missing: $contract" >&2; exit 1;
-  }
+check_retired_routes "$ROOT/server/crates/domains/static/assets/openapi.full.yaml"
+for obsolete in transactional-upgrade-rehearsal.sh transactional-continuity-rewind.sh; do
+  if [ -e "$ROOT/scripts/deploy/$obsolete" ] || [ -L "$ROOT/scripts/deploy/$obsolete" ]; then
+    echo "[upgrade-contract] retired client rewind helper remains: $obsolete" >&2
+    exit 1
+  fi
 done
-for contract in \
-  'portable_complete_machine_rewind=PASS' \
-  'database_config_object_index_updater_release_continuity=RESTORED' \
-  'adversarial_receipt=REJECTED' \
-  'terminal_client_recovery_flags=OFF' \
-  'clamav-daemon clamav-freshclam clamdscan' \
-  'command -v clamdscan' \
-  'ListenStream=127.0.0.1:3310' \
-  "c.relpersistence='u'" \
-  '--exclude-table-data=public.health_history' \
-  '--exclude-table-data=public.threat_feed_blocks' \
-  'baseline-threat-feed.sha256' \
-  'REWIND_ATTEMPT' \
-  'restored-minio-offline.sha256' \
-  'egress-podman-storage.tar' \
-  'machine-rootfs.tar' \
-  'tar --one-file-system --xattrs --acls --numeric-owner' \
-  'setjoin-ga-smoke-base:v6' \
-  '--change '\''ENTRYPOINT ["/sbin/init"]'\''' \
-  '--change '\''CMD []'\''' \
-  '/usr/bin/podman system reset --force' \
-  'restored Egress image identity differs from baseline' \
-  'digest-less Egress cache does not contain exactly one image identity' \
-  'docker image rm -f "$SNAPSHOT_IMAGE"' \
-  'docker volume rm -f "$SNAPSHOT_VOLUME"'; do
-  grep -Fq -- "$contract" "$REWIND_REHEARSAL" || {
-    echo "[upgrade-contract] portable rewind rehearsal is missing: $contract" >&2; exit 1;
-  }
-done
-grep -Fq 'find "$SNAPSHOT_DIR" -type f -delete' "$REWIND_REHEARSAL" || {
-  echo "[upgrade-contract] portable rewind cleanup retains private client evidence" >&2; exit 1;
-}
-masked_cleanup='bash "$ROOT/scripts/deploy/transactional-updater-rehearsal.sh" cleanup'
-masked_cleanup="$masked_cleanup || true"
-if grep -F "$masked_cleanup" "$CONTINUITY_REHEARSAL" >/dev/null; then
-  echo "[upgrade-contract] U5-U8 cleanup masks updater cleanup failure" >&2
-  exit 1
-fi
 for contract in \
   'backup create --pre-upgrade' \
   'backup verify --pre-upgrade' \
@@ -469,4 +446,4 @@ bash "$ROOT/scripts/guards/check-unified-deployment-contracts.sh"
 grep -Fq 'setjoin-updater' "$ROOT/scripts/ci/build.sh" || {
   echo "[upgrade-contract] build front door does not build setjoin-updater" >&2; exit 1;
 }
-echo "upgrade contracts: U-1 through deterministic U7 plus U8 OFF/hardware gates, routes, lifecycle, guides, immutable layout, and units passed"
+echo "upgrade contracts: application backup, retired intake, historical U8 holds, routes, lifecycle, guides, immutable layout, and units passed"

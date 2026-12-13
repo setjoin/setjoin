@@ -866,6 +866,39 @@ wave1_case!(preflight_unknown_method_websocket, |e| {
     assert_unknown_method(&e, true).await;
 });
 
+// ARCH-042 §2. RFC 8620 §3.6.2 keeps a retired method local to its own call.
+wave1_case!(retired_mail_methods_on_http_and_websocket, |e| {
+    let session = wire::session(&e.owner, e.a.user, e.a.mailbox)
+        .await
+        .unwrap();
+    for websocket in [false, true] {
+        let mut request = json!({
+            "using":["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+            "methodCalls":[
+                ["Continuity/get", {}, "get"],
+                ["Core/echo", {"n":1}, "before"],
+                ["Continuity/present", {}, "present"],
+                ["Email/recoveryReceipt", {"ids":[]}, "receipt"],
+                ["Core/echo", {"n":2}, "after"]
+            ]
+        });
+        if websocket {
+            request["@type"] = json!("Request");
+            request["id"] = json!("retired");
+        }
+        let unknown = wire::problem("unknownMethod", 400, "");
+        let calls = json!([
+            ["error", unknown, "get"],
+            ["Core/echo", {"n":1}, "before"],
+            ["error", unknown, "present"],
+            ["error", unknown, "receipt"],
+            ["Core/echo", {"n":2}, "after"]
+        ]);
+        let expected = wire::answer(&session, websocket.then_some("retired"), calls, None);
+        assert_batch(&e, websocket, request.to_string(), expected).await;
+    }
+});
+
 // RFC 8887 §§4.3.3–4.3.4. An empty string is still a supplied id.
 async fn assert_ws_correlation(e: &Env, id: Option<&str>) {
     let session = wire::session(&e.owner, e.a.user, e.a.mailbox)
@@ -1253,7 +1286,7 @@ wave1_case!(non_family_delegated_matrix_under_force_rls, |e| {
         "urn:ietf:params:jmap:error:forbidden"
     );
 
-    // 5. Personal Gate enforcement on Identity/get (#261) & disabled Email/recoveryReceipt.
+    // 5. Personal Gate enforcement on Identity/get (#261) and retired Email/recoveryReceipt.
     let (status, body, hit) = e
         .post(
             &delegate_token,
@@ -1285,7 +1318,7 @@ wave1_case!(non_family_delegated_matrix_under_force_rls, |e| {
     assert_eq!((status, hit), (200, false));
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap()["methodResponses"][0][1]["type"],
-        "urn:ietf:params:jmap:error:forbidden"
+        "urn:ietf:params:jmap:error:unknownMethod"
     );
 
     // 6. Delegated Email/get on smime-encrypted message executes natively under target_auth,
@@ -1690,406 +1723,6 @@ wave1_case!(wave2a_email_set_multiphase_and_ownership_gate, |e| {
         .await;
 });
 
-wave1_case!(wave2a_email_recovery_receipt_end_to_end, |e| {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use base64::Engine as _;
-    use sha2::{Digest as _, Sha256};
-    use std::collections::BTreeMap;
-
-    // 1. Missing continuity_signer/continuity_boot -> forbidden before arg decode.
-    let token = e.token(e.a.user);
-    let req_invalid = json!({
-        "using": ["urn:ietf:params:jmap:mail"],
-        "methodCalls": [["Email/recoveryReceipt", {"accountId": "not-an-id", "ids": []}, "r0"]]
-    })
-    .to_string();
-    let (status, body, hit) = e.post(&token, &req_invalid).await;
-    assert_eq!((status, hit), (200, false));
-    assert_eq!(
-        serde_json::from_str::<Value>(&body).unwrap()["methodResponses"][0][1]["type"],
-        "urn:ietf:params:jmap:error:forbidden"
-    );
-
-    // 3. Spin up local JmapCommands with ContinuitySigner + fake streaming S3 backend.
-    let objects: Arc<std::sync::Mutex<BTreeMap<String, Vec<u8>>>> =
-        Arc::new(std::sync::Mutex::new(BTreeMap::new()));
-    let s3_state = objects.clone();
-    let s3_addr = common::fake_upstream(move |req| {
-        let s3_state = s3_state.clone();
-        async move {
-            if req.uri().query() == Some("location=") {
-                return hyper::Response::builder()
-                    .header("content-type", "application/xml")
-                    .body(full("<LocationConstraint>us-east-1</LocationConstraint>"))
-                    .unwrap();
-            }
-            let key = req
-                .uri()
-                .path()
-                .strip_prefix("/mailblobs/")
-                .unwrap_or(req.uri().path());
-            let map = s3_state.lock().unwrap();
-            match map.get(key) {
-                Some(bytes) => hyper::Response::builder()
-                    .status(200)
-                    .header("content-length", bytes.len().to_string())
-                    .body(full(bytes.clone()))
-                    .unwrap(),
-                None => hyper::Response::builder()
-                    .status(404)
-                    .body(full("NoSuchKey"))
-                    .unwrap(),
-            }
-        }
-    })
-    .await;
-
-    let boot = "bba31885-d8f1-4c47-8753-56bf86e59807";
-    let seed = [0x42u8; 32];
-    let signer = Arc::new(setjoin_http_adapters::jmap::family::ContinuitySigner::new(
-        "cont-k1".to_owned(),
-        ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap(),
-    ));
-    let doc = json!({ "keys": [jwk(KID, &public(&e.key))] })
-        .to_string()
-        .into_bytes();
-    let jwks = Arc::new(Jwks::with_fetch(Box::new(move || {
-        let doc = doc.clone();
-        Box::pin(async move { Ok(doc) })
-    })));
-    let exec = setjoin_pg::AppPool::from_dsn(e.db.app.as_deref().unwrap_or(&e.db.dsn), 4).unwrap();
-    let worker = setjoin_pg::WorkerPool::from_dsn(e.db.worker_dsn(), 2).unwrap();
-    let mut services = JmapServices::new(worker.clone(), "mail.test".into(), 64);
-    services.continuity_boot = Some(boot.to_owned());
-    services.continuity_signer = Some(signer.clone());
-    services.store = Some(Arc::new(
-        setjoin_worker_adapters::recovery_worker::S3Store::new(
-            &format!("http://{s3_addr}"),
-            "mailblobs",
-            "test-access",
-            "test-secret",
-        )
-        .unwrap(),
-    ));
-    let denylist = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(
-        worker.admin_pool(),
-    ));
-    denylist.refresh_once().await.unwrap();
-    let route = JmapRoute::new(Arc::new(JmapCommands {
-        tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
-        services: Some(Arc::new(services)),
-        exec,
-        worker: Some(worker),
-        denylist: Some(denylist),
-        keys: jwks,
-        issuer: "mailserver".into(),
-    }));
-    let unused_upstream = common::fake_upstream(|_| async {
-        hyper::Response::builder()
-            .status(299)
-            .body(full("unused"))
-            .unwrap()
-    })
-    .await;
-    let gw = common::gateway(unused_upstream, "", RouteTable::default().with(route)).await;
-
-    let call_receipt = |args: Value| {
-        let token = token.clone();
-        async move {
-            let body = json!({
-                "using": ["urn:ietf:params:jmap:mail"],
-                "methodCalls": [["Email/recoveryReceipt", args, "r0"]]
-            })
-            .to_string();
-            let req = Request::post("/jmap")
-                .header("host", "mail.test")
-                .header("origin", "http://mail.test")
-                .header("content-type", "application/json")
-                .header("authorization", format!("Bearer {token}"))
-                .body(full(body))
-                .unwrap();
-            let resp = common::send(gw, req).await;
-            let status = resp.status().as_u16();
-            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-            let doc: Value = serde_json::from_slice(&bytes).unwrap();
-            (status, doc)
-        }
-    };
-
-    // Seed S3 raw MIME + attachment for e.a.inbox_only.
-    let raw_mime = b"From: alice@test\r\nSubject: Receipt\r\n\r\nRecoverable body\r\n";
-    let raw_sha: String = Sha256::digest(raw_mime)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let att_bytes = b"attachment-data";
-    let att_sha: String = Sha256::digest(att_bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let raw_ref_key: String = e
-        .owner
-        .query_typed(
-            "SELECT raw_ref FROM messages WHERE id = $1 AND mailbox_id = $2",
-            &[(&e.a.inbox_only, Type::INT8), (&e.a.mailbox, Type::INT8)],
-        )
-        .await
-        .unwrap()[0]
-        .get(0);
-    {
-        let mut map = objects.lock().unwrap();
-        if !raw_ref_key.contains('\n') {
-            map.insert(raw_ref_key.clone(), raw_mime.to_vec());
-        }
-        map.insert(att_sha.clone(), att_bytes.to_vec());
-    }
-    e.owner
-        .query_typed(
-            "INSERT INTO blobs(sha256, minio_ref, size_bytes, content_type) \
-             VALUES ($1, $1, $2, 'application/octet-stream') ON CONFLICT DO NOTHING",
-            &[
-                (&att_sha, Type::TEXT),
-                (&(att_bytes.len() as i64), Type::INT8),
-            ],
-        )
-        .await
-        .unwrap();
-    e.owner
-        .query_typed(
-            "INSERT INTO message_attachments(message_id, received_at, blob_sha256, filename, content_type, disposition, size_bytes) \
-             SELECT id, received_at, $2, 'doc.bin', 'application/octet-stream', 'attachment', $3 \
-             FROM messages WHERE id = $1 AND mailbox_id = $4",
-            &[
-                (&e.a.inbox_only, Type::INT8),
-                (&att_sha, Type::TEXT),
-                (&(att_bytes.len() as i64), Type::INT8),
-                (&e.a.mailbox, Type::INT8),
-            ],
-        )
-        .await
-        .unwrap();
-
-    // 3a. Invalid args (unknown field, empty ids, bad msg id).
-    let (status, doc) = call_receipt(json!({"accountId": e.a.mailbox.to_string(), "ids": [e.a.inbox_only.to_string()], "extra": 1})).await;
-    assert_eq!(status, 200);
-    assert_eq!(
-        doc["methodResponses"][0][1]["type"],
-        "urn:ietf:params:jmap:error:invalidArguments"
-    );
-    let (_, doc) = call_receipt(json!({"accountId": e.a.mailbox.to_string(), "ids": ["0"]})).await;
-    assert_eq!(
-        doc["methodResponses"][0][1]["type"],
-        "urn:ietf:params:jmap:error:invalidArguments"
-    );
-
-    // 3b. Enabled success + cross-tenant duplicate preserved in notFound + signature verify.
-    let mb_str = e.a.mailbox.to_string();
-    let msg_str = e.a.inbox_only.to_string();
-    let foreign_str = e.b.inbox_only.to_string();
-    let (status, doc) = call_receipt(json!({
-        "accountId": mb_str,
-        "ids": [foreign_str, msg_str, foreign_str, "999999999"]
-    }))
-    .await;
-    assert_eq!(status, 200);
-    assert_eq!(
-        doc["methodResponses"][0][0], "Email/recoveryReceipt",
-        "{doc}"
-    );
-    let res = &doc["methodResponses"][0][1];
-    assert_eq!(
-        res["notFound"],
-        json!([foreign_str, foreign_str, "999999999"]),
-        "{doc}"
-    );
-    let item = &res["list"][0];
-    assert_eq!(item["id"], msg_str);
-    let claims = &item["receipt"]["claims"];
-    assert_eq!(claims["v"], 1);
-    assert_eq!(claims["bootEpoch"], boot);
-    assert_eq!(claims["keyId"], "cont-k1");
-    if !raw_ref_key.contains('\n') {
-        assert_eq!(claims["rawMimeSha256"], raw_sha);
-    }
-    let expected_identity_input = format!(
-        "v1\0{}\0{}\0{}\0{}",
-        claims["installationId"].as_str().unwrap(),
-        claims["accountId"].as_str().unwrap(),
-        claims["originalMessageId"].as_str().unwrap(),
-        claims["rawMimeSha256"].as_str().unwrap(),
-    );
-    let expected_identity: String = Sha256::digest(expected_identity_input.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    assert_eq!(item["artifactIdentity"], expected_identity);
-
-    #[derive(serde::Serialize)]
-    struct WireBlob<'a> {
-        #[serde(rename = "blobId")]
-        blob_id: &'a str,
-        sha256: &'a str,
-        size: &'a str,
-    }
-    #[derive(serde::Serialize)]
-    struct WireClaims<'a> {
-        v: i64,
-        #[serde(rename = "installationId")]
-        installation_id: &'a str,
-        #[serde(rename = "accountId")]
-        account_id: &'a str,
-        #[serde(rename = "originalMessageId")]
-        original_message_id: &'a str,
-        eligibility: &'a str,
-        #[serde(rename = "rawMimeSha256")]
-        raw_mime_sha256: &'a str,
-        #[serde(rename = "rawMimeSize")]
-        raw_mime_size: &'a str,
-        blobs: Option<Vec<WireBlob<'a>>>,
-        #[serde(rename = "timelineGeneration")]
-        timeline_generation: &'a str,
-        #[serde(rename = "stateWatermark")]
-        state_watermark: &'a str,
-        #[serde(rename = "bootEpoch")]
-        boot_epoch: &'a str,
-        #[serde(rename = "issuedAt")]
-        issued_at: &'a str,
-        #[serde(rename = "keyId")]
-        key_id: &'a str,
-    }
-    let wire_blobs: Vec<WireBlob<'_>> = claims["blobs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|b| WireBlob {
-            blob_id: b["blobId"].as_str().unwrap(),
-            sha256: b["sha256"].as_str().unwrap(),
-            size: b["size"].as_str().unwrap(),
-        })
-        .collect();
-    let wire_claims = WireClaims {
-        v: claims["v"].as_i64().unwrap(),
-        installation_id: claims["installationId"].as_str().unwrap(),
-        account_id: claims["accountId"].as_str().unwrap(),
-        original_message_id: claims["originalMessageId"].as_str().unwrap(),
-        eligibility: claims["eligibility"].as_str().unwrap(),
-        raw_mime_sha256: claims["rawMimeSha256"].as_str().unwrap(),
-        raw_mime_size: claims["rawMimeSize"].as_str().unwrap(),
-        blobs: (!wire_blobs.is_empty()).then_some(wire_blobs),
-        timeline_generation: claims["timelineGeneration"].as_str().unwrap(),
-        state_watermark: claims["stateWatermark"].as_str().unwrap(),
-        boot_epoch: claims["bootEpoch"].as_str().unwrap(),
-        issued_at: claims["issuedAt"].as_str().unwrap(),
-        key_id: claims["keyId"].as_str().unwrap(),
-    };
-    let canonical = setjoin_http_adapters::jmap::reply::compact_json(
-        &serde_json::to_string(&wire_claims).unwrap(),
-    )
-    .unwrap();
-    let sig_bytes = URL_SAFE_NO_PAD
-        .decode(item["receipt"]["signature"].as_str().unwrap())
-        .unwrap();
-    assert!(signer.verify(canonical.as_bytes(), &sig_bytes));
-
-    // Attachment-free receipt verifies canonical `"blobs": null` signature while preserving wire `"blobs": []`.
-    let two_raw_ref: String = e
-        .owner
-        .query_typed(
-            "SELECT raw_ref FROM messages WHERE id = $1 AND mailbox_id = $2",
-            &[(&e.a.two_labels, Type::INT8), (&e.a.mailbox, Type::INT8)],
-        )
-        .await
-        .unwrap()[0]
-        .get(0);
-    let two_mime = b"From: bob@test\r\nSubject: NoAttach\r\n\r\nPlain body\r\n";
-    let two_sha: String = Sha256::digest(two_mime)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    if !two_raw_ref.contains('\n') {
-        objects
-            .lock()
-            .unwrap()
-            .insert(two_raw_ref.clone(), two_mime.to_vec());
-    }
-    let two_str = e.a.two_labels.to_string();
-    let (status, empty_doc) = call_receipt(json!({
-        "accountId": mb_str,
-        "ids": [two_str]
-    }))
-    .await;
-    assert_eq!(status, 200);
-    let empty_item = &empty_doc["methodResponses"][0][1]["list"][0];
-    let empty_claims = &empty_item["receipt"]["claims"];
-    assert_eq!(empty_claims["blobs"], json!([]));
-    if !two_raw_ref.contains('\n') {
-        assert_eq!(empty_claims["rawMimeSha256"], two_sha);
-    }
-    let empty_wire_claims = WireClaims {
-        v: empty_claims["v"].as_i64().unwrap(),
-        installation_id: empty_claims["installationId"].as_str().unwrap(),
-        account_id: empty_claims["accountId"].as_str().unwrap(),
-        original_message_id: empty_claims["originalMessageId"].as_str().unwrap(),
-        eligibility: empty_claims["eligibility"].as_str().unwrap(),
-        raw_mime_sha256: empty_claims["rawMimeSha256"].as_str().unwrap(),
-        raw_mime_size: empty_claims["rawMimeSize"].as_str().unwrap(),
-        blobs: None,
-        timeline_generation: empty_claims["timelineGeneration"].as_str().unwrap(),
-        state_watermark: empty_claims["stateWatermark"].as_str().unwrap(),
-        boot_epoch: empty_claims["bootEpoch"].as_str().unwrap(),
-        issued_at: empty_claims["issuedAt"].as_str().unwrap(),
-        key_id: empty_claims["keyId"].as_str().unwrap(),
-    };
-    let empty_canonical = setjoin_http_adapters::jmap::reply::compact_json(
-        &serde_json::to_string(&empty_wire_claims).unwrap(),
-    )
-    .unwrap();
-    let empty_sig = URL_SAFE_NO_PAD
-        .decode(empty_item["receipt"]["signature"].as_str().unwrap())
-        .unwrap();
-    assert!(signer.verify(empty_canonical.as_bytes(), &empty_sig));
-
-    // 3c. Corrupt / truncated S3 blob -> serverFail.
-    objects
-        .lock()
-        .unwrap()
-        .insert(att_sha.clone(), b"short".to_vec());
-    let (_, doc) = call_receipt(json!({"accountId": mb_str, "ids": [msg_str]})).await;
-    assert_eq!(
-        doc["methodResponses"][0][1]["type"],
-        "urn:ietf:params:jmap:error:serverFail"
-    );
-
-    // 3d. Oversized S3 blob (> max_upload 64 bytes) -> aborted & serverFail.
-    objects
-        .lock()
-        .unwrap()
-        .insert(att_sha.clone(), vec![b'x'; 128]);
-    let (_, doc) = call_receipt(json!({"accountId": mb_str, "ids": [msg_str]})).await;
-    assert_eq!(
-        doc["methodResponses"][0][1]["type"],
-        "urn:ietf:params:jmap:error:serverFail"
-    );
-
-    println!("RUST-CONTRACT: POST /jmap Email/recoveryReceipt :: success");
-
-    // Cleanup test-only attachment & blob rows.
-    let _ = e
-        .owner
-        .query_typed(
-            "DELETE FROM message_attachments WHERE message_id = $1 AND blob_sha256 = $2",
-            &[(&e.a.inbox_only, Type::INT8), (&att_sha, Type::TEXT)],
-        )
-        .await;
-    let _ = e
-        .owner
-        .query_typed(
-            "DELETE FROM blobs WHERE sha256 = $1",
-            &[(&att_sha, Type::TEXT)],
-        )
-        .await;
-});
-
 wave1_case!(wave2b_smime_attachments_and_decrypt_on_read, |e| {
     use sha2::{Digest as _, Sha256};
     use std::collections::BTreeMap;
@@ -2153,7 +1786,7 @@ wave1_case!(wave2b_smime_attachments_and_decrypt_on_read, |e| {
         .unwrap()
         .with_audit_keys(ENC_KEY.into(), String::new());
     let store = Arc::new(
-        setjoin_worker_adapters::recovery_worker::S3Store::new(
+        setjoin_worker_adapters::blob_store::S3Store::new(
             &format!("http://{s3_addr}"),
             "mailblobs",
             "test-access",

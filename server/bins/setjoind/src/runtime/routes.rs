@@ -9,14 +9,12 @@ use crate::jmap::{
 };
 use crate::RouteTable;
 use setjoin_authz::auth_authority::{AuthAuthority, AuthKeySource};
-use setjoin_authz::session_denylist::SessionDenylist;
 use setjoin_authz::token::KeySource;
 use setjoin_pg::{AppPool, ListenHub, WorkerPool};
 
 pub struct RouteDeps {
     pub approval_key: Option<setjoin_approvals::email::LinkKey>,
     pub configuration: Arc<crate::configuration::Runtime>,
-    pub denylist: Option<Arc<SessionDenylist>>,
     pub chain: Option<Arc<setjoin_authz::auth_chain::Chain>>,
     pub threat: Option<Arc<setjoin_threat::Gate>>,
     pub lifecycle: Option<Arc<crate::guest_worker::GuestLifecycle>>,
@@ -188,7 +186,6 @@ async fn build_with_keys<K: KeySource + 'static>(
     let RouteDeps {
         approval_key,
         configuration,
-        denylist,
         chain,
         threat,
         lifecycle,
@@ -220,7 +217,6 @@ async fn build_with_keys<K: KeySource + 'static>(
         tx_factory.clone(),
         keys.clone(),
         issuer.clone(),
-        denylist.clone(),
     )?;
     let worm = crate::compliance::WormConfig::from_settings(settings);
     let compliance = crate::compliance::ComplianceRoute {
@@ -233,7 +229,7 @@ async fn build_with_keys<K: KeySource + 'static>(
                 None => jobs,
             }
         },
-        store: Some(Arc::new(crate::recovery_worker::S3Store::from_env()?)),
+        store: Some(Arc::new(crate::blob_store::S3Store::from_env()?)),
         worm: Some(worm),
         keys: keys.clone(),
         issuer: issuer.clone(),
@@ -369,7 +365,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         link_key: approval_key,
         tx_factory: tx_factory.clone(),
     };
-    let chat_store = Arc::new(crate::recovery_worker::S3Store::from_env()?);
+    let chat_store = Arc::new(crate::blob_store::S3Store::from_env()?);
     let channels = crate::chat_channels::ChannelRoute {
         unfurl: Some(Arc::new(crate::chat_unfurl::Unfurl::production(
             tx_factory.clone(),
@@ -405,7 +401,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         worker: worker_exec.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),
-        delivery: Some(Arc::new(crate::recovery_worker::S3Store::from_env()?)),
+        delivery: Some(Arc::new(crate::blob_store::S3Store::from_env()?)),
         lifecycle,
         tx_factory: tx_factory.clone(),
     };
@@ -425,7 +421,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         ),
         keys: keys.clone(),
         issuer: issuer.clone(),
-        store: Some(Arc::new(crate::recovery_worker::S3Store::from_env()?)),
+        store: Some(Arc::new(crate::blob_store::S3Store::from_env()?)),
         public_base: format!(
             "https://{}",
             env("HOSTNAME").unwrap_or_else(|| "localhost".into())
@@ -550,24 +546,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         issuer.clone(),
     )
     .with_tx_factory(tx_factory.clone())
-    .with_worker(compliance.worker.clone());
-    let platform_updates = if let Some(hub) = listen_hub.clone() {
-        platform_updates
-            .with_recovery_hub(
-                compliance.worker.clone(),
-                family.as_ref().is_some_and(|f| f.continuity.is_some()),
-                hub,
-            )
-            .await
-    } else {
-        platform_updates
-            .with_recovery(
-                compliance.worker.clone(),
-                family.as_ref().is_some_and(|f| f.continuity.is_some()),
-                env("DB_DIRECT_DSN"),
-            )
-            .await
-    }
+    .with_worker(compliance.worker.clone())
     .with_deploy(compliance.worker.clone(), deploy_config)
     .await
     .with_airgap(
@@ -607,7 +586,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         crate::platform_terms::PlatformTermsRoute::new(exec.clone(), keys.clone(), issuer.clone())
             .with_tx_factory(tx_factory.clone())
             .with_worker(worker_exec.clone())
-            .with_store(Arc::new(crate::recovery_worker::S3Store::from_env()?));
+            .with_store(Arc::new(crate::blob_store::S3Store::from_env()?));
     let admin_identity_v2 = crate::admin_identity_v2::AdminIdentityV2Route {
         exec: exec.clone(),
         worker: worker_exec.clone(),
@@ -664,7 +643,7 @@ async fn build_with_keys<K: KeySource + 'static>(
     let mailbox_io = crate::mailbox_io::MailboxIoRoute {
         exec: exec.clone(),
         worker: worker_exec.clone(),
-        store: Arc::new(crate::recovery_worker::S3Store::from_env()?),
+        store: Arc::new(crate::blob_store::S3Store::from_env()?),
         keys: keys.clone(),
         issuer: issuer.clone(),
         tx_factory: tx_factory.clone(),
@@ -676,7 +655,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         issuer: issuer.clone(),
         artifacts: crate::exchange::Artifacts {
             signer: crate::exchange::signer_from_env()?,
-            store: Some(Arc::new(crate::recovery_worker::S3Store::from_env()?)),
+            store: Some(Arc::new(crate::blob_store::S3Store::from_env()?)),
             master: env("DB_ENCRYPTION_KEY").unwrap_or_default(),
             profile: setjoin_mailboxes::exchange_artifact::Profile::parse(
                 &env("CRYPTO_ALGORITHM_PROFILE").unwrap_or_default(),
@@ -757,7 +736,7 @@ async fn build_with_keys<K: KeySource + 'static>(
     let drive = crate::drive::DriveRoute {
         exec: exec.clone(),
         worker: worker_exec.clone(),
-        store: Some(Arc::new(crate::recovery_worker::S3Store::from_env()?)),
+        store: Some(Arc::new(crate::blob_store::S3Store::from_env()?)),
         keys: keys.clone(),
         issuer: issuer.clone(),
         tx_factory: tx_factory.clone(),
@@ -838,7 +817,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         production: push.production,
         policy_gate: policy_runtime.policy_gate().clone(),
         auth_authority: auth_authority.clone(),
-        drive_store: Some(Arc::new(crate::recovery_worker::S3Store::from_env()?)),
+        drive_store: Some(Arc::new(crate::blob_store::S3Store::from_env()?)),
     };
     let admin_agent = crate::admin_agent::AdminAgentRoute {
         exec: exec.clone(),

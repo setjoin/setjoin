@@ -1,17 +1,16 @@
 // One encrypted native chunk per coordinator step. The vault owns the durable
 // byte offset and verifies the full SHA-256 before publishing the cached blob.
-export { fetchAttachmentRange } from '$lib/http';
+import { cacheAttachmentRange } from '$lib/http';
 import type { Attachment } from '$lib/types/jmap';
-import type { RecoveryBlobBridge } from '$lib/native/types';
+import type { AttachmentCacheBridge } from '$lib/native/types';
 import type { SyncScopeAdapter, SyncStepContext } from '../../core/types.js';
 
 interface PrefetchOptions {
 	accountId: string;
-	vault: RecoveryBlobBridge;
+	cache: AttachmentCacheBridge;
 	mayPrefetch(): Promise<boolean>;
 	nextMessage(offset: number, assertActive: () => void): Promise<string | null>;
 	attachments(id: string, signal: AbortSignal): Promise<Attachment[]>;
-	fetchRange(sha: string, size: number, start: number, length: number, signal: AbortSignal): Promise<Uint8Array>;
 }
 
 export function createAttachmentPrefetchAdapter(options: PrefetchOptions): SyncScopeAdapter {
@@ -42,34 +41,24 @@ export function createAttachmentPrefetchAdapter(options: PrefetchOptions): SyncS
 				if (!pending.length) return { kind: 'partial', recordsProcessed: 1 };
 			}
 			const { blobId, size } = pending[0];
-			const stored = await options.vault.readOpen(blobId).catch(error => {
-				if (error instanceof Error && error.message.includes('blob not found')) return null;
-				throw error;
-			});
-			if (stored) {
-				await options.vault.readClose(stored.handle);
-				ctx.fence.assertCommitAllowed();
+			const nextOffset = await options.cache.offset(blobId, size!);
+			ctx.fence.assertCommitAllowed();
+			if (nextOffset === null) {
 				pending.shift();
 				return { kind: 'partial', recordsProcessed: 1 };
 			}
+			if (!Number.isSafeInteger(nextOffset) || nextOffset < 0 || nextOffset >= size!) {
+				throw new Error('invalid native attachment offset');
+			}
 			if (!await admitted(ctx)) return { kind: 'deferred' };
-			const { handle, nextOffset } = await options.vault.writeBegin(blobId, size!);
-			ctx.fence.assertCommitAllowed();
 			const length = Math.min(256 * 1024, ctx.budget.maxBytes, size! - nextOffset);
-			if (length < 0) throw new Error('invalid native attachment offset');
-			if (length > 0) {
-				const bytes = await options.fetchRange(blobId, size!, nextOffset, length, ctx.signal);
-				if (bytes.byteLength !== length) throw new Error('attachment range length mismatch');
-				if (!await admitted(ctx)) return { kind: 'deferred' };
-				const next = await options.vault.writeChunk(handle, nextOffset, bytes);
-				if (next !== nextOffset + length) throw new Error('native attachment offset mismatch');
-			}
+			const next = await cacheAttachmentRange(options.cache, {
+				accountId: options.accountId, sha: blobId, size: size!, start: nextOffset, length,
+			}, ctx.signal, () => admitted(ctx));
 			ctx.fence.assertCommitAllowed();
-			if (nextOffset + length === size) {
-				if (await options.vault.writeCommit(handle) !== blobId) throw new Error('attachment digest mismatch');
-				ctx.fence.assertCommitAllowed();
-				pending.shift();
-			}
+			if (next === null) return { kind: 'deferred' };
+			if (next !== nextOffset + length) throw new Error('native attachment offset mismatch');
+			if (next === size) pending.shift();
 			return { kind: 'partial', recordsProcessed: 1, bytesProcessed: length };
 		},
 	};

@@ -1,11 +1,7 @@
-//! HTTP handlers and domain orchestration for `/api/blobs/*`, `/mail-attachment/*`,
-//! and `/api/recovery/*` (#683).
+//! HTTP handlers and domain orchestration for `/api/blobs/*` and `/mail-attachment/*` (#683).
 
 pub mod attachment;
 pub mod blobs;
-pub mod recovery;
-pub mod recovery_begin;
-pub mod recovery_finalize;
 
 use hyper::header::HeaderMap;
 

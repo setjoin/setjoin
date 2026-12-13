@@ -16,7 +16,7 @@ const PREFIX = 'sjn:';
  * to null/undefined without a native shell). It is backed by plain
  * XSS-readable localStorage. It is deliberately NOT advertised under
  * `capabilities` below: every writer of secrets gates on native-only
- * capabilities (recoveryBlob/deviceProof/mailDb), and the missing
+ * capabilities (attachmentCache/deviceProof/mailDb), and the missing
  * capability keeps future callers from mistaking this for secure storage
  * (S22-insecure-storage-under-secure-name hardening).
  */

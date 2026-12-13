@@ -1045,6 +1045,7 @@ describe('jmap client — every helper declares the gateway-required capability'
 	const cases: Array<[string, () => Promise<unknown>]> = [
 		['Mailbox/get', () => mailboxGet()],
 		['Email/query', () => emailQuery({}, null)],
+		['Email/recover', () => emailRecover(['m'])],
 		['Email/bundles', () => emailBundles()],
 		['EmailSubmission/query', () => emailSubmissionQuery()],
 		['Calendar/get', () => calendarGet()],

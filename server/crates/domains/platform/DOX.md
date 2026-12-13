@@ -28,7 +28,7 @@ interfaces. `suite_serial_platform` and `suite_serial_drain` in
 | Slice | Routes | State |
 | --- | --- | --- |
 | `system-features` (#299, this crate) | 27: `/admin/system/{version,schema-version,status,health,backup*,config*,welcome-email*,jit-defaults}`, `/admin/health`, `/admin/features*`, `/admin/dengbao/sod-mode`, `/admin/auth/methods*` | groups below |
-| `updates-deploy` (#300; security fixes: [updates-security.DOX.md](updates-security.DOX.md)) | 35: `/admin/system/upgrade*`, `/admin/system/upgrades*`, `/admin/system/recovery/*`, auto-update, maintenance window, `/admin/updates/*`, `/updates/*`, `/admin/deploy/*` | ON: all 35 registrations (#300, #455) |
+| `updates-deploy` (#300; security fixes: [updates-security.DOX.md](updates-security.DOX.md)) | 28: `/admin/system/upgrade*`, `/admin/system/upgrades*`, auto-update, maintenance window, `/admin/updates/*`, `/updates/*`, `/admin/deploy/*` | ON: all 28 registrations (#300, #455) |
 | `jobs-storage` (#301) | 14: `/admin/jobs/*`, `/admin/storage/*` | 14 active. Queue reads propagate failed rows. See the native checks and storage execution contract in [storage.DOX.md](storage.DOX.md) |
 | `webhooks` (#302) | 6: `/admin/webhooks*` | ON (`src/webhooks.rs`, `webhook_secret.rs`) |
 | `terms-remaining` (#303, `src/http/terms/mod.rs`) | 29: terms, domains, branding, federation peers, DNS, alerts, apps, monitor, reports, `/setup/status`, `/terms/*` | 29 ON (27 platform + 2 `rust-auth` #363) |
@@ -219,7 +219,7 @@ The separate [storage operations](storage.DOX.md) require an organization-wide
 | `retired` (`platform_retired`) | auto-update and maintenance-window GET/PUT, upgrade check/apply/rollback: Go's typed 410 (7) | ON |
 | `updates` (`src/updates.rs`, `platform_updates`) | upgrade history, `/admin/updates/{summary,devices,push}` (4) | ON |
 | `upgrades` (`src/upgrades.rs`, `platform_upgrades`) | console, recovery-context, intent read/diagnostics/cancel/request, preview, challenge issue and complete, recovery-set, restore-proof (11) | ON |
-| recovery incidents (7), deploy wizard (3), appcast, airgap upload, `/updates/{slug}/{filename}` (#455) | 13 | ON |
+| deploy wizard (3), appcast, airgap upload, `/updates/{slug}/{filename}` (#455) | 6 | ON |
 
 - `retired`: the 410 problem carries Go's type, title, `instance` (the path without `/api`),
   remediation and `Content-Language` from `Accept-Language`.
@@ -357,61 +357,6 @@ for a scoped grant, otherwise 0). Count only devices within reach through
 Upgrade intents are system objects and stay readable by any
 `system.upgrade` holder.
 
-## Recovery administration (#455)
-
-`src/http/recovery_admin.rs` extends the updates-deploy intercept.
-`crates/admin-adapters/src/platform_recovery_admin.rs` provides the worker store
-and local feature cache.
-The worker credential executes the existing recovery reducers; the verified token supplies
-its actor. Storage/continuity readiness comes from the same F16 startup configuration;
-`feature.client_recovery_ingest` also gates the handler. Permission middleware runs first.
-The incident list validates limit, cursor and status. Map BZ003 to
-`access denied`. Check success, invalid limits, scoped denial and
-populated filtering in `platform_recovery_admin`. `platform_qualification`
-covers the mounted recovery, deployment and airgap routes.
-
-The native read adapter also serves continuity signals and incident artifacts using their
-worker-only reducers. Validate identifiers with `contracts::ids::parse_uuid` and
-reject nil where required. Arbitrary wrapper bytes are invalid.
-All updates-deploy requests use native Rust adapters.
-
-
-Approval and closure run through the same adapter. Check reason policy
-before readiness, decode one strict 1 MiB object and validate the path
-and reason before calling the worker reducer through `upgrades::write`.
-Derive the actor from verified auth. An uncertain commit returns 503 with
-the operation ID. Check the aborted active upload, incident row, core
-audit and `mail_recovery_incident_changed` on closure. Repeated requests
-must preserve the committed result without duplicate effects.
-
-Incident opening uses `mail_recovery_incident_open` with canonical mailbox
-scope and evidence, bounded expiry and the existing fresh two-factor AAL2 check. SHA-256
-binds the verified user, token id, issued time and canonical incident UUID using Go's
-recovery protocol string. Fourteen immutable Go cases cover scope/evidence failures,
-strong-auth refusal, approval, UUID canonicalization and replay. The harness verifies the
-stored binding and exact expiry against the sent bearer/body before masking dynamic data.
-Recovery HTTP cases also cover request and authority edge conditions.
-
-Artifact acceptance uses `mail_recovery_artifact_ingest`: a strict resolution
-and exact reason precede one receipted reducer call with the verified actor. Eleven Go
-cases include cross-domain refusal, malware/approval eligibility, fork consent and replay.
-Snapshots cover quarantine, ledger, messages, tags, tag membership, attachments, content
-blobs, mailbox state and JMAP journal, plus audit and both notification channels. The
-harness verifies newly generated message/audit references before normalizing them;
-preexisting fixture identities derive from BEFORE rows, and tied membership rows sort
-canonically. For each observed message before and after acceptance,
-`reply_parent_id`, `reply_parent_received_at` and `submission_handed_off`
-must be present and NULL. Check all other fields against the seeded
-rows and operation. Two ten-byte messages establish the quota baseline.
-
-Recovery readiness now includes a process-local feature snapshot. Startup subscribes on
-`DB_DIRECT_DSN` before loading; each `config_changed` hint and reconnect reloads the
-worker's authoritative row (notification payloads never supply values). A failed reload
-closes admission. Connection loss retains the last snapshot until
-reconciliation. The listener stops on adapter shutdown or when its last
-owner drops. Recovery HTTP tests include disabled intake, silent
-notification loss, invalid cursor or status and large list responses.
-
 ## Airgap updates (#455)
 
 `airgap::Store` owns the local `/var/lib/setjoin/updates` index. Startup reads the trimmed
@@ -478,15 +423,15 @@ The RSA peer case authenticates only the public half of the checked-in 2048-bit
 all seven stages through the test peers. Production RSA private operations
 stay in OpenSSL.
 
-Recovery tests interrupt open, approve, close and accept before sending
-COMMIT and after PostgreSQL commits. HTTP returns 503 with the operation ID.
-A fresh receipt lookup resolves the outcome. Check business rows, audit
-and notifications on commit. Aborted transactions leave the seed and
-publish no audit or notifications. Clean up each proxy on exit.
-Late statement failures are injected immediately before each reducer's final success
-return, after its writes/audit/notify. All four routes must return500 and leave the seed,
-audit, notification streams and durable receipts unchanged. The harness restores and
-byte-checks the exact original function definition on cleanup; production SQL is unchanged.
+The [client notification tests](../../../bins/setjoind/tests/platform_updates.rs)
+cut the connection before COMMIT and after PostgreSQL commits. Both require
+503 and an operation ID. A committed operation has exactly one matching
+receipt, queue entry and work notification. Failed writes to the receipt
+or outbox return 500 and roll back all effects. Read the durable state
+through a new database connection and check devices through a fresh
+gateway after each fault. Run `platform_updates::push_fault_` in
+`suite_serial_platform` on isolated databases.
+
 Airgap fixtures accept `GOFREE_AIRGAP_FIXTURE_ROOT` as the temporary
 parent. Each case owns its directory and cleanup. Recovery-set and
 restore-proof UUIDs come from explicit fixture inputs. Verify their exact

@@ -4,7 +4,7 @@ use super::seam::{
     not_found, parse_id_list, read, read_sql, resolve, set_batch, set_sql, since_state, write,
     write_sql, Sql, Type,
 };
-use super::{always, parse_id, Answer, Cx, Gate, Method, MethodError, Reply};
+use super::{parse_id, Answer, Cx, Gate, Method, MethodError, Reply};
 
 const GET_SQL: Sql = read_sql!(FAMILY_JMAP_TASK_GET);
 const QUERY_SQL: Sql = read_sql!(FAMILY_JMAP_TASK_QUERY);
@@ -21,7 +21,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: false,
-        ready: always,
         run: task_get,
     },
     Method {
@@ -32,7 +31,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: false,
-        ready: always,
         run: task_query,
     },
     Method {
@@ -43,7 +41,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: true,
-        ready: always,
         run: task_changes,
     },
     Method {
@@ -54,7 +51,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: true,
         state: false,
-        ready: always,
         run: task_set,
     },
     Method {
@@ -65,7 +61,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: false,
-        ready: always,
         run: task_comment_get,
     },
     Method {
@@ -76,7 +71,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: true,
         state: false,
-        ready: always,
         run: task_comment_set,
     },
 ];

@@ -5,6 +5,11 @@ This crate binds HTTP requests to domain operations. Use the verified actor
 and live grants. Keep transactions, scope checks and audit effects in the
 [admin identity domain](../domains/admin-identity/DOX.md) and its reducers.
 
+[Platform updates](src/platform_updates.rs) binds client notifications,
+offline bundles, the deployment wizard and upgrade evidence. The
+[dispatch tests](../../bins/setjoind/tests/f16_dispatch.rs) ensure that
+retired mail ingestion paths stay unregistered on the admin adapter.
+
 ## Approval routes
 
 [Approval governance](../domains/approvals/DOX.md) owns the personal queue,

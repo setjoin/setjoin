@@ -5658,19 +5658,15 @@ dependencies = [
 name = "setjoin-blobs"
 version = "0.0.0"
 dependencies = [
- "base64 0.22.1",
  "bytes",
- "encoding_rs",
  "futures-util",
  "getrandom 0.2.17",
  "http-body-util",
  "hyper",
  "hyper-util",
  "jiff",
- "mailparse",
  "quick-xml",
  "reqwest",
- "ring",
  "rust-s3",
  "serde",
  "serde_json",

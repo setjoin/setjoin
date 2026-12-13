@@ -39,7 +39,11 @@ fn seed_table(c: &OfflineCore) {
 
 fn ledger_count(c: &OfflineCore) -> i64 {
     let rows = c
-        .query("mail".into(), "SELECT count(*) AS n FROM ledger".into(), "[]".into())
+        .query(
+            "mail".into(),
+            "SELECT count(*) AS n FROM ledger".into(),
+            "[]".into(),
+        )
         .expect("count query");
     rows.parse::<serde_json::Value>().expect("rows json")[0]["n"]
         .as_i64()
@@ -79,8 +83,8 @@ fn batch_commits_atomically_and_counts_changed_rows() {
 fn batch_runs_through_the_migrated_mail_schema() {
     let dir = tempfile::tempdir().unwrap();
     let c = opened_core(&dir);
-    let version = c.migrate_store("mail".into(), 2).expect("migrate to v2");
-    assert_eq!(version, 2);
+    let version = c.migrate_store("mail".into(), 3).expect("migrate to v3");
+    assert_eq!(version, 3);
     let changed = c
         .transaction_batch(
             "mail".into(),
@@ -160,11 +164,16 @@ fn batch_refuses_every_forbidden_shape_before_any_statement_runs() {
     let rows = c
         .query(
             "mail".into(),
-            "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'stolen'".into(),
+            "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'stolen'"
+                .into(),
             "[]".into(),
         )
         .expect("sqlite_master query");
-    assert_eq!(rows.parse::<serde_json::Value>().unwrap()[0]["n"], 0, "no DDL ran");
+    assert_eq!(
+        rows.parse::<serde_json::Value>().unwrap()[0]["n"],
+        0,
+        "no DDL ran"
+    );
 }
 
 #[test]
@@ -177,11 +186,7 @@ fn batch_refuses_an_unopened_store_and_foreign_shapes_fail_closed() {
         BUDGET.into(),
     );
     assert!(res.is_err(), "un-opened store must refuse");
-    let res = c.transaction_batch(
-        "mail".into(),
-        "not json at all".into(),
-        BUDGET.into(),
-    );
+    let res = c.transaction_batch("mail".into(), "not json at all".into(), BUDGET.into());
     assert!(res.is_err(), "malformed statements JSON must refuse");
     let res = c.transaction_batch(
         "mail".into(),
@@ -251,18 +256,26 @@ fn a_failing_commit_rolls_back_and_leaves_the_store_usable() {
     )
     .expect("child table");
     let parent_count = || {
-        c.query("mail".into(), "SELECT count(*) AS n FROM parent".into(), "[]".into())
-            .expect("parent count")
-            .parse::<serde_json::Value>()
-            .expect("rows json")[0]["n"]
+        c.query(
+            "mail".into(),
+            "SELECT count(*) AS n FROM parent".into(),
+            "[]".into(),
+        )
+        .expect("parent count")
+        .parse::<serde_json::Value>()
+        .expect("rows json")[0]["n"]
             .as_i64()
             .expect("n")
     };
     let child_count = || {
-        c.query("mail".into(), "SELECT count(*) AS n FROM child".into(), "[]".into())
-            .expect("child count")
-            .parse::<serde_json::Value>()
-            .expect("rows json")[0]["n"]
+        c.query(
+            "mail".into(),
+            "SELECT count(*) AS n FROM child".into(),
+            "[]".into(),
+        )
+        .expect("child count")
+        .parse::<serde_json::Value>()
+        .expect("rows json")[0]["n"]
             .as_i64()
             .expect("n")
     };
@@ -306,7 +319,9 @@ fn batch_failure_between_versions_leaves_committed_steps_intact() {
         .iter()
         .map(|s| format!("{s};"))
         .collect::<String>();
-    c.exec_schema_init("mail".into(), v1_sql).expect("v1 via init seam");
+    let v1_sql = v1_sql + include_str!("fixtures/legacy_capture.sql");
+    c.exec_schema_init("mail".into(), v1_sql)
+        .expect("v1 via init seam");
     // A job batch that fails mid-way leaves the v1 schema state untouched.
     let err = c
         .transaction_batch(
@@ -319,7 +334,11 @@ fn batch_failure_between_versions_leaves_committed_steps_intact() {
             BUDGET.into(),
         )
         .expect_err("second statement fails");
-    assert!(err.to_string().contains("missing_table") || err.to_string().to_lowercase().contains("no such table"), "{err}");
+    assert!(
+        err.to_string().contains("missing_table")
+            || err.to_string().to_lowercase().contains("no such table"),
+        "{err}"
+    );
     let rows = c
         .query(
             "mail".into(),
@@ -327,10 +346,14 @@ fn batch_failure_between_versions_leaves_committed_steps_intact() {
             "[]".into(),
         )
         .expect("query");
-    assert_eq!(rows.parse::<serde_json::Value>().unwrap()[0]["n"], 0, "first insert rolled back");
+    assert_eq!(
+        rows.parse::<serde_json::Value>().unwrap()[0]["n"],
+        0,
+        "first insert rolled back"
+    );
     // Migration still completes over the intact v1 state.
-    let version = c.migrate_store("mail".into(), 2).expect("migrate");
-    assert_eq!(version, 2);
+    let version = c.migrate_store("mail".into(), 3).expect("migrate");
+    assert_eq!(version, 3);
 }
 
 // ── migrate_store: bundled manifest, refusals, reopen persistence ────────────
@@ -344,7 +367,15 @@ fn migrate_store_refuses_foreign_apps_and_bad_versions() {
     let drive_path = dir.path().join("drive.db").to_string_lossy().to_string();
     c.open_store("drive".into(), drive_path, "standard".into())
         .expect("open drive store");
-    for (app, target) in [("drive", 2), ("evil", 2), ("mail", 0), ("mail", 3), ("mail", -1)] {
+    for (app, target) in [
+        ("drive", 2),
+        ("evil", 2),
+        ("mail", 0),
+        ("mail", 1),
+        ("mail", 2),
+        ("mail", 4),
+        ("mail", -1),
+    ] {
         let res = c.migrate_store(app.into(), target);
         assert!(res.is_err(), "migrate {app}@{target} must refuse");
     }
@@ -368,7 +399,7 @@ fn migrate_store_reopens_at_version_and_survives_a_new_engine() {
         let c = core(&dir, "reopen pass");
         c.open_store("mail".into(), path.clone(), "standard".into())
             .expect("open");
-        assert_eq!(c.migrate_store("mail".into(), 2).expect("migrate"), 2);
+        assert_eq!(c.migrate_store("mail".into(), 3).expect("migrate"), 3);
         c.transaction_batch(
             "mail".into(),
             r#"[{"sql": "INSERT INTO optional_jobs (job_id, account_id, work_class, deadline_utc, coalescing_key) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -381,8 +412,13 @@ fn migrate_store_reopens_at_version_and_survives_a_new_engine() {
     // A fresh engine (same vault passphrase → same per-appKey SQLCipher key)
     // reopens the store: the schema generation and the committed job row persist.
     let c2 = core(&dir, "reopen pass");
-    c2.open_store("mail".into(), path, "standard".into()).expect("reopen");
-    assert_eq!(c2.migrate_store("mail".into(), 2).expect("re-migrate is a no-op"), 2);
+    c2.open_store("mail".into(), path, "standard".into())
+        .expect("reopen");
+    assert_eq!(
+        c2.migrate_store("mail".into(), 3)
+            .expect("re-migrate is a no-op"),
+        3
+    );
     let rows = c2
         .query(
             "mail".into(),
@@ -406,9 +442,11 @@ fn migrate_store_recovers_an_interrupted_v2_store() {
         "{v1};\n{};",
         offline_core::migrations::MAIL_MANIFEST_STEPS[1].statements[0]
     );
-    c.exec_schema_init("mail".into(), partial).expect("partial init");
-    let version = c.migrate_store("mail".into(), 2).expect("recovery migrate");
-    assert_eq!(version, 2);
+    let partial = partial + include_str!("fixtures/legacy_capture.sql");
+    c.exec_schema_init("mail".into(), partial)
+        .expect("partial init");
+    let version = c.migrate_store("mail".into(), 3).expect("recovery migrate");
+    assert_eq!(version, 3);
     // The interrupted optional-work table completed.
     let rows = c
         .query(

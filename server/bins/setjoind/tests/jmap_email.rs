@@ -49,15 +49,3 @@ mail_case!(
     email_nudge_dismiss_empty_thread,
     "email-nudge-dismiss-empty-thread"
 );
-mail_case!(
-    email_recovery_receipt_disabled,
-    "email-recovery-receipt-disabled"
-);
-mail_case!(
-    email_recovery_receipt_cross_tenant,
-    "email-recovery-receipt-cross-tenant"
-);
-mail_case!(
-    email_recovery_receipt_invalid,
-    "email-recovery-receipt-invalid"
-);

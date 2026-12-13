@@ -1,5 +1,4 @@
-//! Pure contracts the recordings cannot isolate; every expectation is a fact
-//! read from the frozen Go source (named in the assertion message).
+//! Static site contracts for published assets and recorded handler behavior.
 use setjoin_static::{assist, downloads, metrics::MetricsAuth, wellknown};
 
 fn message(role: &str, content: &str) -> assist::Message {
@@ -122,4 +121,28 @@ fn download_assets_refuse_separators_and_dot_dot() {
         downloads::mirror_url("unknown", "x"),
         "https://github.com/setjoin/setjoin/releases/download/x"
     );
+}
+
+#[test]
+fn published_specs_retain_attachment_transfer_without_client_ingest() {
+    use setjoin_static::openapi::{FULL_JSON, FULL_YAML, PUBLIC_JSON, PUBLIC_YAML};
+    for (name, bytes) in [
+        ("public JSON", PUBLIC_JSON),
+        ("public YAML", PUBLIC_YAML),
+        ("full JSON", FULL_JSON),
+        ("full YAML", FULL_YAML),
+    ] {
+        let spec = std::str::from_utf8(bytes).expect("OpenAPI document must be UTF-8");
+        for kept in ["/api/blobs/{sha256}", "/mail-attachment/{sha256}"] {
+            assert!(spec.contains(kept), "{name} lost {kept}");
+        }
+        for retired in [
+            "/api/recovery/",
+            "/api/admin/system/recovery/",
+            "/jmap/recovery-raw/",
+            "MailRecovery",
+        ] {
+            assert!(!spec.contains(retired), "{name} advertises {retired}");
+        }
+    }
 }

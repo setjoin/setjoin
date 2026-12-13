@@ -18,6 +18,15 @@ describe('JMAP wire validation', () => {
     for (const name of JMAP_METHOD_NAME_LIST) expect(name).toMatch(/^[A-Za-z]+\/[a-zA-Z]+$/);
   });
 
+  it('retains trash recovery while removing the former MIME and witness calls', () => {
+    for (const method of ['Email/recover', 'Email/purge', 'Email/deletedQuery']) {
+      expect(isJmapMethodCall([method, { accountId: '7' }, 'c0'])).toBe(true);
+    }
+    for (const method of ['Continuity/get', 'Continuity/present', 'Email/recoveryReceipt']) {
+      expect(isJmapMethodCall([method, { accountId: '7' }, 'c0'])).toBe(false);
+    }
+  });
+
   it('accepts a well-formed method call tuple from the wire', () => {
     const call: JmapMethodCall = ['Email/query', { mailboxIds: ['inbox'] }, 'c0'];
     expect(isJmapMethodCall(call)).toBe(true);

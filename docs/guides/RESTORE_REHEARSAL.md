@@ -1,8 +1,16 @@
 # Isolated application restore rehearsal
 
-This runbook proves that one Setjoin recovery set can restore. It does not create
-the recovery set and it is not a platform-snapshot check. The resulting proof is
-separate evidence: a successful backup never implies a successful restore.
+Record the recovery-set ID, digest, source identity and cutoff. Keep the
+following evidence separate. A successful backup never implies a successful restore.
+
+| Operator status | Required evidence |
+| --- | --- |
+| Recovery point created | A committed application set with all components verified for the source installation and timeline. Reverify the exact UUID before use. |
+| Restore proven | A successful isolated restore of that set on a distinct cluster, with all checks below recorded against the target ID. |
+| Platform snapshot | An operator attestation recording the provider, snapshot identity, scope and time. It confers neither application status. |
+
+Unsynchronized hypervisor DB VM snapshot rollback is unsupported. For
+PostgreSQL WAL/PITR or lost object data, follow [application recovery](UPGRADE_RECOVERY.md).
 
 ## Non-negotiable isolation
 
@@ -37,8 +45,8 @@ DB/list/blob/config objects before touching the target:
 mailctl backup verify --pre-upgrade \
   --recovery-key-file /run/setjoin-rehearsal/recovery-set.key \
   --protected-key-file /run/setjoin-rehearsal/db-encryption.key \
-  --reason "verify recovery set in isolated rehearsal" \
-  11111111-1111-4111-8111-111111111111 --json
+  --reason "verify recovery set in isolated rehearsal" --json \
+  11111111-1111-4111-8111-111111111111
 ```
 
 Do not continue unless this returns exit 0, the expected recovery-set UUID, and

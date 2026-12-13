@@ -19,13 +19,13 @@ use zeroize::Zeroizing;
 /// is applied as PRAGMA key IN-PROCESS from guard-core and never returned to
 /// JS or over the bridge (§11 / ARCH-013 decision 4).
 ///
-/// Schema is not created here — the TS layer sends DDL through
-/// `exec_schema_init()` on first open (Task 8 bridge migrations): the
-/// authorized one-shot batch path (med-offcore-sqlguard-001). Ordinary
-/// `exec()` runs single allowlisted statements only. `wipe()` closes +
-/// deletes only the named appKey's file; other stores are unaffected.
+/// A managed shell installs the bundled mail schema before publishing the
+/// connection. Other stores may initialize through an authorized one-shot
+/// batch. Ordinary `exec()` runs single allowlisted statements. `wipe()`
+/// closes and deletes only the named appKey's file; other stores are unaffected.
 pub struct OfflineCore {
     guard: Arc<GuardCore>,
+    registered: bool,
     // appKey -> (open connection, db_path). pub(crate): drive.rs (ARCH-017)
     // reaches open connections directly for the byte-plane import/fetch/push/
     // serve paths — it never re-keys or re-opens, only reads/writes rows.
@@ -37,8 +37,19 @@ pub struct OfflineCore {
 impl OfflineCore {
     /// Create the engine with a pre-opened GuardCore for key provisioning.
     pub fn new(guard: Arc<GuardCore>) -> Arc<Self> {
+        Self::create(guard, false)
+    }
+
+    /// Shell callers can only open a registered mail store. Unlike native
+    /// fixture/bootstrap callers they cannot supply schema SQL or access chunks.
+    pub fn for_shell(guard: Arc<GuardCore>) -> Arc<Self> {
+        Self::create(guard, true)
+    }
+
+    fn create(guard: Arc<GuardCore>, registered: bool) -> Arc<Self> {
         Arc::new(Self {
             guard,
+            registered,
             stores: Mutex::new(HashMap::new()),
             serves: Mutex::new(HashMap::new()),
         })
@@ -54,14 +65,12 @@ impl OfflineCore {
     /// vault root) and is applied as PRAGMA key IN-PROCESS. The key never
     /// crosses the bridge. A wrong passphrase/key fails here with Crypto error.
     ///
-    /// Idempotent: second open of the same appKey with the same profile is a
-    /// no-op. If `profile` differs from the currently-open profile, the
-    /// existing connection is closed, the DB file is wiped, and a fresh store
-    /// is created under the new cipher (decision 3: profile flip = data loss).
+    /// Reopening with the same profile is a no-op. Managed mail refuses
+    /// profile changes to protect pending user data. The generic lifecycle
+    /// retains its documented profile-flip reset for other stores.
     ///
-    /// On first open, `schema::apply_generic` creates oc_meta / oc_outbound /
-    /// oc_sync_issues inside the encrypted store. The mail app schema is applied
-    /// by the TS layer via `exec_schema_init()`.
+    /// On first open, `schema::apply_generic` creates the common tables.
+    /// The native mail migration is atomic with initial setup.
     pub fn open_store(
         &self,
         app_key: String,
@@ -73,8 +82,9 @@ impl OfflineCore {
             .lock()
             .map_err(|_| OfflineError::Database("lock poisoned".into()))?;
 
+        let managed = self.registered && app_key == "mail";
         // Idempotent if the same app_key is already open with the same profile.
-        // Profile flip: evict + wipe + reopen under the new cipher.
+        // A profile flip may reset only an unmanaged store.
         if stores.contains_key(&app_key) {
             let same_profile = {
                 let (conn, _) = stores.get(&app_key).unwrap();
@@ -88,6 +98,9 @@ impl OfflineCore {
             };
             if same_profile {
                 return Ok(());
+            }
+            if managed {
+                return Err(OfflineError::Integrity("mail profile mismatch".into()));
             }
             // Profile changed: close the open connection and wipe the file.
             if let Some((conn, path)) = stores.remove(&app_key) {
@@ -103,7 +116,16 @@ impl OfflineCore {
         );
         // Zeroizing: the derived subkey's owning buffer is scrubbed on drop —
         // including the `?` early-return path below (OFFSTORE-KEY-ZEROIZE-GAP).
-        let conn = open_cipher_init(&db_path, &profile, &key)?;
+        let conn = if managed {
+            let conn = Connection::open(&db_path)?;
+            cipher::apply_cipher(&conn, &profile, &key)?;
+            conn.execute_batch("PRAGMA foreign_keys=ON")?;
+            migrations::open_registered(&conn, &profile)?;
+            conn.execute_batch("PRAGMA journal_mode=WAL")?;
+            conn
+        } else {
+            open_cipher_init(&db_path, &profile, &key)?
+        };
         stores.insert(app_key, (conn, db_path));
         Ok(())
     }
@@ -113,6 +135,46 @@ impl OfflineCore {
             .lock()
             .map(|s| s.contains_key(&app_key))
             .unwrap_or(false)
+    }
+
+    /// Keep the SQLite authorizer scoped to the renderer operation while
+    /// holding the connection lock. This includes nested reads and job batches.
+    /// Native migrations and verified cache writes use their own fixed SQL.
+    fn renderer_sql<T>(
+        &self,
+        app_key: &str,
+        conn: &Connection,
+        execute: impl FnOnce() -> Result<T, OfflineError>,
+    ) -> Result<T, OfflineError> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        if !self.registered || app_key != "mail" {
+            return execute();
+        }
+        conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read { table_name, .. }
+            | AuthAction::Insert { table_name }
+            | AuthAction::Update { table_name, .. }
+            | AuthAction::Delete { table_name } => {
+                if table_name.to_ascii_lowercase().starts_with("oc_attachment") {
+                    Authorization::Deny
+                } else {
+                    Authorization::Allow
+                }
+            }
+            AuthAction::Select
+            | AuthAction::Function { .. }
+            | AuthAction::Recursive
+            | AuthAction::Transaction { .. }
+            | AuthAction::Savepoint { .. }
+            | AuthAction::Pragma {
+                pragma_name: "data_version",
+                ..
+            } => Authorization::Allow,
+            _ => Authorization::Deny,
+        }))?;
+        let result = execute();
+        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+        result
     }
 
     pub fn exec(
@@ -128,11 +190,10 @@ impl OfflineCore {
         let (conn, _) = guard
             .get(&app_key)
             .ok_or_else(|| OfflineError::Database(format!("store '{app_key}' not open")))?;
-        store::exec(conn, &sql, &params_json)
+        self.renderer_sql(&app_key, conn, || store::exec(conn, &sql, &params_json))
     }
 
-    /// The authorized schema-initialization path — the ONLY way a
-    /// multi-statement batch executes (med-offcore-sqlguard-001). Ordinary
+    /// One-shot schema initialization for unmanaged stores. Ordinary
     /// `exec` refuses multi-statement payloads unconditionally; a batch sent
     /// here is validated statement-by-statement FIRST (per-statement allowlist;
     /// PRAGMA/ATTACH/DETACH/VACUUM, reads and transaction control are never
@@ -151,6 +212,11 @@ impl OfflineCore {
         let (conn, _) = guard
             .get(&app_key)
             .ok_or_else(|| OfflineError::Database(format!("store '{app_key}' not open")))?;
+        if self.registered && app_key == "mail" {
+            return Err(OfflineError::Database(
+                "mail requires bundled migrations".into(),
+            ));
+        }
         store::exec_schema_init(conn, &sql)
     }
 
@@ -167,7 +233,7 @@ impl OfflineCore {
         let (conn, _) = guard
             .get(&app_key)
             .ok_or_else(|| OfflineError::Database(format!("store '{app_key}' not open")))?;
-        store::query(conn, &sql, &params_json)
+        self.renderer_sql(&app_key, conn, || store::query(conn, &sql, &params_json))
     }
 
     /// E4-I authorized atomic job batch (connectivity-native-transaction-
@@ -187,7 +253,9 @@ impl OfflineCore {
         budget_json: String,
     ) -> Result<u64, OfflineError> {
         let statements: Vec<store::BatchStatementDto> = serde_json::from_str(&statements_json)
-            .map_err(|e| OfflineError::Database(format!("batch rejected: bad statements JSON: {e}")))?;
+            .map_err(|e| {
+                OfflineError::Database(format!("batch rejected: bad statements JSON: {e}"))
+            })?;
         let budget: store::BatchBudgetDto = serde_json::from_str(&budget_json)
             .map_err(|e| OfflineError::Database(format!("batch rejected: bad budget JSON: {e}")))?;
         let guard = self
@@ -197,17 +265,14 @@ impl OfflineCore {
         let (conn, _) = guard
             .get(&app_key)
             .ok_or_else(|| OfflineError::Database(format!("store '{app_key}' not open")))?;
-        store::exec_transaction_batch(conn, &statements, &budget)
+        self.renderer_sql(&app_key, conn, || {
+            store::exec_transaction_batch(conn, &statements, &budget)
+        })
     }
 
-    /// E4-I versioned store migration entry (registered migrations, not caller
-    /// registration): drives the BUNDLED per-app manifest
-    /// (`migrations.rs`, the installer/application-update trust-path copy —
-    /// never a caller-supplied manifest). Refuses apps the manifest does not
-    /// cover and unknown/ahead/downgrade targets, then commits each declared
-    /// transactional step plus its version row atomically under the same
-    /// per-store serialization as every other entry. Returns the resulting
-    /// schema version.
+    /// Validate and apply the bundled native schema under the store lock.
+    /// Unknown, ahead, downgrade and foreign targets refuse. The migration
+    /// and version marker commit together.
     pub fn migrate_store(&self, app_key: String, target_version: i64) -> Result<i64, OfflineError> {
         let guard = self
             .stores

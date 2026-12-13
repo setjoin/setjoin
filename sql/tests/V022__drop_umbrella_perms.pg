@@ -6,8 +6,8 @@ SELECT plan(6);
 -- the two Office view/manage authorities, and the two managed-app authorities.
 SELECT results_eq(
     $$SELECT count(*)::int FROM admin_permissions$$,
-    $$SELECT 56$$,
-    '56 permissions after Exchange, Office, managed-app authorities, and mail.export were added'
+    $$SELECT 55$$,
+    '55 permissions after Exchange, Office, managed-app authorities, and mail.export were added'
 );
 
 -- 2. users.write absent from catalog.
@@ -24,17 +24,17 @@ SELECT results_eq(
     'mail.write absent from admin_permissions'
 );
 
--- 4. Super Admin has 53 permissions (lost users.write + mail.write; gained
+-- 4. Super Admin has 52 permissions (lost users.write + mail.write; gained
 --    mail.offline_policy + scope_sets.manage V041 + 2 approvals perms V073
 --    + 2 sharing perms V089 + 2 drive perms V114 + 2 chat compliance perms
 --    V126 + 1 chat.ediscovery V127 + 1 federation.manage V139 + 2 guests perms
---    V143 + system.recovery V181 + two normalized directory-group permissions V185
+--    V143 + two normalized directory-group permissions V185
 --    + seven Exchange assessment permissions V214 + two Office permissions V220
 --    + apps.view/apps.manage V224).
 SELECT results_eq(
     $$SELECT array_length(permissions, 1)::int FROM admin_role_groups WHERE name = 'Super Admin'$$,
-    $$SELECT 53$$,
-    'Super Admin has 53 permissions including Exchange, Office, and managed-app authority'
+    $$SELECT 52$$,
+    'Super Admin has 52 permissions including Exchange, Office, and managed-app authority'
 );
 
 -- 5. User Admin has 6 permissions (was 7: lost users.write).

@@ -7,7 +7,6 @@ named|session-denylist-refresh|func(context.Context) { tick := time.NewTicker(30
 named|spam-trainer|spamTrainer.Start
 named|mdm-notify|func(context.Context) { for payload := range devicePolicyCh { n, err := mdm.ParseNotifyPayload(payload) if err != nil { logger.Warn("mam: malformed device_policy notification", "error", err, "payload", payload) continue } logger.Debug("mam: device_policy change (no WS push wired; clients refresh on next check-in)", "device_id", n.DeviceID, "version", n.Version, "action", n.Action) } }
 named|auth-chain-reload|func(ctx context.Context) { chain.ListenForChanges(ctx, listener) }
-named|mail-recovery-cleanup|mailRecoveryH.RunCleanup
 named|drive-watch|func(ctx context.Context) { driveWatchNotifier.Handle(ctx, msg.Payload) }
 managed|blob-cleanup|blobH.StartCleanup
 named|ad-toggle-observer|func(ctx context.Context) { runADToggleObserver(ctx, toggleObserver, adminADH.ReloadConfig, logger) }

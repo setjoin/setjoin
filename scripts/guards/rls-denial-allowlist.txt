@@ -2,18 +2,15 @@
 # rls-denial-allowlist.txt — the human-maintained DENIAL-TEST classification
 # read by scripts/guards/check-rls-denial.sh.
 #
-# Every table with `... FORCE ROW LEVEL SECURITY` in sql/dbschema
+# Every live FORCE target after ordered replay of sql/dbschema/V*.sql
 # (baseline + migrations) must have exactly one entry here. The guard computes
 # the FORCE'd-table set itself (it does not trust this file for that part) —
 # this file only says, PER FORCE'd TABLE, whether a genuine cross-tenant
 # DENIAL test exists yet, and if so, where.
 #
-# A "denial test" is NOT "RLS is enabled" or "the owning role can read its own
-# row" — it is a pgTAP case that runs as a non-owner role (SET LOCAL ROLE
-# setjoin_app / setjoin_worker — the test connection `mail` is a SUPERUSER +
-# table owner and bypasses RLS even under FORCE, so the role switch is
-# load-bearing) with TWO tenants' rows present, and asserts the OTHER tenant's
-# row is inaccessible (a 0-count SELECT, a no-op UPDATE/DELETE, or a 42501).
+# A denial test switches to setjoin_app with another principal's row present.
+# Prove the row is inaccessible through a zero-count SELECT, no-op mutation
+# or 42501. The worker can verify fixture presence but bypasses RLS.
 #
 # FORMAT (TAB-separated, 5 fields):
 #   <table>\t<STATUS>\t<file>\t<substring>\t<reason>
@@ -28,10 +25,8 @@
 #   · <reason>    — one line. For PENDING, name the gap so it's gently visible
 #                   (not a silent debt): a follow-up test to write.
 #
-# The guard verifies, for every COVERED row: <file> exists under
-# sql/tests/, contains <substring>, AND contains a SET LOCAL ROLE /
-# SET ROLE line — so a deleted/gutted test re-fails the guard instead of the
-# classification silently going stale.
+# Each COVERED file must exist in sql/tests/, switch to setjoin_app and
+# retain the recorded text in a pgTAP assertion description.
 #
 # PENDING rows do NOT fail the guard (that's how a fresh gap is seeded green —
 # see the production-hardening / native-RLS backstop programs); they DO show
@@ -109,8 +104,8 @@ chat_audit_log	COVERED	rls_chat_compliance.pg	chat_audit_log denies ALL app-role
 chat_case_holds	COVERED	rls_chat_oversight.pg	chat_case_holds denies ALL app-role access, even the targeted custodian (zero policies, FORCE)	V127: FORCE RLS + ZERO policies (deny-all, the chat_audit_log V126 precedent) — a case hold must stay invisible to the custodian it targets (tipping-off, spec L2), so even the custodian SELECT 0-counts; the writer is the SECURITY DEFINER worker-owned chat_case_hold_set (Task 2); every read is an admin route on workerPool (BYPASSRLS).
 chat_case_hold_channels	COVERED	rls_chat_oversight.pg	chat_case_hold_channels denies ALL app-role access, even the targeted custodian (zero policies, FORCE)	V127: FORCE RLS + ZERO policies (deny-all, same tipping-off posture as chat_case_holds) — the custodian SELECT 0-counts on their own coverage; written by chat_case_hold_set (Task 2) and the trg_chat_member_case_hold join trigger.
 chat_ediscovery_searches	COVERED	rls_chat_oversight.pg	chat_ediscovery_searches denies ALL app-role access (zero policies, FORCE)	V127: FORCE RLS + ZERO policies (deny-all) — the record of every reader invocation must never be projected to end users; written by the eDiscovery reducers (Task 3/4) on workerPool.
-meeting_recordings	COVERED	rls_meet_recording.pg	non-attendee/banned/never-joined see no recording rows; attendee reads survive meeting-end	V129+V134: meeting_attendee_role DEFINER gate (NOT meeting_member_role — its left_at filter dies at meeting-end mass-stamp); writes are host/cohost-attendee-only with started_by pinned (V134) — a plain member's INSERT 42501s and their direct UPDATE no-ops (also proven in rls_meet.pg's V134 flow).
-meeting_breakouts	COVERED	rls_meet.pg	non-participant and cross-meeting participants see no breakout rows; host/cohost-only mutation policy (V134)	V130+V134: meeting_member_role DEFINER gate (live surface — no post-end read exists, so meeting_attendee_role is deliberately not used); V134 adds host/cohost INSERT/UPDATE — a foreign meeting's host 42501s on standup and a plain member's direct close no-ops.
+meeting_recordings	COVERED	rls_meet_recording.pg	non-participant sees zero recording rows	V129+V134: meeting_attendee_role DEFINER gate (NOT meeting_member_role — its left_at filter dies at meeting-end mass-stamp); writes are host/cohost-attendee-only with started_by pinned (V134) — a plain member's INSERT 42501s and their direct UPDATE no-ops (also proven in rls_meet.pg's V134 flow).
+meeting_breakouts	COVERED	rls_meet.pg	a different meeting''s participant sees no breakout rows (cross-tenant denial)	V130+V134: meeting_member_role DEFINER gate (live surface — no post-end read exists, so meeting_attendee_role is deliberately not used); V134 adds host/cohost INSERT/UPDATE — a foreign meeting's host 42501s on standup and a plain member's direct close no-ops.
 chat_send_counters	COVERED	rls_chat_compliance.pg	a different user sees none of another user''s counter (FORCE-RLS denial)	V132: self-scoped (user_id = GUC), the chat_saved_messages V122 shape — not deny-all, since the writer (chat_message_send) is an ordinary reducer upserting the CALLING user''s own row; SET LOCAL ROLE setjoin_app proves owner-sees-own/different-user-sees-none AND that a self-scoped INSERT/UPDATE of the caller''s own row still succeeds under WITH CHECK.
 federation_allowlist	PENDING	-	-	C0 spike Task 1+3 (V138): FORCE RLS + ZERO policies (deny-all, chat_audit_log/chat_link_previews shape) — anchor-lookup table for federation.Dial/Listen; the federation_peer_authorize SECURITY DEFINER writer landed in Task 3 (E4) — pgTAP for federation_peer_authorize itself lives in federation_allowlist.pg (reducer-behavior tests, run as the superuser test role) but a genuine cross-tenant FORCE-RLS denial proof (SET LOCAL ROLE setjoin_app) was not written this spike — spike hygiene (Global Constraints), not a user-facing surface.
 federation_peers	PENDING	-	-	C0 spike Task 2 (V138): FORCE RLS + ZERO policies (deny-all, chat_audit_log shape) — no scope helper, no membership axis; per-outbound-peer last_seq/last_acked_seq state, written ONLY by federation_enqueue/federation_ack (SECURITY DEFINER, worker-owned). Denial pgTAP not written this spike — spike hygiene (Global Constraints), not a user-facing surface.
@@ -171,15 +166,7 @@ upgrade_intents	COVERED	transactional_upgrade_role.pg	setjoin_app cannot read up
 upgrade_intent_events	COVERED	transactional_upgrade_role.pg	setjoin_app cannot read upgrade_intent_events	U0 V178 — append-only event evidence is available only through bounded reducers.
 upgrade_schema_migration_evidence	COVERED	transactional_upgrade_role.pg	setjoin_app cannot read upgrade_schema_migration_evidence	U2 V178 — owner-only migration evidence remains invisible even if the ordinary app table grant exists.
 
-# ── Transactional continuity + Drive ACL governance (V180–V192). ─────────
-continuity_client_witnesses	COVERED	mail_recovery_continuity.pg	native RLS hides another account continuity witness	Mailbox-scoped continuity witness rows deny an unrelated authenticated mailbox under setjoin_app.
-mail_recovery_incidents	COVERED	mail_recovery_continuity.pg	native RLS hides worker-only recovery incidents	Owner-only incident control state remains invisible to setjoin_app.
-mail_recovery_incident_accounts	COVERED	mail_recovery_continuity.pg	native RLS hides another account incident scope	An unrelated mailbox cannot enumerate normalized incident scope.
-mail_recovery_upload_sessions	COVERED	mail_recovery_continuity.pg	native RLS hides another account upload session	The two-axis mailbox and uploading-user policy denies an unrelated principal.
-mail_recovery_upload_items	COVERED	mail_recovery_continuity.pg	native RLS hides worker-only recovery upload items	Owner-only upload-item evidence remains invisible to setjoin_app.
-mail_recovery_upload_chunks	COVERED	mail_recovery_continuity.pg	native RLS hides worker-only recovery upload chunks	Owner-only staged-chunk evidence remains invisible to setjoin_app.
-mail_recovery_quarantine_artifacts	COVERED	mail_recovery_continuity.pg	native RLS hides another account quarantine artifact	The two-axis mailbox and uploader policy denies an unrelated principal.
-mail_recovery_ledger	COVERED	mail_recovery_continuity.pg	native RLS hides worker-only recovery ledger entries	Owner-only terminal recovery evidence remains invisible to setjoin_app.
+# ── Drive ACL governance (V189–V192). ─────────
 directory_groups	COVERED	directory_group_authority.pg	setjoin_app group RLS rejects stale cross-domain discovery	A stale cross-domain member cannot enumerate the directory group object.
 directory_group_members	COVERED	directory_group_authority.pg	setjoin_app membership RLS reveals no other principal rows	A principal sees no membership rows owned by another user.
 directory_group_generation	COVERED	directory_group_authority.pg	directory group generation fails closed without an authenticated user GUC	The organization-wide generation singleton is fail-closed without authenticated context.
@@ -362,3 +349,70 @@ agent_oauth_refresh_tokens	COVERED	agent_oauth21.pg	agent_oauth_refresh_tokens: 
 agent_pending_actions	COVERED	agent_pending_actions.pg	agent_pending_actions: Bob''s row is invisible to Alice under setjoin_app	V309 (#724): user_scoped ENABLE+FORCE RLS on app.current_user_id; SET LOCAL ROLE setjoin_app proves cross-tenant SELECT/UPDATE/INSERT denied and empty GUC / divergent mailbox_id GUC return 0 rows.
 
 switch_sidecar_observations	COVERED	admin_switch_readiness.pg	application role cannot read switch sidecar observations	V312 worker-only observations used by the admin readiness reducer.
+
+# V114 Drive. The app creator and an unrelated account use the installed grants.
+drive_spaces	COVERED	rls_drive_flows.pg	outsider cannot read the private space	drive_space_create establishes the user as owner.
+drive_space_members	COVERED	rls_drive_flows.pg	outsider cannot read the manager membership	drive_space_create seeds the owner as manager.
+drive_nodes	COVERED	rls_drive_flows.pg	outsider cannot read the file node	drive_node_create creates the private file.
+drive_files	COVERED	rls_drive_flows.pg	outsider cannot read the file head	drive_file_put_version advances the new file head.
+drive_file_versions	COVERED	rls_drive_flows.pg	outsider cannot read the saved version	drive_file_put_version stores the content digest.
+drive_chunks	COVERED	rls_drive_flows.pg	outsider cannot read the claimed chunk	App calls worker-owned drive_chunk_register and reads the registered chunk before claim consumption.
+drive_version_chunks	COVERED	rls_drive_flows.pg	outsider cannot read the private manifest	drive_file_put_version maps the first manifest entry to the chunk.
+drive_upload_claims	COVERED	rls_drive_flows.pg	outsider cannot read the live claim	App calls worker-owned drive_chunk_register and reads the claim before the version consumes it.
+drive_changes	COVERED	rls_drive_flows.pg	outsider cannot read the private changes	drive_notify_change journals the file write.
+drive_watches	COVERED	rls_drive_flows.pg	outsider cannot read the watch	drive_watch_set creates a private subscription.
+drive_audit_log	COVERED	rls_drive_flows.pg	outsider cannot read the audit trail	drive_file_put_version records the author through drive_access_audit.
+drive_chunk_gc_queue	COVERED	rls_drive_flows.pg	outsider cannot read the queued chunk	The worker verifies a row from the zero-reference trigger before the outsider probe.
+
+# V199 lifecycle. Both principals read exactly their own rows.
+mailbox_lifecycle	COVERED	rls_mail_lifecycle.pg	A sees only its own mailbox_lifecycle row	B reads its own row under the second mailbox scope.
+mailbox_binding_history	COVERED	rls_mail_lifecycle.pg	A sees only its own mailbox_binding_history row	B reads its own row under the second mailbox scope.
+mailbox_address_claims	COVERED	rls_mail_lifecycle.pg	A sees only its own mailbox_address_claims row	B reads its own row under the second mailbox scope.
+mailbox_lifecycle_operations	COVERED	rls_mail_lifecycle.pg	A sees only its own mailbox_lifecycle_operations row	B reads its own row under the second mailbox scope.
+mailbox_lifecycle_effects	COVERED	rls_mail_lifecycle.pg	A sees only its own mailbox_lifecycle_effects row	B reads its own row under the second mailbox scope.
+mailbox_lifecycle_effect_targets	COVERED	rls_mail_lifecycle.pg	A sees only its own mailbox_lifecycle_effect_targets row	B reads its own row under the second mailbox scope.
+mailbox_purge_requests	COVERED	rls_mail_lifecycle.pg	A sees only its own mailbox_purge_requests row	B reads its own row under the second mailbox scope.
+mailbox_lifecycle_outbox	COVERED	rls_mail_lifecycle.pg	A sees only its own mailbox_lifecycle_outbox row	B reads its own row under the second mailbox scope.
+
+# V201 sender and work. Prove each policy directly, including indirect reads.
+sender_control_state	COVERED	rls_sender_work.pg	A sees only its own sender_control_state row	B independently reads its own row under the second user and mailbox scope.
+sender_control_operations	COVERED	rls_sender_work.pg	A sees only its own sender_control_operations row	B independently reads its own row under the second user and mailbox scope.
+sender_list_operations	COVERED	rls_sender_work.pg	A sees only its own sender_list_operations row	B independently reads its own row under the second user and mailbox scope.
+mail_work_changes	COVERED	rls_sender_work.pg	A sees only its own mail_work_changes row	B independently reads its own row under the second user and mailbox scope.
+mail_thread_work	COVERED	rls_sender_work.pg	A sees only its own mail_thread_work row	B independently reads its own row under the second user and mailbox scope.
+mail_thread_work_events	COVERED	rls_sender_work.pg	A sees only its own mail_thread_work_events row	B independently reads its own row under the second user and mailbox scope.
+mail_work_operations	COVERED	rls_sender_work.pg	A sees only its own mail_work_operations row	B independently reads its own row under the second user and mailbox scope.
+mail_thread_comments	COVERED	rls_sender_work.pg	A sees only its own mail_thread_comments row	B independently reads its own row under the second user and mailbox scope.
+mail_thread_comment_mentions	COVERED	rls_sender_work.pg	A sees only its own mail_thread_comment_mentions row	B independently reads its own row under the second user and mailbox scope.
+mail_work_notification_preferences	COVERED	rls_sender_work.pg	A sees only its own mail_work_notification_preferences row	B independently reads its own row under the second user and mailbox scope.
+mail_work_digest_ledger	COVERED	rls_sender_work.pg	A sees only its own mail_work_digest_ledger row	B independently reads its own row under the second user and mailbox scope.
+mail_work_metric_daily	COVERED	rls_sender_work.pg	A sees only its own mail_work_metric_daily row	B independently reads its own row under the second user and mailbox scope.
+mail_draft_collaboration	COVERED	rls_sender_work.pg	A sees only its own mail_draft_collaboration row	B independently reads its own row under the second user and mailbox scope.
+mail_draft_revisions	COVERED	rls_sender_work.pg	A sees only its own mail_draft_revisions row	B independently reads its own row under the second user and mailbox scope.
+sender_feedback_outbox	COVERED	rls_sender_work.pg	A cannot read either sender_feedback_outbox row	Worker sees both tenants' rows. Neither app user can read either row.
+mail_work_outbox	COVERED	rls_sender_work.pg	A cannot read either mail_work_outbox row	Worker sees both tenants' rows. Neither app user can read either row.
+mail_work_notification_deliveries	COVERED	rls_sender_work.pg	A cannot read either mail_work_notification_deliveries row	Worker sees both tenants' rows. Neither app user can read either row.
+mail_work_notification_rate_windows	COVERED	rls_sender_work.pg	A cannot read either mail_work_notification_rate_windows row	Worker sees both tenants' rows. Neither app user can read either row.
+mail_work_consumer_effects	COVERED	rls_sender_work.pg	A cannot read either mail_work_consumer_effects row	Worker sees both tenants' rows. Neither app user can read either row.
+mail_work_metric_conversations	COVERED	rls_sender_work.pg	A cannot read either mail_work_metric_conversations row	Worker sees both tenants' rows. Neither app user can read either row.
+mail_work_metric_actors	COVERED	rls_sender_work.pg	A cannot read either mail_work_metric_actors row	Worker sees both tenants' rows. Neither app user can read either row.
+
+# V217 Exchange assessment. Worker confirms all rows before both app probes.
+exchange_assessment_projects	COVERED	rls_exchange_assessments.pg	outsider cannot read assessment projects	The creating user and the outsider are denied direct reads of worker data.
+exchange_assessment_runs	COVERED	rls_exchange_assessments.pg	outsider cannot read assessment runs	The creating user and the outsider are denied direct reads of worker data.
+exchange_assessment_leases	COVERED	rls_exchange_assessments.pg	outsider cannot read assessment leases	The creating user and the outsider are denied direct reads of worker data.
+exchange_assessment_probe_results	COVERED	rls_exchange_assessments.pg	outsider cannot read assessment probe_results	The creating user and the outsider are denied direct reads of worker data.
+exchange_assessment_artifacts	COVERED	rls_exchange_assessments.pg	outsider cannot read assessment artifacts	The creating user and the outsider are denied direct reads of worker data.
+exchange_assessment_evidence	COVERED	rls_exchange_assessments.pg	outsider cannot read assessment evidence	The creating user and the outsider are denied direct reads of worker data.
+exchange_assessment_decisions	COVERED	rls_exchange_assessments.pg	outsider cannot read assessment decisions	The creating user and the outsider are denied direct reads of worker data.
+exchange_assessment_publications	COVERED	rls_exchange_assessments.pg	outsider cannot read assessment publications	The creating user and the outsider are denied direct reads of worker data.
+exchange_assessment_tombstones	COVERED	rls_exchange_assessments.pg	outsider cannot read assessment tombstones	The creating user and the outsider are denied direct reads of worker data.
+exchange_assessment_attestations	COVERED	rls_exchange_assessments.pg	outsider cannot read assessment attestations	The creating user and the outsider are denied direct reads of worker data.
+exchange_assessment_claim_snapshots	COVERED	rls_exchange_assessments.pg	outsider cannot read assessment claim_snapshots	The creating user and the outsider are denied direct reads of worker data.
+exchange_assessment_receipts	COVERED	rls_exchange_assessments.pg	outsider cannot read assessment receipts	The creating user and the outsider are denied direct reads of worker data.
+exchange_assessment_uploads	COVERED	rls_exchange_assessments.pg	outsider cannot read assessment uploads	The creating user and the outsider are denied direct reads of worker data.
+exchange_assessment_upload_chunks	COVERED	rls_exchange_assessments.pg	outsider cannot read assessment upload_chunks	The creating user and the outsider are denied direct reads of worker data.
+exchange_assessment_deletion_requests	COVERED	rls_exchange_assessments.pg	outsider cannot read assessment deletion_requests	The creating user and the outsider are denied direct reads of worker data.
+
+# V328 ContactCard photo provenance.
+blob_dedup_uploads	COVERED	jmap_contact_photo.pg	the original uploader sees only their own accounting	The first uploader sees no dedup receipt for the second user's upload of the same bytes.

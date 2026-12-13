@@ -14,7 +14,7 @@
 //! `SMTP_PER_USER_MAX_CONNS` (5), `SMTP_INBOUND_TLS_ENFORCE`, the S3 settings, and the
 //! pre-derived link-protect keys `SMTP_LINK_PROTECT_KEY`, `SMTP_LINK_PROTECT_KEY_PREVIOUS`,
 //! `SMTP_LINK_PROTECT_VERSION` (never the master `JWT_SECRET`).
-use crate::recovery_worker::{ObjectStore, S3Store};
+use crate::blob_store::{ObjectStore, S3Store};
 use futures_util::future::BoxFuture;
 use setjoin_smtp::{
     mail_auth::{Features, MailAuth, SystemDns},

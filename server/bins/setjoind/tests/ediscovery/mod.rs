@@ -21,7 +21,7 @@ pub(super) use request::ROUTES;
 mod results;
 mod start;
 mod worm;
-use setjoin_worker_adapters::recovery_worker::S3Store;
+use setjoin_worker_adapters::blob_store::S3Store;
 
 const REQUEST_ID: &str = "discovery";
 fn token(user: i64) -> String {

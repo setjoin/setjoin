@@ -1,5 +1,10 @@
 # Setjoin upgrade runbook
 
+Unsynchronized hypervisor DB VM snapshot rollback is unsupported. Plan for
+`mailctl backup`, a tested restore and coordinated PostgreSQL WAL/PITR.
+Read [the V333 retirement checklist](UPGRADE_RECOVERY.md#before-crossing-v333)
+before upgrading an installation with legacy client staging data.
+
 ## Pre-upgrade
 
 1. **Create one application recovery set:** configure backup-store credentials
@@ -29,8 +34,8 @@
    mailctl backup verify --pre-upgrade \
      --recovery-key-file /etc/setjoin/recovery-set.key \
      --protected-key-file /etc/setjoin/db-encryption.key \
-     --reason "verify recovery point before Setjoin upgrade" \
-     11111111-1111-4111-8111-111111111111 --json
+     --reason "verify recovery point before Setjoin upgrade" --json \
+     11111111-1111-4111-8111-111111111111
    ```
 
    Exit `0` with `status=verified` is the install gate; exit `2` means the set
@@ -212,7 +217,7 @@ PostgreSQL, object data, recovery sets, immutable releases, and updater
 evidence. There is no purge verb. This is the production counterpart of the
 temporary environment's exact-prefix cleanup and failure-preserved diagnosis.
 See [Single-node setup](SINGLE_NODE_SETUP.md) and
-[Client-assisted mail recovery](CLIENT_ASSISTED_MAIL_RECOVERY.md).
+[application recovery](UPGRADE_RECOVERY.md).
 
 ## Monitoring after upgrade
 

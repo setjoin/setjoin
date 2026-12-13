@@ -238,14 +238,12 @@ async fn run(route: &str, case: &str) -> Result<(), common::BoxError> {
         let command_dsn = db.app.as_deref().ok_or("Office app pool required")?;
         let adapter = setjoin_http_adapters::office::OfficeRoute::new(
             common::patient_exec(command_dsn, 4)?,
-            Some(Arc::new(
-                setjoin_worker_adapters::recovery_worker::S3Store::new(
-                    &format!("http://{s3}"),
-                    "mailblobs",
-                    "test-access",
-                    "test-secret",
-                )?,
-            )),
+            Some(Arc::new(setjoin_worker_adapters::blob_store::S3Store::new(
+                &format!("http://{s3}"),
+                "mailblobs",
+                "test-access",
+                "test-secret",
+            )?)),
         );
         let adapter = if let Some(provider) = &provider {
             adapter.with_proof(

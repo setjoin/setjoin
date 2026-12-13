@@ -32,7 +32,6 @@ pub mod migration_runner;
 pub mod offline;
 pub mod platform;
 pub mod platform_jobs;
-mod platform_recovery_admin;
 pub mod platform_storage;
 pub mod platform_terms;
 pub mod platform_updates;
@@ -50,5 +49,5 @@ use setjoin_http_adapters::{
 };
 
 use setjoin_worker_adapters::{
-    blob_gc, directory_sync_workers, guest_mail, guest_worker, recovery_worker, webhook,
+    blob_gc, blob_store, directory_sync_workers, guest_mail, guest_worker, webhook,
 };

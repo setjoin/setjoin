@@ -31,18 +31,6 @@ const EXPECTED_HTTP_FAILURES: Record<string, ExpectedHTTPFailure[]> = {
       visible: /Feature disabled|功能已关闭/,
     },
   ],
-  "/admin/recovery": [
-    {
-      status: 404,
-      url: /\/api\/admin\/system\/recovery\/signals\?/,
-      visible: /Feature disabled|功能已关闭/,
-    },
-    {
-      status: 404,
-      url: /\/api\/admin\/system\/recovery\/incidents\?/,
-      visible: /Feature disabled|功能已关闭/,
-    },
-  ],
   "/admin/guests": [
     {
       status: 404,

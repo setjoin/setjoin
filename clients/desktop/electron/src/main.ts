@@ -33,7 +33,6 @@ import type { HandlerMap } from "./handlers/db";
 import { makeDriveHandlers } from "./handlers/drive";
 import type { DriveConfinement, DriveTokenOwner } from "./handlers/drive";
 import { makeAttachmentTransferHandlers } from "./handlers/attachmentTransfer";
-import { makeRecoveryBlobHandlers } from "./handlers/recoveryBlob";
 import { makeOsHandlers } from "./handlers/os";
 import { makeMamHandlers } from "./mam";
 import { DEFAULT_MAM_ROLLOUT_MODE, MamLifecycleOwner } from "./mamLifecycleOwner";
@@ -348,7 +347,6 @@ function createWindow(): void {
 		registerHandlers(makeVaultHandlers(native, userDataDir));
 		registerHandlers(makeSecureStoreHandlers(native));
 		registerHandlers(makeDbHandlers(native, userDataDir));
-		registerHandlers(makeRecoveryBlobHandlers(native));
 		registerHandlers(makeAttachmentTransferHandlers(native, session.defaultSession));
 		// Trusted wiring (Astra item 3): the confinement provider is consulted per
 		// call — production is NOT permanently empty; it widens when the mirror
@@ -538,7 +536,8 @@ app.on("before-quit", event => {
 		return;
 	}
 	event.preventDefault();
-	mirrorShutdown ??= mirrorService.stop().then(() => {
+	if (mirrorShutdown) return;
+	mirrorShutdown = mirrorService.stop().then(() => {
 		mirrorService = undefined;
 		app.quit();
 	}).catch(error => {

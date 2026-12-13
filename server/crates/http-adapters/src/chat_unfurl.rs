@@ -1,5 +1,5 @@
 //! Detached Chat preview protocol. Message IDs originate in committed sends.
-use crate::recovery_worker::{ObjectStore, S3Store};
+use crate::blob_store::{ObjectStore, S3Store};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_chat::members::{self, FetchedPreview};
 use setjoin_pg::CommandOutcome;

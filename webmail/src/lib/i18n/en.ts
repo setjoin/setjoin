@@ -1168,7 +1168,6 @@ const en: Record<string, string> = {
   "admin.sidebar.title": "Admin",
   "admin.sidebar.dashboard": "Dashboard",
   "admin.sidebar.system": "System",
-  "admin.sidebar.recovery": "Mail recovery",
   "admin.sidebar.deploy": "Deploy",
   "admin.sidebar.users": "Users",
   "admin.sidebar.mailboxes": "Mailboxes",
@@ -3946,79 +3945,6 @@ const en: Record<string, string> = {
     "Offline access for this device has been revoked.",
   "settings.offline.reason.default":
     "Offline mail is disabled by policy or not enabled for this device.",
-  "settings.recovery.title": "Mail recovery copy",
-  "settings.recovery.description":
-    "Keep signed, encrypted copies of fully downloaded mail on this device. If a server rollback loses mail, you choose whether to offer eligible copies to an administrator-reviewed recovery incident. Nothing uploads automatically.",
-  "settings.recovery.opt_in": "Keep recovery copies on this device",
-  "settings.recovery.coverage": "{count} messages covered · {bytes}",
-  "settings.recovery.on_announce":
-    "Mail recovery copies are now enabled on this device.",
-  "settings.recovery.off_announce":
-    "Mail recovery copies are now disabled. Existing encrypted copies remain until normal retention removes them.",
-  "settings.recovery.incident": "Administrator-reviewed recovery request:",
-  "settings.recovery.incident_expiry":
-    "Available until {date}. Nothing is sent unless you choose a copy below.",
-  "settings.recovery.message_copy": "Message {id} · {bytes}",
-  "settings.recovery.offer": "Offer this encrypted copy",
-  "settings.recovery.cancel": "Cancel upload",
-
-  // ── Admin → Client-assisted mail recovery ──
-  "admin.recovery.title": "Mail recovery",
-  "admin.recovery.subtitle":
-    "Review external rollback evidence, open a bounded incident, and accept only scanned, consented artifacts.",
-  "admin.recovery.refresh": "Refresh",
-  "admin.recovery.loading": "Loading recovery evidence",
-  "admin.recovery.evidence_title": "Continuity evidence",
-  "admin.recovery.local_timeline": "Local timeline",
-  "admin.recovery.installation": "installation",
-  "admin.recovery.no_newer_timeline": "No credible newer timeline",
-  "admin.recovery.clock_not_enough":
-    "A clock anomaly alone cannot open mail intake. An authenticated client must present signed evidence from a newer server state.",
-  "admin.recovery.signal_detail":
-    "Mailbox {mailbox} · timeline {timeline} · observed {observed}",
-  "admin.recovery.audit_reason": "Audit reason",
-  "admin.recovery.expiry_hours": "Expires in hours (1–168)",
-  "admin.recovery.require_second_admin": "Require a second administrator",
-  "admin.recovery.open_incident": "Open recovery incident",
-  "admin.recovery.incident_history": "Incident history",
-  "admin.recovery.action_reason":
-    "Reason for the next approval, closure, or acceptance",
-  "admin.recovery.no_incidents": "No recovery incidents",
-  "admin.recovery.no_incidents_help":
-    "Incidents appear here after a verified newer-timeline signal is reviewed.",
-  "admin.recovery.incident_detail":
-    "{mailboxes} mailboxes · {quarantined} awaiting review · {accepted} accepted · expires {expires}",
-  "admin.recovery.review_artifacts": "Review artifacts",
-  "admin.recovery.approve": "Approve",
-  "admin.recovery.close": "Close",
-  "admin.recovery.quarantine_review": "Quarantine review",
-  "admin.recovery.no_artifacts": "No uploaded artifacts",
-  "admin.recovery.no_artifacts_help":
-    "Affected users must explicitly offer a covered native recovery copy before anything appears here.",
-  "admin.recovery.no_subject": "(No subject)",
-  "admin.recovery.unknown_sender": "Unknown sender",
-  "admin.recovery.artifact_detail": "mailbox {mailbox} · {bytes} bytes",
-  "admin.recovery.artifact_provenance":
-    "timeline {timeline} · malware {malware}",
-  "admin.recovery.accept_fork": "Accept consented fork as a recovered copy",
-  "admin.recovery.accept": "Accept as a recovered copy",
-  "admin.recovery.default_reason": "Server rollback recovery review",
-  "admin.recovery.default_action_reason":
-    "Reviewed recovery evidence and quarantine result",
-  "admin.recovery.step_up_help":
-    "If fresh two-factor authorization is required, sign in again with two verified factors and retry.",
-  "admin.recovery.status.open": "open",
-  "admin.recovery.status.closed": "closed",
-  "admin.recovery.status.expired": "expired",
-  "admin.recovery.status.uploading": "uploading",
-  "admin.recovery.status.quarantined": "quarantined",
-  "admin.recovery.status.accepted": "accepted",
-  "admin.recovery.status.rejected": "rejected",
-  "admin.recovery.status.deduplicated": "deduplicated",
-  "admin.recovery.status.fork_conflict": "fork conflict",
-  "admin.recovery.status.tampered": "tampered",
-  "admin.recovery.status.infected": "infected",
-  "admin.recovery.status.clean": "clean",
 
   // ── Device lockdown — end-user blocked screen (CA-2 T15b / shared-widget §7) ──
   "device_lockdown.blocked.title": "This device needs approval",

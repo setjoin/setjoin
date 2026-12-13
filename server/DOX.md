@@ -18,7 +18,7 @@ use decoded paths so `/s%65tup/status` shares the `/setup/status` bucket.
 Unpinned bare paths reach an API redirect or the SPA.
 Additional buckets cover booking read (60/min), guest meeting read
 (120/min) and write (20/15 min per IP plus decoded meeting slug), setup
-(60/min), recovery upload (2400/min), telemetry (30/min), and link protection
+(60/min), telemetry (30/min), and link protection
 (60/min). Their `*_RATE_LIMIT` environment overrides retain the same names.
 When `SCIM_ENABLED` is true, SCIM registrations use the separate
 `SCIM_RATE_LIMIT` bucket (120/min by default). Disabled SCIM requests reach
@@ -338,6 +338,10 @@ Manual dispatch accepts `shards` (1–12, default 8), `jobs` (default 4)
 and `filter`. A nonempty nextest filter requests one diagnostic job.
 Only a full dispatch can supply a passing full-lane result.
 
+Hosted workspace tests use [pinned live DAV clients](tests/conformance/DOX.md#live-dav-clients).
+Install them inside the lane container before requesting either DAV session.
+The hosted runner discards the Python environment with the test job.
+
 1. The build creates an instrumented `cargo nextest archive` and an unfiltered
    test list. [Shard planning](../scripts/ci/lane-shard-plan.py) assigns
    each binary and test selector to one shard. CI checks the
@@ -499,14 +503,12 @@ WebAuthn's verification-only RSA advisory scope (#335): [reviewed call surface](
 
 ### Gated domain rails
 
-Client-assisted recovery requires a configured continuity signer for receipts and explicit opt-in for native retention. V180 and
-`internal/continuity` issue/present installation-, account-, timeline-, state-,
-boot-, and digest-bound witnesses and receipts using a dedicated signing key.
-V181 and `internal/mailrecovery` translate bounded incident/upload/quarantine
-requests to reducers; Go never decides ingest authority. ClamAV is mandatory
-and fails closed. Exact raw MIME/blob hashes, current user/delegate scope,
-fresh admin authority, user consent, fork consent, state/audit/notify, and blob
-lifecycle are reducer/trigger-owned. The cleanup worker drains expired chunks after an incident closes. See `docs/guides/CLIENT_ASSISTED_MAIL_RECOVERY.md`.
+ARCH-042 §2 retires client-assisted raw MIME re-ingestion. Unsynchronized
+rollback of a hypervisor database VM snapshot is unsupported. Use
+`mailctl backup` and `mailctl restore` with [setjoin-backup](crates/backup/DOX.md)
+or PostgreSQL WAL/PITR coordinated with blobs, configuration and keys.
+Rehearse restores in isolation. A created recovery point, a proven restore
+and an operator-attested platform snapshot are distinct evidence.
 
 Drive node ACL and access governance is the V184–V193 gated rail. PL/pgSQL owns
 closure, exact capabilities, grants/breaks, directory-group generations, epoch
@@ -1425,7 +1427,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
     credentials.
   - `crates/db` (`setjoin-db`) — pure transaction-lifecycle model
     (`recover(CommitObservation)`). No database driver is linked here.
-  - `crates/domains/blobs` (`setjoin-blobs`, #265) — F16 HTTP, verified contact photos, S3, recovery, retention and supervised cleanup; read [DOX.md](crates/domains/blobs/DOX.md).
+  - `crates/domains/blobs` (`setjoin-blobs`, #265) — F16 HTTP, verified contact photos, S3, retention and supervised cleanup; read [DOX.md](crates/domains/blobs/DOX.md).
   - `crates/domains/jmap` (`setjoin-jmap`, #214/#316) — F18 ContactCard writes, verified first and deduplicated Email/set attachments, mail and mailbox methods including Inbox returns and reply submission on `setjoin-pg`; [contract](crates/domains/jmap/DOX.md).
   - `crates/domains/static` (`setjoin-static`, #271) — F20/F22 public surface and Assist; read [DOX.md](crates/domains/static/DOX.md).
   - `crates/domains/recording` (`setjoin-recording`) — recording publication

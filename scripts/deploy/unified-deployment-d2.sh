@@ -400,16 +400,36 @@ source /etc/setjoin/db-credentials.d/db-credentials.env
 su postgres -c 'dropdb --if-exists --force mailserver'
 su postgres -c 'createdb -O mail mailserver'
 
-for mig in sql/dbschema/V[0-9]*__*.sql; do
-  PGPASSWORD='Sm0keDbPassw0rd2026' \
-    psql -h 127.0.0.1 -U mail -d mailserver -v ON_ERROR_STOP=1 \
-      -f "$mig" >/dev/null
-done
-DB_NAME=mailserver DB_HOST=127.0.0.1 DB_PORT=5432 DB_USER=mail \
-  PGPASSWORD='Sm0keDbPassw0rd2026' bash scripts/reload-reducers.sh >/dev/null
-PGPASSWORD='Sm0keDbPassw0rd2026' \
-  psql -h 127.0.0.1 -U mail -d mailserver -v ON_ERROR_STOP=1 \
-    -f scripts/provision-roles.sql >/dev/null
+# Default privileges belong to the new database and its object creator.
+# Cluster roles already exist. Run only the database-local pass here.
+provision_b_database_grants() {
+  local file=scripts/provision-roles.sql marker='-- === SETJOIN_PROVISION_ROLES_DB_LOCAL_PASS ==='
+  [[ "$(grep -Fxc -- "$marker" "$file")" = 1 ]]
+  sed "1,/^${marker}$/d" "$file" | psql -Xw -v ON_ERROR_STOP=1 >/dev/null
+}
+
+load_b_database_schema() {
+  local mig version
+  local -a transaction
+  provision_b_database_grants
+  for mig in sql/dbschema/V[0-9]*__*.sql; do
+    transaction=()
+    version="${mig##*/V}"
+    if ((10#${version%%__*} >= 333)); then
+      transaction=(--single-transaction)
+    fi
+    psql -Xw -v ON_ERROR_STOP=1 "${transaction[@]}" -f "$mig" >/dev/null
+  done
+  DB_NAME="$PGDATABASE" DB_HOST="$PGHOST" DB_PORT="$PGPORT" DB_USER="$PGUSER" \
+    bash scripts/reload-reducers.sh >/dev/null
+  provision_b_database_grants
+}
+
+(
+  export PGHOST=127.0.0.1 PGPORT=5432 PGUSER=mail PGDATABASE=mailserver
+  export PGPASSWORD='Sm0keDbPassw0rd2026'
+  load_b_database_schema
+)
 
 cfg=/etc/setjoin/config.env
 tmp="$(mktemp)"

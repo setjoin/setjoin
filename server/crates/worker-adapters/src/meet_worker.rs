@@ -3,7 +3,7 @@
 //! All reconcile orchestration lives in `setjoin_meet::worker`; this module
 //! implements [`MeetWorkerStore`] and [`MeetObjectStore`] over `WorkerPool`
 //! and `S3Store`.
-use crate::{meet_livekit::LiveKit, recovery_worker::S3Store};
+use crate::{blob_store::S3Store, meet_livekit::LiveKit};
 use setjoin_meet::worker::{
     BoxFuture, BreakoutAssignment, CaptionsMeeting, IngestCandidate, MeetObjectStore,
     MeetReconcileRunner, MeetWorkerStore, OpenBreakout, OrphanedCaptionsSession,
@@ -38,7 +38,7 @@ impl MeetObjectStore for GatewayMeetObjectStore {
     }
     fn remove<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            use crate::recovery_worker::ObjectStore as _;
+            use crate::blob_store::ObjectStore as _;
             self.0.remove(key).await
         })
     }

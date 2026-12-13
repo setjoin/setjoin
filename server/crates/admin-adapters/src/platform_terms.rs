@@ -1,6 +1,6 @@
 //! Thin gateway adapter for F08 `terms-domains` (#684) over `setjoin_platform::http::terms`.
+use crate::blob_store::ObjectStore as _;
 use crate::platform::admit_platform_admin;
-use crate::recovery_worker::ObjectStore as _;
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Request, Response};
 use setjoin_authz::token::KeySource;
@@ -11,7 +11,7 @@ use setjoin_platform::http::terms::{
 use setjoin_platform::http::{BoxFuture as DomainFuture, RequestContext as DomainCtx};
 use std::sync::Arc;
 
-struct GatewayLogoStore(Arc<crate::recovery_worker::S3Store>);
+struct GatewayLogoStore(Arc<crate::blob_store::S3Store>);
 
 impl PlatformTermsLogoStore for GatewayLogoStore {
     fn put_logo<'a>(
@@ -46,7 +46,7 @@ pub struct PlatformTermsRoute<K: KeySource + 'static> {
     pub local_domain: String,
     pub resolver: setjoin_platform::dns::Resolver,
     /// Object storage for the brand logo.
-    pub store: Option<Arc<crate::recovery_worker::S3Store>>,
+    pub store: Option<Arc<crate::blob_store::S3Store>>,
     pub keys: Arc<K>,
     pub issuer: String,
     tx_factory: setjoin_authz::principals::TxFactory,
@@ -78,7 +78,7 @@ impl<K: KeySource + 'static> PlatformTermsRoute<K> {
         self.resolver = resolver;
         self
     }
-    pub fn with_store(mut self, store: Arc<crate::recovery_worker::S3Store>) -> Self {
+    pub fn with_store(mut self, store: Arc<crate::blob_store::S3Store>) -> Self {
         self.store = Some(store);
         self
     }

@@ -22,7 +22,7 @@ beforeEach(() => {
 	user.set({ email: 'alice@example.com', userId: 42, isAdmin: false, hasMailbox: true });
 	jmapSession.set({ username: 'alice@example.com', effectiveCapabilities: { offline: deviceCaps(true, true) } } as unknown as JmapSession);
 	Object.defineProperty(window, 'setjoinNative', { configurable: true, value: {
-		version: 1, capabilities: ['secureStore'], secureStore: { get: async () => '4242' }
+		version: 2, capabilities: ['secureStore'], secureStore: { get: async () => '4242' }
 	} });
 	vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
 		ok: false, status: 404,

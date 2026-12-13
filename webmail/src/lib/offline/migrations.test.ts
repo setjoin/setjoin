@@ -6,7 +6,6 @@ import {
 	applyMailMigrations,
 	BUNDLED_MANIFEST_DIGEST,
 	detectMailSchemaVersion,
-	legacySchemaInitSql,
 	type MailMigrationManifest,
 	MAIL_MIGRATION_MANIFEST,
 	MAIL_SCHEMA_VERSION,
@@ -27,25 +26,43 @@ function fakeDb(sqliteMaster: Array<{ name: string; sql: string | null }>): Offl
 }
 
 describe('E4-I mail migrations', () => {
+	it('requires native v3 acknowledgement without accepting renderer DDL or an older shell', async () => {
+		const db = fakeDb([]);
+		let supplied = false;
+		db.execSchemaInit = async () => { supplied = true; return 0; };
+		await expect(applyMailMigrations(db)).rejects.toThrow(/migrateStore/);
+		expect(supplied).toBe(false);
+		for (const version of [0, 1, 2, 4, Number.NaN]) {
+			db.migrateStore = async () => ({ version });
+			await expect(applyMailMigrations(db)).rejects.toThrow(/version/);
+		}
+		db.migrateStore = async (app, version) => {
+			expect(app).toBe('mail');
+			expect(version).toBe(3);
+			return { version };
+		};
+		expect(await applyMailMigrations(db)).toEqual({ version: 3, via: 'migrateStore' });
+		expect(supplied).toBe(false);
+	});
 	it('the bundled manifest is finite, ordered and digest-stable', () => {
 		expect(MAIL_MIGRATION_MANIFEST.appKey).toBe('mail');
-		expect(MAIL_SCHEMA_VERSION).toBe(2);
-		expect(MAIL_MIGRATION_MANIFEST.steps.map((step) => step.targetVersion)).toEqual([1, 2]);
+		expect(MAIL_SCHEMA_VERSION).toBe(3);
+		expect(MAIL_MIGRATION_MANIFEST.steps.map((step) => step.targetVersion)).toEqual([1, 2, 3]);
 		expect(stableManifestJson(MAIL_MIGRATION_MANIFEST)).toBe(stableManifestJson(MAIL_MIGRATION_MANIFEST));
 		expect(BUNDLED_MANIFEST_DIGEST).toMatch(/^[0-9a-f]{8}$/);
 	});
 
 	it('plans fresh, v1 and current stores; refuses ahead, downgrade, unknown, foreign and forged manifests', () => {
-		const fresh = planMigration({ version: 0 }, 2);
+		const fresh = planMigration({ version: 0 }, 3);
 		expect(fresh.kind).toBe('ok');
-		const current = planMigration({ version: 2 }, 2);
+		const current = planMigration({ version: 3 }, 3);
 		expect(current).toEqual({ kind: 'ok', steps: [] });
-		expect(planMigration({ version: 2 }, 3)).toEqual({ kind: 'refused', reason: 'ahead-version' });
+		expect(planMigration({ version: 2 }, 4)).toEqual({ kind: 'refused', reason: 'ahead-version' });
 		expect(planMigration({ version: 2 }, 1)).toEqual({ kind: 'refused', reason: 'downgrade' });
 		expect(planMigration({ version: 0 }, Number.NaN)).toEqual({ kind: 'refused', reason: 'unknown-version' });
-		expect(planMigration({ version: 0 }, 2, MAIL_MIGRATION_MANIFEST, 'drive')).toEqual({ kind: 'refused', reason: 'foreign-app' });
+		expect(planMigration({ version: 0 }, 3, MAIL_MIGRATION_MANIFEST, 'drive')).toEqual({ kind: 'refused', reason: 'foreign-app' });
 		const forged = { ...MAIL_MIGRATION_MANIFEST, schemaVersion: 99 } as unknown as MailMigrationManifest;
-		expect(planMigration({ version: 0 }, 2, forged)).toEqual({ kind: 'refused', reason: 'digest-mismatch' });
+		expect(planMigration({ version: 0 }, 3, forged)).toEqual({ kind: 'refused', reason: 'digest-mismatch' });
 	});
 
 	it('detects fresh, v1, partial-v2 and v2 stores from sqlite_master DDL', async () => {
@@ -72,14 +89,17 @@ describe('E4-I mail migrations', () => {
 		]))).toEqual({ version: 2 });
 	});
 
-	it('composes legacy one-shot SQL per detected generation', () => {
-		const fresh = legacySchemaInitSql({ version: 0 });
-		expect(fresh).toContain('CREATE TABLE IF NOT EXISTS messages');
-		expect(fresh).toContain('eligibility TEXT NOT NULL');
-		expect(fresh).toContain('CREATE TABLE IF NOT EXISTS optional_jobs');
-		expect(fresh).toContain('CREATE TABLE IF NOT EXISTS attachment_transfers');
-		expect(fresh).not.toContain('ALTER TABLE');
-		expect(legacySchemaInitSql({ version: 2 })).toBe('');
+	it('plans the v3 cutover explicitly for both predecessors and refuses partial v3', async () => {
+		expect(planMigration({ version: 1 }, 3)).toEqual({kind: 'ok', steps: MAIL_MIGRATION_MANIFEST.steps.slice(1)});
+		expect(planMigration({ version: 2 }, 3)).toEqual({kind: 'ok', steps: MAIL_MIGRATION_MANIFEST.steps.slice(2)});
+		expect(planMigration({ version: 4 }, 3)).toEqual({kind: 'refused', reason: 'ahead-version'});
+		expect(planMigration({ version: -1 }, 3)).toEqual({kind: 'refused', reason: 'unknown-version'});
+		for (const name of ['oc_attachment_parts', 'messages']) {
+			await expect(detectMailSchemaVersion(fakeDb([{ name, sql: null }]))).rejects.toThrow(/schema/);
+		}
+		const schema = MAIL_MIGRATION_MANIFEST.steps.flatMap(s => s.statements).join('\n');
+		expect(schema).toContain('CREATE TABLE IF NOT EXISTS oc_attachments');
+		expect(schema).not.toMatch(/recovery|oc_blob_/);
 	});
 
 	it('job/transfer tables stay content-minimal (no bearer, subject, URL, or location columns)', () => {
@@ -97,48 +117,24 @@ describe('E4-I mail migrations', () => {
 			query: async () => [] as Array<Record<string, unknown>>,
 			wipe: async () => {},
 		} as unknown as OfflineDbBridge;
-		await expect(applyMailMigrations(bare)).rejects.toThrow(/authorized schema-init seam/);
+		await expect(applyMailMigrations(bare)).rejects.toThrow(/authorized native migrateStore/);
 	});
 
-	it('an already-current legacy-shell store re-opens without issuing an empty one-shot batch', async () => {
-		// Astra finding: the legacy path composed an EMPTY execSchemaInit batch
-		// when already at v2 — the native seam rejects it and the one-shot gate
-		// would be consumed, breaking every later reopen.
-		const bridge = createContractBridge();
-		const legacyShell = Object.create(bridge) as typeof bridge;
-		Object.defineProperty(legacyShell, 'transactionBatch', { value: undefined });
-		Object.defineProperty(legacyShell, 'migrateStore', { value: undefined });
-		await legacyShell.open('mail');
-		const initCalls: string[] = [];
-		const originalInit = legacyShell.execSchemaInit!.bind(legacyShell);
-		legacyShell.execSchemaInit = async (appKey, sql) => {
-			initCalls.push(sql);
-			return originalInit(appKey, sql);
-		};
-		const first = await applyMailMigrations(legacyShell);
-		expect(first.via).toBe('execSchemaInit');
-		expect(initCalls).toHaveLength(1);
-		const reopen = await applyMailMigrations(legacyShell);
-		// The reopen consumed NO one-shot call and issued no empty batch.
-		expect(reopen).toEqual({ version: 2, via: 'current' });
-		expect(initCalls).toHaveLength(1);
-		expect(await detectMailSchemaVersion(legacyShell).then((d) => d.version)).toBe(2);
-	});
-
-	it('a partially migrated v2 store is detected at v1 and the replay completes it', async () => {
-		// Astra finding: v2 detection from either optional table prevented
-		// recovery of an interrupted v2 step.
+	it('reopens v3 without issuing a renderer schema batch', async () => {
 		const bridge = createContractBridge();
 		await bridge.open('mail');
-		const partialSql = [
-			...MAIL_MIGRATION_MANIFEST.steps[0].statements,
-			MAIL_MIGRATION_MANIFEST.steps[1].statements[0], // optional_jobs only
-		].map((statement) => `${statement};`).join('\n');
-		await bridge.execSchemaInit!('mail', partialSql);
-		expect(await detectMailSchemaVersion(bridge)).toEqual({ version: 1 });
-		const result = await applyMailMigrations(bridge);
-		expect(result.via).toBe('migrateStore');
-		expect(await detectMailSchemaVersion(bridge)).toEqual({ version: 2 });
+		for (let launch = 0; launch < 2; launch++) {
+			expect(await applyMailMigrations(bridge)).toEqual({ version: 3, via: 'migrateStore' });
+			expect(await detectMailSchemaVersion(bridge)).toEqual({ version: 3 });
+		}
+		expect(bridge.log.filter(entry => entry.entry === 'execSchemaInit')).toHaveLength(0);
+	});
+
+	it('refuses a legacy store if the native cutover fails, without attempting DDL fallback', async () => {
+		const db = fakeDb([{name: 'recovery_artifacts', sql: null}, {name: 'optional_jobs', sql: null}]);
+		db.migrateStore = async () => { throw new Error('preservation required'); };
+		db.execSchemaInit = async () => { throw new Error('unauthorized fallback'); };
+		await expect(applyMailMigrations(db)).rejects.toThrow(/preservation required/);
 	});
 
 	it('migrations NEVER send DDL through transactionBatch (frozen N66 batch contract)', async () => {

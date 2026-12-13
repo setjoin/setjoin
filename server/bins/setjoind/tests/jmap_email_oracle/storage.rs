@@ -129,7 +129,6 @@ fn unescape(s: &str) -> Vec<u8> {
 pub const BODY: &[u8] = b"JMAP2 attachment body\n";
 pub const FOREIGN: &[u8] = b"JMAP2 foreign attachment\n";
 pub const UPLOAD: &[u8] = b"JMAP2 uploaded body\n";
-pub const RAW: &[u8] = b"From: oracle@example.test\r\nSubject: Recovery\r\n\r\nJMAP2 raw body\r\n";
 
 impl Storage {
     pub fn verify(&self, spec: &super::Spec) -> Result<(), super::BoxError> {
@@ -146,9 +145,6 @@ impl Storage {
         ]);
         if matches!(spec.seed, Seed::RawDownloadLarge | Seed::ZipLarge) {
             objects.insert(LARGE_BLOB.into(), large_bytes());
-        }
-        if spec.route.contains("/jmap/recovery-raw") {
-            objects.insert("raw-inbox-only".into(), RAW.to_vec());
         }
         let head = |key: &str| json!({"operation":"HEAD","key":key,"range":null});
         let get = |key: &str| json!({"operation":"GET","key":key,"range":null});
@@ -178,7 +174,6 @@ impl Storage {
                 json!({"operation":"GET","key":OWN_BLOB,"range":"bytes=6-15"}),
             ],
             "jmap-download-invalid-range" | "jmap-download-not-modified" => vec![head(OWN_BLOB)],
-            "jmap-recovery-raw-s3" => vec![get("raw-inbox-only")],
             "jmap-upload" | "jmap-upload-delegated" | "jmap-upload-over-quota" => {
                 let key = s
                     .log

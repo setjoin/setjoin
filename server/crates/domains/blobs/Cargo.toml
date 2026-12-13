@@ -27,11 +27,7 @@ rust-s3 = { version = "=0.38.0", default-features = false, features = ["with-tok
 serde = { version = "=1.0.230", features = ["derive"] }
 tokio = { version = "=1.54.1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util = { version = "=0.7.20", default-features = false }
-ring = "=0.17.14"
-base64 = "=0.22.1"
 setjoin-http-wire = { path = "../../http-wire" }
-mailparse = "=0.16.1"
-encoding_rs = "=0.8.35"
 
 [dev-dependencies]
 hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "http2", "server", "server-auto", "tokio"] }

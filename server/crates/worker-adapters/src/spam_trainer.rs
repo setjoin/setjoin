@@ -1,7 +1,7 @@
 //! Thin gateway adapter for `spam-trainer`; domain logic lives in
 //! `setjoin_mail_security::worker::spam_trainer`.
 
-use crate::recovery_worker::S3Store;
+use crate::blob_store::S3Store;
 use setjoin_mail_security::http::input::SpamTrain;
 use setjoin_mail_security::worker::spam_trainer::{
     BoxFuture, SpamModelRecord, SpamTrainerObjectStore, SpamTrainerRunner, SpamTrainerStore,
@@ -146,7 +146,7 @@ impl SpamTrainerObjectStore for GatewaySpamObjectStore {
                 .get("last-modified")
                 .and_then(|h| h.to_str().ok())
                 .ok_or("missing Last-Modified")?;
-            if !crate::recovery_worker::valid_s3_object_date(modified) {
+            if !crate::blob_store::valid_s3_object_date(modified) {
                 return Err("invalid Last-Modified".into());
             }
             let mut bytes = Vec::with_capacity(4 << 20);

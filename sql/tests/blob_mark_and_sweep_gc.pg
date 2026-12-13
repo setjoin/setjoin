@@ -1,5 +1,5 @@
 -- pgTAP: Wave 2.3 (#550) + Wave 2.4 (#551) — Mark-and-Sweep S3 Blob GC
--- live cutover: 14 live roots, 24h grace floor, legal-hold/retention/WORM gate
+-- live cutover: 11 live roots, 24h grace floor, legal-hold/retention/WORM gate
 -- (including infinite expires_at IS NULL), retired blobs.ref_count &
 -- blob_cleanup_queue, owner-callable blob_live_catalog(), blob_gc_reactivate_v2,
 -- blob_promote_recover_enqueue/complete, FORCE RLS deny-all posture, BZ003
@@ -83,11 +83,11 @@ SELECT repeat('01', 32) AS s_att,
        repeat('03', 32) AS s_chat,
        repeat('04', 32) AS s_uav,
        repeat('05', 32) AS s_cav,
-       repeat('06', 32) AS s_rec_item_ver,
-       repeat('07', 32) AS s_rec_item_upl,
-       repeat('08', 32) AS s_rec_qa_raw,
-       repeat('09', 32) AS s_rec_qa_inv,
-       repeat('0a', 32) AS s_rec_qa_rej,
+       repeat('06', 32) AS s_inline,
+       repeat('07', 32) AS s_unlinked,
+       repeat('08', 32) AS s_shared_raw,
+       repeat('09', 32) AS s_shared_copy,
+       repeat('0a', 32) AS s_inactive,
        repeat('0b', 32) AS s_msg_raw,
        repeat('0c', 32) AS s_outq,
        repeat('0d', 32) AS s_outq_hot,
@@ -116,7 +116,7 @@ INSERT INTO public.blobs (sha256, minio_ref, size_bytes, content_type, created_a
 SELECT sha, 'mailblobs/' || sha, 100, 'application/octet-stream', now() - interval '48 hours'
   FROM unnest(ARRAY[
     :'s_att', :'s_hr', :'s_chat', :'s_uav', :'s_cav',
-    :'s_rec_item_ver', :'s_rec_item_upl', :'s_rec_qa_raw', :'s_rec_qa_inv', :'s_rec_qa_rej',
+    :'s_inline', :'s_unlinked', :'s_shared_raw', :'s_shared_copy', :'s_inactive',
     :'s_msg_raw', :'s_outq', :'s_outq_hot', :'s_journal', :'s_held_inb', :'s_edisc',
     :'s_hold_retain_until', :'s_hold_worm_until', :'s_hold_worm_age',
     :'s_hold_msg_held', :'s_hold_litigation', :'s_hold_mrt_hold',
@@ -129,7 +129,7 @@ VALUES
   (:'s_young_2359', 'mailblobs/' || :'s_young_2359', 100, 'text/plain', now() - interval '23 hours 59 minutes'),
   (:'s_old_2401',   'mailblobs/' || :'s_old_2401',   100, 'text/plain', now() - interval '24 hours 1 minute');
 
--- Wire all 14 live roots
+-- Wire all 11 live roots
 -- (1) messages.raw_ref + (2) message_attachments.blob_sha256
 INSERT INTO public.messages (mailbox_id, folder_id, thread_id, imap_uid, message_id, subject, from_addr, to_addrs, size_bytes, raw_ref, received_at)
 VALUES (:mb_main, :inbox_main, 't-gc-root', 1001, '<gc-root-msg@mk.test>', 'root', 'a@mk.test', '["b@mk.test"]'::jsonb, 100, :'s_msg_raw', now() - interval '2 days')
@@ -158,55 +158,35 @@ RETURNING id AS ab_id \gset
 INSERT INTO public.contacts (addressbook_id, vcard_uid, display_name, avatar_sha256)
 VALUES (:ab_id, 'gc-vcard-1', 'Alice', :'s_cav');
 
--- (7) mail_recovery_upload_items.object_ref (verified vs uploading)
-INSERT INTO public.mail_recovery_incidents (id, installation_id, minimum_timeline, maximum_timeline, reason, opened_by, step_up_binding, expires_at, idempotency_key)
-VALUES (gen_random_uuid(), gen_random_uuid(), 1, 1, 'blob gc test incident', :uid_main, decode(repeat('aa', 32), 'hex'), now() + interval '1 day', gen_random_uuid())
-RETURNING id AS rec_inc_id \gset
+-- Additional messages and attachments must remain live when multiple
+-- independent sources share the same content address.
+INSERT INTO public.messages (mailbox_id, folder_id, thread_id, imap_uid, message_id,
+  subject, from_addr, to_addrs, size_bytes, raw_ref, received_at)
+VALUES (:mb_main, :inbox_main, 't-gc-shared', 1011, '<gc-shared@mk.test>',
+  'shared', 'a@mk.test', '["b@mk.test"]'::jsonb, 100, :'s_shared_raw', now())
+RETURNING id AS msg_other_id, received_at AS msg_other_at \gset
 
-INSERT INTO public.mail_recovery_upload_sessions (id, incident_id, mailbox_id, uploading_user_id, device_id, artifact_identity, lineage_sha256, raw_mime_sha256, eligibility, declared_size, total_declared_size, next_offset, receipt, consented_at, expires_at, idempotency_key)
-VALUES (gen_random_uuid(), :'rec_inc_id', :mb_main, :uid_main, gen_random_uuid(), decode(repeat('11', 32), 'hex'), decode(repeat('22', 32), 'hex'), decode(:'s_rec_item_ver', 'hex'), 'received', 100, 100, 100, '{}'::jsonb, now(), now() + interval '1 day', gen_random_uuid())
-RETURNING id AS rec_sess_1 \gset
-
-INSERT INTO public.mail_recovery_upload_items (session_id, item_id, role, sha256, declared_size, next_offset, status, object_ref)
+INSERT INTO public.message_attachments (message_id, received_at, blob_sha256,
+  filename, content_type, size_bytes, disposition)
 VALUES
-  (:'rec_sess_1', 'raw-verified', 'raw', decode(:'s_rec_item_ver', 'hex'), 100, 100, 'verified', :'s_rec_item_ver'),
-  (:'rec_sess_1', 'att-uploading', 'attachment', decode(:'s_rec_item_upl', 'hex'), 100, 50, 'uploading', :'s_rec_item_upl');
+  (:msg_main_id, :'msg_main_at', :'s_shared_raw', 'shared.eml', 'message/rfc822', 100, 'attachment'),
+  (:msg_main_id, :'msg_main_at', :'s_inline', 'tile.png', 'image/png', 100, 'inline'),
+  (:msg_main_id, :'msg_main_at', :'s_shared_copy', 'copy.bin', 'application/octet-stream', 100, 'attachment'),
+  (:msg_other_id, :'msg_other_at', :'s_shared_copy', 'copy.bin', 'application/octet-stream', 100, 'attachment');
 
--- (8) & (9) mail_recovery_quarantine_artifacts.raw_ref + blob_inventory (active vs rejected)
-INSERT INTO public.mail_recovery_quarantine_artifacts (id, session_id, incident_id, mailbox_id, uploading_user_id, device_id, artifact_identity, lineage_sha256, raw_mime_sha256, raw_mime_size, raw_ref, receipt, signed_timeline, signed_boot_epoch, parsed_headers, blob_inventory, malware_status, status)
-VALUES (
-  gen_random_uuid(), :'rec_sess_1', :'rec_inc_id', :mb_main, :uid_main, gen_random_uuid(),
-  decode(repeat('33', 32), 'hex'), decode(repeat('44', 32), 'hex'), decode(:'s_rec_qa_raw', 'hex'),
-  100, :'s_rec_qa_raw', '{}'::jsonb, 1, gen_random_uuid(), '{}'::jsonb,
-  jsonb_build_array(jsonb_build_object('sha256', :'s_rec_qa_inv', 'objectRef', :'s_rec_qa_inv', 'role', 'attachment', 'size', '100')),
-  'clean', 'quarantined'
-);
-
-INSERT INTO public.mail_recovery_upload_sessions (id, incident_id, mailbox_id, uploading_user_id, device_id, artifact_identity, lineage_sha256, raw_mime_sha256, eligibility, declared_size, total_declared_size, next_offset, receipt, consented_at, expires_at, idempotency_key)
-VALUES (gen_random_uuid(), :'rec_inc_id', :mb_main, :uid_main, gen_random_uuid(), decode(repeat('55', 32), 'hex'), decode(repeat('66', 32), 'hex'), decode(:'s_rec_qa_rej', 'hex'), 'received', 100, 100, 100, '{}'::jsonb, now(), now() + interval '1 day', gen_random_uuid())
-RETURNING id AS rec_sess_2 \gset
-
-INSERT INTO public.mail_recovery_quarantine_artifacts (id, session_id, incident_id, mailbox_id, uploading_user_id, device_id, artifact_identity, lineage_sha256, raw_mime_sha256, raw_mime_size, raw_ref, receipt, signed_timeline, signed_boot_epoch, parsed_headers, blob_inventory, malware_status, status)
-VALUES (
-  gen_random_uuid(), :'rec_sess_2', :'rec_inc_id', :mb_main, :uid_main, gen_random_uuid(),
-  decode(repeat('77', 32), 'hex'), decode(repeat('88', 32), 'hex'), decode(:'s_rec_qa_rej', 'hex'),
-  100, :'s_rec_qa_rej', '{}'::jsonb, 1, gen_random_uuid(), '{}'::jsonb,
-  '[]'::jsonb, 'clean', 'rejected'
-);
-
--- (10) outbound_queue.raw_ref
+-- (7) outbound_queue.raw_ref
 INSERT INTO public.outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref)
 VALUES ('<gc-oq@mk.test>', 'a@mk.test', ARRAY['b@mk.test'], :'s_outq');
 
--- (11) outbound_queue_hot.raw_ref
+-- (8) outbound_queue_hot.raw_ref
 INSERT INTO public.outbound_queue_hot (message_id, from_addr, rcpt_addrs, raw_ref)
 VALUES ('<gc-oqh@mk.test>', 'a@mk.test', ARRAY['b@mk.test'], :'s_outq_hot');
 
--- (12) journal_queue.raw_ref
+-- (9) journal_queue.raw_ref
 INSERT INTO public.journal_queue (message_id, envelope_from, envelope_to, raw_ref, journal_mailbox_id)
 VALUES ('<gc-jq@mk.test>', 'a@mk.test', 'b@mk.test', :'s_journal', :mb_main);
 
--- (13) held_inbound_messages.raw_ref
+-- (10) held_inbound_messages.raw_ref
 INSERT INTO public.distribution_groups (mailbox_id) VALUES (:mb_main)
 RETURNING id AS dg_id \gset
 INSERT INTO public.approval_requests (consumer_type, requester_user_id, subject, payload, approver_kind, approver_ref, expires_at)
@@ -215,27 +195,29 @@ RETURNING id AS appr_mod_id \gset
 INSERT INTO public.held_inbound_messages (approval_request_id, group_id, raw_ref, envelope, deliver_params)
 VALUES (:appr_mod_id, :dg_id, :'s_held_inb', '{}'::jsonb, '{}'::jsonb);
 
--- (14) ediscovery_searches.export_ref
+-- (11) ediscovery_searches.export_ref
 INSERT INTO public.ediscovery_searches (name, created_by, query, export_ref)
 VALUES ('gc-search', :uid_main, '{}'::jsonb, :'s_edisc');
 
--- ── 3. Verify all 14 live roots return true from blob_has_live_reference ─────
+-- ── 3. Verify all 11 live roots return true from blob_has_live_reference ─────
 SELECT is(public.blob_has_live_reference(:'s_att'), true, 'root 1: message_attachments.blob_sha256 is live');
 SELECT is(public.blob_has_live_reference(:'s_hr'), true, 'root 2: hr_expense_receipts.blob_sha256 is live');
 SELECT is(public.blob_has_live_reference(:'s_chat'), true, 'root 3: chat_link_previews.image_blob_sha256 is live');
 SELECT is(public.blob_has_live_reference(:'s_uav'), true, 'root 4: users.avatar_sha256 is live');
 SELECT is(public.blob_has_live_reference(:'s_cav'), true, 'root 5: contacts.avatar_sha256 is live');
-SELECT is(public.blob_has_live_reference(:'s_rec_item_ver'), true, 'root 6: mail_recovery_upload_items.object_ref (verified) is live');
-SELECT is(public.blob_has_live_reference(:'s_rec_item_upl'), false, 'unverified mail_recovery_upload_items.object_ref is NOT live');
-SELECT is(public.blob_has_live_reference(:'s_rec_qa_raw'), true, 'root 7: mail_recovery_quarantine_artifacts.raw_ref (quarantined) is live');
-SELECT is(public.blob_has_live_reference(:'s_rec_qa_inv'), true, 'root 8: mail_recovery_quarantine_artifacts.blob_inventory is live');
-SELECT is(public.blob_has_live_reference(:'s_rec_qa_rej'), false, 'rejected mail_recovery_quarantine_artifacts.raw_ref is NOT live');
-SELECT is(public.blob_has_live_reference(:'s_msg_raw'), true, 'root 9: messages.raw_ref (64-hex) is live');
-SELECT is(public.blob_has_live_reference(:'s_outq'), true, 'root 10: outbound_queue.raw_ref (64-hex) is live');
-SELECT is(public.blob_has_live_reference(:'s_outq_hot'), true, 'root 11: outbound_queue_hot.raw_ref (64-hex) is live');
-SELECT is(public.blob_has_live_reference(:'s_journal'), true, 'root 12: journal_queue.raw_ref (64-hex) is live');
-SELECT is(public.blob_has_live_reference(:'s_held_inb'), true, 'root 13: held_inbound_messages.raw_ref (64-hex) is live');
-SELECT is(public.blob_has_live_reference(:'s_edisc'), true, 'root 14: ediscovery_searches.export_ref (64-hex) is live');
+SELECT is(public.blob_gc_live_sources(:'s_shared_raw'),
+  ARRAY['message_attachments.blob_sha256','messages.raw_ref'], 'a shared message retains both live sources');
+SELECT is(public.blob_has_live_reference(:'s_inline'), true, 'inline parts are live attachments');
+SELECT is((SELECT count(*) FROM public.blob_live_catalog() WHERE sha256=:'s_shared_copy'),
+          1::bigint, 'attachment bytes shared between messages occur once in the backup catalog');
+SELECT is(public.blob_has_live_reference(:'s_unlinked'), false, 'no live row pins an unlinked blob');
+SELECT is(cardinality(public.blob_gc_live_sources(:'s_inactive')), 0, 'unused bytes have no live source');
+SELECT is(public.blob_has_live_reference(:'s_msg_raw'), true, 'root 6: messages.raw_ref (64-hex) is live');
+SELECT is(public.blob_has_live_reference(:'s_outq'), true, 'root 7: outbound_queue.raw_ref (64-hex) is live');
+SELECT is(public.blob_has_live_reference(:'s_outq_hot'), true, 'root 8: outbound_queue_hot.raw_ref (64-hex) is live');
+SELECT is(public.blob_has_live_reference(:'s_journal'), true, 'root 9: journal_queue.raw_ref (64-hex) is live');
+SELECT is(public.blob_has_live_reference(:'s_held_inb'), true, 'root 10: held_inbound_messages.raw_ref (64-hex) is live');
+SELECT is(public.blob_has_live_reference(:'s_edisc'), true, 'root 11: ediscovery_searches.export_ref (64-hex) is live');
 
 -- ── 4. Legal-hold, retention-tag (incl. infinite expires_at IS NULL), WORM ───
 INSERT INTO public.blob_gc_state (blob_sha256, gc_state, last_touched_at, retain_until)
@@ -326,21 +308,21 @@ SELECT is(
   'reclaim_eligible', 'unreferenced blob at 24h01m becomes reclaim_eligible');
 
 SELECT is(
-  (SELECT gc_state FROM public.blob_gc_state WHERE blob_sha256 = :'s_rec_item_upl'),
-  'reclaim_eligible', 'unverified recovery item blob past grace becomes reclaim_eligible');
+  (SELECT gc_state FROM public.blob_gc_state WHERE blob_sha256 = :'s_unlinked'),
+  'reclaim_eligible', 'unlinked blob past grace becomes reclaim_eligible');
 
 SELECT is(
-  (SELECT gc_state FROM public.blob_gc_state WHERE blob_sha256 = :'s_rec_qa_rej'),
-  'reclaim_eligible', 'rejected quarantine artifact blob past grace becomes reclaim_eligible');
+  (SELECT gc_state FROM public.blob_gc_state WHERE blob_sha256 = :'s_inactive'),
+  'reclaim_eligible', 'unreferenced blob past grace becomes reclaim_eligible');
 
 SELECT is(
   (SELECT count(*)::int FROM public.blob_gc_state
     WHERE blob_sha256 IN (
       :'s_att', :'s_hr', :'s_chat', :'s_uav', :'s_cav',
-      :'s_rec_item_ver', :'s_rec_qa_raw', :'s_rec_qa_inv',
+      :'s_inline', :'s_shared_raw', :'s_shared_copy',
       :'s_msg_raw', :'s_outq', :'s_outq_hot', :'s_journal', :'s_held_inb', :'s_edisc'
     ) AND gc_state <> 'active'),
-  0, 'all 14 live roots remain active after blob_gc_mark');
+  0, 'all 14 distinct live hashes remain active after blob_gc_mark');
 
 -- ── 6. Tx 2A claim_purging + cooldown + WORM armed vs detected audit split ───
 SELECT is(
@@ -389,15 +371,15 @@ SELECT is(
   (SELECT count(*)::int FROM public.blob_live_catalog()
     WHERE sha256 IN (
       :'s_att', :'s_hr', :'s_chat', :'s_uav', :'s_cav',
-      :'s_rec_item_ver', :'s_rec_qa_raw', :'s_rec_qa_inv',
+      :'s_inline', :'s_shared_raw', :'s_shared_copy',
       :'s_msg_raw', :'s_outq', :'s_outq_hot', :'s_journal', :'s_held_inb', :'s_edisc'
     )),
-  14, 'blob_live_catalog() callable by setjoin_owner returns all 14 live roots');
+  14, 'blob_live_catalog() callable by setjoin_owner returns all 14 distinct live hashes');
 
 SELECT is(
   (SELECT count(*)::int FROM public.blob_live_catalog()
-    WHERE sha256 IN (:'s_old_2401', :'s_rec_item_upl', :'s_rec_qa_rej')),
-  0, 'blob_live_catalog() excludes unreferenced, unverified, and rejected blobs');
+    WHERE sha256 IN (:'s_old_2401', :'s_unlinked', :'s_inactive')),
+  0, 'blob_live_catalog() excludes all three unreferenced blobs');
 RESET ROLE;
 
 -- Verify blob_gc_reactivate_v2 on purging row schedules delayed blob.promote_verify
@@ -510,7 +492,7 @@ SELECT is(
   true, 'setjoin_app can reactivate a purging blob via blob_gc_reactivate()');
 
 SELECT is(
-  (public.blob_upload_account(:uid_main, :'s_rec_qa_rej', 'mailblobs/' || :'s_rec_qa_rej', 100, 'text/plain', 1440, 0))->>'result',
+  (public.blob_upload_account(:uid_main, :'s_inactive', 'mailblobs/' || :'s_inactive', 100, 'text/plain', 1440, 0))->>'result',
   'dedup', 'setjoin_app blob_upload_account() succeeds and reactivates reclaim_eligible blob');
 
 SELECT public.blob_promote_recover_enqueue(:'s_promote_intent', 'tmp/blob-upload/aabbccddeeff00112233445566778899', 30.0) AS app_prom_wid \gset
@@ -532,7 +514,7 @@ SELECT is(
   NULL, 'blob_gc_reactivate never sets worm_locked_until');
 
 SELECT is(
-  (SELECT gc_state FROM public.blob_gc_state WHERE blob_sha256 = :'s_rec_qa_rej'),
+  (SELECT gc_state FROM public.blob_gc_state WHERE blob_sha256 = :'s_inactive'),
   'active', 'blob_upload_account transitioned reclaim_eligible row to active');
 
 SELECT * FROM finish();

@@ -15,7 +15,7 @@
     "deviceProof",
     "driveMirror",
     "drive",
-    "recoveryBlob"
+    "attachmentCache"
   ],
   "groups": {
     "SetjoinNativeBridge": {
@@ -34,12 +34,12 @@
         "version"
       ],
       "optional": [
+        "attachmentCache",
         "attachmentTransfer",
         "db",
         "drive",
         "driveMirror",
-        "networkCost",
-        "recoveryBlob"
+        "networkCost"
       ]
     },
     "SecureStore": {
@@ -76,17 +76,11 @@
         "transactionBatch"
       ]
     },
-    "RecoveryBlobBridge": {
+    "AttachmentCacheBridge": {
       "required": [
-        "readChunk",
-        "readClose",
-        "readOpen",
-        "ref",
-        "unref",
-        "writeAbort",
-        "writeBegin",
-        "writeChunk",
-        "writeCommit"
+        "commit",
+        "offset",
+        "stage"
       ],
       "optional": []
     },

@@ -1158,7 +1158,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
                             .map_err(|e| e.0)?
                             .with_audit_keys("22".repeat(32), String::new()),
                         store: std::sync::Arc::new(
-                            setjoin_worker_adapters::recovery_worker::S3Store::new(
+                            setjoin_worker_adapters::blob_store::S3Store::new(
                                 &format!("http://{s3}"),
                                 "mailblobs",
                                 "test-access",

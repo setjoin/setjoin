@@ -1,0 +1,179 @@
+-- V201. Worker fixtures cover both mailbox and user scopes, indirect
+-- policies, and internal delivery records that neither app user may read.
+BEGIN;
+SELECT plan(49);
+SELECT mk_account('work-a') AS a, mk_account('work-b') AS b, gen_random_uuid() AS event_a,
+       gen_random_uuid() AS event_b, gen_random_uuid() AS comment_a, gen_random_uuid() AS comment_b,
+       gen_random_uuid() AS draft_a, gen_random_uuid() AS draft_b \gset
+SELECT user_id AS u FROM mailboxes WHERE id = :a \gset
+SELECT user_id AS v FROM mailboxes WHERE id = :b \gset
+
+SET LOCAL ROLE setjoin_worker;
+-- Each user already has sender_control_state from sender_control_user_seed.
+INSERT INTO sender_control_operations(operation_id, user_id, generation, sender_address,
+  sender_digest, action, request_digest, result)
+SELECT gen_random_uuid(), user_id, 1, 'sender@mk.test', repeat('a',64), 'report_spam', repeat('b',64), '{}'
+FROM mailboxes WHERE id IN (:a, :b);
+INSERT INTO sender_feedback_outbox(operation_id, user_id, mailbox_id, message_id, received_at, feedback_kind)
+SELECT o.operation_id, o.user_id, m.id, 1, now(), 'spam'
+FROM sender_control_operations o JOIN mailboxes m ON m.user_id = o.user_id
+WHERE m.id IN (:a, :b);
+INSERT INTO sender_list_operations(operation_id, user_id, generation, request_digest, result)
+SELECT gen_random_uuid(), user_id, 1, repeat('c',64), '{}' FROM mailboxes WHERE id IN (:a, :b);
+
+INSERT INTO mail_work_changes(mailbox_id, state_seq, object_kind, object_id, op)
+VALUES (:a, 1, 'work', 'thread-a', 'created'), (:b, 1, 'work', 'thread-b', 'created');
+INSERT INTO mail_thread_work(mailbox_id, thread_id) VALUES (:a, 'thread-a'), (:b, 'thread-b');
+INSERT INTO mail_thread_work_events(id, mailbox_id, thread_id, generation, event_type, actor_user_id,
+  actor_display_snapshot, before_state, after_state, reason) VALUES
+  (:'event_a', :a, 'thread-a', 1, 'created', :u, 'A', '{}', '{}', 'new thread'),
+  (:'event_b', :b, 'thread-b', 1, 'created', :v, 'B', '{}', '{}', 'new thread');
+INSERT INTO mail_work_operations(operation_id, mailbox_id, actor_user_id, operation_kind, request_digest, result)
+SELECT gen_random_uuid(), id, user_id, 'comment_set', repeat('e',64), '{}' FROM mailboxes WHERE id IN (:a, :b);
+INSERT INTO mail_thread_comments(id, mailbox_id, thread_id, author_user_id, author_display_snapshot, body, operation_id)
+SELECT CASE mailbox_id WHEN :a THEN :'comment_a'::uuid ELSE :'comment_b'::uuid END, mailbox_id,
+       CASE mailbox_id WHEN :a THEN 'thread-a' ELSE 'thread-b' END, actor_user_id, 'Author', 'Review', operation_id
+FROM mail_work_operations WHERE mailbox_id IN (:a, :b);
+INSERT INTO mail_thread_comment_mentions(comment_id, user_id, capability)
+VALUES (:'comment_a', :u, 'comment'), (:'comment_b', :v, 'comment');
+
+INSERT INTO mail_work_outbox(event_id, consumer_kind, dedupe_key, payload)
+VALUES (:'event_a', 'push', :'event_a', jsonb_build_object('mailboxId', :a)) RETURNING id AS out_a \gset
+INSERT INTO mail_work_outbox(event_id, consumer_kind, dedupe_key, payload)
+VALUES (:'event_b', 'push', :'event_b', jsonb_build_object('mailboxId', :b)) RETURNING id AS out_b \gset
+INSERT INTO mail_work_notification_preferences(mailbox_id, user_id, category)
+VALUES (:a, :u, 'mention'), (:b, :v, 'mention');
+INSERT INTO mail_work_digest_ledger(mailbox_id, user_id, category, window_start, dedupe_key)
+VALUES (:a, :u, 'mention', now(), :'event_a'), (:b, :v, 'mention', now(), :'event_b');
+INSERT INTO mail_work_notification_deliveries(outbox_id, user_id, event_id, category, channel, outcome, why)
+VALUES (:out_a, :u, :'event_a', 'mention', 'realtime', 'delivered', 'requested'),
+       (:out_b, :v, :'event_b', 'mention', 'realtime', 'delivered', 'requested');
+INSERT INTO mail_work_notification_rate_windows(user_id, window_start, delivered_count)
+VALUES (:u, now(), 1), (:v, now(), 1);
+INSERT INTO mail_work_consumer_effects(outbox_id, receipt)
+VALUES (:out_a, '{"accepted":true}'), (:out_b, '{"accepted":true}');
+INSERT INTO mail_work_metric_daily(mailbox_id, metric_day, conversation_count)
+VALUES (:a, current_date, 1), (:b, current_date, 1);
+INSERT INTO mail_work_metric_conversations(mailbox_id, metric_day, thread_id)
+VALUES (:a, current_date, 'thread-a'), (:b, current_date, 'thread-b');
+INSERT INTO mail_work_metric_actors(mailbox_id, metric_day, actor_user_id)
+VALUES (:a, current_date, :u), (:b, current_date, :v);
+INSERT INTO mail_draft_collaboration(draft_session_id, mailbox_id, message_id, received_at, final_sender_address)
+SELECT CASE id WHEN :a THEN :'draft_a'::uuid ELSE :'draft_b'::uuid END, id, 1, now(), email
+FROM mailboxes WHERE id IN (:a, :b);
+INSERT INTO mail_draft_revisions(draft_session_id, revision, message_id, received_at, editor_user_id,
+  content_digest, attachment_digest)
+VALUES (:'draft_a', 1, 1, now(), :u, repeat('1',64), repeat('2',64)),
+       (:'draft_b', 1, 1, now(), :v, repeat('3',64), repeat('4',64));
+
+-- Confirm both tenants have internal rows. Use keys directly in each app
+-- probe so another relation's policy cannot conceal an exposed child row.
+SELECT is(ARRAY(SELECT user_id FROM sender_feedback_outbox WHERE user_id IN (:u, :v) ORDER BY user_id),
+  ARRAY[least(:u, :v), greatest(:u, :v)]::bigint[], 'worker sees both sender_feedback_outbox rows');
+SELECT is(ARRAY(SELECT id FROM mail_work_outbox WHERE id IN (:out_a, :out_b) ORDER BY id),
+  ARRAY[least(:out_a, :out_b), greatest(:out_a, :out_b)]::bigint[], 'worker sees both mail_work_outbox rows');
+SELECT is(ARRAY(SELECT outbox_id FROM mail_work_notification_deliveries WHERE outbox_id IN (:out_a, :out_b) ORDER BY outbox_id),
+  ARRAY[least(:out_a, :out_b), greatest(:out_a, :out_b)]::bigint[], 'worker sees both mail_work_notification_deliveries rows');
+SELECT is(ARRAY(SELECT user_id FROM mail_work_notification_rate_windows WHERE user_id IN (:u, :v) ORDER BY user_id),
+  ARRAY[least(:u, :v), greatest(:u, :v)]::bigint[], 'worker sees both mail_work_notification_rate_windows rows');
+SELECT is(ARRAY(SELECT outbox_id FROM mail_work_consumer_effects WHERE outbox_id IN (:out_a, :out_b) ORDER BY outbox_id),
+  ARRAY[least(:out_a, :out_b), greatest(:out_a, :out_b)]::bigint[], 'worker sees both mail_work_consumer_effects rows');
+SELECT is(ARRAY(SELECT mailbox_id FROM mail_work_metric_conversations WHERE mailbox_id IN (:a, :b) ORDER BY mailbox_id),
+  ARRAY[least(:a, :b), greatest(:a, :b)]::bigint[], 'worker sees both mail_work_metric_conversations rows');
+SELECT is(ARRAY(SELECT mailbox_id FROM mail_work_metric_actors WHERE mailbox_id IN (:a, :b) ORDER BY mailbox_id),
+  ARRAY[least(:a, :b), greatest(:a, :b)]::bigint[], 'worker sees both mail_work_metric_actors rows');
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :u::text, true);
+SELECT set_config('app.current_mailbox_id', :a::text, true);
+SELECT is(ARRAY(SELECT user_id FROM sender_control_state WHERE user_id IN (:u, :v)),
+  ARRAY[:u::bigint], 'A sees only its own sender_control_state row');
+SELECT is(ARRAY(SELECT user_id FROM sender_control_operations WHERE user_id IN (:u, :v)),
+  ARRAY[:u::bigint], 'A sees only its own sender_control_operations row');
+SELECT is(ARRAY(SELECT user_id FROM sender_list_operations WHERE user_id IN (:u, :v)),
+  ARRAY[:u::bigint], 'A sees only its own sender_list_operations row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mail_work_changes WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:a::bigint], 'A sees only its own mail_work_changes row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mail_thread_work WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:a::bigint], 'A sees only its own mail_thread_work row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mail_thread_work_events WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:a::bigint], 'A sees only its own mail_thread_work_events row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mail_work_operations WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:a::bigint], 'A sees only its own mail_work_operations row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mail_thread_comments WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:a::bigint], 'A sees only its own mail_thread_comments row');
+SELECT is(ARRAY(SELECT comment_id FROM mail_thread_comment_mentions WHERE comment_id IN (:'comment_a', :'comment_b')),
+  ARRAY[:'comment_a'::uuid], 'A sees only its own mail_thread_comment_mentions row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mail_work_notification_preferences WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:a::bigint], 'A sees only its own mail_work_notification_preferences row');
+SELECT is(ARRAY(SELECT user_id FROM mail_work_digest_ledger WHERE user_id IN (:u, :v)),
+  ARRAY[:u::bigint], 'A sees only its own mail_work_digest_ledger row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mail_work_metric_daily WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:a::bigint], 'A sees only its own mail_work_metric_daily row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mail_draft_collaboration WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:a::bigint], 'A sees only its own mail_draft_collaboration row');
+SELECT is(ARRAY(SELECT draft_session_id FROM mail_draft_revisions WHERE draft_session_id IN (:'draft_a', :'draft_b')),
+  ARRAY[:'draft_a'::uuid], 'A sees only its own mail_draft_revisions row');
+SELECT is((SELECT count(*) FROM sender_feedback_outbox WHERE user_id IN (:u, :v)),
+  0::bigint, 'A cannot read either sender_feedback_outbox row');
+SELECT is((SELECT count(*) FROM mail_work_outbox WHERE id IN (:out_a, :out_b)),
+  0::bigint, 'A cannot read either mail_work_outbox row');
+SELECT is((SELECT count(*) FROM mail_work_notification_deliveries WHERE outbox_id IN (:out_a, :out_b)),
+  0::bigint, 'A cannot read either mail_work_notification_deliveries row');
+SELECT is((SELECT count(*) FROM mail_work_notification_rate_windows WHERE user_id IN (:u, :v)),
+  0::bigint, 'A cannot read either mail_work_notification_rate_windows row');
+SELECT is((SELECT count(*) FROM mail_work_consumer_effects WHERE outbox_id IN (:out_a, :out_b)),
+  0::bigint, 'A cannot read either mail_work_consumer_effects row');
+SELECT is((SELECT count(*) FROM mail_work_metric_conversations WHERE mailbox_id IN (:a, :b)),
+  0::bigint, 'A cannot read either mail_work_metric_conversations row');
+SELECT is((SELECT count(*) FROM mail_work_metric_actors WHERE mailbox_id IN (:a, :b)),
+  0::bigint, 'A cannot read either mail_work_metric_actors row');
+
+SELECT set_config('app.current_user_id', :v::text, true);
+SELECT set_config('app.current_mailbox_id', :b::text, true);
+SELECT is(ARRAY(SELECT user_id FROM sender_control_state WHERE user_id IN (:u, :v)),
+  ARRAY[:v::bigint], 'B sees only its own sender_control_state row');
+SELECT is(ARRAY(SELECT user_id FROM sender_control_operations WHERE user_id IN (:u, :v)),
+  ARRAY[:v::bigint], 'B sees only its own sender_control_operations row');
+SELECT is(ARRAY(SELECT user_id FROM sender_list_operations WHERE user_id IN (:u, :v)),
+  ARRAY[:v::bigint], 'B sees only its own sender_list_operations row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mail_work_changes WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:b::bigint], 'B sees only its own mail_work_changes row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mail_thread_work WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:b::bigint], 'B sees only its own mail_thread_work row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mail_thread_work_events WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:b::bigint], 'B sees only its own mail_thread_work_events row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mail_work_operations WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:b::bigint], 'B sees only its own mail_work_operations row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mail_thread_comments WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:b::bigint], 'B sees only its own mail_thread_comments row');
+SELECT is(ARRAY(SELECT comment_id FROM mail_thread_comment_mentions WHERE comment_id IN (:'comment_a', :'comment_b')),
+  ARRAY[:'comment_b'::uuid], 'B sees only its own mail_thread_comment_mentions row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mail_work_notification_preferences WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:b::bigint], 'B sees only its own mail_work_notification_preferences row');
+SELECT is(ARRAY(SELECT user_id FROM mail_work_digest_ledger WHERE user_id IN (:u, :v)),
+  ARRAY[:v::bigint], 'B sees only its own mail_work_digest_ledger row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mail_work_metric_daily WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:b::bigint], 'B sees only its own mail_work_metric_daily row');
+SELECT is(ARRAY(SELECT mailbox_id FROM mail_draft_collaboration WHERE mailbox_id IN (:a, :b)),
+  ARRAY[:b::bigint], 'B sees only its own mail_draft_collaboration row');
+SELECT is(ARRAY(SELECT draft_session_id FROM mail_draft_revisions WHERE draft_session_id IN (:'draft_a', :'draft_b')),
+  ARRAY[:'draft_b'::uuid], 'B sees only its own mail_draft_revisions row');
+SELECT is((SELECT count(*) FROM sender_feedback_outbox WHERE user_id IN (:u, :v)),
+  0::bigint, 'B cannot read either sender_feedback_outbox row');
+SELECT is((SELECT count(*) FROM mail_work_outbox WHERE id IN (:out_a, :out_b)),
+  0::bigint, 'B cannot read either mail_work_outbox row');
+SELECT is((SELECT count(*) FROM mail_work_notification_deliveries WHERE outbox_id IN (:out_a, :out_b)),
+  0::bigint, 'B cannot read either mail_work_notification_deliveries row');
+SELECT is((SELECT count(*) FROM mail_work_notification_rate_windows WHERE user_id IN (:u, :v)),
+  0::bigint, 'B cannot read either mail_work_notification_rate_windows row');
+SELECT is((SELECT count(*) FROM mail_work_consumer_effects WHERE outbox_id IN (:out_a, :out_b)),
+  0::bigint, 'B cannot read either mail_work_consumer_effects row');
+SELECT is((SELECT count(*) FROM mail_work_metric_conversations WHERE mailbox_id IN (:a, :b)),
+  0::bigint, 'B cannot read either mail_work_metric_conversations row');
+SELECT is((SELECT count(*) FROM mail_work_metric_actors WHERE mailbox_id IN (:a, :b)),
+  0::bigint, 'B cannot read either mail_work_metric_actors row');
+
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

@@ -349,9 +349,9 @@ recovery set before handling customer data as a separate, explicit operation.
 
 This controller and the disposable exact-prefix rehearsal share the same
 operational rule: preserve failed-upgrade evidence and customer data by
-default, and delete only a compiled allowlist. Client-assisted recovery intake
-is a separate OFF-gated workflow; see
-[Client-assisted mail recovery](CLIENT_ASSISTED_MAIL_RECOVERY.md).
+default, and delete only a compiled allowlist. Unsynchronized hypervisor DB VM snapshot rollback is unsupported.
+Use [application recovery](UPGRADE_RECOVERY.md), `mailctl backup` and a
+tested restore with coordinated PostgreSQL WAL/PITR.
 
 - **Config + secrets** live in `/etc/setjoin/config.env` (mode `0600`). **Back
   this up** — it holds `DB_ENCRYPTION_KEY`, the JWT/S3 secrets,

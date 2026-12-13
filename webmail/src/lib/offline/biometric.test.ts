@@ -15,7 +15,8 @@ describe('biometric bridge wrapper', () => {
 		const unlockBiometric = vi.fn(async () => true);
 		const open = vi.fn(async () => true);
 		(window as never as { setjoinNative: unknown }).setjoinNative = {
-			db: { open: vi.fn(async (_appKey: string) => {}), isOpen: vi.fn(async (_appKey: string) => false), execSchemaInit: vi.fn(async (_appKey: string, _schema: string) => 0), exec: vi.fn(async () => 0), query: vi.fn(async () => [{ name: 'eligibility' }]) },
+			version: 2, capabilities: ['mailDb'],
+			db: { open: vi.fn(async (_appKey: string) => {}), isOpen: vi.fn(async (_appKey: string) => false), migrateStore: vi.fn(async () => ({ version: 3 })), exec: vi.fn(async () => 0), query: vi.fn(async () => [{ name: 'eligibility' }]) },
 			vault: { version: 2, open, unlockBiometric, isEnrolled: vi.fn(async () => true) }
 		};
 		bio = await import('./biometric');
@@ -28,7 +29,8 @@ describe('biometric bridge wrapper', () => {
 		const unlockBiometric = vi.fn(async () => false);
 		const open = vi.fn(async () => true);
 		(window as never as { setjoinNative: unknown }).setjoinNative = {
-			db: { open: vi.fn(async () => {}), isOpen: vi.fn(async () => false), execSchemaInit: vi.fn(async (_appKey: string, _schema: string) => 0), exec: vi.fn(async () => 0), query: vi.fn(async () => [{ name: 'eligibility' }]) },
+			version: 2, capabilities: ['mailDb'],
+			db: { open: vi.fn(async () => {}), isOpen: vi.fn(async () => false), migrateStore: vi.fn(async () => ({ version: 3 })), exec: vi.fn(async () => 0), query: vi.fn(async () => [{ name: 'eligibility' }]) },
 			vault: { version: 2, open, unlockBiometric, isEnrolled: vi.fn(async () => false) }
 		};
 		bio = await import('./biometric');
@@ -39,6 +41,7 @@ describe('biometric bridge wrapper', () => {
 
 	it('returns failed when vault.open() returns false or rejects', async () => {
 		(window as never as { setjoinNative: unknown }).setjoinNative = {
+			version: 2, capabilities: ['mailDb'],
 			db: { open: vi.fn(), exec: vi.fn() },
 			vault: { version: 2, open: vi.fn(async () => false), isEnrolled: vi.fn(async () => false) }
 		};
@@ -48,6 +51,7 @@ describe('biometric bridge wrapper', () => {
 
 	it('maps a native unlock failure to "failed" (never throws raw)', async () => {
 		(window as never as { setjoinNative: unknown }).setjoinNative = {
+			version: 2, capabilities: ['mailDb'],
 			db: { open: vi.fn(), exec: vi.fn() },
 			vault: { version: 2, unlockBiometric: vi.fn(async () => { throw new Error('LAError -2'); }), isEnrolled: vi.fn(async () => true) }
 		};
@@ -57,6 +61,7 @@ describe('biometric bridge wrapper', () => {
 
 	it('returns false from isBiometricEnrolled when vault throws', async () => {
 		(window as never as { setjoinNative: unknown }).setjoinNative = {
+			version: 2, capabilities: ['mailDb'],
 			db: { open: vi.fn(), exec: vi.fn() },
 			vault: { version: 2, isEnrolled: vi.fn(async () => { throw new Error('bridge error'); }) }
 		};
@@ -66,6 +71,7 @@ describe('biometric bridge wrapper', () => {
 
 	it('degrades gracefully (never throws raw) on a vault sub-shape version mismatch', async () => {
 		(window as never as { setjoinNative: unknown }).setjoinNative = {
+			version: 2, capabilities: ['mailDb'],
 			db: { open: vi.fn(), exec: vi.fn() },
 			// version 99 doesn't match VAULT_VERSION (2) — treated as unavailable, not mis-called.
 			vault: { version: 99, open: vi.fn(async () => true), unlockBiometric: vi.fn(async () => true), isEnrolled: vi.fn(async () => true) }

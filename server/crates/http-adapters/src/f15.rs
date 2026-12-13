@@ -1,7 +1,7 @@
 //! One Office family registration shared by the executable and HTTP oracle.
 use crate::{
+    blob_store::S3Store,
     office::{OfficeAdminRoute, OfficeRoute},
-    recovery_worker::S3Store,
     Body, BoxFuture, Intercept, RequestContext,
 };
 use hyper::{Request, Response};

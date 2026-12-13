@@ -120,7 +120,7 @@ async fn bare_name_and_logo_persist_and_errors_propagate() -> Result<(), common:
         let route =
             PlatformTermsRoute::new(exec, Arc::new(common::recovery_keys()), "mailserver".into())
                 .with_worker(worker)
-                .with_store(Arc::new(setjoin_worker_adapters::recovery_worker::S3Store::new(
+                .with_store(Arc::new(setjoin_worker_adapters::blob_store::S3Store::new(
                     &format!("http://{s3}"),
                     "mailblobs",
                     "test-access",

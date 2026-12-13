@@ -432,21 +432,9 @@ struct RlsFixture {
     victim_user_id: i64,
     victim_mailbox_id: i64,
     victim_calendar_id: i64,
-    victim_session_uuid: String,
     victim_request_id: i64,
     foreign_user_id: i64,
     foreign_mailbox_id: i64,
-}
-
-fn fixture_uuid(salt: u8, pid: u32, nanos: u128) -> String {
-    let hi = (u64::from(salt) << 56) ^ (u64::from(pid) << 24) ^ ((nanos >> 64) as u64);
-    let lo = (nanos as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(salt);
-    let p1 = (hi >> 32) as u32;
-    let p2 = ((hi >> 16) & 0xffff) as u16;
-    let p3 = (0x4000 | (hi & 0x0fff)) as u16;
-    let p4 = (0x8000 | ((lo >> 48) & 0x3fff)) as u16;
-    let p5 = lo & 0xffff_ffff_ffff;
-    format!("{p1:08x}-{p2:04x}-{p3:04x}-{p4:04x}-{p5:012x}")
 }
 
 impl RlsFixture {
@@ -463,7 +451,7 @@ impl RlsFixture {
             .batch_execute("BEGIN")
             .await
             .map_err(|e| format!("fixture BEGIN failed: {e}"))?;
-        let seeded = Self::seed_inner(worker, tag, domain_name, pid, nanos).await;
+        let seeded = Self::seed_inner(worker, tag, domain_name).await;
         match seeded {
             Ok(fixture) => {
                 worker
@@ -479,13 +467,7 @@ impl RlsFixture {
         }
     }
 
-    async fn seed_inner(
-        worker: &Client,
-        tag: String,
-        domain_name: String,
-        pid: u32,
-        nanos: u128,
-    ) -> Result<Self, String> {
+    async fn seed_inner(worker: &Client, tag: String, domain_name: String) -> Result<Self, String> {
         let domain_id: i64 = worker
             .query_one(
                 "INSERT INTO domains (name, is_primary) VALUES ($1, FALSE) RETURNING id",
@@ -631,48 +613,11 @@ impl RlsFixture {
             .await
             .map_err(|e| format!("seed user_devices failed: {:?}", e.as_db_error()))?;
 
-        let victim_session_uuid = fixture_uuid(1, pid, nanos);
-        let incident_uuid = fixture_uuid(2, pid, nanos);
-        let device_uuid = fixture_uuid(3, pid, nanos);
-        let artifact_id = format!("art-{tag}");
-        // Best-effort seed of recovery upload session isolated in a SAVEPOINT so
-        // a schema/constraint mismatch never aborts the outer seed transaction (25P02).
-        worker
-            .batch_execute("SAVEPOINT sp_upload_session")
-            .await
-            .map_err(|e| format!("savepoint sp_upload_session failed: {e}"))?;
-        let upload_res = worker
-            .execute(
-                "INSERT INTO mail_recovery_upload_sessions \
-                 (id, incident_id, mailbox_id, uploading_user_id, device_id, artifact_identity, eligibility, status, expires_at) \
-                 VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5::text::uuid, $6, 'full', 'uploading', now() + interval '1 hour') \
-                 ON CONFLICT DO NOTHING",
-                &[
-                    &victim_session_uuid,
-                    &incident_uuid,
-                    &victim_mailbox_id,
-                    &victim_user_id,
-                    &device_uuid,
-                    &artifact_id,
-                ],
-            )
-            .await;
-        if upload_res.is_err() {
-            let _ = worker
-                .batch_execute("ROLLBACK TO SAVEPOINT sp_upload_session")
-                .await;
-        }
-        worker
-            .batch_execute("RELEASE SAVEPOINT sp_upload_session")
-            .await
-            .map_err(|e| format!("release sp_upload_session failed: {e}"))?;
-
         Ok(Self {
             tag,
             victim_user_id,
             victim_mailbox_id,
             victim_calendar_id,
-            victim_session_uuid,
             victim_request_id,
             foreign_user_id,
             foreign_mailbox_id,
@@ -685,12 +630,7 @@ impl RlsFixture {
             eprintln!("WARN: fixture cleanup BEGIN failed: {e}");
             return;
         }
-        let steps: [(&str, &str, &[&(dyn ToSql + Sync)]); 11] = [
-            (
-                "mail_recovery_upload_sessions",
-                "DELETE FROM mail_recovery_upload_sessions WHERE id = $1::text::uuid",
-                &[&self.victim_session_uuid],
-            ),
+        let steps: [(&str, &str, &[&(dyn ToSql + Sync)]); 10] = [
             (
                 "approval_requests",
                 "DELETE FROM approval_requests WHERE id = $1",
@@ -871,9 +811,7 @@ fn build_rls_probe_values(contract: &OwnedContract, fixture: &RlsFixture) -> Vec
             Type::INT4 => ProbeVal::Int4(10),
             Type::BOOL => ProbeVal::Bool(false),
             Type::TEXT => {
-                if sql_lower.contains("::uuid") && idx == 0 {
-                    ProbeVal::Text(fixture.victim_session_uuid.clone())
-                } else if is_insert_cal_sub {
+                if is_insert_cal_sub {
                     ProbeVal::Text("https://mutant.invalid/feed.ics".to_owned())
                 } else {
                     ProbeVal::Text(String::new())

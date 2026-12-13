@@ -120,7 +120,7 @@ receipts in batches of 5,000 when cron entries are configured. Each batch acquir
 the per-task advisory lock in a READ COMMITTED transaction, then checks the current
 lease owner, fencing token and expiry before deleting. A busy lock leaves the task
 due for retry. A stale callback leaves its successor’s lease and receipts intact.
-Explicit `chat-unfurl-reap` and `mail-recovery-cleanup` entries run hourly on the
+An explicit `chat-unfurl-reap` entry runs hourly on the
 supervisor's worker pool. Task failures during shutdown grace and a deadline that interrupts supervisor settlement propagate to the process exit status. The work-queue promoter takes precedence for
 `dispatch-scheduled-actions` when active.
 
@@ -360,10 +360,13 @@ and requires the object store (`S3_*`).
 ## Blob cleanup worker (#411, Wave 2.4 #551)
 
 The [Blobs crate](../../crates/domains/blobs/DOX.md) owns F16 HTTP, S3,
-retention, recovery and GC orchestration. The host binds authenticated
+retention and GC orchestration. The host binds authenticated
 principals to request adapters and the dedicated worker credential to
 maintenance adapters. The supervisor holds a current schedule lease through
-each bounded object deletion, including terminal recovery chunks.
+each bounded object deletion. The retired client ingest worker is absent from
+the schedule. Remove its selector from `RUST_WORKERS_ON` before starting.
+The [worker startup checks](tests/workers_standalone.rs) require the host to
+reject the obsolete selector on every start.
 
 `RUST_WORKERS_ON=blob-cleanup` (alias `blob-gc`, `../../crates/worker-adapters/src/blob_cleanup.rs` + `../../crates/worker-adapters/src/blob_gc.rs`)
 runs as a distributed `WorkerSupervisor` periodic schedule (`@every 300s`,
@@ -382,7 +385,7 @@ items, never aborting mid-Tx 2B):
 - **orphaned_message_blobs:** inline text is dequeued; legacy bare 64-hex rows
   present in `public.blobs` are dequeued for Mark-and-Sweep ownership; prefixed
   keys (`inbound/*`, `blobs/*`, `dmarc/*`) acquire `pg_advisory_xact_lock`,
-  re-check all raw references including active recovery quarantine, delete via
+  re-check all live raw references, delete via
   `delete_blob_checked`, and dequeue.
 - **abandoned `tmp/blob-upload/*` sweep:** removes staging objects older than 24h
   not referenced by any pending/leased `blob.promote_recover` or `blob.promote_verify`
@@ -421,7 +424,9 @@ to verify the archive independently.
 [Exchange HTTP and worker cases](../../crates/domains/mailboxes/RUNNER_EXCHANGE.md#exchange-replacement-294)
 use `suite_serial_mailsec_jmap` and the startup cases in `suite_misc`.
 `exchange-assessment-deletion` requires explicit selection in `RUST_WORKERS_ON`,
-the worker credential, S3 and the continuity signing key.
+the worker credential, S3 and the Exchange evidence signing key configured by
+`CONTINUITY_SIGNING_KEY_FILE` and `CONTINUITY_SIGNING_KEY_ID`. Keep these
+settings for Exchange even after retiring client-assisted mail ingestion.
 
 ## Catch-all mux and SPA (#416)
 
@@ -471,13 +476,6 @@ foreign messages, repeated writes and real commit interruptions.
 - `Email/recover` and `Email/purge` record the operation ID in their
   mailbox audits. `Email/deletedQuery`, `Email/bundles` and `Email/nudges`
   use scoped paged reads. Dismissing a nudge preserves unrelated preferences.
-
-`Email/recoveryReceipt` (#315, #356 Wave 2a, `../../crates/domains/jmap/src/http/recovery.rs`): checks `feature.client_recovery_receipts == true`,
-`services.continuity_signer.is_some()` and `services.continuity_boot.is_some()` before arg decode
-(else `forbidden`; unreadable toggle -> `serverFail`), strictly decodes `1..=64` IDs, runs
-`continuity_recovery_receipt_context` via `run_receipted_command` and releases the tx before streaming
-S3 verification (`S3Store::digest_object`, `50 MiB` abort limit), then signs `ReceiptClaims` (`v: 1`)
-with `ContinuitySigner` and returns order-preserving `notFound`.
 
 ## JMAP WebSocket and Chat presence (#318/#418)
 
@@ -892,7 +890,6 @@ addresses only, no redirects, no proxy, 15 s); a failed POST still records the a
 Check [message routes](tests/jmap_messages.rs) in `suite_serial_mailsec_jmap`
 and verify ZIP contents with the [independent reader](../../tests/conformance/jmap/zip_listing.py).
 
-F08 updates-deploy recovery administration (#455): [Platform contract](../../crates/domains/platform/DOX.md#recovery-administration-455).
 F08 signed offline update appcast/files (#455): [Platform airgap contract](../../crates/domains/platform/DOX.md#airgap-updates-455).
 
 F08 deployment wizard lifecycle (#455): [Platform deploy contract](../../crates/domains/platform/DOX.md#deploy-wizard-455).
@@ -1007,8 +1004,6 @@ free/busy & slot queries, recurrence occurrence edits, resource booking finaliza
 via `seam::send_imip` (`set`, `counter`, `setOccurrence`, `sendUpdate`), and self/delegate RSVP
 (self omits `p_on_behalf_of` and delegates use `rsvp_on_behalf`).
 See [Calendar event cases](tests/jmap_family_369.rs).
-`Continuity/*` is always claimed natively and returns `forbidden` when the continuity signing key is not loaded
-(`setjoin_gateway_jmap_continuity_signer_missing 1`).
 - `#371` (`calendar.rs`, `calendar_delegate.rs`, `tests/jmap_family_371.rs`): `Calendar/*` (7 methods: `Calendar/get`, `Calendar/changes`, `Calendar/set`, `Calendar/getShared`, `Calendar/shareGet`, `Calendar/shareSet`, `Calendar/delegateList`) run natively with `Gate::Personal`, app `"calendar"`, `WorkerRead::CalendarDelegates`, and `CALENDAR_A3_METHODS` (`project_calendar`).
 - `#370` (`contact_card.rs`, `tests/jmap_family_370.rs`): `ContactCard/*` (10 methods, `personal` gate, `contacts` app, `accountId`). `ContactCard/set` calls `jmap_contact_set_{create,update,destroy}`. New photo hashes require an available upload by the owner. Missing address books return a per-item `notCreated`. The repeat case checks two committed batches and unchanged contact state.
 - `#375` (`address_book.rs`, `tests/jmap_family_375.rs`): `AddressBook/*` and `ContactGroup/*` (7 methods, `personal` gate, `contacts` app, `accountId`). Runtime HTTP (`reply::collect_created_ids`) and WebSocket (`ws_request.rs`) paths dispatch via `family::{classify_call,serve_call}` and aggregate `/set` `created` maps into top-level `createdIds`.
@@ -1025,16 +1020,13 @@ Only an owner macro that starts outside Inbox and finishes inside it records
 a [rule rescue](../../../sql/DOX.md#rule-attribution-and-rescue).
 Check [vendor mail cases](tests/jmap_family_376.rs).
 
-Reminder and Continuity (#377): `../../crates/domains/jmap/src/http/family/reminder.rs` serves
+For reminders (#377), `../../crates/domains/jmap/src/http/family/reminder.rs` serves
 `Reminder/{get,dismiss,snooze}` (`urn:setjoin:params:jmap:reminders`, personal
 gate) via `reminders_get`, `reminder_dismiss`, `reminder_dismiss_all` and
-`reminder_snooze`. `../../crates/domains/jmap/src/http/family/continuity.rs` serves
-`Continuity/{get,present}` (`urn:ietf:params:jmap:mail`, read delegate gate)
-when `ContinuitySigner` and `continuity_boot` are loaded and
-`feature.client_recovery_receipts` is enabled, calling `continuity_context_issue`
-(and `continuity_client_witness_record` after Ed25519/freshness/scope
-verification). `recoveryIntakeAllowed` stays `false`. Verify the
-[Reminder and Continuity methods](tests/jmap_family_377.rs).
+`reminder_snooze`. Verify [reminders](tests/jmap_family_377.rs).
+The [batch tests](tests/jmap_batch_delegate.rs) require `unknownMethod` for
+retired client ingestion methods on HTTP and WebSocket. [Dispatch tests](tests/f16_dispatch.rs)
+exercise the retired URLs, active blob routes and member admission on the listener.
 
 `MailDraft/{get,open,lease,save,replace}` and `MailComment/{get,set}` (#372,
 `../../crates/domains/jmap/src/http/family/mail_draft.rs`): gate `feature.shared_mail_drafts` /

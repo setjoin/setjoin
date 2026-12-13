@@ -198,7 +198,6 @@ pub(super) fn session_worker(auth: bool) -> Result<Option<(Arc<SessionDenylist>,
                 *name,
                 "session-denylist-refresh"
                     | "backup-engine"
-                    | "mail-recovery-cleanup"
                     | "approval-notify"
                     | "guest-lifecycle"
                     | "chat-unfurl-reap"
@@ -533,9 +532,9 @@ pub(super) fn smime_trust_listener(
 
 /// Resolve storage before starting supervised recording and room reconciliation.
 /// The supervisor supplies the preflighted worker credential and audit keys.
-pub(super) fn meet_reconcile_store() -> Result<Option<crate::recovery_worker::S3Store>, String> {
+pub(super) fn meet_reconcile_store() -> Result<Option<crate::blob_store::S3Store>, String> {
     listed("RUST_WORKERS_ON", crate::meet_worker::NAME)
-        .then(crate::recovery_worker::S3Store::from_env)
+        .then(crate::blob_store::S3Store::from_env)
         .transpose()
 }
 
@@ -615,7 +614,7 @@ pub(super) fn push_drain_worker() -> Result<Option<crate::push_drain::PushIntent
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "localhost".into());
-    let store = crate::recovery_worker::S3Store::from_env()
+    let store = crate::blob_store::S3Store::from_env()
         .map_err(|e| format!("push-intent-drain needs the object store: {e}"))?;
     Ok(Some(PushIntentDrain::new(
         pool,
@@ -639,7 +638,7 @@ pub(super) fn drive_maintenance_worker(
         return Ok(None);
     }
     let pool = worker_pool(2)?;
-    let store = crate::recovery_worker::S3Store::from_env()
+    let store = crate::blob_store::S3Store::from_env()
         .map_err(|e| format!("drive-maintenance needs the object store: {e}"))?;
     Ok(Some(DriveMaintenance::new(pool, Arc::new(store), true)))
 }
@@ -651,7 +650,7 @@ pub(super) fn drive_preview_worker() -> Result<Option<crate::drive_workers::Driv
         return Ok(None);
     }
     let pool = worker_pool(2)?;
-    let store = crate::recovery_worker::S3Store::from_env()
+    let store = crate::blob_store::S3Store::from_env()
         .map_err(|e| format!("drive-preview needs the object store: {e}"))?;
     Ok(Some(DrivePreview::new(
         pool,
@@ -669,11 +668,11 @@ pub(super) fn blob_cleanup_enabled() -> bool {
 
 /// Resolves the shared S3 store for supervised `blob-cleanup` (Mark-and-Sweep GC)
 /// when `blob-cleanup` or `blob-gc` is listed in `RUST_WORKERS_ON` (#551).
-pub(super) fn blob_cleanup_store() -> Result<Option<Arc<crate::recovery_worker::S3Store>>, String> {
+pub(super) fn blob_cleanup_store() -> Result<Option<Arc<crate::blob_store::S3Store>>, String> {
     if !blob_cleanup_enabled() {
         return Ok(None);
     }
-    let store = crate::recovery_worker::S3Store::from_env()
+    let store = crate::blob_store::S3Store::from_env()
         .map_err(|e| format!("blob-cleanup needs the object store: {e}"))?;
     Ok(Some(Arc::new(store)))
 }
@@ -773,7 +772,7 @@ pub(super) async fn migration_runner(
     let db = setjoin_pg::WorkerPool::from_dsn(worker_dsn.as_deref().unwrap_or_default(), 4)
         .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
         .with_audit_keys(keys.0.clone(), keys.1.clone());
-    let store = crate::recovery_worker::S3Store::from_env()
+    let store = crate::blob_store::S3Store::from_env()
         .map_err(|e| format!("migration-runner needs the object store: {e}"))?;
     let orchestrator =
         crate::migration_runner::Orchestrator::new(crate::migration_runner::Config {
@@ -812,7 +811,7 @@ pub(super) fn exchange_deletion_worker(
         std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
         std::env::var("AUDIT_HMAC_KEY").unwrap_or_default(),
     );
-    let store = crate::recovery_worker::S3Store::from_env()
+    let store = crate::blob_store::S3Store::from_env()
         .map_err(|e| format!("exchange-assessment-deletion needs the object store: {e}"))?;
     let signer = crate::exchange::signer_from_env()?
         .ok_or("exchange-assessment-deletion needs the continuity signing key")?;
@@ -833,7 +832,7 @@ pub(super) fn spam_trainer_worker(
         std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
         std::env::var("AUDIT_HMAC_KEY").unwrap_or_default(),
     );
-    let store = crate::recovery_worker::S3Store::from_env()?;
+    let store = crate::blob_store::S3Store::from_env()?;
     Ok(Some((SpamTrainer::new(pool, Some(store)), direct)))
 }
 

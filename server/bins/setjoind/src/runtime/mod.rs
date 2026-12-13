@@ -217,12 +217,6 @@ pub async fn run_with_options(
     } else {
         None
     };
-    let recovery_cleanup_store =
-        if subsystems.workers && workers::listed("RUST_WORKERS_ON", crate::recovery_worker::NAME) {
-            Some(Arc::new(crate::recovery_worker::S3Store::from_env()?))
-        } else {
-            None
-        };
     let chat_unfurl_reap_supervised =
         subsystems.workers && workers::listed("RUST_WORKERS_ON", "chat-unfurl-reap");
     let booking_expiry = if subsystems.workers {
@@ -344,11 +338,9 @@ pub async fn run_with_options(
     } else {
         Duration::ZERO
     };
-    let promote_store = blob_cleanup_store.clone().or_else(|| {
-        crate::recovery_worker::S3Store::from_env()
-            .ok()
-            .map(Arc::new)
-    });
+    let promote_store = blob_cleanup_store
+        .clone()
+        .or_else(|| crate::blob_store::S3Store::from_env().ok().map(Arc::new));
     let worm_enabled = matches!(
         crate::blob_retention::config(),
         crate::blob_retention::Config::On(_)
@@ -402,7 +394,6 @@ pub async fn run_with_options(
             .next()
             .is_some()
             || meet_reconcile.is_some()
-            || recovery_cleanup_store.is_some()
             || chat_unfurl_reap_supervised
             || !settings.string("db.dsn").is_empty()
         {
@@ -549,7 +540,6 @@ pub async fn run_with_options(
             &configured_workers,
             work_queue.is_some(),
             blob_cleanup_store.clone(),
-            recovery_cleanup_store,
             chat_unfurl_reap_supervised,
         )?;
         scheduled_tasks.extend(crate::supervisor::schedule::agent_maintenance_tasks("UTC"));
@@ -736,7 +726,6 @@ pub async fn run_with_options(
             routes::RouteDeps {
                 approval_key,
                 configuration: configuration.clone(),
-                denylist: session_worker.as_ref().map(|(d, _)| d.clone()),
                 chain: chain_config.as_ref().map(|_| chain.clone()),
                 threat: threat_gate.clone(),
                 lifecycle: guests.clone(),
@@ -1657,35 +1646,30 @@ fn requested_cron_tasks(
 /// Builds the distributed `worker_schedules` task list for `WorkerSupervisor`
 /// (#549/#551). Decoupled from `!cron_specs.is_empty()` so supervised
 /// `blob-cleanup` (Mark-and-Sweep GC) is registered even when `cron:*` is empty.
-pub fn build_supervised_schedule_tasks<S: crate::recovery_worker::ObjectStore + 'static>(
+pub fn build_supervised_schedule_tasks<S: crate::blob_store::ObjectStore + 'static>(
     use_schedule_leases: bool,
     configured_workers: &str,
     work_queue_active: bool,
     blob_cleanup_store: Option<Arc<S>>,
 ) -> Result<Vec<crate::supervisor::schedule::ScheduledTask>, String> {
-    build_supervised_schedule_tasks_with_extras::<S, S>(
+    build_supervised_schedule_tasks_with_extras(
         use_schedule_leases,
         configured_workers,
         work_queue_active,
         blob_cleanup_store,
-        None,
         false,
     )
 }
 
 /// Extended [`build_supervised_schedule_tasks`] registering all remaining
 /// `CronScheduler` tasks (`prune-rust-operation-receipts` auto-registration &
-/// batched drain, `chat-unfurl-reap`, and `mail-recovery-cleanup`) under
+/// batched drain, and `chat-unfurl-reap`) under
 /// `WorkerPool` and `SKIP LOCKED` schedule leases.
-pub fn build_supervised_schedule_tasks_with_extras<
-    S: crate::recovery_worker::ObjectStore + 'static,
-    R: crate::recovery_worker::ObjectStore + 'static,
->(
+pub fn build_supervised_schedule_tasks_with_extras<S: crate::blob_store::ObjectStore + 'static>(
     use_schedule_leases: bool,
     configured_workers: &str,
     work_queue_active: bool,
     blob_cleanup_store: Option<Arc<S>>,
-    recovery_cleanup_store: Option<Arc<R>>,
     chat_unfurl_reap: bool,
 ) -> Result<Vec<crate::supervisor::schedule::ScheduledTask>, String> {
     let mut scheduled_tasks = Vec::new();
@@ -1704,11 +1688,6 @@ pub fn build_supervised_schedule_tasks_with_extras<
             )?);
         }
         scheduled_tasks.extend(crate::supervisor::schedule::wave2_maintenance_tasks("UTC"));
-        if let Some(rec_store) = recovery_cleanup_store {
-            scheduled_tasks.push(
-                crate::supervisor::schedule::recovery_cleanup_scheduled_task(rec_store, "UTC"),
-            );
-        }
         if chat_unfurl_reap {
             scheduled_tasks
                 .push(crate::supervisor::schedule::chat_unfurl_reap_scheduled_task("UTC"));

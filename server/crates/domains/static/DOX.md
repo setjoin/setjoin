@@ -13,6 +13,9 @@ and HTTP headers through [surface](../../http-adapters/src/surface.rs),
   `/api/redoc.standalone.js`, `/api/logo.svg`, two `/api/fonts/` files,
   `/favicon.ico` and `/downloads/asset/{asset}`. `/downloads` and
   `/downloads/{platform}` accept GET and return 405 for HEAD.
+- Update both formats and both audiences when retiring paths and schemas.
+  [Asset tests](tests/units.rs) check the embedded documents. Run the
+  `suite_static_misc` OpenAPI cases against the mounted listener as well.
 - The listener serves `/health`, `/ready`, `/metrics`, `/api/cert-hint`,
   `/api/discover` and `/.well-known/` entries for Setjoin, autoconfig,
   CalDAV and CardDAV.

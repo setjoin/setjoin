@@ -61,10 +61,6 @@ scripts/guards/check-no-duplicate-version.sh
 scripts/guards/check-queue-contract-selftest.sh
 scripts/guards/check-queue-contract.sh
 scripts/guards/check-reducer-error-codes.sh
-scripts/guards/check-rls-allow-selftest.sh
-scripts/guards/check-rls-allow.sh
-scripts/guards/check-rls-denial-selftest.sh
-scripts/guards/check-rls-denial.sh
 scripts/guards/check-schema-determinism.sh
 scripts/guards/check-server-release-build.sh
 scripts/guards/check-server-rust.sh
@@ -108,9 +104,7 @@ scripts/ci/smoke-rust-loong-container.sh
 scripts/guards/test-check-server-release-build.sh
 scripts/dev/test-scim.sh
 scripts/test.sh
-scripts/deploy/transactional-continuity-rewind.sh
 scripts/deploy/transactional-updater-rehearsal.sh
-scripts/deploy/transactional-upgrade-rehearsal.sh
 scripts/deploy/unified-deployment-d2.sh
 scripts/deploy/unified-deployment-d3.sh
 scripts/deploy/unified-deployment-d4-auth-observer.sh

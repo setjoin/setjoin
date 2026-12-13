@@ -11,11 +11,11 @@ function wire(response: Response) {
 }
 
 describe("enrolled mail session requests", () => {
-	it("submits a receipt read under the session and preserves its proof", async () => {
+	it("submits an authorized message read under the session and preserves its proof", async () => {
 		const { session, fetch } = wire(Response.json({ methodResponses: [] }));
 		const body = JSON.stringify({
 			using: ["urn:ietf:params:jmap:mail"],
-			methodCalls: [["Email/recoveryReceipt", { accountId: "3", ids: ["47"] }, "1"]],
+			methodCalls: [["Email/get", { accountId: "3", ids: ["47"] }, "1"]],
 		});
 		const result = await readNativeMail(
 			session,
@@ -49,49 +49,22 @@ describe("enrolled mail session requests", () => {
 		expect(fetch.mock.calls[0][1].headers.has("DPoP")).toBe(false);
 	});
 
-	it("returns canonical range headers and the exact continuation bytes", async () => {
-		const etag = '"v2"';
-		const { session, fetch } = wire(
-			new Response(new Uint8Array([2, 3]), {
-				status: 206,
-				headers: {
-					ETag: etag,
-					"Content-Range": "bytes 1-2/3",
-					"Content-Length": "2",
-				},
-			}),
-		);
-		const result = await readNativeMail(
-			session,
-			origin,
-			{ path: raw, method: "GET", headers: { Range: "bytes=1-2", "If-Match": etag } },
-			signal,
-		);
-		const [url, init] = fetch.mock.calls[0];
-		expect(url).toBe(origin + raw);
-		expect(init.headers.get("if-match")).toBe(etag);
-		expect(init.headers.get("range")).toBe("bytes=1-2");
-		expect(result).toEqual({
-			status: 206,
-			headers: { etag, "content-range": "bytes 1-2/3", "content-length": "2" },
-			bytes: new Uint8Array([2, 3]),
-		});
-	});
+    it.each([raw, "/jmap/download/3/" + "a".repeat(64) + "/recovery.bin?type=application/octet-stream"])(
+        "refuses retired range source %s before network access", async path => {
+            const {session,fetch}=wire(new Response("unexpected"));
+            await expect(readNativeMail(session,origin,{path,method:"GET",headers:{Range:"bytes=0-2"}},signal)).rejects.toThrow(/unsupported native mail endpoint/);
+            expect(fetch).not.toHaveBeenCalled();
+        },
+    );
 
-	it.each([412, 416])(
-		"preserves a stale continuation (%i) for the capture state machine",
-		async (status) => {
-			const { session } = wire(new Response(null, { status }));
-			const reply = await readNativeMail(
-				session,
-				origin,
-				{ path: raw, method: "GET", headers: { Range: "bytes=1-2" } },
-				signal,
-			);
-			expect(reply.status).toBe(status);
-			expect(reply.bytes.byteLength).toBe(0);
-		},
-	);
+    it.each(["Email/recoveryReceipt","Continuity/get","Continuity/present","Email/set"])(
+        "refuses mixed calls containing %s before network access", async name => {
+            const {session,fetch}=wire(Response.json({}));
+            const body=JSON.stringify({using:[],methodCalls:[["Email/get",{},"a"],[name,{},"b"]]});
+            await expect(readNativeMail(session,origin,{path:"/jmap",method:"POST",body,headers:{}},signal)).rejects.toThrow(/unsupported native mail method/);
+            expect(fetch).not.toHaveBeenCalled();
+        },
+    );
 
 	it("enforces the byte budget on the received stream even without Content-Length", async () => {
 		const cancel = vi.fn();
@@ -107,22 +80,11 @@ describe("enrolled mail session requests", () => {
 			readNativeMail(
 				session,
 				origin,
-				{ path: raw, method: "GET", headers: { Range: "bytes=0-2097151" } },
+				{ path: "/auth/me", method: "GET", headers: {} },
 				signal,
 			),
 		).rejects.toThrow(/budget/);
 		expect(cancel).toHaveBeenCalledOnce();
 	});
 
-	it("discards a complete representation when the server does not serve the requested range", async () => {
-		const { session } = wire(new Response("complete"));
-		await expect(
-			readNativeMail(
-				session,
-				origin,
-				{ path: raw, method: "GET", headers: { Range: "bytes=0-1" } },
-				signal,
-			),
-		).rejects.toThrow(/not honored/);
-	});
 });

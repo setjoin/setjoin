@@ -137,7 +137,12 @@ sweep_lane_dbs() {
 }
 
 POOL_DIR=""
+DAV_DIR=""
 cleanup_lane_pool() {
+  if [[ -n "$DAV_DIR" && -d "$DAV_DIR" ]]; then
+    rm -rf -- "$DAV_DIR"
+    DAV_DIR=""
+  fi
   if [[ -n "$POOL_DIR" && -d "$POOL_DIR" ]]; then
     rm -rf "$POOL_DIR" 2>/dev/null || true
     POOL_DIR=""
@@ -145,6 +150,21 @@ cleanup_lane_pool() {
   sweep_lane_dbs "exit"
 }
 trap cleanup_lane_pool EXIT
+
+# The hosted lane image has system pip but no DAV clients. In particular the
+# relay uses Python -I with an empty environment, so PYTHONPATH has no effect.
+# The unsharded precheck and debug filters can select either live client too.
+if [[ -n "${GITHUB_RUN_ID:-}" && ",${SERVER_RUST_STAGES:-static,workspace,roots}," == *,workspace,* ]]; then
+  if [[ -z "${LANE_SHARD:-}" ]] || grep -Eq 'binary_id\(=setjoind::(caldav|carddav)\)' "${SERVER_RUST_NEXTEST_FILTER_FILE:?}"; then
+    stamp "installing pinned DAV test clients"
+    DAV_DIR="$(mktemp -d)"
+    python3 -m venv --without-pip "$DAV_DIR"
+    export SETJOIN_DAV_PYTHON="$DAV_DIR/bin/python"
+    python3 -m pip --disable-pip-version-check --python "$SETJOIN_DAV_PYTHON" install \
+      --no-cache-dir --only-binary=:all: --require-hashes -r "$ROOT/scripts/ci/dav-clients.txt"
+    "$SETJOIN_DAV_PYTHON" -I -B -c 'import aiohttp, caldav, vdirsyncer.storage.dav'
+  fi
+fi
 
 # Sweep any stale clones or pool slots left over from an interrupted previous run.
 sweep_lane_dbs "startup"

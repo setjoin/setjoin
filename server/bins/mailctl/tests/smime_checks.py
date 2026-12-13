@@ -54,7 +54,8 @@ def check_import(case, tables):
             and previous["label"] == "seed"
             and previous["is_default"] is True
         )
-        assert rows.pop("seed") == previous | {"is_default": False}
+        if rows.pop("seed") != previous | {"is_default": False}:
+            raise AssertionError("only the signing default should change")
     else:
         assert not removed, "the seed must survive a failed set-default"
     assert not rows, "only Alice's signing and previous default may change"
