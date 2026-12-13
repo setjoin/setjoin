@@ -232,7 +232,14 @@ if [ "$fail" -eq 0 ]; then
     case "$base" in
       V001__*) continue ;;
     esac
-    (cd "$MIGRATIONS_ROOT/sql/dbschema" && $PG -f "$base") &&
+    # Starting at V333 the runner owns the migration transaction.
+    # Earlier scripts include their own framing and are immutable.
+    transaction=()
+    version="${base%%__*}"
+    if ((10#${version#V} >= 333)); then
+      transaction=(--single-transaction)
+    fi
+    (cd "$MIGRATIONS_ROOT/sql/dbschema" && $PG "${transaction[@]}" -f "$base") &&
       echo "    OK $base" || {
       echo "    FAIL ($base — forward migration must load clean)"
       fail=1

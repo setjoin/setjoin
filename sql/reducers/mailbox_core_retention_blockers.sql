@@ -26,15 +26,6 @@ BEGIN
   IF v_count>0 THEN v:=v||jsonb_build_array(jsonb_build_object('kind','journal_queue','count',v_count)); END IF;
   SELECT count(*) INTO v_count FROM journaling_policies WHERE journal_mailbox_id=p_mailbox_id;
   IF v_count>0 THEN v:=v||jsonb_build_array(jsonb_build_object('kind','journaling_policy','count',v_count)); END IF;
-
-  SELECT count(*) INTO v_count FROM mail_recovery_incident_accounts WHERE mailbox_id=p_mailbox_id;
-  IF v_count>0 THEN v:=v||jsonb_build_array(jsonb_build_object('kind','mail_recovery_incident','count',v_count)); END IF;
-  SELECT count(*) INTO v_count FROM mail_recovery_upload_sessions WHERE mailbox_id=p_mailbox_id;
-  IF v_count>0 THEN v:=v||jsonb_build_array(jsonb_build_object('kind','mail_recovery_upload','count',v_count)); END IF;
-  SELECT count(*) INTO v_count FROM mail_recovery_quarantine_artifacts WHERE mailbox_id=p_mailbox_id;
-  IF v_count>0 THEN v:=v||jsonb_build_array(jsonb_build_object('kind','mail_recovery_quarantine','count',v_count)); END IF;
-  SELECT count(*) INTO v_count FROM mail_recovery_ledger WHERE mailbox_id=p_mailbox_id;
-  IF v_count>0 THEN v:=v||jsonb_build_array(jsonb_build_object('kind','mail_recovery_ledger','count',v_count)); END IF;
   RETURN v;
 END $$;
 

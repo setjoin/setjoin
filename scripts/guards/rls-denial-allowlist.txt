@@ -171,15 +171,7 @@ upgrade_intents	COVERED	transactional_upgrade_role.pg	setjoin_app cannot read up
 upgrade_intent_events	COVERED	transactional_upgrade_role.pg	setjoin_app cannot read upgrade_intent_events	U0 V178 — append-only event evidence is available only through bounded reducers.
 upgrade_schema_migration_evidence	COVERED	transactional_upgrade_role.pg	setjoin_app cannot read upgrade_schema_migration_evidence	U2 V178 — owner-only migration evidence remains invisible even if the ordinary app table grant exists.
 
-# ── Transactional continuity + Drive ACL governance (V180–V192). ─────────
-continuity_client_witnesses	COVERED	mail_recovery_continuity.pg	native RLS hides another account continuity witness	Mailbox-scoped continuity witness rows deny an unrelated authenticated mailbox under setjoin_app.
-mail_recovery_incidents	COVERED	mail_recovery_continuity.pg	native RLS hides worker-only recovery incidents	Owner-only incident control state remains invisible to setjoin_app.
-mail_recovery_incident_accounts	COVERED	mail_recovery_continuity.pg	native RLS hides another account incident scope	An unrelated mailbox cannot enumerate normalized incident scope.
-mail_recovery_upload_sessions	COVERED	mail_recovery_continuity.pg	native RLS hides another account upload session	The two-axis mailbox and uploading-user policy denies an unrelated principal.
-mail_recovery_upload_items	COVERED	mail_recovery_continuity.pg	native RLS hides worker-only recovery upload items	Owner-only upload-item evidence remains invisible to setjoin_app.
-mail_recovery_upload_chunks	COVERED	mail_recovery_continuity.pg	native RLS hides worker-only recovery upload chunks	Owner-only staged-chunk evidence remains invisible to setjoin_app.
-mail_recovery_quarantine_artifacts	COVERED	mail_recovery_continuity.pg	native RLS hides another account quarantine artifact	The two-axis mailbox and uploader policy denies an unrelated principal.
-mail_recovery_ledger	COVERED	mail_recovery_continuity.pg	native RLS hides worker-only recovery ledger entries	Owner-only terminal recovery evidence remains invisible to setjoin_app.
+# ── Drive ACL governance (V189–V192). ─────────
 directory_groups	COVERED	directory_group_authority.pg	setjoin_app group RLS rejects stale cross-domain discovery	A stale cross-domain member cannot enumerate the directory group object.
 directory_group_members	COVERED	directory_group_authority.pg	setjoin_app membership RLS reveals no other principal rows	A principal sees no membership rows owned by another user.
 directory_group_generation	COVERED	directory_group_authority.pg	directory group generation fails closed without an authenticated user GUC	The organization-wide generation singleton is fail-closed without authenticated context.

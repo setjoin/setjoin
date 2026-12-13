@@ -204,10 +204,19 @@ checks this fallback without querying or mutating a database.
 The setjoin-schema crate embeds migrations from `sql/dbschema`. Direct schema
 tests derive the current and previous migrations from that catalog, check CLI
 output, preflight diagnostics and committed versions, and require rollback.
-When V314 is pending, the fixture installs the two worker-owned Office shims.
-Both must survive a check, cancellation and a version-insert failure, and both
-must disappear after a successful apply. Teardown restores the saved ledger
-rows with their original timestamps.
+The direct suite rebuilds the actual predecessor from the numbered files in
+[an isolated fixture](tests/schema_preimage.py) on the assigned loopback
+`TEST_DB_DSN`. It checks the database name, test marker and complete versions,
+preserves and restores the fixture, and requires eight client tables at V332
+and zero at V333. Never simulate an older schema by deleting its latest stamp.
+For the historical V314 rehearsal, verify both worker-owned Office shims,
+their OIDs and the ledger across rollback and success.
+
+Unsynchronized hypervisor DB VM snapshot rollback is unsupported. Use
+`mailctl backup`, [restore proof](../../../docs/guides/RESTORE_REHEARSAL.md)
+and coordinated PostgreSQL WAL/PITR. Check [V333 disposition](../../../docs/guides/UPGRADE_RECOVERY.md#before-crossing-v333)
+before destructive migration. Operator backup, restore and platform attestation
+are separate evidence. No client MIME upload participates in recovery.
 
 For the V313 upgrade rehearsal, run `python3 tests/direct_db.py v314-upgrade <mailctl>`
 from the mailctl crate with the V314 binary and an explicit `TEST_DB_DSN` for

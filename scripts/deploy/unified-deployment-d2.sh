@@ -401,9 +401,14 @@ su postgres -c 'dropdb --if-exists --force mailserver'
 su postgres -c 'createdb -O mail mailserver'
 
 for mig in sql/dbschema/V[0-9]*__*.sql; do
+  transaction=()
+  version="${mig##*/V}"
+  if ((10#${version%%__*} >= 333)); then
+    transaction=(--single-transaction)
+  fi
   PGPASSWORD='Sm0keDbPassw0rd2026' \
     psql -h 127.0.0.1 -U mail -d mailserver -v ON_ERROR_STOP=1 \
-      -f "$mig" >/dev/null
+      "${transaction[@]}" -f "$mig" >/dev/null
 done
 DB_NAME=mailserver DB_HOST=127.0.0.1 DB_PORT=5432 DB_USER=mail \
   PGPASSWORD='Sm0keDbPassw0rd2026' bash scripts/reload-reducers.sh >/dev/null

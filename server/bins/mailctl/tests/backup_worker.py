@@ -33,7 +33,7 @@ BLOB_KEY = "blobs/" + HASH
 OLD_STAMP = "20000101T000000Z"
 
 
-def run(binary, dsn, variant, *, with_recovery=False):
+def run(binary, dsn, variant):
     with (
         tempfile.TemporaryDirectory(prefix="gofree-mctl4-worker-") as tmp,
         S3(oss_bucket="backup" if variant == "worker-oss" else None) as s3,
@@ -107,8 +107,6 @@ def run(binary, dsn, variant, *, with_recovery=False):
             "LANE_ADMIN_DSN",
         ):
             env.pop(keyname, None)
-        if with_recovery:
-            env["RUST_WORKERS_ON"] = "backup-engine,mail-recovery-cleanup"
         if variant == "worker-no-spool":
             env["TMPDIR"] = str(root / "unavailable")
         if variant == "worker-replica":
@@ -411,18 +409,12 @@ CASES = (
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--with-mail-recovery", action="store_true")
     args = parser.parse_args()
     with (
         exclusive_database() as dsn,
         tempfile.TemporaryDirectory(prefix="gofree-mctl4-worker-suite-") as tmp,
         preserve_database(dsn, Path(tmp)),
     ):
-        for name in ("worker",) if args.with_mail_recovery else CASES:
-            run(
-                str(args.binary.resolve()),
-                dsn,
-                name,
-                with_recovery=args.with_mail_recovery,
-            )
+        for name in CASES:
+            run(str(args.binary.resolve()), dsn, name)
             print("PASS backup " + name, flush=True)

@@ -100,14 +100,44 @@ must not be reported as verified unless a provider adapter queried the exact
 snapshot identity. A manual operator attestation is displayed as an attestation,
 not machine verification.
 
-## Client-assisted continuity
+## Recovering mail after a storage incident
 
-Client upload is unavailable until the separately gated U5–U8 continuity rail
-is complete. A future recovery incident may accept only signed server receipts,
-encrypted raw MIME from an opted-in native cache, a proven newer server
-timeline, explicit user/operator authorization, quarantine validation, and an
-idempotent reducer. Never ask users to drag arbitrary mail files into an upgrade
-screen.
+Unsynchronized hypervisor DB VM snapshot rollback is unsupported. Rewinding
+PostgreSQL alone can disagree with objects, protected configuration, the audit
+timeline and changes already observed by clients. Keep traffic stopped and
+preserve the original media. A desktop cache cannot reconcile those changes.
+
+Use a verified `mailctl backup` recovery set and follow the
+[isolated restore rehearsal](RESTORE_REHEARSAL.md) before a controlled
+cutover. Use PostgreSQL WAL/PITR with a tested base backup and a continuous
+WAL archive when the database needs a specific recovery time. Restore the
+corresponding object versions and protected configuration at the same cutoff.
+Reconcile accepted mail and external delivery after that cutoff before opening
+traffic. `mailctl restore` operates on its supported backup format. The
+pre-upgrade manifest binds a custom database dump for `pg_restore` and
+separate objects and keys. Verify all components.
+
+### Before crossing V333
+
+1. Disable intake on the old release. Restrict operator access and preserve a
+   verified, independently restorable copy of the old database, object store,
+   protected configuration and applicable incident or legal records.
+2. On that release, finish incident decisions and close incidents. Settle open
+   uploads, run terminal cleanup until every staged chunk is gone, then stop
+   old writers and workers. A closed incident alone does not prove cleanup.
+3. Reconcile object inventory and verify every accepted message and attachment.
+   V333 checks database references and disposition under lock. It cannot read
+   object bytes. An archive for held data requires the records owner's review.
+4. If the upgrade refuses a hold, an active lease, outstanding work, unresolved
+   history, missing references or an unexpected dependency, preserve the old
+   release and investigate. Do not bypass the check, remove a hold, edit the
+   migration ledger or delete objects to get through it.
+5. Run `mailctl schema apply --yes` through the authorized maintenance path.
+   V333 removes the closed incident ledger and client-only staging state,
+   revokes the retired permission and removes its schedule. It preserves accepted
+   mail, shared attachments, the installation and timeline UUIDs and application
+   restore evidence. Recheck those records before starting the new service.
+   Object reclamation belongs to normal reference-aware garbage collection.
 
 ## Verification before leaving recovery
 
