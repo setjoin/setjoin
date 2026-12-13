@@ -2,7 +2,7 @@
 
 use super::args::{self, Kind};
 use super::seam::{self, read_sql, write_sql, ScopedQuery, Sql, Type};
-use super::{always, Answer, Cx, Gate, Method, MethodError, Reply};
+use super::{Answer, Cx, Gate, Method, MethodError, Reply};
 
 const CAPABILITY: &str = "urn:ietf:params:jmap:calendars";
 const APP: &str = "calendar";
@@ -22,7 +22,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: false,
-        ready: always,
         run: get,
     },
     Method {
@@ -33,7 +32,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: true,
-        ready: always,
         run: changes,
     },
     Method {
@@ -44,7 +42,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: true,
         state: false,
-        ready: always,
         run: set,
     },
     Method {
@@ -55,7 +52,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: false,
-        ready: always,
         run: get_shared,
     },
     Method {
@@ -66,7 +62,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: false,
-        ready: always,
         run: share_get,
     },
     Method {
@@ -77,7 +72,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: true,
         state: false,
-        ready: always,
         run: share_set,
     },
 ];

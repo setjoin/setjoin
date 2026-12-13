@@ -483,15 +483,12 @@ pub(super) fn server_fail() -> String {
 pub(super) fn metadata(name: &str) -> Option<&'static str> {
     Some(match name {
         "Core/echo" => "urn:ietf:params:jmap:core",
-        "Continuity/get"
-        | "Continuity/present"
-        | "Mailbox/get"
+        "Mailbox/get"
         | "Mailbox/changes"
         | "Mailbox/query"
         | "Mailbox/queryChanges"
         | "Mailbox/set"
         | "Email/get"
-        | "Email/recoveryReceipt"
         | "Email/query"
         | "Email/changes"
         | "Email/set"
@@ -604,7 +601,7 @@ mod family_tests {
 
     #[test]
     fn null_family_args_classify_natively_by_call() {
-        assert!(crate::http::family::classify_call("Test/get", "null", "c", None).is_none());
+        assert!(crate::http::family::classify_call("Test/get", "null", "c").is_none());
         assert_eq!(
             metadata("CalendarEvent/get"),
             Some("urn:ietf:params:jmap:calendars")

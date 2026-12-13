@@ -20,7 +20,7 @@ pub(super) async fn handle<K: KeySource + 'static>(
     factory: setjoin_authz::principals::TxFactory,
     keys: Arc<K>,
     issuer: String,
-    store: Option<Arc<crate::recovery_worker::S3Store>>,
+    store: Option<Arc<crate::blob_store::S3Store>>,
 ) -> Response<Body> {
     let scope = if *r.method() == hyper::Method::GET
         && crate::routes::path_score("/api/drive/versions/{id}/content", r.uri().path()).is_some()
@@ -516,7 +516,7 @@ async fn simple(
     path: &str,
     factory: &setjoin_authz::principals::TxFactory,
     worker: &WorkerPool,
-    store: Option<Arc<crate::recovery_worker::S3Store>>,
+    store: Option<Arc<crate::blob_store::S3Store>>,
     user: &setjoin_authz::principals::UserPrincipal,
     operation: [u8; 16],
     c: &RequestContext,
@@ -1125,7 +1125,7 @@ fn audit_csv(
 async fn apply_worm(
     factory: &setjoin_authz::principals::TxFactory,
     worker: &WorkerPool,
-    store: Option<Arc<crate::recovery_worker::S3Store>>,
+    store: Option<Arc<crate::blob_store::S3Store>>,
     user: &setjoin_authz::principals::UserPrincipal,
     node: i64,
     manifest: &Value,

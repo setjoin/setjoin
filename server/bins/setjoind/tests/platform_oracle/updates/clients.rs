@@ -205,7 +205,7 @@ impl Attempt<'_> {
                     "scoped" => (&[9199], 50, 0),
                     "paging" => (&[9102, 9101], 2, 1),
                     "huge-offset" => (&[], 5, 1_000_000),
-                    "null-seen" => (&[9101], 50, 0),
+                    "null-seen" | "after-push" => (&[9101], 50, 0),
                     "null-name" => (&[9102, 9103, 9101], 50, 0),
                     "null-os" => (&[9101, 9102], 50, 0),
                     "success" | "bad-paging" | "big-limit" => (&[9103, 9102, 9101, 9104], 50, 0),
@@ -243,7 +243,18 @@ impl Attempt<'_> {
     }
 
     async fn enqueued(&self, state: &mut Value, effects: &mut Effects) -> Result<(), BoxError> {
-        self.reply.empty(204)?;
+        match self.fault {
+            Some("statement-failure" | "no-notify") => {
+                return self
+                    .reply
+                    .problem(&check::problem(500, "", "database error"));
+            }
+            // check_commit already required a 503 and the operation ID.
+            Some("commit-before") => return Ok(()),
+            Some("commit-after") => {}
+            None => self.reply.empty(204)?,
+            Some(fault) => return Err(format!("unexpected push fault {fault}").into()),
+        }
         let request: Value = serde_json::from_str(self.body)?;
         let count = request["device_ids"].as_array().ok_or("device ids")?.len();
         let payload = json!({"actor_id":self.actor.user,"device_ids":request["device_ids"],"count":count,

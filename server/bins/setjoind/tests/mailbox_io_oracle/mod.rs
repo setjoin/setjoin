@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use setjoin_admin_adapters::mailbox_io::MailboxIoRoute;
 use setjoin_conformance::{check, harness::Db};
 use setjoin_http_adapters::TrustedProxies;
-use setjoin_worker_adapters::recovery_worker::S3Store;
+use setjoin_worker_adapters::blob_store::S3Store;
 use setjoind::{Config, Gateway, RouteTable};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;

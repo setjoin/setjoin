@@ -26,10 +26,10 @@ use setjoin_pg::{Timeouts, WorkerPool};
 use setjoin_worker_adapters::{
     admin_job_workers::{BulkRoleJobs, EapJobs, IdentityOperations, IdentityTransitions},
     blob_gc::{effective_mode, BlobGcWorker, GcMode},
+    blob_store::S3Store,
     dmarc_report::DmarcReport,
     drive_workers::{DriveMaintenance, DrivePreview},
     push_drain::PushIntentDrain,
-    recovery_worker::S3Store,
     secevents::SecurityEventDelivery,
     tls_rpt::TlsRptReport,
 };
@@ -936,12 +936,6 @@ Connection: close
         };
         let _ = gl.expire().await;
         let _ = gl.drain(None).await;
-        let _ = setjoin_worker_adapters::recovery_worker::RecoveryCleanup::new(
-            clone_worker.clone(),
-            mock_store.clone(),
-        )
-        .tick()
-        .await;
         if let Ok(ps) =
             platform_storage::Runtime::new(mock_store.clone(), format!("http://{s3_addr}"))
         {
@@ -1008,12 +1002,6 @@ Connection: close
         SecurityEventDelivery::new(app_as_worker.clone(), None)
             .tick(&sec_rx)
             .await;
-        let _ = setjoin_worker_adapters::recovery_worker::RecoveryCleanup::new(
-            app_as_worker,
-            mock_store,
-        )
-        .tick()
-        .await;
         s3_srv.abort();
         clone_owner
             .execute(

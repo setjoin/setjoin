@@ -13,7 +13,7 @@ use std::sync::Arc;
 pub struct DriveRoute<K: KeySource + 'static> {
     pub exec: AppPool,
     pub worker: WorkerPool,
-    pub store: Option<Arc<crate::recovery_worker::S3Store>>,
+    pub store: Option<Arc<crate::blob_store::S3Store>>,
     pub keys: Arc<K>,
     pub issuer: String,
     pub tx_factory: setjoin_authz::principals::TxFactory,

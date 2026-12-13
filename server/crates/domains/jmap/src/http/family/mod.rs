@@ -19,7 +19,6 @@ mod calendar;
 mod calendar_delegate;
 pub(crate) mod calendar_event;
 mod contact_card;
-mod continuity;
 mod mail_draft;
 mod mail_work;
 mod reminder;
@@ -28,7 +27,6 @@ mod task_list;
 mod vendor_mail;
 
 pub(crate) use crate::http::get::parse_id;
-pub use seam::ContinuitySigner;
 pub(crate) use seam::Cx;
 
 /// Go's `parseArg` (`parse.go:32`): positive int64 id, or `invalidArguments`
@@ -44,7 +42,6 @@ const REGISTRY: &[&[Method]] = &[
     calendar_delegate::METHODS,
     calendar_event::METHODS,
     contact_card::METHODS,
-    continuity::METHODS,
     mail_draft::METHODS,
     mail_work::METHODS,
     reminder::METHODS,
@@ -60,7 +57,6 @@ pub(crate) const FAMILY_FILES: &[&str] = &[
     "calendar_delegate.rs",
     "calendar_event.rs",
     "contact_card.rs",
-    "continuity.rs",
     "mail_draft.rs",
     "mail_work.rs",
     "reminder.rs",
@@ -160,29 +156,7 @@ pub(crate) struct Method {
     pub mutator: bool,
     /// Accepts a state, lease or revision precondition.
     pub state: bool,
-    /// Service readiness, independent of request data.
-    pub ready: fn(Ready) -> bool,
     pub run: for<'a> fn(&'a Cx<'a>) -> Reply<'a>,
-}
-
-/// What readiness may depend on: never an executor, credential or key.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Ready {
-    /// The continuity signer and boot epoch are loaded.
-    pub continuity: bool,
-}
-
-impl Ready {
-    fn of(services: Option<&crate::http::JmapServices>) -> Self {
-        Self {
-            continuity: services
-                .is_some_and(|s| s.continuity_signer.is_some() && s.continuity_boot.is_some()),
-        }
-    }
-}
-
-pub(crate) fn always(_: Ready) -> bool {
-    true
 }
 
 /// A single call to a registered family method.
@@ -201,27 +175,16 @@ pub(crate) fn find(name: &str) -> Option<&'static Method> {
 }
 
 /// `Some` only for `{"using":[..],"methodCalls":[[name,args,id]]}` naming a
-/// registered, ready family method whose capability `using` declares, with
+/// registered family method whose capability `using` declares, with
 /// args that are JSON (`null`, an object without result references, or any
 /// other value `serve` rejects) of at most 2 MB and depth 128. The shared
 /// batch executor resolves `#key` references before dispatch.
-pub(crate) fn classify(
-    body: &[u8],
-    services: Option<&crate::http::JmapServices>,
-) -> Option<Request> {
-    classify_with(body, services, find)
+pub(crate) fn classify(body: &[u8]) -> Option<Request> {
+    classify_with(body, find)
 }
 
-pub(super) fn classify_call(
-    name: &str,
-    raw: &str,
-    client_id: &str,
-    services: Option<&crate::http::JmapServices>,
-) -> Option<Request> {
+pub(super) fn classify_call(name: &str, raw: &str, client_id: &str) -> Option<Request> {
     let method = find(name)?;
-    if !(method.ready)(Ready::of(services)) {
-        return None;
-    }
     Some(Request {
         method,
         args: raw.to_owned(),
@@ -229,11 +192,7 @@ pub(super) fn classify_call(
     })
 }
 
-fn classify_with(
-    body: &[u8],
-    services: Option<&crate::http::JmapServices>,
-    find: impl Fn(&str) -> Option<&'static Method>,
-) -> Option<Request> {
+fn classify_with(body: &[u8], find: impl Fn(&str) -> Option<&'static Method>) -> Option<Request> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Body {
@@ -246,7 +205,7 @@ fn classify_with(
         return None;
     };
     let method = find(name.as_str())?;
-    if !body.using.iter().any(|c| c == method.capability) || !(method.ready)(Ready::of(services)) {
+    if !body.using.iter().any(|c| c == method.capability) {
         return None;
     }
     let raw = args.get();
@@ -405,11 +364,7 @@ mod tests {
         })
     }
 
-    fn never(_: Ready) -> bool {
-        false
-    }
-
-    static TESTS: [Method; 3] = [
+    static TESTS: [Method; 2] = [
         Method {
             name: "Test/get",
             capability: "urn:test",
@@ -418,18 +373,6 @@ mod tests {
             account: true,
             mutator: false,
             state: false,
-            ready: always,
-            run: run_answer,
-        },
-        Method {
-            name: "Test/notReady",
-            capability: "urn:test",
-            app: "",
-            gate: Gate::Personal,
-            account: true,
-            mutator: false,
-            state: false,
-            ready: never,
             run: run_answer,
         },
         Method {
@@ -440,7 +383,6 @@ mod tests {
             account: true,
             mutator: true,
             state: true,
-            ready: always,
             run: run_answer,
         },
     ];
@@ -454,29 +396,28 @@ mod tests {
     }
 
     #[test]
-    fn classify_claims_only_registered_ready_single_calls() {
-        assert!(classify_with(&body("urn:test", "Test/get", "{}"), None, test_find).is_some());
-        assert!(classify_with(&body("urn:test", "Test/get", "null"), None, test_find).is_some());
-        assert!(classify_with(&body("urn:test", "Test/get", "[1]"), None, test_find).is_some());
-        assert!(classify_with(&body("urn:other", "Test/get", "{}"), None, test_find).is_none());
-        assert!(classify_with(&body("urn:test", "Test/notReady", "{}"), None, test_find).is_none());
-        assert!(classify_with(&body("urn:test", "Test/none", "{}"), None, test_find).is_none());
+    fn classify_claims_only_registered_single_calls() {
+        assert!(classify_with(&body("urn:test", "Test/get", "{}"), test_find).is_some());
+        assert!(classify_with(&body("urn:test", "Test/get", "null"), test_find).is_some());
+        assert!(classify_with(&body("urn:test", "Test/get", "[1]"), test_find).is_some());
+        assert!(classify_with(&body("urn:other", "Test/get", "{}"), test_find).is_none());
+        assert!(classify_with(&body("urn:test", "Test/none", "{}"), test_find).is_none());
         let two =
             br#"{"using":["urn:test"],"methodCalls":[["Test/get",{},"a"],["Test/get",{},"b"]]}"#;
-        assert!(classify_with(two, None, test_find).is_none());
+        assert!(classify_with(two, test_find).is_none());
         let extra =
             br#"{"using":["urn:test"],"methodCalls":[["Test/get",{},"a"]],"createdIds":{}}"#;
-        assert!(classify_with(extra, None, test_find).is_none());
+        assert!(classify_with(extra, test_find).is_none());
     }
 
     #[test]
     fn single_call_shortcut_excludes_references_and_large_or_deep_arguments() {
         let reference = r##"{"#ids":{"resultOf":"a","name":"Test/get","path":"/ids"}}"##;
-        assert!(classify_with(&body("urn:test", "Test/get", reference), None, test_find).is_none());
+        assert!(classify_with(&body("urn:test", "Test/get", reference), test_find).is_none());
         let large = format!(r#"{{"x":"{}"}}"#, "a".repeat(MAX_ARGS));
-        assert!(classify_with(&body("urn:test", "Test/get", &large), None, test_find).is_none());
+        assert!(classify_with(&body("urn:test", "Test/get", &large), test_find).is_none());
         let deep = format!(r#"{{"x":{}{}}}"#, "[".repeat(200), "]".repeat(200));
-        assert!(classify_with(&body("urn:test", "Test/get", &deep), None, test_find).is_none());
+        assert!(classify_with(&body("urn:test", "Test/get", &deep), test_find).is_none());
     }
 
     #[test]
@@ -554,7 +495,6 @@ mod tests {
             account: true,
             mutator: true,
             state: false,
-            ready: always,
             run: run_created,
         };
         let cx = Cx::new(exec.clone(), None, &auth, 1, 2, &CREATED, "{}");
@@ -578,47 +518,18 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn reminder_and_continuity_classification_and_readiness() {
+    #[test]
+    fn reminder_requires_its_own_capability() {
         for name in ["Reminder/get", "Reminder/dismiss", "Reminder/snooze"] {
             assert!(
-                classify(&body("urn:setjoin:params:jmap:reminders", name, "{}"), None).is_some(),
-                "{name} should be claimed without continuity signer"
+                classify(&body("urn:setjoin:params:jmap:reminders", name, "{}")).is_some(),
+                "{name} should be claimed with reminder capability"
             );
             assert!(
-                classify(&body("urn:ietf:params:jmap:mail", name, "{}"), None).is_none(),
+                classify(&body("urn:ietf:params:jmap:mail", name, "{}")).is_none(),
                 "{name} requires reminders capability"
             );
         }
-        for name in ["Continuity/get", "Continuity/present"] {
-            assert!(
-                classify(&body("urn:ietf:params:jmap:mail", name, "{}"), None).is_some(),
-                "{name} is claimed natively even when continuity signer is absent"
-            );
-            assert!(
-                (find(name).expect("registered").ready)(Ready { continuity: false }),
-                "{name} ready=true even when continuity=false"
-            );
-            assert!(
-                (find(name).expect("registered").ready)(Ready { continuity: true }),
-                "{name} ready=true when continuity=true"
-            );
-        }
-
-        let exec =
-            setjoin_conformance::harness::request_tx("host=127.0.0.1 port=1 user=x dbname=x", 1)
-                .expect("lazy pool");
-        let auth = JmapScope::for_mailbox(
-            ActorId::new(1).expect("actor"),
-            MailboxId::new(2).expect("mailbox"),
-            Generation(1),
-        );
-        let get_method = find("Continuity/get").expect("Continuity/get");
-        let cx = Cx::new(exec.clone(), None, &auth, 1, 2, get_method, "{}");
-        assert_eq!(
-            serve(&cx, "c1", "s").await,
-            "{\"sessionState\":\"s\",\"methodResponses\":[[\"error\",{\"type\":\"urn:ietf:params:jmap:error:forbidden\",\"status\":500,\"detail\":\"client continuity receipts are disabled\"},\"c1\"]]}\n"
-        );
     }
 
     #[test]

@@ -98,6 +98,27 @@ case!(
 );
 
 case!(push_success, "updates-push", "success");
+
+#[tokio::test]
+async fn push_fault_statement_failure() -> Result<(), common::BoxError> {
+    platform_oracle::updates::run("updates-push", "success", Some("statement-failure")).await
+}
+
+#[tokio::test]
+async fn push_fault_no_notify() -> Result<(), common::BoxError> {
+    platform_oracle::updates::run("updates-push", "success", Some("no-notify")).await
+}
+
+#[tokio::test]
+async fn push_fault_commit_before() -> Result<(), common::BoxError> {
+    platform_oracle::updates::run("updates-push", "success", Some("commit-before")).await
+}
+
+#[tokio::test]
+async fn push_fault_commit_after() -> Result<(), common::BoxError> {
+    platform_oracle::updates::run("updates-push", "success", Some("commit-after")).await
+}
+
 case!(push_repeat, "updates-push", "repeat");
 case!(push_denied, "updates-push", "denied");
 case!(push_scoped, "updates-push", "scoped");

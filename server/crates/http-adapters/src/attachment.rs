@@ -10,7 +10,7 @@ use setjoin_blobs::http::attachment::{
 };
 use setjoin_pg::{AppPool, MailboxAuthContext, Type, WorkerPool};
 
-use crate::{recovery_worker::S3Store, Body, BoxFuture, Intercept, RequestContext};
+use crate::{blob_store::S3Store, Body, BoxFuture, Intercept, RequestContext};
 
 pub(crate) use setjoin_blobs::http::attachment::allows_native_prefetch;
 

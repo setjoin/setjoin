@@ -356,7 +356,7 @@ async fn run_case(
     }
     let before = rows(owner, fixture).await?;
     let (providers, _) = setjoin_push::build();
-    let store = setjoin_worker_adapters::recovery_worker::S3Store::from_env()?;
+    let store = setjoin_worker_adapters::blob_store::S3Store::from_env()?;
     let worker = PushIntentDrain::new(
         WorkerPool::from_dsn(db.worker_dsn(), 2)?.with_audit_keys(KEY.into(), HMAC.into()),
         providers,

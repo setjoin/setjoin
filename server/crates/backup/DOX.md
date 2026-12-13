@@ -42,8 +42,8 @@ harnesses. The rest of the workspace may also use the database.
   runs the preflight, backup/restore and recovery cases.
 * `cargo test -p setjoind --test backup_worker -- --test-threads=1` starts the
   actual workers subsystem with separate `DB_APP_DSN` and `DB_WORKER_DSN`
-  test connections. The backup engine receives no owner credential. A
-  separate case also starts mail-recovery-cleanup. Both must finish cleanly.
+  test connections. The backup engine receives no owner credential. Check
+  publication, retention, replication and refusal without the request DSN.
 
 The harnesses live in `server/bins/mailctl/tests`. `backup.py` runs real
 pg_dump and pg_restore, audits their environment and command lines, and
@@ -71,6 +71,12 @@ schema reset. Failed cleanup retains the private original dump and reports
 its path.
 
 ## Application recovery
+
+Unsynchronized hypervisor rollback of a database VM is unsupported. Use
+`mailctl backup` and `mailctl restore` or PostgreSQL WAL/PITR with matching
+blobs, keys and configuration. Rehearse on an isolated target.
+`Recovery point created` records creation. `Restore proven` requires the rehearsal evidence.
+`Platform snapshot` records an operator attestation.
 
 Recovery sets use a camelCase envelope with a signed field order. Components
 include the database, restore list, blob inventory and configuration. Verify

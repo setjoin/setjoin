@@ -199,35 +199,6 @@ pub fn scheduled_task_for_cron(name: &str, schedule_tz: &str) -> Result<Schedule
     })
 }
 
-/// Supervised `mail-recovery-cleanup` schedule hook running over [`WorkerPool`].
-pub fn recovery_cleanup_scheduled_task<S: crate::recovery_worker::ObjectStore + 'static>(
-    store: Arc<S>,
-    schedule_tz: &str,
-) -> ScheduledTask {
-    let handler: ScheduleCallback = Arc::new(move |task_ctx, row, cancel| {
-        let store = store.clone();
-        Box::pin(async move {
-            let lease = ScheduledLease::new(crate::recovery_worker::NAME, &task_ctx.node_id, &row)?;
-            crate::recovery_worker::run_claimed_tick(&task_ctx.pool, store, cancel, lease)
-                .await
-                .map(|()| CallbackOutcome::Completed)
-        })
-    });
-    ScheduledTask {
-        spec: ScheduleSpec {
-            task_name: crate::recovery_worker::NAME.to_owned(),
-            schedule_spec: "@every 1h".to_owned(),
-            timeout_secs: crate::recovery_worker::SCHEDULE_TIMEOUT_SECS,
-            schedule_tz: schedule_tz.to_owned(),
-            credential: ScheduleCredential::Worker,
-        },
-        handler: ScheduleHandler::Callback {
-            handler,
-            safe_to_release: true,
-        },
-    }
-}
-
 /// Supervised `chat-unfurl-reap` schedule hook running over [`WorkerPool`].
 pub fn chat_unfurl_reap_scheduled_task(schedule_tz: &str) -> ScheduledTask {
     ScheduledTask {

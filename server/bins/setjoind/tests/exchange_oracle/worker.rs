@@ -204,7 +204,7 @@ async fn exercise(
 
     let pool = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2)?
         .with_audit_keys("22".repeat(32), String::new());
-    let store = std::sync::Arc::new(setjoin_worker_adapters::recovery_worker::S3Store::new(
+    let store = std::sync::Arc::new(setjoin_worker_adapters::blob_store::S3Store::new(
         &format!("http://{}", s3.addr),
         "mailblobs",
         "test-access",

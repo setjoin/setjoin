@@ -167,7 +167,9 @@ impl HostResolver for Table {
 fn padded(prefix: &str, to: usize) -> String {
     // Pad with JSON whitespace so size is the only variable under strict decoding.
     let fields = prefix.strip_suffix(',').expect("object prefix");
-    let spaces = to.checked_sub(fields.len()+1).expect("size covers object");
+    let spaces = to
+        .checked_sub(fields.len() + 1)
+        .expect("size covers object");
     format!("{fields}{}}}", " ".repeat(spaces))
 }
 
@@ -283,7 +285,7 @@ fn orchestrator(
             db: setjoin_pg::WorkerPool::from_dsn(&w.dsn, 4)
                 .map_err(|e| e.0)?
                 .with_audit_keys("22".repeat(32), String::new()),
-            store: Arc::new(setjoin_worker_adapters::recovery_worker::S3Store::new(
+            store: Arc::new(setjoin_worker_adapters::blob_store::S3Store::new(
                 "http://127.0.0.1:1",
                 "mailblobs",
                 "test-access",

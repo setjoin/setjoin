@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::args::{decode, Kind};
 use super::seam::{parse_id_list, worker_read, worker_write, WorkerRead, WorkerWrite};
-use super::{always, go_map, parse_id, Answer, Cx, Gate, Method, MethodError, Reply};
+use super::{go_map, parse_id, Answer, Cx, Gate, Method, MethodError, Reply};
 
 pub(super) const METHODS: &[Method] = &[
     Method {
@@ -17,7 +17,6 @@ pub(super) const METHODS: &[Method] = &[
         account: false,
         mutator: false,
         state: false,
-        ready: always,
         run: task_list_get,
     },
     Method {
@@ -28,7 +27,6 @@ pub(super) const METHODS: &[Method] = &[
         account: false,
         mutator: true,
         state: false,
-        ready: always,
         run: task_list_set,
     },
     Method {
@@ -39,7 +37,6 @@ pub(super) const METHODS: &[Method] = &[
         account: false,
         mutator: true,
         state: false,
-        ready: always,
         run: task_list_member_set,
     },
     Method {
@@ -50,7 +47,6 @@ pub(super) const METHODS: &[Method] = &[
         account: false,
         mutator: false,
         state: false,
-        ready: always,
         run: task_list_tasks,
     },
     Method {
@@ -61,7 +57,6 @@ pub(super) const METHODS: &[Method] = &[
         account: false,
         mutator: true,
         state: false,
-        ready: always,
         run: task_list_task_set,
     },
     Method {
@@ -72,7 +67,6 @@ pub(super) const METHODS: &[Method] = &[
         account: false,
         mutator: false,
         state: false,
-        ready: always,
         run: task_assigned_get,
     },
     Method {
@@ -83,7 +77,6 @@ pub(super) const METHODS: &[Method] = &[
         account: false,
         mutator: true,
         state: false,
-        ready: always,
         run: task_assigned_set_status,
     },
 ];

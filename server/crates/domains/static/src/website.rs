@@ -336,8 +336,7 @@ pub async fn needs_setup(factory: &setjoin_authz::principals::TxFactory) -> bool
 /// back to the SPA shell (`/index.html`), never inherit a long-lived `max-age=`
 /// policy from an unmatched API/asset prefix (#223).
 pub fn request_cache(original: &str, resolved: &str) -> &'static str {
-    let spa_fallback =
-        resolved == "/index.html" && original != "/index.html" && original != "/";
+    let spa_fallback = resolved == "/index.html" && original != "/index.html" && original != "/";
     let prefix = |p: &str| {
         original == p
             || original
@@ -395,7 +394,6 @@ pub fn request_cache(original: &str, resolved: &str) -> &'static str {
             false,
             "",
         ),
-        ("/jmap/recovery-raw/", "private, no-store", false, ""),
         (
             "/admin/identity/v2/diagnostics/",
             "private, no-store",

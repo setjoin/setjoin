@@ -1,6 +1,6 @@
 use super::*;
 use cases::{FOREIGN_BLOB, OWN_BLOB, UPLOAD_BLOB};
-use storage::{BODY, FOREIGN, RAW, UPLOAD};
+use storage::{BODY, FOREIGN, UPLOAD};
 
 impl Step<'_> {
     pub(super) fn files(&self, reply: &Reply<'_>, e: &mut Effects) -> Result<()> {
@@ -28,31 +28,6 @@ impl Step<'_> {
             "jmap-upload-invalid" => problem("accountNotFound", "invalid accountId"),
             "jmap-upload-cross-tenant" => problem("accountNotFound", "account not found"),
             "jmap-upload-over-quota" => problem("overQuota", "storage quota exceeded"),
-            "jmap-recovery-raw-invalid" | "jmap-recovery-raw-cross-tenant" => {
-                problem("forbidden", "recovery account access denied")
-            }
-            "jmap-recovery-raw" | "jmap-recovery-raw-s3" | "jmap-recovery-raw-missing" => {
-                // The transaction samples the timeline even for a message
-                // outside the list of recoverable emails.
-                self.recovery_context(e)?;
-                if self.spec.case == "jmap-recovery-raw-missing" {
-                    return problem("emailNotFound", "recoverable message not found");
-                }
-                let name = format!(
-                    "attachment; filename=\"recovery-{}.eml\"",
-                    self.fx.a.inbox_only
-                );
-                reply.download_headers(
-                    status,
-                    Some("message/rfc822"),
-                    "private, no-store",
-                    &[("content-disposition", &name)],
-                )?;
-                if reply.bytes != RAW {
-                    return Err("recovery MIME differs".into());
-                }
-                Ok(())
-            }
             "jmap-attachment-token-cross-tenant" => {
                 reply.framed(status, "text/plain; charset=utf-8", &[])?;
                 if reply.bytes != b"404 page not found\n" {
@@ -88,25 +63,6 @@ impl Step<'_> {
             }
             case => Err(format!("missing HTTP case {case}").into()),
         }
-    }
-
-    fn recovery_context(&self, e: &mut Effects) -> Result<()> {
-        let key = json!({"singleton":true});
-        let control = e.original("upgrade_control_state", key.clone())?;
-        let wall = e.stamp(
-            &e.committed("upgrade_control_state", key.clone())?["continuity_last_wall_clock"],
-        )?;
-        let boot = if self.turn == 0 {
-            &wall
-        } else {
-            &control["continuity_last_boot_at"]
-        };
-        e.patch(
-            "upgrade_control_state",
-            key,
-            json!({"continuity_last_boot_epoch":"bba31885-d8f1-4c47-8753-56bf86e59807",
-            "continuity_last_wall_clock":wall,"continuity_last_boot_at":boot}),
-        )
     }
 
     fn download(&self, reply: &Reply<'_>, status: u16) -> Result<()> {

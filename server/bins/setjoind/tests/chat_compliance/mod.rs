@@ -7,7 +7,7 @@ use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::{check, fixture, harness::Db};
 use setjoin_http_adapters::{chat_compliance::ChatComplianceRoute, TrustedProxies};
-use setjoin_worker_adapters::recovery_worker::S3Store;
+use setjoin_worker_adapters::blob_store::S3Store;
 use setjoind::{Config, Gateway, RouteTable};
 use std::{
     net::SocketAddr,

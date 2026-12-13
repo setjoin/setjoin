@@ -1,10 +1,9 @@
 //! `Email/recover`, `Email/purge`, `Email/deletedQuery`, `Email/bundles`,
-//! `Email/nudges`, `Email/nudgeDismiss` and `Email/recoveryReceipt`
+//! `Email/nudges` and `Email/nudgeDismiss`
 //! served by Rust (#315, #356).
 use std::collections::BTreeMap;
 
 use serde_json::value::RawValue;
-use serde_json::Value;
 
 use super::envelope::{i64_field, single_call, string_field, struct_arguments};
 use super::get::parse_id;
@@ -315,35 +314,6 @@ impl DismissRequest {
     }
 }
 
-/// `Email/recoveryReceipt`: checks continuity signer readiness before decoding
-/// arguments.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReceiptRequest {
-    pub raw_args: String,
-    pub client_id: String,
-}
-
-pub fn classify_receipt(body: &[u8]) -> Option<ReceiptRequest> {
-    let call = single_call(body, "Email/recoveryReceipt")?;
-    let raw = serde_json::to_string(&call.args).ok()?;
-    classify_receipt_call("Email/recoveryReceipt", &raw, &call.client_id)
-}
-
-pub fn classify_receipt_call(
-    method: &str,
-    raw_args: &str,
-    client_id: &str,
-) -> Option<ReceiptRequest> {
-    if method != "Email/recoveryReceipt" {
-        return None;
-    }
-    let val: Value = serde_json::from_str(raw_args).ok()?;
-    (val.is_object() || val.is_null()).then(|| ReceiptRequest {
-        raw_args: raw_args.to_owned(),
-        client_id: client_id.to_owned(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,16 +403,6 @@ mod tests {
         ))
         .unwrap();
         assert!(matches!(bad.args, PagedArgs::Invalid(_)));
-    }
-
-    #[test]
-    fn receipt_claims_any_object_call_only() {
-        assert!(classify_receipt(&call(
-            "Email/recoveryReceipt",
-            r#"{"accountId":"1","ids":[]}"#
-        ))
-        .is_some());
-        assert!(classify_receipt(&call("Email/recoveryReceipt", r#"[1]"#)).is_none());
     }
 
     #[test]

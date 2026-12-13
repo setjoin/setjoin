@@ -1,7 +1,7 @@
 //! Bind iMIP egress to the request credential and the verified actor.
 //! Calendar owns MIME, envelope validation, storage retry and enqueue order.
+use crate::blob_store::S3Store;
 use crate::booking_mail::GatewayBookingStore;
-use crate::recovery_worker::S3Store;
 use setjoin_authz::principals::TxFactory;
 use setjoin_calendar::booking_mail::{BookingMailObjectStore, BoxFuture};
 use setjoin_calendar::imip::Imip;
@@ -124,13 +124,7 @@ async fn deliver(
 }
 
 /// Detached and best effort, bounded like Go (5 minutes).
-pub fn spawn(
-    tx: TxFactory,
-    store: Arc<S3Store>,
-    actor: ActorId,
-    method: &'static str,
-    mail: Imip,
-) {
+pub fn spawn(tx: TxFactory, store: Arc<S3Store>, actor: ActorId, method: &'static str, mail: Imip) {
     tokio::spawn(async move {
         let outcome = tokio::time::timeout(
             Duration::from_secs(300),

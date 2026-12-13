@@ -1,5 +1,5 @@
 //! Gateway `CalendarRoute` thin adapter over `setjoin_calendar::http::calendar`.
-use crate::recovery_worker::ObjectStore;
+use crate::blob_store::ObjectStore;
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Request, Response};
 use setjoin_authz::token::KeySource;

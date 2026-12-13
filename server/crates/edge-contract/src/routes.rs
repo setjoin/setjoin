@@ -243,6 +243,28 @@ pub fn match_score(
 mod tests {
     use super::*;
 
+    // ARCH-042 §2 retires device MIME intake while retaining application backups.
+    #[test]
+    fn mail_reingestion_is_absent_from_both_listeners() {
+        for route in edge_routes() {
+            let path = route.path.strip_prefix("/api").unwrap_or(route.path);
+            for root in ["/admin/system/recovery", "/recovery", "/jmap/recovery-raw"] {
+                assert!(
+                    path != root && !path.starts_with(&format!("{root}/")),
+                    "retired route {route:?}"
+                );
+            }
+        }
+        for (method, path) in [
+            ("GET", "/admin/system/upgrades/recovery-context"),
+            ("POST", "/admin/system/upgrades/recovery-sets"),
+            ("POST", "/admin/system/upgrades/restore-proofs"),
+        ] {
+            let route = match_route(method, &format!("/api{path}")).expect("backup evidence");
+            assert_eq!(route.path, path);
+        }
+    }
+
     #[test]
     fn rule_previews_are_native_api_endpoints_with_their_own_budgets() {
         for (path, limiter) in [

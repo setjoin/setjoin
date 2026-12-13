@@ -106,13 +106,6 @@ impl Step<'_> {
         let account = a.mailbox.to_string();
         let row = |id| e.original("messages", json!({"mailbox_id":a.mailbox,"id":id}));
         Ok(match case {
-            // This fixture has no recovery signer. The separate live receipt
-            // test covers requests with signing enabled.
-            "email-recovery-receipt-disabled"
-            | "email-recovery-receipt-invalid"
-            | "email-recovery-receipt-cross-tenant" => {
-                problem("forbidden", 500, "client recovery receipts are disabled")
-            }
             "email-bundles-cross-tenant"
             | "email-deleted-query-cross-tenant"
             | "email-nudges-cross-tenant"

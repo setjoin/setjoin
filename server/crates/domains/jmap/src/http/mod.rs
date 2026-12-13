@@ -33,7 +33,6 @@ pub mod other;
 pub mod presence;
 pub mod push;
 pub mod query;
-pub mod recovery;
 pub mod reply;
 pub mod seen;
 pub mod set;
@@ -102,9 +101,6 @@ const REQUEST_AUTHORITY_GENERATION: Generation = Generation(1);
 pub struct JmapServices {
     pub worker: Worker,
     pub store: Option<Arc<dyn crate::ports::JmapObjectStore>>,
-    pub continuity_boot: Option<String>,
-    /// Continuity/get|present signer, loaded together with `continuity_boot` (#377).
-    pub continuity_signer: Option<Arc<family::ContinuitySigner>>,
     pub attachment_signer: Option<Arc<transfer::Signer>>,
     pub grace: i32,
     pub quota: i64,
@@ -331,18 +327,12 @@ enum Claimed {
     Batch(batch::BatchRequest),
     Paged(batch::PagedRequest),
     Dismiss(batch::DismissRequest),
-    Receipt(batch::ReceiptRequest),
     Submission(submission::SubmissionRequest),
     /// #369-#377: a registered per-family method; it resolves `accountId` itself, in Go's order.
     Family(family::Request),
 }
 
-fn claim_call(
-    name: &str,
-    raw_args: &str,
-    client_id: &str,
-    services: Option<&JmapServices>,
-) -> Option<Claimed> {
+fn claim_call(name: &str, raw_args: &str, client_id: &str) -> Option<Claimed> {
     match name {
         "Core/echo" => Some(Claimed::Echo {
             raw_args: raw_args.to_owned(),
@@ -370,9 +360,6 @@ fn claim_call(
         "Email/nudgeDismiss" => {
             batch::classify_dismiss_call(name, raw_args, client_id).map(Claimed::Dismiss)
         }
-        "Email/recoveryReceipt" => {
-            batch::classify_receipt_call(name, raw_args, client_id).map(Claimed::Receipt)
-        }
         "EmailSubmission/get"
         | "EmailSubmission/query"
         | "EmailSubmission/cancel"
@@ -391,7 +378,7 @@ fn claim_call(
         | "SearchSnippet/get" => {
             other::classify_call(name, raw_args, client_id).map(Claimed::Other)
         }
-        _ => family::classify_call(name, raw_args, client_id, services).map(Claimed::Family),
+        _ => family::classify_call(name, raw_args, client_id).map(Claimed::Family),
     }
 }
 
@@ -571,8 +558,7 @@ impl JmapCommands {
         let user_id = identity.user_id();
         let primary_mailbox = identity.mailbox_id();
         let email = identity.email();
-        let Some(claimed) = claim_call(method_name, raw_args, client_id, self.services.as_deref())
-        else {
+        let Some(claimed) = claim_call(method_name, raw_args, client_id) else {
             return ("error".into(), ws_request::server_fail());
         };
         let Ok(actor_id) = ActorId::new(user_id) else {
@@ -639,17 +625,6 @@ impl JmapCommands {
                 .with_calendar(self.calendar.as_ref());
                 let (m, json) = family::serve_call(&cx).await;
                 return (m.into(), json);
-            }
-            Claimed::Receipt(request) => {
-                return self
-                    .execute_recovery_receipt(
-                        authorized,
-                        client_ip,
-                        &request.raw_args,
-                        operation,
-                        digest_bytes,
-                    )
-                    .await;
             }
             Claimed::MailboxSet(request) => {
                 let (create, update, destroy, bad) = match request.args {
@@ -1553,7 +1528,7 @@ pub fn random() -> Option<[u8; 16]> {
 }
 
 /// Execute a `SqlScope::WorkerBypass` read contract on `worker`'s `Worker`
-/// in a read-only transaction (matching `crates/http-adapters/src/recovery.rs`).
+/// in a read-only transaction.
 pub(super) async fn worker_read_contract(
     worker: &Worker,
     contract: &'static setjoin_pg::SqlContract,
@@ -1627,7 +1602,7 @@ mod tests {
         for method in family::registered() {
             assert!(
                 matches!(
-                    claim_call(method.name, "{}", "c", None),
+                    claim_call(method.name, "{}", "c"),
                     Some(Claimed::Family(call)) if call.method.name == method.name
                 ),
                 "{} is shadowed by another classifier",

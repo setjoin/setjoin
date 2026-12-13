@@ -19,7 +19,7 @@ use crate::blob_retention::{
     self, BlobPromotePayload, WormArmPayload, BLOB_STAGING_PREFIX, WORK_KIND_PROMOTE_RECOVER,
     WORK_KIND_PROMOTE_VERIFY, WORK_KIND_REAP_RETRY, WORK_KIND_WORM_ARM, WORM_MAX_CONCURRENCY,
 };
-use crate::recovery_worker::{BlobDeleteOutcome, ObjectStore, RetentionError};
+use crate::blob_store::{BlobDeleteOutcome, ObjectStore, RetentionError};
 use crate::supervisor::TaskCtx;
 
 /// Backoff policy for `blob.worm_arm`: 5s base -> 1h cap with uniform jitter.

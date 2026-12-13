@@ -663,7 +663,7 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
         let storage_runtime = Some({
             let master_url = master.as_ref().map(|(addr, _)| format!("http://{addr}")).unwrap_or_else(|| "http://127.0.0.1:1".into());
             let runtime=setjoin_admin_adapters::platform_storage::Runtime::new(
-                Arc::new(setjoin_worker_adapters::recovery_worker::S3Store::new(&format!("http://{s3}"), "mailblobs", "test-access", "test-secret")?),
+                Arc::new(setjoin_worker_adapters::blob_store::S3Store::new(&format!("http://{s3}"), "mailblobs", "test-access", "test-secret")?),
                 master_url,
             )?.with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.to_string())?);
             Ok::<_,String>(Arc::new(if let Some(config)=migration_config {runtime.with_migration_config(config)}else{runtime}))

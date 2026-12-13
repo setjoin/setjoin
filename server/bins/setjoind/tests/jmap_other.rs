@@ -50,7 +50,6 @@ mail_case!(jmap_upload_invalid, "jmap-upload-invalid");
 mail_case!(jmap_upload_over_quota, "jmap-upload-over-quota");
 mail_case!(jmap_upload_delegated, "jmap-upload-delegated");
 mail_case!(jmap_session_admin, "jmap-session-admin");
-mail_case!(jmap_recovery_raw, "jmap-recovery-raw");
 mail_case!(jmap_download_range, "jmap-download-range");
 mail_case!(jmap_download_invalid_range, "jmap-download-invalid-range");
 mail_case!(jmap_download_not_modified, "jmap-download-not-modified");
@@ -59,13 +58,6 @@ mail_case!(jmap_download_invalid, "jmap-download-invalid");
 mail_case!(jmap_download_delegated, "jmap-download-delegated");
 mail_case!(jmap_download_filename, "jmap-download-filename");
 mail_case!(jmap_attachment_token, "jmap-attachment-token");
-mail_case!(jmap_recovery_raw_s3, "jmap-recovery-raw-s3");
-mail_case!(
-    jmap_recovery_raw_cross_tenant,
-    "jmap-recovery-raw-cross-tenant"
-);
-mail_case!(jmap_recovery_raw_invalid, "jmap-recovery-raw-invalid");
-mail_case!(jmap_recovery_raw_missing, "jmap-recovery-raw-missing");
 mail_case!(
     jmap_attachment_token_cross_tenant,
     "jmap-attachment-token-cross-tenant"

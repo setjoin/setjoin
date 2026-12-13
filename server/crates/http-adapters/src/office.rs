@@ -1,4 +1,4 @@
-use crate::recovery_worker::ObjectStore;
+use crate::blob_store::ObjectStore;
 use http_body_util::BodyExt;
 // Office HTTP edge. Reducers resolve launch tokens and current file authority.
 use crate::{Body, BoxFuture, Intercept, RequestContext};
@@ -7,15 +7,12 @@ use setjoin_pg::{AppPool, WorkerPool};
 use setjoin_platform::http::office_response::{command_result, reducer_problem};
 pub struct OfficeRoute {
     exec: AppPool,
-    store: Option<std::sync::Arc<crate::recovery_worker::S3Store>>,
+    store: Option<std::sync::Arc<crate::blob_store::S3Store>>,
     proof: std::sync::Arc<crate::office_provider::ProofVerifier>,
     tx_factory: setjoin_authz::principals::TxFactory,
 }
 impl OfficeRoute {
-    pub fn new(
-        exec: AppPool,
-        store: Option<std::sync::Arc<crate::recovery_worker::S3Store>>,
-    ) -> Self {
+    pub fn new(exec: AppPool, store: Option<std::sync::Arc<crate::blob_store::S3Store>>) -> Self {
         let tx_factory = setjoin_authz::principals::TxFactory::new(exec.clone());
         Self {
             exec,
@@ -287,7 +284,7 @@ impl Intercept for OfficeRoute {
             }
             let value = serde_json::json!({"BaseFileName":p["name"],"OwnerId":p["spaceId"].to_string(),"Size":p["size"],"UserId":p["actorUserId"].to_string(),"UserFriendlyName":"Setjoin user","Version":p["versionId"].to_string(),"SupportsLocks":true,"SupportsUpdate":true,"UserCanWrite":p["canWrite"],"ReadOnly":p["canWrite"]==false});
             crate::jmap::reply::response(
-                crate::recovery::json_line(&value),
+                setjoin_http_wire::json_line(&value),
                 c.identity.proto,
                 request_id.clone(),
             )
@@ -338,7 +335,7 @@ async fn put_file(
     factory: setjoin_authz::principals::TxFactory,
     p: setjoin_office::Launch,
     token: String,
-    store: Option<std::sync::Arc<crate::recovery_worker::S3Store>>,
+    store: Option<std::sync::Arc<crate::blob_store::S3Store>>,
 ) -> Response<Body> {
     use sha2::{Digest, Sha256};
     let path = decoded_path(r.uri().path());
@@ -456,7 +453,7 @@ async fn put_file(
     match command_result(result, &path, c.identity.proto, &request_id) {
         Ok(value) => {
             let mut reply = crate::jmap::reply::response(
-                crate::recovery::json_line(&value),
+                setjoin_http_wire::json_line(&value),
                 c.identity.proto,
                 request_id.clone(),
             );
@@ -476,7 +473,7 @@ async fn stage_chunk(
     factory: &setjoin_authz::principals::TxFactory,
     user: &setjoin_authz::principals::UserPrincipal,
     p: &setjoin_office::Launch,
-    store: &std::sync::Arc<crate::recovery_worker::S3Store>,
+    store: &std::sync::Arc<crate::blob_store::S3Store>,
     bytes: &[u8],
     path: &str,
     c: &RequestContext,

@@ -29,10 +29,7 @@ use worker::worker;
 
 pub struct JmapServices {
     pub worker: WorkerPool,
-    pub store: Option<Arc<crate::recovery_worker::S3Store>>,
-    pub continuity_boot: Option<String>,
-    /// Continuity/get|present signer, loaded together with `continuity_boot` (#377).
-    pub continuity_signer: Option<Arc<family::ContinuitySigner>>,
+    pub store: Option<Arc<crate::blob_store::S3Store>>,
     pub attachment_signer: Option<Arc<transfer::Signer>>,
     pub grace: i32,
     pub quota: i64,
@@ -49,8 +46,6 @@ impl JmapServices {
             hostname,
             max_upload,
             store: None,
-            continuity_boot: None,
-            continuity_signer: None,
             attachment_signer: None,
             grace: 1440,
             quota: 0,
@@ -84,22 +79,7 @@ impl JmapServices {
                 transfer::Signer::from_master(&master).ok().map(Arc::new)
             }
         };
-        match domain::recovery::continuity_from_env() {
-            Some((boot, signer)) => {
-                services.continuity_boot = Some(boot);
-                services.continuity_signer = Some(Arc::new(signer));
-            }
-            None => {
-                eprintln!(
-                    "setjoin-gateway: continuity signing key unavailable; Continuity/* disabled"
-                );
-                crate::metrics::CONTINUITY_SIGNER_MISSING
-                    .store(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        services.store = crate::recovery_worker::S3Store::from_env()
-            .ok()
-            .map(Arc::new);
+        services.store = crate::blob_store::S3Store::from_env().ok().map(Arc::new);
         services.grace = std::env::var("BLOB_RECLAIM_GRACE_MINUTES")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -159,8 +139,6 @@ fn domain_commands<K: KeySource + 'static>(
                 .store
                 .clone()
                 .map(|store| Arc::new(GatewayJmapObjectStore(store)) as _),
-            continuity_boot: s.continuity_boot.clone(),
-            continuity_signer: s.continuity_signer.clone(),
             attachment_signer: s.attachment_signer.clone(),
             grace: s.grace,
             quota: s.quota,

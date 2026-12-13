@@ -7,8 +7,8 @@
 //! with the actor and the live domain scope inside the reducer/SELECT predicate
 //! (`admin_can_reach_mailbox`). Imports use `setjoin_mailboxes::mimeutil`.
 //! Exports use `setjoin_mailboxes::ziparchive::ZipStream`. See the crate DOX.
+use crate::blob_store::ObjectStore;
 use crate::mailboxes::{segment, segment_path, worker_write_contract};
-use crate::recovery_worker::ObjectStore;
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use bytes::Bytes;
 use hyper::{Method, Request, Response};

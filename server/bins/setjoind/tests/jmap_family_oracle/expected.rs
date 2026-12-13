@@ -30,7 +30,7 @@ impl<'a> Call<'a> {
     fn invalid(&self, detail: &str) -> Result<Answer<'a>> {
         self.fail("invalidArguments", 400, detail)
     }
-    pub(super) fn expected(&self, e: &mut Effects, actual: &Value) -> Result<Answer<'a>> {
+    pub(super) fn expected(&self, e: &mut Effects) -> Result<Answer<'a>> {
         if self.step != Step::Setup {
             match self.case.kind {
                 "delegate-insufficient" if self.method == "Calendar/shareSet" => {
@@ -81,9 +81,6 @@ impl<'a> Call<'a> {
                 _ => {}
             }
         }
-        if self.case.family == "continuity" {
-            return self.continuity(e, actual);
-        }
         if self.case.family == "calendar_event" {
             return self.calendar_event(e);
         }
@@ -117,8 +114,6 @@ mod calendar_event;
 mod collaboration;
 #[path = "contacts.rs"]
 mod contacts;
-#[path = "continuity.rs"]
-mod continuity;
 #[path = "reminder.rs"]
 mod reminder;
 #[path = "tasks.rs"]

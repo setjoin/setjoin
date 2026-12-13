@@ -1223,7 +1223,7 @@ async fn metrics_expose_active_gauges_without_retired_proxy_counters() {
     let initial_body = body_bytes(initial).await;
     let initial_text = std::str::from_utf8(&initial_body).unwrap();
     assert!(initial_text.contains("# TYPE setjoin_worm_arm_dead_letters gauge"));
-    assert!(initial_text.contains("# TYPE setjoin_gateway_jmap_continuity_signer_missing gauge"));
+    assert!(!initial_text.contains("setjoin_gateway_jmap_continuity_signer_missing"));
     assert!(!initial_text.contains("proxied_to_go"));
     for (method, path, take) in [
         ("GET", HEALTH_PATH, "no"),

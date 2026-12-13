@@ -1,4 +1,4 @@
-//! Live F08 update, recovery, offline distribution and deployment cases.
+//! Live F08 update, offline distribution and deployment cases.
 //! Each attempt gets its own transaction window, including the first request of a retry.
 use super::{airgap, deploy, Effects, SERIAL};
 use crate::common::{self, admin_cases as admin, commit::CommitCut, BoxError};
@@ -15,10 +15,8 @@ use setjoind::{Config, Gateway, RouteTable};
 use std::{sync::Arc, time::Duration};
 use tokio_postgres::Client;
 
-mod accept;
 mod cases;
 mod clients;
-mod recovery;
 mod upgrades;
 mod wizard;
 use cases::{specs, token, Case};
@@ -30,7 +28,6 @@ struct Attempt<'a> {
     case: &'a Case,
     path: &'a str,
     body: &'a str,
-    bearer: &'a str,
     actor: &'a Account,
     other: &'a Account,
     window: &'a admin::Window<'a>,
@@ -51,13 +48,7 @@ impl Attempt<'_> {
         let observed = self.after["notify_intents"]
             .as_array()
             .ok_or("notification intents")?;
-        let mut ordered = effects.notify.clone();
-        // Listeners are drained by channel. The reducer broadcasts the
-        // incident result only after the mailbox transaction's state change.
-        if self.action == "recovery-accept" && ordered.len() == 3 {
-            ordered.rotate_left(1);
-        }
-        for event in ordered {
+        for event in &effects.notify {
             let seen = observed
                 .get(prior.len())
                 .ok_or("missing durable notification intent")?;
@@ -97,7 +88,6 @@ impl Attempt<'_> {
             return self.reply.problem(&check::problem(403, "", "Forbidden"));
         }
         match self.action.split_once('-').map(|(group, _)| group) {
-            Some("recovery") => self.recovery(expected, effects).await,
             Some("deploy") => self.deployment(),
             Some("upgrades") => self.upgrades(expected, effects).await,
             // The offline fixture checks the reply and every file together.
@@ -138,22 +128,14 @@ async fn snapshot(
     if action.starts_with("deploy-") {
         wizard::tables(&mut queries);
     }
-    if action.starts_with("upgrades-") || action.starts_with("recovery-") {
-        queries.push(("notify_intents",format!("SELECT to_jsonb(r)::text FROM notify_intents r WHERE channel IN ('mail_recovery_incident_changed','tag:{}','tag:{}','sync','upgrade_recovery_set_changed','upgrade_intent_changed','upgrade_changed') ORDER BY id",a.mailbox,b.mailbox)));
-    }
     if action.starts_with("upgrades-") {
+        queries.push(("notify_intents",format!("SELECT to_jsonb(r)::text FROM notify_intents r WHERE channel IN ('tag:{}','tag:{}','sync','upgrade_recovery_set_changed','upgrade_intent_changed','upgrade_changed') ORDER BY id",a.mailbox,b.mailbox)));
         upgrades::tables(&mut queries);
-    }
-    if action.starts_with("recovery-") {
-        recovery::tables(&mut queries, a, b);
     }
     for (name, sql) in queries {
         tables[name] = json!(super::rows(owner, &sql)
             .await
             .map_err(|err| format!("reading {name}: {err}"))?);
-    }
-    if action == "recovery-accept" {
-        accept::check_messages(&tables)?;
     }
     Ok(tables)
 }
@@ -274,38 +256,28 @@ impl Harness {
         let worker = db.worker.as_deref().ok_or("DB_WORKER_DSN required")?;
         let exec =
             common::patient_exec(db.app_dsn(), 4)?.with_audit_keys("22".repeat(32), String::new());
+        let dsn = if matches!(fault, Some("commit-before" | "commit-after")) {
+            let cut = if fault == Some("commit-after") {
+                CommitCut::AfterCommit
+            } else {
+                CommitCut::BeforeCommit
+            };
+            if let Ok(path) = std::env::var("GOFREE_RESOURCE_LEDGER") {
+                use std::io::Write;
+                writeln!(std::fs::OpenOptions::new().append(true).open(path)?,"Owned in-process platform COMMIT test proxy ({cut:?}), joined or aborted after case")?;
+            }
+            let (dsn, task) = common::commit::commit_cut_proxy(worker, cut).await;
+            commit_wire = Some(task);
+            dsn
+        } else {
+            worker.to_owned()
+        };
         let mut adapter =
             PlatformUpdatesRoute::new(exec, Arc::new(common::recovery_keys()), "mailserver".into())
                 .with_worker(
-                    common::patient_worker(worker, 4)?
-                        .with_audit_keys("22".repeat(32), String::new()),
-                );
-        if action.starts_with("recovery-") {
-            let dsn = if matches!(fault, Some("commit-before" | "commit-after")) {
-                let cut = if fault == Some("commit-after") {
-                    CommitCut::AfterCommit
-                } else {
-                    CommitCut::BeforeCommit
-                };
-                if let Ok(path) = std::env::var("GOFREE_RESOURCE_LEDGER") {
-                    use std::io::Write;
-                    writeln!(std::fs::OpenOptions::new().append(true).open(path)?,"Owned in-process platform COMMIT test proxy ({cut:?}), joined or aborted after case")?;
-                }
-                let (dsn, task) = common::commit::commit_cut_proxy(worker, cut).await;
-                commit_wire = Some(task);
-                dsn
-            } else {
-                worker.to_owned()
-            };
-            adapter = adapter
-                .with_recovery(
                     common::patient_worker(&dsn, if commit_wire.is_some() { 1 } else { 4 })?
                         .with_audit_keys("22".repeat(32), String::new()),
-                    true,
-                    Some(db.direct.clone()),
-                )
-                .await;
-        }
+                );
         if action.starts_with("deploy-") {
             let pin = peer.map(|p| p.host_key.clone()).unwrap_or_default();
             adapter = adapter
@@ -412,7 +384,7 @@ impl Route<'_> {
         let (action, label, fault) = (self.action, self.label, self.fault);
         let prior = receipts(owner).await?;
         let mut before = snapshot(owner, action, a, b).await?;
-        let prior_intents = before.get("notify_intents").cloned();
+        let prior_intents = before.get("work_intents").cloned();
         let mut channels = Vec::<String>::new();
         if action.starts_with("updates-") {
             channels.extend(["update_available".into(), "work".into()]);
@@ -422,14 +394,6 @@ impl Route<'_> {
                 "upgrade_recovery_set_changed".into(),
                 "upgrade_changed".into(),
                 "upgrade_intent_changed".into(),
-            ]);
-        }
-        if action.starts_with("recovery-") {
-            channels.extend([
-                "mail_recovery_incident_changed".into(),
-                format!("tag:{}", a.mailbox),
-                format!("tag:{}", b.mailbox),
-                "sync".into(),
             ]);
         }
         let mut listeners = vec![];
@@ -476,7 +440,6 @@ impl Route<'_> {
             case: self.case,
             path: self.path,
             body: self.body,
-            bearer: self.bearer,
             actor: a,
             other: b,
             window: &observed,
@@ -508,24 +471,15 @@ impl Route<'_> {
         observed.verify(&effects.audit, &effects.alerts)?;
         check::same("notifications", &json!(effects.notify), &json!(seen))?;
         verify_receipts(&observed, &prior, &mut effects, operation.as_deref()).await?;
-        if fault.is_some() && action.starts_with("recovery-") {
-            let prior = receipts(owner).await?;
+        if fault.is_some() {
             // Listener::drain deletes only this attempt's new outbox rows.
             // Require every preexisting row to survive delivery unchanged.
-            before["notify_intents"] = prior_intents.ok_or("prior recovery intents")?;
-            let check_window = admin::Window::open(db, owner).await?;
-            // The cut proxy is intentionally one-shot. A normal connection
-            // must see precisely the result that survived COMMIT.
-            let healthy = Harness::start(db, action, None, None, None).await?;
-            recovery::after_failure(healthy.address, self.bearer, &before).await?;
-            healthy.close().await;
-            let observed = check_window.collect().await?;
-            observed.verify(&[], &[])?;
-            verify_receipts(&observed, &prior, &mut Effects::default(), None).await?;
+            before["work_intents"] = prior_intents.ok_or("prior work intents")?;
+            let healthy = db.connect().await?;
             check::same(
                 "post-failure read",
                 &before,
-                &snapshot(owner, action, a, b).await?,
+                &snapshot(&healthy, action, a, b).await?,
             )?;
         }
 
@@ -566,9 +520,6 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
         .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)));
     // Resolve `{{timeline}}` and `{{now[+-]Nh}}` in a request body.
     let mut sent_body = case.body.clone();
-    sent_body = sent_body
-        .replace("{{admin-mailbox}}", &a.mailbox.to_string())
-        .replace("{{other-mailbox}}", &b.mailbox.to_string());
     if let Some((_, timeline)) = &control {
         sent_body = sent_body.replace("{{timeline}}", timeline);
     }
@@ -633,12 +584,12 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
         .collect::<Vec<_>>();
 
     // Use local DB fixtures to abort exactly the last write, or prevent the
-    // incident notification from becoming durable. Never replace a reducer.
+    // work notification from becoming durable. Never replace a reducer.
     let failure = match fault {
         Some("statement-failure") => Some(("rust_operation_receipts", "NEW.family='F08'")),
         Some("no-notify") => Some((
             "notify_intents",
-            "NEW.channel='mail_recovery_incident_changed'",
+            "NEW.channel='work' AND NEW.payload='updates.push_notify'",
         )),
         _ => None,
     };
@@ -696,6 +647,23 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
         };
         for turn in 0..=usize::from(label == "repeat") {
             request.exercise(&mut gateway, wizard.as_mut(), turn).await?;
+        }
+        if fault.is_some() {
+            // Read the seeded device through a fresh gateway after the one-shot
+            // proxy closes. The request must have no further durable effects.
+            let get = specs("updates-devices", "success", a.user, b.user).ok_or("post-push read")?;
+            let read = Route {
+                action: "updates-devices",
+                label: "after-push",
+                fault: None,
+                case: &get,
+                path: get.pattern,
+                body: "",
+                ..request
+            };
+            let mut healthy = Harness::start(&db, read.action, None, None, None).await?;
+            read.exercise(&mut healthy, None, 0).await?;
+            healthy.close().await;
         }
         if clients::read_fault(action, label).is_some() {
             let mut head = specs(action, label, a.user, b.user).ok_or("HEAD read fixture")?;
@@ -765,38 +733,4 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
     owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;")).await?;
 
     result.map_err(|err| format!("{action}/{label}: {err}").into())
-}
-
-#[test]
-fn recovery_accept_checks_reply_and_submission_fields_on_every_message() -> Result<(), BoxError> {
-    let row = json!({
-        "id": 42, "raw_ref": "recovered", "reply_parent_id": null,
-        "reply_parent_received_at": null, "submission_handed_off": null,
-    });
-    let snapshot = json!({"messages": [row]});
-    accept::check_messages(&snapshot)?;
-    assert_eq!(snapshot["messages"][0], row);
-
-    for (column, value) in [
-        ("reply_parent_id", json!(1)),
-        ("reply_parent_received_at", json!("2026-10-01T00:00:00Z")),
-        ("submission_handed_off", json!(false)),
-    ] {
-        let mut missing = json!({"messages":[row,row]});
-        assert_eq!(
-            missing["messages"][1]
-                .as_object_mut()
-                .ok_or("test message row")?
-                .remove(column),
-            Some(Value::Null)
-        );
-        let error = accept::check_messages(&missing).unwrap_err();
-        assert!(error.to_string().contains(column));
-
-        let mut unexpected = json!({"messages":[row,row]});
-        unexpected["messages"][1][column] = value;
-        let error = accept::check_messages(&unexpected).unwrap_err();
-        assert!(error.to_string().contains(column));
-    }
-    Ok(())
 }

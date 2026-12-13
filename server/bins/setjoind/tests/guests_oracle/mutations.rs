@@ -230,7 +230,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
             issuer: "mailserver".into(),
             lifecycle: None,
             delivery: Some(Arc::new(
-                setjoin_worker_adapters::recovery_worker::S3Store::new(
+                setjoin_worker_adapters::blob_store::S3Store::new(
                     &format!("http://{s3}"),
                     "mailblobs",
                     "test-access",
