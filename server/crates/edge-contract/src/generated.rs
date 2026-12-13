@@ -4809,8 +4809,11 @@ pub struct RoleMember {
         deserialize_with = "deserialize_optional_nullable"
     )]
     pub domain_override: Option<Option<i64>>,
-    #[serde(rename = "grantedBy")]
-    pub granted_by: i64,
+    #[serde(
+        rename = "grantedBy",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub granted_by: Option<i64>,
     #[serde(rename = "grantedAt")]
     pub granted_at: String,
     #[serde(

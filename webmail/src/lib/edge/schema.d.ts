@@ -3290,8 +3290,8 @@ export interface components {
             userEmail: string;
             displayName: string;
             domainOverride?: number | null;
-            /** Format: int64 */
-            grantedBy: number;
+            /** @description Administrator ID, or null for an SSO assignment. */
+            grantedBy: number | null;
             grantedAt: string;
             expiresAt?: string | null;
             manageable?: boolean;

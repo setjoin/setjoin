@@ -2722,6 +2722,8 @@ const en: Record<string, string> = {
   "admin.roles.member_added": "Member added.",
   "admin.roles.member_removed": "Member removed.",
   "admin.roles.no_members": "No members assigned.",
+  "admin.roles.granted_sso": "Granted via SSO",
+  "admin.roles.granted_by": "Granted by administrator #{id}",
   "admin.roles.scope_inherit": "Inherit from role",
   "admin.roles.expiring_soon": "Expiring soon",
   "admin.roles.never": "Never",

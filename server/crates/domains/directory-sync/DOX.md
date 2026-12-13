@@ -85,10 +85,13 @@ need `application/scim+json` or `application/json`), then the handler. Source id
 generation come only from the token row; every read filters `source_id` and every write
 passes the fence to the existing reducers (`identity_source_scim_apply`,
 `scim_upsert_group`, `scim_apply_group_members`, `scim_remove_group_members`,
-`scim_delete_group`). Reads and reducers run autocommit on the worker credential
-(`DB_WORKER_DSN`, else `DB_DSN`); token and group statements use the request credential,
-as Go's two pools. Group create is one statement (upsert + replace members) so it stays
-atomic like Go's transaction.
+`scim_delete_group`). The session check uses the request pool. SCIM token lookups,
+user and group reads and reducers use the worker pool. Group creation upserts
+the group and replaces its members in one statement.
+
+Return a SCIM 500 error for a failed user, group or membership read or a
+malformed row. Only a successful lookup with no match can produce a 404.
+An empty membership list requires a successful read of zero members.
 
 Welcome mail (POST /Users) and session revocation (`POST $SCIM_AUTHSERVER_URL/auth/scim/disable`
 with `INTERNAL_API_KEY`, default URL `http://localhost:8443`) are spawned after the
@@ -96,7 +99,7 @@ response, as Go's goroutines; both are best effort. Rust calls the `deliver` red
 Go's arguments and the same idempotency sentinel.
 
 The SCIM implementation includes the corrections in #172.
-empty list pages always marshal `"Resources":[]`; invalid or foreign `syncToken`
+Empty list pages always marshal `"Resources":[]`; invalid or foreign `syncToken`
 values return `400 invalidValue`; invalid boolean/integer filter values and
 `co`/`sw` on `active`/`id` return `400 invalidFilter`; `replace` with `"value":null`
 and no path returns `400 invalidValue` (never deactivating users); `POST /Users`

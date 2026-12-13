@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import {
+	type RoleMember,
 	adminPermissionCatalog,
 	adminListRoles,
 	adminGetRole,
@@ -43,6 +44,17 @@ describe('roles client', () => {
 
 	afterEach(() => {
 		vi.unstubAllGlobals();
+	});
+
+	it('keeps SSO grants and the administrator ID of manual grants in role details', async () => {
+		const grantedAt = '2026-01-01T00:00:00Z';
+		const members = [
+			{ userId: 1, userEmail: 'a@example.test', displayName: 'A', grantedAt, grantedBy: null },
+			{ userId: 2, userEmail: 'b@example.test', displayName: 'B', grantedAt, grantedBy: 72 }
+		] satisfies RoleMember[];
+		fetchMock.mockResolvedValueOnce(jsonResponse({ role: { id: 3, name: 'Auditor' }, members }));
+		const detail = await adminGetRole(3);
+		expect(detail.members).toStrictEqual(members);
 	});
 
 	it('lists roles via /api/admin/roles', async () => {

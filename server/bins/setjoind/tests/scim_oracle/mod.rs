@@ -142,6 +142,7 @@ fn refusal(action: &str, label: &str, status: u16, w: &World) -> Value {
         ("users-patch","bad-path")=>("invalidPath","Unsupported PATCH path: nickName".into()),
         (_,"null-active"|"object-active")=>(invalid,"Invalid value for active".into()),
         (_,"remove-active")=>("noTarget","Cannot remove required attribute: active".into()),
+        (_,"members-unavailable"|"bad-user-row"|"bad-group-row"|"bad-member-row")=>("","Query failed".into()),
         ("groups-create","invalid")=>(invalid,"displayName is required".into()),
         ("groups-create","foreign"|"unknown-member")=>("","Failed to create group".into()),
         ("groups-patch","unknown-member")=>("","PATCH failed".into()),
@@ -531,7 +532,28 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
                 .get::<_, i64>(0);
             let window = admin::Window::open(&db, &owner).await?;
             let from = jiff::Timestamp::now().as_second();
-            let reply = admin::Reply::read(send(&case.request).await?).await?;
+            // Only the private test database has a temporarily unavailable or mistyped column.
+            let change = match label {
+                "members-unavailable" => Some((
+                    "ALTER TABLE distribution_group_members RENAME COLUMN group_id TO unavailable_group_id",
+                    "ALTER TABLE distribution_group_members RENAME COLUMN unavailable_group_id TO group_id",
+                )),
+                "bad-user-row" | "bad-member-row" => Some((
+                    "ALTER TABLE user_identity_links RENAME COLUMN external_subject TO saved_subject; \
+                     ALTER TABLE user_identity_links ADD COLUMN external_subject integer DEFAULT 1",
+                    "ALTER TABLE user_identity_links DROP COLUMN external_subject; \
+                     ALTER TABLE user_identity_links RENAME COLUMN saved_subject TO external_subject",
+                )),
+                "bad-group-row" => Some((
+                    "ALTER TABLE distribution_groups RENAME COLUMN scim_external_id TO saved_scim_id; \
+                     ALTER TABLE distribution_groups ADD COLUMN scim_external_id integer DEFAULT 1",
+                    "ALTER TABLE distribution_groups DROP COLUMN scim_external_id; \
+                     ALTER TABLE distribution_groups RENAME COLUMN saved_scim_id TO scim_external_id",
+                )),
+                _ => None,
+            };
+            let response = common::with_read_fixture(&owner, change, send(&case.request)).await??;
+            let reply = admin::Reply::read(response).await?;
             let until = jiff::Timestamp::now().as_second();
             wait_effects(&owner, &sources, &calls, &case).await?;
             let window = window.collect().await?;

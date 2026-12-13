@@ -21,7 +21,7 @@ F05 covers `mailboxes` (19 routes), `migration` (16 routes),
   active assignments.
 - Reads run on the request pool (`mailbox_effective_type`, tag-sourced folder
   counts). `ListFolders` reads nullable `role` as `""` so user-created folders
-  are included rather than skipped (#206).
+  are included (#206). Reject the entire list if any row fails to decode.
 - Create and update use one receipted statement each. The target domain
   and admin scope are checked together. Create defaults a missing or nonpositive
   `quotaBytes` to 50 GiB (#206). Delete uses `rust_admin_mailbox_delete` on the
@@ -47,7 +47,8 @@ F05 covers `mailboxes` (19 routes), `migration` (16 routes),
 
 `POST /admin/mailboxes/{id}/import` and `GET /admin/mailboxes/{id}/export`
 use `crates/admin-adapters/src/mailbox_io.rs` and the `import_export.rs`
-database seam. Both use the worker credential after the permission check.
+database seam. Use scoped admin reads to resolve the mailbox, folder and
+export rows. The import reducer runs on the worker credential.
 Validate the positive ID, then the caller's reach, then the body.
 Owner-backed mailboxes use `admin_can_reach`. Owner-less mailboxes use
 `admin_effective_authority`. The reducer `import_message` receives the
@@ -55,6 +56,11 @@ actor and live domain scope and applies them to its INSERT. Export checks
 `admin_can_reach_mailbox` in the SELECT and rechecks reach every 50 messages.
 Authority revocation stops the stream.
 
+- Omit `folder_id` to import without a tag or export the whole mailbox.
+  An explicit value must be a positive integer (400 otherwise). Resolve it
+  to a tag in the same mailbox. Return 404 for a missing mapping and 500 for
+  a query or row error. Finish this check before storing objects or sending
+  export bytes. Decode all export rows before opening the response stream.
 - Multipart uploads have a 50 MiB limit. Use the first `file` and take
   `folder_id` from the query before the form. Malformed query strings or
   invalid UTF-8 form values fail with 400. Preserve uploaded message bytes.

@@ -8,6 +8,7 @@
 //! - Exercises `BlobGcWorker::tick()` in live mode proving Mark-and-Sweep GC invokes
 //!   `search_extracted_text_gc_sweep` automatically.
 
+use crate::common;
 use jiff::Timestamp;
 use setjoin_conformance::db_gate::{resolve as resolve_db_gate, DbGate};
 use setjoin_pg::WorkerPool;
@@ -1151,6 +1152,45 @@ async fn wave33_purge_consumer_ediscovery_consumer_and_ha_rpc_gateway_e2e() {
     ] {
         runtime.freshness_fence().set_watermark(c, new_gen, 0);
     }
+
+    let empty_scope = facade
+        .try_chat_search_actor(actor_id, &chat_tok, Some(-1), None, None, None)
+        .await;
+    assert_eq!(empty_scope.as_deref(), Some("[]"));
+
+    // Preserve the channel ID used by the membership lookup while changing its SQL type.
+    // An undecodable scope is a failed Tier 2 attempt, never a successful empty page.
+    let bad_channels = common::with_read_fixture(
+        &owner_client,
+        Some((
+            "ALTER TABLE public.chat_channel_members RENAME COLUMN channel_id TO saved_channel_id; \
+             ALTER TABLE public.chat_channel_members ADD COLUMN channel_id integer \
+               GENERATED ALWAYS AS (saved_channel_id::integer) STORED",
+            "ALTER TABLE public.chat_channel_members DROP COLUMN channel_id; \
+             ALTER TABLE public.chat_channel_members RENAME COLUMN saved_channel_id TO channel_id",
+        )),
+        facade.try_chat_search_actor(actor_id, &chat_tok, None, None, None, None),
+    )
+    .await
+    .expect("restore channel scope");
+    let bad_spaces = common::with_read_fixture(
+        &owner_client,
+        Some((
+            "ALTER TABLE public.drive_acl_grants RENAME COLUMN space_id TO saved_space_id; \
+             ALTER TABLE public.drive_acl_grants ADD COLUMN space_id bigint",
+            "ALTER TABLE public.drive_acl_grants DROP COLUMN space_id; \
+             ALTER TABLE public.drive_acl_grants RENAME COLUMN saved_space_id TO space_id",
+        )),
+        facade.try_drive_search_actor(actor_id, None, &drv_tok, None),
+    )
+    .await
+    .expect("restore drive scope");
+    assert!(
+        bad_channels.is_none() && bad_spaces.is_none(),
+        "must fall back to Tier 1 for failed scopes (chat fell back: {}, drive fell back: {})",
+        bad_channels.is_none(),
+        bad_spaces.is_none()
+    );
 
     let chat_raw = facade
         .try_chat_search_actor(actor_id, &chat_tok, None, None, None, None)

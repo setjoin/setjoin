@@ -88,6 +88,21 @@ async fn snapshot(
 }
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[tokio::test]
+async fn policies_rejects_bad_row() -> Result<(), BoxError> {
+    run("policy-list", "bad-policy-row").await
+}
+
+#[tokio::test]
+async fn departments_rejects_bad_row() -> Result<(), BoxError> {
+    run("dept-list", "bad-department-row").await
+}
+
+#[tokio::test]
+async fn department_tree_rejects_bad_row() -> Result<(), BoxError> {
+    run("dept-tree", "bad-department-row").await
+}
+
 pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     run_inner(action, label).await
@@ -134,6 +149,7 @@ fn refusal(action: &str, label: &str, path: &str, again: bool) -> Option<Value> 
     };
     Some(match (action, label) {
         (_, "denied") => denied(),
+        (_, "bad-policy-row" | "bad-department-row") => check::problem(500, loc, "database error"),
         ("dept-assign", "foreign" | "foreign-ou") => check::problem(
             403,
             path,
@@ -409,6 +425,15 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
             )
             .await?;
     }
+    if label == "bad-policy-row" {
+        // The first policy decodes correctly. A NULL element is distinct from a NULL filter.
+        owner
+            .execute(
+                "UPDATE email_address_policies SET cond_department=ARRAY[NULL]::text[] WHERE id=$1",
+                &[&P2],
+            )
+            .await?;
+    }
     let job_floor: i64 = owner
         .query_one(
             "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM eap_apply_jobs_id_seq",
@@ -644,7 +669,14 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
         for attempt in 0..=usize::from(label == "repeat") {
             let mut expected = snapshot(&owner, job_floor, t.user, b.user).await?;
             let window = admin::Window::open(&db, &owner).await?;
-            let reply = admin::Reply::read(send(body.clone()).await?).await?;
+            let change = (label == "bad-department-row").then_some((
+                "ALTER TABLE departments RENAME COLUMN sort_order TO saved_sort; \
+                 ALTER TABLE departments ADD COLUMN sort_order text DEFAULT 'invalid'",
+                "ALTER TABLE departments DROP COLUMN sort_order; \
+                 ALTER TABLE departments RENAME COLUMN saved_sort TO sort_order",
+            ));
+            let response = common::with_read_fixture(&owner, change, send(body.clone())).await??;
+            let reply = admin::Reply::read(response).await?;
             let window = window.collect().await?;
             let after = snapshot(&owner, job_floor, t.user, b.user).await?;
             let mut audits = Vec::new();

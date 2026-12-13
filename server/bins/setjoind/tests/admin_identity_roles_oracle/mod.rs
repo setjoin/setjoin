@@ -79,6 +79,7 @@ fn refusal(action: &str, label: &str, path: &str, again: bool) -> Option<Value> 
     let conflict = |detail| admin::typed(409, path, "conflict", "Conflict", detail);
     Some(match (action,label){
         (_,"denied")=>check::problem(403,"","Forbidden"),
+        ("roles","bad-role-row")=>check::problem(500,path,"database error"),
         ("role-create","foreign"|"scoped-wrong")=>forbid("scoped admin cannot create a role outside their domain"),
         ("role-create","invalid")|(_,"bad-json"|"folded")=>bad("invalid JSON"),
         ("role-create","empty")=>bad("role name is required"),
@@ -276,11 +277,12 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
                 | ("bulk-revoke", _)
         );
     if plain_member {
-        if (action, label) == ("role", "success") || (action, label) == ("role", "scoped") {
+        if action == "role" && matches!(label, "success" | "scoped" | "sso-member") {
+            let grantor = (label != "sso-member").then_some(a.user);
             owner
                 .execute(
                     "INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by,domain_override,expires_at,scope_type,scope_id) VALUES($1,$2,$3,$4,'2100-01-01T00:00:00Z','set',$5)",
-                    &[&t.user, &target_role, &a.user, &in_domain, &set],
+                    &[&t.user, &target_role, &grantor, &in_domain, &set],
                 )
                 .await?;
             owner
@@ -511,7 +513,14 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
             let mut expected = snapshot(&owner, &users).await?;
             let catalog=rows(&owner,r#"SELECT jsonb_build_object('key',permission_key,'category',category,'description',description,'isSensitive',is_sensitive)::text FROM admin_permissions ORDER BY category COLLATE "C", permission_key COLLATE "C""#).await?;
             let window = admin::Window::open(&db, &owner).await?;
-            let reply = admin::Reply::read(send(body.clone(), reason).await?).await?;
+            let change = (label == "bad-role-row").then_some((
+                "ALTER TABLE admin_role_groups RENAME COLUMN description TO saved_description; \
+                 ALTER TABLE admin_role_groups ADD COLUMN description integer DEFAULT 1",
+                "ALTER TABLE admin_role_groups DROP COLUMN description; \
+                 ALTER TABLE admin_role_groups RENAME COLUMN saved_description TO description",
+            ));
+            let response = common::with_read_fixture(&owner, change, send(body.clone(), reason)).await??;
+            let reply = admin::Reply::read(response).await?;
             let window = window.collect().await?;
             let after = snapshot(&owner, &users).await?;
             let mut audits = Vec::new();
@@ -579,6 +588,9 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
                                 .ok_or("seeded member")?;
                             let mut member = json!({"userId":user,"userEmail":email,"displayName":name,"grantedBy":a.user,"grantedAt":grant["at"],"manageable":manageable});
                             if user == t.user {
+                                if label == "sso-member" {
+                                    member["grantedBy"] = Value::Null;
+                                }
                                 member["expiresAt"] = json!("2100-01-01 00:00:00+00");
                                 member["scopeType"] = json!("set");
                                 member["scopeId"] = json!(set);

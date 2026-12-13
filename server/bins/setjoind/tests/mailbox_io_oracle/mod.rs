@@ -115,6 +115,9 @@ fn refusal(label: &str) -> Result<&'static str, BoxError> {
         "cross-tenant" => "target mailbox not within your administrative scope",
         "invalid-id" | "zero-id" => "invalid mailbox id",
         "missing" => "mailbox not found",
+        "folder-zero" | "folder-malformed" => "invalid folder id",
+        "folder-foreign" | "folder-missing" => "folder not found",
+        "folder-unavailable" | "bad-export-row" => "database error",
         "bad-query" => "invalid URL encoding",
         "bad-multipart" | "invalid-folder-text" => "invalid multipart form",
         "no-file" | "file-without-name" => "file required",
@@ -243,7 +246,14 @@ async fn exercise(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = tokio::spawn(gateway.serve(listener));
-    let folder = fx.folder.to_string();
+    let folder = if label == "folder-foreign" {
+        owner.query_one(
+            "INSERT INTO folders(mailbox_id,name,path) VALUES ($1, 'Projects', 'Projects') RETURNING id",
+            &[&fx.b.mailbox],
+        ).await?.get::<_, i64>(0)
+    } else {
+        fx.folder
+    }.to_string();
     let id_text = match p.target {
         Target::Raw(r) => r.to_owned(),
         _ => target_id.to_string(),
@@ -295,7 +305,21 @@ async fn exercise(
         let writes = Receipts::start(owner, "F05").await?;
         let mut commands = vec![];
         let start = clock(owner).await?;
-        let reply = Reply::read(send().await).await;
+        let change = match label {
+            "folder-unavailable" => Some((
+                "ALTER TABLE folders RENAME COLUMN name TO unavailable_folder_name",
+                "ALTER TABLE folders RENAME COLUMN unavailable_folder_name TO name",
+            )),
+            "bad-export-row" => Some((
+                "ALTER TABLE messages RENAME COLUMN raw_ref TO saved_ref; \
+                 ALTER TABLE messages ADD COLUMN raw_ref integer DEFAULT 1",
+                "ALTER TABLE messages DROP COLUMN raw_ref; \
+                 ALTER TABLE messages RENAME COLUMN saved_ref TO raw_ref",
+            )),
+            _ => None,
+        };
+        let response = common::with_read_fixture(owner, change, send()).await?;
+        let reply = Reply::read(response).await;
         let window = Window(start, clock(owner).await?);
         let after = snapshot(owner, fx).await?;
         let log = s3.take_log();

@@ -44,6 +44,12 @@ wildcards. Alias, quota and app-access changes require `users.create`.
 Resolve the primary mailbox and repeat ownership checks in the mutation.
 Use `set_app_entitlement` for application access.
 
+Return 500 when a required query or row decode fails, even after earlier
+valid rows. This includes user flags, aliases, app access and passwords,
+sessions, roles and their members, permission sources, departments and
+email address policies. Each user on a page requires one flags row.
+A missing primary mailbox and an unassigned department remain valid.
+
 The lifecycle adapter uses `users.create` for creation, CSV import and
 app-password revocation, `users.suspend` for updates, `users.delete` for
 deletion and `users.password_reset` for password and secure-account
@@ -69,6 +75,10 @@ permission classes and separation of duties before it commits the
 requested change and audit together. A bulk job can enqueue before the
 worker evaluates individual targets. The worker records `out_of_scope`
 on targets it cannot modify.
+
+`GET /admin/roles/{id}` includes every member. The required `grantedBy`
+field is the administrator ID for a manual grant and JSON `null` for an
+SSO assignment (V021).
 
 Scope sets require `scope_sets.manage`. Use
 `rust_admin_scope_*` reducers for membership and set changes. Validate

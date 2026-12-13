@@ -761,16 +761,13 @@ impl Session {
             let Some(meta) = meta_rows.first() else {
                 return Err(crate::messages::failure("mailbox disappeared"));
             };
-            let (Ok(total), Ok(mut uid_validity), Ok(mut next_uid)) = (
-                meta.try_get::<_, i64>(0),
-                meta.try_get::<_, i64>(1),
-                meta.try_get::<_, i64>(2),
-            ) else {
-                return Err(crate::messages::failure("metadata scan failed"));
-            };
-            let use_membership_uid: bool = meta.try_get(3).unwrap_or(false);
-            let highest_modseq: i64 = meta.try_get::<_, i64>(4).unwrap_or(1).max(1);
-            let mailbox_max_uid: i64 = meta.try_get::<_, i64>(5).unwrap_or(0).max(0);
+            let bad = |_| crate::messages::failure("metadata scan failed");
+            let total = meta.try_get(0).map_err(bad)?;
+            let mut uid_validity: i64 = meta.try_get(1).map_err(bad)?;
+            let mut next_uid: i64 = meta.try_get(2).map_err(bad)?;
+            let use_membership_uid: bool = meta.try_get(3).map_err(bad)?;
+            let highest_modseq = meta.try_get::<_, i64>(4).map_err(bad)?.max(1);
+            let mailbox_max_uid = meta.try_get::<_, i64>(5).map_err(bad)?.max(0);
             let uid_col = if use_membership_uid {
                 "mt.imap_uid"
             } else {
@@ -785,10 +782,10 @@ impl Session {
                 let fb = tx
                     .query(&fb_sql, &[(&tag_id, Type::INT8), (&mailbox_id, Type::INT8)])
                     .await?;
-                if let Some(max) = fb.first().and_then(|r| r.try_get::<_, i64>(0).ok()) {
-                    if max > 0 {
-                        next_uid = max;
-                    }
+                let max = fb.first().and_then(|r| r.try_get::<_, i64>(0).ok())
+                    .ok_or_else(|| crate::messages::failure("invalid fallback UID"))?;
+                if max > 0 {
+                    next_uid = max;
                 }
             }
             if uid_validity == 0 {
@@ -838,9 +835,7 @@ impl Session {
             })
         }
         .await;
-        let _ = tx.finish().await;
-
-        let Ok(snap) = snap_res else {
+        let (Ok(snap), Ok(())) = (snap_res, tx.finish().await) else {
             self.reply(tag, "NO Server error");
             return;
         };
@@ -1027,9 +1022,9 @@ pub(crate) async fn query_vanished_uids_in_tx(
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| crate::messages::failure("missing vanished array in vanished payload"))?
         .iter()
-        .filter_map(serde_json::Value::as_i64)
-        .filter(|uid| *uid > 0)
-        .collect();
+        .map(|value| value.as_i64().filter(|uid| *uid > 0))
+        .collect::<Option<_>>()
+        .ok_or_else(|| crate::messages::failure("invalid UID in vanished payload"))?;
     if let Some(ranges) = known_ranges {
         let max_uid = vanished.iter().copied().max().unwrap_or(0).max(star_uid);
         vanished.retain(|uid| crate::messages::uid_in_ranges(*uid, ranges, max_uid));

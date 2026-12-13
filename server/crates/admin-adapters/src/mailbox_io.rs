@@ -64,6 +64,28 @@ const RECHECK_EVERY: usize = 50;
 /// Parse query pairs in order and report malformed encoding.
 pub(crate) use setjoin_http_wire::query::parse_query;
 
+/// Only an omitted folder permits the default import or a whole-mailbox export.
+async fn resolve_folder(
+    factory: &TxFactory,
+    proof: &AdminPermissionProof,
+    mailbox: i64,
+    folder: Option<&str>,
+) -> Result<Option<i64>, (u16, &'static str)> {
+    let Some(raw) = folder else {
+        return Ok(None);
+    };
+    let id = raw
+        .parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or((400, "invalid folder id"))?;
+    db::folder_to_tag(factory, proof, mailbox, id)
+        .await
+        .map_err(|_| (500, "database error"))?
+        .map(Some)
+        .ok_or((404, "folder not found"))
+}
+
 /// UTF-8 form values and the uploaded message bytes.
 struct Upload {
     values: Vec<(String, String)>,
@@ -677,11 +699,14 @@ impl<K: KeySource + 'static, S: ObjectStore + 'static> Intercept for MailboxIoRo
                 Err(_) => return full(500, "database error"),
             }
             let (query, bad_query) = parse_query(r.uri().query());
+            if bad_query {
+                return full(400, "invalid URL encoding");
+            }
             let query_value = |name: &str| {
                 query
                     .iter()
                     .find(|(k, _)| k == name)
-                    .map(|(_, v)| v.clone())
+                    .map(|(_, v)| v.as_str())
             };
             match what {
                 Io::Import => {
@@ -689,9 +714,6 @@ impl<K: KeySource + 'static, S: ObjectStore + 'static> Intercept for MailboxIoRo
                     let Ok(form) = form else {
                         return full(400, "invalid multipart form");
                     };
-                    if bad_query {
-                        return full(400, "invalid multipart form");
-                    }
                     let Some((filename, data)) = form.file else {
                         return full(400, "file required");
                     };
@@ -699,14 +721,12 @@ impl<K: KeySource + 'static, S: ObjectStore + 'static> Intercept for MailboxIoRo
                         form.values
                             .iter()
                             .find(|(k, _)| k == "folder_id")
-                            .map(|(_, v)| v.clone())
+                            .map(|(_, v)| v.as_str())
                     });
-                    let mut tag = None;
-                    if let Some(folder) = folder.filter(|f| !f.is_empty()) {
-                        if let Some(fid) = folder.parse::<i64>().ok().filter(|f| *f > 0) {
-                            tag = db::folder_to_tag(&factory, &proof, mailbox, fid).await;
-                        }
-                    }
+                    let tag = match resolve_folder(&factory, &proof, mailbox, folder).await {
+                        Ok(tag) => tag,
+                        Err((status, detail)) => return full(status, detail),
+                    };
                     let filename = base_name(&filename);
                     let name = filename.to_lowercase();
                     let importer = Importer {
@@ -761,13 +781,14 @@ impl<K: KeySource + 'static, S: ObjectStore + 'static> Intercept for MailboxIoRo
                     ))
                 }
                 Io::Export => {
-                    let mbox = query_value("format").as_deref() == Some("mbox");
-                    let mut tag = None;
-                    if let Some(folder) = query_value("folder_id") {
-                        if let Some(fid) = folder.parse::<i64>().ok().filter(|f| *f > 0) {
-                            tag = db::folder_to_tag(&factory, &proof, mailbox, fid).await;
-                        }
-                    }
+                    let mbox = query_value("format") == Some("mbox");
+                    let tag =
+                        match resolve_folder(&factory, &proof, mailbox, query_value("folder_id"))
+                            .await
+                        {
+                            Ok(tag) => tag,
+                            Err((status, detail)) => return full(status, detail),
+                        };
                     let rows = match db::export_rows(&factory, &proof, scope, mailbox, tag).await {
                         Ok(rows) => rows,
                         Err(_) => return full(500, "database error"),

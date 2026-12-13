@@ -358,10 +358,10 @@ fn parse_store_flags(op: &str, flags: &str) -> Result<(Delta, bool), &'static st
         "FLAGS" => d.replace = true,
         _ => return Err("BAD Unknown STORE operator"),
     }
-    let flags = match (flags.strip_prefix('('), flags.ends_with(')')) {
-        (Some(inner), true) => inner.strip_suffix(')').unwrap(),
-        (None, false) => flags,
-        _ => return Err("BAD Invalid flag list"),
+    let flags = if let Some(inner) = flags.strip_prefix('(') {
+        inner.strip_suffix(')').ok_or("BAD Invalid flag list")?
+    } else {
+        flags
     };
     if flags.contains(['(', ')']) {
         return Err("BAD Invalid flag list");
@@ -1253,16 +1253,11 @@ impl Session {
                         &[(&tag_id, Type::INT8), (&mailbox_id, Type::INT8)],
                     )
                     .await?;
-                let next_uid = uid_bounds
-                    .first()
-                    .and_then(|r| r.try_get::<_, i64>(0).ok())
-                    .unwrap_or(1)
-                    .max(1);
-                let mailbox_max_uid = uid_bounds
-                    .first()
-                    .and_then(|r| r.try_get::<_, i64>(1).ok())
-                    .unwrap_or(0)
-                    .max(0);
+                let bounds = uid_bounds.first().ok_or_else(|| failure("missing UID bounds"))?;
+                let next_uid = bounds.try_get::<_, i64>(0)
+                    .map_err(|_| failure("invalid next UID"))?.max(1);
+                let mailbox_max_uid = bounds.try_get::<_, i64>(1)
+                    .map_err(|_| failure("invalid maximum UID"))?.max(0);
                 let max_active_uid = rows.iter().map(|r| r.msg.uid).max().unwrap_or(0);
                 let legacy_bound = if membership { 0 } else { mailbox_max_uid };
                 let star_uid = max_active_uid
@@ -1286,8 +1281,7 @@ impl Session {
                 Ok((rows, formatted))
             }
             .await;
-            let _ = tx.finish().await;
-            let Ok((rows, formatted)) = snap else {
+            let (Ok((rows, formatted)), Ok(())) = (snap, tx.finish().await) else {
                 self.reply(tag, "NO Server error");
                 return;
             };
@@ -1503,7 +1497,7 @@ impl Session {
             )
             .await
             .ok()?;
-        Some(decode_fetch_rows(&rows))
+        decode_fetch_rows(&rows).ok()
     }
 
     pub(crate) async fn search(&mut self, tag: &str, is_uid: bool, args: &str) {
@@ -1747,107 +1741,49 @@ fn fetch_rows_sql(use_membership_uid: bool) -> &'static str {
 
 /// Decode FETCH rows tolerantly so a single NULL `subject`, NULL `imap_uid`,
 /// or malformed address element never renders the mailbox unreadable (#227).
-pub(crate) fn decode_fetch_rows(rows: &[setjoin_pg::Row]) -> Vec<FetchRow> {
+fn decode_fetch_rows(rows: &[setjoin_pg::Row]) -> Result<Vec<FetchRow>, StatementFailure> {
     let mut out = Vec::with_capacity(rows.len());
     for (i, row) in rows.iter().enumerate() {
-        let Ok(id) = row.try_get::<_, i64>(0) else {
-            continue;
+        let bad = |_| failure("invalid fetch row");
+        let text = |i: usize| {
+            row.try_get::<_, Option<String>>(i)
+                .map(Option::unwrap_or_default)
+                .map_err(bad)
         };
-        let to_raw = row
-            .try_get::<_, Option<String>>(4)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let cc_raw = row
-            .try_get::<_, Option<String>>(5)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        let flag = |i: usize| {
+            row.try_get::<_, Option<bool>>(i)
+                .map(Option::unwrap_or_default)
+                .map_err(bad)
+        };
         out.push(FetchRow {
             msg: Msg {
-                id,
-                uid: row.try_get::<_, Option<i64>>(1).ok().flatten().unwrap_or(0),
+                id: row.try_get(0).map_err(bad)?,
+                uid: row.try_get::<_, Option<i64>>(1).map_err(bad)?.unwrap_or(0),
                 seq: i as i64 + 1,
-                read: row
-                    .try_get::<_, Option<bool>>(6)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(false),
-                flagged: row
-                    .try_get::<_, Option<bool>>(7)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(false),
-                answered: row
-                    .try_get::<_, Option<bool>>(8)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(false),
-                draft: row
-                    .try_get::<_, Option<bool>>(9)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(false),
-                deleted: row
-                    .try_get::<_, Option<bool>>(10)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(false),
-                modseq: row.try_get::<_, i64>(13).unwrap_or(1).max(1),
+                read: flag(6)?,
+                flagged: flag(7)?,
+                answered: flag(8)?,
+                draft: flag(9)?,
+                deleted: flag(10)?,
+                modseq: row.try_get::<_, i64>(13).map_err(bad)?.max(1),
             },
-            subject: row
-                .try_get::<_, Option<String>>(2)
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
-            from: row
-                .try_get::<_, Option<String>>(3)
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
-            to: decode_addresses(&to_raw),
-            cc: decode_addresses(&cc_raw),
-            size: row
-                .try_get::<_, Option<i64>>(11)
-                .ok()
-                .flatten()
-                .unwrap_or(0),
-            date: row
-                .try_get::<_, Option<String>>(12)
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
-            internal_date: row
-                .try_get::<_, Option<String>>(14)
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
-            message_id: row
-                .try_get::<_, Option<String>>(15)
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
-            in_reply_to: row
-                .try_get::<_, Option<String>>(16)
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
-            references_hdr: row
-                .try_get::<_, Option<String>>(17)
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
-            reply_to: row
-                .try_get::<_, Option<String>>(18)
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
+            subject: text(2)?,
+            from: text(3)?,
+            to: decode_addresses(&text(4)?),
+            cc: decode_addresses(&text(5)?),
+            size: row.try_get::<_, Option<i64>>(11).map_err(bad)?.unwrap_or(0),
+            date: text(12)?,
+            internal_date: text(14)?,
+            message_id: text(15)?,
+            in_reply_to: text(16)?,
+            references_hdr: text(17)?,
+            reply_to: text(18)?,
             body_text: String::new(),
             body_html: String::new(),
             raw_ref: String::new(),
         });
     }
-    out
+    Ok(out)
 }
 
 pub(crate) async fn read_fetch_rows_in_tx(
@@ -1860,7 +1796,7 @@ pub(crate) async fn read_fetch_rows_in_tx(
     let rows = tx
         .query(sql, &[(&tag_id, Type::INT8), (&mailbox_id, Type::INT8)])
         .await?;
-    Ok(decode_fetch_rows(&rows))
+    decode_fetch_rows(&rows)
 }
 
 #[derive(Default)]

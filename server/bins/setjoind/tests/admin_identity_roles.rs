@@ -11,6 +11,8 @@ macro_rules! case {
 }
 
 case!(roles_success, "roles", "success");
+case!(roles_rejects_bad_row, "roles", "bad-role-row");
+case!(role_includes_sso_member, "role", "sso-member");
 case!(roles_cross_tenant, "roles", "foreign");
 case!(roles_denied, "roles", "denied");
 case!(roles_invalid_input, "roles", "invalid");

@@ -38,7 +38,8 @@ model RoleMember {
   userEmail: string;
   displayName: string;
   domainOverride?: int64 | null;
-  grantedBy: int64;
+  /** Administrator ID, or null for an SSO assignment. */
+  grantedBy: int64 | null;
   grantedAt: string;
   expiresAt?: string | null;
   manageable?: boolean;

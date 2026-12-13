@@ -2756,6 +2756,8 @@ const de: Record<string, string> = {
   "admin.roles.member_added": "Mitglied hinzugefügt.",
   "admin.roles.member_removed": "Mitglied entfernt.",
   "admin.roles.no_members": "Keine Mitglieder zugewiesen.",
+  "admin.roles.granted_sso": "Über SSO zugewiesen",
+  "admin.roles.granted_by": "Zugewiesen durch Administrator #{id}",
   "admin.roles.scope_inherit": "Von Rolle übernehmen",
   "admin.roles.expiring_soon": "Läuft bald ab",
   "admin.roles.never": "Nie",

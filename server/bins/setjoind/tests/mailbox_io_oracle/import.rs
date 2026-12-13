@@ -131,7 +131,7 @@ pub(super) fn expected(p: &Plan, label: &str) -> Result<Import, BoxError> {
             ("one.eml", vec![M::plain()])
         }
         "trailing-slash-name" => ("inside.eml", vec![M::plain()]),
-        "folder" | "folder-form" | "folder-zero" | "folder-missing" => ("f.eml", vec![M::plain()]),
+        "folder" | "folder-form" => ("f.eml", vec![M::plain()]),
         "success-mbox" => (
             "box.mbox",
             vec![
@@ -171,7 +171,7 @@ pub(super) fn expected(p: &Plan, label: &str) -> Result<Import, BoxError> {
             let bad=M::failed(b"From: u@example.com\r\nMessage-ID: <bogus-1@e.com>\r\nContent-Type: text/plain; charset=bogus\r\n\r\ncaf\xe9\r\n\n".to_vec());
             ("cs.mbox", vec![M::latin(), M::sjis(), gbk, koi, bad])
         }
-        "headers" => (
+        "headers" | "headers-valid-cc" => (
             "h.eml",
             vec![message(
                 upload(p),
@@ -182,7 +182,12 @@ pub(super) fn expected(p: &Plan, label: &str) -> Result<Import, BoxError> {
             )
             .set(json!({
                 "from_name":"Doe, John","received_at":"1994-11-06T08:49:37+00:00",
-                "cc_addrs":[{"email":"a@b.co"},{"email":"???"},{"email":"c@d.co"}],
+                "cc_addrs": if label == "headers-valid-cc" {
+                    json!([{"email":"a@b.co"},{"email":"middle@example.org"},{"email":"c@d.co"}])
+                } else {
+                    // Invalid address lists are indivisible. Never guess recipients at commas.
+                    json!([])
+                },
                 "bcc_addrs":[{"name":"Hidden","email":"h@d.co"}],
                 "in_reply_to":"<a@b>","references_hdr":"<a@b> <c@d>"
             }))],

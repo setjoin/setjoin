@@ -10,6 +10,18 @@ case!(sp_legacy, "sp", "legacy");
 case!(sp_empty_bearer, "sp", "empty-bearer");
 case!(sp_wrong_scheme, "sp", "wrong-scheme");
 case!(users_list_success, "users-list", "success");
+case!(users_list_rejects_bad_row, "users-list", "bad-user-row");
+case!(users_get_rejects_bad_row, "users-get", "bad-user-row");
+case!(users_put_rejects_bad_row, "users-put", "bad-user-row");
+case!(users_patch_rejects_bad_row, "users-patch", "bad-user-row");
+case!(users_delete_rejects_bad_row, "users-delete", "bad-user-row");
+case!(groups_list_rejects_bad_row, "groups-list", "bad-group-row");
+case!(groups_get_rejects_bad_row, "groups-get", "bad-group-row");
+case!(
+    groups_patch_rejects_bad_row,
+    "groups-patch",
+    "bad-group-row"
+);
 case!(users_list_foreign, "users-list", "foreign");
 case!(users_list_invalid, "users-list", "invalid");
 case!(users_list_filter_eq, "users-list", "filter-eq");
@@ -92,6 +104,26 @@ case!(users_delete_hard, "users-delete", "hard");
 case!(users_delete_missing, "users-delete", "missing");
 case!(users_delete_repeat, "users-delete", "repeat");
 case!(groups_list_success, "groups-list", "success");
+case!(
+    groups_list_rejects_bad_member,
+    "groups-list",
+    "bad-member-row"
+);
+case!(
+    groups_get_rejects_bad_member,
+    "groups-get",
+    "bad-member-row"
+);
+case!(
+    groups_list_requires_all_members,
+    "groups-list",
+    "members-unavailable"
+);
+case!(
+    groups_get_requires_all_members,
+    "groups-get",
+    "members-unavailable"
+);
 case!(groups_list_foreign, "groups-list", "foreign");
 case!(groups_list_invalid, "groups-list", "invalid");
 case!(groups_list_page, "groups-list", "page");
