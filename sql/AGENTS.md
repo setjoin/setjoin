@@ -10,6 +10,7 @@ Owns reducer authority, schema/forward migrations, partitions, RLS and pgTAP. Re
 - [Features / Capabilities](DOX.md#features--capabilities) — domain schemas, reducers, RLS, blob GC, notify, and partitioning contracts in [DOX.md](DOX.md).
 - [Live RLS coverage](DOX.md#live-rls-coverage) — ordered DDL, denial and legitimate writer tests.
 - [Authentication and threat reducers](DOX.md#authentication-and-threat-reducers) — lockout, recovery, device and sign-in authority, worker grants, and pgTAP coverage.
+- [MAM policy transactions](DOX.md#rust-mam-data-transactions-311) cover scoped commands, evidence and commit-time notifications.
 - [Drive version checkouts](DOX.md#drive-version-checkouts) — serialize saves with checkout changes and replay conflicts by actor, source ref and base.
 - [Approval governance](DOX.md#approval-governance) — policy commands, delegation, request revisions, protected workflows, retention and expiry.
 - [Upgrade and application recovery](DOX.md#upgrade-and-application-recovery) — preserve operator backup proof and V333 migration checks.

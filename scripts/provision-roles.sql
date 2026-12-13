@@ -735,3 +735,26 @@ BEGIN
   END IF;
 END;
 $governance$;
+
+-- V335 MAM invokers. Keep the same ownership on fresh loads and repairs.
+DO $mam$
+DECLARE v_fn text;
+BEGIN
+  IF to_regprocedure('public.rust_mam_device_reachable(bigint,bigint)') IS NOT NULL THEN
+    FOREACH v_fn IN ARRAY ARRAY[
+      'public.rust_mam_notify(bigint,bigint,text)',
+      'public.rust_mam_device_reachable(bigint,bigint)',
+      'public.rust_mam_global_policy_set(jsonb)',
+      'public.rust_mam_group_policy_set(text,bigint,jsonb)',
+      'public.rust_mam_group_policy_delete(text,bigint,text)',
+      'public.rust_mam_device_policy_set(bigint,bigint,jsonb)',
+      'public.rust_mam_device_policy_delete(bigint,text,bigint)',
+      'public.rust_mam_device_event(bigint,bigint,boolean)'
+    ] LOOP
+      EXECUTE format('ALTER FUNCTION %s OWNER TO setjoin_owner', v_fn);
+      EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', v_fn);
+      EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO setjoin_app, setjoin_worker', v_fn);
+    END LOOP;
+  END IF;
+END;
+$mam$;

@@ -4,7 +4,8 @@ LOCK TABLE public.schema_migrations IN SHARE ROW EXCLUSIVE MODE;
 
 DO $preflight$
 BEGIN
-    IF (SELECT max(version) FROM public.schema_migrations) IS DISTINCT FROM 334 THEN
+    IF NOT EXISTS (SELECT FROM public.schema_migrations WHERE version = 334)
+       OR (SELECT max(version) FROM public.schema_migrations) NOT IN (334, 335) THEN
         RAISE EXCEPTION 'V335 requires the V334 schema';
     END IF;
     IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname=current_user AND
@@ -394,6 +395,210 @@ BEGIN
     RETURN v_result;
 END;
 $$;
+
+-- MAM commands (#779) run on the app role under FORCE RLS.
+-- Source: sql/reducers/rust_mam_notify.sql
+-- Preserve the compact wire payload and distinguish a rejected notification
+-- from a failed policy/event statement without exposing database diagnostics.
+CREATE OR REPLACE FUNCTION public.rust_mam_notify(p_device_id bigint, p_version bigint, p_action text)
+RETURNS void LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+    -- Empty global/group maps have no DML to enforce the writer policy.
+    IF NOT public.drive_has_admin_perm(NULLIF(current_setting('app.current_user_id', true), '')::bigint,
+                                       'mam.write') THEN
+        RAISE EXCEPTION 'MAM write required' USING ERRCODE = 'BZ002', HINT = '{"type":"forbidden"}';
+    END IF;
+    BEGIN
+        PERFORM pg_catalog.pg_notify('device_policy',
+            format('{"device_id":%s,"version":%s,"action":%s}', p_device_id, p_version, to_json(p_action)));
+    EXCEPTION WHEN OTHERS THEN
+        RAISE EXCEPTION 'MAM policy notification failed'
+            USING ERRCODE = SQLSTATE, HINT = '{"type":"mam_notify_failed"}';
+    END;
+END;
+$$;
+
+ALTER FUNCTION public.rust_mam_notify(bigint,bigint,text) OWNER TO setjoin_owner;
+REVOKE ALL ON FUNCTION public.rust_mam_notify(bigint,bigint,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.rust_mam_notify(bigint,bigint,text) TO setjoin_app, setjoin_worker;
+
+-- Source: sql/reducers/rust_mam_device_reachable.sql
+-- The adapter binds the live scope. A zero scope requires a global grant:
+-- FORCE RLS on devices/users deliberately hides other owners from the app.
+CREATE OR REPLACE FUNCTION public.rust_mam_device_reachable(p_device_id bigint, p_domain_scope bigint)
+RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
+    SELECT p_device_id IS NOT NULL AND CASE WHEN p_domain_scope = 0 THEN
+        public.admin_org_wide_grant(NULLIF(current_setting('app.current_user_id', true), '')::bigint,
+                                    ARRAY['mam.write'])
+    ELSE EXISTS (
+        SELECT 1 FROM public.devices dev JOIN public.users u ON u.id = dev.user_id
+        WHERE dev.id = p_device_id AND u.domain_id = p_domain_scope
+          AND public.admin_can_reach_perm(NULLIF(current_setting('app.current_user_id', true), '')::bigint,
+                                          dev.user_id, ARRAY['mam.write'])
+    ) END;
+$$;
+
+ALTER FUNCTION public.rust_mam_device_reachable(bigint,bigint) OWNER TO setjoin_owner;
+REVOKE ALL ON FUNCTION public.rust_mam_device_reachable(bigint,bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.rust_mam_device_reachable(bigint,bigint) TO setjoin_app, setjoin_worker;
+
+-- Source: sql/reducers/rust_mam_global_policy_set.sql
+-- Global MAM policy upsert transaction (#217). PostgreSQL's UNIQUE(device_id, policy_key)
+-- treats NULL device_id values as distinct, so a plain ON CONFLICT inserts duplicate
+-- global rows. Serialize per key in deterministic order with an advisory xact lock and
+-- UPDATE-then-INSERT so global policy keys never duplicate.
+CREATE OR REPLACE FUNCTION public.rust_mam_global_policy_set(p_policies jsonb)
+RETURNS bigint LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE v_key text; v_value text; v_count bigint;
+BEGIN
+ FOR v_key, v_value IN
+  SELECT key, value FROM jsonb_each_text(COALESCE(p_policies,'{}'::jsonb)) ORDER BY hashtext(key), key
+ LOOP
+  PERFORM pg_advisory_xact_lock(hashtext('mam_global_policy'), hashtext(v_key));
+  UPDATE device_policy
+     SET policy_value = v_value,
+         updated_at = now()
+   WHERE device_id IS NULL
+     AND policy_key = v_key;
+  IF NOT FOUND THEN
+   INSERT INTO device_policy(device_id,policy_key,policy_value,updated_at)
+   VALUES(NULL,v_key,v_value,now());
+  END IF;
+ END LOOP;
+ SELECT count(*) INTO v_count FROM device_policy WHERE device_id IS NULL;
+ PERFORM public.rust_mam_notify(0, v_count, 'policy_updated');
+ RETURN v_count;
+END;
+$$;
+
+ALTER FUNCTION public.rust_mam_global_policy_set(jsonb) OWNER TO setjoin_owner;
+REVOKE ALL ON FUNCTION public.rust_mam_global_policy_set(jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.rust_mam_global_policy_set(jsonb) TO setjoin_app, setjoin_worker;
+
+-- Source: sql/reducers/rust_mam_group_policy_set.sql
+-- Group/global policy configuration is organization-wide under mam.write.
+CREATE OR REPLACE FUNCTION public.rust_mam_group_policy_set(p_group_type text, p_group_id bigint, p_policies jsonb)
+RETURNS boolean LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+    INSERT INTO public.device_policy_groups(policy_key, policy_value, group_type, group_id, updated_at)
+    SELECT key, value, p_group_type, p_group_id, now()
+      FROM jsonb_each_text(COALESCE(p_policies, '{}'::jsonb))
+    ON CONFLICT (policy_key, group_type, group_id) DO UPDATE
+        SET policy_value = EXCLUDED.policy_value, updated_at = now();
+
+    PERFORM public.rust_mam_notify(0, 0, 'group_policy_updated');
+    RETURN true;
+END;
+$$;
+
+ALTER FUNCTION public.rust_mam_group_policy_set(text,bigint,jsonb) OWNER TO setjoin_owner;
+REVOKE ALL ON FUNCTION public.rust_mam_group_policy_set(text,bigint,jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.rust_mam_group_policy_set(text,bigint,jsonb) TO setjoin_app, setjoin_worker;
+
+-- Source: sql/reducers/rust_mam_group_policy_delete.sql
+CREATE OR REPLACE FUNCTION public.rust_mam_group_policy_delete(p_group_type text, p_group_id bigint, p_key text)
+RETURNS boolean LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+    DELETE FROM public.device_policy_groups
+     WHERE group_type = p_group_type AND group_id = p_group_id AND policy_key = p_key;
+    IF NOT FOUND THEN
+        RETURN false;
+    END IF;
+    PERFORM public.rust_mam_notify(0, 0, 'group_policy_updated');
+    RETURN true;
+END;
+$$;
+
+ALTER FUNCTION public.rust_mam_group_policy_delete(text,bigint,text) OWNER TO setjoin_owner;
+REVOKE ALL ON FUNCTION public.rust_mam_group_policy_delete(text,bigint,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.rust_mam_group_policy_delete(text,bigint,text) TO setjoin_app, setjoin_worker;
+
+-- Source: sql/reducers/rust_mam_device_policy_set.sql
+CREATE OR REPLACE FUNCTION public.rust_mam_device_policy_set(p_device_id bigint, p_domain_scope bigint, p_policies jsonb)
+RETURNS boolean LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+    v_key text;
+    v_value text;
+BEGIN
+    FOR v_key, v_value IN SELECT key, value FROM jsonb_each_text(COALESCE(p_policies, '{}'::jsonb)) LOOP
+        INSERT INTO public.device_policy(device_id, policy_key, policy_value, updated_at)
+        SELECT p_device_id, v_key, v_value, now()
+         WHERE public.rust_mam_device_reachable(p_device_id, p_domain_scope)
+        ON CONFLICT (device_id, policy_key) DO UPDATE
+            SET policy_value = EXCLUDED.policy_value, updated_at = now();
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Device not found' USING ERRCODE = 'BZ081', HINT = '{"type":"not_found"}';
+        END IF;
+    END LOOP;
+
+    -- Always recheck reach, including for empty maps. Losing it after the
+    -- final key must abort the map, not commit a false result.
+    INSERT INTO public.device_events(device_id, event_type, severity, details, occurred_at)
+    SELECT p_device_id, 'policy_applied', 'info',
+           jsonb_build_object('source', 'admin', 'keys', p_policies), clock_timestamp()
+     WHERE public.rust_mam_device_reachable(p_device_id, p_domain_scope);
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Device not found' USING ERRCODE = 'BZ081', HINT = '{"type":"not_found"}';
+    END IF;
+    PERFORM public.rust_mam_notify(p_device_id, 0, 'policy_updated');
+    RETURN true;
+END;
+$$;
+
+ALTER FUNCTION public.rust_mam_device_policy_set(bigint,bigint,jsonb) OWNER TO setjoin_owner;
+REVOKE ALL ON FUNCTION public.rust_mam_device_policy_set(bigint,bigint,jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.rust_mam_device_policy_set(bigint,bigint,jsonb) TO setjoin_app, setjoin_worker;
+
+-- Source: sql/reducers/rust_mam_device_policy_delete.sql
+CREATE OR REPLACE FUNCTION public.rust_mam_device_policy_delete(p_device_id bigint, p_key text, p_domain_scope bigint)
+RETURNS boolean LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+    DELETE FROM public.device_policy
+     WHERE device_id = p_device_id AND policy_key = p_key
+       AND public.rust_mam_device_reachable(device_id, p_domain_scope);
+    IF NOT FOUND THEN
+        RETURN false;
+    END IF;
+    PERFORM public.rust_mam_notify(p_device_id, 0, 'policy_updated');
+    RETURN true;
+END;
+$$;
+
+ALTER FUNCTION public.rust_mam_device_policy_delete(bigint,text,bigint) OWNER TO setjoin_owner;
+REVOKE ALL ON FUNCTION public.rust_mam_device_policy_delete(bigint,text,bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.rust_mam_device_policy_delete(bigint,text,bigint) TO setjoin_app, setjoin_worker;
+
+-- Source: sql/reducers/rust_mam_device_event.sql
+-- Lock/unlock are evidence-only actions. Derive the complete event here.
+CREATE OR REPLACE FUNCTION public.rust_mam_device_event(p_device_id bigint, p_domain_scope bigint, p_lock boolean)
+RETURNS boolean LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE
+    v_event text := CASE WHEN p_lock THEN 'device_locked' ELSE 'device_unlocked' END;
+BEGIN
+    INSERT INTO public.device_events(device_id, event_type, severity, details, occurred_at)
+    SELECT p_device_id, v_event, CASE WHEN p_lock THEN 'warn' ELSE 'info' END,
+           CASE WHEN p_lock THEN '{"locked_by":"admin"}'::jsonb ELSE '{"unlocked_by":"admin"}'::jsonb END,
+           clock_timestamp()
+     WHERE p_lock IS NOT NULL AND public.rust_mam_device_reachable(p_device_id, p_domain_scope);
+    IF NOT FOUND THEN
+        RETURN false;
+    END IF;
+    PERFORM public.rust_mam_notify(p_device_id, 0, v_event);
+    RETURN true;
+END;
+$$;
+
+ALTER FUNCTION public.rust_mam_device_event(bigint,bigint,boolean) OWNER TO setjoin_owner;
+REVOKE ALL ON FUNCTION public.rust_mam_device_event(bigint,bigint,boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.rust_mam_device_event(bigint,bigint,boolean) TO setjoin_app, setjoin_worker;
 
 -- Source: sql/reducers/smtp_outbound_settle.sql
 -- Only the outbound worker can report a remote DATA acceptance. The queue
@@ -2073,4 +2278,5 @@ BEGIN
 END;
 $worker_schema$;
 
-INSERT INTO public.schema_migrations(version,applied_at) VALUES (335,transaction_timestamp());
+INSERT INTO public.schema_migrations(version,applied_at) VALUES (335,transaction_timestamp())
+ON CONFLICT (version) DO NOTHING;

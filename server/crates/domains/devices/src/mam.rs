@@ -2,7 +2,7 @@
 use super::{deadline, done, envelope, invalid, sql, StatementFailure};
 use serde_json::{json, Value};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
-use setjoin_pg::{CommandOutcome, Rejection};
+use setjoin_pg::{CommandOutcome, Rejection, Row};
 
 /// Both Posture C policy layers under the verified admin proof.
 pub async fn list_policies(
@@ -64,37 +64,15 @@ pub async fn set_global(
         .await
 }
 
-/// A separate transaction, matching Go's checked post-commit notification.
-pub async fn notify(
-    factory: &TxFactory,
-    user: &UserPrincipal,
-    device: i64,
-    version: i64,
-    action: &str,
-    mut operation: [u8; 16],
-) -> CommandOutcome<(), StatementFailure> {
-    operation[15] ^= 0x80;
-    let payload = format!(
-        "{{\"device_id\":{device},\"version\":{version},\"action\":{}}}",
-        super::s(action)
-    );
-    let env = envelope(user.user(), user.generation(), operation, &payload);
-    factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &sql::MAM_NOTIFY,
-            &[&payload],
-            |rows| {
-                if rows.len() == 1 {
-                    Ok(())
-                } else {
-                    Err(invalid())
-                }
-            },
-        )
-        .await
+fn applied(rows: Vec<Row>) -> Result<bool, StatementFailure> {
+    let [row] = rows.as_slice() else {
+        return Err(invalid());
+    };
+    row.try_get(0).map_err(|_| invalid())
+}
+
+fn require_applied(rows: Vec<Row>) -> Result<(), StatementFailure> {
+    applied(rows)?.then_some(()).ok_or_else(invalid)
 }
 
 #[allow(clippy::type_complexity)]
@@ -137,13 +115,7 @@ pub async fn set_group(
             deadline(),
             &sql::MAM_SET_GROUP,
             &[&group, &id, &payload],
-            |rows| {
-                if rows.len() == 1 {
-                    Ok(())
-                } else {
-                    Err(invalid())
-                }
-            },
+            require_applied,
         )
         .await
 }
@@ -169,7 +141,7 @@ pub async fn delete_group(
             deadline(),
             &sql::MAM_DELETE_GROUP,
             &[&group, &id, &key],
-            |rows| Ok(!rows.is_empty()),
+            applied,
         )
         .await
 }
@@ -267,25 +239,20 @@ pub async fn events(
     )))
 }
 
-/// One evidence INSERT transaction, separately acknowledged before notification.
-/// Domain scope is re-derived in this statement; it never trusts stale resolution.
-#[allow(clippy::too_many_arguments)]
+/// Record lock/unlock evidence and publish the change in the same command.
 pub async fn log_event(
     factory: &TxFactory,
     user: &UserPrincipal,
     device: i64,
     domain_scope: i64,
-    event: &str,
-    severity: &str,
-    details: &Value,
+    lock: bool,
     operation: [u8; 16],
 ) -> CommandOutcome<bool, StatementFailure> {
-    let details = details.to_string();
     let env = envelope(
         user.user(),
         user.generation(),
         operation,
-        &format!("{device}\n{domain_scope}\n{event}\n{severity}\n{details}"),
+        &format!("{device}\n{domain_scope}\n{lock}"),
     );
     factory
         .run_user_write_contract_pipelined(
@@ -293,8 +260,8 @@ pub async fn log_event(
             &env,
             deadline(),
             &sql::MAM_LOG_EVENT,
-            &[&device, &event, &severity, &details, &domain_scope],
-            |rows| Ok(!rows.is_empty()),
+            &[&device, &domain_scope, &lock],
+            applied,
         )
         .await
 }
@@ -321,19 +288,25 @@ pub async fn set_device(
             deadline(),
             &sql::MAM_SET_DEVICE,
             &[&device, &domain_scope, &payload],
-            |rows| {
-                if rows.len() == 1 {
-                    Ok(())
-                } else {
-                    Err(invalid())
-                }
-            },
+            require_applied,
         )
         .await
 }
 
+pub fn failure_detail(error: &Rejection<StatementFailure>) -> &'static str {
+    match error {
+        Rejection::Statement(e) | Rejection::Body(e)
+            if e.hint.as_deref() == Some(r#"{"type":"mam_notify_failed"}"#) =>
+        {
+            "policy-change notification failed"
+        }
+        _ => "database error",
+    }
+}
+
 pub fn out_of_scope(error: &Rejection<StatementFailure>) -> bool {
-    matches!(error, Rejection::Statement(e) | Rejection::Body(e) if e.sqlstate.as_deref() == Some("BZ081"))
+    matches!(error, Rejection::Statement(e) | Rejection::Body(e) if e.sqlstate.as_deref() == Some("BZ081")
+            && e.hint.as_deref() == Some(r#"{"type":"not_found"}"#))
 }
 
 pub async fn delete_device(
@@ -357,7 +330,7 @@ pub async fn delete_device(
             deadline(),
             &sql::MAM_DELETE_DEVICE,
             &[&device, &key, &domain_scope],
-            |rows| Ok(!rows.is_empty()),
+            applied,
         )
         .await
 }

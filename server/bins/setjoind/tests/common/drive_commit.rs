@@ -18,6 +18,16 @@ pub async fn commit_cut_proxy(
     dsn: &str,
     cut: CommitCut,
 ) -> (String, JoinHandle<io::Result<CommitCut>>) {
+    commit_cut_proxy_for(dsn, cut, None).await
+}
+
+/// Optionally require the named reducer in this write transaction. A cut on
+/// an unrelated COMMIT cannot prove rollback of the intended mutation.
+pub async fn commit_cut_proxy_for(
+    dsn: &str,
+    cut: CommitCut,
+    reducer: Option<&'static str>,
+) -> (String, JoinHandle<io::Result<CommitCut>>) {
     let config: tokio_postgres::Config = dsn.parse().unwrap();
     let host = match config.get_hosts().first() {
         Some(tokio_postgres::config::Host::Tcp(host)) => host.clone(),
@@ -70,6 +80,8 @@ pub async fn commit_cut_proxy(
 
         let requests = async {
             let mut readonly = true;
+            let target = reducer.map(|name| format!("SELECT {name}("));
+            let mut matches = 0;
             loop {
                 let tag = client_read.read_u8().await?;
                 let len = client_read.read_u32().await?;
@@ -78,10 +90,26 @@ pub async fn commit_cut_proxy(
                 }
                 let mut body = vec![0; len as usize - 4];
                 client_read.read_exact(&mut body).await?;
+                if tag == b'P' && !readonly {
+                    // Parse carries a NUL-terminated statement name, then the SQL.
+                    let sql = body.split(|b| *b == 0).nth(1);
+                    if target
+                        .as_ref()
+                        .is_some_and(|prefix| sql.is_some_and(|q| q.starts_with(prefix.as_bytes())))
+                    {
+                        matches += 1;
+                    }
+                }
                 if tag == b'Q' && body.starts_with(b"BEGIN") {
+                    matches = 0;
                     readonly = body.windows(9).any(|w| w == b"READ ONLY");
                 }
                 if tag == b'Q' && body == b"COMMIT\0" && !readonly {
+                    if target.is_some() && matches != 1 {
+                        return Err(io::Error::other(
+                            "expected exactly one target reducer before COMMIT",
+                        ));
+                    }
                     write_commit.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
                 if tag == b'Q' && body == b"COMMIT\0" && !readonly && cut == CommitCut::BeforeCommit

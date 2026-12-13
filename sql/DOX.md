@@ -2270,16 +2270,28 @@ inline SQL (follow-up: retire it). Server contract:
 
 ## Rust MAM data transactions (#311)
 
-`rust_mam_global_policy_set` and `rust_mam_group_policy_set` own MAM policy map
-transactions with invoker rights and the verified admin actor GUC.
+V335 installs the [MAM reducers](reducers/README.md#rust-mam-data-transactions-311)
+as `setjoin_owner`-owned invokers with fixed search paths. The app supplies
+the verified actor GUC and live domain restriction. FORCE RLS remains active.
+Global and group policy writes accept `mam.write` including domain grants.
 `rust_mam_global_policy_set` serializes per key in `ORDER BY hashtext(key), key`
-order with `pg_advisory_xact_lock` and UPDATE-then-INSERT so `device_id IS NULL`
-global keys update in place without duplicating rows (#217). Checked
-notification remains a separate transaction. See the [device contract and tests](../server/crates/domains/devices/DOX.md).
+order with `pg_advisory_xact_lock` and UPDATE-then-INSERT so NULL-device
+keys update in place without duplicating rows (#217).
 
-`rust_mam_device_policy_set` mirrors the per-device map transaction with the live
-domain reach in each UPSERT. BZ081 rolls the entire map back when the device has
-left scope. Evidence insertion and notification follow in separate transactions.
+`rust_mam_device_reachable` checks global authority for zero scope and
+otherwise checks the stored owner and domain under the actor's grant.
+Device set checks every UPSERT and repeats the check on the `device_events`
+insert, even for an empty map. Missing evidence raises BZ081 and rolls
+back the map. Lock/unlock derive severity and details in SQL. A missing
+delete or unreachable event returns false without notifying. Successful
+writes call `rust_mam_notify` in the same transaction. It preserves the
+compact `device_policy` payload and tags notification errors for the
+[HTTP adapter](../server/crates/admin-adapters/DOX.md#mam-routes).
+No MAM command records an operation receipt.
+
+Run [policy tests](tests/rust_mam_policy.pg), [registry projection](tests/mam_device_projection.pg)
+and the [HTTP fault tests](../server/bins/setjoind/tests/mam_oracle/mod.rs)
+for rollback, both COMMIT cuts, audit, evidence and listener checks.
 
 ### Rust Compliance eDiscovery (#289)
 

@@ -1116,9 +1116,8 @@ See the listener contract for Groups, Resources, TLS and paging.
 
 **Mobile Device Management (MDM / MAM)**
 - Device check-in, policy engine, compliance evaluation, remote wipe
-- `internal/mdm/`: `engine.go`, `mam_policy.go`, `conditional_access.go`, `device_identity.go`, `policy_push.go`
-- Admin UI at `/admin/mam`. Admin mutations emit a `device_policy` `pg_notify` (`mdm.NotifyPolicyChange`); the gateway LISTENs and logs it for observability, but does **not** yet push it to WebSocket clients — the JMAP WS path is mailbox-keyed (`tag:{mailbox_id}` → StateChange) and `device_policy` is a global/per-device broadcast with no StateChange mapping or deviceID→connection routing. Clients pick up changes on their next MAM check-in (`internal/mdm/checkin.go`). Real-time WS push is unwired (would need new push plumbing). See the NOTE on `mdm.PolicyChangeNotification`.
-- Schema: `V029__mdm_schema.sql`, `V060__mam_policy_engine.sql`
+- The [MAM adapter](crates/admin-adapters/DOX.md#mam-routes) uses [device reducers](../sql/DOX.md#rust-mam-data-transactions-311) to commit policy changes, required evidence and `device_policy` notifications together. The gateway logs these notifications. The JMAP WebSocket path handles mailbox changes only. Clients pick up MAM changes on their next check-in.
+- V335 installs the MAM policy, event and notification reducers.
 
 **ACME / TLS certificate management**
 - Let's Encrypt autocert via TLS-ALPN-01, HTTP-01, or DNS-01 (lego multi-provider)

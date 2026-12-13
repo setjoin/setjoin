@@ -47,24 +47,25 @@ side effects and the outcome of lost commit acknowledgements.
 
 ## Slice mam (#311, default ON)
 
-`src/mam.rs` extends the existing family adapter. Global and group policy map
-writes call invoker-rights reducers for policy data. A separate
-receipted notification transaction checks the post-commit outcome.
-A notification failure reports 500 with policy data already committed. Each
-phase has its own operation ID. An unknown commit never reports success.
-Organization-wide policy configuration is gated by the live `mam.read`/`mam.write`
-grants, including domain-scoped grants.
-`rust_mam_global_policy_set` locks by `(hashtext('mam_global_policy'), hashtext(key))`
-in key order and updates existing `device_id IS NULL` rows in place instead of
-inserting duplicates (#217).
+Each [MAM write](src/mam.rs) calls one [invoker-rights reducer](../../../../sql/DOX.md#rust-mam-data-transactions-311)
+with the verified actor GUC. Global and group policies accept live MAM
+grants including domain grants. Global writes serialize by key and update
+existing NULL-device rows in place. The global row count is the notification
+version. All other writes use version zero.
 
-The MAM device list projects registry ids and joins MDM state by owner and
-fingerprint. Per-device endpoints resolve those ids through the same owner to
-`devices.id`; registry-only devices have empty event history and refuse writes.
-Event reads/inserts and per-device policy UPSERTs carry domain reach in their own
-statements. Lock/unlock commit one evidence INSERT, then notify. Per-device map
-writes use `rust_mam_device_policy_set`, then a separately checked evidence INSERT,
-then notify, preserving both committed-policy and committed-evidence failure paths.
+Resolve registry ids through the stored owner and fingerprint. Registry-only
+devices have empty history and refuse writes. Repeat domain reach in each
+device mutation and evidence insert. Device set records one `policy_applied`
+event with the whole map, including an empty map. Lock and unlock record
+one event each. Missing deletes emit nothing. A failed reach check at
+evidence rolls back all keys with BZ081. Event or notification errors also
+abort the command. PostgreSQL delivers `device_policy` only on commit.
+
+Run [suite_admin MAM cases](../../../bins/setjoind/tests/mam.rs) with the
+[six-call JMAP test](../../../bins/setjoind/tests/jmap_batch_delegate.rs).
+Check unchanged receipts, exact notifications, evidence and denial audits.
+Both COMMIT cuts return 503 without an operation ID. Only the cut after
+COMMIT leaves a complete change.
 
 MAM replacement maps must be present, non-null and correctly typed. Reject
 invalid group identifiers with HTTP 400. Read event details as stored JSON,

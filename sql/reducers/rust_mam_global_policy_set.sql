@@ -2,8 +2,9 @@
 -- treats NULL device_id values as distinct, so a plain ON CONFLICT inserts duplicate
 -- global rows. Serialize per key in deterministic order with an advisory xact lock and
 -- UPDATE-then-INSERT so global policy keys never duplicate.
-CREATE OR REPLACE FUNCTION rust_mam_global_policy_set(p_policies jsonb)
-RETURNS bigint LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
+CREATE OR REPLACE FUNCTION public.rust_mam_global_policy_set(p_policies jsonb)
+RETURNS bigint LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE v_key text; v_value text; v_count bigint;
 BEGIN
  FOR v_key, v_value IN
@@ -21,6 +22,7 @@ BEGIN
   END IF;
  END LOOP;
  SELECT count(*) INTO v_count FROM device_policy WHERE device_id IS NULL;
+ PERFORM public.rust_mam_notify(0, v_count, 'policy_updated');
  RETURN v_count;
 END;
 $$;

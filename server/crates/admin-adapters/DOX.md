@@ -17,6 +17,16 @@ policy inputs, active grants and signed email contract. Keep policy audit
 and generation changes in the same reducer. Only an uncertain applied mail
 release carries an operation lookup ID. Suppress signed paths on errors.
 
+## MAM routes
+
+[Devices](src/devices.rs) checks the live MAM grant and resolves registry
+ids before calling [one device command](../domains/devices/DOX.md#slice-mam-311-default-on).
+The reducer owns evidence and notification. Keep the 404 distinction
+between missing devices and missing policy keys. A rejected notification
+returns 500 with `policy-change notification failed`. Other database errors
+return 500 with `database error`. On uncertain COMMIT return 503 with
+`X-Request-ID`, omit `X-Operation-ID` and never retry the write.
+
 ## Agent requests
 
 The [Agent adapter](src/agent.rs) accepts one bounded body up to 1 MiB.

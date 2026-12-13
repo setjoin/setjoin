@@ -181,17 +181,6 @@ pub const MAM_SET_GLOBAL: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const MAM_NOTIFY: SqlContract = SqlContract {
-    id: "devices.mam_notify",
-    domain: "devices",
-    sql: "SELECT pg_notify('device_policy',$1::text)",
-    params: &[Type::TEXT],
-    columns: &[ColumnSpec::unnamed(Type::VOID)],
-    scope: SqlScope::UserScoped,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const MAM_SET_GROUP: SqlContract = SqlContract {
     id: "devices.mam_set_group",
     domain: "devices",
@@ -206,9 +195,9 @@ pub const MAM_SET_GROUP: SqlContract = SqlContract {
 pub const MAM_DELETE_GROUP: SqlContract = SqlContract {
     id: "devices.mam_delete_group",
     domain: "devices",
-    sql: "DELETE FROM device_policy_groups WHERE group_type=$1::text AND group_id=$2::bigint AND policy_key=$3::text RETURNING id",
+    sql: "SELECT rust_mam_group_policy_delete($1::text,$2::bigint,$3::text)",
     params: &[Type::TEXT, Type::INT8, Type::TEXT],
-    columns: &[ColumnSpec::named("id", Type::INT8)],
+    columns: &[ColumnSpec::unnamed(Type::BOOL)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
@@ -279,9 +268,9 @@ pub const MAM_EVENTS: SqlContract = SqlContract {
 pub const MAM_LOG_EVENT: SqlContract = SqlContract {
     id: "devices.mam_log_event",
     domain: "devices",
-    sql: "INSERT INTO device_events(device_id,event_type,severity,details,occurred_at) SELECT $1::bigint,$2::text,$3::text,$4::text::jsonb,clock_timestamp() WHERE ($5::bigint<=0 OR EXISTS(SELECT 1 FROM devices dev JOIN users u ON u.id=dev.user_id WHERE dev.id=$1 AND u.domain_id=$5)) RETURNING device_id",
-    params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::INT8],
-    columns: &[ColumnSpec::named("device_id", Type::INT8)],
+    sql: "SELECT rust_mam_device_event($1::bigint,$2::bigint,$3::boolean)",
+    params: &[Type::INT8, Type::INT8, Type::BOOL],
+    columns: &[ColumnSpec::unnamed(Type::BOOL)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
@@ -301,9 +290,9 @@ pub const MAM_SET_DEVICE: SqlContract = SqlContract {
 pub const MAM_DELETE_DEVICE: SqlContract = SqlContract {
     id: "devices.mam_delete_device",
     domain: "devices",
-    sql: "DELETE FROM device_policy dp WHERE dp.device_id=$1::bigint AND dp.policy_key=$2::text AND ($3::bigint<=0 OR EXISTS(SELECT 1 FROM devices dev JOIN users u ON u.id=dev.user_id WHERE dev.id=dp.device_id AND u.domain_id=$3)) RETURNING dp.id",
+    sql: "SELECT rust_mam_device_policy_delete($1::bigint,$2::text,$3::bigint)",
     params: &[Type::INT8, Type::TEXT, Type::INT8],
-    columns: &[ColumnSpec::named("id", Type::INT8)],
+    columns: &[ColumnSpec::unnamed(Type::BOOL)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
@@ -619,7 +608,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     LOCKDOWN_TRANSITION_ADMIN,
     MAM_LIST_POLICIES,
     MAM_SET_GLOBAL,
-    MAM_NOTIFY,
     MAM_SET_GROUP,
     MAM_DELETE_GROUP,
     MAM_LIST_DEVICES,

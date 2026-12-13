@@ -1021,9 +1021,14 @@ the worker credential and grant no additional permissions.
 
 | Function | File | Contract | Parameters | Effects |
 |---|---|---|---|---|
-| `rust_mam_global_policy_set` | rust_mam_global_policy_set.sql | Global policy map upsert plus deduplicated global row count; serializes per key with advisory xact locks (`ORDER BY hashtext(key), key`) and UPDATE-then-INSERT so `device_id IS NULL` keys never duplicate (#217). | policy map | data only; checked notify is a later transaction |
-| `rust_mam_group_policy_set` | rust_mam_group_policy_set.sql | Frozen-Go group map upserts in one transaction under the authenticated admin GUC. | group type/id, policy map | data only; checked notify is a later transaction |
-| `rust_mam_device_policy_set` | rust_mam_device_policy_set.sql | Frozen-Go per-device map transaction; same-statement domain reach, atomic scope refusal (BZ081). Evidence and notification remain later transactions. | resolved device id, live domain scope, policy map | policy data only |
+| `rust_mam_global_policy_set` | rust_mam_global_policy_set.sql | Serialize per key in hash order and update NULL-device rows in place (#217). | policy map | `policy_updated` with global count |
+| `rust_mam_group_policy_set` | rust_mam_group_policy_set.sql | Upsert a group map. | group type/id, map | `group_policy_updated` |
+| `rust_mam_group_policy_delete` | rust_mam_group_policy_delete.sql | Remove one group key. | group type/id, key | `group_policy_updated` on removal |
+| `rust_mam_device_reachable` | rust_mam_device_reachable.sql | Check the verified writer and domain for device mutations. | resolved device id, scope | read only |
+| `rust_mam_device_policy_set` | rust_mam_device_policy_set.sql | Upsert keys and require one scoped event or abort with BZ081. | resolved device id, scope, map | `policy_applied` evidence and `policy_updated` |
+| `rust_mam_device_policy_delete` | rust_mam_device_policy_delete.sql | Remove one reachable device key. | resolved device id, key, scope | `policy_updated` on removal |
+| `rust_mam_device_event` | rust_mam_device_event.sql | Record the scoped lock or unlock event. | resolved device id, scope, lock | `device_locked` or `device_unlocked` |
+| `rust_mam_notify` | rust_mam_notify.sql | Publish inside the command transaction under the writer grant. | device id, version, action | direct `device_policy` notification |
 
 ### Rust Compliance eDiscovery (#289)
 

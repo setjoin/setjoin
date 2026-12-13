@@ -199,12 +199,27 @@ case!(
 );
 case!(device_delete_scope_error, "device-delete", "scope-error");
 
-// Every route must reject a changed HTTP status.
+// Exercise each write on both sides of its reducer COMMIT.
 
 case!(global_commit_before, "global", "commit-before");
 case!(global_commit_after, "global", "commit-after");
 case!(lock_commit_before, "lock", "commit-before");
 case!(lock_commit_after, "lock", "commit-after");
+
+case!(group_commit_before, "group", "commit-before");
+case!(group_commit_after, "group", "commit-after");
+case!(group_delete_commit_before, "group-delete", "commit-before");
+case!(group_delete_commit_after, "group-delete", "commit-after");
+case!(unlock_commit_before, "unlock", "commit-before");
+case!(unlock_commit_after, "unlock", "commit-after");
+case!(device_set_commit_before, "device-set", "commit-before");
+case!(device_set_commit_after, "device-set", "commit-after");
+case!(
+    device_delete_commit_before,
+    "device-delete",
+    "commit-before"
+);
+case!(device_delete_commit_after, "device-delete", "commit-after");
 
 case!(global_identical_keys, "global", "duplicate-exact");
 case!(group_identical_keys, "group", "duplicate-exact");

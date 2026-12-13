@@ -1,6 +1,22 @@
--- MAM data-transaction seam (#217): deduplicated global policy upserts.
+-- Policy, evidence and device_policy notification form one ordinary command.
 BEGIN;
-SELECT plan(15);
+SELECT plan(44);
+SELECT is((SELECT count(*) FROM pg_proc p
+            WHERE p.pronamespace='public'::regnamespace AND p.proname ~ '^rust_mam_'
+              AND NOT p.prosecdef AND p.proowner='setjoin_owner'::regrole
+              AND 'search_path=pg_catalog, public, pg_temp'=ANY(p.proconfig)
+              AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')
+              AND has_function_privilege('setjoin_worker',p.oid,'EXECUTE')
+              AND NOT has_function_privilege('setjoin_updater',p.oid,'EXECUTE')),
+          8::bigint,'MAM invokers keep ownership, search paths and runtime-only grants');
+CREATE TEMP TABLE mam_receipts AS SELECT * FROM rust_operation_receipts;
+CREATE TEMP TABLE rust_mam_fixture AS SELECT mk_account('rust-mam-writer') AS mailbox;
+SELECT set_config('app.current_user_id',(SELECT user_id::text FROM account_scope((SELECT mailbox FROM rust_mam_fixture))),true);
+INSERT INTO admin_role_groups(name,permissions) VALUES('rust-mam-writer',ARRAY['mam.write']);
+INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by)
+SELECT current_setting('app.current_user_id')::bigint,id,current_setting('app.current_user_id')::bigint FROM admin_role_groups WHERE name='rust-mam-writer';
+INSERT INTO devices(id,user_id,fingerprint,hmac_secret) VALUES(985001,current_setting('app.current_user_id')::bigint,'rust-mam-writer','test-secret');
+CREATE TEMP TABLE rust_mam_domain AS SELECT domain_id FROM users WHERE id=current_setting('app.current_user_id')::bigint;
 DELETE FROM device_policy;
 SELECT is(rust_mam_global_policy_set('{}'),0::bigint,'empty policy update reports the global row count');
 SELECT is(rust_mam_global_policy_set('{"require_pin":"true"}'),1::bigint,'first policy is inserted');
@@ -11,21 +27,112 @@ SELECT ok(rust_mam_group_policy_set('role',5,'{"pin_length":"6"}'),'group policy
 SELECT ok(rust_mam_group_policy_set('role',5,'{"pin_length":"8"}'),'group policy is updated');
 SELECT is((SELECT count(*) FROM device_policy_groups WHERE group_type='role' AND group_id=5),1::bigint,'group key updates one row');
 SELECT is((SELECT policy_value FROM device_policy_groups WHERE group_type='role' AND group_id=5 AND policy_key='pin_length'),'8','latest group value replaces the previous value');
-CREATE TEMP TABLE rust_mam_fixture AS SELECT mk_account('rust-mam-writer') AS mailbox;
-SELECT set_config('app.current_user_id',(SELECT user_id::text FROM account_scope((SELECT mailbox FROM rust_mam_fixture))),true);
-INSERT INTO admin_role_groups(name,permissions) VALUES('rust-mam-writer',ARRAY['mam.write']);
-INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by)
-SELECT current_setting('app.current_user_id')::bigint,id,current_setting('app.current_user_id')::bigint FROM admin_role_groups WHERE name='rust-mam-writer';
-INSERT INTO devices(id,user_id,fingerprint,hmac_secret) VALUES(985001,current_setting('app.current_user_id')::bigint,'rust-mam-writer','test-secret');
-CREATE TEMP TABLE rust_mam_domain AS SELECT domain_id FROM users WHERE id=current_setting('app.current_user_id')::bigint;
 SELECT ok(rust_mam_device_policy_set(985001,(SELECT domain_id FROM rust_mam_domain),'{"pin_length":"6","require_pin":"true"}'),'scoped map commits both own-device keys');
 SELECT is((SELECT count(*) FROM device_policy WHERE device_id=985001),2::bigint,'both policy keys are present');
 SELECT throws_ok($$SELECT rust_mam_device_policy_set(985001,999999999,'{"pin_length":"2","foreign":"no"}')$$,'BZ081',NULL,'out-of-scope map refuses atomically');
 SELECT is((SELECT policy_value FROM device_policy WHERE device_id=985001 AND policy_key='pin_length'),'6','refused scope left the prior value');
 SELECT is((SELECT count(*) FROM device_policy WHERE device_id=985001),2::bigint,'refused scope inserted no extra key');
-SELECT ok(rust_mam_device_policy_set(985001,999999999,'{}'),'Go empty data map does not mutate; later evidence enforces scope');
+SELECT throws_ok($$SELECT rust_mam_device_policy_set(985001,999999999,'{}')$$,
+                 'BZ081',NULL,'even an empty map requires evidence in scope');
+SELECT is((SELECT jsonb_agg(details) FROM device_events WHERE device_id=985001
+           AND event_type='policy_applied' AND severity='info'),
+          '[{"source":"admin","keys":{"pin_length":"6","require_pin":"true"}}]'::jsonb,
+          'one event carries the complete accepted map');
 SET LOCAL ROLE setjoin_app;
 SELECT lives_ok($$SELECT rust_mam_device_policy_set(985001,0,'{"pin_length":"8"}')$$,'verified writer GUC admits invoker under FORCE RLS');
+SELECT is(rust_mam_device_event(985001,999999999,true),false,'foreign lock refused');
+SELECT is(rust_mam_device_policy_delete(985001,'pin_length',999999999),false,'foreign delete refused');
+SELECT ok(rust_mam_device_event(985001,0,true),'lock accepted');
+SELECT ok(rust_mam_device_event(985001,0,false),'unlock accepted');
+SELECT is((SELECT jsonb_agg(jsonb_build_array(event_type,severity,details) ORDER BY id)
+             FROM device_events WHERE device_id=985001 AND event_type <> 'policy_applied'),
+          '[["device_locked","warn",{"locked_by":"admin"}],["device_unlocked","info",{"unlocked_by":"admin"}]]'::jsonb,
+          'lock and unlock evidence is exact');
+SELECT ok(rust_mam_group_policy_set('role',5,'{"temporary":"x"}'),'app can set a group key');
+SELECT ok(rust_mam_group_policy_delete('role',5,'temporary'),'app removes that group key');
+SELECT ok(rust_mam_device_policy_delete(985001,'require_pin',0),'app removes a reachable device key');
+SELECT is((SELECT count(*) FROM device_policy WHERE device_id IS NULL AND policy_key='require_pin'),
+          1::bigint,'device delete leaves the global key intact');
 RESET ROLE;
+
+-- Compare every column, including timestamps and the pre-existing rows.
+CREATE TEMP VIEW mam_state AS SELECT
+    (SELECT jsonb_agg(p ORDER BY id) FROM device_policy p) AS policies,
+    (SELECT jsonb_agg(g ORDER BY id) FROM device_policy_groups g) AS groups,
+    (SELECT jsonb_agg(e ORDER BY id) FROM device_events e WHERE device_id=985001) AS evidence;
+CREATE TEMP TABLE mam_before AS SELECT * FROM mam_state;
+
+CREATE FUNCTION pg_temp.reject_mam_event() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (SELECT FROM device_policy WHERE device_id=NEW.device_id AND policy_key='event_fault') THEN
+        RAISE EXCEPTION 'fixture rejected evidence';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER mam_event_fault BEFORE INSERT ON device_events
+    FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_mam_event();
+SELECT throws_ok($$SELECT rust_mam_device_policy_set(985001,0,'{"pin_length":"9","event_fault":"x"}')$$,
+                 'P0001','fixture rejected evidence','event fault reached after policy insert');
+SELECT results_eq('TABLE mam_state','TABLE mam_before','event failure leaves no policy or evidence delta');
+DROP TRIGGER mam_event_fault ON device_events;
+
+-- Withdraw the verified actor only after the key is written. A zero-row
+-- evidence insert must raise and undo the key and the transaction-local change.
+CREATE FUNCTION pg_temp.withdraw_mam_writer() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM set_config('app.current_user_id','',true);
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER mam_scope_fault AFTER INSERT ON device_policy
+    FOR EACH ROW WHEN (NEW.policy_key='scope_fault') EXECUTE FUNCTION pg_temp.withdraw_mam_writer();
+SELECT throws_ok($$SELECT rust_mam_device_policy_set(985001,0,'{"scope_fault":"x"}')$$,
+                 'BZ081','Device not found','scope loss at evidence aborts the map');
+SELECT results_eq('TABLE mam_state','TABLE mam_before','scope loss leaves no policy or evidence delta');
+DROP TRIGGER mam_scope_fault ON device_policy;
+
+-- Exercise the installed notification error handler, preserving its path pin.
+-- This transaction rolls the test-only binding back with the fixtures.
+CREATE FUNCTION pg_temp.reject_mam_notify(p_channel text,p_payload text) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    IF p_channel='device_policy' THEN
+        RAISE EXCEPTION 'fixture rejected notification' USING ERRCODE='22023';
+    END IF;
+END;
+$$;
+DO $$
+BEGIN
+    EXECUTE replace(pg_get_functiondef('public.rust_mam_notify(bigint,bigint,text)'::regprocedure),
+                    'pg_catalog.pg_notify(', 'pg_temp.reject_mam_notify(');
+END;
+$$;
+SELECT throws_ok($$SELECT rust_mam_global_policy_set('{"global_fault":"x"}')$$,
+                 '22023','MAM policy notification failed','global notify fault');
+SELECT throws_ok($$SELECT rust_mam_group_policy_set('role',5,'{"group_fault":"x"}')$$,
+                 '22023','MAM policy notification failed','group notify fault');
+SELECT throws_ok($$SELECT rust_mam_group_policy_delete('role',5,'pin_length')$$,
+                 '22023','MAM policy notification failed','group delete notify fault');
+SELECT throws_ok($$SELECT rust_mam_device_policy_set(985001,0,'{"device_fault":"x"}')$$,
+                 '22023','MAM policy notification failed','device notify fault after evidence');
+SELECT throws_ok($$SELECT rust_mam_device_policy_delete(985001,'pin_length',0)$$,
+                 '22023','MAM policy notification failed','device delete notify fault');
+SELECT throws_ok($$SELECT rust_mam_device_event(985001,0,true)$$,
+                 '22023','MAM policy notification failed','lock notify fault');
+SELECT results_eq('TABLE mam_state','TABLE mam_before','all notification failures roll back policy and evidence');
+SELECT is(rust_mam_group_policy_delete('role',5,'missing'),false,'missing group key does not notify');
+SELECT is(rust_mam_device_policy_delete(985001,'missing',0),false,'missing device key does not notify');
+
+UPDATE admin_role_groups SET domain_scope=(SELECT domain_id FROM rust_mam_domain)
+ WHERE name='rust-mam-writer';
+SET LOCAL ROLE setjoin_app;
+SELECT is(rust_mam_device_event(985001,0,true),false,'a domain writer cannot widen its scope to zero');
+SELECT set_config('app.current_user_id','',true);
+SELECT is(rust_mam_device_event(985001,0,true),false,'missing actor cannot record events');
+SELECT throws_ok($$SELECT rust_mam_global_policy_set('{}')$$,'BZ002',NULL,'empty maps cannot bypass writer check');
+RESET ROLE;
+SELECT results_eq('TABLE mam_state','TABLE mam_before','missing authority leaves state unchanged');
+SELECT results_eq('SELECT * FROM rust_operation_receipts ORDER BY operation_id',
+                  'SELECT * FROM mam_receipts ORDER BY operation_id','MAM preserves the receipt ledger');
 SELECT * FROM finish();
 ROLLBACK;

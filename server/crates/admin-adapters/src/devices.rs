@@ -288,22 +288,11 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                     match mam::delete_group(&factory, &user, &group, group_id, &key, operation)
                         .await
                     {
-                        CommandOutcome::Committed(true) => {}
-                        CommandOutcome::Committed(false) => {
-                            return problem(404, "group policy not found")
-                        }
-                        CommandOutcome::RolledBack(_) => return problem(500, "database error"),
-                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
-                    }
-                    match mam::notify(&factory, &user, 0, 0, "group_policy_updated", operation)
-                        .await
-                    {
-                        CommandOutcome::Committed(()) => {
+                        CommandOutcome::Committed(true) => {
                             reply(200, "{\"status\":\"removed\"}\n".into())
                         }
-                        CommandOutcome::RolledBack(_) => {
-                            problem(500, "policy-change notification failed")
-                        }
+                        CommandOutcome::Committed(false) => problem(404, "group policy not found"),
+                        CommandOutcome::RolledBack(e) => problem(500, mam::failure_detail(&e)),
                         CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
@@ -323,17 +312,8 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                     match mam::set_group(&factory, &user, &group, group_id, &policies, operation)
                         .await
                     {
-                        CommandOutcome::Committed(()) => {}
-                        CommandOutcome::RolledBack(_) => return problem(500, "database error"),
-                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
-                    }
-                    match mam::notify(&factory, &user, 0, 0, "group_policy_updated", operation)
-                        .await
-                    {
                         CommandOutcome::Committed(()) => reply(200, "{\"status\":\"ok\"}\n".into()),
-                        CommandOutcome::RolledBack(_) => {
-                            problem(500, "policy-change notification failed")
-                        }
+                        CommandOutcome::RolledBack(e) => problem(500, mam::failure_detail(&e)),
                         CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
@@ -344,17 +324,9 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                     let Ok(policies) = mam::policies(&bytes) else {
                         return problem(400, "invalid JSON");
                     };
-                    let count = match mam::set_global(&factory, &user, &policies, operation).await {
-                        CommandOutcome::Committed(count) => count,
-                        CommandOutcome::RolledBack(_) => return problem(500, "database error"),
-                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
-                    };
-                    match mam::notify(&factory, &user, 0, count, "policy_updated", operation).await
-                    {
-                        CommandOutcome::Committed(()) => reply(200, "{\"status\":\"ok\"}\n".into()),
-                        CommandOutcome::RolledBack(_) => {
-                            problem(500, "policy-change notification failed")
-                        }
+                    match mam::set_global(&factory, &user, &policies, operation).await {
+                        CommandOutcome::Committed(_) => reply(200, "{\"status\":\"ok\"}\n".into()),
+                        CommandOutcome::RolledBack(e) => problem(500, mam::failure_detail(&e)),
                         CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
@@ -374,16 +346,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                     }
                     match mam::delete_device(&factory, &user, device, scope, &key, operation).await
                     {
-                        CommandOutcome::Committed(true) => {}
-                        CommandOutcome::Committed(false) => {
-                            return problem(404, "policy not found")
-                        }
-                        CommandOutcome::RolledBack(_) => return problem(500, "database error"),
-                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
-                    }
-                    match mam::notify(&factory, &user, device, 0, "policy_updated", operation).await
-                    {
-                        CommandOutcome::Committed(()) => reply(
+                        CommandOutcome::Committed(true) => reply(
                             200,
                             format!(
                                 "{{\"device_id\":{},\"key\":{},\"status\":\"removed\"}}\n",
@@ -391,9 +354,8 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                                 json_string(&key)
                             ),
                         ),
-                        CommandOutcome::RolledBack(_) => {
-                            problem(500, "policy-change notification failed")
-                        }
+                        CommandOutcome::Committed(false) => problem(404, "policy not found"),
+                        CommandOutcome::RolledBack(e) => problem(500, mam::failure_detail(&e)),
                         CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
@@ -416,36 +378,6 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                     match mam::set_device(&factory, &user, device, scope, &policies, operation)
                         .await
                     {
-                        CommandOutcome::Committed(()) => {}
-                        CommandOutcome::RolledBack(ref e) if mam::out_of_scope(e) => {
-                            return problem(404, "device not found")
-                        }
-                        CommandOutcome::RolledBack(_) => return problem(500, "database error"),
-                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
-                    }
-                    let mut evidence_operation = operation;
-                    evidence_operation[15] ^= 0x40;
-                    match mam::log_event(
-                        &factory,
-                        &user,
-                        device,
-                        scope,
-                        "policy_applied",
-                        "info",
-                        &serde_json::json!({"source":"admin","keys":policies}),
-                        evidence_operation,
-                    )
-                    .await
-                    {
-                        CommandOutcome::Committed(true) => {}
-                        CommandOutcome::Committed(false) => {
-                            return problem(404, "device not found")
-                        }
-                        CommandOutcome::RolledBack(_) => return problem(500, "database error"),
-                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
-                    }
-                    match mam::notify(&factory, &user, device, 0, "policy_updated", operation).await
-                    {
                         CommandOutcome::Committed(()) => reply(
                             200,
                             format!(
@@ -453,28 +385,16 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                                 json_string(&registry_text)
                             ),
                         ),
-                        CommandOutcome::RolledBack(_) => {
-                            problem(500, "policy-change notification failed")
+                        CommandOutcome::RolledBack(ref e) if mam::out_of_scope(e) => {
+                            problem(404, "device not found")
                         }
+                        CommandOutcome::RolledBack(e) => problem(500, mam::failure_detail(&e)),
                         CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::MamLock | Action::MamUnlock => {
-                    let (event, severity, detail, status) = if what == Action::MamLock {
-                        (
-                            "device_locked",
-                            "warn",
-                            serde_json::json!({"locked_by":"admin"}),
-                            "locked",
-                        )
-                    } else {
-                        (
-                            "device_unlocked",
-                            "info",
-                            serde_json::json!({"unlocked_by":"admin"}),
-                            "unlocked",
-                        )
-                    };
+                    let lock = what == Action::MamLock;
+                    let status = if lock { "locked" } else { "unlocked" };
                     let registry_text = segment(&path, 5);
                     let Ok(registry) = registry_text.parse::<i64>() else {
                         return problem(400, "invalid device_id");
@@ -484,20 +404,8 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                         Ok(_) => return problem(404, "device not found"),
                         Err(_) => return problem(500, "database error"),
                     };
-                    match mam::log_event(
-                        &factory, &user, device, scope, event, severity, &detail, operation,
-                    )
-                    .await
-                    {
-                        CommandOutcome::Committed(true) => {}
-                        CommandOutcome::Committed(false) => {
-                            return problem(404, "device not found")
-                        }
-                        CommandOutcome::RolledBack(_) => return problem(500, "database error"),
-                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
-                    }
-                    match mam::notify(&factory, &user, device, 0, event, operation).await {
-                        CommandOutcome::Committed(()) => reply(
+                    match mam::log_event(&factory, &user, device, scope, lock, operation).await {
+                        CommandOutcome::Committed(true) => reply(
                             200,
                             format!(
                                 "{{\"device_id\":{},\"status\":{}}}\n",
@@ -505,9 +413,8 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                                 json_string(status)
                             ),
                         ),
-                        CommandOutcome::RolledBack(_) => {
-                            problem(500, "policy-change notification failed")
-                        }
+                        CommandOutcome::Committed(false) => problem(404, "device not found"),
+                        CommandOutcome::RolledBack(e) => problem(500, mam::failure_detail(&e)),
                         CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }

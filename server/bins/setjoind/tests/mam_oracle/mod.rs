@@ -266,20 +266,180 @@ fn evidence(action: &str, label: &str, state: &mut Value) -> Result<&'static str
         .push(json!({"device_id":984001,"type":kind,"severity":level,"details":details}));
     Ok(notice)
 }
+
+fn reducer(action: &str) -> Result<&'static str, BoxError> {
+    match action {
+        "group" => Ok("rust_mam_group_policy_set"),
+        "group-delete" => Ok("rust_mam_group_policy_delete"),
+        "global" => Ok("rust_mam_global_policy_set"),
+        "device-set" => Ok("rust_mam_device_policy_set"),
+        "device-delete" => Ok("rust_mam_device_policy_delete"),
+        "lock" | "unlock" => Ok("rust_mam_device_event"),
+        _ => Err("missing MAM fault target".into()),
+    }
+}
+
+// Copy the installed invoker into this case's schema and redirect only the
+// dependency under test. Leave the production functions and path pins intact.
+async fn bind_fault(
+    owner: &tokio_postgres::Client,
+    schema: &str,
+    name: &str,
+    dependency: &str,
+) -> Result<(), BoxError> {
+    let definition: String = owner.query_one(
+        "SELECT pg_get_functiondef(oid) FROM pg_proc WHERE pronamespace='public'::regnamespace AND proname=$1 AND NOT prosecdef",
+        &[&name],
+    ).await?.try_get(0)?;
+    let target = dependency
+        .rsplit('.')
+        .next()
+        .ok_or("missing fault target")?;
+    if !definition.contains(&format!("{dependency}(")) {
+        return Err(format!("missing {dependency} call in {name}").into());
+    }
+    let fixture = definition
+        .replacen(
+            &format!("FUNCTION public.{name}("),
+            &format!("FUNCTION {schema}.{name}("),
+            1,
+        )
+        .replace(&format!("{dependency}("), &format!("{schema}.{target}("));
+    if !fixture.contains(&format!("FUNCTION {schema}.{name}(")) {
+        return Err("unexpected MAM function declaration".into());
+    }
+    owner.batch_execute(&fixture).await?;
+    Ok(())
+}
+
+async fn setup_fault(
+    owner: &tokio_postgres::Client,
+    schema: &str,
+    fx: &Fx,
+    action: &str,
+    fault: &str,
+) -> Result<(), BoxError> {
+    let read_marker = format!("pg_try_advisory_lock(779, '{schema}'::regnamespace::oid::int)");
+    owner
+        .batch_execute(&format!(
+            "GRANT USAGE ON SCHEMA {schema} TO setjoin_app, setjoin_worker;
+             CREATE SEQUENCE {schema}.hits;
+             GRANT USAGE ON SEQUENCE {schema}.hits TO setjoin_app, setjoin_worker"
+        ))
+        .await?;
+    match fault {
+        "notify-error" => {
+            owner.batch_execute(&format!("CREATE FUNCTION {schema}.pg_notify(p_channel text,p_payload text) RETURNS void LANGUAGE plpgsql AS $f$
+                    BEGIN
+                        IF p_channel='device_policy' THEN
+                            PERFORM nextval('{schema}.hits');
+                            RAISE EXCEPTION 'fixture notification rejected';
+                        END IF;
+                        PERFORM pg_catalog.pg_notify(p_channel,p_payload);
+                    END $f$")).await?;
+            bind_fault(owner, schema, "rust_mam_notify", "pg_catalog.pg_notify").await?;
+            bind_fault(owner, schema, reducer(action)?, "public.rust_mam_notify").await?;
+        }
+        "policy-error" | "event-error" => {
+            let table = if fault == "event-error" {
+                "device_events"
+            } else if matches!(action, "group" | "group-delete") {
+                "device_policy_groups"
+            } else {
+                "device_policy"
+            };
+            owner
+                .batch_execute(&format!(
+                    "CREATE FUNCTION {schema}.fault() RETURNS trigger LANGUAGE plpgsql AS $f$
+                    BEGIN
+                        PERFORM nextval('{schema}.hits');
+                        RAISE EXCEPTION 'fixture write rejected';
+                    END $f$;
+                    CREATE TRIGGER {schema} BEFORE INSERT OR UPDATE OR DELETE ON public.{table}
+                        FOR EACH ROW EXECUTE FUNCTION {schema}.fault()"
+                ))
+                .await?;
+        }
+        "read-error" | "group-read-error" | "resolve-error" | "events-error" => {
+            let (table, column, typ) = match fault {
+                "group-read-error" => ("device_policy_groups", "policy_key", "text"),
+                "events-error" => ("device_events", "event_type", "text"),
+                _ if action == "policies" => ("device_policy", "policy_key", "text"),
+                _ => ("device_registry", "id", "bigint"),
+            };
+            let columns: String = owner
+                .query_one(
+                    "SELECT string_agg(quote_ident(column_name),',' ORDER BY ordinal_position)
+                       FROM information_schema.columns
+                      WHERE table_schema='public' AND table_name=$1 AND column_name<>$2",
+                    &[&table, &column],
+                )
+                .await?
+                .try_get(0)?;
+            owner
+                .batch_execute(&format!(
+                    "CREATE FUNCTION {schema}.bad() RETURNS {typ} LANGUAGE plpgsql AS $f$
+                    BEGIN
+                        PERFORM {read_marker};
+                        RAISE EXCEPTION 'fixture read rejected';
+                    END $f$;
+                    CREATE VIEW {schema}.{table} WITH (security_invoker=true) AS
+                        SELECT {columns},{schema}.bad() AS {column} FROM public.{table};
+                    GRANT SELECT ON {schema}.{table} TO setjoin_app, setjoin_worker"
+                ))
+                .await?;
+        }
+        "scope-error" if action == "events" => {
+            // Let resolution succeed. Only the subsequent event read loses scope.
+            owner
+                .batch_execute(&format!(
+                    "CREATE VIEW {schema}.users WITH (security_invoker=true) AS
+                    SELECT * FROM public.users
+                    WHERE CASE WHEN current_query() ILIKE '%FROM device_events%' AND id={}
+                               THEN NOT {read_marker} ELSE true END;
+                    GRANT SELECT ON {schema}.users TO setjoin_app, setjoin_worker",
+                    fx.a.user
+                ))
+                .await?;
+        }
+        "scope-error" | "evidence-scope-error" => {
+            // Only withdraw scope for evidence after BOTH the new key and
+            // the update are visible in the writing transaction.
+            let evidence = fault == "evidence-scope-error";
+            owner.batch_execute(&format!("CREATE FUNCTION {schema}.rust_mam_device_reachable(p_device bigint, p_scope bigint)
+                    RETURNS boolean LANGUAGE plpgsql AS $f$
+                    BEGIN
+                        IF p_device = 984001 AND p_scope = {} AND
+                           (NOT {evidence} OR (
+                               EXISTS (SELECT FROM public.device_policy WHERE device_id=p_device AND policy_key='pin_length' AND policy_value='6')
+                               AND EXISTS (SELECT FROM public.device_policy WHERE device_id=p_device AND policy_key='require_pin' AND policy_value='false')
+                           )) THEN
+                            PERFORM nextval('{schema}.hits');
+                            RETURN public.rust_mam_device_reachable(p_device, {});
+                        END IF;
+                        RETURN public.rust_mam_device_reachable(p_device, p_scope);
+                    END $f$", fx.a.domain, fx.b.domain)).await?;
+            bind_fault(
+                owner,
+                schema,
+                reducer(action)?,
+                "public.rust_mam_device_reachable",
+            )
+            .await?;
+        }
+        other => return Err(format!("unknown MAM fault {other}").into()),
+    }
+    owner
+        .batch_execute(&format!(
+            "GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA {schema} TO setjoin_app, setjoin_worker"
+        ))
+        .await?;
+    Ok(())
+}
+
 pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let fault = match kind {
-        "policy-error" => Some("policy-error"),
-        "event-error" => Some("event-error"),
-        "notify-error" => Some("notify-error"),
-        "read-error" => Some("read-error"),
-        "group-read-error" => Some("group-read-error"),
-        "resolve-error" => Some("resolve-error"),
-        "events-error" => Some("events-error"),
-        "scope-error" => Some("scope-error"),
-        "evidence-scope-error" => Some("evidence-scope-error"),
-        _ => None,
-    };
+    let fault = kind.ends_with("-error").then_some(kind);
     let label = kind;
     let cut = match label {
         "commit-before" => Some(commit_wire::CommitCut::BeforeCommit),
@@ -299,66 +459,36 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         .get(0);
     let receipts = crate::common::operation_receipts(&owner).await?;
     let schema = format!("mam_failure_{}", fx.a.user);
-    let mut trigger: Option<&str> = None;
-    let mut private = false;
-    let fault_setup: Result<(), BoxError> = async {
-        if fault.is_some() {
-            owner.batch_execute(&format!("CREATE SCHEMA {schema}; GRANT USAGE ON SCHEMA {schema} TO setjoin_app, setjoin_worker")).await?;
-        }
-        match fault {
-            Some("notify-error") => {
-                owner.batch_execute(&format!("CREATE FUNCTION {schema}.pg_notify(p_channel text,p_payload text) RETURNS void LANGUAGE plpgsql AS $f$ BEGIN IF p_channel='device_policy' THEN RAISE EXCEPTION 'fixture notification rejected'; END IF; PERFORM pg_catalog.pg_notify(p_channel,p_payload); END $f$")).await?;
-                private=true;
-            }
-            Some("policy-error"|"event-error") => {
-                let table=if fault==Some("event-error") {"device_events"} else if matches!(action,"group"|"group-delete") {"device_policy_groups"} else {"device_policy"};
-                owner.batch_execute(&format!("CREATE FUNCTION {schema}.fault() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RAISE EXCEPTION 'fixture write rejected'; END $f$; CREATE TRIGGER {schema} BEFORE INSERT OR UPDATE OR DELETE ON {table} FOR EACH ROW EXECUTE FUNCTION {schema}.fault()")).await?;
-                trigger=Some(table);
-            }
-            Some("read-error"|"group-read-error"|"resolve-error"|"events-error") => {
-                let (table,column,typ)=match fault {
-                    Some("group-read-error")=>("device_policy_groups","policy_key","text"),
-                    Some("events-error")=>("device_events","event_type","text"),
-                    Some("resolve-error")=>("device_registry","id","bigint"),
-                    _ if action=="policies"=>("device_policy","policy_key","text"),
-                    _=>("device_registry","id","bigint"),
-                };
-                let columns:String=owner.query_one("SELECT string_agg(quote_ident(column_name),',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema='public' AND table_name=$1 AND column_name<>$2",&[&table,&column]).await?.get(0);
-                owner.batch_execute(&format!("CREATE FUNCTION {schema}.bad() RETURNS {typ} LANGUAGE plpgsql AS $f$ BEGIN RAISE EXCEPTION 'fixture read rejected'; END $f$; CREATE VIEW {schema}.{table} AS SELECT {columns},{schema}.bad() AS {column} FROM public.{table}; GRANT SELECT ON {schema}.{table} TO setjoin_app, setjoin_worker")).await?;
-                private=true;
-            }
-            Some("scope-error"|"evidence-scope-error") => {
-                let predicate=if fault==Some("evidence-scope-error") || matches!(action,"lock"|"unlock") {
-                    "current_query() ILIKE '%INSERT INTO device_events%'"
-                } else if action=="device-set" {
-                    "(current_query() ILIKE '%INSERT INTO device_policy%' OR current_query() ILIKE '%rust_mam_device_policy_set%')"
-                } else if action=="device-delete" {
-                    "current_query() ILIKE '%DELETE FROM device_policy%'"
-                } else {
-                    "current_query() ILIKE '%FROM device_events%'"
-                };
-                let columns:String=owner.query_one("SELECT string_agg(quote_ident(column_name),',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema='public' AND table_name='users' AND column_name<>'domain_id'",&[]).await?.get(0);
-                owner.batch_execute(&format!("CREATE VIEW {schema}.users AS SELECT {columns},CASE WHEN {predicate} THEN {}::bigint ELSE domain_id END AS domain_id FROM public.users; GRANT SELECT ON {schema}.users TO setjoin_app, setjoin_worker",fx.b.domain)).await?;
-                private=true;
-            }
-            None=>{},
-            Some(other)=>return Err(format!("unknown MAM fault {other}").into()),
-        }
-        Ok(())
-    }.await;
+    // READ ONLY prohibits nextval. Its private worker pool retains a
+    // session advisory lock through a failed statement until teardown.
+    let read_fault = matches!(
+        fault,
+        Some("read-error" | "group-read-error" | "resolve-error" | "events-error")
+    ) || (action == "events" && fault == Some("scope-error"));
     let mut db = db;
-    if private {
+    if fault.is_some() && !matches!(fault, Some("policy-error" | "event-error")) {
         let with_fault_schema = |dsn: &str| {
-            let separator = if dsn.contains('?') { "&" } else { "?" };
-            format!("{dsn}{separator}options=-csearch_path%3D{schema}%2Cpg_catalog%2Cpublic")
+            if dsn.starts_with("postgres://") || dsn.starts_with("postgresql://") {
+                let separator = if dsn.contains('?') { "&" } else { "?" };
+                format!("{dsn}{separator}options=-csearch_path%3D{schema}%2Cpg_catalog%2Cpublic")
+            } else {
+                format!("{dsn} options='-csearch_path={schema},pg_catalog,public'")
+            }
         };
         db.app = Some(with_fault_schema(db.app_dsn()));
         db.worker = Some(with_fault_schema(db.worker_dsn()));
     }
 
+    let mut owns_schema = false;
     let result = async {
         seeded?;
-        fault_setup?;
+        if let Some(fault) = fault {
+            owner
+                .batch_execute(&format!("CREATE SCHEMA {schema}"))
+                .await?;
+            owns_schema = true;
+            setup_fault(&owner, &schema, &fx, action, fault).await?;
+        }
         let patient = std::time::Duration::from_secs(30);
         let timeouts = setjoin_pg::Timeouts {
             pool_wait: patient,
@@ -367,7 +497,8 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         };
         let mut wire = None;
         let request_dsn = if let Some(cut) = cut {
-            let (dsn, task) = commit_wire::commit_cut_proxy(db.app_dsn(), cut).await;
+            let (dsn, task) =
+                commit_wire::commit_cut_proxy_for(db.app_dsn(), cut, Some(reducer(action)?)).await;
             wire = Some(CutTask(task));
             dsn
         } else {
@@ -401,7 +532,8 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
-        let server = tokio::spawn(gateway.serve(listener));
+        let mut server = tokio::task::JoinSet::new();
+        server.spawn(gateway.serve(listener));
         let send = |sent: &plan::Plan, head: bool| {
             let uri = format!("/api{}{}", sent.path, sent.query);
             let token = admin_token(fx.a.user);
@@ -446,6 +578,28 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
                 }
             }
             let window = window.collect().await?;
+            // Sequence advancement survives statement and transaction rollback.
+            if let Some(fault) = fault {
+                let probe = if read_fault {
+                    format!(
+                        "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype='advisory' AND granted
+                        AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                        AND classid=779 AND objid='{schema}'::regnamespace::oid AND objsubid=2)"
+                    )
+                } else {
+                    format!("SELECT is_called FROM {schema}.hits")
+                };
+                let fired: bool = owner.query_one(&probe, &[]).await?.try_get(0)?;
+                if !fired {
+                    return Err(format!("{action} did not reach {fault}").into());
+                }
+            }
+            if common::operation_receipts(&owner).await? != receipts {
+                return Err("MAM changed the receipt ledger".into());
+            }
+            if reply.headers.contains_key("x-operation-id") {
+                return Err("MAM exposed an operation ID".into());
+            }
             let mut audit = vec![];
             let mut alerts = vec![];
             let status = expected::status(action, label);
@@ -458,7 +612,6 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
                 if outcome != cut {
                     return Err("unexpected COMMIT cut".into());
                 }
-                assert!(!reply.headers.contains_key("x-operation-id"));
                 reply.problem(&expected::failure(action, label, 503))?;
                 cut == commit_wire::CommitCut::AfterCommit
             } else if status != 200 {
@@ -473,9 +626,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
                         },
                     ));
                 }
-                label == "notify-error"
-                    || (action == "device-set"
-                        && matches!(label, "event-error" | "evidence-scope-error"))
+                false
             } else if plan::is_read(action) {
                 reply.expect(200, &read_body(&owner, &fx, action, label).await?)?;
                 if label == "numeric-details" {
@@ -491,31 +642,29 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
             };
             if changed {
                 apply_policy(action, label, &mut before)?;
-                if !matches!(label, "event-error" | "evidence-scope-error") {
-                    let event = evidence(action, label, &mut before)?;
-                    if status == 200 && cut.is_none() {
-                        let version = i64::from(action == "global");
-                        let device =
-                            if matches!(action, "lock" | "unlock" | "device-set" | "device-delete")
-                            {
-                                984001
-                            } else {
-                                0
-                            };
-                        alerts.push(json!({"device_id":device,"version":version,"action":event}));
-                    }
-                }
+                let event = evidence(action, label, &mut before)?;
+                let version = i64::from(action == "global");
+                let device = if matches!(action, "lock" | "unlock" | "device-set" | "device-delete")
+                {
+                    984001
+                } else {
+                    0
+                };
+                alerts.push(format!(
+                    r#"{{"device_id":{device},"version":{version},"action":"{event}"}}"#
+                ));
             }
-            let events = policy_events
-                .drain(&owner)
-                .await?
-                .iter()
-                .map(|e| serde_json::from_str::<Value>(e))
-                .collect::<Result<Vec<_>, _>>()?;
+            let events = policy_events.drain_raw(&owner).await?;
             check::same(
                 "device policy notifications",
                 &json!(alerts),
                 &json!(events),
+            )?;
+            // A queued copy would publish a duplicate after the direct NOTIFY.
+            check::same(
+                "additional device policy notifications",
+                &json!([]),
+                &json!(policy_events.drain(&owner).await?),
             )?;
             check::same(
                 "access notifications",
@@ -539,25 +688,22 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         if !setjoin_conformance::active_metrics(&text) {
             return Err("invalid host metrics".into());
         }
-        server.abort();
+        server.shutdown().await;
         Ok::<_, BoxError>(())
     }
     .await;
     // Cleanup runs on every path and touches only this case's rows.
-    if let Some(table) = trigger {
-        owner
-            .batch_execute(&format!("DROP TRIGGER {schema} ON {table}"))
-            .await?;
-    }
-    if fault.is_some() {
+    // CASCADE removes the case trigger that depends on its private function.
+    if owns_schema {
         owner
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
             .await?;
     }
-    assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
+    let final_receipts = common::operation_receipts(&owner).await?;
     fx.remove(&owner).await?;
     owner
         .batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;"))
         .await?;
+    assert_eq!(final_receipts, receipts);
     result
 }
