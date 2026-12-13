@@ -125,6 +125,11 @@ separate objects and keys. Verify all components.
 2. On that release, finish incident decisions and close incidents. Settle open
    uploads, run terminal cleanup until every staged chunk is gone, then stop
    old writers and workers. A closed incident alone does not prove cleanup.
+   After the drain, remove only `mail-recovery-cleanup` from the comma-separated
+   `RUST_WORKERS_ON` in the upgrade configuration. Check the resulting service
+   environment before restart. The installer carries old settings forward and
+   the new worker rejects the retired selector. Preserve every other worker
+   and the Exchange signing configuration.
 3. Reconcile object inventory and verify every accepted message and attachment.
    V333 checks database references and disposition under lock. It cannot read
    object bytes. An archive for held data requires the records owner's review.

@@ -158,6 +158,11 @@ test-results/deployment-readiness/${RUN_PREFIX}/
 
 ### Application recovery
 
+D2 recreates the disposable target database. Reapply database-local grants
+as its object creator before loading migrations, then again after loading
+reducers. The first pass establishes default privileges. The final pass
+restricts installed objects. Keep the cluster-wide role setup separate.
+
 Unsynchronized hypervisor DB VM snapshot rollback is unsupported. Record
 the evidence from an [isolated restore](RESTORE_REHEARSAL.md). Verify
 `mailctl backup` separately from a PostgreSQL WAL/PITR rehearsal, and

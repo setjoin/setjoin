@@ -33,6 +33,17 @@ expect_failure() {
   fi
 }
 
+for pass_number in 1 2; do
+  seed
+  script="$TMP/case/unified-deployment-d2.sh"
+  awk -v omit="$pass_number" '
+    /^  provision_b_database_grants$/ && ++seen == omit { next }
+    { print }
+  ' "$script" >"$script.tmp"
+  mv "$script.tmp" "$script"
+  expect_failure "missing grant pass $pass_number" "grant pass before and after"
+done
+
 seed
 sed -i.bak 's/docker exec -i /docker exec /' \
   "$TMP/case/unified-deployment-d3.sh"
