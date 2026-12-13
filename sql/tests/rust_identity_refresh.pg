@@ -13,7 +13,8 @@ SELECT is(rust_identity_refresh(:u,digest('parent','sha256'),'33200000-0000-4000
 SELECT is((SELECT count(*) FROM oauth_tokens WHERE user_id=:u),1::bigint,'stale proposal writes no anchor');
 SELECT set_config('app.rust_operation_id','33200000-0000-4000-8000-000000000099',true);
 SELECT is(rust_identity_refresh(:u,digest('parent','sha256'),'33200000-0000-4000-8000-000000000001',:'ctx'::jsonb,digest('child','sha256'),3600,'33200000-0000-4000-8000-000000000001')->>'status','mint','current proposal rotates atomically');
-SELECT ok(EXISTS(SELECT 1 FROM rust_operation_receipts WHERE operation_id='33200000-0000-4000-8000-000000000099' AND family='F21' AND command='refresh'),'same transaction stores only opaque commit metadata');
+SELECT is((SELECT count(*) FROM rust_operation_receipts WHERE operation_id='33200000-0000-4000-8000-000000000099'),
+          0::bigint,'refresh creates no operation receipt');
 SELECT ok((SELECT rotated_at IS NOT NULL FROM oauth_tokens WHERE user_id=:u AND token_hash=digest('parent','sha256')),'parent is retired');
 SELECT ok((SELECT previous_token_hash=digest('parent','sha256') FROM oauth_tokens WHERE user_id=:u AND token_hash=digest('child','sha256')),'child extends the exact parent');
 SELECT is(rust_identity_refresh(:u,digest('parent','sha256'),'33200000-0000-4000-8000-000000000001',NULL,NULL,3600,'33200000-0000-4000-8000-000000000001')->>'parent',encode(digest('child','sha256'),'hex'),'grace retry extends the current tip');

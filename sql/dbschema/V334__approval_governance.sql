@@ -832,6 +832,10 @@ BEGIN
           OR (approver_kind = 'role_group' AND EXISTS (
             SELECT 1 FROM public.admin_role_assignments a
              WHERE a.user_id = p_actor_user_id AND a.role_group_id = approver_ref))
+          -- Mailbox purge has already resolved and locked the protected
+          -- request in a worker-owned function. Preserve BZ107 for a different
+          -- reviewer. The UPDATE still requires the live assigned approver.
+          OR (consumer_type = 'mailbox.purge' AND current_user = 'setjoin_worker')
           OR public.rls_caller_is_privileged())
    FOR UPDATE;
   IF NOT FOUND OR v_req.expires_at <= clock_timestamp() THEN

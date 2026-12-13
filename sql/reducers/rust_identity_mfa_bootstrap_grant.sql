@@ -17,10 +17,6 @@ BEGIN
         SELECT p_token_hash,p_user_id,p_jti,'bootstrap.totp.enroll',NULL,'password',NULL,
             factor_generation,'mfa_pending',NULL,now()+interval '5 minutes' FROM users WHERE id=p_user_id;
     END IF;
-    IF NULLIF(current_setting('app.rust_operation_id',true),'') IS NOT NULL THEN
-        INSERT INTO rust_operation_receipts(operation_id,family,command)
-            VALUES(current_setting('app.rust_operation_id')::uuid,'F21','mfa-bootstrap-grant');
-    END IF;
     RETURN TRUE;
 END;
 $$;

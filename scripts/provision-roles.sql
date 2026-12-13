@@ -215,6 +215,9 @@ BEGIN
         ('public.webhook_migration_terminal_publish(bigint,text)'),
         ('public.webhook_mail_committed_publish(bigint,text,text,text,text,integer)'),
         ('public.smtp_inbound_deliver(jsonb,text,text)'),
+        -- #779 settlement and channel governance use worker transactions.
+        ('public.smtp_outbound_settle(bigint,bigint,integer,text,boolean[],text,text)'),
+        ('public.rust_chat_classify_channel(bigint,bigint,text,integer,text)'),
         ('public.smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb)'),
         ('public.webhook_publication_claim(uuid,integer)'),
         ('public.webhook_publication_fanout(bigint,uuid)'),
@@ -222,6 +225,11 @@ BEGIN
         ('public.webhook_publication_prune(integer,integer)'),
         ('public.webhook_delivery_claim(uuid,integer,text)'),
         ('public.webhook_delivery_complete(bigint,uuid,boolean,boolean,integer,text,integer,text)'),
+        -- The delivery workers own dispatch, settlement and effect keys.
+        ('public.federation_ack(text,bigint)'),
+        ('public.federation_outbox_operation(public.federation_outbox)'),
+        ('public.webhook_delivery_operation(public.webhook_deliveries)'),
+        ('public.webhook_delivery_settle(bigint,uuid,boolean,boolean,integer,text,integer,text,uuid,boolean)'),
         -- L2-C4 (V253): the security-event outbox enqueue is the single writer
         -- of the FORCE-RLS-deny-all security_event_outbox. It deliberately
         -- avoids apply_worker_ownership (whose contract grants setjoin_app
