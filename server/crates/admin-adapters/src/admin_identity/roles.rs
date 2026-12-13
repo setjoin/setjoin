@@ -134,16 +134,7 @@ pub(super) async fn serve(
         *response.status_mut() = hyper::StatusCode::from_u16(status).expect("status");
         response
     };
-    let unknown = |operation| {
-        let mut response = c.problem(503, "operation outcome unknown", id);
-        response.headers_mut().insert(
-            "x-operation-id",
-            setjoin_pg::operation_hex(operation)
-                .parse()
-                .expect("operation"),
-        );
-        response
-    };
+    let unknown = || c.problem(503, "operation outcome unknown", id);
     let shown = |p: &Problem| shown_problem(p, go_path, c, id);
     let role_id = |index: usize| segment(path, index).parse::<i64>().ok();
     match what {
@@ -232,7 +223,7 @@ pub(super) async fn serve(
                     )
                     .await
                 }
-                CommandOutcome::Unknown { operation } => unknown(operation),
+                CommandOutcome::Unknown { .. } => unknown(),
             }
         }
         Action::UpdateRole | Action::DeleteRole => {
@@ -313,7 +304,7 @@ pub(super) async fn serve(
                     )
                     .await
                 }
-                CommandOutcome::Unknown { operation } => unknown(operation),
+                CommandOutcome::Unknown { .. } => unknown(),
             }
         }
         Action::AssignMember => {
@@ -384,7 +375,7 @@ pub(super) async fn serve(
                     )
                     .await
                 }
-                CommandOutcome::Unknown { operation } => unknown(operation),
+                CommandOutcome::Unknown { .. } => unknown(),
             }
         }
         Action::RemoveMember => {
@@ -408,7 +399,7 @@ pub(super) async fn serve(
                     )
                     .await
                 }
-                CommandOutcome::Unknown { operation } => unknown(operation),
+                CommandOutcome::Unknown { .. } => unknown(),
             }
         }
         Action::BulkAssign | Action::BulkRevoke => {
@@ -494,7 +485,7 @@ pub(super) async fn serve(
                     )
                     .await
                 }
-                CommandOutcome::Unknown { operation } => unknown(operation),
+                CommandOutcome::Unknown { .. } => unknown(),
             }
         }
         _ => full(404, "not found"),

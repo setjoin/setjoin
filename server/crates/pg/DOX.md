@@ -45,11 +45,9 @@ an operator command. Driver tasks are aborted when a connection is dropped.
     bound every wait on a stalled database (`from_dsn`/`new` use
     `Timeouts::resolved()`: the defaults, widened only when
     `SETJOIN_PG_DEADLINE_MS` 1..=120000 is set). A read dropped mid-flight is
-    discarded, never pooled. Crate docs (`src/lib.rs`) are the contract. The
-    runtime database driver boundary. A capability-backed write commits its
-    audit, notification and receipt together. Scoped receipt lookup waits
-    for the operation lock, then reads at READ COMMITTED; timeout is an error.
-    Operation IDs must be unique per command attempt.
+    discarded, never pooled. Crate docs (`src/lib.rs`) are the contract.
+    Capability-backed writes commit business rows, audit and notification
+    together. Use a unique operation ID for each command attempt.
     Large storage inventories and chat exports stream SELECT results through
     `WorkerTx::query_stream`. The stream borrows the transaction through the last row
     and reports database errors after previously delivered rows.
@@ -84,30 +82,39 @@ from_config and do not inherit unrelated operator credential defaults. The CLI's
 `pgpass-auth` process oracle verifies the PostgreSQL authentication exchange
 against an owned loopback peer that denies the connection before any SQL.
 
-## Rust operation receipts (#257/#265)
+## Mail effect receipts (#257/#265/#779)
 
-Capability-backed writes accept a static `ReceiptCommand { family, command }` and
-use the authenticated principal and operation envelope. The reducer and receipt
-commit in one transaction. Receipt insertion failure rolls back all effects.
-Operation IDs must be unique for each attempt. After an unknown commit outcome,
-`AppPool::lookup_mailbox_command` or `AppPool::lookup_user_command` takes the
-same operation lock under the authenticated scope and reads the receipt at READ
-COMMITTED. Lookup returns committed or absent and propagates a timeout as an error.
+Ordinary writes carry the authenticated principal and operation envelope.
+The operation ID correlates the database work and preserves the transaction
+lock. It does not promise a durable lookup. A lost COMMIT acknowledgement
+withholds the result. Never replay solely because an outcome is unknown.
+
+A worker uses `WorkerTx::record_effect` with a closed `MailEffect` variant
+for SMTP submission, inbound delivery or an applied external send or group
+moderation release. JMAP uses `WorkerTx::lock_submission` before touching
+the parent rows and `record_submission` only after a successful creation.
+The marker commits in the effect transaction. A refused marker must abort
+that transaction. No marker is due for an all-rejected batch or a cancellation.
+
+`AppPool::lookup_submission` takes a freshly verified mailbox and operation ID.
+It waits for the writer's advisory lock and reads the JMAP submission marker
+in a separate READ COMMITTED statement. The key stored in the UUID column
+is derived from the operation, mailbox and actor with a submission-specific
+prefix. A timeout is an error. Neither an absent marker nor a committed one
+reconstructs a response or authorizes replay.
 
 V276 creates the receipt through the canonical forward schema path; V284 (#473)
 indexes `committed_at`, restricts `setjoin_app` to SELECT/INSERT and grants
 `setjoin_worker` SELECT/INSERT/DELETE (both restated by `scripts/provision-roles.sql`),
 and installs the worker-only retention reducer `prune_rust_operation_receipts`
 (default 30 days via `rust_operation_receipts_retain_days`). It is RLS-exempt
-system metadata: opaque UUID, static family and command names, commit timestamp;
-no actor, mailbox, payload or resource data.
-Check receipts separately from business rows. Assert the operation,
-scoped lookup and commit outcome alongside the expected audit, state and notifications.
+system metadata consisting of an opaque UUID, static family and command names
+and commit timestamp. Never add actor, mailbox, payload or resource data.
 
-DB proofs: `foundation_receipt_*` in `tests/db_scope.rs` cover commit/decoder
-rollback, owner/ACL posture, in-flight lookup and actual PostgreSQL wire loss
-before COMMIT and after its acknowledgement. The latter resolves to absent /
-committed without replaying a command.
+`foundation_receipt_*` in `tests/db_scope.rs` covers real JMAP submission
+commit and rollback, owner and ACL posture, in-flight lookup and PostgreSQL
+wire loss on both sides of COMMIT. Check business rows independently of
+the marker. The tests separately exercise foreign actor and mailbox scope.
 
 ## Protected audit GUCs
 
@@ -135,11 +142,10 @@ Provisioning's receipt ownership footer tolerates the loader's pre-baseline pass
 the same named allowlist. The [blob GC tests](../../bins/setjoind/tests/blob_mark_and_sweep_gc.rs)
 exercise protected V3 audit writes when object retention prevents deletion.
 
-`AppPool::run_mailbox_effect_write` (#270) keeps the operation lock and receipt
-contract while allowing a peripheral effect between transaction-scoped
-preflight/locking and the family's reducer. Office uses it for the canonical
-chunk copy: authorization and advisory lock precede S3 copy; chunk registration
-and the receipt commit together. Canonical content is never compensated after
+`AppPool::run_mailbox_effect_write` (#270) keeps the operation lock while
+allowing a bounded peripheral effect between transaction-scoped preflight
+and the family's reducer. Office authorizes and locks before S3 copy, then
+registers the canonical chunk. It never compensates canonical content on
 Unknown. This adds no credential, arbitrary-GUC or pooled-role capability.
 
 The restore's locked user-count recheck uses the operator adapter's unnamed
@@ -252,11 +258,10 @@ It sets that user's transaction-local GUC and takes a per-user/operation
 advisory lock. It invents no mailbox, uses DB_DSN and unnamed statements, and
 waits for explicit COMMIT acknowledgement. A returned row from an autocommit
 SELECT alone is insufficient evidence of a committed authentication mint.
-Known statement/commit failures roll back; transport loss or timeout at COMMIT
-returns Unknown with the operation ID and discards the connection. A current-
-authority lookup takes the same operation lock before its fresh SELECT snapshot.
-The F21 HTTP wire-fault tests cut before/after COMMIT and verify no credentials
-escape, zero/one anchors, and correct current-password lookup.
+Known statement and commit failures roll back. Transport loss or timeout at
+COMMIT returns Unknown with the internal operation ID and discards the
+connection. F21 HTTP wire-fault tests cut before and after COMMIT and
+verify that no credentials escape. Check publication in the anchor rows.
 
 #333: auth user commands also apply configured encryption/audit keys through the
 executor's existing named infrastructure statement. Keys remain deployment-only
@@ -273,12 +278,9 @@ ordinary `run_user_command` uses an empty tail. Pool capacity must allow the
 independent lease. Auth `session_faults` tests both actual wire cuts.
 
 User-command infrastructure also sets transaction-local `app.rust_operation_id`
-from the server's opaque operation ID. F21 refresh writes the existing system-
-metadata receipt in its publishing transaction; no user/resource payload is
-stored there. `Session::lookup_refresh` takes the same lock under a newly
-verified refresh proof, rechecks its enabled principal and durable anchor, then
-reads only that operation's commit marker. Lost authority is an error rather
-than an absence result.
+from the server's opaque operation ID. Credential publication and revocation
+retain their own proof checks, locks and anchor rows. Authentication does
+not publish or look up a generic operation receipt.
 
 Credential proof callbacks (#334): `run_user_proof_command` keeps the same
 explicit user/operation transaction open across a fenced read, synchronous
@@ -303,17 +305,7 @@ bcrypt/PBKDF2-SM3 hashing, `#383`), `run_user_async_proof_command_with_proof_tim
 (and `AuthDb::run_user_async_proof_command_contract_with_proof_timeout_and_tail`)
 bounds the `prove` callback under an explicit `proof_timeout` (at least
 `Timeouts::statement`) while keeping SQL preamble/read, follow-up write,
-receipt, rollback, and commit strictly under `Timeouts::statement`.
-
-User-command commit receipts (#334): `with_user_receipt(ReceiptCommand)` attaches
-code-owned family/command metadata to a cloned executor. It inserts the receipt
-after successful decode and before the independent tail/COMMIT, in the same
-transaction. The key is PostgreSQL pgcrypto SHA-256 of the opaque operation ID
-and authenticated actor, truncated to the UUID column. Lookup derives the same
-key under fresh current authority and the original operation lock; another
-actor cannot recover a receipt from the operation UUID. No user payload is
-stored. Ordinary executors retain their prior behavior. TOTP HTTP COMMIT cuts
-exercise absent/committed results, foreign-user isolation and disabled authority.
+rollback and commit strictly under `Timeouts::statement`.
 
 ## Mailbox-less user transactions (#188)
 
@@ -324,10 +316,10 @@ user GUC; they never invent a MailboxId, change credential or SET ROLE. Mailstor
 callers still require `mailbox()` and real mailbox authority. User-domain reducers
 keep authenticated-user ownership/membership predicates.
 
-Receipted user commands retain the legacy positional binding layout: `$1` is zero
-for an absent mailbox, `$2` is the verified actor, `$3` the opaque operation. Zero is
-only an unused compatibility binding, never a mailbox GUC or ownership key. User
-command guards assert `$2 > 0`; receipts, authority checks, rollback and Unknown
+User commands retain the legacy positional bindings. `$1` is zero for an
+absent mailbox, `$2` is the verified actor and `$3` is the opaque operation.
+Zero is only an unused compatibility binding, never a mailbox GUC or ownership
+key. User command guards assert `$2 > 0`. Authority checks, rollback and Unknown
 COMMIT behavior remain in the same executor/lifecycle. HTTP guest Chat/Meet/Drive
 recordings exercise reads and reducer-refused writes without mailbox rows.
 
@@ -352,13 +344,11 @@ retry/shutdown. Successful reads disarm cancellation before graceful close.
 The gateway `imap_activation` held-lock test checks retry and shutdown leave no
 blocked backends; worker credentials and cross-tenant read scope are unchanged.
 
-Anonymous protocol publication (#339): `run_protocol_command` runs one fixed
-statement with empty user/mailbox GUCs, a code-owned credential scope, operation
-lock, opaque scoped receipt and explicit COMMIT acknowledgement. It grants no
-user authority. Cancellation/unknown COMMIT discards the lease and withholds the
-result. `lookup_protocol_operation` waits on that same lock before its fresh
-receipt read; callers must re-prove the current protocol credential. OP uses
-this for an unbound authorization request, never for an authenticated user write.
+Anonymous protocol publication (#339) uses `run_protocol_command` for one
+fixed statement with empty user and mailbox GUCs, a code-owned credential
+scope, operation lock and explicit COMMIT acknowledgement. It grants no
+user authority. Cancellation or unknown COMMIT discards the lease and
+withholds the result. OP uses this for an unbound authorization request.
 `run_protocol_tx` (#473) is the receipt-free anonymous protocol transaction for
 periodic heartbeats such as `POST /device/checkin`: `admit(sql)`, combined
 `BEGIN; SET LOCAL statement_timeout`, transaction-local empty user/mailbox GUCs,
@@ -442,17 +432,17 @@ retired `deadpool_postgres` (`#758`) imports (`WAVE_1_8_LEGACY_ALLOWLIST == {}` 
 - **2-RTT interactive writes (`run_mailbox_write`, `run_user_write`,
   `begin_admin_write`):** required whenever a command performs semantic Rust
   pre-commit decoding (`decode(&rows) -> Err`) or multi-step interactive
-  queries before receipt/`COMMIT`.
-- **Tightened pipeline truth table:** Step 1 (`BEGIN`) transport failure ->
-  `Unknown` + quarantine + `CancelRequest`; Step 1 server `ErrorResponse` ->
-  always quarantine, `RolledBack(Unavailable)` only if every mutating step
-  (3/4/5) also returned a server `ErrorResponse`, else `Unknown`; Steps 2–5
-  first server `ErrorResponse` -> `RolledBack(Statement(first_db_error))`
-  (never masked by `25P02`), recycled only if Step 6 (`COMMIT`) returned
-  `Ok(())` and `!is_closed()`, else quarantined; Step 6 server `ErrorResponse`
-  -> `commit_failure_observation(sqlstate)`; timeout/drop/transport error
-  without prior server `ErrorResponse` -> `Unknown` + quarantine +
-  `CancelRequest`.
+  queries before `COMMIT`.
+- **Pipeline outcomes.** A `BEGIN` transport failure returns `Unknown` and
+  quarantines the connection. A `BEGIN` server error always quarantines and
+  allows `RolledBack(Unavailable)` only if both the business step and any
+  audit step returned server errors. Otherwise the outcome is `Unknown`.
+  From preamble through optional audit, retain the first server error
+  (`RolledBack(Statement(first_db_error))`) even if later steps return
+  `25P02`. Recycle only if `COMMIT` returned `Ok(())` and `!is_closed()`.
+  Classify a server error at `COMMIT` with `commit_failure_observation(sqlstate)`.
+  A timeout, drop or transport error without a prior server error leads
+  to `Unknown`, quarantine and `CancelRequest`.
 
 ### `RecyclingMethod::Fast`, PgBouncer-safe `CancelRequest` drop, and `OptIn` prepared LRU
 
@@ -512,8 +502,8 @@ detect a reconnect even when they missed the intervening offline state.
   pre-auth credential proofs, and contract-verified `SqlScope::WorkerBypass` queries/commands.
 - **Effect and lock safety** `AppPool::run_{mailbox,user}_effect_write`
   enforces `SET LOCAL idle_in_transaction_session_timeout = 8000`, `<= 5s` peripheral body
-  timeout, bounded concurrency semaphore, preamble advisory lock, and same-tx receipt
-  insert (`lookup_{mailbox,user}_command`). `MailboxTx<ReadWrite>::prelock_mailbox_hierarchy`
+  timeout, bounded concurrency semaphore and preamble advisory lock.
+  `MailboxTx<ReadWrite>::prelock_mailbox_hierarchy`
   enforces `#481` `users FOR KEY SHARE -> mailboxes FOR UPDATE`. All `ReadOnly` handles
   propagate query failures, including errors after the first row.
   `WorkerPool::begin_read_write_bounded_with` adds transaction-local `idle_in_transaction_session_timeout`

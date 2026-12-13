@@ -12,12 +12,12 @@
   int4 page bounds. All views and rule lists require a complete read.
   A row decoding error returns 500 even after otherwise valid rows.
 - `rust_mailsec_ip_rule_create` and `rust_mailsec_ip_rule_delete` run in
-  receipted admin writes. The rule and `ip_rule_*` audit commit together.
-  A delete with no match leaves no receipt.
+  admin writes. The rule and `ip_rule_*` audit commit together.
+  A delete with no match leaves the rule and audit unchanged.
 - Create accepts an unscoped IPv4 or IPv6 address and a slash followed
   by an unsigned decimal length without leading zeros. Allow 0 through
   32 for IPv4 or 0 through 128 for IPv6. Preserve host bits for the reducer.
   Invalid prefixes return a 400 problem describing the address or length
-  error without reflecting the input. The rule, audit and receipt stay
+  error without reflecting the input. The rule and audit stay
   unchanged. `tests/cidr_inputs.json` supplies 393 distinct inputs to the
   prefix test in `src/threat.rs`.

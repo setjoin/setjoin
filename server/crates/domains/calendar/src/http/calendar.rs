@@ -294,12 +294,8 @@ impl Out<'_> {
             &self.id,
         )
     }
-    fn unknown(&self, operation: setjoin_contracts::ids::OperationId) -> Response<Body> {
-        unknown_outcome(
-            &setjoin_pg::operation_hex(operation),
-            self.c.scheme,
-            &self.id,
-        )
+    fn unknown(&self) -> Response<Body> {
+        unknown_outcome(self.c.scheme, &self.id)
     }
     fn reducer(&self, f: &StatementFailure, public: bool) -> Response<Body> {
         reducer(f, public, &self.path, &self.language, self.c, &self.id)
@@ -380,7 +376,7 @@ pub async fn handle(
                         }
                         CommandOutcome::Committed(text) => out.ok(text),
                         CommandOutcome::RolledBack(e) => out.rolled_back(&e, false),
-                        CommandOutcome::Unknown { operation } => out.unknown(operation),
+                        CommandOutcome::Unknown { .. } => out.unknown(),
                     }
                 }
                 _ => {
@@ -390,7 +386,7 @@ pub async fn handle(
                     match crate::page_delete(tx, &cal, page, operation).await {
                         CommandOutcome::Committed(text) => out.ok(text),
                         CommandOutcome::RolledBack(e) => out.rolled_back(&e, false),
-                        CommandOutcome::Unknown { operation } => out.unknown(operation),
+                        CommandOutcome::Unknown { .. } => out.unknown(),
                     }
                 }
             }
@@ -434,7 +430,7 @@ pub async fn handle(
                 CommandOutcome::RolledBack(_) => {
                     status_problem(500, "database error", out.c.scheme, &out.id)
                 }
-                CommandOutcome::Unknown { operation } => out.unknown(operation),
+                CommandOutcome::Unknown { .. } => out.unknown(),
             }
         }
         Action::SubscriptionCreate => {
@@ -857,6 +853,6 @@ async fn subscribe(
         CommandOutcome::RolledBack(_) => {
             status_problem(500, "database error", out.c.scheme, &out.id)
         }
-        CommandOutcome::Unknown { operation } => out.unknown(operation),
+        CommandOutcome::Unknown { .. } => out.unknown(),
     }
 }

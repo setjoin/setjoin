@@ -104,8 +104,7 @@ uploads or the actor's own message attachments. Each snooze calls
 `message_snooze`. Map deterministic reducer errors through `failure::classify`.
 
 `Email/recover` and `Email/purge` each use one reducer statement with the
-matching mailbox audit and `details.operation`. The receipt names under
-`jmap` are `email.recover` and `email.purge`. Use `read_paged` for
+matching mailbox audit and `details.operation`. Use `read_paged` for
 `Email/deletedQuery`, `Email/bundles` and `Email/nudges`.
 `Email/nudgeDismiss` preserves unrelated view preferences and appends
 a thread ID at most once.
@@ -127,7 +126,7 @@ HTTP/1.1 responses larger than 2 KiB use chunked framing.
 
 `mailbox_set::set` calls `jmap_mailbox_set_batch` once. The wrapper owns
 the atomic phase order and merges results from the effect-owning reducers.
-The `jmap/mailbox.set` receipt supports commit recovery. There is no extra
+The transaction adds no operation receipt or extra
 mailbox audit. Only the verified context determines actor and database scope.
 
 `Thread/get`, `Thread/changes` and `SearchSnippet/get` use the same scoped
@@ -147,14 +146,14 @@ Empty error details are omitted by the JMAP problem encoder.
 ## Discovery and HTTP peripherals (#316)
 
 Session discovery reads capabilities, configuration and the actor's
-delegations. Native device registration uses `jmap_session_device_register`
-with the `jmap/session.device` receipt. Tests check the device timestamp
+delegations. Native device registration uses `jmap_session_device_register`.
+Tests check the device timestamp
 and the effective offline policy returned for a registered device.
-An unresolved commit returns 503 and the operation ID.
+An unresolved commit returns 503 without a lookup ID.
 
 Upload stages the measured bytes, calls `blob_upload_account` with the
 authenticated actor and quota policy, and promotes the canonical object
-after commit. It uses a `jmap/blob.upload` receipt without a mailbox audit.
+after commit. Upload writes no mailbox audit.
 For download the worker checks attachment ownership or delegated scope
 before reading immutable metadata. An invalid account selector retains
 the owner's blob path. Preserve range framing, ETags and untrusted-content
@@ -179,7 +178,7 @@ vector, identity and device binding, freshness and expiry on repeated requests.
 `users.updated_at` at microsecond resolution for state. The list includes
 primary, alias and eligible delegated identities. Respect `ids` and
 `properties`, retaining `id`. `Identity/set` uses
-`jmap_identity_set_batch` with a `jmap/identity.set` receipt. Reducers
+`jmap_identity_set_batch`. Reducers
 enforce alias ownership, user state and per-item errors. SQL faults become
 `serverFail`.
 
@@ -189,9 +188,12 @@ and `threadIds` filters and counts matches before paging. Cancel calls
 `message_cancel` for the authenticated mailbox. Set merges
 `onSuccessUpdateEmail` patches by creation ID and calls
 `jmap_email_submission_set` with the authenticated actor. Submission uses
-the worker for local recipient fan-out. The `jmap` receipts are
-`submission.cancel` and `submission.set`. Reducers own state, journal and
-notifications. The executor accumulates top-level `createdIds`.
+the worker for local recipient fan-out. Lock the submission under the
+authenticated actor, mailbox and operation before taking parent row locks.
+Only a batch with at least one creation writes a `jmap/submission.set`
+receipt, once per transaction. All-rejected batches and cancellations
+write none. Reducers own state, journal and notifications. The executor
+accumulates top-level `createdIds`.
 
 The [outbound MIME adapter](src/http/smime_outbound.rs) assembles attachments,
 signs and encrypts with actor-scoped keys before submitting
@@ -201,8 +203,8 @@ reply counts at submission or deferred release. Approval preserves the
 original parent even if the draft is removed. Only a persisted return to
 Inbox counts for the [rescue contract](../../../../sql/DOX.md#rule-attribution-and-rescue).
 
-The REST actions under `/api/messages/{id}` use `submission.undo` and
-`submission.recall` receipts. Undo runs `undo_send` on the request pool,
+The REST actions under `/api/messages/{id}` do not create submission
+receipts. Undo runs `undo_send` on the request pool,
 scopes queue deletion to the mailbox and reports 410 after the window
 expires. Recall resolves a sender-owned mailbox, including secondary owned
 mailboxes, then checks the sender or alias and five-minute window.
@@ -212,8 +214,9 @@ audit and pushes commit in the reducer transaction.
 
 The [submission tests](../../../bins/setjoind/tests/jmap_submission.rs)
 interrupt the worker before COMMIT and after its acknowledgement. Both
-responses report an unknown outcome. The scoped receipt lookup and all
-observed rows must distinguish an absent operation from a single commit.
+responses report an unknown outcome. `TxFactory::lookup_submission`
+requires fresh submit authority. Check the scoped marker alongside all
+observed rows to distinguish an absent operation from a single commit.
 
 ### Live push and presence (#318, #319)
 

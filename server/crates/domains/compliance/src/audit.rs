@@ -1,5 +1,5 @@
 //! Global audit console reads and policy changes via `TxFactory` (`AdminReadTx` / `AdminWriteTx`).
-use super::{command, deadline, envelope, finish, invalid, quote, sql};
+use super::{deadline, envelope, finish, invalid, quote, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -48,7 +48,6 @@ pub async fn missing_reason(
             deadline(),
             &sql::AUDIT_MISSING_REASON,
             &[&actor_id, &ip],
-            Some(command("audit.reason_missing")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -82,7 +81,6 @@ pub async fn put(
             deadline(),
             &sql::AUDIT_POLICY_SET,
             &[&level, areas, &reason, &ip],
-            Some(command("audit.policy.set")),
             |rows, audited| {
                 if audited {
                     rows.first()

@@ -55,12 +55,6 @@ impl Principal {
         let Ok(actor) = ActorId::new(self.user) else {
             return true;
         };
-        let worker = worker
-            .clone()
-            .with_user_receipt(setjoin_pg::ReceiptCommand {
-                family: "F21",
-                command: "mfa-recovery-budget",
-            });
         let outcome = worker
             .run_user_command_contract(
                 actor,
@@ -169,12 +163,6 @@ impl Principal {
         let Ok(actor) = ActorId::new(self.user) else {
             return CommandOutcome::Committed(Verification::Invalid);
         };
-        let worker = worker
-            .clone()
-            .with_user_receipt(setjoin_pg::ReceiptCommand {
-                family: "F21",
-                command: "mfa-recovery-push",
-            });
         let result = worker
             .run_user_proof_command_contract(
                 actor,

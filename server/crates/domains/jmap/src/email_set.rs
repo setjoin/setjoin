@@ -102,7 +102,6 @@ pub async fn snooze_message(
             deadline,
             &sql::EMAIL_SNOOZE,
             &[&mailbox, &message_id, &until_rfc3339],
-            None,
             |_| Ok(()),
         )
         .await;
@@ -137,7 +136,6 @@ pub async fn email_set(
                     deadline,
                     &sql::EMAIL_SET_UPDATE,
                     &[&mailbox, &actor, &op_hex, &patches],
-                    None,
                     |rows| decode(&rows),
                 )
                 .await
@@ -151,7 +149,6 @@ pub async fn email_set(
                     deadline,
                     &sql::EMAIL_SET_DESTROY,
                     &[&mailbox, &actor, &op_hex, &ids],
-                    None,
                     |rows| decode(&rows),
                 )
                 .await
@@ -190,7 +187,6 @@ pub async fn email_set_batch(
                     deadline,
                     &sql::EMAIL_SET_UPDATE,
                     &[&mailbox, &actor, &op_hex, &patches],
-                    None,
                     |rows| Ok(vec![decode(&rows)?]),
                 )
                 .await
@@ -204,7 +200,6 @@ pub async fn email_set_batch(
                     deadline,
                     &sql::EMAIL_SET_DESTROY,
                     &[&mailbox, &actor, &op_hex, &ids],
-                    None,
                     |rows| Ok(vec![decode(&rows)?]),
                 )
                 .await

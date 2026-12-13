@@ -11,7 +11,6 @@ use super::{json_body, segment_path, unknown_outcome, Body, BoxFuture, RequestCo
 use crate::terms::{self, Document, Done};
 use hyper::{Method, Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
-use setjoin_contracts::ids::OperationId;
 use setjoin_http_wire::response::status_problem;
 use setjoin_pg::CommandOutcome;
 
@@ -70,12 +69,8 @@ impl Env<'_> {
         self.problem(500, "database error")
     }
 
-    pub fn unknown(&self, operation: OperationId) -> Response<Body> {
-        unknown_outcome(
-            &setjoin_pg::operation_hex(operation),
-            self.c.scheme,
-            self.id,
-        )
+    pub fn unknown(&self) -> Response<Body> {
+        unknown_outcome(self.c.scheme, self.id)
     }
 }
 
@@ -417,9 +412,7 @@ pub async fn handle_authorized(
                 CommandOutcome::Committed(_) | CommandOutcome::RolledBack(_) => {
                     status_problem(500, "request failed", c.scheme, id)
                 }
-                CommandOutcome::Unknown { operation } => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-                }
+                CommandOutcome::Unknown { .. } => unknown_outcome(c.scheme, id),
             }
         }
         Action::Update => {
@@ -445,9 +438,7 @@ pub async fn handle_authorized(
                 CommandOutcome::Committed(_) | CommandOutcome::RolledBack(_) => {
                     status_problem(500, "request failed", c.scheme, id)
                 }
-                CommandOutcome::Unknown { operation } => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-                }
+                CommandOutcome::Unknown { .. } => unknown_outcome(c.scheme, id),
             }
         }
         Action::Delete => {
@@ -462,9 +453,7 @@ pub async fn handle_authorized(
                 CommandOutcome::Committed(_) | CommandOutcome::RolledBack(_) => {
                     status_problem(500, "request failed", c.scheme, id)
                 }
-                CommandOutcome::Unknown { operation } => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-                }
+                CommandOutcome::Unknown { .. } => unknown_outcome(c.scheme, id),
             }
         }
     }

@@ -31,13 +31,11 @@ pub async fn read_text(
         .map(Option::flatten)
 }
 
-/// Run a text-returning `SqlContract` as one receipted F14 command.
+/// Run a text-returning `SqlContract` as one F14 command.
 /// Binds `$1` exclusively from `user.user().get()`; caller supplies `$2..$N`.
-#[allow(clippy::too_many_arguments)]
 pub async fn write_text(
     factory: &TxFactory,
     user: &UserPrincipal,
-    command: &'static str,
     digest_source: &str,
     contract: &'static SqlContract,
     rest_values: &[&(dyn ToSql + Sync)],
@@ -54,35 +52,24 @@ pub async fn write_text(
         digest_source.as_bytes(),
     );
     factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            contract,
-            &values,
-            Some(ReceiptCommand {
-                family: "F14",
-                command,
-            }),
-            |rows| match rows.first() {
+        .run_user_write_contract_pipelined(user, &env, deadline(), contract, &values, |rows| {
+            match rows.first() {
                 Some(row) => row.try_get::<_, Option<String>>(0).map_err(|_| invalid()),
                 None => Err(StatementFailure {
                     sqlstate: Some("42501".into()),
                     hint: None,
                     message: "authority changed".into(),
                 }),
-            },
-        )
+            }
+        })
         .await
 }
 
-/// Run a void-returning `SqlContract` as one receipted F14 command.
+/// Run a void-returning `SqlContract` as one F14 command.
 /// Binds `$1` exclusively from `user.user().get()`; caller supplies `$2..$N`.
-#[allow(clippy::too_many_arguments)]
 pub async fn write_void(
     factory: &TxFactory,
     user: &UserPrincipal,
-    command: &'static str,
     digest_source: &str,
     contract: &'static SqlContract,
     rest_values: &[&(dyn ToSql + Sync)],
@@ -99,27 +86,16 @@ pub async fn write_void(
         digest_source.as_bytes(),
     );
     factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            contract,
-            &values,
-            Some(ReceiptCommand {
-                family: "F14",
-                command,
-            }),
-            |rows| {
-                if rows.is_empty() {
-                    return Err(StatementFailure {
-                        sqlstate: Some("42501".into()),
-                        hint: None,
-                        message: "authority changed".into(),
-                    });
-                }
-                Ok(None)
-            },
-        )
+        .run_user_write_contract_pipelined(user, &env, deadline(), contract, &values, |rows| {
+            if rows.is_empty() {
+                return Err(StatementFailure {
+                    sqlstate: Some("42501".into()),
+                    hint: None,
+                    message: "authority changed".into(),
+                });
+            }
+            Ok(None)
+        })
         .await
 }
 
@@ -129,16 +105,7 @@ pub async fn acl_rate(
     user: &UserPrincipal,
     operation: [u8; 16],
 ) -> CommandOutcome<Option<String>, StatementFailure> {
-    write_text(
-        factory,
-        user,
-        "drive_acl_mutation_rate",
-        "acl-rate",
-        &sql::ACL_RATE,
-        &[],
-        operation,
-    )
-    .await
+    write_text(factory, user, "acl-rate", &sql::ACL_RATE, &[], operation).await
 }
 
 /// Parse rows returned by [`sql::ACL_SUBJECTS`].

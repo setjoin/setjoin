@@ -10,23 +10,32 @@ The Chat domain has no family-to-family dependencies. Rust HTTP adapters authent
 | Channels, conversations, direct messages, federated rooms and channel-scoped sends, polls, reads and presence | `crates/http-adapters/src/chat_channels.rs` and `src/channels.rs` | [Channel routes](../../../tests/conformance/chat/CHANNELS.md) |
 | Messages, reactions, saves, polls, search, schedules and preview images | `crates/http-adapters/src/chat_b.rs` and `src/members.rs` | [Member routes](../../../tests/conformance/chat-b/CASES.md) |
 
-The three adapters serve specific registrations. Presence uses the shared WebSocket/SSE connection registry (#318/#319/#418). Translation runs in `crates/http-adapters/src/translate.rs` after Chat feature, entitlement and authentication checks. See [Static and Assist](../static/DOX.md) for provider behavior. The receipted `members::translate_egress` call audits provider access.
+The three adapters serve specific registrations. Presence uses the shared WebSocket/SSE connection registry (#318/#319/#418). Translation runs in `crates/http-adapters/src/translate.rs` after Chat feature, entitlement and authentication checks. See [Static and Assist](../static/DOX.md) for provider behavior. The `members::translate_egress` call audits provider access.
 
-The `suite_chat` integration target starts the real host on loopback with disposable PostgreSQL data. Its `chat_admin`, `chat_channels` and `chat_messages` tests compare HTTP status, headers, decoded values or original bytes and framing. Each step checks both principals' rows, F12 receipts, channel and admin audit chains, and ordered notifications. Tests exercise first and repeated requests separately. Object tests use a local HTTP peer that verifies each signed request.
+The `suite_chat` integration target starts the real host on loopback with disposable PostgreSQL data. Its `chat_admin`, `chat_channels` and `chat_messages` tests compare HTTP status, headers, decoded values or original bytes and framing. Each step checks both principals' rows, absence of F12 operation receipts, channel and admin audit chains, and ordered notifications. Tests exercise first and repeated requests separately. Object tests use a local HTTP peer that verifies each signed request.
 
 ## Authority and transactions
 
-Authenticate with shared authz. Actor identity comes from the verified user regardless of request body, path or query parameters. Resource IDs and participant IDs select targets. The request pool uses the constrained application role. End-user reads use scoped read-only transactions. Writes call the shared receipted executor. The real primary mailbox supplies `$1`, the verified actor supplies `$2` and `app.current_user_id`, and the server operation ID supplies `$3`.
+Authenticate with shared authz. Actor identity comes from the verified user regardless of request body, path or query parameters. Resource IDs and participant IDs select targets. The request pool uses the constrained application role. End-user reads use scoped read-only transactions. Writes call the shared write executor. The real primary mailbox supplies `$1`, the verified actor supplies `$2` and `app.current_user_id`, and the server operation ID supplies `$3`.
 
 Guest proofs pass through the host's program and route checks (#188). When a guest has no mailbox, user-only scope uses zero for the reducer mailbox argument and sets no mailbox GUC. Conversation `attachmentsEnabled` is always false for guests. Membership checks and the guest admission rules still apply. The guest-domain tests include read and denied-create responses.
 
-Every command commits its receipt with its effects. A lost COMMIT or acknowledgement returns HTTP 503 with `X-Operation-ID`. Resolve that handle through the scoped F12 operation lookup. Never retry the body to infer success. Integration tests cut the connection before and after COMMIT, check the lookup against durable state and send a different operation over a fresh connection.
+A lost COMMIT or acknowledgement returns HTTP 503 without an operation ID.
+Never retry the body to infer success. Integration tests interrupt both
+sides of COMMIT, verify durable state and send a different operation over a
+fresh connection.
 
 ## Compliance console (#266)
 
 The console checks current database grants after token verification. A signed admin claim alone grants no access. A denied caller receives 403 and a separate best-effort `console.denied` audit. A permitted administrator can act on another user's channels across membership and domain boundaries. The explicit worker credential serves this organization-wide path. The request credential calls reducers. Both executors bind the configured protected audit keys. No role switching occurs.
 
-Hold and retention changes use their existing reducers. Classification commits two distinct operations. The worker first updates the retention and WORM settings under `classification.knobs`. The application then calls `chat_channel_set_classification`. Each phase gets a separate operation ID. The first commit survives a rejection or rollback of the second. These console routes leave mailbox state unchanged and emit no notifications. Listing channels and reading the audit log issue independent best-effort core audits. Verification emits none.
+Hold and retention changes use their existing reducers. Classification must
+validate the verified actor's `chat.compliance_manage` authority, retention
+and WORM mode under the target lock. Apply the preset, classification and
+chunk retention together. A rejection must leave the preset unchanged.
+These console routes leave mailbox state unchanged and emit no notifications.
+Listing channels and reading the audit log issue independent best-effort core
+audits. Verification emits none.
 
 The console uses `setjoin_contracts::csv` for CSV. A chain-summary error preserves the CSV rows. The tests exercise integer limits, GxP retention floors, federation restrictions, rollback, query failures, broken chains, notarized heads, truncation and anchor verification. This adapter needs no S3 configuration.
 
@@ -56,7 +65,10 @@ Bind, invite, remove and roster use the existing user-authorized federation redu
 
 The shared HTTP client checks DNS answers and each redirect. It allows up to three redirects, 10 seconds per request and 15 seconds per page plus image. Decompressed page and image limits are 2 MiB and 5 MiB. Gzip streams through those limits. Image failure preserves text. Reducers enforce metadata bounds.
 
-Lookup, claim, fetch, cache write and application have separate lifetimes. Every mutation has an F12 receipt. Image PUT precedes one receipted `rust_blob_register_metadata` call. Cache triggers maintain references. Pending or error entries and lost claims trigger no fetch or retry.
+Lookup, claim, fetch, cache write and application have separate lifetimes.
+Image PUT precedes one `rust_blob_register_metadata` call. Cache triggers
+maintain references. Pending or error entries and lost claims trigger no
+fetch or retry.
 
 Preview ownership comes from a successful global preview-cache entry. Another Chat-capable member can read the same image. Every GET and HEAD fetches a fresh object through [Blobs](../blobs/DOX.md). Range is ignored. The adapter uses the stored content type and sandbox CSP. Responses up to 2 KiB advertise their length. Larger GETs are chunked and larger HEADs omit length and chunking. A missing or interrupted object after the cache check returns HTTP 500 with a problem response. No prefix is served as a complete image.
 

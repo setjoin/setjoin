@@ -2,12 +2,11 @@
 //! `Email/bundles`, `Email/nudges` (JMAP1, #315): the reducers Go calls, nothing else.
 //!
 //! Recover, purge, and nudge-dismiss run via [`TxFactory::run_mailbox_write_contract_pipelined`]
-//! strictly from a [`MutateCapability`] (`Owner | full_access` ONLY) together with the
-//! operation's durable receipt in `rust_operation_receipts`. The paged reads run via
+//! strictly from a [`MutateCapability`] (`Owner | full_access` ONLY). The paged reads run via
 //! [`TxFactory::run_mailbox_read_contract`] strictly from a [`ReadCapability`].
 use setjoin_authz::principals::{MutateCapability, ReadCapability, TxFactory};
 use setjoin_contracts::command::CommandEnvelope;
-use setjoin_pg::{operation_hex, CommandOutcome, ReceiptCommand, Rejection, Row, StatementFailure};
+use setjoin_pg::{operation_hex, CommandOutcome, Rejection, Row, StatementFailure};
 use std::time::Instant;
 
 use crate::email_set::SetOutcome;
@@ -27,19 +26,6 @@ pub const RECOVER: &str = sql::EMAIL_RECOVER.sql;
 pub const PURGE: &str = sql::EMAIL_PURGE.sql;
 pub const NUDGE_DISMISS: &str = sql::EMAIL_NUDGE_DISMISS.sql;
 
-const RECOVER_RECEIPT: ReceiptCommand = ReceiptCommand {
-    family: "jmap",
-    command: "email.recover",
-};
-const PURGE_RECEIPT: ReceiptCommand = ReceiptCommand {
-    family: "jmap",
-    command: "email.purge",
-};
-const NUDGE_RECEIPT: ReceiptCommand = ReceiptCommand {
-    family: "jmap",
-    command: "email.nudge-dismiss",
-};
-
 pub async fn email_batch(
     tx_factory: &TxFactory,
     envelope: &CommandEnvelope<EmailBatch>,
@@ -52,9 +38,9 @@ pub async fn email_batch(
     let actor = mutate.actor().get();
     let op_hex = operation_hex(envelope.operation);
     let ids = ids.to_vec();
-    let (receipt, contract) = match op {
-        BatchOp::Recover => (RECOVER_RECEIPT, &sql::EMAIL_RECOVER),
-        BatchOp::Purge => (PURGE_RECEIPT, &sql::EMAIL_PURGE),
+    let contract = match op {
+        BatchOp::Recover => &sql::EMAIL_RECOVER,
+        BatchOp::Purge => &sql::EMAIL_PURGE,
     };
     let outcome = tx_factory
         .run_mailbox_write_contract_pipelined(
@@ -63,7 +49,6 @@ pub async fn email_batch(
             deadline,
             contract,
             &[&mailbox, &actor, &op_hex, &ids],
-            Some(receipt),
             decode,
         )
         .await;
@@ -89,7 +74,7 @@ fn decode(rows: Vec<Row>) -> Result<String, StatementFailure> {
 }
 
 /// `Email/nudgeDismiss` with the toggle ON: the reducer appends the thread to
-/// the owning user's dismissed list (one statement, one receipt).
+/// the owning user's dismissed list in one statement.
 pub async fn nudge_dismiss(
     tx_factory: &TxFactory,
     envelope: &CommandEnvelope<EmailBatch>,
@@ -105,7 +90,6 @@ pub async fn nudge_dismiss(
             deadline,
             &sql::EMAIL_NUDGE_DISMISS,
             &[&mailbox, &thread_id],
-            Some(NUDGE_RECEIPT),
             decode,
         )
         .await;

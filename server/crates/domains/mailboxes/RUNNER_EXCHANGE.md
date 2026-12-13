@@ -32,7 +32,7 @@ and fetches pages of 100 UIDs with `UID FETCH (RFC822 FLAGS)`. The dialer applie
   missing job. A control that cannot act on the current state returns `409`.
   Cancel also accepts `pending` and `paused` rows via `migration_orchestrate`.
   Retry refuses terminal jobs. Each new job belongs to its target user. The
-  organization-wide `mail.pipeline` grant authorizes the receipted
+  organization-wide `mail.pipeline` grant authorizes the
   `MIGRATION_INSERT_JOB` write on the worker connection. Multi-target starts
   can run concurrently under `migration_one_active_per_user`.
 - A pause uses watch signals, saves progress, persists `paused` and exits with
@@ -43,7 +43,7 @@ and fetches pages of 100 UIDs with `UID FETCH (RFC822 FLAGS)`. The dialer applie
 - Run `migration_runner::` in `suite_serial_platform` against the assigned
   PostgreSQL fixture. The tests drive the gateway, a loopback IMAP server,
   provider peers and S3. A held fetch synchronizes job controls. Every request
-  checks its own HTTP response, jobs, source bindings, operation receipts,
+  checks its own HTTP response, jobs, source bindings, absence of operation receipts,
   checkpoints, target and bystander data, audit rows, notifications and I/O.
   The dialer connects only to the scripted peer, with no host file changes.
   `migration_runner_connector::` and `migration_runner_startup::` in `suite_misc`
@@ -64,21 +64,21 @@ and check the exact artifact bytes in S3. Repeated requests are checked
 individually. `exchange_startup::` in `suite_misc` verifies executable dispatch
 and rejection of invalid HTTP settings.
 
-Core writes call one reducer per receipted command on the worker connection,
+Core writes call one reducer per command on the worker connection,
 using `exchange_assessment_project_create_idempotent`,
 `exchange_assessment_run_create_idempotent`, `exchange_assessment_run_transition`,
 `exchange_assessment_decision_set`, `exchange_assessment_attestation_create`,
 `exchange_assessment_claim_resolve` and `exchange_assessment_delete_request`.
 The verified context supplies the actor (`$2`) and request IDs name targets.
-Unknown commits return the shared 503
-operation-lookup response. Create-project/run use canonical UUID headers and the
+Unknown commits return the shared 503 response without an operation ID.
+Create-project/run use canonical UUID headers and the
 SHA-256 of the versioned command encoding. Raw attestation JSON stays raw through the
 SQL binding (including number spellings). Bodies are strict single objects with
 exact field names and unique keys, bounded at 1 MiB.
 
 A repeated create returns the saved result with `replayed: true`. The audited
-reducer treats that request as a no-op and leaves the original command receipt,
-audit entries and notifications unchanged.
+reducer treats that request as a no-op and leaves the original idempotency
+record, audit entries and notifications unchanged.
 
 Every sensitive Exchange permission (including the audit GET) requires fresh AAL2.
 A valid assertion includes signed `iat` within five minutes, at most 30 seconds future,

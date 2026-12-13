@@ -205,9 +205,7 @@ pub async fn handle_authorized(
                 Ok(CommandOutcome::RolledBack(_)) => {
                     status_problem(500, "create failed", c.scheme, id)
                 }
-                Ok(CommandOutcome::Unknown { operation }) => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-                }
+                Ok(CommandOutcome::Unknown { .. }) => unknown_outcome(c.scheme, id),
                 Err(()) => status_problem(500, "database error", c.scheme, id),
             }
         }
@@ -225,9 +223,7 @@ pub async fn handle_authorized(
                 Ok(CommandOutcome::RolledBack(_)) => {
                     status_problem(500, "database error", c.scheme, id)
                 }
-                Ok(CommandOutcome::Unknown { operation }) => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-                }
+                Ok(CommandOutcome::Unknown { .. }) => unknown_outcome(c.scheme, id),
                 Err(()) => status_problem(500, "database error", c.scheme, id),
             }
         }
@@ -273,12 +269,8 @@ pub async fn handle_authorized(
                     }
                     Ok(CommandOutcome::Committed(false)) => continue,
                     Ok(CommandOutcome::RolledBack(_)) => return failed(Failure::Database),
-                    Ok(CommandOutcome::Unknown { operation }) => {
-                        return unknown_outcome(
-                            &setjoin_pg::operation_hex(operation),
-                            c.scheme,
-                            id,
-                        );
+                    Ok(CommandOutcome::Unknown { .. }) => {
+                        return unknown_outcome(c.scheme, id);
                     }
                     Err(()) => return status_problem(500, "database error", c.scheme, id),
                 }

@@ -232,16 +232,7 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
             let reply =
                 |body: String| crate::jmap::reply::response(body, c.identity.proto, id.clone());
             let db_error = |detail: &str| fail(500, detail, &c, &id);
-            let unknown = |operation| {
-                let mut response = fail(503, "operation outcome unknown", &c, &id);
-                response.headers_mut().insert(
-                    "x-operation-id",
-                    setjoin_pg::operation_hex(operation)
-                        .parse()
-                        .expect("operation"),
-                );
-                response
-            };
+            let unknown = || fail(503, "operation outcome unknown", &c, &id);
             match what {
                 Action::Config | Action::LdapConfig => {
                     let source = if what == Action::Config {
@@ -370,7 +361,7 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                         }
                         CommandOutcome::Committed(_) => no_content(&c, &id),
                         CommandOutcome::RolledBack(_) => db_error("database error"),
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::FieldPolicySet => {
@@ -420,7 +411,7 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                     {
                         CommandOutcome::Committed(_) => no_content(&c, &id),
                         CommandOutcome::RolledBack(_) => db_error("database error"),
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::LdapPut => {
@@ -460,7 +451,7 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                     };
                     match save_prepared_config(worker_exec, &admin, &prepared, operation).await {
                         CommandOutcome::Committed(()) => {}
-                        CommandOutcome::Unknown { operation } => return unknown(operation),
+                        CommandOutcome::Unknown { .. } => return unknown(),
                         CommandOutcome::RolledBack(error) => {
                             eprintln!("setjoin-gateway: ldap config save failed: {error:?}");
                             return fail(500, "failed to save LDAP config", &c, &id);
@@ -585,7 +576,7 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                     };
                     match save_prepared_config(worker_exec, &admin, &prepared, operation).await {
                         CommandOutcome::Committed(()) => {}
-                        CommandOutcome::Unknown { operation } => return unknown(operation),
+                        CommandOutcome::Unknown { .. } => return unknown(),
                         CommandOutcome::RolledBack(error) => {
                             eprintln!("setjoin-gateway: ad config save failed: {error:?}");
                             return fail(500, "failed to save AD config", &c, &id);
@@ -713,7 +704,7 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                             ),
                             _ => db_error("database error"),
                         },
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
             }

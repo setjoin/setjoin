@@ -72,7 +72,7 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
                 CommandOutcome::RolledBack(_) => {
                     status_problem(500, "database error", e.c.scheme, e.id)
                 }
-                CommandOutcome::Unknown { operation } => e.unknown(operation),
+                CommandOutcome::Unknown { .. } => e.unknown(),
             }
         }
         _ => {
@@ -110,7 +110,7 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
                 CommandOutcome::RolledBack(_) => {
                     status_problem(500, "database error", e.c.scheme, e.id)
                 }
-                CommandOutcome::Unknown { operation } => e.unknown(operation),
+                CommandOutcome::Unknown { .. } => e.unknown(),
             }
         }
     }

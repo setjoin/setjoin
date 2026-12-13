@@ -21,7 +21,7 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{ActorId, Digest, Generation, OperationId},
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, StatementFailure};
+use setjoin_pg::{CommandOutcome, StatementFailure};
 use sha2::{Digest as _, Sha256};
 
 pub const FAMILY: &str = "F07";
@@ -62,13 +62,6 @@ pub(crate) fn envelope(
     }
 }
 
-pub(crate) fn command(name: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: FAMILY,
-        command: name,
-    }
-}
-
 /// Go writes the same durable console-denial audit row, best effort.
 pub async fn console_denied(
     factory: &TxFactory,
@@ -91,7 +84,6 @@ pub async fn console_denied(
             deadline(),
             &sql::CONSOLE_DENIED,
             &[&before, &path],
-            Some(command("console.denied")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())

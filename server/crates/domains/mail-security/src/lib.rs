@@ -32,7 +32,7 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{ActorId, Digest, Generation, MailboxId, OperationId},
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 use sha2::{Digest as _, Sha256};
 
 pub const FAMILY: &str = "F06";
@@ -106,13 +106,6 @@ pub(crate) fn mailbox_envelope(
     }
 }
 
-pub(crate) fn command(name: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: FAMILY,
-        command: name,
-    }
-}
-
 /// Record denied console access in the audit log.
 pub async fn console_denied(
     factory: &TxFactory,
@@ -135,7 +128,6 @@ pub async fn console_denied(
             deadline(),
             &sql::CONSOLE_DENIED,
             &[&before, &path],
-            Some(command("console.denied")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())

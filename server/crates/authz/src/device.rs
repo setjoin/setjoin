@@ -243,7 +243,6 @@ impl DeviceResolver {
                         Instant::now() + Duration::from_secs(10),
                         "SELECT device_nonce_claim($1,$2,660)",
                         &[(&id, Type::INT8), (&nonce, Type::TEXT)],
-                        None,
                         |_| Ok(()),
                     )
                     .await

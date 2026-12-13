@@ -293,9 +293,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                             return problem(404, "group policy not found")
                         }
                         CommandOutcome::RolledBack(_) => return problem(500, "database error"),
-                        CommandOutcome::Unknown { operation } => {
-                            return unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
                     }
                     match mam::notify(&factory, &user, 0, 0, "group_policy_updated", operation)
                         .await
@@ -306,9 +304,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                         CommandOutcome::RolledBack(_) => {
                             problem(500, "policy-change notification failed")
                         }
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::MamGroup => {
@@ -329,9 +325,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                     {
                         CommandOutcome::Committed(()) => {}
                         CommandOutcome::RolledBack(_) => return problem(500, "database error"),
-                        CommandOutcome::Unknown { operation } => {
-                            return unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
                     }
                     match mam::notify(&factory, &user, 0, 0, "group_policy_updated", operation)
                         .await
@@ -340,9 +334,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                         CommandOutcome::RolledBack(_) => {
                             problem(500, "policy-change notification failed")
                         }
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::MamGlobal => {
@@ -355,9 +347,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                     let count = match mam::set_global(&factory, &user, &policies, operation).await {
                         CommandOutcome::Committed(count) => count,
                         CommandOutcome::RolledBack(_) => return problem(500, "database error"),
-                        CommandOutcome::Unknown { operation } => {
-                            return unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
                     };
                     match mam::notify(&factory, &user, 0, count, "policy_updated", operation).await
                     {
@@ -365,9 +355,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                         CommandOutcome::RolledBack(_) => {
                             problem(500, "policy-change notification failed")
                         }
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::MamDeviceDelete => {
@@ -391,9 +379,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                             return problem(404, "policy not found")
                         }
                         CommandOutcome::RolledBack(_) => return problem(500, "database error"),
-                        CommandOutcome::Unknown { operation } => {
-                            return unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
                     }
                     match mam::notify(&factory, &user, device, 0, "policy_updated", operation).await
                     {
@@ -408,9 +394,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                         CommandOutcome::RolledBack(_) => {
                             problem(500, "policy-change notification failed")
                         }
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::MamDeviceSet => {
@@ -437,9 +421,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                             return problem(404, "device not found")
                         }
                         CommandOutcome::RolledBack(_) => return problem(500, "database error"),
-                        CommandOutcome::Unknown { operation } => {
-                            return unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
                     }
                     let mut evidence_operation = operation;
                     evidence_operation[15] ^= 0x40;
@@ -460,9 +442,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                             return problem(404, "device not found")
                         }
                         CommandOutcome::RolledBack(_) => return problem(500, "database error"),
-                        CommandOutcome::Unknown { operation } => {
-                            return unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
                     }
                     match mam::notify(&factory, &user, device, 0, "policy_updated", operation).await
                     {
@@ -476,9 +456,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                         CommandOutcome::RolledBack(_) => {
                             problem(500, "policy-change notification failed")
                         }
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::MamLock | Action::MamUnlock => {
@@ -516,9 +494,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                             return problem(404, "device not found")
                         }
                         CommandOutcome::RolledBack(_) => return problem(500, "database error"),
-                        CommandOutcome::Unknown { operation } => {
-                            return unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
                     }
                     match mam::notify(&factory, &user, device, 0, event, operation).await {
                         CommandOutcome::Committed(()) => reply(
@@ -532,9 +508,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                         CommandOutcome::RolledBack(_) => {
                             problem(500, "policy-change notification failed")
                         }
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::MamEvents => {
@@ -627,7 +601,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                             mdm::WipeRefusal::Conflict { field, message } => invalid_field(409, field, &message),
 mdm::WipeRefusal::Failed => problem(500, "failed to trigger wipe"),
                         },
-                        CommandOutcome::Unknown { operation } => unknown_outcome(operation, &c, &id),
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::Policies => match mdm::list_policies(&factory, &proof).await {
@@ -669,9 +643,7 @@ mdm::WipeRefusal::Failed => problem(500, "failed to trigger wipe"),
                             CommandOutcome::RolledBack(_) => {
                                 problem(500, "failed to update policy")
                             }
-                            CommandOutcome::Unknown { operation } => {
-                                unknown_outcome(operation, &c, &id)
-                            }
+                            CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                         }
                     } else {
                         match mdm::create_policy(&factory, &user, &fields, operation).await {
@@ -682,9 +654,7 @@ mdm::WipeRefusal::Failed => problem(500, "failed to trigger wipe"),
                             CommandOutcome::RolledBack(_) => {
                                 problem(500, "failed to create policy")
                             }
-                            CommandOutcome::Unknown { operation } => {
-                                unknown_outcome(operation, &c, &id)
-                            }
+                            CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                         }
                     }
                 }
@@ -703,9 +673,7 @@ mdm::WipeRefusal::Failed => problem(500, "failed to trigger wipe"),
                             problem(404, "policy not found")
                         }
                         CommandOutcome::RolledBack(_) => problem(500, "failed to delete policy"),
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::PolicyReorder => {
@@ -725,9 +693,7 @@ mdm::WipeRefusal::Failed => problem(500, "failed to trigger wipe"),
                             reply(200, "{\"message\":\"policies reordered\"}\n".into())
                         }
                         CommandOutcome::RolledBack(_) => problem(500, "failed to reorder policies"),
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::Queue => {
@@ -795,9 +761,7 @@ mdm::WipeRefusal::Failed => problem(500, "failed to trigger wipe"),
                             let (status, detail) = lockdown::transition_refusal(&refusal);
                             problem(status, detail)
                         }
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
             }

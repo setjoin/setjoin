@@ -1,5 +1,5 @@
 //! Brand display name and blob URL in organization configuration.
-use super::{command, deadline, done, envelope, s, sql};
+use super::{deadline, done, envelope, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -51,7 +51,6 @@ pub async fn set(
             deadline(),
             &sql::BRANDING_SET,
             &[&name, &json_value, &description],
-            Some(command("branding_set")),
             |_| Ok(()),
         )
         .await

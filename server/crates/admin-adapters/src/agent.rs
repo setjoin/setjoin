@@ -1773,11 +1773,9 @@ impl AgentProblems<'_> {
             AgentError::Forbidden(msg) => self.error(403, "forbidden", &msg),
             AgentError::NotFound(msg) => self.error(404, "not_found", &msg),
             AgentError::Conflict(msg) => self.error(409, "conflict", &msg),
-            AgentError::UnknownOutcome(operation) => response::unknown_outcome(
-                &setjoin_pg::operation_hex(operation),
-                self.scheme,
-                self.request_id,
-            ),
+            AgentError::UnknownOutcome(_) => {
+                response::unknown_outcome(self.scheme, self.request_id)
+            }
             AgentError::Unavailable(_) => self.error(
                 503,
                 "unavailable",
@@ -1849,7 +1847,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn unknown_agent_commit_exposes_operation_id_and_request_id_separately() {
+    async fn uncertain_ordinary_agent_commit_only_exposes_request_id() {
         let operation = setjoin_contracts::ids::OperationId([0xab; 16]);
         let response = AgentProblems {
             instance: "/api/v1/agent/grants",
@@ -1859,7 +1857,7 @@ mod tests {
         .agent_error(AgentError::UnknownOutcome(operation));
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers()["x-request-id"], "create-grant");
-        assert_eq!(response.headers()["x-operation-id"], "ab".repeat(16));
+        assert!(!response.headers().contains_key("x-operation-id"));
         assert_eq!(response.headers()[CONTENT_TYPE], "application/problem+json");
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let problem: Value = serde_json::from_slice(&body).unwrap();

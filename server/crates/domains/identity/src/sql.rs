@@ -757,46 +757,6 @@ pub const OIDC_GRANTS_L505: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const USER_OPERATION_LOOKUP: SqlContract = SqlContract {
-    id: "identity.user_operation_lookup",
-    domain: "identity",
-    sql: "SELECT EXISTS(SELECT 1 FROM rust_operation_receipts WHERE operation_id=substr(encode(digest($2::text || ':' || $1::text,'sha256'),'hex'),1,32)::uuid AND family='F21' AND command=$3) WHERE EXISTS(SELECT 1 FROM users u WHERE u.id=$1 AND u.enabled AND identity_transition_admission_allowed(u.id) AND (COALESCE($4::text::jsonb->>'credential_fence','')='' OR rtrim(translate(encode(digest(u.password_hash,'sha256'),'base64'),'+/','-_'),'=')=$4::text::jsonb->>'credential_fence')) AND NOT EXISTS(SELECT 1 FROM session_revocations WHERE user_id=$1 AND (expires_at IS NULL OR expires_at>now()) AND ((scope='jti' AND jti=COALESCE($4::text::jsonb->>'jti','')) OR (scope='family' AND family_id=COALESCE($4::text::jsonb->>'fam','')) OR (scope='all' AND to_timestamp(COALESCE(($4::text::jsonb->>'iat')::double precision,0))<=not_before)))",
-    params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT],
-    columns: &[ColumnSpec::unnamed(Type::BOOL)],
-    scope: SqlScope::UserScoped,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
-pub const RP_OUTCOME_LOOKUP_ASSERTION: SqlContract = SqlContract {
-    id: "identity.rp_outcome_lookup_assertion",
-    domain: "identity",
-    sql: "SELECT EXISTS(SELECT 1 FROM rust_operation_receipts WHERE operation_id=substr(encode(digest($2::text || ':' || $1::text,'sha256'),'hex'),1,32)::uuid AND family='F21' AND command=$3) WHERE EXISTS(SELECT 1 FROM users u WHERE u.id=$1 AND u.enabled AND NOT is_guest_account(u.id) AND identity_transition_admission_allowed(u.id) AND ((NOT $6 AND u.oidc_subject=$4 AND u.oidc_issuer=$5) OR ($6 AND EXISTS(SELECT 1 FROM user_identity_links l JOIN identity_sources s ON s.id=l.source_id WHERE l.user_id=u.id AND l.external_subject=$4 AND l.state='active' AND 'authenticate'=ANY(l.purposes) AND s.state='active' AND s.kind='oidc' AND s.source_key='oidc:'||substr(encode(digest($5,'sha256'),'hex'),1,48)))))",
-    params: &[
-        Type::INT8,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-        Type::BOOL,
-    ],
-    columns: &[ColumnSpec::unnamed(Type::BOOL)],
-    scope: SqlScope::WorkerBypass,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
-pub const RP_OUTCOME_LOOKUP_SESSION: SqlContract = SqlContract {
-    id: "identity.rp_outcome_lookup_session",
-    domain: "identity",
-    sql: "SELECT EXISTS(SELECT 1 FROM rust_operation_receipts WHERE operation_id=substr(encode(digest($2::text || ':' || $1::text,'sha256'),'hex'),1,32)::uuid AND family='F21' AND command=$3) WHERE EXISTS(SELECT 1 FROM users u JOIN sessions s ON s.user_id=u.id WHERE u.id=$1 AND u.enabled AND s.user_id=$1 AND s.token_hash=$5 AND s.expires_at>now() AND identity_transition_admission_allowed(u.id)) AND NOT EXISTS(SELECT 1 FROM session_revocations WHERE user_id=$1 AND (expires_at IS NULL OR expires_at>now()) AND ((scope='jti' AND jti=COALESCE($4::text::jsonb->>'jti','')) OR (scope='family' AND family_id=COALESCE($4::text::jsonb->>'fam','')) OR (scope='all' AND to_timestamp(COALESCE(($4::text::jsonb->>'iat')::double precision,0))<=not_before)))",
-    params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::BYTEA],
-    columns: &[ColumnSpec::unnamed(Type::BOOL)],
-    scope: SqlScope::UserScoped,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const OIDC_REQUESTS_L72: SqlContract = SqlContract {
     id: "identity.oidc_requests_l72",
     domain: "identity",
@@ -2070,17 +2030,6 @@ pub const SESSION_L184: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const SESSION_L92: SqlContract = SqlContract {
-    id: "identity.session_l92",
-    domain: "identity",
-    sql: "SELECT EXISTS(SELECT 1 FROM rust_operation_receipts WHERE operation_id=$3::text::uuid AND family='F21' AND command='refresh') WHERE EXISTS(SELECT 1 FROM users u JOIN oauth_tokens o ON o.user_id=u.id WHERE u.id=$1 AND u.enabled AND o.user_id=$1 AND o.token_hash=$2 AND o.revoked_at IS NULL AND o.expires_at>now() AND identity_transition_admission_allowed(u.id))",
-    params: &[Type::INT8, Type::BYTEA, Type::TEXT],
-    columns: &[ColumnSpec::unnamed(Type::BOOL)],
-    scope: SqlScope::UserScoped,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const TOTP_L109: SqlContract = SqlContract {
     id: "identity.totp_l109",
     domain: "identity",
@@ -2515,9 +2464,6 @@ pub const CONTRACTS: &[SqlContract] = &[
     OIDC_GRANTS_L432,
     OIDC_GRANTS_L458,
     OIDC_GRANTS_L505,
-    USER_OPERATION_LOOKUP,
-    RP_OUTCOME_LOOKUP_ASSERTION,
-    RP_OUTCOME_LOOKUP_SESSION,
     OIDC_REQUESTS_L72,
     OIDC_REQUESTS_L88,
     PASSWORD_AD_TARGET,
@@ -2623,7 +2569,6 @@ pub const CONTRACTS: &[SqlContract] = &[
     SESSION_L181,
     SESSION_L183,
     SESSION_L184,
-    SESSION_L92,
     TOTP_L109,
     TOTP_L246,
     TOTP_L283,

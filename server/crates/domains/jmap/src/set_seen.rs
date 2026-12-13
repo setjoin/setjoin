@@ -82,7 +82,6 @@ pub async fn set_message_seen(
             deadline,
             &sql::SET_SEEN,
             &[&mailbox, &actor, &op_hex, &message, &seen_json],
-            None,
             |rows| decode_seen(&rows),
         )
         .await;
@@ -124,7 +123,6 @@ pub async fn set_message_seen_empty(
             deadline,
             &sql::SET_SEEN,
             &[&mailbox, &actor, &op_hex, &message, &seen_json],
-            None,
             |rows| decode_seen(&rows),
         )
         .await;

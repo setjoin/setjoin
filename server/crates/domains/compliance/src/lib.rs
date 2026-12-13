@@ -19,7 +19,7 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{ActorId, Digest, Generation, OperationId},
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 use sha2::{Digest as _, Sha256};
 
 pub const FAMILY: &str = "F04";
@@ -64,13 +64,6 @@ pub(crate) fn envelope(
     }
 }
 
-pub(crate) fn command(name: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: FAMILY,
-        command: name,
-    }
-}
-
 /// Write a best-effort audit for denied console access.
 pub async fn console_denied(
     factory: &TxFactory,
@@ -93,7 +86,6 @@ pub async fn console_denied(
             deadline(),
             &sql::CONSOLE_DENIED,
             &[&before, &path],
-            Some(command("console.denied")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -223,7 +215,6 @@ pub async fn create_case(
             deadline(),
             &sql::CASE_CREATE,
             &[&actor_id, &name, &description],
-            Some(command("case.create")),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())
@@ -255,7 +246,6 @@ pub async fn update_case(
             deadline(),
             &sql::CASE_UPDATE,
             &[&id, &name, &description],
-            Some(command("case.update")),
             |rows| Ok(!rows.is_empty()),
         )
         .await
@@ -276,7 +266,6 @@ pub async fn delete_case(
             deadline(),
             &sql::CASE_DELETE,
             &[&id],
-            Some(command("case.delete")),
             |rows| Ok(!rows.is_empty()),
         )
         .await
@@ -303,7 +292,6 @@ pub async fn associate_search(
             deadline(),
             &sql::SEARCH_ASSOCIATE,
             &[&search, &case],
-            Some(command("search.associate")),
             |rows| Ok(!rows.is_empty()),
         )
         .await
@@ -332,7 +320,6 @@ pub async fn close_case(
             deadline(),
             &sql::CASE_CLOSE,
             &[&actor_id, &id, &reason, &ip],
-            Some(command("case.close")),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())

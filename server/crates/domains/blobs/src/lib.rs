@@ -15,7 +15,7 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{Digest, OperationId},
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 use sha2::{Digest as _, Sha256};
 
 fn deadline() -> std::time::Instant {
@@ -90,10 +90,6 @@ pub async fn account_upload(
                 &quota,
                 &staging_key,
             ],
-            Some(ReceiptCommand {
-                family: "F16",
-                command: "blob_upload_account",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())
@@ -129,7 +125,6 @@ pub async fn complete_promote_recover(
             deadline(),
             &sql::COMPLETE_PROMOTE_RECOVER,
             &[&work_item_id, &hash, &staging_key],
-            None,
             |rows| {
                 Ok(rows
                     .first()

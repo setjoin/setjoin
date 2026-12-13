@@ -694,16 +694,9 @@ impl JmapCommands {
                         "error".into(),
                         reply::jmap_error_json("serverFail", 500, "database error"),
                     ),
-                    SetOutcome::Unknown { operation } => (
+                    SetOutcome::Unknown { .. } => (
                         "error".into(),
-                        reply::jmap_error_json(
-                            "serverFail",
-                            500,
-                            &format!(
-                                "commit outcome unknown; look up operation {}",
-                                reply::hex(&operation.0)
-                            ),
-                        ),
+                        reply::jmap_error_json("serverFail", 500, "commit outcome unknown"),
                     ),
                 };
             }
@@ -954,14 +947,7 @@ impl JmapCommands {
                         SnoozeOutcome::Unknown => {
                             return (
                                 "error".into(),
-                                reply::jmap_error_json(
-                                    "serverFail",
-                                    500,
-                                    &format!(
-                                        "commit outcome unknown; look up operation {}",
-                                        reply::hex(&envelope.operation.0)
-                                    ),
-                                ),
+                                reply::jmap_error_json("serverFail", 500, "commit outcome unknown"),
                             );
                         }
                     }
@@ -999,16 +985,9 @@ impl JmapCommands {
                     SetBatchOutcome::Failed(failure) => {
                         ("error".into(), reply::failure_or_server_fail(failure))
                     }
-                    SetBatchOutcome::Unknown { operation } => (
+                    SetBatchOutcome::Unknown { .. } => (
                         "error".into(),
-                        reply::jmap_error_json(
-                            "serverFail",
-                            500,
-                            &format!(
-                                "commit outcome unknown; look up operation {}",
-                                reply::hex(&operation.0)
-                            ),
-                        ),
+                        reply::jmap_error_json("serverFail", 500, "commit outcome unknown"),
                     ),
                 };
             }
@@ -1067,16 +1046,9 @@ impl JmapCommands {
                         ("error".into(), reply::failure_or_server_fail(failure))
                     }
                     SetOutcome::Forward => ("error".into(), ws_request::server_fail()),
-                    SetOutcome::Unknown { operation } => (
+                    SetOutcome::Unknown { .. } => (
                         "error".into(),
-                        reply::jmap_error_json(
-                            "serverFail",
-                            500,
-                            &format!(
-                                "commit outcome unknown; look up operation {}",
-                                reply::hex(&operation.0)
-                            ),
-                        ),
+                        reply::jmap_error_json("serverFail", 500, "commit outcome unknown"),
                     ),
                 };
             }
@@ -1131,16 +1103,9 @@ impl JmapCommands {
                         ("error".into(), reply::failure_or_server_fail(failure))
                     }
                     SetOutcome::Forward => ("error".into(), ws_request::server_fail()),
-                    SetOutcome::Unknown { operation } => (
+                    SetOutcome::Unknown { .. } => (
                         "error".into(),
-                        reply::jmap_error_json(
-                            "serverFail",
-                            500,
-                            &format!(
-                                "commit outcome unknown; look up operation {}",
-                                reply::hex(&operation.0)
-                            ),
-                        ),
+                        reply::jmap_error_json("serverFail", 500, "commit outcome unknown"),
                     ),
                 };
             }

@@ -370,7 +370,6 @@ pub(super) async fn handle<K: KeySource + 'static>(
                 dc::write_text(
                     &factory,
                     &user,
-                    "drive_acl_grant",
                     &digest,
                     &dsql::ACL_GRANT,
                     &[
@@ -414,7 +413,6 @@ pub(super) async fn handle<K: KeySource + 'static>(
                 dc::write_text(
                     &factory,
                     &user,
-                    "drive_acl_revoke",
                     &format!("revoke:{grant}"),
                     &dsql::ACL_REVOKE,
                     &[&grant, &epoch, &reason],
@@ -454,7 +452,6 @@ pub(super) async fn handle<K: KeySource + 'static>(
                 dc::write_text(
                     &factory,
                     &user,
-                    "drive_acl_inheritance_set",
                     &format!("inheritance:{node}:{breaking}"),
                     &dsql::ACL_INHERITANCE_SET,
                     &[&node, &breaking, &epoch],
@@ -550,7 +547,6 @@ pub(super) async fn handle<K: KeySource + 'static>(
                 dc::write_text(
                     &factory,
                     &user,
-                    "drive_access_request",
                     &format!("request:{node}:{key}"),
                     &dsql::ACL_REQUEST_CREATE,
                     &[
@@ -612,7 +608,6 @@ pub(super) async fn handle<K: KeySource + 'static>(
                 dc::write_void(
                     &factory,
                     &user,
-                    name,
                     &format!("{name}:{node}:{grantee}"),
                     contract,
                     &[&node, &grantee],
@@ -644,7 +639,6 @@ pub(super) async fn handle<K: KeySource + 'static>(
                 dc::write_text(
                     &factory,
                     &user,
-                    "drive_file_lock",
                     &format!("lock:{node}:{mode}"),
                     &dsql::LOCK_PUT,
                     &[&node, &mode, &branch, &version, &device, &ttl],
@@ -664,7 +658,6 @@ pub(super) async fn handle<K: KeySource + 'static>(
                 dc::write_void(
                     &factory,
                     &user,
-                    "drive_file_unlock",
                     &format!("unlock:{node}:{breaking}"),
                     &dsql::LOCK_DELETE,
                     &[&node, &breaking],
@@ -694,7 +687,6 @@ pub(super) async fn handle<K: KeySource + 'static>(
                 dc::write_void(
                     &factory,
                     &user,
-                    "drive_watch_set",
                     &format!("watch:{node}:{ops:?}"),
                     &dsql::WATCH_PUT,
                     &[&node, &ops],
@@ -713,7 +705,6 @@ pub(super) async fn handle<K: KeySource + 'static>(
                 dc::write_void(
                     &factory,
                     &user,
-                    "drive_watch_remove",
                     &format!("unwatch:{node}"),
                     &dsql::WATCH_DELETE,
                     &[&node],

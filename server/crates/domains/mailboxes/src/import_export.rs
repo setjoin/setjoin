@@ -4,7 +4,7 @@
 //! the `sql::IMPORT_MESSAGE` `WorkerBypass` contract with live statement-level
 //! `admin_can_reach_mailbox` authority checks; the audit row is one
 //! `audit_write` statement of its own, as in Go.
-use super::{command, deadline, envelope, invalid, sql};
+use super::{deadline, envelope, invalid, sql};
 use crate::mimeutil::ImportFields;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
@@ -143,7 +143,6 @@ pub async fn audit_import(
             deadline(),
             &sql::AUDIT_IMPORT,
             &[&actor_id, &mailbox, &after, &ip],
-            Some(command("mailbox.import_audit")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())

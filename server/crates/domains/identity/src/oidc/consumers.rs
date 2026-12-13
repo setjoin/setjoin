@@ -179,7 +179,6 @@ pub async fn revoke(
         write(
             exec,
             user,
-            "oidc-revoke",
             &crate::sql::OIDC_CONSUMERS_L186,
             &[
                 (&hash, Type::TEXT),
@@ -197,10 +196,6 @@ pub async fn revoke(
             .run_protocol_command_contract(
                 &format!("oidc-client:{id}"),
                 operation,
-                setjoin_pg::ReceiptCommand {
-                    family: "F21",
-                    command: "oidc-revoke-empty",
-                },
                 &crate::sql::OIDC_CONSUMERS_L197,
                 &[],
                 |_| Ok(()),
@@ -265,7 +260,6 @@ pub async fn end_session(
     write(
         exec,
         user,
-        "oidc-end-session",
         &crate::sql::OIDC_CONSUMERS_L258,
         &[(&user, Type::INT8), (&id, Type::TEXT)],
         |_| Ok(()),

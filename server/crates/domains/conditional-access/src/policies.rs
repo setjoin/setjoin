@@ -305,11 +305,6 @@ pub async fn save(
     run_checked_audited(
         factory,
         admin,
-        if id.is_some() {
-            "ca_policy_update"
-        } else {
-            "ca_policy_create"
-        },
         operation,
         &format!("{id:?}:{ip}:{document}:{actions}:{session:?}"),
         id.map_or(PolicyLock::FenceOnly, PolicyLock::Row),
@@ -342,7 +337,6 @@ pub async fn soft_delete(
     run_checked_audited(
         factory,
         admin,
-        "ca_policy_soft_delete",
         operation,
         &policy.to_string(),
         PolicyLock::Row(policy),
@@ -366,7 +360,6 @@ pub async fn restore(
     run_checked_audited(
         factory,
         admin,
-        "ca_policy_restore",
         operation,
         &policy.to_string(),
         PolicyLock::Row(policy),
@@ -392,7 +385,6 @@ pub async fn restore_from_audit(
     run_checked_audited(
         factory,
         admin,
-        "ca_policy_restore_from_audit",
         operation,
         &audit.to_string(),
         PolicyLock::FenceOnly,
@@ -419,7 +411,6 @@ pub async fn reorder(
     run_checked_audited(
         factory,
         admin,
-        "ca_policy_reorder",
         operation,
         &format!("{ip}:{ids:?}"),
         PolicyLock::Rows(ids),
@@ -463,7 +454,6 @@ pub async fn promote(
     run_checked_audited(
         factory,
         admin,
-        "ca_policy_promote",
         operation,
         &policy.to_string(),
         PolicyLock::Row(policy),

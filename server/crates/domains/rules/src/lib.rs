@@ -30,7 +30,7 @@ use setjoin_edge_contract::generated::{
     AdminTransportReplayInput, AdminTransportReplayResult, DlpReplayAction, RuleInput,
     RuleUpdateInput,
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Rejection, Row, StatementFailure, ToSql};
+use setjoin_pg::{CommandOutcome, Rejection, Row, StatementFailure, ToSql};
 use setjoin_sql_catalog::SqlContract;
 use sha2::{Digest as _, Sha256};
 
@@ -316,17 +316,13 @@ async fn mailbox_write(
             deadline(),
             contract,
             values,
-            Some(ReceiptCommand {
-                family: "F09",
-                command: name,
-            }),
             project_text0,
         )
         .await
 }
 
 /// The reducer returns the existing sweep before enforcing the three-active-sweep
-/// limit under the mailbox lock. Cap rejection rolls back the operation receipt.
+/// limit under the mailbox lock. Cap rejection rolls back the command.
 pub async fn apply(
     tx_factory: &TxFactory,
     mutate: &MutateCapability,
@@ -425,10 +421,6 @@ pub async fn admin_forwarding_save(
             deadline(),
             &sql::ADMIN_FORWARDING_SAVE,
             &[&mailbox, &id, &observed, &address, &keep],
-            Some(ReceiptCommand {
-                family: "F09",
-                command: "admin.forwarding_save",
-            }),
             |rows, audited| {
                 let value = project_text0(rows)?;
                 if audited || matches!(value.as_str(), "invalid" | "missing" | "conflict") {
@@ -540,10 +532,6 @@ async fn admin_write(
             deadline(),
             contract,
             values,
-            Some(ReceiptCommand {
-                family: "F09",
-                command: name,
-            }),
             |rows, audited| {
                 let value = project_text0(rows)?;
                 if audited || value == "false" {

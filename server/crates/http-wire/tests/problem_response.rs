@@ -57,11 +57,44 @@ async fn replacing_a_problem_body_preserves_status_headers_and_framing() {
 }
 
 #[tokio::test]
-async fn unknown_commit_reports_the_lookup_id_without_claiming_success() {
+async fn ordinary_unknown_outcomes_preserve_request_id_without_promising_lookup() {
+    use setjoin_http_wire::response::{unknown_commit, unknown_outcome};
+    for (response, detail) in [
+        (
+            unknown_outcome::<Infallible>("https", "req"),
+            "operation outcome unknown",
+        ),
+        (
+            unknown_commit::<Infallible>("https", "req"),
+            "commit outcome unknown",
+        ),
+    ] {
+        assert_eq!(response.status(), 503);
+        assert!(!response.headers().contains_key("x-operation-id"));
+        assert_eq!(response.headers()["x-request-id"], "req");
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/problem+json"
+        );
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({
+                "type": "about:blank", "title": "Service Unavailable",
+                "status": 503, "detail": detail, "instance": ""
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn uncertain_durable_effect_reports_the_lookup_id_without_claiming_success() {
     let id = "be46e66346e04516a0347a24782089f1";
-    let response = setjoin_http_wire::response::unknown_outcome::<Infallible>(id, "https", "req");
+    let response = setjoin_http_wire::response::unknown_effect::<Infallible>(id, "https", "req");
     assert_eq!(response.status(), 503);
     assert_eq!(response.headers()["x-operation-id"], id);
+    assert_eq!(response.headers()["cache-control"], "no-store");
     assert_eq!(response.headers()["x-request-id"], "req");
     assert_eq!(
         response.headers()["content-type"],

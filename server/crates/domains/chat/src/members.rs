@@ -1,5 +1,5 @@
 //! End-user Chat: verified user identity, request credential and canonical reducers.
-use crate::{deadline, envelope, receipt, sql};
+use crate::{deadline, envelope, sql};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, SqlContract, StatementFailure, ToSql};
 
@@ -48,29 +48,21 @@ async fn member_command(
 ) -> CommandOutcome<serde_json::Value, StatementFailure> {
     let env = envelope(user.user(), user.generation(), operation, name);
     factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            contract,
-            values,
-            Some(receipt(name)),
-            |rows| {
-                let raw = rows
-                    .first()
-                    .and_then(|r| r.try_get::<_, String>(0).ok())
-                    .ok_or_else(|| StatementFailure {
-                        sqlstate: None,
-                        message: "invalid Chat result".into(),
-                        hint: None,
-                    })?;
-                serde_json::from_str(&raw).map_err(|_| StatementFailure {
+        .run_user_write_contract_pipelined(user, &env, deadline(), contract, values, |rows| {
+            let raw = rows
+                .first()
+                .and_then(|r| r.try_get::<_, String>(0).ok())
+                .ok_or_else(|| StatementFailure {
                     sqlstate: None,
                     message: "invalid Chat result".into(),
                     hint: None,
-                })
-            },
-        )
+                })?;
+            serde_json::from_str(&raw).map_err(|_| StatementFailure {
+                sqlstate: None,
+                message: "invalid Chat result".into(),
+                hint: None,
+            })
+        })
         .await
 }
 

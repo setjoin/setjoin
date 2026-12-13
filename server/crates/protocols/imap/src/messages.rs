@@ -1171,7 +1171,6 @@ impl Session {
                     (&action, Type::TEXT),
                     (&message, Type::INT8),
                 ],
-                None,
                 |_| Ok(()),
             )
             .await;

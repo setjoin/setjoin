@@ -1,5 +1,5 @@
 //! Slice `profile` (#309): `POST /user/profile` and `GET /user/quota`.
-use super::{command, deadline, done, invalid, s, user_envelope};
+use super::{deadline, done, invalid, s, user_envelope};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -28,7 +28,6 @@ pub async fn profile_update(
             deadline(),
             &crate::sql::PROFILE_UPDATE,
             &[&uid, &name],
-            Some(command("profile.update")),
             |rows| rows.first().map(|_| ()).ok_or_else(invalid),
         )
         .await

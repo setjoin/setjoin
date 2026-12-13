@@ -70,7 +70,7 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
             CommandOutcome::RolledBack(_) => {
                 return status_problem(500, "database error", e.c.scheme, e.id)
             }
-            CommandOutcome::Unknown { operation } => return e.unknown(operation),
+            CommandOutcome::Unknown { .. } => return e.unknown(),
         }
     }
     if let Some((bytes, kind)) = form.logo {
@@ -99,7 +99,7 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
             CommandOutcome::RolledBack(_) => {
                 return status_problem(500, "database error", e.c.scheme, e.id)
             }
-            CommandOutcome::Unknown { operation } => return e.unknown(operation),
+            CommandOutcome::Unknown { .. } => return e.unknown(),
         }
     }
     e.reply(crate::done("{\"status\":\"ok\"}".into()), 200)

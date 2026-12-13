@@ -1,7 +1,7 @@
 //! Admin identity (F01) slice `access-reviews`: recertification campaigns.
-use super::{deadline, envelope, invalid, s, sql, FAMILY};
+use super::{deadline, envelope, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Rejection, StatementFailure};
+use setjoin_pg::{CommandOutcome, Rejection, StatementFailure};
 
 /// `roles.manage`: the only gate of every route in this slice (Go's `requireRolesManage`).
 pub const ROLES_MANAGE: [&str; 1] = ["roles.manage"];
@@ -165,13 +165,6 @@ pub async fn get(
     ))))
 }
 
-fn command(name: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: FAMILY,
-        command: name,
-    }
-}
-
 /// `POST /admin/access-reviews`: the new campaign id.
 pub async fn start(
     factory: &TxFactory,
@@ -193,7 +186,6 @@ pub async fn start(
             deadline(),
             &sql::ACCESS_REVIEW_START,
             &[&name, &domain_scope],
-            Some(command("access_review_start")),
             |rows, _audited| match rows.as_slice() {
                 [row] => row.try_get::<_, i64>(0).map_err(|_| invalid()),
                 _ => Err(invalid()),
@@ -227,7 +219,6 @@ pub async fn decide(
             deadline(),
             &sql::ACCESS_REVIEW_DECIDE,
             &[&campaign, &item, &decision, &note, &domain_scope],
-            Some(command("access_review_decide")),
             |rows, _audited| {
                 if rows.len() == 1 {
                     Ok(())
@@ -263,7 +254,6 @@ pub async fn decide_bulk(
             deadline(),
             &sql::ACCESS_REVIEW_DECIDE_BULK,
             &[&campaign, items, &decision, &domain_scope],
-            Some(command("access_review_decide_bulk")),
             |rows, _audited| match rows.as_slice() {
                 [row] => row.try_get::<_, String>(0).map_err(|_| invalid()),
                 _ => Err(invalid()),
@@ -294,7 +284,6 @@ pub async fn close(
             deadline(),
             &sql::ACCESS_REVIEW_CLOSE,
             &[&campaign, &ip, &domain_scope],
-            Some(command("access_review_close")),
             |rows, _audited| {
                 if rows.len() == 1 {
                     Ok(())

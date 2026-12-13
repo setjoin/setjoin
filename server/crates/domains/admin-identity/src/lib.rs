@@ -29,7 +29,7 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{ActorId, Digest, Generation, OperationId},
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 use sha2::{Digest as _, Sha256};
 
 /// Receipt family identifier for F01 Admin Identity.
@@ -129,10 +129,6 @@ pub async fn console_denied(
             deadline(),
             &sql::CONSOLE_DENIED,
             &[&before, &path],
-            Some(ReceiptCommand {
-                family: FAMILY,
-                command: "console.denied",
-            }),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -186,10 +182,6 @@ pub async fn check_missing_reason(
             deadline(),
             &sql::MISSING_REASON_AUDIT,
             &[&actor, &ip, &permission],
-            Some(ReceiptCommand {
-                family: FAMILY,
-                command: "reason_missing",
-            }),
             // audit_write returns void. Only the row count is meaningful here.
             |rows| match rows.len() {
                 1 => Ok(()),

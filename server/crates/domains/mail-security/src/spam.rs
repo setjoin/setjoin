@@ -8,7 +8,7 @@
 //! direct `UPDATE users`). Admin dashboard reads run via `AdminReadTx`; admin model switches
 //! execute `SPAM_MODEL_*` (`WorkerBypass` over `user_spam_model` with FORCE RLS `V287`)
 //! through the gateway composition root so no extra `admin_audit_log` row breaks Go parity.
-use super::{command, deadline, done, envelope, invalid, mailbox_envelope, s, sql};
+use super::{deadline, done, envelope, invalid, mailbox_envelope, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, MutateCapability, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 
@@ -163,8 +163,7 @@ pub async fn sender_list_read(
 }
 
 /// `PUT /settings/senders` with the center ON: the existing `sender_list_replace` reducer,
-/// called with exactly Go's arguments (its own idempotency record replaces our receipt's
-/// role for replays).
+/// called with exactly Go's arguments. Its own idempotency record controls replay.
 #[allow(clippy::too_many_arguments)]
 pub async fn sender_list_replace(
     factory: &TxFactory,
@@ -190,7 +189,6 @@ pub async fn sender_list_replace(
             deadline(),
             &sql::SPAM_SENDER_LIST_REPLACE,
             &[&uid, &operation_id, &generation, &digest, safe, blocked],
-            Some(command("senders.replace.generation")),
             Raw::from,
         )
         .await
@@ -217,7 +215,6 @@ pub async fn never_block(
             deadline(),
             &sql::SPAM_NEVER_BLOCK,
             &[&uid, &sender],
-            Some(command("senders.never_block")),
             flag,
         )
         .await
@@ -287,7 +284,6 @@ pub async fn sender_control_action(
                 &a.digest,
                 &a.target_operation,
             ],
-            Some(command("sender_control.action")),
             Raw::from,
         )
         .await
@@ -338,7 +334,6 @@ pub async fn trusted_write(
             deadline(),
             contract,
             &[&uid, &sender],
-            Some(command(name)),
             |_| Ok(true),
         )
         .await
@@ -421,7 +416,6 @@ pub async fn external_put(
             deadline(),
             &sql::SPAM_EXTERNAL_PUT,
             &[&uid, &enabled],
-            Some(command("external_sender.set")),
             |_| Ok(true),
         )
         .await
@@ -452,7 +446,6 @@ pub async fn report(
             deadline(),
             &sql::SPAM_REPORT,
             &[&uid, &message, &kind, &note],
-            Some(command("report")),
             flag,
         )
         .await

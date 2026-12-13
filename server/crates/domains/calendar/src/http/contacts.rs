@@ -217,7 +217,6 @@ impl Ctx<'_> {
                     (&anniversary, Type::TEXT),
                     (&upsert, Type::BOOL),
                 ],
-                None,
                 |rows| {
                     rows.first()
                         .and_then(|r| r.try_get::<_, i64>(0).ok())
@@ -250,7 +249,6 @@ impl Ctx<'_> {
                     (&self.book, Type::INT8),
                     (&uid, Type::TEXT),
                 ],
-                None,
                 |rows| {
                     rows.first()
                         .and_then(|r| r.try_get::<_, i64>(0).ok())
@@ -276,7 +274,6 @@ impl Ctx<'_> {
                 deadline,
                 crate::sql::NOTIFY_IMPORT.sql,
                 &[(&self.owner, Type::INT8)],
-                None,
                 |_| Ok(()),
             )
             .await;

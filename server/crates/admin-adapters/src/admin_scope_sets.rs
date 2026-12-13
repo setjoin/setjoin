@@ -197,16 +197,7 @@ impl<K: KeySource + 'static> Intercept for AdminScopeSetsRoute<K> {
             };
             let full = |status: u16, detail: &str| problem(status, detail, &go_path, &c, &id);
             let database = || full(500, "database error");
-            let unknown = |operation| {
-                let mut response = c.problem(503, "operation outcome unknown", &id);
-                response.headers_mut().insert(
-                    "x-operation-id",
-                    setjoin_pg::operation_hex(operation)
-                        .parse()
-                        .expect("operation"),
-                );
-                response
-            };
+            let unknown = || c.problem(503, "operation outcome unknown", &id);
             let status_only = |status: u16| {
                 let mut response =
                     crate::jmap::reply::response(String::new(), c.identity.proto, id.clone());
@@ -280,7 +271,7 @@ impl<K: KeySource + 'static> Intercept for AdminScopeSetsRoute<K> {
                                 failed(&e)
                             }
                         }
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::Update => {
@@ -319,7 +310,7 @@ impl<K: KeySource + 'static> Intercept for AdminScopeSetsRoute<K> {
                                 failed(&e)
                             }
                         }
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::Delete => {
@@ -329,7 +320,7 @@ impl<K: KeySource + 'static> Intercept for AdminScopeSetsRoute<K> {
                     match db::delete(&factory, &admin_proof, set, &ip, operation).await {
                         CommandOutcome::Committed(()) => status_only(204),
                         CommandOutcome::RolledBack(e) => failed(&e),
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::AddMember => {
@@ -355,7 +346,7 @@ impl<K: KeySource + 'static> Intercept for AdminScopeSetsRoute<K> {
                     {
                         CommandOutcome::Committed(status) => status_only(status),
                         CommandOutcome::RolledBack(e) => failed(&e),
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::RemoveMember => {
@@ -382,7 +373,7 @@ impl<K: KeySource + 'static> Intercept for AdminScopeSetsRoute<K> {
                     {
                         CommandOutcome::Committed(()) => status_only(204),
                         CommandOutcome::RolledBack(e) => failed(&e),
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
             }

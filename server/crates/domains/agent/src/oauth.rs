@@ -510,7 +510,6 @@ pub async fn resolve_oauth_client(
                     &doc_json,
                     &fetched.cache_ttl_seconds,
                 ],
-                None,
                 |rows| parse_reducer_json(&rows),
             )
             .await;
@@ -670,7 +669,6 @@ pub async fn authorize_issue(
                 &session_claims_json,
                 &step_up_hash,
             ],
-            None,
             |rows| parse_reducer_json(&rows),
         )
         .await;
@@ -767,7 +765,6 @@ pub async fn exchange_code(
                 &grant_name,
                 &client_ip,
             ],
-            None,
             |rows| parse_reducer_json(&rows),
         )
         .await;
@@ -832,7 +829,6 @@ pub async fn rotate_refresh_token(
                 &scopes_opt,
                 &client_ip,
             ],
-            None,
             |rows| parse_reducer_json(&rows),
         )
         .await;

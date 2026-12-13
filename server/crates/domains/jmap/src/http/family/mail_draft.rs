@@ -276,7 +276,6 @@ fn open<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let raw = write(
             cx,
             &scope,
-            "mail_draft.open",
             write_sql!(FAMILY_MAIL_DRAFT_SESSION_OPEN),
             &[
                 (&op, Type::TEXT),
@@ -347,7 +346,6 @@ fn lease<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let raw = write(
             cx,
             &scope,
-            "mail_draft.lease",
             write_sql!(FAMILY_MAIL_DRAFT_LEASE_ACTION),
             &[
                 (&op, Type::TEXT),
@@ -420,7 +418,6 @@ fn save<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let raw = write(
             cx,
             &scope,
-            "mail_draft.save",
             write_sql!(FAMILY_MAIL_DRAFT_REVISION_ACCEPT),
             &[
                 (&op, Type::TEXT),
@@ -501,7 +498,6 @@ fn replace<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let raw = write(
             cx,
             &scope,
-            "mail_draft.replace",
             write_sql!(FAMILY_MAIL_DRAFT_REPLACE),
             &[
                 (&op, Type::TEXT),
@@ -654,7 +650,6 @@ fn comment_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let raw = write(
             cx,
             &scope,
-            "mail_comment.set",
             write_sql!(FAMILY_MAIL_COMMENT_SET),
             &[
                 (&thread_id, Type::TEXT),

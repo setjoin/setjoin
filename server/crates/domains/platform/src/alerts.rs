@@ -1,6 +1,6 @@
 //! Platform slice `terms-remaining`, group `alerts`: health alert status, acknowledgement
 //! and the `hc_`/`alert_` configuration namespace (`/admin/alerts*`).
-use super::{command, deadline, done, envelope, invalid, s, sql};
+use super::{deadline, done, envelope, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -80,7 +80,6 @@ pub async fn acknowledge(
             deadline(),
             &sql::ALERTS_ACK,
             &[&check],
-            Some(command("alert_ack")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -113,7 +112,6 @@ pub async fn unsuppress(
             deadline(),
             &sql::ALERTS_UNSUPPRESS,
             &[&check],
-            Some(command("alert_unsuppress")),
             |rows| {
                 if rows.len() <= 1 {
                     Ok(())
@@ -141,7 +139,6 @@ pub async fn set_config(
             deadline(),
             &sql::ALERTS_CONFIG_SET,
             &[&document],
-            Some(command("alert_config_set")),
             |_| Ok(()),
         )
         .await

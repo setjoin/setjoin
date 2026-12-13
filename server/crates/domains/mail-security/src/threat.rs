@@ -5,7 +5,7 @@
 //! writes. Table views and IP rule reads run via `AdminReadTx`; IP rule creates and deletes
 //! run via `AdminWriteTx` (`ReducerWritesCoreAudit`). The `lockouts` view uses the worker-only
 //! `lockout_count` / `lockout_list` accessors (`WorkerBypass`) via the gateway composition root.
-use super::{command, deadline, done, envelope, invalid, s, sql};
+use super::{deadline, done, envelope, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 
@@ -416,7 +416,6 @@ pub async fn ip_rule_create(
             deadline(),
             &sql::THREAT_IP_RULE_CREATE,
             &[&cidr, &action, &description, &expires, &ip],
-            Some(command("threat.ip_rule.create")),
             |rows, _| super::first_i64(&rows),
         )
         .await
@@ -443,7 +442,6 @@ pub async fn ip_rule_delete(
             deadline(),
             &sql::THREAT_IP_RULE_DELETE,
             &[&id, &ip],
-            Some(command("threat.ip_rule.delete")),
             |rows, _| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, bool>(0).ok())

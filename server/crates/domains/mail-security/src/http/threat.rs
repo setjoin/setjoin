@@ -137,9 +137,7 @@ pub async fn handle(
             {
                 CommandOutcome::Committed(new) => reply(db::created_body(new), 201),
                 CommandOutcome::RolledBack(_) => internal(),
-                CommandOutcome::Unknown { operation } => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-                }
+                CommandOutcome::Unknown { .. } => unknown_outcome(c.scheme, id),
             }
         }
         Action::IpRuleDelete => {
@@ -157,9 +155,7 @@ pub async fn handle(
                         .title("Not Found"),
                 ),
                 CommandOutcome::RolledBack(_) => internal(),
-                CommandOutcome::Unknown { operation } => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-                }
+                CommandOutcome::Unknown { .. } => unknown_outcome(c.scheme, id),
             }
         }
         _ => unreachable!("only threat actions are dispatched here"),

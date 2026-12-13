@@ -1,7 +1,7 @@
 //! Admin identity (F01) slice `scope-sets`: named governed scope containers.
-use super::{deadline, done, envelope, invalid, s, sql, FAMILY};
+use super::{deadline, done, envelope, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Rejection, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, Rejection, Row, StatementFailure};
 
 /// `scope_sets.manage`: the only gate of every route in this slice.
 pub const SCOPE_SETS_MANAGE: [&str; 1] = ["scope_sets.manage"];
@@ -115,13 +115,6 @@ fn verdict(rows: &[Row], success: &[u64]) -> Result<u16, StatementFailure> {
     }
 }
 
-fn command(name: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: FAMILY,
-        command: name,
-    }
-}
-
 /// `POST /admin/scope-sets` after the edge validation; the new set id.
 pub async fn create(
     factory: &TxFactory,
@@ -145,7 +138,6 @@ pub async fn create(
             deadline(),
             &sql::SCOPE_SET_CREATE,
             &[&name, &domain, &description, &ip],
-            Some(command("scope_set_create")),
             |rows, _audited| match rows.as_slice() {
                 [row] => match row.try_get::<_, Option<i64>>(0).map_err(|_| invalid())? {
                     Some(id) => Ok(id),
@@ -184,7 +176,6 @@ pub async fn update(
             deadline(),
             &sql::SCOPE_SET_UPDATE,
             &[&id, &name, &description, &ip],
-            Some(command("scope_set_update")),
             |rows, _audited| match rows.as_slice() {
                 [row] => {
                     if row.try_get::<_, bool>(0).map_err(|_| invalid())? {
@@ -223,7 +214,6 @@ pub async fn delete(
             deadline(),
             &sql::SCOPE_SET_DELETE,
             &[&id, &ip],
-            Some(command("scope_set_delete")),
             |rows, _audited| verdict(&rows, &[204]).map(|_| ()),
         )
         .await
@@ -253,7 +243,6 @@ pub async fn add_member(
             deadline(),
             &sql::SCOPE_SET_MEMBER_ADD,
             &[&set, &member_type, &member, &ip],
-            Some(command("scope_set_member_add")),
             |rows, _audited| verdict(&rows, &[200, 201]),
         )
         .await
@@ -282,7 +271,6 @@ pub async fn remove_member(
             deadline(),
             &sql::SCOPE_SET_MEMBER_REMOVE,
             &[&set, &member_type, &member, &ip],
-            Some(command("scope_set_member_remove")),
             |rows, _audited| verdict(&rows, &[204]).map(|_| ()),
         )
         .await

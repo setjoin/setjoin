@@ -1,8 +1,8 @@
 //! Admin identity (F01) slice `org-policies`: departments, email-address policies and
 //! the distribution-group picker.
-use super::{deadline, decode_rows, done, envelope, invalid, s, sql, FAMILY};
+use super::{deadline, decode_rows, done, envelope, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Rejection, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, Rejection, Row, StatementFailure};
 
 pub use super::scope_sets::{problem_of, Problem};
 
@@ -16,13 +16,6 @@ pub const MAIL_CONSOLE: [&str; 5] = [
 ];
 /// `requireIdentityWrite`.
 pub const IDENTITY_WRITE: [&str; 1] = ["identity.write"];
-
-fn command(name: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: FAMILY,
-        command: name,
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Departments
@@ -357,7 +350,6 @@ pub async fn policy_create(
                 &input.additional,
                 &duplicate,
             ],
-            Some(command("eap_create")),
             |rows| match rows.as_slice() {
                 [row] => policy_json(row).map(done),
                 _ => Err(invalid()),
@@ -401,7 +393,6 @@ pub async fn policy_update(
                 &input.additional,
                 &input.duplicate,
             ],
-            Some(command("eap_update")),
             |rows| match rows.as_slice() {
                 [] => Ok(None),
                 [row] => policy_json(row).map(done).map(Some),
@@ -427,7 +418,6 @@ pub async fn policy_delete(
             deadline(),
             &sql::EAP_DELETE,
             &[&id],
-            Some(command("eap_delete")),
             |rows| super::count(&rows).map(|n| n > 0),
         )
         .await
@@ -455,7 +445,6 @@ pub async fn policy_reorder(
             deadline(),
             &sql::EAP_REORDER,
             &[&order],
-            Some(command("eap_reorder")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -488,7 +477,6 @@ pub async fn policy_apply(
             deadline(),
             &sql::EAP_APPLY,
             &[&policy],
-            Some(command("eap_apply")),
             |rows| match rows.as_slice() {
                 [row] => row.try_get::<_, i64>(0).map_err(|_| invalid()),
                 _ => Err(invalid()),

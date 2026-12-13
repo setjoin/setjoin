@@ -6,7 +6,7 @@ bind each statement to a verified principal. The [Drive reducers](../../../../sq
 own capability checks and changes to business data, audit, state and notifications.
 
 Use `TxFactory` with `UserPrincipal` or `AdminPermissionProof`. Derive the mailbox
-separately from the user ID. The actor on a receipted command must match the
+separately from the user ID. The actor on a write must match the
 verified actor. Part B reads bind the actor as `$1`, target as `$2` and payload
 as `$3`. The audit action catalog checks the actor even when the target is zero.
 
@@ -20,10 +20,9 @@ check current, unexpired permissions and the applicable domain scope. Sharing
 audit reads require permission.
 
 The six mutators call mailbox-delegate or sharing-default reducers via
-`run_receipted_command`. A receipt commits with the write. Repeated delegate
-grants and revokes are idempotent. Clearing a missing default returns `BZ114`.
-An unknown commit returns 503 with `X-Operation-ID`. Check the receipt before
-issuing another command.
+`TxFactory`. Repeated delegate grants and revokes are idempotent. Clearing
+a missing default returns `BZ114`. An unknown commit returns 503 without
+an operation ID. Never replay to infer the outcome.
 
 Read the [complete query result](../../pg/DOX.md#complete-query-results-760)
 before responding. A missing or out-of-scope oversight target returns 404.
@@ -74,7 +73,7 @@ canonical reducers. Delegated folder membership uses the `?folder=` target.
 
 Chunk upload starts S3 multipart staging before consuming the bounded input.
 Abort staging on a size violation or read failure. Authorization and the
-advisory lock precede canonical copy. Registration and the receipt share the
+advisory lock precede canonical copy. Register the chunk in the same
 `run_user_effect_write` transaction. After an unknown commit, clean up only
 temporary bytes. A registration failure leaves no committed chunk or claim.
 

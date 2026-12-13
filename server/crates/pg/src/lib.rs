@@ -74,7 +74,9 @@ pub use capability::{
 pub use capability::{AdminWorkerPool, PreAuthReadTx};
 #[cfg(feature = "worker-pool")]
 pub use capability::{WorkerPool, WorkerRowStream, WorkerSessionLock, WorkerSkipGuc, WorkerTx};
-pub use command::{operation_hex, OperationLookup, ReceiptCommand};
+#[cfg(feature = "worker-pool")]
+pub use command::MailEffect;
+pub use command::{operation_hex, OperationLookup};
 pub use listen_hub::{
     ListenEvent, ListenHub, ListenHubError, ListenNotification, ListenSubscription,
     DEFAULT_SUBSCRIBER_CAPACITY,

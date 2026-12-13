@@ -286,33 +286,28 @@ pub(crate) async fn response_call(
             )
             .await
             {
-                setjoin_pg::CommandOutcome::Committed(raw) => Ok(match &processed {
+                Ok(raw) => Ok(match &processed {
                     Some(p) if !p.not_created.is_empty() => {
                         super::smime_outbound::merge_not_created(&raw, &p.not_created)
                     }
                     _ => raw,
                 }),
-                setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(
-                    failure,
-                )) => Err(failure),
-                setjoin_pg::CommandOutcome::RolledBack(_) => {
+                Err(CreateFailure::Statement(failure)) => Err(failure),
+                Err(CreateFailure::CommitRefused) => {
                     return (
                         "error",
                         reply::jmap_error_json("serverFail", 500, "database error"),
                     )
                 }
-                setjoin_pg::CommandOutcome::Unknown { operation } => {
-                    return (
-                        "error",
-                        reply::jmap_error_json(
-                            "serverFail",
-                            500,
-                            &format!(
-                                "commit outcome unknown; look up operation {}",
-                                setjoin_pg::operation_hex(operation)
-                            ),
+                Err(CreateFailure::Unknown(operation)) => {
+                    let detail = match operation {
+                        Some(op) => format!(
+                            "commit outcome unknown; look up operation {}",
+                            setjoin_pg::operation_hex(op)
                         ),
-                    )
+                        None => "commit outcome unknown".to_owned(),
+                    };
+                    return ("error", reply::jmap_error_json("serverFail", 500, &detail));
                 }
             }
         }
@@ -349,17 +344,10 @@ pub(crate) async fn response_call(
                         reply::jmap_error_json("serverFail", 500, "database error"),
                     )
                 }
-                setjoin_pg::CommandOutcome::Unknown { operation } => {
+                setjoin_pg::CommandOutcome::Unknown { .. } => {
                     return (
                         "error",
-                        reply::jmap_error_json(
-                            "serverFail",
-                            500,
-                            &format!(
-                                "commit outcome unknown; look up operation {}",
-                                setjoin_pg::operation_hex(operation)
-                            ),
-                        ),
+                        reply::jmap_error_json("serverFail", 500, "commit outcome unknown"),
                     )
                 }
             }
@@ -378,6 +366,13 @@ pub(crate) async fn response_call(
     }
 }
 
+enum CreateFailure {
+    Statement(setjoin_pg::StatementFailure),
+    CommitRefused,
+    // An entirely rejected batch has no submission marker to resolve.
+    Unknown(Option<setjoin_contracts::ids::OperationId>),
+}
+
 /// Cross-mailbox local-recipient fan-out in `jmap_email_submission_set` (`send` -> `deliver`)
 /// executes `SqlScope::WorkerBypass` contracts on `Worker` strictly after the caller
 /// proved [`setjoin_authz::principals::SubmitCapability`].
@@ -389,16 +384,15 @@ async fn worker_submission_create(
     processed_refs: Option<&str>,
     is_encrypted: Option<&str>,
     processed_sizes: &[crate::submission::ProcessedSize],
-) -> setjoin_pg::CommandOutcome<String, setjoin_pg::StatementFailure> {
-    let mut tx = match worker.begin_submission().await {
-        Ok(tx) => tx,
-        Err(e) => {
-            return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e));
-        }
-    };
+) -> Result<String, CreateFailure> {
+    let mut tx = worker
+        .begin_submission()
+        .await
+        .map_err(CreateFailure::Statement)?;
     let mailbox = submit_cap.mailbox().get();
     let actor = submit_cap.actor().get();
-    let body: Result<String, setjoin_pg::StatementFailure> = async {
+    let body: Result<_, setjoin_pg::StatementFailure> = async {
+        tx.lock_submission(submit_cap, operation).await?;
         let res_text = if processed_sizes.is_empty() {
             let rows = tx
                 .query(crate::ports::BoundContract(
@@ -459,37 +453,29 @@ async fn worker_submission_create(
             }
             res_text
         };
-        tx.record_receipt(
-            operation,
-            setjoin_pg::ReceiptCommand {
-                family: "jmap",
-                command: "submission.set",
-            },
-        )
-        .await?;
-        Ok(res_text)
+        let has_creation = crate::submission::has_creation(&res_text)?;
+        if has_creation {
+            tx.record_submission().await?;
+        }
+        Ok((res_text, has_creation))
     }
     .await;
-    match body {
-        Ok(res_text) => match tx.commit().await {
-            Ok(()) => setjoin_pg::CommandOutcome::Committed(res_text),
-            Err(e) => {
-                if let Some(code) = e.sqlstate.as_deref() {
-                    if setjoin_pg::commit_failure_observation(Some(code))
-                        == setjoin_contracts::command::CommitObservation::RolledBack
-                    {
-                        return setjoin_pg::CommandOutcome::RolledBack(
-                            setjoin_pg::Rejection::CommitRefused(code.to_owned()),
-                        );
-                    }
-                }
-                setjoin_pg::CommandOutcome::Unknown { operation }
-            }
-        },
+    let (res_text, has_creation) = match body {
+        Ok(result) => result,
         Err(e) => {
             let _ = tx.rollback().await;
-            setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e))
+            return Err(CreateFailure::Statement(e));
         }
+    };
+    match tx.commit().await {
+        Ok(()) => Ok(res_text),
+        Err(e)
+            if setjoin_pg::commit_failure_observation(e.sqlstate.as_deref())
+                == setjoin_contracts::command::CommitObservation::RolledBack =>
+        {
+            Err(CreateFailure::CommitRefused)
+        }
+        Err(_) => Err(CreateFailure::Unknown(has_creation.then_some(operation))),
     }
 }
 

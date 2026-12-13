@@ -132,7 +132,7 @@
 
 use crate::{
     auth::AuditKeys,
-    command::{operation_hex, OperationLookup, ReceiptCommand},
+    command::{operation_hex, submission_key, OperationLookup},
     outcome::{commit_failure_observation, CommandOutcome, Rejection, StatementFailure},
     pipeline::{
         build_begin_sql, build_begin_sql_with_idle_timeout, execute_read_pipeline,
@@ -436,10 +436,6 @@ pub struct AuditEvent {
 const AUDIT_WRITE_CORE_SQL: &str =
     "SELECT audit_write($1, $2, $3, $4, $5::text::jsonb, $6::text::jsonb, $7::text::inet, $8, 'core')";
 
-const RECEIPT_INSERT_SQL: &str =
-    "INSERT INTO public.rust_operation_receipts (operation_id, family, command) \
-     VALUES ($1::text::uuid, $2, $3)";
-
 impl AuditEvent {
     /// Construct a validated audit event with non-empty `action` and `target_type`.
     pub fn new(
@@ -514,21 +510,6 @@ impl AuditEvent {
             ],
         )
     }
-}
-
-fn receipt_step(
-    operation: OperationId,
-    receipt: ReceiptCommand,
-) -> Result<EncodedStep, StatementFailure> {
-    let op_hex = operation_hex(operation);
-    EncodedStep::new_infrastructure(
-        RECEIPT_INSERT_SQL,
-        &[
-            (&op_hex, Type::TEXT),
-            (&receipt.family, Type::TEXT),
-            (&receipt.command, Type::TEXT),
-        ],
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -904,27 +885,6 @@ impl MailboxTx<ReadWrite> {
         self.execute(contract.sql, &params).await
     }
 
-    /// Insert a durable operation receipt into `public.rust_operation_receipts`
-    /// in the same transaction before `COMMIT`.
-    pub async fn record_receipt(
-        &mut self,
-        operation: OperationId,
-        command: ReceiptCommand,
-    ) -> Result<(), StatementFailure> {
-        let op_hex = operation_hex(operation);
-        let _ = self
-            .execute(
-                RECEIPT_INSERT_SQL,
-                &[
-                    (&op_hex, Type::TEXT),
-                    (&command.family, Type::TEXT),
-                    (&command.command, Type::TEXT),
-                ],
-            )
-            .await?;
-        Ok(())
-    }
-
     /// Acquire `#481` canonical parent row locks (`users FOR KEY SHARE` ->
     /// `mailboxes FOR UPDATE`) strictly after the transaction preamble's
     /// advisory lock (`setjoin-command:...`) and before locking child
@@ -1169,27 +1129,6 @@ impl UserTx<ReadWrite> {
         )?;
         let params = zip_contract_params(contract, values)?;
         self.execute(contract.sql, &params).await
-    }
-
-    /// Insert a durable operation receipt into `public.rust_operation_receipts`
-    /// in the same transaction before `COMMIT`.
-    pub async fn record_receipt(
-        &mut self,
-        operation: OperationId,
-        command: ReceiptCommand,
-    ) -> Result<(), StatementFailure> {
-        let op_hex = operation_hex(operation);
-        let _ = self
-            .execute(
-                RECEIPT_INSERT_SQL,
-                &[
-                    (&op_hex, Type::TEXT),
-                    (&command.family, Type::TEXT),
-                    (&command.command, Type::TEXT),
-                ],
-            )
-            .await?;
-        Ok(())
     }
 
     async fn run_rw_stmt(
@@ -1821,26 +1760,6 @@ impl AdminWriteTx<Unaudited> {
 }
 
 impl AdminWriteTx<Audited> {
-    /// Insert a durable operation receipt into `public.rust_operation_receipts`
-    /// for this audited admin write transaction before `COMMIT`.
-    pub async fn record_receipt(
-        &mut self,
-        command: ReceiptCommand,
-    ) -> Result<(), StatementFailure> {
-        let op_hex = operation_hex(self.operation);
-        let _ = self
-            .execute(
-                RECEIPT_INSERT_SQL,
-                &[
-                    (&op_hex, Type::TEXT),
-                    (&command.family, Type::TEXT),
-                    (&command.command, Type::TEXT),
-                ],
-            )
-            .await?;
-        Ok(())
-    }
-
     /// Commit the audited admin write transaction.
     pub async fn commit(mut self) -> CommandOutcome<(), StatementFailure> {
         let operation = self.operation;
@@ -1913,6 +1832,7 @@ impl AdminWriteTx<Audited> {
 pub struct WorkerTx {
     lease: ManagedLease,
     read_only: bool,
+    submission_key: Option<String>,
 }
 
 #[cfg(feature = "worker-pool")]
@@ -2030,25 +1950,84 @@ impl WorkerTx {
         self.execute(contract.sql, &params).await
     }
 
-    /// Insert a durable operation receipt into `public.rust_operation_receipts`
-    /// for this worker write transaction before `COMMIT`.
-    pub async fn record_receipt(
+    /// Record one accepted delivery or send in its live worker transaction.
+    /// A rejected or suppressed insert must abort the enclosing operation.
+    pub async fn record_effect(
         &mut self,
         operation: OperationId,
-        command: ReceiptCommand,
+        effect: crate::MailEffect,
     ) -> Result<(), StatementFailure> {
-        let op_hex = operation_hex(operation);
-        let _ = self
+        let (family, command) = effect.catalog();
+        let count = self
             .execute(
-                RECEIPT_INSERT_SQL,
+                "INSERT INTO public.rust_operation_receipts (operation_id, family, command) \
+             VALUES ($1::text::uuid, $2, $3)",
                 &[
-                    (&op_hex, Type::TEXT),
-                    (&command.family, Type::TEXT),
-                    (&command.command, Type::TEXT),
+                    (&operation_hex(operation), Type::TEXT),
+                    (&family, Type::TEXT),
+                    (&command, Type::TEXT),
                 ],
             )
             .await?;
+        require_effect_insert(count)
+    }
+
+    /// Serialize a verified JMAP submission with its authorized lookup before
+    /// acquiring parent or draft locks. Retain the scope only on this lease.
+    pub async fn lock_submission(
+        &mut self,
+        mailbox: MailboxId,
+        actor: ActorId,
+        operation: OperationId,
+    ) -> Result<(), StatementFailure> {
+        if self.read_only || self.submission_key.is_some() {
+            return Err(StatementFailure::refused("invalid submission transaction"));
+        }
+        let key = submission_key(mailbox, actor, operation);
+        self.query(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))",
+            &[(&key, Type::TEXT)],
+        )
+        .await?;
+        self.submission_key = Some(key);
         Ok(())
+    }
+
+    /// Record a successful creation against the key locked by this transaction.
+    pub async fn record_submission(&mut self) -> Result<(), StatementFailure> {
+        let key = self
+            .submission_key
+            .take()
+            .ok_or_else(|| StatementFailure::refused("submission lock required"))?;
+        let count = self
+            .execute(
+                "INSERT INTO public.rust_operation_receipts (operation_id, family, command) \
+             VALUES (substr(encode(sha256(convert_to($1::text, 'UTF8')), 'hex'), 1, 32)::uuid, \
+                     'jmap', 'submission.set')",
+                &[(&key, Type::TEXT)],
+            )
+            .await?;
+        require_effect_insert(count)
+    }
+
+    /// Withhold the decoded value unless COMMIT was acknowledged. Unknown
+    /// transport and proxy failures must not be treated as proven rollback.
+    pub async fn commit_outcome<T>(
+        self,
+        operation: OperationId,
+        value: T,
+    ) -> CommandOutcome<T, StatementFailure> {
+        match self.commit().await {
+            Ok(()) => CommandOutcome::Committed(value),
+            Err(e) => match e.sqlstate {
+                Some(code)
+                    if commit_failure_observation(Some(&code)) == CommitObservation::RolledBack =>
+                {
+                    CommandOutcome::RolledBack(Rejection::CommitRefused(code))
+                }
+                _ => CommandOutcome::Unknown { operation },
+            },
+        }
     }
 
     /// Set a code-owned transaction-local feature-skip GUC (`app.skip_*`).
@@ -2296,7 +2275,6 @@ impl AppPool {
 
     /// Run a 1-RTT pipelined `BEGIN READ WRITE` mailbox audited-read [`SqlContract`]
     /// strictly scoped to [`SqlScope::MailboxAuditedRead`] (rejecting `MailboxReadWrite`).
-    #[allow(clippy::too_many_arguments)]
     pub async fn run_mailbox_audited_read_contract_pipelined<C, T, P>(
         &self,
         envelope: &CommandEnvelope<C>,
@@ -2304,7 +2282,6 @@ impl AppPool {
         deadline: Instant,
         contract: &'static SqlContract,
         values: &[&(dyn ToSql + Sync)],
-        receipt: Option<ReceiptCommand>,
         project: P,
     ) -> CommandOutcome<T, StatementFailure>
     where
@@ -2327,14 +2304,12 @@ impl AppPool {
             deadline,
             contract.sql,
             &params,
-            receipt,
             project,
         )
         .await
     }
 
     /// Run a 1-RTT pipelined `BEGIN READ WRITE` mailbox [`SqlContract`] write.
-    #[allow(clippy::too_many_arguments)]
     pub async fn run_mailbox_write_contract_pipelined<C, T, P>(
         &self,
         envelope: &CommandEnvelope<C>,
@@ -2342,7 +2317,6 @@ impl AppPool {
         deadline: Instant,
         contract: &'static SqlContract,
         values: &[&(dyn ToSql + Sync)],
-        receipt: Option<ReceiptCommand>,
         project: P,
     ) -> CommandOutcome<T, StatementFailure>
     where
@@ -2365,7 +2339,6 @@ impl AppPool {
             deadline,
             contract.sql,
             &params,
-            receipt,
             project,
         )
         .await
@@ -2389,7 +2362,6 @@ impl AppPool {
     }
 
     /// Run a 1-RTT pipelined `BEGIN READ WRITE` user [`SqlContract`] write.
-    #[allow(clippy::too_many_arguments)]
     pub async fn run_user_write_contract_pipelined<C, T, P>(
         &self,
         envelope: &CommandEnvelope<C>,
@@ -2397,7 +2369,6 @@ impl AppPool {
         deadline: Instant,
         contract: &'static SqlContract,
         values: &[&(dyn ToSql + Sync)],
-        receipt: Option<ReceiptCommand>,
         project: P,
     ) -> CommandOutcome<T, StatementFailure>
     where
@@ -2420,7 +2391,6 @@ impl AppPool {
             deadline,
             contract.sql,
             &params,
-            receipt,
             project,
         )
         .await
@@ -2581,7 +2551,6 @@ impl AppPool {
     /// Use ONLY when all rollback/validation checks happen in SQL (`RAISE
     /// EXCEPTION`, constraints, RLS). Commands requiring semantic Rust
     /// pre-commit decoding stay on [`Self::run_mailbox_write`].
-    #[allow(clippy::too_many_arguments)]
     pub async fn run_mailbox_write_pipelined<C, T, P>(
         &self,
         envelope: &CommandEnvelope<C>,
@@ -2589,7 +2558,6 @@ impl AppPool {
         deadline: Instant,
         sql: &'static str,
         params: &[Param<'_>],
-        receipt: Option<ReceiptCommand>,
         project: P,
     ) -> CommandOutcome<T, StatementFailure>
     where
@@ -2598,13 +2566,6 @@ impl AppPool {
         let business = match EncodedStep::new_admitted(sql, params, false) {
             Ok(s) => s,
             Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
-        };
-        let receipt_step = match receipt {
-            Some(cmd) => match receipt_step(envelope.operation, cmd) {
-                Ok(s) => Some(s),
-                Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
-            },
-            None => None,
         };
         let op_hex = operation_hex(envelope.operation);
         let lock = format!(
@@ -2621,7 +2582,6 @@ impl AppPool {
             &preamble,
             business,
             None,
-            receipt_step,
             project,
         )
         .await
@@ -2680,16 +2640,14 @@ impl AppPool {
         tx.finish_rw(Some(result), envelope.operation).await
     }
 
-    /// Run a receipted mailbox effect write transaction guarded by:
+    /// Run a bounded mailbox effect write transaction guarded by:
     /// - bounded concurrency semaphore (`effect_sem`) acquired before pool checkout;
     /// - `SET LOCAL idle_in_transaction_session_timeout = 8000` (8000ms);
     /// - preamble advisory lock (`setjoin-command:{mailbox}:{actor}:{op_hex}`)
     ///   strictly preceding any row locks (`#481`);
-    /// - tight peripheral timeout (`<= EFFECT_BODY_TIMEOUT`, 5s) around `body`;
-    /// - same-transaction durable `rust_operation_receipts` insert before `COMMIT`.
+    /// - tight peripheral timeout (`<= EFFECT_BODY_TIMEOUT`, 5s) around `body`.
     pub async fn run_mailbox_effect_write<C, T, F>(
         &self,
-        command: ReceiptCommand,
         envelope: &CommandEnvelope<C>,
         principal: &VerifiedMailbox,
         deadline: Instant,
@@ -2764,23 +2722,7 @@ impl AppPool {
             .saturating_duration_since(Instant::now())
             .min(EFFECT_BODY_TIMEOUT);
         let result = match tokio::time::timeout(body_budget, body(&mut tx)).await {
-            Ok(Ok(val)) => {
-                let receipt_res = tx
-                    .execute(
-                        RECEIPT_INSERT_SQL,
-                        &[
-                            (&op_hex, Type::TEXT),
-                            (&command.family, Type::TEXT),
-                            (&command.command, Type::TEXT),
-                        ],
-                    )
-                    .await;
-                match receipt_res {
-                    Ok(_) => Ok(val),
-                    Err(e) => Err(e),
-                }
-            }
-            Ok(Err(e)) => Err(e),
+            Ok(result) => result,
             Err(_) => {
                 let err = StatementFailure::refused("effect peripheral timed out");
                 if tx.failure.is_none() {
@@ -2792,38 +2734,24 @@ impl AppPool {
         tx.finish_rw(Some(result), envelope.operation).await
     }
 
-    /// Look up whether a receipted mailbox command committed under current
-    /// authority, waiting on the same advisory operation lock before reading at
-    /// `READ COMMITTED READ ONLY` (#546a).
-    pub async fn lookup_mailbox_command(
+    /// Wait on the submission lock under current authority, then read the
+    /// scoped marker in a fresh READ COMMITTED statement. Absence alone
+    /// never authorizes replay.
+    pub async fn lookup_submission(
         &self,
         principal: &VerifiedMailbox,
         operation: OperationId,
-        command: ReceiptCommand,
     ) -> Result<OperationLookup, StatementFailure> {
-        let op_hex = operation_hex(operation);
-        let lock = format!(
-            "setjoin-command:{}:{}:{op_hex}",
-            principal.mailbox.get(),
-            principal.actor.get()
-        );
+        let key = submission_key(principal.mailbox, principal.actor, operation);
         let preamble = self.mailbox_preamble(principal, None, None);
-        let mailbox_id = principal.mailbox.get();
-        let actor_id = principal.actor.get();
         let rows = execute_read_pipeline(
             &self.pool,
             &preamble,
             "SELECT EXISTS(SELECT 1 FROM public.rust_operation_receipts \
-              WHERE operation_id = $3::text::uuid AND family = $4 AND command = $5) \
-              WHERE $1::bigint > 0 AND $2::bigint > 0",
-            &[
-                (&mailbox_id, Type::INT8),
-                (&actor_id, Type::INT8),
-                (&op_hex, Type::TEXT),
-                (&command.family, Type::TEXT),
-                (&command.command, Type::TEXT),
-            ],
-            Some(&lock),
+             WHERE operation_id = substr(encode(sha256(convert_to($1::text, 'UTF8')), 'hex'), 1, 32)::uuid \
+               AND family = 'jmap' AND command = 'submission.set')",
+            &[(&key, Type::TEXT)],
+            Some(&key),
         )
         .await?;
         parse_operation_lookup(&rows)
@@ -2859,7 +2787,6 @@ impl AppPool {
     }
 
     /// Run a 1-RTT SQL-validated pipelined user write (`app.current_mailbox_id = ''`).
-    #[allow(clippy::too_many_arguments)]
     pub async fn run_user_write_pipelined<C, T, P>(
         &self,
         envelope: &CommandEnvelope<C>,
@@ -2867,7 +2794,6 @@ impl AppPool {
         deadline: Instant,
         sql: &'static str,
         params: &[Param<'_>],
-        receipt: Option<ReceiptCommand>,
         project: P,
     ) -> CommandOutcome<T, StatementFailure>
     where
@@ -2876,13 +2802,6 @@ impl AppPool {
         let business = match EncodedStep::new_admitted(sql, params, false) {
             Ok(s) => s,
             Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
-        };
-        let receipt_step = match receipt {
-            Some(cmd) => match receipt_step(envelope.operation, cmd) {
-                Ok(s) => Some(s),
-                Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
-            },
-            None => None,
         };
         let op_hex = operation_hex(envelope.operation);
         let lock = format!("setjoin-command:0:{}:{op_hex}", principal.actor.get());
@@ -2900,7 +2819,6 @@ impl AppPool {
             &preamble,
             business,
             None,
-            receipt_step,
             project,
         )
         .await
@@ -2959,13 +2877,11 @@ impl AppPool {
         tx.finish_rw(Some(result), envelope.operation).await
     }
 
-    /// Run a receipted mailbox-less user effect write transaction guarded by
+    /// Run a bounded mailbox-less user effect write transaction guarded by
     /// `effect_sem`, `SET LOCAL idle_in_transaction_session_timeout = 8000`,
-    /// `<= 5s` peripheral body timeout, preamble advisory lock, and same-tx
-    /// `rust_operation_receipts` insert (#546a).
+    /// `<= 5s` peripheral body timeout and preamble advisory lock (#546a).
     pub async fn run_user_effect_write<C, T, F>(
         &self,
-        command: ReceiptCommand,
         envelope: &CommandEnvelope<C>,
         principal: &VerifiedUser,
         deadline: Instant,
@@ -3041,23 +2957,7 @@ impl AppPool {
             .saturating_duration_since(Instant::now())
             .min(EFFECT_BODY_TIMEOUT);
         let result = match tokio::time::timeout(body_budget, body(&mut tx)).await {
-            Ok(Ok(val)) => {
-                let receipt_res = tx
-                    .execute(
-                        RECEIPT_INSERT_SQL,
-                        &[
-                            (&op_hex, Type::TEXT),
-                            (&command.family, Type::TEXT),
-                            (&command.command, Type::TEXT),
-                        ],
-                    )
-                    .await;
-                match receipt_res {
-                    Ok(_) => Ok(val),
-                    Err(e) => Err(e),
-                }
-            }
-            Ok(Err(e)) => Err(e),
+            Ok(result) => result,
             Err(_) => {
                 let err = StatementFailure::refused("effect peripheral timed out");
                 if tx.failure.is_none() {
@@ -3067,37 +2967,6 @@ impl AppPool {
             }
         };
         tx.finish_rw(Some(result), envelope.operation).await
-    }
-
-    /// Look up whether a receipted mailbox-less user command committed under
-    /// current authority, waiting on the same advisory operation lock before
-    /// reading at `READ COMMITTED READ ONLY` (#546a).
-    pub async fn lookup_user_command(
-        &self,
-        principal: &VerifiedUser,
-        operation: OperationId,
-        command: ReceiptCommand,
-    ) -> Result<OperationLookup, StatementFailure> {
-        let op_hex = operation_hex(operation);
-        let lock = format!("setjoin-command:0:{}:{op_hex}", principal.actor.get());
-        let preamble = self.user_preamble(principal.actor, principal.agent_grant_id(), None, None);
-        let actor_id = principal.actor.get();
-        let rows = execute_read_pipeline(
-            &self.pool,
-            &preamble,
-            "SELECT EXISTS(SELECT 1 FROM public.rust_operation_receipts \
-              WHERE operation_id = $2::text::uuid AND family = $3 AND command = $4) \
-              WHERE $1::bigint > 0",
-            &[
-                (&actor_id, Type::INT8),
-                (&op_hex, Type::TEXT),
-                (&command.family, Type::TEXT),
-                (&command.command, Type::TEXT),
-            ],
-            Some(&lock),
-        )
-        .await?;
-        parse_operation_lookup(&rows)
     }
 
     // ---- Admin transactions ----
@@ -3231,8 +3100,8 @@ impl AppPool {
     }
 
     /// Run a 1-RTT SQL-validated pipelined admin write (`BEGIN READ WRITE` +
-    /// merged preamble + business SQL + `audit_write(..., 'core')` + optional
-    /// receipt + `COMMIT`) using `tokio::join!(biased; ...)`.
+    /// merged preamble + business SQL + `audit_write(..., 'core')` +
+    /// `COMMIT`) using `tokio::join!(biased; ...)`.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_admin_write_pipelined<C, T, P>(
         &self,
@@ -3242,7 +3111,6 @@ impl AppPool {
         audit: &AuditEvent,
         sql: &'static str,
         params: &[Param<'_>],
-        receipt: Option<ReceiptCommand>,
         project: P,
     ) -> CommandOutcome<T, StatementFailure>
     where
@@ -3256,13 +3124,6 @@ impl AppPool {
             Ok(s) => s,
             Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
         };
-        let receipt_step = match receipt {
-            Some(cmd) => match receipt_step(envelope.operation, cmd) {
-                Ok(s) => Some(s),
-                Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
-            },
-            None => None,
-        };
         let op_hex = operation_hex(envelope.operation);
         let lock = format!("setjoin-admin-command:{}:{op_hex}", principal.actor.get());
         let preamble =
@@ -3275,7 +3136,6 @@ impl AppPool {
             &preamble,
             business,
             Some(audit_step),
-            receipt_step,
             project,
         )
         .await
@@ -3306,6 +3166,15 @@ impl AppPool {
         principal: &VerifiedMailbox,
     ) -> Result<MailboxTx<ReadOnly>, StatementFailure> {
         self.begin_mailbox_read(principal).await
+    }
+}
+
+#[cfg(feature = "worker-pool")]
+fn require_effect_insert(count: u64) -> Result<(), StatementFailure> {
+    if count == 1 {
+        Ok(())
+    } else {
+        Err(StatementFailure::refused("missing operation receipt"))
     }
 }
 
@@ -3480,7 +3349,6 @@ impl WorkerAuthInner {
         &self,
         scope: &str,
         operation: OperationId,
-        command: ReceiptCommand,
         sql: &'static str,
         params: &[Param<'_>],
         decode: D,
@@ -3515,22 +3383,7 @@ impl WorkerAuthInner {
             let (rows, _) = run_interactive_statement(&lease, sql, &typed, false)
                 .await
                 .map_err(InteractiveStmtError::into_failure)?;
-            let value = decode(&rows)?;
-            lease
-                .client()
-                .query_typed(
-                    "INSERT INTO public.rust_operation_receipts(operation_id,family,command) \
-                     VALUES(substr(encode(digest($1::text || ':' || $2::text,'sha256'),'hex'),1,32)::uuid,$3,$4)",
-                    &[
-                        (&op_hex, Type::TEXT),
-                        (&scope, Type::TEXT),
-                        (&command.family, Type::TEXT),
-                        (&command.command, Type::TEXT),
-                    ],
-                )
-                .await
-                .map_err(|e| StatementFailure::from_db(&e))?;
-            Ok::<_, StatementFailure>(value)
+            decode(&rows)
         })
         .await;
         let value = match body {
@@ -3689,40 +3542,6 @@ impl WorkerAuthInner {
             }
         }
     }
-
-    pub(crate) async fn lookup_protocol_operation(
-        &self,
-        scope: &str,
-        operation: OperationId,
-        command: ReceiptCommand,
-    ) -> Result<bool, StatementFailure> {
-        let op_hex = operation_hex(operation);
-        let lock = format!("setjoin-protocol-command:{scope}:{op_hex}");
-        let preamble = Preamble {
-            mailbox: String::new(),
-            actor: String::new(),
-            agent_grant_id: String::new(),
-            operation_id: None,
-            audit_keys: None,
-            lock_key: Some(lock),
-        };
-        let rows = execute_read_pipeline(
-            &self.pool,
-            &preamble,
-            "SELECT EXISTS(SELECT 1 FROM public.rust_operation_receipts \
-              WHERE operation_id = substr(encode(digest($1::text || ':' || $2::text, 'sha256'), 'hex'), 1, 32)::uuid \
-                AND family = $3 AND command = $4)",
-            &[
-                (&op_hex, Type::TEXT),
-                (&scope, Type::TEXT),
-                (&command.family, Type::TEXT),
-                (&command.command, Type::TEXT),
-            ],
-            None,
-        )
-        .await?;
-        Ok(rows.first().is_some_and(|r| r.get::<_, bool>(0)))
-    }
 }
 
 pub(crate) enum PoolUserCmdErr {
@@ -3734,7 +3553,6 @@ pub(crate) enum PoolUserCmdErr {
 pub(crate) async fn run_pool_user_command_inner<T, P, PF, D, F, Fut>(
     pool: &SetjoinPool,
     audit_keys: &Option<Arc<AuditKeys>>,
-    user_receipt: Option<ReceiptCommand>,
     user: ActorId,
     operation: OperationId,
     sql: &'static str,
@@ -3763,9 +3581,9 @@ where
     let lock = format!("setjoin-auth-command:{user_str}:{op_hex}");
     let preamble = Preamble {
         mailbox: String::new(),
-        actor: user_str.clone(),
+        actor: user_str,
         agent_grant_id: String::new(),
-        operation_id: Some(op_hex.clone()),
+        operation_id: Some(op_hex),
         audit_keys: audit_keys.clone(),
         lock_key: Some(lock),
     };
@@ -3792,9 +3610,6 @@ where
     };
     async fn finish_and_decode_user_cmd<T, D>(
         lease: &ManagedLease,
-        op_hex: &str,
-        user_str: &str,
-        user_receipt: Option<ReceiptCommand>,
         rows: Vec<Row>,
         proven: Option<crate::ProvenStatement>,
         decode: D,
@@ -3823,31 +3638,7 @@ where
         } else {
             rows
         };
-        let value = decode(&rows).map_err(PoolUserCmdErr::Clean)?;
-        if let Some(receipt) = user_receipt {
-            lease
-                .client()
-                .query_typed(
-                    "INSERT INTO public.rust_operation_receipts(operation_id,family,command) \
-                     VALUES(substr(encode(digest($1::text || ':' || $2::text,'sha256'),'hex'),1,32)::uuid,$3,$4)",
-                    &[
-                        (&op_hex, Type::TEXT),
-                        (&user_str, Type::TEXT),
-                        (&receipt.family, Type::TEXT),
-                        (&receipt.command, Type::TEXT),
-                    ],
-                )
-                .await
-                .map_err(|e| {
-                    let f = StatementFailure::from_db(&e);
-                    if e.as_db_error().is_none() || lease.is_closed() {
-                        PoolUserCmdErr::TransportOrTimeout(f)
-                    } else {
-                        PoolUserCmdErr::Clean(f)
-                    }
-                })?;
-        }
-        Ok(value)
+        decode(&rows).map_err(PoolUserCmdErr::Clean)
     }
 
     let result = if let Some(proof_bound) = proof_timeout {
@@ -3866,15 +3657,7 @@ where
                     Ok(Ok(proven)) => {
                         match tokio::time::timeout(
                             pool.timeouts.statement,
-                            finish_and_decode_user_cmd(
-                                &lease,
-                                &op_hex,
-                                &user_str,
-                                user_receipt,
-                                rows,
-                                proven,
-                                decode,
-                            ),
+                            finish_and_decode_user_cmd(&lease, rows, proven, decode),
                         )
                         .await
                         {
@@ -3891,16 +3674,7 @@ where
         let combined = async {
             let rows = phase1.await?;
             let proven = prepare(&rows).await.map_err(PoolUserCmdErr::Clean)?;
-            finish_and_decode_user_cmd(
-                &lease,
-                &op_hex,
-                &user_str,
-                user_receipt,
-                rows,
-                proven,
-                decode,
-            )
-            .await
+            finish_and_decode_user_cmd(&lease, rows, proven, decode).await
         };
         match tokio::time::timeout(pool.timeouts.statement, combined).await {
             Ok(r) => r,
@@ -4182,7 +3956,6 @@ impl AdminWorkerPool {
         audit: &AuditEvent,
         contract: &'static SqlContract,
         values: &[&(dyn ToSql + Sync)],
-        receipt: Option<ReceiptCommand>,
         project: P,
     ) -> CommandOutcome<T, StatementFailure>
     where
@@ -4206,7 +3979,6 @@ impl AdminWorkerPool {
             audit,
             contract.sql,
             &params,
-            receipt,
             project,
         )
         .await
@@ -4301,7 +4073,6 @@ impl AdminWorkerPool {
         audit: &AuditEvent,
         sql: &'static str,
         params: &[Param<'_>],
-        receipt: Option<ReceiptCommand>,
         project: P,
     ) -> CommandOutcome<T, StatementFailure>
     where
@@ -4315,13 +4086,6 @@ impl AdminWorkerPool {
             Ok(s) => s,
             Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
         };
-        let receipt_step = match receipt {
-            Some(cmd) => match receipt_step(envelope.operation, cmd) {
-                Ok(s) => Some(s),
-                Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
-            },
-            None => None,
-        };
         let op_hex = operation_hex(envelope.operation);
         let lock = format!("setjoin-admin-command:{}:{op_hex}", principal.actor.get());
         let preamble = self.admin_preamble(principal.actor, Some(envelope.operation), Some(lock));
@@ -4333,7 +4097,6 @@ impl AdminWorkerPool {
             &preamble,
             business,
             Some(audit_step),
-            receipt_step,
             project,
         )
         .await
@@ -4393,12 +4156,11 @@ impl AdminWorkerPool {
 
     /// Execute a validated [`crate::ProvenContract`] scoped strictly to
     /// [`SqlScope::WorkerBypass`] as a `BEGIN READ WRITE` user-attributed
-    /// worker transaction with optional commit receipt.
+    /// worker transaction with a precommit decoder.
     pub async fn run_worker_proven_contract<T, D>(
         &self,
         user: ActorId,
         operation: OperationId,
-        receipt: Option<ReceiptCommand>,
         proven: crate::ProvenContract,
         decode: D,
     ) -> CommandOutcome<T, StatementFailure>
@@ -4424,7 +4186,6 @@ impl AdminWorkerPool {
         run_pool_user_command_inner(
             &self.pool,
             &self.audit_keys,
-            receipt,
             user,
             operation,
             stmt.sql,
@@ -4925,58 +4686,6 @@ impl WorkerPool {
     where
         D: FnOnce(&[Row]) -> Result<T, StatementFailure>,
     {
-        self.run_user_write_inner(actor, operation, None, deadline, sql, params, decode)
-            .await
-    }
-
-    /// Run a `BEGIN READ WRITE` user-attributed reducer command on `WorkerPool`
-    /// (`DB_WORKER_DSN` / `setjoin_worker`, `BYPASSRLS`) with contract-validated
-    /// authority, advisory operation lock, durable `rust_operation_receipts` row,
-    /// and deployment audit/encryption keys.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn run_receipted_write<C, T, D>(
-        &self,
-        envelope: &CommandEnvelope<C>,
-        authority: AuthorityKey,
-        receipt: ReceiptCommand,
-        actor: ActorId,
-        deadline: Instant,
-        sql: &'static str,
-        params: &[Param<'_>],
-        decode: D,
-    ) -> CommandOutcome<T, StatementFailure>
-    where
-        D: FnOnce(&[Row]) -> Result<T, StatementFailure>,
-    {
-        if let Err(e) = envelope.validate(authority, accepted_contract()) {
-            return CommandOutcome::RolledBack(Rejection::Authority(LifecycleError::Contract(e)));
-        }
-        self.run_user_write_inner(
-            actor,
-            envelope.operation,
-            Some(receipt),
-            deadline,
-            sql,
-            params,
-            decode,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn run_user_write_inner<T, D>(
-        &self,
-        actor: ActorId,
-        operation: OperationId,
-        receipt: Option<ReceiptCommand>,
-        deadline: Instant,
-        sql: &'static str,
-        params: &[Param<'_>],
-        decode: D,
-    ) -> CommandOutcome<T, StatementFailure>
-    where
-        D: FnOnce(&[Row]) -> Result<T, StatementFailure>,
-    {
         if let Err(e) = admit(sql).map_err(StatementFailure::refused) {
             return CommandOutcome::RolledBack(Rejection::Statement(e));
         }
@@ -4986,7 +4695,7 @@ impl WorkerPool {
             mailbox: String::new(),
             actor: actor.decimal(),
             agent_grant_id: String::new(),
-            operation_id: Some(op_hex.clone()),
+            operation_id: Some(op_hex),
             audit_keys: self.audit_keys.clone(),
             lock_key: Some(lock),
         };
@@ -5020,32 +4729,6 @@ impl WorkerPool {
                 return CommandOutcome::RolledBack(Rejection::Body(failure));
             }
         };
-        if let Some(cmd) = receipt {
-            if let Err(err) = run_interactive_statement(
-                &lease,
-                RECEIPT_INSERT_SQL,
-                &[
-                    (&op_hex, Type::TEXT),
-                    (&cmd.family, Type::TEXT),
-                    (&cmd.command, Type::TEXT),
-                ],
-                false,
-            )
-            .await
-            {
-                let transport = err.is_transport_loss() || lease.is_closed();
-                let failure = err.into_failure();
-                if transport {
-                    lease.quarantine();
-                } else {
-                    match lease.client().batch_execute("ROLLBACK").await {
-                        Ok(()) if !lease.is_closed() => lease.keep(),
-                        _ => lease.quarantine(),
-                    }
-                }
-                return CommandOutcome::RolledBack(Rejection::Statement(failure));
-            }
-        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             let _ = lease.client().batch_execute("ROLLBACK").await;
@@ -5078,6 +4761,30 @@ impl WorkerPool {
                 CommandOutcome::Unknown { operation }
             }
         }
+    }
+
+    /// Run a `BEGIN READ WRITE` user-attributed reducer command on `WorkerPool`
+    /// (`DB_WORKER_DSN` / `setjoin_worker`, `BYPASSRLS`) with contract-validated
+    /// authority, advisory operation lock and deployment audit/encryption keys.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_enveloped_write<C, T, D>(
+        &self,
+        envelope: &CommandEnvelope<C>,
+        authority: AuthorityKey,
+        actor: ActorId,
+        deadline: Instant,
+        sql: &'static str,
+        params: &[Param<'_>],
+        decode: D,
+    ) -> CommandOutcome<T, StatementFailure>
+    where
+        D: FnOnce(&[Row]) -> Result<T, StatementFailure>,
+    {
+        if let Err(e) = envelope.validate(authority, accepted_contract()) {
+            return CommandOutcome::RolledBack(Rejection::Authority(LifecycleError::Contract(e)));
+        }
+        self.run_user_write(actor, envelope.operation, deadline, sql, params, decode)
+            .await
     }
 
     /// Fail-closed boot check verifying that this worker pool's PostgreSQL role
@@ -5137,6 +4844,7 @@ impl WorkerPool {
         Ok(WorkerTx {
             lease,
             read_only: false,
+            submission_key: None,
         })
     }
 
@@ -5243,6 +4951,7 @@ impl WorkerPool {
                     return Ok(WorkerTx {
                         lease,
                         read_only: false,
+                        submission_key: None,
                     });
                 }
                 Ok((Err(e), _)) if attempt == 0 && e.as_db_error().is_none() => {
@@ -5322,6 +5031,7 @@ impl WorkerPool {
             return Ok(WorkerTx {
                 lease,
                 read_only: true,
+                submission_key: None,
             });
         }
         Err(StatementFailure::refused("worker pool unavailable"))

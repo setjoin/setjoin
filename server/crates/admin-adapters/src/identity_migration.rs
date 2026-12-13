@@ -464,9 +464,7 @@ pub(crate) async fn handle(
                 *response.status_mut() = hyper::StatusCode::CREATED;
                 response
             }
-            CommandOutcome::Unknown { operation } => {
-                crate::mailboxes::unknown_outcome(operation, c, &id)
-            }
+            CommandOutcome::Unknown { .. } => crate::mailboxes::unknown_outcome(c, &id),
             CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(error))
                 if error.sqlstate.as_deref() == Some("23505")
                     && error.message.contains("migration_one_active_per_user") =>
@@ -490,9 +488,7 @@ pub(crate) async fn handle(
                 c.identity.proto,
                 id,
             ),
-            CommandOutcome::Unknown { operation } => {
-                crate::mailboxes::unknown_outcome(operation, c, &id)
-            }
+            CommandOutcome::Unknown { .. } => crate::mailboxes::unknown_outcome(c, &id),
             _ => c.problem(500, "delete failed", &id),
         };
     }

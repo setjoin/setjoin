@@ -130,10 +130,6 @@ pub async fn bootstrap_mfa_grant(
     token: &str,
     jti: &str,
 ) -> setjoin_pg::CommandOutcome<bool, StatementFailure> {
-    let exec = exec.clone().with_user_receipt(setjoin_pg::ReceiptCommand {
-        family: "F21",
-        command: "mfa-bootstrap-grant",
-    });
     let hash = format!("{:x}", Sha256::digest(token.as_bytes()));
     exec.run_user_command_contract(
         setjoin_contracts::ids::ActorId::new(p.user).expect("password proof"),

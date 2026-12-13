@@ -1,18 +1,11 @@
 //! Admin identity (F01) slice `sod`: just-in-time role activation and the
 //! activation policy.
-use super::{deadline, done, envelope, invalid, s, sql, FAMILY};
+use super::{deadline, done, envelope, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
-use setjoin_pg::{CommandOutcome, ReceiptCommand, StatementFailure};
+use setjoin_pg::{CommandOutcome, StatementFailure};
 
 /// `roles.manage`: the gate of the two policy routes (Go's `requireRolesManage`).
 pub use crate::roles::ROLES_MANAGE;
-
-fn command(name: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: FAMILY,
-        command: name,
-    }
-}
 
 /// `GET /admin/me/roles`: every assignment of the caller, with the resolved policy.
 pub async fn my_roles(
@@ -72,7 +65,6 @@ pub async fn activate(
         operation,
         &format!("{role}:{minutes}:{justification:?}"),
     );
-    let op_id = env.operation;
     let justification_owned = justification.map(str::to_owned);
     factory
         .run_user_write(user, &env, deadline(), async move |tx| {
@@ -89,7 +81,6 @@ pub async fn activate(
                 },
                 _ => return Err(invalid()),
             };
-            tx.record_receipt(op_id, command("jit_activate")).await?;
             Ok(outcome)
         })
         .await
@@ -111,7 +102,6 @@ pub async fn deactivate(
             deadline(),
             &sql::JIT_DEACTIVATE,
             &[&actor, &role],
-            Some(command("jit_deactivate")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -203,11 +193,6 @@ pub async fn put_policy(
                 )
                 .await?;
             if rows.len() == 1 {
-                tx.record_receipt(
-                    setjoin_contracts::ids::OperationId(operation),
-                    command("jit_policy_put"),
-                )
-                .await?;
                 Ok(render_policy(
                     role,
                     i64::from(minutes),

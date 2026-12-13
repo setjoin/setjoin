@@ -17,19 +17,18 @@ URL encoding and parse complete integer ids with range checks. Return
 the shared problem document for failures without exposing database
 errors or private material.
 
-Mutations use actor-bound operation receipts and explicit commit.
-Only a confirmed commit releases a generated value or a successful
-write result. An unknown outcome returns 503 with `X-Operation-ID`.
-Consult the receipt before retrying. These commands add no extra
-business audit, JMAP state bump or notification.
+Mutations use actor-bound transactions with explicit commit. Only a
+confirmed commit releases a generated value or a successful write result.
+An unknown outcome returns 503 without an operation ID. Do not replay
+the write. These commands add no extra business audit, JMAP state bump
+or notification.
 
 ## App passwords and webhooks
 
 List only the user's rows. An app password is a random `mail-ap-` value
 returned once. Store its SHA-256 digest. The limit is ten active entries.
 Revoke by user and id. A missing, foreign or already revoked id returns
-404. Acknowledged zero-row revokes and webhook deletes still commit
-an operation receipt.
+404. Zero-row revokes and webhook deletes write no operation receipt.
 
 Check the webhook count before body decoding. Return 503 when it
 cannot be established and 409 at twenty subscriptions. Require a public
@@ -126,7 +125,7 @@ the later VCF write fails.
 Run `setjoind` integration target `suite_admin` with the
 `identity_self_service::` filter and a disposable database per test.
 Use `REQUIRE_DB=1` with owner, app and worker credentials. Check real
-HTTP responses, both users' state, command receipts and notifications
+HTTP responses, both users' state, absence of operation receipts and notifications
 after each request. The suite also verifies interrupted commits, MIME and
 receipt clocks, sealed test values, signed storage requests, job settlement,
 failed SQL lookups and rollback.

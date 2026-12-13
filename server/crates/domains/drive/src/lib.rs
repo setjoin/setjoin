@@ -14,7 +14,7 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{ActorId, Digest, Generation, OperationId},
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Row, SqlContract, StatementFailure, ToSql};
+use setjoin_pg::{CommandOutcome, Row, SqlContract, StatementFailure, ToSql};
 use sha2::{Digest as _, Sha256};
 use std::time::{Duration, Instant};
 
@@ -84,10 +84,6 @@ pub async fn denied(
             deadline(),
             &sql::SHARING_CONSOLE_DENIED,
             &[&before, &path],
-            Some(ReceiptCommand {
-                family: "F14",
-                command: "console.denied",
-            }),
             |_| Ok(()),
         )
         .await;
@@ -122,10 +118,6 @@ pub async fn missing_reason(
             deadline(),
             &sql::SHARING_REASON_MISSING,
             &[&actor, &ip],
-            Some(ReceiptCommand {
-                family: "F14",
-                command: "sensitive_action.reason_missing",
-            }),
             |_| Ok(()),
         )
         .await;
@@ -209,10 +201,6 @@ pub async fn create_default(
             deadline(),
             &sql::ADMIN_CREATE_DEFAULT,
             &[&owner_scope, &owner_ref, &audience, &audience_ref, &level],
-            Some(ReceiptCommand {
-                family: "F14",
-                command: "sharing_default_set",
-            }),
             |rows, _| {
                 let id = rows
                     .first()
@@ -247,10 +235,6 @@ pub async fn delete_default(
             deadline(),
             &sql::ADMIN_DELETE_DEFAULT,
             &[&id],
-            Some(ReceiptCommand {
-                family: "F14",
-                command: "sharing_default_clear",
-            }),
             |rows, _| {
                 if rows.is_empty() {
                     return Err(StatementFailure {

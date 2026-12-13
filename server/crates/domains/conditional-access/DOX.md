@@ -61,8 +61,7 @@ grant combination, AAL and remediation.
 Location, strength and break-glass operations require organization-wide
 policy grants. The same scope applies to simulation, why-lookup, coverage,
 templates, doctor and principal resolution. Locations, strengths,
-break-glass accounts, revocations, templates and imports use receipted
-reducer commands.
+break-glass accounts, revocations, templates and imports use reducer commands.
 
 - `GET .../named-locations` returns `ip_ranges`, `countries` and `is_trusted`.
   With `include_deleted=1`, active and deleted rows can share names. Sort
@@ -99,7 +98,7 @@ bind the authenticated actor and check `admin_can_reach_perm` in SQL.
 Listing requires `access.policy_read` on each user before sorting and
 limiting. Reset requires `access.policy_write` in the update predicate.
 Return 404 for a missing or unreachable row. A successful reset commits
-the new score, remediation timestamp, `user_risk.reset` audit and receipt
+the new score, remediation timestamp and `user_risk.reset` audit
 together. Select the `user-risk` worker with `RUST_WORKERS_ON=user-risk`.
 It reads `feature.user_risk` from the database each tick.
 

@@ -5,7 +5,7 @@ maps method and path to an action and a permission gate. The gateway
 installs that handler as one `Intercept` and supplies a `TxFactory`,
 a `MailSecurityWorkerPort`, and startup settings. Worker moderation
 takes an `AdminPermissionProof`, a typed action, a target and an operation
-ID. Queue and quarantine commands keep their receipts and reducer scope
+ID. Queue and quarantine commands preserve reducer scope
 checks. Business authority stays in reducers. The actor and mailbox come
 from sealed principals
 (`UserPrincipal`, `MailboxPrincipal` capabilities, `AdminPermissionProof`) minted through
@@ -44,7 +44,7 @@ check mounted routes and their database effects.
 The gateway mounts `GET /link-protect` at the root and all other routes at
 `/api`. `bins/setjoind/tests/mailsec_oracle` seeds isolated accounts and
 checks every response against the route contract, including repeated calls.
-`checks.rs` compares all observed rows, admin audits, operation receipts and
+`checks.rs` compares all observed rows, admin audits, absence of operation receipts and
 notifications. It bounds generated timestamps by the database clock around
 the request. Filter by `mailsec_<slice>::` in that suite. A blocked-read test
 releases the lock after the error and repeats the request through the same pool.
@@ -71,7 +71,7 @@ each write.
   A successful preview includes `fromAddr`, `html`, `quarantinedAt` (UTC seconds)
   and `subject`.
 - `rust_mailsec_quarantine_release` and `rust_mailsec_quarantine_reject`
-  run as receipted transactions with ownership in the UPDATE. User writes
+  run as scoped transactions with ownership in the UPDATE. User writes
   use mailbox scope and admin moderation uses the worker pool.
   Each release calls `release_quarantine_tags` and sends one `tag:{mailbox}`
   notification. User reject requires `rejected_at IS NULL` and soft-deletes.
@@ -92,7 +92,7 @@ each write.
   `limit` accepts 1..200 and defaults to 50. `offset` clamps to 0..1,000,000.
   The result is an array, possibly empty. A NULL last error becomes `""` and
   `mailboxId` is nullable. Summary renders `oldestMinutes` as `"%.0f min"`.
-- `rust_mailsec_queue_retry` and `rust_mailsec_queue_bounce` are receipted
+- `rust_mailsec_queue_retry` and `rust_mailsec_queue_bounce` are
   worker operations. The same statement runs the DSN trigger and immutable
   status guard. Bouncing a delivered item returns 500 (BZ012). A repeated
   bounce returns 204. A missing or non-retriable item returns 404 and a
@@ -114,7 +114,7 @@ each write.
   `sender_control_read` and `sender_control_action`. Preserve the operation
   digest format. Successful responses carry a positive generation and
   its quoted ETag. Reducer errors retain BZ006/300/301/302/303/304 details.
-- `tests/mailsec_oracle/spam.rs` checks both accounts, audit, receipts,
+- `tests/mailsec_oracle/spam.rs` checks both accounts, audit, absence of operation receipts,
   operation digests, sender state, feedback outbox, tags and notifications.
 
 ## Slice `tls`
@@ -148,7 +148,7 @@ each write.
   `outbound_tls_pqc_enabled` and the `config_changed` notification together.
   GET defaults missing or malformed values, including `pqc_enabled` to true.
 - `tests/mailsec_oracle/tls.rs` checks settings, file modes and digests
-  in a per-test directory, plus the audit, receipt and notifications.
+  in a per-test directory, plus audit and notifications.
 
 ## Slice `trace`
 

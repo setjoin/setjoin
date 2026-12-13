@@ -190,16 +190,7 @@ impl<K: KeySource + 'static> Intercept for AdminSodRoute<K> {
                 |body: String| crate::jmap::reply::response(body, c.identity.proto, id.clone());
             let full = |status: u16, detail: &str| problem(status, detail, &go_path, &c, &id);
             let database = || full(500, "database error");
-            let unknown = |operation| {
-                let mut response = c.problem(503, "operation outcome unknown", &id);
-                response.headers_mut().insert(
-                    "x-operation-id",
-                    setjoin_pg::operation_hex(operation)
-                        .parse()
-                        .expect("operation"),
-                );
-                response
-            };
+            let unknown = || c.problem(503, "operation outcome unknown", &id);
             // Go's `httputil.ParseIDPath` on the `{id}` segment.
             let Some(role) = (match what {
                 Action::MyRoles => Some(0),
@@ -269,14 +260,14 @@ impl<K: KeySource + 'static> Intercept for AdminSodRoute<K> {
                                 _ => database(),
                             }
                         }
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::Deactivate => {
                     match db::deactivate(&factory, &user_principal, role, operation).await {
                         CommandOutcome::Committed(()) => reply("{}\n".into()),
                         CommandOutcome::RolledBack(_) => database(),
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::Policy => {
@@ -321,7 +312,7 @@ impl<K: KeySource + 'static> Intercept for AdminSodRoute<K> {
                     {
                         CommandOutcome::Committed(text) => reply(text),
                         CommandOutcome::RolledBack(_) => database(),
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
             }

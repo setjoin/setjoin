@@ -73,46 +73,6 @@ impl Session {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
     }
-    /// Opaque commit metadata only, under a freshly verified refresh credential
-    /// and the same user/operation lock. A revoked/disabled proof is an error,
-    /// never a false claim that an operation was absent.
-    pub async fn lookup_refresh(
-        &self,
-        exec: &AuthDb,
-        operation: setjoin_contracts::ids::OperationId,
-    ) -> Result<bool, setjoin_pg::StatementFailure> {
-        let invalid = || setjoin_pg::StatementFailure {
-            sqlstate: None,
-            hint: None,
-            message: "refresh lookup authority unavailable".into(),
-        };
-        if self.text("typ") != "refresh" {
-            return Err(invalid());
-        }
-        let user = setjoin_contracts::ids::ActorId::new(self.user()).map_err(|_| invalid())?;
-        let op = uuid::Uuid::from_bytes(operation.0).to_string();
-        let result = exec
-            .run_user_command_contract(
-                user,
-                operation,
-                &crate::sql::SESSION_L92,
-                &[
-                    (&self.user(), Type::INT8),
-                    (&self.hash, Type::BYTEA),
-                    (&op, Type::TEXT),
-                ],
-                |r| {
-                    r.first()
-                        .and_then(|r| r.try_get(0).ok())
-                        .ok_or_else(invalid)
-                },
-            )
-            .await;
-        match result {
-            setjoin_pg::CommandOutcome::Committed(v) => Ok(v),
-            _ => Err(invalid()),
-        }
-    }
     /// #454: a feature-flag or risk query error (also with the flag off), an invalid actor
     /// and an unreadable or unparsable stored value fail closed; only a missing row or level
     /// none/empty is "no risk claim". `user_risk.score` is smallint, read as int4.

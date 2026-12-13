@@ -264,7 +264,7 @@ fn outcome(
             )
         }
         CommandOutcome::RolledBack(e) => rejection(&e, op_detail, call.go_path, c, id),
-        CommandOutcome::Unknown { operation } => unknown_outcome(operation, c, id),
+        CommandOutcome::Unknown { .. } => unknown_outcome(c, id),
     }
 }
 
@@ -733,7 +733,7 @@ async fn preview(r: &mut Request<Body>, call: &Call<'_>) -> Response<Body> {
             call.c,
             call.id,
         ),
-        CommandOutcome::Unknown { operation } => unknown_outcome(operation, call.c, call.id),
+        CommandOutcome::Unknown { .. } => unknown_outcome(call.c, call.id),
     }
 }
 

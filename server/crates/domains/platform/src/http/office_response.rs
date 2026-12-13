@@ -1,5 +1,5 @@
 //! Office and curated-app reducer responses. Both callers preserve the original
-//! Office vocabulary, status, raw JSON strings and receipt lookup header.
+//! Office vocabulary, status, raw JSON strings and request correlation.
 use super::Body;
 use hyper::{Response, StatusCode};
 use setjoin_http_wire::{
@@ -71,8 +71,8 @@ fn problem(
     )
 }
 
-/// Only committed values reach the success handler. An uncertain commit carries
-/// its original operation ID so callers can look up the receipt before retrying.
+/// Only committed values reach the success handler. An uncertain commit
+/// returns a synchronous error and preserves the request ID.
 pub fn command_result<T>(
     outcome: CommandOutcome<T, StatementFailure>,
     path: &str,
@@ -96,10 +96,6 @@ pub fn command_result<T>(
                 request_id,
             )))
         }
-        CommandOutcome::Unknown { operation } => Err(Box::new(unknown_commit(
-            &setjoin_pg::operation_hex(operation),
-            scheme,
-            request_id,
-        ))),
+        CommandOutcome::Unknown { .. } => Err(Box::new(unknown_commit(scheme, request_id))),
     }
 }

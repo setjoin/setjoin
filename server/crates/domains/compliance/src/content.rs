@@ -1,5 +1,5 @@
 //! Organization-wide content search and purge via `TxFactory` (`AdminReadTx` / `AdminWriteTx`).
-use super::{command, deadline, envelope, finish, invalid, quote, sql};
+use super::{deadline, envelope, finish, invalid, quote, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -93,7 +93,6 @@ pub async fn purge(
             deadline(),
             &sql::CONTENT_PURGE,
             &[&ids_vec, &email, &reason],
-            Some(command("content.purge")),
             |rows, audited| {
                 if !audited {
                     return Err(invalid());

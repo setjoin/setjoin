@@ -43,12 +43,12 @@
   rotation settings. It runs Safe Browsing when configured, then the
   Spamhaus DBL for the URL host. NXDOMAIN and an empty answer are clean,
   `127.0.1.*` is listed and other failures are scanner errors.
-  `link_protect_check_and_audit` decides and audits in one receipted
+  `link_protect_check_and_audit` decides and audits in one
   transaction scoped to the signed mailbox. Strict mode defaults on.
   A scanner outage leaves the verdict unknown. A failed audit or invalid
   mailbox shows the warning page.
 - `tests/mailsec_oracle/dlp.rs` checks the admin routes and persisted rows.
   `tests/mailsec_linkprotect.rs` runs a per-test DBL responder on an ephemeral
   loopback UDP port. It checks the redirect or interstitial, audit, message
-  resolution and receipt for every click. Safe Browsing mapping uses the
+  resolution and absence of operation receipts for every click. Safe Browsing mapping uses the
   local HTTP peer in the domain tests (#468).

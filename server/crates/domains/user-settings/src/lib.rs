@@ -15,7 +15,7 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{Digest, OperationId},
 };
-use setjoin_pg::{ReceiptCommand, Row, StatementFailure};
+use setjoin_pg::{Row, StatementFailure};
 use sha2::{Digest as _, Sha256};
 
 pub const FAMILY: &str = "F19";
@@ -64,13 +64,6 @@ pub(crate) fn mailbox_envelope(
         command: (),
     }
 }
-pub(crate) fn command(name: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: FAMILY,
-        command: name,
-    }
-}
-
 pub use setjoin_http_wire::json_string as s;
 
 pub fn done(text: String) -> String {

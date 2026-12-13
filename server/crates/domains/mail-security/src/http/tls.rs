@@ -95,8 +95,8 @@ pub async fn handle(
             };
             match db::config_set(factory, admin, user, &ip, &values, codec, operation).await {
                 Ok(()) => no_content(),
-                Err(db::SetError::Outcome(CommandOutcome::Unknown { operation })) => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
+                Err(db::SetError::Outcome(CommandOutcome::Unknown { .. })) => {
+                    unknown_outcome(c.scheme, id)
                 }
                 Err(_) => status_problem(500, "database error", c.scheme, id),
             }
@@ -146,9 +146,7 @@ pub async fn handle(
                 CommandOutcome::RolledBack(_) => {
                     status_problem(500, "database error", c.scheme, id)
                 }
-                CommandOutcome::Unknown { operation } => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-                }
+                CommandOutcome::Unknown { .. } => unknown_outcome(c.scheme, id),
             }
         }
         Action::PolicyGet => match db::policy_get(factory, admin).await {
@@ -181,9 +179,7 @@ pub async fn handle(
                 CommandOutcome::RolledBack(_) => {
                     status_problem(500, "database error", c.scheme, id)
                 }
-                CommandOutcome::Unknown { operation } => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-                }
+                CommandOutcome::Unknown { .. } => unknown_outcome(c.scheme, id),
             }
         }
         _ => unreachable!("only tls actions are dispatched here"),

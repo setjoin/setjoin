@@ -13,7 +13,6 @@ pub mod webhooks;
 use crate::{config, features, health, system as db, welcome};
 use hyper::{Method, Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
-use setjoin_contracts::ids::OperationId;
 use setjoin_http_wire::problem::Problem;
 use setjoin_http_wire::query::query_param;
 use setjoin_http_wire::response::{
@@ -319,12 +318,8 @@ async fn run_import(
         {
             CommandOutcome::Committed(()) => imported += 1,
             CommandOutcome::RolledBack(_) => return refuse(500, "database error"),
-            CommandOutcome::Unknown { operation } => {
-                return Import::Refused(unknown_outcome(
-                    &setjoin_pg::operation_hex(operation),
-                    c.scheme,
-                    id,
-                ))
+            CommandOutcome::Unknown { .. } => {
+                return Import::Refused(unknown_outcome(c.scheme, id))
             }
         }
     }
@@ -401,7 +396,7 @@ impl Call<'_> {
                 }
                 _ => self.internal(),
             },
-            CommandOutcome::Unknown { operation } => self.unknown(operation),
+            CommandOutcome::Unknown { .. } => self.unknown(),
         }
     }
 
@@ -441,12 +436,8 @@ impl Call<'_> {
         let kind = format!("https://setjoin.com/problems/feature-registry/{code}");
         self.problem(Problem::new(status, detail).kind(&kind).code(code))
     }
-    fn unknown(&self, operation: OperationId) -> Response<Body> {
-        unknown_outcome(
-            &setjoin_pg::operation_hex(operation),
-            self.c.scheme,
-            self.id,
-        )
+    fn unknown(&self) -> Response<Body> {
+        unknown_outcome(self.c.scheme, self.id)
     }
 }
 
@@ -641,7 +632,7 @@ async fn serve_b(
                         None => call.internal(),
                     }
                 }
-                CommandOutcome::Unknown { operation } => call.unknown(operation),
+                CommandOutcome::Unknown { .. } => call.unknown(),
             }
         }
         Action::SodGet => match crate::sod::get(factory, admin).await {
@@ -662,7 +653,7 @@ async fn serve_b(
                     call.json(body, 409)
                 }
                 CommandOutcome::RolledBack(_) => call.internal(),
-                CommandOutcome::Unknown { operation } => call.unknown(operation),
+                CommandOutcome::Unknown { .. } => call.unknown(),
             }
         }
         Action::WelcomeGet => match welcome::get(factory, admin).await {
@@ -709,7 +700,7 @@ async fn serve_b(
                     setjoin_http_wire::response::no_content(call.c.scheme, call.id)
                 }
                 CommandOutcome::RolledBack(_) => call.error(500, "database error"),
-                CommandOutcome::Unknown { operation } => call.unknown(operation),
+                CommandOutcome::Unknown { .. } => call.unknown(),
             }
         }
         Action::WelcomeTest => {
@@ -740,7 +731,7 @@ async fn serve_b(
                 Ok(CommandOutcome::RolledBack(_)) | Err(()) => {
                     call.error(500, "failed to send test email")
                 }
-                Ok(CommandOutcome::Unknown { operation }) => call.unknown(operation),
+                Ok(CommandOutcome::Unknown { .. }) => call.unknown(),
             }
         }
         Action::JitGet => match crate::jit::get(factory, admin).await {
@@ -766,7 +757,7 @@ async fn serve_b(
             {
                 CommandOutcome::Committed(text) => call.json(text, 200),
                 CommandOutcome::RolledBack(_) => call.database(),
-                CommandOutcome::Unknown { operation } => call.unknown(operation),
+                CommandOutcome::Unknown { .. } => call.unknown(),
             }
         }
         Action::AuthList => match crate::auth_methods::list(factory, admin).await {
@@ -799,7 +790,7 @@ async fn serve_b(
                     call.error(400, "invalid JSON in config")
                 }
                 CommandOutcome::RolledBack(_) => call.error(500, "database error"),
-                CommandOutcome::Unknown { operation } => call.unknown(operation),
+                CommandOutcome::Unknown { .. } => call.unknown(),
             }
         }
         _ => call.error(500, "database error"),
@@ -909,9 +900,7 @@ pub async fn handle_authorized(
                 CommandOutcome::RolledBack(_) => {
                     status_problem(500, "failed to enqueue backup", c.scheme, id)
                 }
-                CommandOutcome::Unknown { operation } => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-                }
+                CommandOutcome::Unknown { .. } => unknown_outcome(c.scheme, id),
             }
         }
         Action::ConfigList => {
@@ -980,9 +969,7 @@ pub async fn handle_authorized(
                 CommandOutcome::RolledBack(_) => {
                     status_problem(500, "database error", c.scheme, id)
                 }
-                CommandOutcome::Unknown { operation } => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-                }
+                CommandOutcome::Unknown { .. } => unknown_outcome(c.scheme, id),
             }
         }
         Action::ConfigImport => {

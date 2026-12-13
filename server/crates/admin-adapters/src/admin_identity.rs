@@ -299,16 +299,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
             let full = |status: u16, detail: &str| problem(status, detail, &go_path, &c, &id);
             let db = || full(500, "database error");
             let internal = || internal_problem(&go_path, &c, &id);
-            let unknown = |operation| {
-                let mut response = c.problem(503, "operation outcome unknown", &id);
-                response.headers_mut().insert(
-                    "x-operation-id",
-                    setjoin_pg::operation_hex(operation)
-                        .parse()
-                        .expect("operation"),
-                );
-                response
-            };
+            let unknown = || c.problem(503, "operation outcome unknown", &id);
             let target = |index: usize| segment(&path, index).parse::<i64>().ok();
             match what {
                 Action::List => {
@@ -441,7 +432,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                                         db()
                                     }
                                 }
-                                CommandOutcome::Unknown { operation } => unknown(operation),
+                                CommandOutcome::Unknown { .. } => unknown(),
                             }
                         }
                         _ => {
@@ -479,7 +470,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                                 CommandOutcome::Committed(0) => full(404, "mailbox not found"),
                                 CommandOutcome::Committed(_) => no_content(&c, &id),
                                 CommandOutcome::RolledBack(_) => db(),
-                                CommandOutcome::Unknown { operation } => unknown(operation),
+                                CommandOutcome::Unknown { .. } => unknown(),
                             }
                         }
                     }
@@ -507,7 +498,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                     {
                         CommandOutcome::Committed(_) => no_content(&c, &id),
                         CommandOutcome::RolledBack(_) => db(),
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::AppPasswords => {
@@ -627,7 +618,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                             ),
                             _ => internal(),
                         },
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::Sessions => {
@@ -704,6 +695,6 @@ pub(crate) fn reason_problem(
         ReasonFailure::Required => c.problem(400, "reason_required", id),
         ReasonFailure::Read => c.problem(500, "reason policy read failed", id),
         ReasonFailure::Audit => c.problem(500, "reason audit failed", id),
-        ReasonFailure::Unknown(op) => crate::admin_identity_v2::unknown_outcome(op, c, id),
+        ReasonFailure::Unknown(_) => crate::admin_identity_v2::unknown_outcome(c, id),
     }
 }

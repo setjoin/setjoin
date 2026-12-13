@@ -28,7 +28,7 @@ gateway target for both scheduled refresh and immediate refresh.
   Ownership sits in the same statement as every write (R3).
 - A booking page field rejected by a database CHECK constraint returns HTTP 400 through the owner write route.
 - Owner page writes call `booking_page_upsert` or `booking_page_delete` in
-  a receipted statement. Public booking reducers self-scope by slug or token
+  one statement. Public booking reducers self-scope by slug or token
   hash on the worker credential. Disabled, unknown and unavailable pages
   return the same 404 Problem.
 - Subscribe and unsubscribe use canonical calendar reducers
@@ -153,7 +153,7 @@ parameter. A date-only VTODO uses the all-day projection.
 
 PUT and DELETE use the canonical `jmap_calendar_event_set_*` reducers.
 The publication statement checks collection ownership. The transaction uses
-user scope and an F17 receipt. With no mailbox GUC, `journal_op` skips the
+user scope. With no mailbox GUC, `journal_op` skips the
 mailbox journal. Calendar state and notifications still advance. A committed
 command must explicitly acknowledge the requested master ID or creation key,
 with no per-item failure. Rejection or missing accounting returns a 500
@@ -161,11 +161,12 @@ Problem. No failed master request reconciles detached occurrences. Occurrence
 patches remain independent best-effort writes. PUT loads existing detached
 occurrences and validates each recurrence ID before changing a series.
 Each master or occurrence transaction reads the owned master ETag before
-COMMIT. A failed version read rolls back that transaction. Uncertain COMMIT returns 503 and `X-Operation-ID`.
+COMMIT. A failed version read rolls back that transaction.
+An uncertain COMMIT returns 503 without an operation ID.
 
 `MKCALENDAR` creates one collection directly under the calendar home. It
-requires mailbox mutation authority and records the `caldav-mkcalendar`
-receipt with `caldav_create_calendar`. Success returns 201 and `Location`.
+requires mailbox mutation authority and calls `caldav_create_calendar`.
+Success returns 201 and `Location`.
 Nested paths return 403. Scheduling POST and HEAD return 405. CalDAV writes
 leave the outbound mail queue unchanged.
 
@@ -178,16 +179,14 @@ invalidates cached entries so requests use the verified owner's database view.
 Tests cover stale reads before notification, normal and incomplete refreshes
 and isolation of a matching TZID in another calendar.
 
-`dav::lookup_operation` takes the actor/operation lock and checks the
-actor-hashed F17 receipt with fresh enabled-user authority and the expected
-Create, Update, Occurrence or Delete category. Real transport cuts before and
-after COMMIT require a 503 with operation ID, check both users and verify the
-exact durable result without replaying the write.
+Cut the transport on both sides of COMMIT. Require a 503 with the request
+ID, verify both users' state and check the exact durable effect without
+replaying the write.
 
 The [live CalDAV tests](../../../tests/conformance/caldav/README.md) include
 python-caldav through both the gateway and production executable. They check
 the complete XML response, iCalendar bytes, generated DTSTAMP within the
-request interval, actual framing, receipts, effects and audit. The executable
+request interval, actual framing, effects and audit. The executable
 installs the route from `feature.caldav`, warms the cache and subscribes to
 timezone changes. Database fault controls exercise per-item rejections,
 missing audit or notifications, and duplicate state increments.

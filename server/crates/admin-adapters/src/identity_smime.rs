@@ -107,7 +107,7 @@ pub(crate) async fn handle(
                     c.identity.proto,
                     id,
                 ),
-                CommandOutcome::Unknown { operation } => unknown_outcome(operation, c, &id),
+                CommandOutcome::Unknown { .. } => unknown_outcome(c, &id),
                 CommandOutcome::RolledBack(Rejection::Unavailable) => {
                     c.problem(500, "tx failed", &id)
                 }
@@ -188,7 +188,7 @@ pub(crate) async fn handle(
                     c.identity.proto,
                     id,
                 ),
-                CommandOutcome::Unknown { operation } => unknown_outcome(operation, c, &id),
+                CommandOutcome::Unknown { .. } => unknown_outcome(c, &id),
                 _ => c.problem(500, "failed to store certificate", &id),
             };
         }
@@ -238,7 +238,7 @@ pub(crate) async fn handle(
             CommandOutcome::Committed(()) => {
                 crate::jmap::reply::response("{\"ok\":true}\n".into(), c.identity.proto, id)
             }
-            CommandOutcome::Unknown { operation } => unknown_outcome(operation, c, &id),
+            CommandOutcome::Unknown { .. } => unknown_outcome(c, &id),
             CommandOutcome::RolledBack(Rejection::Unavailable) => c.problem(500, "tx failed", &id),
             CommandOutcome::RolledBack(Rejection::CommitRefused(_)) => {
                 c.problem(500, "commit failed", &id)
@@ -263,7 +263,7 @@ pub(crate) async fn handle(
                 c.identity.proto,
                 id,
             ),
-            CommandOutcome::Unknown { operation } => unknown_outcome(operation, c, &id),
+            CommandOutcome::Unknown { .. } => unknown_outcome(c, &id),
             CommandOutcome::RolledBack(Rejection::Unavailable) => c.problem(500, "tx failed", &id),
             CommandOutcome::RolledBack(Rejection::CommitRefused(_)) => {
                 c.problem(500, "commit failed", &id)
@@ -342,7 +342,7 @@ pub(crate) async fn handle(
                 c.identity.proto,
                 id,
             ),
-            CommandOutcome::Unknown { operation } => unknown_outcome(operation, c, &id),
+            CommandOutcome::Unknown { .. } => unknown_outcome(c, &id),
             _ => c.problem(500, "failed to store certificate", &id),
         };
     }

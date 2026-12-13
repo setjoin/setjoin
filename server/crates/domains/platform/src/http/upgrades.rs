@@ -375,9 +375,7 @@ pub async fn serve(
                     | setjoin_pg::Rejection::Body(failure) => refused(&failure, path, &r, c, id),
                     _ => status_problem(500, FAILED, c.scheme, id),
                 },
-                CommandOutcome::Unknown { operation } => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-                }
+                CommandOutcome::Unknown { .. } => unknown_outcome(c.scheme, id),
             }
         };
     }

@@ -18,8 +18,8 @@ When the audit reason header is absent or empty, the role, scope set,
 identity and upgrade handlers check the applicable area in
 `audit_policy.reason_required_areas`. A required reason produces 400 only
 after the `sensitive_action.reason_missing` audit commits. An unreadable
-policy or failed audit produces 500. An unknown commit produces 503 and
-`X-Operation-ID`. These paths must leave the requested operation unapplied.
+policy or failed audit produces 500. An unknown commit produces 503 without
+an operation ID. These paths must leave the requested operation unapplied.
 
 ## Inputs and outcomes
 
@@ -30,8 +30,8 @@ refusals. Project a full database result before writing any response.
 Keep successful writes distinct from conditional GET or HEAD responses.
 An `If-None-Match` match on a write cannot produce 304.
 
-Use the verified actor in commands and include any required F01 receipt
-in the same transaction. Do not retry an uncertain commit as a new write.
+Use the verified actor in commands. Ordinary F01 writes create no operation
+receipt. Do not retry an uncertain commit as a new write.
 Organization-wide actions require explicit global authority. Application
 sessions cannot borrow the worker or owner credential.
 
@@ -195,7 +195,7 @@ Run the `setjoind` targets `suite_admin` and `admin_identity_v2` through
 the isolated database lane, plus the `setjoin-admin-identity` and
 `setjoin-admin-adapters` library tests. Use [live identity cases](../../../bins/setjoind/tests/admin_identity_v2.rs)
 for request bodies, HTTP status, complete headers and JSON, exact row
-changes, receipts, audit and notifications. Observe every repeat separately.
+changes, absence of operation receipts, audit and notifications. Observe every repeat separately.
 For transitions verify step-up digests, approvals, session revocation,
 execution and rollback against the live fixture. The policy failure cases
 change only a disposable database and restore its schema before returning.

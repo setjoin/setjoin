@@ -232,7 +232,6 @@ pub async fn record_agent_audit(
                 &meta_json,
                 &client_ip,
             ],
-            None,
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, i64>(0).ok())

@@ -8,7 +8,7 @@ The gateway and curated apps use the same
 [Office response projection](../platform/DOX.md) in
 `setjoin_platform::http::office_response`. It preserves Office SQLSTATE
 slugs and plain JSON escaping. Unconfirmed commits return a 503 Problem
-with `commit outcome unknown` and the original `x-operation-id`.
+with `commit outcome unknown` and no operation ID.
 
 Run `cargo test -p setjoind --test suite_drive -- office_` against a
 disposable database. [office_admin](../../../bins/setjoind/tests/office_admin.rs)
@@ -20,17 +20,17 @@ live WOPI sessions with HTTPS discovery, storage and Drive revisions.
 
 `OfficeRoute` covers CheckFileInfo, chunk-stream GetFile, WOPI locks and PutFile.
 The immutable `Launch` is minted only by `office_wopi_file_query`; a primary
-mailbox lookup for its reducer-derived actor supplies receipt scope. WOPI tokens
+mailbox lookup for its reducer-derived actor supplies transaction scope. WOPI tokens
 are launch credentials; browser JWT identity is never substituted for them.
 `OfficeAdminRoute` uses shared ES256/CSRF/session admission and live Office
 permissions. Denials write a separate best-effort `console.denied` audit.
 Office provider configuration is organization-wide.
 
-All durable mutations call the existing Office/Drive reducers through receipted
+All durable mutations call the existing Office/Drive reducers through scoped
 transactions. A chunk's transaction authorizes and takes the advisory lock,
 promotes its verified temporary object, calls the existing registration reducer,
 and commits. Final save is a separate `office_save_accept` transaction.
-A lost commit returns 503 plus its operation ID; canonical bytes remain for
+A lost commit returns 503 without an operation ID. Canonical bytes remain for
 recovery. Only temporary upload objects are removed. Saves use 4 MiB
 chunks, 200 MiB bound, lock hash and operation-key derivation.
 
@@ -55,8 +55,8 @@ uppercase proof payload. Qualification retains the separate explicit paired
 hostname/private-CIDR exception; runtime proof discovery has no such exception.
 
 For mutations, check complete business rows, audit chains, notifications,
-S3 and provider effects after each call. Verify the operation ID on an
-uncertain commit.
+S3 and provider effects after each call. On uncertain commit, verify
+that the response preserves the request ID and omits the operation ID.
 
 Opaque WOPI lock values and audit reasons preserve valid UTF-8 header bytes,
 including current-lock conflict replies. Session tests cover lock,

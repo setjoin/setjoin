@@ -1,5 +1,5 @@
 //! Administrative federation peers and change notifications.
-use super::{command, deadline, done, envelope, invalid, s, sql};
+use super::{deadline, done, envelope, invalid, s, sql};
 use serde_json::Value;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
@@ -79,7 +79,6 @@ pub async fn audit_list(
             deadline(),
             &sql::FEDERATION_AUDIT_LIST,
             &[&actor_id, &ip],
-            Some(command("federation_peers_list")),
             |_| Ok(()),
         )
         .await
@@ -123,7 +122,6 @@ pub async fn set(
             deadline(),
             &sql::FEDERATION_PEER_SET,
             &[&domain, &anchor, &scope_name, &enabled],
-            Some(command("federation_peer_set")),
             |rows, _audited| {
                 if rows.len() == 1 {
                     Ok(())
@@ -155,7 +153,6 @@ pub async fn delete(
             deadline(),
             &sql::FEDERATION_PEER_DELETE,
             &[&domain],
-            Some(command("federation_peer_delete")),
             |rows, _audited| {
                 rows.first()
                     .filter(|_| rows.len() == 1)

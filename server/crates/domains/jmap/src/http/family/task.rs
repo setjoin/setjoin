@@ -172,7 +172,6 @@ fn task_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             cx,
             &scope,
             set_sql!("jmap_task"),
-            "task.set",
             args.raw("create"),
             args.raw("update"),
             args.strings("destroy"),
@@ -221,7 +220,6 @@ fn task_comment_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let raw = write(
             cx,
             &scope,
-            "task.comment.set",
             COMMENT_SET_SQL,
             &[
                 (&task_id, Type::INT8),

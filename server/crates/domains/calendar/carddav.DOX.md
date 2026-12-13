@@ -19,8 +19,8 @@ returns an empty 500 response with the request ID. A missing or foreign
 contact still returns 404 on GET and is absent from multiget. PROPFIND
 and REPORT never return partial resources or tokens on read failure.
 
-PUT and DELETE use one canonical `jmap_contact_set_*` call with an F17
-receipt. The publication statement resolves the current owned book and
+PUT and DELETE use one canonical `jmap_contact_set_*` call.
+The publication statement resolves the current owned book and
 mailbox. The reducer scopes the contact inside the write. A disappearing
 contact yields per-item `notFound`. The user transaction has no mailbox GUC,
 so `journal_op` skips mailbox journal rows. Book state advances and contact
@@ -31,7 +31,7 @@ and reducer exceptions return 500. A contact with unreadable stored JSON
 cannot be used for PUT or DELETE. A failed pre-read returns 500 before
 a reducer runs. Conditional writes check the current ETag. PUT reads
 the saved contact version before COMMIT. An unavailable version rolls
-back the mutation and its receipt. The parser
+back the mutation. The parser
 supports ROLE, PHOTO and CATEGORIES independently of CSV/vCard imports.
 
 ## Global Address List
@@ -48,18 +48,16 @@ GET, member PROPFIND, query and multiget record disclosed members through
 `gal_visibility_record` on a best-effort basis after all worker reads
 finish successfully. A failed query or missing member revision returns 500
 before recording any disclosure. GAL sync uses `gal_changes`
-in a receipted transaction and returns an opaque micros/count token.
-An incomplete delta rolls back both the visibility journal and receipt.
+in one transaction and returns an opaque micros/count token.
+An incomplete delta rolls back the visibility journal.
 Tombstones apply to previously visible members. A mismatched count or future
 token requires resync. CardDAV has no background worker.
 
 ## Recovery and verification
 
-Uncertain COMMIT returns 503 with `X-Operation-ID`. `OutcomeKind` admits
-create, update, delete and GAL sync. Recovery takes the publisher's
-actor/operation lock and checks the actor-hashed F17 receipt against a fresh
-verified enabled user and the expected command. The receipt proves transaction
-commitment. Each per-item result still needs its own acknowledgment.
+An uncertain COMMIT returns 503 with the request ID and no operation ID.
+Check the contact, owned book or GAL journal directly in commit-cut tests.
+Each per-item result still needs its own acknowledgment.
 
 The [live CardDAV tests](../../../tests/conformance/carddav/README.md)
 exercise actual HTTP, both accounts, database fault controls, transport cuts,

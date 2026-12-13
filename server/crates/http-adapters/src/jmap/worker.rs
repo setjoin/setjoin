@@ -84,12 +84,18 @@ impl SubmissionTransaction for Submission {
         let (contract, values) = query.into_parts();
         Box::pin(self.0.execute_contract(contract, values))
     }
-    fn record_receipt(
+    fn lock_submission(
         &mut self,
+        submit: &setjoin_authz::principals::SubmitCapability,
         operation: OperationId,
-        command: setjoin_pg::ReceiptCommand,
     ) -> BoxFuture<'_, Result<(), StatementFailure>> {
-        Box::pin(self.0.record_receipt(operation, command))
+        Box::pin(
+            self.0
+                .lock_submission(submit.mailbox(), submit.actor(), operation),
+        )
+    }
+    fn record_submission(&mut self) -> BoxFuture<'_, Result<(), StatementFailure>> {
+        Box::pin(self.0.record_submission())
     }
     fn commit(self: Box<Self>) -> BoxFuture<'static, Result<(), StatementFailure>> {
         Box::pin(self.0.commit())

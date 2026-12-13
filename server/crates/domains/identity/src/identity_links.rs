@@ -37,31 +37,26 @@ pub async fn unlink(
         }
     };
     let operation = setjoin_contracts::ids::OperationId(*uuid::Uuid::new_v4().as_bytes());
-    exec.clone()
-        .with_user_receipt(setjoin_pg::ReceiptCommand {
-            family: "F21",
-            command: "identity-unlink",
-        })
-        .run_user_command_contract(
-            actor,
-            operation,
-            &crate::sql::IDENTITY_LINKS_L48,
-            &[
-                (&session.user(), Type::INT8),
-                (&link, Type::INT8),
-                (&reason, Type::TEXT),
-            ],
-            |rows| {
-                rows.first()
-                    .and_then(|r| r.try_get(0).ok())
-                    .ok_or_else(|| StatementFailure {
-                        sqlstate: None,
-                        hint: None,
-                        message: "invalid identity unlink result".into(),
-                    })
-            },
-        )
-        .await
+    exec.run_user_command_contract(
+        actor,
+        operation,
+        &crate::sql::IDENTITY_LINKS_L48,
+        &[
+            (&session.user(), Type::INT8),
+            (&link, Type::INT8),
+            (&reason, Type::TEXT),
+        ],
+        |rows| {
+            rows.first()
+                .and_then(|r| r.try_get(0).ok())
+                .ok_or_else(|| StatementFailure {
+                    sqlstate: None,
+                    hint: None,
+                    message: "invalid identity unlink result".into(),
+                })
+        },
+    )
+    .await
 }
 
 pub async fn list(exec: &AuthDb, session: &Session) -> Result<Value, StatementFailure> {

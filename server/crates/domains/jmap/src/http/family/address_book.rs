@@ -109,7 +109,6 @@ fn address_book_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             cx,
             &scope,
             set_sql!("jmap_addressbook"),
-            "addressbook.set",
             args.raw("create"),
             args.raw("update"),
             args.strings("destroy"),
@@ -237,7 +236,6 @@ fn contact_group_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             cx,
             &scope,
             set_sql!("jmap_contact_group"),
-            "contact_group.set",
             args.raw("create"),
             args.raw("update"),
             args.strings("destroy"),
@@ -249,7 +247,6 @@ fn contact_group_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
                 let members_result = write(
                     cx,
                     &scope,
-                    "contact_group.members",
                     write_sql!(FAMILY_CONTACT_GROUP_MEMBERS_SET),
                     &[
                         (&group_id, Type::INT8),

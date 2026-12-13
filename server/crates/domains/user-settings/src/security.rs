@@ -1,5 +1,5 @@
 //! Slice `settings-c` (#308): self-service session and account-security routes.
-use super::{command, deadline, done, invalid, s, user_envelope};
+use super::{deadline, done, invalid, s, user_envelope};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, Row, SqlContract, StatementFailure};
 
@@ -213,7 +213,6 @@ pub async fn session_revoke(
             deadline(),
             &crate::sql::SESSION_REVOKE_ONE,
             &[&uid, &id],
-            Some(command("session.revoke")),
             |rows| match rows
                 .first()
                 .and_then(|r| r.try_get::<_, String>(0).ok())
@@ -241,7 +240,6 @@ pub async fn sessions_revoke_all(
             deadline(),
             &crate::sql::SESSIONS_REVOKE_ALL,
             &[&uid],
-            Some(command("sessions.revoke_all")),
             |rows| rows.first().map(|_| ()).ok_or_else(invalid),
         )
         .await
@@ -262,7 +260,6 @@ pub async fn secure_account(
             deadline(),
             &crate::sql::SECURE_ACCOUNT_SELF,
             &[&uid, &ip],
-            Some(command("account.secure")),
             |rows| rows.first().map(|_| ()).ok_or_else(invalid),
         )
         .await

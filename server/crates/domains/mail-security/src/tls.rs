@@ -2,9 +2,9 @@
 //!
 //! Settings are global. The gateway checks mail read or security write permission.
 //! Admin reads propagate query and decoding errors. User transactions run the
-//! receipted policy, configuration and import audit reducers.
+//! policy, configuration and import audit reducers.
 
-use super::{command, deadline, done, envelope, invalid, s, sql};
+use super::{deadline, done, envelope, invalid, s, sql};
 use serde_json::{Map, Value};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
@@ -227,7 +227,6 @@ pub async fn policy_put(
             deadline(),
             &sql::TLS_POLICY_SET,
             &[&enforce_json, &skip_json, &mode_json, &pqc_json],
-            Some(command("tls.policy.put")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -356,7 +355,6 @@ pub async fn config_set(
             deadline(),
             &sql::TLS_CONFIG_SET,
             &[&keys, &texts, &flags, &actor_id, &ip, &after, &notes],
-            Some(command("tls.config.put")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -400,7 +398,6 @@ pub async fn import_audit(
             deadline(),
             &sql::TLS_IMPORT_AUDIT,
             &[&actor_id, &after, &ip],
-            Some(command("tls.cert.import")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())

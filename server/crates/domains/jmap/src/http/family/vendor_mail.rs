@@ -95,7 +95,6 @@ fn saved_search_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let created = write(
             cx,
             &scope,
-            "saved_search.set",
             write_sql!(FAMILY_SAVED_SEARCH_SET),
             &[(&name, Type::TEXT), (&query, Type::TEXT)],
         )
@@ -112,7 +111,6 @@ fn saved_search_delete<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let result = write(
             cx,
             &scope,
-            "saved_search.delete",
             write_sql!(FAMILY_SAVED_SEARCH_DELETE),
             &[(&id, Type::INT8)],
         )
@@ -153,7 +151,6 @@ fn quick_step_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             let _ = write(
                 cx,
                 &scope,
-                "quick_step.delete",
                 write_sql!(FAMILY_QUICK_STEP_DELETE),
                 &[(&id, Type::INT8)],
             )
@@ -176,7 +173,6 @@ fn quick_step_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let new_id = write(
             cx,
             &scope,
-            "quick_step.set",
             write_sql!(FAMILY_QUICK_STEP_SET),
             &[
                 (&id, Type::INT8),
@@ -250,7 +246,6 @@ fn email_template_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let created = write(
             cx,
             &scope,
-            "email_template.set",
             write_sql!(FAMILY_EMAIL_TEMPLATE_SET),
             &[
                 (&name, Type::TEXT),
@@ -274,7 +269,6 @@ fn email_template_delete<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let result = write(
             cx,
             &scope,
-            "email_template.delete",
             write_sql!(FAMILY_EMAIL_TEMPLATE_DELETE),
             &[(&id, Type::INT8)],
         )

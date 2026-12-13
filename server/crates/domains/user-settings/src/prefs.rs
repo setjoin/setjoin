@@ -1,6 +1,6 @@
 //! Slice `settings-b` (#307): `/user/notification-preferences`, `/user/vip-senders`,
 //! `/user/automatic-replies` and `/user/approval-delegation` (GET and PUT each).
-use super::{command, deadline, done, invalid, mailbox_envelope, s, user_envelope};
+use super::{deadline, done, invalid, mailbox_envelope, s, user_envelope};
 use setjoin_authz::principals::{MutateCapability, ReadCapability, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 
@@ -101,7 +101,6 @@ pub async fn notification_put(
                 &b.read_receipt_policy,
                 &b.chat_notifications,
             ],
-            Some(command("notification.put")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -154,7 +153,6 @@ pub async fn vip_put(
             deadline(),
             &crate::sql::VIP_PUT,
             &[&uid, &email, &vip],
-            Some(command("vip.put")),
             |rows| rows.first().map(|_| ()).ok_or_else(invalid),
         )
         .await
@@ -262,7 +260,6 @@ pub async fn vacation_put(
                 &b.end_date,
                 &b.external_audience,
             ],
-            Some(command("vacation.put")),
             |rows| rows.first().map(|_| ()).ok_or_else(invalid),
         )
         .await
@@ -312,7 +309,6 @@ pub async fn delegation_put(
             deadline(),
             &crate::sql::DELEGATION_PUT,
             &[&uid, &delegate, starts, ends],
-            Some(command("delegation.put")),
             |rows| rows.first().map(|_| ()).ok_or_else(invalid),
         )
         .await

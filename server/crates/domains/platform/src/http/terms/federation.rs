@@ -82,7 +82,7 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
                 {
                     CommandOutcome::Committed(()) => e.reply(body, 200),
                     CommandOutcome::RolledBack(_) => e.database(),
-                    CommandOutcome::Unknown { operation } => e.unknown(operation),
+                    CommandOutcome::Unknown { .. } => e.unknown(),
                 }
             }
             Err(_) => e.database(),
@@ -128,7 +128,7 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
                     classified(&f, e)
                 }
                 CommandOutcome::RolledBack(_) => e.database(),
-                CommandOutcome::Unknown { operation } => e.unknown(operation),
+                CommandOutcome::Unknown { .. } => e.unknown(),
             }
         }
         _ => {
@@ -144,7 +144,7 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
                     classified(&f, e)
                 }
                 CommandOutcome::RolledBack(_) => e.database(),
-                CommandOutcome::Unknown { operation } => e.unknown(operation),
+                CommandOutcome::Unknown { .. } => e.unknown(),
             }
         }
     }

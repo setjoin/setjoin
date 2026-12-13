@@ -142,7 +142,7 @@ pub async fn handle(
             id,
         )
     };
-    let unknown = |op| unknown_outcome(&setjoin_pg::operation_hex(op), c.scheme, id);
+    let unknown = || unknown_outcome(c.scheme, id);
     match what {
         A::SpamDashboard => {
             let Some(admin) = admin else {
@@ -186,7 +186,7 @@ pub async fn handle(
                     problem(403, "target user not within your administrative scope")
                 }
                 CommandOutcome::RolledBack(_) => problem(500, "database error"),
-                CommandOutcome::Unknown { operation } => unknown(operation),
+                CommandOutcome::Unknown { .. } => unknown(),
             }
         }
         A::SendersGet => match db::sender_list_read(factory, user).await {
@@ -257,7 +257,7 @@ pub async fn handle(
                     &lang,
                     &out,
                 ),
-                CommandOutcome::Unknown { operation } => unknown(operation),
+                CommandOutcome::Unknown { .. } => unknown(),
             }
         }
         A::SendersNeverBlock => status_problem(
@@ -377,7 +377,7 @@ pub async fn handle(
                     &lang,
                     &out,
                 ),
-                CommandOutcome::Unknown { operation } => unknown(operation),
+                CommandOutcome::Unknown { .. } => unknown(),
             }
         }
         A::TrustedList => match db::trusted_list(factory, user).await {
@@ -407,7 +407,7 @@ pub async fn handle(
                 CommandOutcome::RolledBack(_) => {
                     status_problem(500, "database error", out.c.scheme, out.id)
                 }
-                CommandOutcome::Unknown { operation } => unknown(operation),
+                CommandOutcome::Unknown { .. } => unknown(),
             }
         }
         A::ExternalGet => match db::external_get(factory, user).await {
@@ -426,7 +426,7 @@ pub async fn handle(
                 CommandOutcome::RolledBack(_) => {
                     status_problem(500, "database error", out.c.scheme, out.id)
                 }
-                CommandOutcome::Unknown { operation } => unknown(operation),
+                CommandOutcome::Unknown { .. } => unknown(),
             }
         }
         A::Report => status_problem(

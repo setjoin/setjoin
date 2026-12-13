@@ -4,11 +4,11 @@
 //!
 //! The table is global admin configuration (no RLS): the gateway adapter checks the console
 //! gate (`requireMailPerm` for the list, `requireMailSecurity` for writes) and passes the
-//! verified principal/proof. Writes are receipted reducers (`rust_mailsec_smime_anchor_import|delete`)
+//! verified principal/proof. Writes use reducers (`rust_mailsec_smime_anchor_import|delete`)
 //! that store the rows and send the `smime_trust_changed` notification in one transaction.
 //! Certificate parsing uses `x509-parser` and a port of Go's `pem.Decode`; nothing here touches
 //! cryptographic keys.
-use super::{command, deadline, done, envelope, invalid, s, sql};
+use super::{deadline, done, envelope, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -97,7 +97,6 @@ pub async fn import(
             deadline(),
             &sql::SMIME_IMPORT,
             &[&label, &document, &domain_scope, &actor_id],
-            Some(command("smime.anchor.import")),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, i32>(0).ok())
@@ -128,7 +127,6 @@ pub async fn delete(
             deadline(),
             &sql::SMIME_DELETE,
             &[&id, &domain_scope],
-            Some(command("smime.anchor.delete")),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, bool>(0).ok())

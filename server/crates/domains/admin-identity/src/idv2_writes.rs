@@ -1,11 +1,11 @@
 //! Admin identity (F01) slice `idv2-sources`, write half: strict request bodies and the
-//! receipted reducer calls behind the source lifecycle, job cancel and conflict
+//! reducer calls behind the source lifecycle, job cancel and conflict
 //! decision routes. Every statement takes the actor from the verified context (`$2`),
 //! never from the request, and runs on the worker credential as Go's `workerPool` does.
-use super::{deadline, envelope, invalid, sql, FAMILY};
+use super::{deadline, envelope, invalid, sql};
 use serde_json::value::RawValue;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
-use setjoin_pg::{CommandOutcome, ReceiptCommand, StatementFailure};
+use setjoin_pg::{CommandOutcome, StatementFailure};
 use std::collections::BTreeMap;
 
 /// Go's `identityBodyMaxBytes`.
@@ -84,13 +84,6 @@ pub fn valid_reason(reason: &str) -> bool {
         && reason.chars().all(|c| c >= '\u{20}' && c != '\u{7f}')
 }
 
-pub(crate) fn command(name: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: FAMILY,
-        command: name,
-    }
-}
-
 /// The reducer's jsonb text of a committed call (`None` is SQL NULL).
 fn body_of(rows: &[setjoin_pg::Row], index: usize) -> Result<Option<String>, StatementFailure> {
     let row = rows.first().ok_or_else(invalid)?;
@@ -125,7 +118,6 @@ pub async fn lifecycle(
             deadline(),
             &sql::IDV2_SOURCE_LIFECYCLE,
             &[&actor, &key, &action, &expected, &idempotency, &reason],
-            Some(command("identity_source_lifecycle")),
             |rows| body_of(&rows, 0),
         )
         .await
@@ -166,7 +158,6 @@ pub async fn job_cancel(
             deadline(),
             &sql::IDV2_JOB_CANCEL,
             &[&actor, &job, &held_vec],
-            Some(command("identity_job_cancel")),
             |rows| parse_verdict(&rows),
         )
         .await

@@ -30,8 +30,8 @@ queries derive identity from verified context. Database rules R1–R4 apply.
 The host passes a verified user, an operation ID and a typed
 `ACCOUNT_UPLOAD` contract to `run_user_write_contract_pipelined`.
 `blob_upload_account` commits the caller's charge, GC reactivation, durable
-promotion work and an F16 receipt in one transaction. An unknown commit
-returns 503 with `X-Operation-ID` and retains staging for reconciliation.
+promotion work and any state changes in one transaction. An unknown commit
+returns 503 without a lookup ID and retains staging for reconciliation.
 
 PUT uses a 100 MiB bounded exclusive 0600 spool, then streams the temporary
 object. Hash mismatch, reducer rollback or promote failure removes only that
@@ -55,7 +55,6 @@ Missing objects and interrupted reads return an error to the Chat adapter
 before it sends HTTP headers. See `suite_chat` tests under `chat_messages::image_`.
 
 Blob GET checks the actor's mail attachments and linked personal contact photos.
-It also checks HR receipt requester, approver, governed-role and super-admin access.
 Unknown or malformed hashes return 404. Malformed URL encoding returns 400 before
 storage access. Cold objects smaller than 10 MiB buffer once, falling back to
 streaming if the buffered read fails after `head_object`. The cache has a
@@ -90,8 +89,8 @@ send_as, send_on_behalf and full_access admit the exact selected shared mailbox,
 while manage_calendar alone does not. Each request rechecks grants, so revocation
 denies the next range or conditional read before any bytes or 304. Own attachments
 remain readable across the actor's mailboxes even with another account selector.
-Normal `/api/blobs` accepts an owned mail attachment, an authorized HR receipt
-or an avatar linked through the user's personal address book and verified by
+Normal `/api/blobs` accepts an owned mail attachment or an avatar
+linked through the user's personal address book and verified by
 `blob_uploaded_by`. An upload alone gives no download authority. Deduplicated
 uploads record each additional uploader without a second quota charge. Only the
 linked contact is a GC root for its photo.
@@ -128,7 +127,7 @@ Before readiness, `WorkerSupervisor::boot` verifies that the worker credential
 can see roots across tenants. Without that privilege startup fails closed.
 See `blob_cleanup_refuses_a_credential_without_bypassrls`.
 
-See [RECEIPTS.md](RECEIPTS.md) for operation receipts, protected audits and WORM retry handoff (#419).
+See [RECEIPTS.md](RECEIPTS.md) for recovery evidence, protected audits and WORM retry handoff (#419).
 
 ## Mark-and-Sweep S3 Blob GC (#550 V292, #551 V293)
 

@@ -8,7 +8,6 @@ use super::{
 use crate::dlp as db;
 use hyper::{Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
-use setjoin_contracts::ids::OperationId;
 use setjoin_http_wire::input::time::timestamp;
 use setjoin_http_wire::input::Object;
 use setjoin_http_wire::input::{read_bounded_json, JsonBodyError};
@@ -95,11 +94,7 @@ pub async fn handle(
                 Err(db::ReplaceError::Save) => {
                     status_problem(500, "failed to save patterns", c.scheme, id)
                 }
-                Err(db::ReplaceError::Unknown(operation)) => unknown_outcome(
-                    &setjoin_pg::operation_hex(OperationId(operation)),
-                    c.scheme,
-                    id,
-                ),
+                Err(db::ReplaceError::Unknown(_)) => unknown_outcome(c.scheme, id),
             }
         }
         Action::AntiPhishGet => match db::antiphish_get(factory, admin).await {
@@ -131,9 +126,7 @@ pub async fn handle(
                 CommandOutcome::RolledBack(_) => {
                     status_problem(500, "database error", c.scheme, id)
                 }
-                CommandOutcome::Unknown { operation } => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-                }
+                CommandOutcome::Unknown { .. } => unknown_outcome(c.scheme, id),
             }
         }
         Action::LinkAudit => {

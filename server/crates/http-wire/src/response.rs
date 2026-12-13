@@ -329,37 +329,25 @@ pub fn accept_language(headers: &HeaderMap) -> String {
     }
 }
 
-/// 503 Problem response with `x-operation-id` for `CommandOutcome::Unknown`.
-pub fn unknown_outcome<E>(
-    operation_hex: &str,
-    scheme: &str,
-    request_id: &str,
-) -> Response<BoxBody<Bytes, E>>
+/// Ordinary writes can fail after COMMIT was sent. Withhold success and keep
+/// the request correlation without advertising a durable operation lookup.
+pub fn unknown_outcome<E>(scheme: &str, request_id: &str) -> Response<BoxBody<Bytes, E>>
 where
     E: Send + Sync + 'static,
 {
-    unknown_problem(
-        "operation outcome unknown",
-        operation_hex,
-        scheme,
-        request_id,
-    )
+    status_problem(503, "operation outcome unknown", scheme, request_id)
 }
 
 /// Office and curated-app clients use the original commit-specific wording.
-pub fn unknown_commit<E>(
-    operation_hex: &str,
-    scheme: &str,
-    request_id: &str,
-) -> Response<BoxBody<Bytes, E>>
+pub fn unknown_commit<E>(scheme: &str, request_id: &str) -> Response<BoxBody<Bytes, E>>
 where
     E: Send + Sync + 'static,
 {
-    unknown_problem("commit outcome unknown", operation_hex, scheme, request_id)
+    status_problem(503, "commit outcome unknown", scheme, request_id)
 }
 
-fn unknown_problem<E>(
-    detail: &'static str,
+/// Only for a durable effect with a resolver under the caller's current authority.
+pub fn unknown_effect<E>(
     operation_hex: &str,
     scheme: &str,
     request_id: &str,
@@ -367,7 +355,7 @@ fn unknown_problem<E>(
 where
     E: Send + Sync + 'static,
 {
-    let mut response = status_problem(503, detail, scheme, request_id);
+    let mut response = unknown_outcome(scheme, request_id);
     if let Ok(value) = HeaderValue::from_str(operation_hex) {
         response.headers_mut().insert("x-operation-id", value);
     }
