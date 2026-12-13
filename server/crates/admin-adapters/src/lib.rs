@@ -9,7 +9,6 @@ pub mod admin_identity_v2_upgrade;
 pub mod admin_org_policies;
 pub mod admin_scope_sets;
 pub mod admin_sod;
-mod admin_users_csv;
 pub mod admin_users_lifecycle;
 pub mod agent;
 mod approval_pages;
@@ -45,9 +44,9 @@ pub mod smime_trust;
 pub mod user_settings;
 
 use setjoin_http_adapters::{
-    admin_identity_input, blob_retention, caldav, catchall, compliance, configuration,
-    contacts_vcard, deny, guests_input, ics, jmap, mail_security_smime, mailboxes, meet_livekit,
-    problem, proxy, routes, Body, BoxError, BoxFuture, Intercept, RequestContext,
+    admin_identity_input, blob_retention, catchall, compliance, configuration, contacts_vcard,
+    deny, guests_input, ics, jmap, mail_security_smime, mailboxes, meet_livekit, problem, proxy,
+    routes, Body, BoxError, BoxFuture, Intercept, RequestContext,
 };
 
 use setjoin_worker_adapters::{

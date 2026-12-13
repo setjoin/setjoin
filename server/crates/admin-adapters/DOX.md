@@ -234,52 +234,51 @@ dry-run repeats are 412 (the first call bumps the generation); `POST /sources/{k
 non-mutator route in the inventory.
 ## Slice `user-lifecycle` (#282)
 
-`lifecycle.rs` (database and Go's pure validation) and the gateway's
-`admin_users_lifecycle.rs` (HTTP; its own `Intercept`) with `admin_users_csv.rs`, a port
-of Go's `encoding/csv.Reader` defaults (strict quotes, field count fixed by the header, a bad
-row is skipped and reading resumes on the next line). Eight routes, ON by default. Gates are
-live governed permissions: `users.create` (create, import, app-password revoke),
-`users.suspend` (update), `users.delete`, `users.password_reset` (password, secure-account)
-and the sign-in set (`audit.read` is global-only, so every domain-scoped principal is refused
-with Go's audited 403). Go's order is kept per route: path id, guest refusal, JSON, reach
-(`admin_can_manage`, 404), pure validation, then the write.
+`lifecycle.rs` handles data access and validation. The HTTP adapter in
+`admin_users_lifecycle.rs` uses the [shared CSV reader](../contracts/DOX.md#csv-records).
+An unreadable header fails with 400. Invalid UTF-8, malformed quoting or a
+field count mismatch rejects that entire record with its row number and an
+empty email. Independently valid records can still commit. The
+`suite_admin::admin_users_lifecycle` tests check imported accounts, audit
+and notification effects.
 
-Writes: create, update and delete run on the worker credential (the publication reducers are
-worker-only; delete is a cross-tenant cascade) as one reducer each
-(`rust_admin_user_create|update|delete`, [SQL DOX](../../../../sql/DOX.md#rust-admin-user-lifecycle-transactions-282));
-password reset calls Go's existing `admin_reset_password`, each CSV row Go's `provision_account`
-(one receipted command per row, as Go commits per row), secure-account and app-password
-revocation their own reducers. Every non-success status rolls the command back (no rows, no
-receipt); `admin_protection_check` denials answer Go's classified problem and write Go's
-autonomous `admin_protection.denied` audit. Password policy, the common-password list and
-`validate.ValidatePassword` (Unicode general categories via `unicode-properties`) run at the
-edge; hashes are bcrypt cost 10 with the `$2a$` prefix, as Go's `auth.HashPassword`. A new
-account's welcome mail is sent after the answer through the SCIM slice's `send_welcome`, a
-suspension calls the authserver revoke endpoint best-effort, both as Go's goroutines.
+All eight routes check live grants. Create, import and app-password
+revocation require `users.create`. Update requires `users.suspend`, delete
+requires `users.delete`, and reset or secure-account requires
+`users.password_reset`. The sign-in grant set includes the global-only
+`audit.read`. Domain-scoped sign-in requests receive an audited 403.
 
-Webhook delivery: Go delivers `user.created|updated|deleted` from an in-process dispatcher
-unless the publication outbox is on (then the reducer enrolls the publication in the same
-transaction, as Go). Rust does the same after the commit through the gateway's shared
-`webhook::Dispatcher` (Platform webhooks, #302): the reducer's `queued` flag decides, the
-event goes to organization subscriptions and the subject's own self subscription
-(`DispatchForUser`). The former forward-to-Go (`delivery_needed`) is gone. CSV import never
-dispatches.
+The [lifecycle reducers](../../../sql/DOX.md#rust-admin-user-lifecycle-transactions-282)
+handle writes. Create, update and delete use the worker connection for
+webhook publication and cross-tenant cascades. Each validated CSV row calls
+`provision_account` in its own worker transaction after domain and optional
+department scope checks. The import returns 200 with `created` and `failed`,
+using null when no rows failed. Invalid optional `is_local_admin`,
+`department_id` or `quota_bytes` cells count as absent. The HTTP import
+accepts the first named file part called `file` in a valid multipart form
+of at most 10 MiB.
 
-Post-parity fixes (#177): `DELETE /admin/users/{id}` returns 404 for missing user ids for both global and domain-scoped admins (consistent with Update); `POST /admin/users` and `POST /admin/users/import` resolve the local domain from the canonicalized email address (so `Name <a@b.test>` succeeds); `DELETE /admin/users/{userId}/app-passwords/{apId}` returns 404 only for missing rows and 500 for database errors; passwords containing NUL bytes are rejected with 400 validation errors before bcrypt hashing.
-Go behaviors preserved: update ignores an empty display name and answers 400 only after the
-reach check; the guest 409 precedes JSON decoding; password reset runs the guest check after the
-privacy-preserving 404s; sign-ins/secure use the bare problem shape and answer 404
-`not found` for any lookup failure; import answers 200 with
-`failed:null` when every row succeeds, names each failure (CSV parse errors carry an empty email)
-and treats a bad `is_local_admin`, `department_id` or `quota_bytes` cell as absent.
+Password reset calls `admin_reset_password`. App-password revocation and
+its `app_password_revoke` audit commit together. A rejected lifecycle
+mutation rolls back without a receipt. Protection denials write a separate
+`admin_protection.denied` audit. Password validation checks the configured
+policy, common passwords and Unicode categories and rejects NUL before
+bcrypt hashing at cost 10 with the `$2a$` prefix.
 
-### Divergences and parity notes
+After a committed create, update or delete the gateway dispatches the
+corresponding user event to organization and self subscriptions unless the
+reducer already queued it in the publication outbox. CSV import sends no
+webhook. Welcome mail after creation and session revocation on suspension
+run asynchronously.
 
-- Go writes the `app_password_revoke` audit after the UPDATE in a second autocommit; the reducer
-  writes both in one transaction (identical rows on success; an audit failure now fails the request).
-- Update's reducer is not Go's UpdateBuilder statement but names the same columns.
-- Multipart parsing uses `multer`; Go's `mime/multipart` accepts a few malformed forms it rejects.
-- Reviewed post-parity fixes (#177) are pinned in `tests/conformance/admin-identity/divergences.json`.
+Create and import resolve the local domain from the canonical email
+address. Update ignores an empty display name and checks reach before
+reporting no changes. Update checks for guests before JSON decoding.
+Password reset checks for guests after the privacy-preserving 404s.
+Direct deletion returns 409 when mailbox lifecycle policy requires a
+retention workflow. Missing user or app-password rows return 404 for
+deletions. App-password storage errors return 500. Sign-ins and secure
+account requests return 404 if the scope lookup fails.
 
 ## Slice `idv2-transitions` (#370, all 14 ON)
 

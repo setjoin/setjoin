@@ -3,7 +3,7 @@ use proptest::test_runner::RngSeed;
 
 use crate::authority::{AuthorityKey, ResourceScope};
 use crate::command::{CommandEnvelope, ContractBinding, OperationRecord, OperationResult};
-use crate::csv::{escape_formula, record};
+use crate::csv::{escape_formula, record, Reader, Record};
 use crate::error::ContractError;
 use crate::go_quote::quote;
 use crate::ids::{parse_uuid, ActorId, Digest, Generation, MailboxId, OperationId};
@@ -203,6 +203,19 @@ proptest! {
         let escaped: Vec<String> = cells.iter().map(|c| escape_formula(c)).collect();
         let rec = record(&escaped);
         prop_assert!(rec.ends_with('\n'));
+        let mut reader = Reader::new(rec.as_bytes());
+        if rec != "\n" {
+            prop_assert_eq!(reader.read(), Record::Fields(escaped));
+        }
+        prop_assert_eq!(reader.read(), Record::Eof);
+
+        let mut reader = Reader::new(&bytes);
+        // Even a malformed record consumes at least one byte.
+        let mut remaining = bytes.len();
+        while reader.read() != Record::Eof {
+            prop_assert!(remaining > 0);
+            remaining -= 1;
+        }
     }
 }
 mod fuzz_regressions {

@@ -6273,6 +6273,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "setjoin-backup",
+ "setjoin-contracts",
  "setjoin-pg",
  "setjoin-push",
  "setjoin-schema",

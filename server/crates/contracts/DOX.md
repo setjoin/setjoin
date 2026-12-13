@@ -1,11 +1,24 @@
 # Shared contracts and formats
 
 The existing command/authority contracts remain documented in `src/lib.rs`.
-`csv` (#266) is a pure, driver-free encoding seam: frozen Go's default
-`encoding/csv` comma/LF record writer and migration `EscapeCSVCell` prefix rule.
-Only data cells receive formula escaping; fixed verification/header metadata
-stays literal. The Chat audit CSV HTTP recording tests the exported bytes,
-including a formula-bearing, comma-containing note. No family dependency or I/O.
+
+## CSV records
+
+The [HTTP user import](../admin-adapters/DOX.md#slice-user-lifecycle-282)
+and [mailctl bulk creation](../../bins/mailctl/DOX.md#user-commands) share
+`csv::Reader`. It reads comma-separated UTF-8 fields, normalizes CRLF, skips
+blank lines, and accepts quoted line breaks and doubled quotes. The header
+sets the record width. Invalid quoting, a differing field count or malformed
+UTF-8 returns `Record::Error` without partial fields. Reading resumes at the
+next record. Header validation and individual cell semantics belong to each
+caller.
+
+The independent `csv::record` writer uses comma and LF delimiters. Call
+`escape_formula` on data cells only. Fixed verification and header metadata
+stays literal. The Chat audit export tests the resulting bytes, including
+a formula-bearing note containing a comma.
+
+## Shared text and command helpers
 
 `han` is the Go 1.26.6 / Unicode 15 Han property table recorded for F12's
 public search oracle. F04 eDiscovery and F12 member search share this pure data

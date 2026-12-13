@@ -1,6 +1,7 @@
 //! Family 9 EdgeContract transport and admission. Reducers own rule mutations.
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response, StatusCode};
+use serde_json::Value;
 use setjoin_authz::{
     principals::{AdminPermissionProof, MutateCapability, TxFactory, UserPrincipal},
     token::KeySource,
@@ -15,6 +16,7 @@ use setjoin_edge_contract::{
     },
     routes::{match_score, rule_registrations},
 };
+use setjoin_http_wire::input::{parse_json, read_body, Object};
 use setjoin_pg::{AppPool, CommandOutcome, Rejection, StatementFailure, WorkerPool};
 use setjoin_rules::{authority, input, templates, CappedError};
 use std::{collections::BTreeMap, sync::Arc};
@@ -318,23 +320,16 @@ impl RuleRequest {
 
     async fn apply(&mut self, mutate: &MutateCapability, target: i64) -> Reply {
         let bytes = self.bytes(BODY_CAP).await?;
-        let body: Option<ApplyRetroRequest> = parse(&bytes).map_err(|error| {
-            if serde_json::from_slice::<serde_json::Value>(&bytes)
-                .ok()
-                .and_then(|value| {
-                    value
-                        .get("window")
-                        .and_then(|window| window.as_str())
-                        .map(str::to_owned)
-                })
-                .is_some()
+        let body: Option<Object<ApplyRetroRequest>> = parse(&bytes).map_err(|error| {
+            if parse_json::<serde_json::Value>(&bytes)
+                .is_ok_and(|value| value["window"].is_string())
             {
                 Error::invalid("window must be 90d, 1y, or all")
             } else {
                 error
             }
         })?;
-        let window = match body.and_then(|body| body.window) {
+        let window = match body.and_then(|Object(body)| body.window) {
             Some(RetroWindowInput::V1y) => "1y",
             Some(RetroWindowInput::All) => "all",
             _ => "90d",
@@ -683,27 +678,26 @@ impl RuleRequest {
     }
 
     async fn bytes(&mut self, cap: usize) -> Result<Vec<u8>, Error> {
-        crate::caldav::read_body(&mut self.r, cap)
-            .await
-            .map_err(|status| {
-                if status == 413 {
-                    Error::new(413, "too-large", "request body exceeds the allowed size")
-                } else {
-                    Error::new(400, "invalid-json", "could not read request body")
-                }
-            })
+        read_body(&mut self.r, cap).await.map_err(|status| {
+            if status == 413 {
+                Error::new(413, "too-large", "request body exceeds the allowed size")
+            } else {
+                Error::new(400, "invalid-json", "could not read request body")
+            }
+        })
     }
 
     async fn check_delete_body(&mut self) -> Result<(), Error> {
         let bytes = self.bytes(BODY_CAP).await?;
-        if bytes.iter().any(|byte| !byte.is_ascii_whitespace()) {
-            parse::<serde::de::IgnoredAny>(&bytes)?;
+        if !bytes.is_empty() {
+            parse::<Object<serde::de::IgnoredAny>>(&bytes)?;
         }
         Ok(())
     }
 
     async fn decode<T: serde::de::DeserializeOwned>(&mut self, cap: usize) -> Result<T, Error> {
-        parse(&self.bytes(cap).await?)
+        let body: Option<Object<Value>> = parse(&self.bytes(cap).await?)?;
+        decode_command(body.map_or(Value::Null, |Object(value)| value))
     }
 
     async fn decode_personal<T: serde::de::DeserializeOwned>(&mut self) -> Result<T, Error> {
@@ -712,7 +706,8 @@ impl RuleRequest {
         let programs: BTreeMap<String, &serde_json::value::RawValue> = parse(&bytes)?;
         let size = |key| programs.get(key).map_or(0, |value| value.get().len());
         input::validate_personal_program_size(size("conditions"), size("actions"))?;
-        parse(&bytes)
+        // The map above already checked the complete document and required named fields.
+        decode_command(serde_json::from_slice(&bytes).map_err(invalid_json)?)
     }
 
     fn read(&self, result: Result<String, StatementFailure>) -> Reply {
@@ -818,7 +813,36 @@ impl RuleRequest {
 }
 
 fn parse<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, Error> {
-    serde_json::from_slice(bytes).map_err(|_| Error::new(400, "invalid-json", "invalid JSON"))
+    parse_json(bytes).map_err(invalid_json)
+}
+
+fn invalid_json(_: serde_json::Error) -> Error {
+    Error::new(400, "invalid-json", "invalid JSON")
+}
+
+/// Serde accepts positional arrays for derived structs, even inside untagged
+/// condition unions. A list is a valid program only when its entries are objects.
+fn decode_command<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Error> {
+    fn named_conditions(program: &Value) -> bool {
+        program
+            .as_array()
+            .or_else(|| program.get("conditions")?.as_array())
+            .is_none_or(|nodes| {
+                nodes
+                    .iter()
+                    .all(|node| node.is_object() && named_conditions(node))
+            })
+    }
+    if !named_conditions(&value["conditions"])
+        || ["actions", "parameters"].iter().any(|key| {
+            value[key]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| !item.is_object()))
+        })
+    {
+        return Err(Error::new(400, "invalid-json", "invalid JSON"));
+    }
+    serde_json::from_value(value).map_err(invalid_json)
 }
 
 fn decoded(path: &str) -> String {

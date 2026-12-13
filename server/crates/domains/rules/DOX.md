@@ -2,6 +2,14 @@
 
 Family 9 has 24 EdgeContract operations mounted at API paths from the compiled
 route catalog. The gateway decodes generated DTOs and returns RFC 9457 errors.
+The [HTTP adapter](../../admin-adapters/src/rules.rs) checks the entire UTF-8
+JSON document, including ignored fields, and rejects duplicate keys. Command
+fields, condition nodes, actions and template parameters require named
+properties. DELETE accepts an empty body or a JSON object. Malformed bodies
+return 400 `invalid-json` before a mutation. The
+[rule cases](../../../bins/setjoind/tests/rules_oracle/cases.rs) exercise these
+requests against the gateway and verify stored state, audit and notifications.
+
 Rule and template writes, including retroactive apply, have a 64 KiB streaming body cap. Overflow returns a 413 Problem Details response. Personal programs
 have a separate 16 KiB per-program cap, 20 conditions and 20 actions, and
 200-byte names. JSON condition programs support a root leaf, a flat conjunction,

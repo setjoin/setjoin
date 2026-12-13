@@ -1,13 +1,10 @@
 //! F01 slice `user-lifecycle` HTTP adapter: create, update, delete, password reset,
 //! CSV import, secure-account, sign-in history and app-password revocation. See the
-//! crate DOX for the contract. Create, update and delete run on the worker
-//! credential (the webhook publication reducers are worker-only and the delete
-//! cascade is a cross-tenant write); every other route runs under the verified actor.
+//! crate DOX for the contract. Create, update, delete and individual import rows
+//! use worker transactions after checking the actor's live grants.
 //!
-//! Webhook delivery: with the publication outbox off Go hands the event to its
-//! in-process dispatcher after the commit; Rust does the same through the shared
-//! `webhook::Dispatcher` (#302). When the reducer queued the publication (outbox on)
-//! nothing is dispatched here.
+//! Create, update and delete use the shared `webhook::Dispatcher` after commit
+//! unless the reducer already queued the publication in the outbox.
 use crate::admin_identity_input as input;
 use crate::problems::{problem, reducer};
 use crate::{Body, BoxFuture, Intercept, RequestContext};
@@ -661,7 +658,7 @@ async fn create(
     }
 }
 
-/// Go's `ParseMultipartForm` + `FormFile("file")` over the capped body.
+/// Read the first file named `file` and validate the entire bounded multipart body.
 async fn csv_file(r: &mut Request<Body>) -> Result<Option<Vec<u8>>, ()> {
     use http_body_util::BodyExt;
     const CAP: usize = 10 << 20;
@@ -709,7 +706,7 @@ async fn import(
     full: &(dyn Fn(u16, &str) -> Response<Body> + Sync),
     _c: &RequestContext,
 ) -> Response<Body> {
-    use crate::admin_users_csv::{parse_bool, Reader, Record};
+    use setjoin_contracts::csv::{parse_bool, Reader, Record};
     let Ok(file) = csv_file(r).await else {
         return full(400, "invalid multipart form");
     };

@@ -292,8 +292,13 @@ instructions; it cannot create an administrator or accept restore credentials.
 
 ```bash
 curl -k https://<host>/health           # installer does this; expect a 200 body
-mailctl login https://<host>            # then: mailctl user create --email ... --password ...
+mailctl login https://<host>
+mailctl user create --email user@example.com --display "Example User" --password-file /path/to/initial-password
 ```
+
+Use an address in a configured local domain. Supply the initial password in
+a regular file with mode `0600`, or use `--password-stdin` to read one line
+from standard input. The CLI refuses passwords passed on the command line.
 
 Open `https://<host>/` and log in as the admin. Send a test message to confirm
 the delivery path. The installer also confirms `http://127.0.0.1:7880/`

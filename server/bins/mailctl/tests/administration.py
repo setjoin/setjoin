@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+from urllib.parse import quote_plus
 
 from cli_contract import (
     admin,
@@ -51,7 +52,18 @@ SECRET_ERRORS = {
 
 def bulk(case, got):
     rows = list(csv.DictReader(io.StringIO(case["files"]["users.csv"])))
-    calls = [admin("POST", "users", ordered(row)) for row in rows]
+    calls = [
+        admin(
+            "POST",
+            "users",
+            {
+                "displayName": row["display_name"],
+                "email": row["email"],
+                "password": row["password"],
+            },
+        )
+        for row in rows
+    ]
     quiet = "--quiet" in case["args"]
     out = err = ""
     errors = 0
@@ -74,12 +86,16 @@ def bulk(case, got):
     )
 
 
+def search_user(email):
+    return admin("GET", f"users?q={quote_plus(email)}&limit=100&offset=0")
+
+
 def quota(case, got, tail):
-    calls = [admin("GET", "users")]
+    op, email, *size = tail
+    calls = [search_user(email)]
     replies = case["responses"]
     if replies[0].get("status", 200) >= 400:
         return failed(got, problem(replies[0]), calls=calls)
-    op, email, *size = tail
     users = json.loads(replies[0]["body"])
     found = [u["id"] for u in users if u["email"] == email]
     if not found:
@@ -193,8 +209,6 @@ def format_success(command, data, arg, args):
             ("Domain", "added") if command == "domain add" else ("User", "created")
         )
         return f"{label} {arg} {verb} (id {data['id']}).\n"
-    if command == "user password":
-        return f"Password updated for {arg}.\n"
     if command.startswith("webhook "):
         secret = (
             f"signing secret (save now — cannot be recovered):\n  {data['secret']}\n"
@@ -300,35 +314,47 @@ def verify_admin(case, got, actions):
         request = admin("POST" if op == "sync" else "GET", group + "/" + op)
     elif command in read:
         request = admin("GET", read[command])
+    elif command in ("user delete", "user password"):
+        email = next(v for v in values if "@" in v)
+        calls = [search_user(email)]
+        replies = case["responses"]
+        users = json.loads(replies[0]["body"])
+        (target,) = [u["id"] for u in users if u["email"] == email]
+        if op == "delete":
+            calls.append(admin("DELETE", f"users/{target}"))
+        else:
+            password = case["stdin"].rstrip("\r\n")
+            calls.append(
+                admin("PUT", f"users/{target}/password", {"password": password})
+            )
+        if len(replies) == 1:
+            return failed(got, problem(None), calls=calls, prefix=prefix)
+        assert replies[1].get("status", 200) < 400
+        out = f"Password updated for {email}.\n" if op == "password" else ""
+        return check(got, calls=calls, out=out, err=prefix)
     elif op == "delete" or command == "spam reset":
         request = admin(
             "DELETE",
             {
                 "domain": f"domains?name={arg}",
-                "user": f"users?email={arg}",
                 "webhook": f"webhooks/{arg}",
                 "spam": f"spam/models/{arg}",
             }[group],
         )
-    elif group == "user":
+    elif command == "user create":
         password = (
             case.get("files", {}).get("password", case.get("stdin", "")).rstrip("\r\n")
         )
-        if op == "create":
-            arg = flag(args, "email")
-            request = admin(
-                "POST",
-                "users",
-                {
-                    "display_name": flag(args, "display"),
-                    "email": arg,
-                    "password": password,
-                },
-            )
-        else:
-            assert op == "password"
-            arg = next(v for v in values if "@" in v)
-            request = admin("PUT", f"users/{arg}/password", {"new_password": password})
+        arg = flag(args, "email")
+        request = admin(
+            "POST",
+            "users",
+            {
+                "displayName": flag(args, "display"),
+                "email": arg,
+                "password": password,
+            },
+        )
     elif command == "domain add":
         request = admin("POST", "domains", {"name": arg})
     elif command == "webhook create":
