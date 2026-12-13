@@ -102,33 +102,63 @@ fn header_reason(req: &Request<Body>) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn query_param(query: Option<&str>, key: &str) -> Option<String> {
-    let q = query?;
-    url::form_urlencoded::parse(q.as_bytes())
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.into_owned())
+#[derive(Default)]
+struct AdminQuery {
+    filter: AuditQueryFilter,
+    status: Option<String>,
+    format: Option<String>,
+    reason: Option<String>,
 }
 
-fn query_param_i64(query: Option<&str>, key: &str) -> Option<i64> {
-    query_param(query, key).and_then(|v| v.trim().parse::<i64>().ok())
-}
-
-fn query_param_i32(query: Option<&str>, key: &str) -> Option<i32> {
-    query_param(query, key).and_then(|v| v.trim().parse::<i32>().ok())
-}
-
-fn build_audit_filter(query: Option<&str>) -> AuditQueryFilter {
-    AuditQueryFilter {
-        user_id: query_param_i64(query, "userId"),
-        grant_id: query_param(query, "grantId"),
-        client_id: query_param(query, "clientId"),
-        tool: query_param(query, "tool"),
-        outcome: query_param(query, "outcome"),
-        from: query_param(query, "from"),
-        to: query_param(query, "to"),
-        query: query_param(query, "q"),
-        limit: query_param_i32(query, "limit"),
-        offset: query_param_i32(query, "offset"),
+impl AdminQuery {
+    fn read(action: &Action, query: Option<&str>) -> Result<Self, ()> {
+        let Some(raw) = query else {
+            return Ok(Self::default());
+        };
+        let mut fields = setjoin_identity::issuance::form(raw.as_bytes()).map_err(|_| ())?;
+        let mut parsed = Self::default();
+        let filter = &mut parsed.filter;
+        if matches!(
+            action,
+            Action::ListGrants | Action::QueryAudit | Action::ExportAudit
+        ) {
+            filter.query = fields.remove("q");
+            filter.user_id = fields
+                .remove("userId")
+                .map(|s| s.parse())
+                .transpose()
+                .map_err(|_| ())?;
+            filter.limit = fields
+                .remove("limit")
+                .map(|s| s.parse())
+                .transpose()
+                .map_err(|_| ())?;
+            filter.offset = fields
+                .remove("offset")
+                .map(|s| s.parse())
+                .transpose()
+                .map_err(|_| ())?;
+        }
+        if matches!(action, Action::ListGrants) {
+            parsed.status = fields.remove("status");
+        }
+        if matches!(action, Action::QueryAudit | Action::ExportAudit) {
+            filter.grant_id = fields.remove("grantId");
+            filter.client_id = fields.remove("clientId");
+            filter.tool = fields.remove("tool");
+            filter.outcome = fields.remove("outcome");
+            filter.from = fields.remove("from");
+            filter.to = fields.remove("to");
+        }
+        if matches!(action, Action::ExportAudit) {
+            parsed.format = fields.remove("format");
+            parsed.reason = fields.remove("reason");
+        }
+        if fields.is_empty() {
+            Ok(parsed)
+        } else {
+            Err(())
+        }
     }
 }
 
@@ -198,7 +228,7 @@ fn map_agent_error(err: AgentError, c: &RequestContext, id: &str) -> Response<Bo
         AgentError::Forbidden(msg) => crate::compliance::problem(403, &msg, c, id),
         AgentError::NotFound(msg) => crate::compliance::problem(404, &msg, c, id),
         AgentError::Conflict(msg) => crate::compliance::problem(409, &msg, c, id),
-        AgentError::UnknownOutcome(_) => {
+        AgentError::UnknownOutcome(_) | AgentError::UnknownExecution(_) => {
             setjoin_http_wire::response::unknown_outcome(c.identity.proto, id)
         }
         AgentError::Unavailable(_) => {
@@ -208,22 +238,13 @@ fn map_agent_error(err: AgentError, c: &RequestContext, id: &str) -> Response<Bo
 }
 
 async fn read_optional_grant_revoke_reason(r: &mut Request<Body>) -> Result<Option<String>, ()> {
-    use http_body_util::BodyExt;
-    let mut bytes = Vec::new();
-    while let Some(frame) = r.body_mut().frame().await {
-        let frame = frame.map_err(|_| ())?;
-        if let Ok(data) = frame.into_data() {
-            if data.len() > MAX_ADMIN_BODY_BYTES.saturating_sub(bytes.len()) {
-                return Err(());
-            }
-            bytes.extend_from_slice(&data);
-        }
-    }
-    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+    use setjoin_http_wire::input::{parse_json, read_body, Object};
+    let bytes = read_body(r, MAX_ADMIN_BODY_BYTES).await.map_err(|_| ())?;
+    if bytes.is_empty() {
         return Ok(None);
     }
-    let parsed: AdminAgentGrantRevokeRequest =
-        setjoin_http_wire::input::parse_json(&bytes).map_err(|_| ())?;
+    let Object(parsed): Object<AdminAgentGrantRevokeRequest> =
+        parse_json(&bytes).map_err(|_| ())?;
     Ok(parsed.reason)
 }
 
@@ -332,7 +353,9 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                 .map(str::to_owned)
                 .collect();
             let hdr_reason = header_reason(&r);
-            let query = r.uri().query().map(str::to_owned);
+            let Ok(query) = AdminQuery::read(&what, r.uri().query()) else {
+                return crate::compliance::problem(400, "invalid query", &c, &id);
+            };
 
             match what {
                 Action::Overview => match admin::overview(&factory, &admin_proof).await {
@@ -431,20 +454,15 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                     }
                 }
                 Action::ListGrants => {
-                    let q = query_param(query.as_deref(), "q");
-                    let status = query_param(query.as_deref(), "status");
-                    let user_id = query_param_i64(query.as_deref(), "userId");
-                    let limit = query_param_i32(query.as_deref(), "limit");
-                    let offset = query_param_i32(query.as_deref(), "offset");
                     match admin::list_grants(
                         &factory,
                         &admin_proof,
                         &granted_perms,
-                        q.as_deref(),
-                        status.as_deref(),
-                        user_id,
-                        limit,
-                        offset,
+                        query.filter.query.as_deref(),
+                        query.status.as_deref(),
+                        query.filter.user_id,
+                        query.filter.limit,
+                        query.filter.offset,
                         Some(&ip),
                     )
                     .await
@@ -474,12 +492,11 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                     }
                 }
                 Action::QueryAudit => {
-                    let filter = build_audit_filter(query.as_deref());
                     match admin::query_audit(
                         &factory,
                         &admin_proof,
                         &granted_perms,
-                        &filter,
+                        &query.filter,
                         Some(&ip),
                         false,
                         hdr_reason.as_deref(),
@@ -491,8 +508,8 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                     }
                 }
                 Action::ExportAudit => {
-                    let filter = build_audit_filter(query.as_deref());
-                    let format = query_param(query.as_deref(), "format")
+                    let format = query
+                        .format
                         .unwrap_or_else(|| "json".into())
                         .to_ascii_lowercase();
                     if format != "json" && format != "csv" {
@@ -503,13 +520,12 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                             &id,
                         );
                     }
-                    let q_reason = query_param(query.as_deref(), "reason");
-                    let reason = q_reason.or(hdr_reason);
+                    let reason = query.reason.or(hdr_reason);
                     match admin::query_audit(
                         &factory,
                         &admin_proof,
                         &granted_perms,
-                        &filter,
+                        &query.filter,
                         Some(&ip),
                         true,
                         reason.as_deref(),

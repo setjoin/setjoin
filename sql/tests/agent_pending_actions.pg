@@ -4,7 +4,7 @@
 -- failure persistence, mail.external_send awaiting_org_approval, grant-revoke & toggle-OFF
 -- cascade cancel, expire & 30d purge retaining agent_audit_log, and dual-layer audit.
 BEGIN;
-SELECT plan(35);
+SELECT plan(47);
 
 -- 1. FORCE RLS posture on agent_pending_actions
 SELECT is(
@@ -200,6 +200,14 @@ DELETE FROM public._test_notify_log;
 
 SET LOCAL ROLE setjoin_app;
 SELECT set_config('app.current_user_id', (SELECT uid_a::text FROM _pa_fx), true);
+
+SELECT set_config('app.current_agent_grant_id', (SELECT grant_read_only::text FROM _pa_fx), true);
+SELECT is(
+  public.agent_pending_action_get((SELECT uid_a FROM _pa_fx), (SELECT act_a FROM _pa_fx)),
+  '{"status":"not_found"}'::jsonb,
+  'another grant for the same user cannot poll a staged action'
+);
+SELECT set_config('app.current_agent_grant_id', '', true);
 
 -- Alice already has 1 seed pending action (act_a); stage 9 more (#2..#10), clamping >3600s TTL to 3600s
 DO $$
@@ -477,6 +485,69 @@ SELECT ok(
   'mailbox_audit_log records agent_grant_id on confirmed mail_trash'
 );
 
+-- A trigger suppressing the final transition must abort the underlying
+-- delivery. Reuse the same staged action for the receipt rejection below.
+CREATE TEMP TABLE _pa_fault AS
+SELECT uid_a, (public.agent_pending_action_stage(
+  uid_a, grant_a, 'personal_token', 'mail_send', 'mail:act', mb_a,
+  jsonb_build_object(
+    'mailboxId', mb_a, 'fromAddr', email_a,
+    'to', jsonb_build_array(jsonb_build_object('email', email_b)),
+    'cc', '[]'::jsonb, 'bcc', '[]'::jsonb,
+    'subject', 'Uncommitted agent delivery', 'bodyText', 'Must roll back'
+  ),
+  repeat('e', 64), 'Rollback delivery', NULL, '127.0.0.1'::inet
+)->>'actionId')::uuid AS id FROM _pa_fx;
+
+CREATE FUNCTION pg_temp.suppress_agent_row() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  RETURN NULL;
+END;
+$$;
+CREATE TRIGGER suppress_execution BEFORE UPDATE ON public.agent_pending_actions
+  FOR EACH ROW WHEN (NEW.status = 'executed') EXECUTE FUNCTION pg_temp.suppress_agent_row();
+SELECT throws_ok(
+  $$SELECT public.agent_pending_action_claim_and_execute(uid_a, id) FROM _pa_fault$$,
+  'P0002', NULL,
+  'a missing terminal status update aborts the entire execution'
+);
+DROP TRIGGER suppress_execution ON public.agent_pending_actions;
+SELECT is(
+  (SELECT status FROM public.agent_pending_actions
+    WHERE id = (SELECT id FROM _pa_fault) AND user_id = (SELECT uid_a FROM _pa_fx)),
+  'pending',
+  'a suppressed terminal transition leaves the staged action undecided'
+);
+
+CREATE TRIGGER suppress_receipt BEFORE INSERT ON public.rust_operation_receipts
+  FOR EACH ROW WHEN (NEW.family = 'agent') EXECUTE FUNCTION pg_temp.suppress_agent_row();
+SELECT throws_ok(
+  $$SELECT public.agent_pending_action_claim_and_execute(uid_a, id) FROM _pa_fault$$,
+  'P0002', NULL,
+  'a missing execution receipt aborts the entire execution'
+);
+DROP TRIGGER suppress_receipt ON public.rust_operation_receipts;
+SELECT is(
+  (SELECT status FROM public.agent_pending_actions
+    WHERE id = (SELECT id FROM _pa_fault) AND user_id = (SELECT uid_a FROM _pa_fx)),
+  'pending',
+  'a suppressed receipt leaves the staged action undecided'
+);
+SELECT is(
+  (SELECT count(*)::int FROM public.messages
+    WHERE mailbox_id IN (SELECT mb_a FROM _pa_fx UNION ALL SELECT mb_b FROM _pa_fx)
+      AND subject = 'Uncommitted agent delivery'),
+  0,
+  'neither delivery nor Sent copy persists on an aborted execution'
+);
+SELECT is(
+  (SELECT count(*)::int FROM public.agent_audit_log
+    WHERE user_id = (SELECT uid_a FROM _pa_fx) AND confirmation_id = (SELECT id FROM _pa_fault)
+      AND tool_or_action = 'action.approve.mail_send'),
+  0,
+  'a receipt failure also rolls back confirmation audit'
+);
+
 -- 6. Savepoint BZxxx failure persistence (sending quota BZ004 -> status = 'failed')
 DO $$
 DECLARE
@@ -621,6 +692,55 @@ SELECT ok(
   'calendar:act creates attendee meeting and cancels it cleanly'
 );
 
+SELECT is(
+  (SELECT count(*)::int
+     FROM public.agent_pending_actions a
+     JOIN public.rust_operation_receipts r
+       ON r.operation_id = left(encode(sha256(convert_to('agent-op:confirm-approve:' || a.id::text, 'UTF8')), 'hex'), 32)::uuid
+    WHERE a.user_id = (SELECT uid_a FROM _pa_fx)
+      AND a.status IN ('executed', 'awaiting_org_approval')
+      AND r.family = 'agent' AND r.command = 'pending_action.execute'),
+  5,
+  'each accepted send, trash, hold, meeting and cancellation commits one execution receipt'
+);
+
+SET LOCAL ROLE setjoin_app;
+SELECT is(
+  (SELECT public.agent_pending_action_get(a.user_id, a.id)->>'operationId'
+     FROM public.agent_pending_actions a
+    WHERE a.user_id = (SELECT uid_a FROM _pa_fx) AND a.summary = 'Send external'),
+  (SELECT replace(r.operation_id::text, '-', '')
+     FROM public.rust_operation_receipts r
+     JOIN public.agent_pending_actions a
+       ON r.operation_id = left(encode(sha256(convert_to('agent-op:confirm-approve:' || a.id::text, 'UTF8')), 'hex'), 32)::uuid
+    WHERE a.user_id = (SELECT uid_a FROM _pa_fx) AND a.summary = 'Send external'),
+  'fresh lookup under the owning grant reconciles the held execution receipt'
+);
+RESET ROLE;
+
+SELECT public.set_app_entitlement(uid_a, 'mail', FALSE, uid_a) FROM _pa_fx;
+SET LOCAL ROLE setjoin_app;
+SELECT is(
+  (SELECT public.agent_pending_action_get(a.user_id, a.id)
+     FROM public.agent_pending_actions a
+    WHERE a.user_id = (SELECT uid_a FROM _pa_fx) AND a.summary = 'Send external'),
+  '{"status":"not_found"}'::jsonb,
+  'grant polling requires current application entitlement even after a committed effect'
+);
+RESET ROLE;
+SELECT public.set_app_entitlement(uid_a, 'mail', TRUE, uid_a) FROM _pa_fx;
+
+SELECT is(
+  (SELECT count(*)::int
+     FROM public.agent_pending_actions a
+     JOIN public.rust_operation_receipts r
+       ON r.operation_id = left(encode(sha256(convert_to('agent-op:confirm-approve:' || a.id::text, 'UTF8')), 'hex'), 32)::uuid
+    WHERE a.user_id = (SELECT uid_a FROM _pa_fx)
+      AND a.status NOT IN ('executed', 'awaiting_org_approval')),
+  0,
+  'staged, rejected, cancelled, failed and aborted actions do not record an effect'
+);
+
 -- 9. Grant revocation cancels open pending actions immediately
 DO $$
 DECLARE
@@ -641,6 +761,16 @@ SELECT is(
   'cancelled',
   'agent_grant_revoke immediately cancels open pending actions for that grant'
 );
+
+SET LOCAL ROLE setjoin_app;
+SELECT is(
+  (SELECT public.agent_pending_action_get(a.user_id, a.id)
+     FROM public.agent_pending_actions a
+    WHERE a.user_id = (SELECT uid_a FROM _pa_fx) AND a.summary = 'Send external'),
+  '{"status":"not_found"}'::jsonb,
+  'a revoked grant cannot look up even its own committed execution'
+);
+RESET ROLE;
 
 -- 10. feature.agent_access toggle OFF via the verified admin worker transaction
 --     cancels open pending actions immediately and emits agent_pending + SyncWakeupHub bells

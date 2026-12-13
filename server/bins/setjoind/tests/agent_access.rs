@@ -15,6 +15,8 @@ use std::process::Command;
 use std::time::Duration;
 use tokio_postgres::NoTls;
 
+#[path = "agent_access/execution.rs"]
+mod execution;
 #[path = "agent_access/invitations.rs"]
 mod invitations;
 
@@ -459,6 +461,23 @@ async fn agent_access_foundation_end_to_end() {
     assert_eq!(positional["error"]["code"], -32602);
 
     for (tool, args) in [
+        ("agent_who_am_i", json!({"unexpected":true})),
+        (
+            "mail_search",
+            json!({"unreadOnly":false,"unread_only":true}),
+        ),
+        ("mail_search", json!({"limit": 2147483648_i64})),
+        ("mail_search", json!({"hasAttachment":1})),
+        (
+            "mail_send",
+            json!({"to":[{"email":"a@example.test"}],"ttlSeconds":"later"}),
+        ),
+        ("mail_trash", json!({"messageIds":["1",{}]})),
+        ("drive_search", json!({"spaceIds":[1,false]})),
+        (
+            "mail_organize",
+            json!({"messageIds":["1"],"addTags":["x",3]}),
+        ),
         ("mail_upsert_draft", json!({"to":[[null,"a@example.test"]]})),
         (
             "mail_send",
@@ -3756,6 +3775,16 @@ async fn agent_pending_action_confirmation_flow_724() {
         false,
     )
     .await;
+    let (second_grant_token, _) = mint_grant_with_jwt(
+        &client,
+        &base,
+        &alice_jwt,
+        password,
+        "Alice Other Grant",
+        &["mail:act"],
+        false,
+    )
+    .await;
     let (bob_jwt, _, _) = login_and_mint_grant(
         &client,
         &base,
@@ -3775,6 +3804,7 @@ async fn agent_pending_action_confirmation_flow_724() {
         .await
         .unwrap();
 
+    let before_stage = crate::common::operation_receipts(&owner).await.unwrap();
     // 1. MCP mail_send stages PendingAgentAction and returns -32042 URL-mode elicitation.
     let mcp_send: Value = client
         .post(format!("{base}/mcp"))
@@ -3885,6 +3915,10 @@ async fn agent_pending_action_confirmation_flow_724() {
     assert_eq!(preview_resp["toolName"], "mail_send");
     assert_eq!(preview_resp["status"], "pending");
 
+    assert_eq!(
+        crate::common::operation_receipts(&owner).await.unwrap(),
+        before_stage
+    );
     let req1 = client
         .post(format!("{base}/api/v1/agent/confirm/{action_id}"))
         .header("authorization", format!("Bearer {alice_jwt}"))
@@ -3909,6 +3943,20 @@ async fn agent_pending_action_confirmation_flow_724() {
     let win_resp = if r1.status() == 200 { r1 } else { r2 };
     let win_json: Value = win_resp.json().await.unwrap();
     assert_eq!(win_json["status"], "executed");
+    let poll = |grant: &str| {
+        client
+            .get(format!("{base}/api/v1/agent/actions/{action_id}"))
+            .bearer_auth(grant)
+            .send()
+    };
+    let committed = poll(&alice_act_sja).await.unwrap();
+    assert_eq!(committed.status(), 200);
+    assert_eq!(
+        committed.json::<Value>().await.unwrap()["status"],
+        "executed"
+    );
+    assert_eq!(poll(&second_grant_token).await.unwrap().status(), 404);
+    execution::assert_effects(&owner, &alice_act_grant_id).await;
 
     // Verify dual-layer audit attribution on mailbox_audit_log + agent_audit_log.
     let mb_audit_grant: String = owner
@@ -4209,6 +4257,7 @@ async fn agent_pending_action_confirmation_flow_724() {
         .unwrap()
         .get(0);
     assert_eq!(ent_status, "pending");
+    assert_eq!(poll(&alice_act_sja).await.unwrap().status(), 404);
     owner
         .execute(
             "SELECT public.set_app_entitlement($1, 'mail', TRUE, $1)",
@@ -4235,6 +4284,8 @@ async fn agent_pending_action_confirmation_flow_724() {
         .unwrap()
         .get(0);
     assert_eq!(open_after_revoke, 0);
+    assert_eq!(poll(&alice_act_sja).await.unwrap().status(), 401);
+    execution::assert_effects(&owner, &alice_act_grant_id).await;
     let cancelled_preview: Value = client
         .get(format!("{base}/api/v1/agent/confirm/{}", staged_ids[1]))
         .header("authorization", format!("Bearer {alice_jwt}"))
@@ -5172,6 +5223,7 @@ async fn agent_drive_and_chat_act_confirmation_flow_725() {
         .unwrap()
         .get(0);
     assert!(chat_audit_ok);
+    execution::assert_effects(&owner, &alice_act_grant_id).await;
 
     owner
         .execute(
@@ -5395,6 +5447,36 @@ async fn agent_pending_actions_list_and_session_capability_726() {
     assert!(ids_1.contains(&alice_action_1.as_str()));
     assert!(ids_1.contains(&alice_action_2.as_str()));
     assert_eq!(ids_1.len(), 2);
+
+    // The last row is malformed. Neither endpoint can substitute an empty payload.
+    let last = ids_1.last().unwrap();
+    let payload: String = owner
+        .query_one(
+            "SELECT payload::text FROM public.agent_pending_actions WHERE id=$1::text::uuid",
+            &[last],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let set_payload =
+        "UPDATE public.agent_pending_actions SET payload=$2::text::jsonb WHERE id=$1::text::uuid";
+    owner.execute(set_payload, &[last, &"[]"]).await.unwrap();
+    for path in [
+        "actions?status=pending".to_owned(),
+        format!("confirm/{last}"),
+    ] {
+        let failed = client
+            .get(format!("{base}/api/v1/agent/{path}"))
+            .bearer_auth(&alice_jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(failed.status(), 503, "{path}");
+        let error = failed.json::<Value>().await.unwrap();
+        assert!(error.get("actions").is_none());
+        assert!(error.get("payload").is_none());
+    }
+    owner.execute(set_payload, &[last, &payload]).await.unwrap();
 
     // Reject one action -> pendingCount drops to 1.
     let rej = client

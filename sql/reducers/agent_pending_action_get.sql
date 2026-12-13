@@ -64,7 +64,10 @@ BEGIN
     WHEN v_row.status = 'pending' AND v_row.expires_at <= now() THEN 'expired'
     ELSE v_row.status
   END;
-  IF v_agent_grant_id IS NOT NULL AND (NOT v_enabled OR NOT v_row.grant_active) THEN
+  IF v_agent_grant_id IS NOT NULL AND (
+    NOT v_enabled OR NOT v_row.grant_active
+    OR public.check_user_app_entitlement(p_user_id, split_part(v_row.required_scope, ':', 1)) IS NOT TRUE
+  ) THEN
     RETURN jsonb_build_object('status', 'not_found');
   END IF;
 

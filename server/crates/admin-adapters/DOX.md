@@ -24,12 +24,19 @@ Use the [Agent request and error contracts](../domains/agent/DOX.md) for
 REST commands, OAuth parameters and MCP tools. Check duplicate decoded
 names, repeated filters and malformed escapes before dispatch. Consent
 accepts each parameter once across its camelCase and snake_case spellings.
+Leave OAuth extensions and MCP metadata open. The Agent domain validates
+each named MCP argument and its aliases before invoking the tool.
+
+The [Agent admin adapter](src/admin_agent.rs) limits each body to 256 KiB.
+Check permissions before parsing the route's filters and closed JSON command.
+An absent grant-revocation body is valid. A supplied body must be an object.
 
 REST uses Problem Details. Preserve `required_factors` for step-up and
-`X-Operation-ID` on an uncertain commit. OAuth errors retain their own
-envelope, including malformed queries on the matched `GET` or `HEAD`
-`/api/v1/agent/oauth/authorize` preview. MCP uses JSON-RPC and reports
-an uncertain operation as `operation_id` in the tool error.
+`X-Request-ID` for diagnostics. Only a lost commit reply for an accepted
+human confirmation carries `X-Operation-ID`. Reconcile by reading the same
+action with live authority. OAuth errors retain their own envelope, including
+malformed queries on the matched `GET` or `HEAD` authorize preview. MCP
+tool errors keep the JSON-RPC request ID without offering a receipt lookup.
 
 ## Identity routes
 
