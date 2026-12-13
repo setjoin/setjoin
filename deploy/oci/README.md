@@ -1,0 +1,54 @@
+# Socket-preserving Compose deployment
+
+**HOLD** pending reviewed base and release digests and a live systemd/cgroup
+rehearsal. The resident runtime and application image have separate digests.
+Supply the approved Ubuntu 24.04 SHA-256 hex digest at build time. No image
+reference falls back to a mutable tag.
+
+```sh
+docker build -f deploy/oci/runtime.Dockerfile --build-arg UBUNTU_SHA256="$UBUNTU_SHA256" deploy/oci
+# Resolve the approved published runtime manifest before building the candidate.
+docker build -f deploy/oci/candidate.Dockerfile --build-arg RUNTIME_SHA256="$RUNTIME_SHA256" signed
+```
+
+Use only the [signed payload](../packages/README.md) as the candidate build
+context. Compare the application files exported from the candidate with the
+signed inventory before admitting the OCI digest for indexing. On the target,
+verify **both** OCI references with the independent delivery verifier before
+using either image. Supply those exact hex digests to Compose.
+
+Use a dedicated Linux guest with host networking and writable, delegated
+private cgroups for systemd. Confirm the runtime PID 1 can create service
+cgroups and mount namespaces under the host policy. The runtime needs
+SYS_ADMIN for systemd isolation. Never mount the host cgroup tree writable
+or share the daemon socket. Keep the host application service stopped on
+this topology. Provide a matching service UID and writable search directory.
+
+* Under `/etc/setjoin/oci/units` install the host-rendered, enabled units and
+  target links from the unified catalog. Keep the required `setjoind.socket`
+  and the configured subset of `https`, `imap`, `imaps`, `smtp`, `smtps`,
+  `submission` and `federation` targeting the same notify service. Use the
+  runtime paths in the rendered service.
+* Place only the six runtime environment projections and referenced runtime
+  certificates in `/etc/setjoin/oci/projections`. The separate private
+  `owner/db-credentials.env` contains the direct DB_OWNER_DSN and is mounted
+  read-only only during migration. Provide root-only recovery files named
+  `access`, `secret`, `hmac` and `encryption` under `/etc/setjoin/oci/recovery`.
+* Stage the verified candidate under `/opt/setjoin/releases` using the host
+  controller. The runtime sees the parent mount so relative symlink changes
+  appear without a new container. Preserve its existing systemd PID 1.
+* With the host lock and pending receipt held, the host controller connects
+  dedicated pipes to `docker compose -f deploy/oci/compose.yml --profile upgrade run --rm -T --no-deps migrate`.
+  Use the same bounded digest-correlated prepared, continue, schemaReady and
+  activated exchange as the native hook. The job has no activation authority.
+  Do not enable the profile during normal startup.
+* On additive schema readiness, the host atomically replaces the relative
+  current link and runs `docker compose -f deploy/oci/compose.yml exec -T runtime systemctl restart setjoind.service`.
+  Confirm new executable, PID, readiness, JWKS, schema and unchanged socket
+  invocation IDs before acknowledgement. Maintenance transitions require the
+  same backup proof, drain and activation fence as the host lifecycle.
+
+Compose provides the two processes and mounts. The host must orchestrate
+the exchange and verify the transition. Keep rollout disabled until a
+disposable guest demonstrates the handoff with concurrent connections on
+every enabled listener. Runtime image replacement requires separate maintenance.

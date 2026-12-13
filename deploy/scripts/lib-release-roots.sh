@@ -1,30 +1,23 @@
 #!/usr/bin/env bash
-# Release trust roots for `setjoin-updater adopt-current-layout` (#507).
-# The updater authenticates an existing managed `current` release against the
-# vendor's PUBLIC release roots (not secret). The release package ships them as
-# <archive-root>/server/release-roots.json (built from SETJOIN_RELEASE_TRUST_ROOTS, see
-# scripts/deploy/package-server-release.sh); this installs them root-owned 0644 BEFORE
-# adoption runs, on first install and on every upgrade. Sourced by install.sh;
-# needs die/info from the caller.
+# The bootstrap verifier and its schema 1 release pins are provisioned outside
+# the package. Never copy a package keyring over the host's approved roots.
+verify_release_roots() {
+  if [[ $# != 0 || -v SETJOIN_RELEASE_TRUST_ROOTS ]]; then
+    echo 'release roots cannot be overridden' >&2
+    return 1
+  fi
+  /usr/bin/python3 -IB - <<'PY'
+import sys
+sys.path.insert(0, "/usr/local/lib/setjoin/bootstrap")
+from trust import host_keys
+host_keys()
+PY
+}
 
-# install_release_roots PACKAGE_COPY DEST INSTALL_DIR
 install_release_roots() {
-  local src=$1 dest=$2 install_dir=$3 tmp
-  if [ -f "$src" ] && [ ! -L "$src" ]; then
-    [ -s "$src" ] || die "release trust roots in the package ($src) are empty."
-    install -d -m 0755 -o root -g root "$(dirname -- "$dest")"
-    tmp=$(mktemp "$dest.XXXXXXXX") || die "cannot stage release trust roots next to $dest."
-    install -m 0644 -o root -g root "$src" "$tmp" && mv -f -- "$tmp" "$dest" \
-      || { rm -f -- "$tmp"; die "could not install release trust roots to $dest."; }
-    info "Release trust roots installed at $dest."
-    return 0
+  if [[ $# != 3 || $2 != /etc/setjoin/release-roots.json || -e $1 || -L $1 ]]; then
+    echo 'only independently provisioned release roots are allowed' >&2
+    return 1
   fi
-  if [ -f "$dest" ] && [ ! -L "$dest" ] && [ "$(stat -c %u -- "$dest")" = 0 ]; then
-    info "Using operator-provisioned release trust roots at $dest."
-    return 0
-  fi
-  if [ -L "$install_dir/current" ]; then
-    die "this install already runs a managed release, and adopting it requires the vendor release trust roots, which this package does not contain. Place the vendor's release-roots.json (public keys, root-owned, mode 0644) at $dest, or use a release package built with SETJOIN_RELEASE_TRUST_ROOTS, then re-run the installer."
-  fi
-  info "No release trust roots present (first install of a flat layout needs none)."
+  verify_release_roots
 }

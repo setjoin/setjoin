@@ -1,0 +1,50 @@
+# Use a delegated, writable private cgroup subtree on the systemd-capable host.
+# The resident manager owns the rendered socket units throughout binary upgrades.
+services:
+  runtime:
+    image: ghcr.io/setjoin/runtime@sha256:${RUNTIME_SHA256:?verified runtime digest required}
+    entrypoint: ["/sbin/init"]
+    network_mode: host
+    cgroup: private
+    cap_add: [SYS_ADMIN]
+    stop_signal: SIGRTMIN+3
+    stop_grace_period: 60s
+    tmpfs:
+      - /run
+      - /run/lock
+      - /tmp
+    volumes:
+      - /opt/setjoin:/opt/setjoin:ro
+      - /etc/setjoin/oci/units:/etc/systemd/system:ro
+      - /etc/setjoin/oci/projections:/etc/setjoin:ro
+      - /var/lib/setjoin:/var/lib/setjoin:ro
+      - /var/lib/setjoin/search:/var/lib/setjoin/search:rw
+
+  migrate:
+    profiles: ["upgrade"]
+    image: ghcr.io/setjoin/candidate@sha256:${CANDIDATE_SHA256:?verified candidate digest required}
+    entrypoint: ["/candidate/mailctl"]
+    command: ["schema", "apply", "--yes", "--handoff", "--package", "/candidate"]
+    network_mode: host
+    restart: "no"
+    stdin_open: true
+    tty: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp
+    environment:
+      BACKUP_ENDPOINT: ${BACKUP_ENDPOINT:-}
+      BACKUP_REGION: ${BACKUP_REGION:-}
+      BACKUP_BUCKET: ${BACKUP_BUCKET:-}
+      BACKUP_ACCESS_KEY_FILE: /run/recovery/access
+      BACKUP_SECRET_KEY_FILE: /run/recovery/secret
+      RECOVERY_SET_HMAC_KEY_FILE: /run/recovery/hmac
+      DB_ENCRYPTION_KEY_FILE: /run/recovery/encryption
+    volumes:
+      - /opt/setjoin:/opt/setjoin:ro
+      - /var/lib/setjoin:/var/lib/setjoin:rw
+      - /etc/setjoin/release-roots.json:/etc/setjoin/release-roots.json:ro
+      - /etc/setjoin/oci/owner:/etc/setjoin/db-credentials.d:ro
+      - /etc/setjoin/oci/recovery:/run/recovery:ro

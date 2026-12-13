@@ -1,0 +1,9 @@
+Package: setjoin
+Version: @VERSION@-1
+Architecture: @ARCH@
+Maintainer: Setjoin <setjoin@users.noreply.github.com>
+Section: mail
+Priority: optional
+Depends: bash, python3, systemd
+Description: Setjoin unified server and matching operator tools
+ Immutable application generation for the Setjoin host lifecycle controller.
