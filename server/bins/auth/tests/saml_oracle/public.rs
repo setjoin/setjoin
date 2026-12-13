@@ -1,11 +1,14 @@
 //! SP sign-in, metadata, alias and malformed ACS paths.
 use crate::saml::*;
-use base64::{engine::general_purpose::{STANDARD,URL_SAFE_NO_PAD},Engine};
-use flows::{ENTITY,access,sp_session,encoded_idp};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
+use flows::{access, encoded_idp, sp_session, ENTITY};
 use observation::Watch;
 
-pub async fn login(kind:&str)->Result<(),Err>{
-    let _serial=SERIAL.lock().await;
+pub async fn login(kind: &str) -> Result<(), Err> {
+    let _serial = SERIAL.lock().await;
     let entity = if kind == "encoded" {
         "https://idp.idfed3.test/path"
     } else {
@@ -19,52 +22,89 @@ pub async fn login(kind:&str)->Result<(),Err>{
             entity
         })
     );
-    for outer in [false,true]{
-        let binding=if kind=="post"{"POST"}else{"Redirect"};
-        let env=flows::Env::configured(outer,binding,entity).await?;
-    let foreign = if kind == "cross-tenant" {
-        Some(setjoin_conformance::fixture::account(&env.c, "idfed3-foreign-public").await?)
-    } else {
-        None
-    };
-    let result=async{
-        let cookie=if kind=="session"{format!("token={}",sp_session("https://auth.idfed3.test")?)}else if kind=="foreign-session"{format!("token={}",sp_session("https://foreign.idfed3.test")?)}else if kind=="invalid-session"{let token=sp_session("https://auth.idfed3.test")?;let p:Vec<_>=token.split('.').collect();let mut sig=URL_SAFE_NO_PAD.decode(p[2])?;sig[0]^=1;format!("token={}.{}.{}",p[0],p[1],URL_SAFE_NO_PAD.encode(sig))}else if let Some(foreign)=&foreign{format!("access_token={}",access(&env.c,foreign.user,"aal2","idfed3-public").await?)}else{String::new()};
-        let headers=if cookie.is_empty(){Vec::new()}else{vec![("cookie",cookie.as_str())]};
-        let owners=foreign.iter().collect::<Vec<_>>();
-        let watch=Watch::start(&env,&owners).await?;
-        let response=request(env.gw.addr,"GET",&path,String::new(),&headers).await?;
-        match kind{
-            "invalid-input"=>verify(&path,response,not_found())?,
-            "session"=>verify(&path,response,tracking::session("GET",None))?,
-            _=>tracking::login(response,watch.started,entity,&path,kind=="post",false)?,
+    for outer in [false, true] {
+        let binding = if kind == "post" { "POST" } else { "Redirect" };
+        let env = flows::Env::configured(outer, binding, entity).await?;
+        let foreign = if kind == "cross-tenant" {
+            Some(setjoin_conformance::fixture::account(&env.c, "idfed3-foreign-public").await?)
+        } else {
+            None
+        };
+        let result = async {
+            let cookie = if kind == "session" {
+                format!("token={}", sp_session("https://auth.idfed3.test")?)
+            } else if kind == "foreign-session" {
+                format!("token={}", sp_session("https://foreign.idfed3.test")?)
+            } else if kind == "invalid-session" {
+                let token = sp_session("https://auth.idfed3.test")?;
+                let p: Vec<_> = token.split('.').collect();
+                let mut sig = URL_SAFE_NO_PAD.decode(p[2])?;
+                sig[0] ^= 1;
+                format!("token={}.{}.{}", p[0], p[1], URL_SAFE_NO_PAD.encode(sig))
+            } else if let Some(foreign) = &foreign {
+                format!(
+                    "access_token={}",
+                    access(&env.c, foreign.user, "aal2", "idfed3-public").await?
+                )
+            } else {
+                String::new()
+            };
+            let headers = if cookie.is_empty() {
+                Vec::new()
+            } else {
+                vec![("cookie", cookie.as_str())]
+            };
+            let owners = foreign.iter().collect::<Vec<_>>();
+            let watch = Watch::start(&env, &owners).await?;
+            let response = request(env.gw.addr, "GET", &path, String::new(), &headers).await?;
+            match kind {
+                "invalid-input" => verify(&path, response, not_found())?,
+                "session" => verify(&path, response, tracking::session("GET", None))?,
+                _ => tracking::login(
+                    response,
+                    watch.started,
+                    entity,
+                    &path,
+                    kind == "post",
+                    false,
+                )?,
+            }
+            watch.unchanged(&env).await
         }
-        watch.unchanged(&env).await
-    }.await;
-    if let Some(foreign) = foreign {
-        setjoin_conformance::fixture::remove(&env.c, &foreign).await?;
-    }
-    env.close().await?;
+        .await;
+        if let Some(foreign) = foreign {
+            setjoin_conformance::fixture::remove(&env.c, &foreign).await?;
+        }
+        env.close().await?;
         result?;
     }
     Ok(())
 }
 
-fn wrong_method(allow:&str)->Expected{
-    (405,json!({"content-type":"text/plain; charset=utf-8","x-content-type-options":"nosniff","allow":allow}),json!("Method Not Allowed\n"))
+fn wrong_method(allow: &str) -> Expected {
+    (
+        405,
+        json!({"content-type":"text/plain; charset=utf-8","x-content-type-options":"nosniff","allow":allow}),
+        json!("Method Not Allowed\n"),
+    )
 }
 
-pub async fn route(group:&str,kind:&str)->Result<(),Err>{
-    let _serial=SERIAL.lock().await;
+pub async fn route(group: &str, kind: &str) -> Result<(), Err> {
+    let _serial = SERIAL.lock().await;
     // The mux and GET-link alias are gateway registrations only.
-    let mounts:&[bool]=if matches!(group,"mux"|"alias"){&[true]}else{&[false,true]};
-    for &outer in mounts{
-        let env=flows::Env::start(outer).await?;
-    let foreign = if kind == "cross-tenant" {
-        Some(setjoin_conformance::fixture::account(&env.c, "idfed3-foreign-public").await?)
+    let mounts: &[bool] = if matches!(group, "mux" | "alias") {
+        &[true]
     } else {
-        None
+        &[false, true]
     };
-    let result=async{
+    for &outer in mounts {
+        let env = flows::Env::start(outer).await?;
+        let foreign = if kind == "cross-tenant" {
+            Some(setjoin_conformance::fixture::account(&env.c, "idfed3-foreign-public").await?)
+        } else {
+            None
+        };
+        let result=async{
         let entity=if kind=="invalid-input"{"missing"}else{ENTITY};
         let (method,path)=match group {
             "acs"=>("POST",format!("/auth/saml/{entity}/acs")),
@@ -100,10 +140,10 @@ pub async fn route(group:&str,kind:&str)->Result<(),Err>{
         }
         Ok::<(),Err>(())
     }.await;
-    if let Some(foreign) = foreign {
-        setjoin_conformance::fixture::remove(&env.c, &foreign).await?;
-    }
-    env.close().await?;
+        if let Some(foreign) = foreign {
+            setjoin_conformance::fixture::remove(&env.c, &foreign).await?;
+        }
+        env.close().await?;
         result?;
     }
     Ok(())

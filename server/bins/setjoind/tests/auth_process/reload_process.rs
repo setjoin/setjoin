@@ -1,12 +1,12 @@
 //! SIGHUP and HTTP must agree on one live internal-key generation.
-use super::{AuthFixture,run_case};
-use serde_json::{json,Value};
-use setjoin_conformance::{check,fixture};
-use sha2::{Digest,Sha256};
+use super::{run_case, AuthFixture};
+use serde_json::{json, Value};
+use setjoin_conformance::{check, fixture};
+use sha2::{Digest, Sha256};
 
-fn start(fx:&AuthFixture,command:&mut Command) -> super::OwnedChild {
+fn start(fx: &AuthFixture, command: &mut Command) -> super::OwnedChild {
     if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
-        command.env("LLVM_PROFILE_FILE",profile);
+        command.env("LLVM_PROFILE_FILE", profile);
     }
     fx.start(command)
 }
@@ -51,12 +51,13 @@ async fn response_at(
     for line in head.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':') {
             let k = k.to_ascii_lowercase();
-            if k=="content-length" && v.trim().parse::<usize>()!=Ok(body.len()){
-                return Err(format!("{path} length mismatch"))
+            if k == "content-length" && v.trim().parse::<usize>() != Ok(body.len()) {
+                return Err(format!("{path} length mismatch"));
             }
-            if !matches!(k.as_str(), "date" | "connection" | "content-length") &&
-               headers.insert(k.clone(),json!(v.trim())).is_some() {
-                return Err(format!("{path} duplicate header {k}"))
+            if !matches!(k.as_str(), "date" | "connection" | "content-length")
+                && headers.insert(k.clone(), json!(v.trim())).is_some()
+            {
+                return Err(format!("{path} duplicate header {k}"));
             }
         }
     }
@@ -82,7 +83,7 @@ async fn run(empty: bool) {
             },
         )
         .unwrap();
-        let mut child = start(fx,fx.command().env("SETJOIN_CONFIG", &file));
+        let mut child = start(fx, fx.command().env("SETJOIN_CONFIG", &file));
         let result = check_reload(fx, &mut child, &file, empty).await;
         fx.stop(&mut child);
         assert!(result.is_ok(), "{result:?}");
@@ -92,9 +93,13 @@ async fn run(empty: bool) {
 
 async fn assert_private_routes_unmounted(addr: std::net::SocketAddr) -> Result<(), String> {
     for path in ["/auth/scim/disable", "/admin/reload"] {
-        let response=response_at(addr,"new-internal-key",path).await?;
-        check::same(path,&json!({"status":404,"body":"404 page not found\n",
-                "headers":{"content-type":"text/plain; charset=utf-8","x-content-type-options":"nosniff"}}),&response)?;
+        let response = response_at(addr, "new-internal-key", path).await?;
+        check::same(
+            path,
+            &json!({"status":404,"body":"404 page not found\n",
+                "headers":{"content-type":"text/plain; charset=utf-8","x-content-type-options":"nosniff"}}),
+            &response,
+        )?;
     }
     Ok(())
 }
@@ -214,21 +219,41 @@ async fn login_and_refresh_survive_graceful_restarts() {
     }).await;
 }
 
-async fn post(fx:&AuthFixture,operation:&str,input:Value)->Value {
-    let response=fx.client.post(format!("http://{}/auth/{operation}",fx.addr))
-        .json(&input).send().await.unwrap();
-    assert_eq!(response.status(),200);
+async fn post(fx: &AuthFixture, operation: &str, input: Value) -> Value {
+    let response = fx
+        .client
+        .post(format!("http://{}/auth/{operation}", fx.addr))
+        .json(&input)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
     assert!(!response.headers().contains_key("cache-control"));
-    assert_eq!(response.headers()["content-type"],"application/json");
-    let cookies=response.headers().get_all("set-cookie").iter().cloned().collect::<Vec<_>>();
-    let body:Value=response.json().await.unwrap();
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let cookies = response
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>();
+    let body: Value = response.json().await.unwrap();
     assert!(body["refresh_token"].is_string());
-    let access=body["access_token"].as_str().expect("access token");
-    check::same(operation,&json!({"access_token":access,"refresh_token":body["refresh_token"],"expires_in":3600}),&body).unwrap();
-    if operation=="login" {
-        assert_eq!(cookies.len(),1);
-        assert!(cookies[0]==format!("access_token={access}; Path=/; Max-Age=3600; HttpOnly; SameSite=Strict"));
-    }else{
+    let access = body["access_token"].as_str().expect("access token");
+    check::same(
+        operation,
+        &json!({"access_token":access,"refresh_token":body["refresh_token"],"expires_in":3600}),
+        &body,
+    )
+    .unwrap();
+    if operation == "login" {
+        assert_eq!(cookies.len(), 1);
+        assert!(
+            cookies[0]
+                == format!(
+                    "access_token={access}; Path=/; Max-Age=3600; HttpOnly; SameSite=Strict"
+                )
+        );
+    } else {
         assert!(cookies.is_empty());
     }
     body

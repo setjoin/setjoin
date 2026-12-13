@@ -318,7 +318,8 @@ async fn preview(mut r: Request<Body>, out: &Out<'_>) -> Response<Body> {
                 .skip(1)
                 .take(3)
                 .map(|row| csv::record_text(row).map(|fields| strings_json(&fields)))
-                .collect::<Result<Vec<_>, _>>() else {
+                .collect::<Result<Vec<_>, _>>()
+            else {
                 return status_problem(400, "invalid upload", out.c.scheme, &out.id);
             };
             format!("[{}]", rows.join(","))
@@ -455,8 +456,15 @@ async fn import_csv(
         owner,
         book,
     };
-    let (imported, skipped, errors) =
-        run_csv(&ctx, data.as_bytes(), mapping, &strategy, &dialect, canonical).await;
+    let (imported, skipped, errors) = run_csv(
+        &ctx,
+        data.as_bytes(),
+        mapping,
+        &strategy,
+        &dialect,
+        canonical,
+    )
+    .await;
     if imported > 0 {
         ctx.notify().await;
     }

@@ -2,145 +2,278 @@
 //! The signed URI, registration, flow and relay must agree with the issued
 //! request. Neither binding may publish extra cookies, fields or redirects.
 use super::*;
-use base64::{engine::general_purpose::{STANDARD,URL_SAFE_NO_PAD},Engine};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
 use std::io::Read;
 
-const ROOT:&str="https://auth.idfed3.test";
-const ISSUER:&str="https://auth.idfed3.test/saml/metadata";
-const DESTINATION:&str="https://idp.idfed3.test/sso";
-const POST:&str="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST";
-const ALGORITHM:&str="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
-const CERT:&[u8]=include_bytes!("../../../../tests/conformance/identity-saml/sp-cert.pem");
-const PUBLIC:&[u8]=include_bytes!("../../../../tests/conformance/identity-saml/sp-public.der");
+const ROOT: &str = "https://auth.idfed3.test";
+const ISSUER: &str = "https://auth.idfed3.test/saml/metadata";
+const DESTINATION: &str = "https://idp.idfed3.test/sso";
+const POST: &str = "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST";
+const ALGORITHM: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
+const CERT: &[u8] = include_bytes!("../../../../tests/conformance/identity-saml/sp-cert.pem");
+const PUBLIC: &[u8] = include_bytes!("../../../../tests/conformance/identity-saml/sp-public.der");
 
-pub fn metadata()->Result<Expected,Err>{
-    let cert=STANDARD.encode(openssl::x509::X509::from_pem(CERT)?.to_der()?);
-    let xml=format!(concat!(
-        r#"<EntityDescriptor xmlns="urn:oasis:names:tc:SAML:2.0:metadata" entityID="{}">"#,
-        r#"<SPSSODescriptor AuthnRequestsSigned="true" WantAssertionsSigned="true" protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">"#,
-        r##"<KeyDescriptor use="signing"><KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#"><X509Data><X509Certificate>{}</X509Certificate></X509Data></KeyInfo></KeyDescriptor>"##,
-        r#"<AssertionConsumerService Binding="{}" Location="{}/auth/saml/idfed3/acs" index="1" isDefault="true"/>"#,
-        "</SPSSODescriptor></EntityDescriptor>"),ISSUER,cert,POST,ROOT);
-    Ok((200,json!({"content-type":"application/samlmetadata+xml","cache-control":"no-store"}),json!(xml)))
+pub fn metadata() -> Result<Expected, Err> {
+    let cert = STANDARD.encode(openssl::x509::X509::from_pem(CERT)?.to_der()?);
+    let xml = format!(
+        concat!(
+            r#"<EntityDescriptor xmlns="urn:oasis:names:tc:SAML:2.0:metadata" entityID="{}">"#,
+            r#"<SPSSODescriptor AuthnRequestsSigned="true" WantAssertionsSigned="true" protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">"#,
+            r##"<KeyDescriptor use="signing"><KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#"><X509Data><X509Certificate>{}</X509Certificate></X509Data></KeyInfo></KeyDescriptor>"##,
+            r#"<AssertionConsumerService Binding="{}" Location="{}/auth/saml/idfed3/acs" index="1" isDefault="true"/>"#,
+            "</SPSSODescriptor></EntityDescriptor>"
+        ),
+        ISSUER, cert, POST, ROOT
+    );
+    Ok((
+        200,
+        json!({"content-type":"application/samlmetadata+xml","cache-control":"no-store"}),
+        json!(xml),
+    ))
 }
 
-pub fn session(method:&str,cookie:Option<&str>)->Expected{
-    let mut headers=json!({"location":"/"});
-    if let Some(cookie)=cookie{headers["set-cookie"]=json!([cookie]);}
-    let text=if method=="GET"{
-        headers["content-type"]=json!("text/html; charset=utf-8");
+pub fn session(method: &str, cookie: Option<&str>) -> Expected {
+    let mut headers = json!({"location":"/"});
+    if let Some(cookie) = cookie {
+        headers["set-cookie"] = json!([cookie]);
+    }
+    let text = if method == "GET" {
+        headers["content-type"] = json!("text/html; charset=utf-8");
         "<a href=\"/\">Found</a>.\n\n"
-    }else{""};
-    (302,headers,json!(text))
+    } else {
+        ""
+    };
+    (302, headers, json!(text))
 }
 
-pub fn login(reply:Reply,started:i64,entity:&str,path:&str,post:bool,legacy:bool)->Result<(),Err>{
-    let spec=Tracking{started,entity,path,post,legacy,link:None};
+pub fn login(
+    reply: Reply,
+    started: i64,
+    entity: &str,
+    path: &str,
+    post: bool,
+    legacy: bool,
+) -> Result<(), Err> {
+    let spec = Tracking {
+        started,
+        entity,
+        path,
+        post,
+        legacy,
+        link: None,
+    };
     spec.verify(reply)
 }
 
-pub fn link(reply:Reply,started:i64,id:&str,cookie:&str)->Result<(),Err>{
-    let spec=Tracking{started,entity:flows::ENTITY,path:"/auth/saml/idfed3/link",post:false,legacy:false,link:Some((id,cookie))};
+pub fn link(reply: Reply, started: i64, id: &str, cookie: &str) -> Result<(), Err> {
+    let spec = Tracking {
+        started,
+        entity: flows::ENTITY,
+        path: "/auth/saml/idfed3/link",
+        post: false,
+        legacy: false,
+        link: Some((id, cookie)),
+    };
     spec.verify(reply)
 }
 
-struct Tracking<'a>{
-    started:i64,
-    entity:&'a str,
-    path:&'a str,
-    post:bool,
-    legacy:bool,
-    link:Option<(&'a str,&'a str)>,
+struct Tracking<'a> {
+    started: i64,
+    entity: &'a str,
+    path: &'a str,
+    post: bool,
+    legacy: bool,
+    link: Option<(&'a str, &'a str)>,
 }
 
-impl Tracking<'_>{
-    fn signature(&self,input:&[u8],signature:&[u8])->Result<(),Err>{
-        let (algorithm,public)=if self.legacy{
-            (&ring::signature::RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
-                include_bytes!("../../../../tests/conformance/identity-saml/legacy-sp-public.der").as_slice())
-        }else{(&ring::signature::RSA_PKCS1_2048_8192_SHA256,PUBLIC)};
-        ring::signature::UnparsedPublicKey::new(algorithm,public)
-            .verify(input,signature).map_err(|_|"SAML signature invalid".into())
-    }
-
-    fn verify(&self,reply:Reply)->Result<(),Err>{
-        let mut cookies=vec![];
-        if let Some((_,cookie))=self.link{cookies.push(cookie.to_owned());}
-        let cookie=reply.1["set-cookie"][cookies.len()].as_str().ok_or("no SAML tracking cookie")?;
-        let (relay,token)=cookie.strip_prefix("saml_").and_then(|s|s.split(';').next()).and_then(|s|s.split_once('=')).ok_or("wrong tracking cookie")?;
-        if URL_SAFE_NO_PAD.decode(relay)?.len()!=42{return Err("tracking entropy differs".into())}
-        let parts=token.split('.').collect::<Vec<_>>();
-        let [protected,payload,signature]=parts.as_slice() else{return Err("invalid tracking JWT".into())};
-        self.signature(format!("{protected}.{payload}").as_bytes(),&URL_SAFE_NO_PAD.decode(signature)?)?;
-        let header:Value=serde_json::from_slice(&URL_SAFE_NO_PAD.decode(protected)?)?;
-        check::same("tracking header",&json!({"alg":"RS256","typ":"JWT"}),&header)?;
-        let claims:Value=serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload)?)?;
-        let id=claims["id"].as_str().ok_or("missing request ID")?;
-        if id.len()!=43 || !id.starts_with("id-") || !id[3..].bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()){
-            return Err("request ID format differs".into())
-        }
-        let iat=claims["iat"].as_i64().filter(|n|(self.started..=jiff::Timestamp::now().as_second()).contains(n)).ok_or("invalid tracking issue time")?;
-        let registration=if self.entity=="idfed3-sentinel"{34102}else{34101};
-        let purpose=if self.link.is_some(){"link"}else{"login"};
-        check::same("tracking claims",&json!({"iss":ROOT,"sub":relay,"aud":[ROOT],"exp":iat+90,"nbf":iat,"iat":iat,
-            "id":id,"uri":self.path,"saml-authn-request":true,"purpose":purpose,"reg":registration,
-            "flow":self.link.map(|(flow,_)|flow)}),&claims)?;
-
-        let segment=self.entity.replace('/',"%2F");
-        let scope=format!("/auth/saml/{segment}/acs");
-        cookies.push(format!("saml_{relay}={token}; Path={scope}; Max-Age=90; HttpOnly; SameSite=None; Secure"));
-        let (xml,expected)=if self.post{
-            self.post_binding(&reply.2,id,relay,&cookies)?
-        }else{
-            self.redirect(&reply.1,relay,&cookies)?
+impl Tracking<'_> {
+    fn signature(&self, input: &[u8], signature: &[u8]) -> Result<(), Err> {
+        let (algorithm, public) = if self.legacy {
+            (
+                &ring::signature::RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
+                include_bytes!("../../../../tests/conformance/identity-saml/legacy-sp-public.der")
+                    .as_slice(),
+            )
+        } else {
+            (&ring::signature::RSA_PKCS1_2048_8192_SHA256, PUBLIC)
         };
-        let instant=attribute(&xml,"IssueInstant")?;
-        if instant.parse::<jiff::Timestamp>()?.as_second()!=iat || !instant.ends_with('Z'){
-            return Err("request and tracking timestamps disagree".into())
+        ring::signature::UnparsedPublicKey::new(algorithm, public)
+            .verify(input, signature)
+            .map_err(|_| "SAML signature invalid".into())
+    }
+
+    fn verify(&self, reply: Reply) -> Result<(), Err> {
+        let mut cookies = vec![];
+        if let Some((_, cookie)) = self.link {
+            cookies.push(cookie.to_owned());
         }
-        let expected_xml=format!(concat!(
-            r#"<samlp:AuthnRequest xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" "#,
-            r#"ID="{}" Version="2.0" IssueInstant="{}" Destination="{}" AssertionConsumerServiceURL="{}{}" ProtocolBinding="{}">"#,
-            r#"<saml:Issuer Format="urn:oasis:names:tc:SAML:2.0:nameid-format:entity">{}</saml:Issuer>"#,
-            r#"<samlp:NameIDPolicy AllowCreate="true"/></samlp:AuthnRequest>"#),
-            id,instant,DESTINATION,ROOT,scope,POST,ISSUER);
-        if xml!=expected_xml{return Err("unexpected AuthnRequest envelope".into())}
-        verify(self.path,reply,expected)
+        let cookie = reply.1["set-cookie"][cookies.len()]
+            .as_str()
+            .ok_or("no SAML tracking cookie")?;
+        let (relay, token) = cookie
+            .strip_prefix("saml_")
+            .and_then(|s| s.split(';').next())
+            .and_then(|s| s.split_once('='))
+            .ok_or("wrong tracking cookie")?;
+        if URL_SAFE_NO_PAD.decode(relay)?.len() != 42 {
+            return Err("tracking entropy differs".into());
+        }
+        let parts = token.split('.').collect::<Vec<_>>();
+        let [protected, payload, signature] = parts.as_slice() else {
+            return Err("invalid tracking JWT".into());
+        };
+        self.signature(
+            format!("{protected}.{payload}").as_bytes(),
+            &URL_SAFE_NO_PAD.decode(signature)?,
+        )?;
+        let header: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(protected)?)?;
+        check::same(
+            "tracking header",
+            &json!({"alg":"RS256","typ":"JWT"}),
+            &header,
+        )?;
+        let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload)?)?;
+        let id = claims["id"].as_str().ok_or("missing request ID")?;
+        if id.len() != 43
+            || !id.starts_with("id-")
+            || !id[3..]
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err("request ID format differs".into());
+        }
+        let iat = claims["iat"]
+            .as_i64()
+            .filter(|n| (self.started..=jiff::Timestamp::now().as_second()).contains(n))
+            .ok_or("invalid tracking issue time")?;
+        let registration = if self.entity == "idfed3-sentinel" {
+            34102
+        } else {
+            34101
+        };
+        let purpose = if self.link.is_some() { "link" } else { "login" };
+        check::same(
+            "tracking claims",
+            &json!({"iss":ROOT,"sub":relay,"aud":[ROOT],"exp":iat+90,"nbf":iat,"iat":iat,
+            "id":id,"uri":self.path,"saml-authn-request":true,"purpose":purpose,"reg":registration,
+            "flow":self.link.map(|(flow,_)|flow)}),
+            &claims,
+        )?;
+
+        let segment = self.entity.replace('/', "%2F");
+        let scope = format!("/auth/saml/{segment}/acs");
+        cookies.push(format!(
+            "saml_{relay}={token}; Path={scope}; Max-Age=90; HttpOnly; SameSite=None; Secure"
+        ));
+        let (xml, expected) = if self.post {
+            self.post_binding(&reply.2, id, relay, &cookies)?
+        } else {
+            self.redirect(&reply.1, relay, &cookies)?
+        };
+        let instant = attribute(&xml, "IssueInstant")?;
+        if instant.parse::<jiff::Timestamp>()?.as_second() != iat || !instant.ends_with('Z') {
+            return Err("request and tracking timestamps disagree".into());
+        }
+        let expected_xml = format!(
+            concat!(
+                r#"<samlp:AuthnRequest xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" "#,
+                r#"ID="{}" Version="2.0" IssueInstant="{}" Destination="{}" AssertionConsumerServiceURL="{}{}" ProtocolBinding="{}">"#,
+                r#"<saml:Issuer Format="urn:oasis:names:tc:SAML:2.0:nameid-format:entity">{}</saml:Issuer>"#,
+                r#"<samlp:NameIDPolicy AllowCreate="true"/></samlp:AuthnRequest>"#
+            ),
+            id, instant, DESTINATION, ROOT, scope, POST, ISSUER
+        );
+        if xml != expected_xml {
+            return Err("unexpected AuthnRequest envelope".into());
+        }
+        verify(self.path, reply, expected)
     }
 
-    fn redirect(&self,headers:&Value,relay:&str,cookies:&[String])->Result<(String,Expected),Err>{
-        let location=headers["location"].as_str().ok_or("no SAML redirect")?;
-        let query=location.split_once('?').ok_or("missing redirect query")?.1;
-        let (signed,_)=query.rsplit_once("&Signature=").ok_or("missing signature")?;
-        let fields=form_urlencoded::parse(query.as_bytes()).collect::<Vec<_>>();
-        let [(_,request),_,_,(_,signature)]=fields.as_slice() else{return Err("redirect field count".into())};
-        self.signature(signed.as_bytes(),&STANDARD.decode(signature.as_bytes())?)?;
-        let query=form_urlencoded::Serializer::new(String::new()).extend_pairs([
-            ("SAMLRequest",request.as_ref()),("RelayState",relay),("SigAlg",ALGORITHM),("Signature",signature.as_ref())]).finish();
-        let compressed=STANDARD.decode(request.as_bytes())?;
-        let mut xml=String::new();
+    fn redirect(
+        &self,
+        headers: &Value,
+        relay: &str,
+        cookies: &[String],
+    ) -> Result<(String, Expected), Err> {
+        let location = headers["location"].as_str().ok_or("no SAML redirect")?;
+        let query = location.split_once('?').ok_or("missing redirect query")?.1;
+        let (signed, _) = query
+            .rsplit_once("&Signature=")
+            .ok_or("missing signature")?;
+        let fields = form_urlencoded::parse(query.as_bytes()).collect::<Vec<_>>();
+        let [(_, request), _, _, (_, signature)] = fields.as_slice() else {
+            return Err("redirect field count".into());
+        };
+        self.signature(signed.as_bytes(), &STANDARD.decode(signature.as_bytes())?)?;
+        let query = form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("SAMLRequest", request.as_ref()),
+                ("RelayState", relay),
+                ("SigAlg", ALGORITHM),
+                ("Signature", signature.as_ref()),
+            ])
+            .finish();
+        let compressed = STANDARD.decode(request.as_bytes())?;
+        let mut xml = String::new();
         flate2::read::DeflateDecoder::new(compressed.as_slice()).read_to_string(&mut xml)?;
-        Ok((xml,(302,json!({"location":format!("{DESTINATION}?{query}"),"set-cookie":cookies}),json!(""))))
+        Ok((
+            xml,
+            (
+                302,
+                json!({"location":format!("{DESTINATION}?{query}"),"set-cookie":cookies}),
+                json!(""),
+            ),
+        ))
     }
 
-    fn post_binding(&self,raw:&str,id:&str,relay:&str,cookies:&[String])->Result<(String,Expected),Err>{
-        let encoded=raw.split_once("name=\"SAMLRequest\" value=\"").and_then(|(_,rest)|rest.split_once('"')).ok_or("missing POST form")?.0;
-        let bytes=STANDARD.decode(html_escape::decode_html_entities(encoded).as_bytes())?;
-        let encoded=STANDARD.encode(&bytes).replace('+',"&#43;");
-        let mut xml=String::from_utf8(bytes)?;
-        verify_post_xml_signature(&xml,id,CERT,&|input,signature|self.signature(input,signature))?;
-        let first=xml.find("<ds:Signature ").ok_or("missing signed element")?;
-        let last=xml.find("</ds:Signature>").ok_or("missing end of signature")?+"</ds:Signature>".len();
-        if !xml[..first].ends_with("</saml:Issuer>"){return Err("signature position".into())}
-        xml.replace_range(first..last,"");
-        let html=format!(concat!(
-            r#"<!DOCTYPE html><html><body><form method="post" action="{}" id="SAMLRequestForm">"#,
-            r#"<input type="hidden" name="SAMLRequest" value="{}" /><input type="hidden" name="RelayState" value="{}" />"#,
-            r#"<input id="SAMLSubmitButton" type="submit" value="Submit" /></form>"#,
-            r#"<script>document.getElementById('SAMLSubmitButton').style.visibility="hidden";document.getElementById('SAMLRequestForm').submit();</script></body></html>"#),
-            DESTINATION,encoded,relay);
+    fn post_binding(
+        &self,
+        raw: &str,
+        id: &str,
+        relay: &str,
+        cookies: &[String],
+    ) -> Result<(String, Expected), Err> {
+        let encoded = raw
+            .split_once("name=\"SAMLRequest\" value=\"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .ok_or("missing POST form")?
+            .0;
+        let bytes = STANDARD.decode(html_escape::decode_html_entities(encoded).as_bytes())?;
+        let encoded = STANDARD.encode(&bytes).replace('+', "&#43;");
+        let mut xml = String::from_utf8(bytes)?;
+        verify_post_xml_signature(&xml, id, CERT, &|input, signature| {
+            self.signature(input, signature)
+        })?;
+        let first = xml.find("<ds:Signature ").ok_or("missing signed element")?;
+        let last = xml
+            .find("</ds:Signature>")
+            .ok_or("missing end of signature")?
+            + "</ds:Signature>".len();
+        if !xml[..first].ends_with("</saml:Issuer>") {
+            return Err("signature position".into());
+        }
+        xml.replace_range(first..last, "");
+        let html = format!(
+            concat!(
+                r#"<!DOCTYPE html><html><body><form method="post" action="{}" id="SAMLRequestForm">"#,
+                r#"<input type="hidden" name="SAMLRequest" value="{}" /><input type="hidden" name="RelayState" value="{}" />"#,
+                r#"<input id="SAMLSubmitButton" type="submit" value="Submit" /></form>"#,
+                r#"<script>document.getElementById('SAMLSubmitButton').style.visibility="hidden";document.getElementById('SAMLRequestForm').submit();</script></body></html>"#
+            ),
+            DESTINATION, encoded, relay
+        );
         let csp="default-src; script-src 'sha256-AjPdJSbZmeWHnEc5ykvJFay8FTWeTeRbs9dutfZ0HqE='; reflected-xss block; referrer no-referrer;";
-        Ok((xml,(200,json!({"content-type":"text/html","content-security-policy":csp,"set-cookie":cookies}),json!(html))))
+        Ok((
+            xml,
+            (
+                200,
+                json!({"content-type":"text/html","content-security-policy":csp,"set-cookie":cookies}),
+                json!(html),
+            ),
+        ))
     }
 }
 
@@ -172,9 +305,14 @@ fn verify_post_xml_signature(
     const RSA_SHA256: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
     const SHA256_URI: &str = "http://www.w3.org/2001/04/xmlenc#sha256";
 
-    let cert=openssl::x509::X509::from_pem(certificate_pem)?;
-    let expected=format!("<ds:X509Certificate>{}</ds:X509Certificate>",STANDARD.encode(cert.to_der()?));
-    if !xml.contains(&expected){return Err("signed request certificate differs".into());}
+    let cert = openssl::x509::X509::from_pem(certificate_pem)?;
+    let expected = format!(
+        "<ds:X509Certificate>{}</ds:X509Certificate>",
+        STANDARD.encode(cert.to_der()?)
+    );
+    if !xml.contains(&expected) {
+        return Err("signed request certificate differs".into());
+    }
     let doc = uppsala::Parser::new()
         .with_forbid_dtd(true)
         .parse(xml)
