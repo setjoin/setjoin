@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { adminTraceTimeline } from './client';
+import { adminTraceExport, adminTraceSearch, adminTraceTimeline } from './client';
 
 describe('adminTraceTimeline', () => {
 	beforeEach(() => {
@@ -94,5 +94,43 @@ describe('adminTraceTimeline', () => {
 		await adminTraceTimeline('a/b@c.com');
 		const calledUrl = mockFetch.mock.calls[0][0] as string;
 		expect(calledUrl).toBe('/api/admin/trace/a%2Fb%40c.com');
+	});
+});
+
+describe('message trace filters', () => {
+	afterEach(() => {
+		vi.unstubAllGlobals();
+	});
+
+	it('sends the same instants for local list and CSV filters without changing the form', async () => {
+		const fetch = vi.fn().mockImplementation(async () => new Response('{"records":[],"total":0}'));
+		vi.stubGlobal('fetch', fetch);
+		const filters = Object.freeze({
+			dateFrom: '2026-01-21T09:03',
+			dateTo: '2026-07-22T22:00:19.125',
+			subject: 'a+b & c',
+			status: ''
+		});
+		await adminTraceSearch({ ...filters, limit: 20, offset: 0 });
+		await adminTraceExport(filters);
+		const [list, csv] = fetch.mock.calls.map(([raw]) => new URL(raw, 'https://mail.test'));
+		expect(list.pathname).toBe('/api/admin/trace');
+		expect(csv.pathname).toBe('/api/admin/trace/export');
+		const times = {
+			dateFrom: new Date(2026, 0, 21, 9, 3).toISOString(),
+			dateTo: new Date(2026, 6, 22, 22, 0, 19, 125).toISOString(),
+			subject: filters.subject
+		};
+		expect(Object.fromEntries(list.searchParams)).toEqual({ ...times, limit: '20', offset: '0' });
+		expect(Object.fromEntries(csv.searchParams)).toEqual(times);
+	});
+
+	it('keeps an explicit offset and omits an empty bound', async () => {
+		const fetch = vi.fn().mockResolvedValue(new Response('{"records":[],"total":0}'));
+		vi.stubGlobal('fetch', fetch);
+		const dateTo = '2026-03-13T06:42:00.123456+08:00';
+		await adminTraceSearch({ dateFrom: '', dateTo });
+		const url = new URL(fetch.mock.calls[0][0], 'https://mail.test');
+		expect(Object.fromEntries(url.searchParams)).toEqual({ dateTo });
 	});
 });

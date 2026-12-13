@@ -1219,7 +1219,7 @@ export async function adminReportsSummary(days = 7): Promise<MailFlowSummary> {
 
 // ── Message Trace ──
 
-export async function adminTraceExport(params: {
+interface TraceFilters {
   from?: string;
   to?: string;
   subject?: string;
@@ -1227,31 +1227,34 @@ export async function adminTraceExport(params: {
   status?: string;
   dateFrom?: string;
   dateTo?: string;
-}): Promise<Blob> {
-  const sp = new URLSearchParams();
-  Object.entries(params).forEach(([k, v]) => {
-    if (v !== undefined && v !== "") sp.set(k, String(v));
-  });
-  const res = await adminFetch("/admin/trace/export?" + sp.toString());
+}
+
+type TraceSearchParams = TraceFilters & { limit?: number; offset?: number };
+
+function traceQuery(params: TraceSearchParams): string {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === "") continue;
+    const text = String(value);
+    // datetime-local has no offset. Preserve already qualified timestamps,
+    // including fractions more precise than JavaScript milliseconds.
+    const local =
+      (key === "dateFrom" || key === "dateTo") &&
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?$/.test(text);
+    query.set(key, local ? new Date(text).toISOString() : text);
+  }
+  return query.toString();
+}
+
+export async function adminTraceExport(params: TraceFilters): Promise<Blob> {
+  const res = await adminFetch("/admin/trace/export?" + traceQuery(params));
   return await res.blob();
 }
 
-export async function adminTraceSearch(params: {
-  from?: string;
-  to?: string;
-  subject?: string;
-  event?: string;
-  status?: string;
-  dateFrom?: string;
-  dateTo?: string;
-  limit?: number;
-  offset?: number;
-}): Promise<TraceResponse> {
-  const sp = new URLSearchParams();
-  Object.entries(params).forEach(([k, v]) => {
-    if (v !== undefined && v !== "") sp.set(k, String(v));
-  });
-  const res = await adminFetch("/admin/trace?" + sp.toString());
+export async function adminTraceSearch(
+  params: TraceSearchParams,
+): Promise<TraceResponse> {
+  const res = await adminFetch("/admin/trace?" + traceQuery(params));
   return (await res.json()) as TraceResponse;
 }
 
