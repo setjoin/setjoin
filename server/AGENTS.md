@@ -21,6 +21,7 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
 
 ## Local contracts
 
+- [CalDAV](crates/domains/calendar/DOX.md#caldav-http-slice-426) and [CardDAV](crates/domains/calendar/carddav.DOX.md) withhold partial results and sync tokens on failed reads. Resolve the saved ETag before committing a PUT.
 - [JMAP batch validation](crates/domains/jmap/DOX.md#http-push-and-synchronization-685) checks all requested capabilities and limits before any HTTP or WebSocket method runs. Test both transports and the [committed effects](tests/conformance/jmap/README.md).
 - [Personal rule preview](crates/domains/rules/DOX.md#personal-rule-preview) checks primary ownership and reads through the mailbox role. The returned exception must also work during delivery and sweeps.
 - [Drive and sharing](crates/domains/drive/DOX.md) bind the actor to each command. [Version saves](../sql/DOX.md#drive-version-checkouts) enforce per-ref checkouts in PostgreSQL. Verify mounted HTTP and database effects with `suite_drive`.
