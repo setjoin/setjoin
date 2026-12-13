@@ -75,6 +75,22 @@ mail_case!(
     "jmap-attachment-token-invalid"
 );
 mail_case!(
+    jmap_attachment_token_duplicate_account,
+    "jmap-attachment-token-duplicate-account"
+);
+mail_case!(
+    jmap_attachment_token_duplicate_hash,
+    "jmap-attachment-token-duplicate-hash"
+);
+mail_case!(
+    jmap_attachment_token_escaped_duplicate_account,
+    "jmap-attachment-token-escaped-duplicate-account"
+);
+mail_case!(
+    jmap_attachment_token_escaped_duplicate_hash,
+    "jmap-attachment-token-escaped-duplicate-hash"
+);
+mail_case!(
     jmap_attachment_token_policy_denied,
     "jmap-attachment-token-policy-denied"
 );

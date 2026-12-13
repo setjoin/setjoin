@@ -762,15 +762,21 @@ impl WebSocketRoute {
                         let _ = socket.close(Some(close_frame_for_denial(&denial))).await;
                         break;
                     }
-                    let Some(env) = super::ws_request::decode(&data) else {
-                        continue;
+                    let env = match super::ws_request::decode(&data) {
+                        Ok(env) => env,
+                        Err(problem) => {
+                            if socket.send(Message::Text(problem.into())).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
                     };
                     let reply=match env.kind.as_str() {
                         "WebSocketPushEnable"=>continue,"WebSocketPushDisable"=>r#"{"@type":"error"}"#.to_owned(),
                         "ScopeAttach" => {
                             let Some(raw_scopes) = env.scopes else {
                                 let err = super::ws_request::request_error(
-                                    &env.id,
+                                    env.id.as_deref(),
                                     "invalidArguments",
                                     "scopes array is required",
                                 );
@@ -781,7 +787,7 @@ impl WebSocketRoute {
                             };
                             let (Some(sh), Some(conn_id)) = (sync_hub.clone(), hub_guard.as_ref().map(|c| c.id)) else {
                                 let err = super::ws_request::request_error_status(
-                                    &env.id,
+                                    env.id.as_deref(),
                                     "serverFail",
                                     503,
                                     "sync wakeup hub unavailable",
@@ -793,7 +799,7 @@ impl WebSocketRoute {
                             };
                             let Ok(permit) = attach_sem.clone().try_acquire_owned() else {
                                 let err = super::ws_request::request_error_status(
-                                    &env.id,
+                                    env.id.as_deref(),
                                     "limit",
                                     429,
                                     "too many concurrent ScopeAttach requests",
@@ -805,7 +811,7 @@ impl WebSocketRoute {
                             };
                             let attach_op_seq = sh.begin_attach_op(conn_id);
                             let reply_tx = attach_reply_tx.clone();
-                            let req_id = env.id.clone();
+                            let req_id = env.id.unwrap_or_default();
                             let gate_check = gate.clone();
                             let adm_check = admission.clone();
                             let restart_cb = _restart_tx_keepalive.clone();
@@ -891,7 +897,7 @@ impl WebSocketRoute {
                         "ScopeDetach" => {
                             let Some(raw_scopes) = env.scopes else {
                                 let err = super::ws_request::request_error(
-                                    &env.id,
+                                    env.id.as_deref(),
                                     "invalidArguments",
                                     "scopes array is required",
                                 );
@@ -916,7 +922,7 @@ impl WebSocketRoute {
                             } else {
                                 Vec::new()
                             };
-                            super::sync_hub::format_scope_detach_response(&env.id, &detached)
+                            super::sync_hub::format_scope_detach_response(env.id.as_deref().unwrap_or_default(), &detached)
                         }
                         "Request" => super::ws_request::execute(&commands, &identity, &env).await,
                         _=>r#"{"@type":"error","type":"urn:ietf:params:jmap:error:unknownType","status":400,"detail":"unknown @type"}"#.to_owned(),

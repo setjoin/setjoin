@@ -182,6 +182,16 @@ fn seen(f: &Fx, value: &str) -> String {
         ),
     )
 }
+fn invalid_transfer(case: &'static str, body: fn(&Fx) -> String) -> Spec {
+    Spec::new("POST /mail/attachment-transfer-token", case, body)
+        .http(
+            "POST",
+            |_| "/api/mail/attachment-transfer-token".into(),
+            400,
+        )
+        .seed(Seed::Transfer)
+}
+
 pub fn spec(case: &str) -> Spec {
     match case {
         "email-changes" => Spec::new("POST /jmap Email/changes", "email-changes", |f| changes(f.a.mailbox,"0")).seed(Seed::Changes),
@@ -216,7 +226,20 @@ pub fn spec(case: &str) -> Spec {
         "jmap-recovery-raw-invalid"=>Spec::new("GET /jmap/recovery-raw/{accountId}/{messageId}","jmap-recovery-raw-invalid", |_| String::new()).http("GET",|_|"/jmap/recovery-raw/invalid/invalid".into(),403).seed(Seed::RecoveryRaw),
         "jmap-recovery-raw-missing"=>Spec::new("GET /jmap/recovery-raw/{accountId}/{messageId}","jmap-recovery-raw-missing", |_| String::new()).http("GET",|f|format!("/jmap/recovery-raw/{}/{}",f.a.mailbox,f.f.as_ref().unwrap().inbox_only),404).foreign().seed(Seed::RecoveryRaw),
         "jmap-attachment-token-cross-tenant"=>Spec::new("POST /mail/attachment-transfer-token","jmap-attachment-token-cross-tenant", |f|format!(r#"{{"accountId":"{}","sha256":"{FOREIGN_BLOB}"}}"#,f.f.as_ref().unwrap().mailbox)).http("POST", |_| "/api/mail/attachment-transfer-token".into(),404).foreign().seed(Seed::Transfer),
-        "jmap-attachment-token-invalid"=>Spec::new("POST /mail/attachment-transfer-token","jmap-attachment-token-invalid", |f|format!(r#"{{"accountId":"{}","sha256":"invalid","userId":123}}"#,f.a.mailbox)).http("POST", |_| "/api/mail/attachment-transfer-token".into(),400).seed(Seed::Transfer),
+        "jmap-attachment-token-invalid"=>invalid_transfer("jmap-attachment-token-invalid", |f|format!(r#"{{"accountId":"{}","sha256":"invalid","userId":123}}"#,f.a.mailbox)),
+        // Keep raw wire spelling. A decoder taking the last value would issue a token.
+        "jmap-attachment-token-duplicate-account" => invalid_transfer("jmap-attachment-token-duplicate-account", |f| {
+            format!(r#"{{"accountId":"0","accountId":"{}","sha256":"{OWN_BLOB}"}}"#, f.a.mailbox)
+        }),
+        "jmap-attachment-token-duplicate-hash" => invalid_transfer("jmap-attachment-token-duplicate-hash", |f| {
+            format!(r#"{{"accountId":"{}","sha256":"invalid","sha256":"{OWN_BLOB}"}}"#, f.a.mailbox)
+        }),
+        "jmap-attachment-token-escaped-duplicate-account" => invalid_transfer("jmap-attachment-token-escaped-duplicate-account", |f| {
+            format!(r#"{{"accountId":"0","account\u0049d":"{}","sha256":"{OWN_BLOB}"}}"#, f.a.mailbox)
+        }),
+        "jmap-attachment-token-escaped-duplicate-hash" => invalid_transfer("jmap-attachment-token-escaped-duplicate-hash", |f| {
+            format!(r#"{{"accountId":"{}","sha256":"invalid","sha\u003256":"{OWN_BLOB}"}}"#, f.a.mailbox)
+        }),
         "jmap-attachment-token-policy-denied"=>Spec::new("POST /mail/attachment-transfer-token","jmap-attachment-token-policy-denied", |f|format!(r#"{{"accountId":"{}","sha256":"{OWN_BLOB}"}}"#,f.a.mailbox)).http("POST", |_| "/api/mail/attachment-transfer-token".into(),403).seed(Seed::Transfer),
         "jmap-attachment-token-browser"=>Spec::new("POST /mail/attachment-transfer-token","jmap-attachment-token-browser", |f|format!(r#"{{"accountId":"{}","sha256":"{OWN_BLOB}"}}"#,f.a.mailbox)).http("POST", |_| "/api/mail/attachment-transfer-token".into(),403).seed(Seed::Transfer),
         "jmap-attachment-token"=>Spec::new("POST /mail/attachment-transfer-token","jmap-attachment-token", |f|format!(r#"{{"accountId":"{}","sha256":"{OWN_BLOB}"}}"#,f.a.mailbox)).http("POST", |_| "/api/mail/attachment-transfer-token".into(),200).seed(Seed::Transfer).repeat(),

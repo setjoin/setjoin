@@ -13,15 +13,26 @@ fn expected(id: &str, state: &str, a: &fixture::Account) -> Result<Value, BoxErr
     let response = |calls| wire::answer(state, Some(id), calls, None);
     let invalid = |detail| wire::problem("invalidResultReference", 400, detail);
     Ok(match id {
-        "no-using" => request_error(id, "notRequest", "'using' array must not be empty"),
+        "no-using" | "empty-using" => {
+            request_error(id, "notRequest", "'using' array must not be empty")
+        }
+        "wrong-using" | "wrong-calls" | "wrong-name" | "wrong-id" | "wrong-created-ids"
+        | "missing-type" => request_error(id, "notRequest", "invalid JMAP request"),
+        "unsupported-cap" => {
+            request_error(id, "unknownCapability", "Unsupported capability in 'using'")
+        }
         "missing-list" | "null-list" | "misnamed-list" => {
             request_error(id, "notRequest", "'methodCalls' array is required")
         }
-        "many" => request_error(
-            id,
-            "requestTooLarge",
-            "maxCallsInRequest of 32 exceeded (33 calls)",
-        ),
+        "many" => {
+            let mut error = wire::limit(
+                "maxCallsInRequest",
+                "maxCallsInRequest of 32 exceeded (33 calls)",
+            );
+            error["@type"] = json!("RequestError");
+            error["requestId"] = json!(id);
+            error
+        }
         "core-cap" | "mail-cap" => {
             let cap = if id == "mail-cap" {
                 "urn:ietf:params:jmap:mail"
@@ -88,9 +99,17 @@ impl Session<'_> {
                 vec![
 
                     json!({"@type":"Request","id":"no-using"}),
+                    json!({"@type":"Request","id":"empty-using","using":[],"methodCalls":[]}),
+                    json!({"@type":"Request","id":"wrong-using","using":[null],"methodCalls":[]}),
+                    json!({"@type":"Request","id":"wrong-calls","using":[core],"methodCalls":{}}),
+                    json!({"@type":"Request","id":"wrong-name","using":[core],"methodCalls":[[null,{},"m"]]}),
+                    json!({"@type":"Request","id":"wrong-id","using":[core],"methodCalls":[["Core/echo",{},42]]}),
+                    json!({"@type":"Request","id":"wrong-created-ids","using":[core],"methodCalls":[],"createdIds":null}),
+                    json!({"id":"missing-type","using":[core],"methodCalls":[]}),
                     json!({"@type":"Request","id":"mail-cap","using":[core],"methodCalls":[["Email/query",{},"q"]]}),
                     json!({"@type":"Request","id":"unknown","using":[core],"methodCalls":[["Does/notExist",{},"u"]]}),
-                    json!({"@type":"Request","id":"core-cap","using":["unknown"],"methodCalls":[["Core/echo",{},"e"]]}),
+                    json!({"@type":"Request","id":"unsupported-cap","using":["unknown"],"methodCalls":[["Core/echo",{},"e"]]}),
+                    json!({"@type":"Request","id":"core-cap","using":["urn:ietf:params:jmap:mail"],"methodCalls":[["Core/echo",{},"e"]]}),
                     json!({"@type":"Request","id":"missing-list","using":[core]}),
                     json!({"@type":"Request","id":"null-list","using":[core],"methodCalls":null}),
                     json!({"@type":"Request","id":"misnamed-list","using":[core],"MethodCalls":[]}),
@@ -106,12 +125,28 @@ impl Session<'_> {
                 ]
                 .into_iter().map(|v|v.to_string()).collect()
             };
-            socket.send(Message::Text("{".into())).await?;
-            socket
-                .send(Message::Text(
-                    r#"{"@type":"WebSocketPushDisable","dataTypes":7}"#.into(),
-                ))
-                .await?;
+            // Invalid frames must produce a problem and leave the socket usable.
+            for (raw, kind, detail) in [
+                ("{", "notJSON", "invalid JSON in request body"),
+                (
+                    r#"{"@type":"Request","using":[],"u\u0073ing":[]}"#,
+                    "notJSON",
+                    "invalid JSON in request body",
+                ),
+                ("[1]", "notRequest", "invalid JMAP request"),
+                (
+                    r#"{"@type":"WebSocketPushDisable","dataTypes":7}"#,
+                    "notRequest",
+                    "invalid JMAP request",
+                ),
+            ] {
+                let watch = scope.watch(self.db, self.owner, &channels).await?;
+                socket.send(Message::Text(raw.into())).await?;
+                let mut error = wire::problem(kind, 400, detail);
+                error["@type"] = json!("RequestError");
+                push::frame(socket, &error).await?;
+                watch.finish(&scope, self.owner).await?.verify()?;
+            }
 
             scripts
         };

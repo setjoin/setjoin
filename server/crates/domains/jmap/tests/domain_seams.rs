@@ -41,7 +41,7 @@ fn batch_keeps_correlated_creation_ids_and_wire_precision() {
         ["Core/echo", {"seq":9_007_199_254_740_993_u64}, "echo"]
     ]))
     .unwrap();
-    let reply: Value = serde_json::from_str(&response("s", &calls, "req")).unwrap();
+    let reply: Value = serde_json::from_str(&response("s", &calls, Some("req"))).unwrap();
     assert_eq!(
         reply,
         json!({

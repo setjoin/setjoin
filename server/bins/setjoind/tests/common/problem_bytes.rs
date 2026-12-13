@@ -13,11 +13,20 @@ pub fn check(status: u16, raw: &[u8]) -> Result<(), String> {
         .filter(|s| !s.is_empty())
         .ok_or("missing problem type")?;
     if let Some(name) = kind.strip_prefix("urn:ietf:params:jmap:error:") {
+        let valid_limit = match (name, doc.get("limit")) {
+            ("limit", Some(limit)) => matches!(
+                limit.as_str(),
+                Some("maxSizeRequest" | "maxCallsInRequest" | "maxSizeMethodArguments")
+            ),
+            ("limit", None) | (_, Some(_)) => false,
+            (_, None) => true,
+        };
         if name.is_empty()
+            || !valid_limit
             || doc.get("detail").is_some_and(|v| !v.is_string())
             || doc.as_object().is_none_or(|m| {
                 m.keys()
-                    .any(|k| !matches!(k.as_str(), "type" | "status" | "detail"))
+                    .any(|k| !matches!(k.as_str(), "type" | "status" | "detail" | "limit"))
             })
         {
             return Err("invalid JMAP request problem".into());

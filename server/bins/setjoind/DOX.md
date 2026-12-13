@@ -1061,15 +1061,19 @@ effects in [task cases](tests/jmap_family_373.rs).
 ## JMAP HTTP/WS batch & non-Family delegated accounts (#356)
 
 `POST /jmap` and `/jmap/ws` share the [batch executor](../../crates/domains/jmap/src/http/mod.rs).
-Admit HTTP requests before buffering the body. `JMAP_BODY_CAP` is 10,000,000
-bytes. Unreadable and over-limit JMAP bodies return 400 `notJSON`.
+Admit HTTP requests before buffering the body. Both transports enforce
+the [advertised limits](../../crates/domains/jmap/DOX.md#http-push-and-synchronization-685)
+before executing any method. A request over 10,000,000 bytes, a batch over
+32 calls or a raw argument value over 2,000,000 bytes returns
+`urn:ietf:params:jmap:error:limit` with the applicable `limit` name.
+The WebSocket transport separately caps frames and messages at 10 MiB.
 The separate focus endpoint returns 413 above 64 KiB and 400 for invalid JSON.
 
 Require a nonempty `using` and an explicit `methodCalls` array. Reject
-malformed UTF-8, duplicate decoded keys, trailing values and a null or
-misnamed call list. An empty list is valid. Preflight at most 32 calls,
-their declared capabilities and each 2,000,000-byte argument limit before
-any write. Keep method errors in the ordered response. Preserve
+malformed UTF-8, duplicate decoded keys and trailing values with `notJSON`.
+Valid JSON with an invalid request shape yields `notRequest`. Check every
+capability in `using`, even for an empty call list. Unsupported entries
+yield `unknownCapability`. Keep method errors in the ordered response. Preserve
 `createdIds` and result references across calls. WebSocket transport
 failures use `RequestError`.
 
