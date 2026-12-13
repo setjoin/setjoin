@@ -473,6 +473,12 @@
       "rls_posture": "enforced",
       "read_contracts": []
     },
+    "approval_policy_generations": {
+      "owner": "approvals",
+      "security_class": "system_only",
+      "rls_posture": "enforced",
+      "read_contracts": []
+    },
     "approval_requests": {
       "owner": "approvals",
       "security_class": "user_scoped",
@@ -1986,19 +1992,6 @@
       "rls_scope_column": "approval_request_id -> approval_requests.requester_user_id",
       "read_contracts": []
     },
-    "hr_expense_receipts": {
-      "owner": "approvals",
-      "security_class": "user_scoped",
-      "rls_posture": "enforced",
-      "rls_scope_column": "approval_request_id -> approval_requests.requester_user_id",
-      "read_contracts": [
-        {
-          "consumer": "blobs",
-          "mode": "read_only",
-          "reason": "Approval receipt blob authorization lookup in blobs domain."
-        }
-      ]
-    },
     "identity_address_quarantine": {
       "owner": "identity",
       "security_class": "system_only",
@@ -3211,6 +3204,18 @@
       "security_class": "org_global",
       "rls_posture": "not_applicable",
       "read_contracts": []
+    },
+    "retired_approval_records": {
+      "owner": "approvals",
+      "security_class": "system_only",
+      "rls_posture": "enforced",
+      "read_contracts": [
+        {
+          "consumer": "blobs",
+          "mode": "read_only",
+          "reason": "Keep archived receipt digests live during garbage collection."
+        }
+      ]
     },
     "rule_template_visibility": {
       "owner": "rules",

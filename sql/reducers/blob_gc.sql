@@ -437,8 +437,8 @@ BEGIN
         SELECT 1 FROM public.message_attachments ma
          WHERE ma.blob_sha256 = p_sha256
     ) OR EXISTS (
-        SELECT 1 FROM public.hr_expense_receipts her
-         WHERE her.blob_sha256 = p_sha256
+        SELECT 1 FROM public.retired_approval_records ar
+         WHERE ar.blob_sha256 = p_sha256
     ) OR EXISTS (
         SELECT 1 FROM public.chat_link_previews clp
          WHERE clp.image_blob_sha256 = p_sha256
@@ -505,7 +505,8 @@ AS $$
     WITH live_shas(sha256) AS (
         SELECT ma.blob_sha256 FROM public.message_attachments ma
         UNION
-        SELECT her.blob_sha256 FROM public.hr_expense_receipts her
+        SELECT ar.blob_sha256 FROM public.retired_approval_records ar
+         WHERE ar.blob_sha256 IS NOT NULL
         UNION
         SELECT clp.image_blob_sha256 FROM public.chat_link_previews clp
          WHERE clp.image_blob_sha256 IS NOT NULL
@@ -599,8 +600,8 @@ BEGIN
     IF EXISTS (SELECT 1 FROM public.message_attachments ma WHERE ma.blob_sha256 = p_sha256) THEN
         v_sources := array_append(v_sources, 'message_attachments.blob_sha256');
     END IF;
-    IF EXISTS (SELECT 1 FROM public.hr_expense_receipts her WHERE her.blob_sha256 = p_sha256) THEN
-        v_sources := array_append(v_sources, 'hr_expense_receipts.blob_sha256');
+    IF EXISTS (SELECT 1 FROM public.retired_approval_records ar WHERE ar.blob_sha256 = p_sha256) THEN
+        v_sources := array_append(v_sources, 'retired_approval_records.blob_sha256');
     END IF;
     IF EXISTS (SELECT 1 FROM public.chat_link_previews clp WHERE clp.image_blob_sha256 = p_sha256) THEN
         v_sources := array_append(v_sources, 'chat_link_previews.image_blob_sha256');

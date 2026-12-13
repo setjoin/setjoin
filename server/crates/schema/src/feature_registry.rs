@@ -1,4 +1,4 @@
-// Generated typed Admin surface switch registry (V311, ARCH-041).
+// Generated typed Admin surface switch registry (V334, ARCH-041).
 // Shared cycle-free between `setjoin-schema`, `setjoin-boot`, and `setjoin-platform`.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,9 +50,9 @@ pub struct SwitchMetadata {
 }
 
 pub const COMPILED_REGISTRY_DIGEST: &str =
-    "6b67628b3dd0a5e1b4daa453bee1e0128b4c37787c7562f1f602eb18c7183858";
+    "7a95f54230a74dc2b344ef090679deabbec1e798c9e94a59b0a5d96ffa457cc1";
 
-pub const SWITCHES: [SwitchMetadata; 99] = [
+pub const SWITCHES: [SwitchMetadata; 97] = [
     SwitchMetadata {
         key: "approval.group_moderation",
         category: SwitchCategory::SecurityPolicy,
@@ -63,22 +63,6 @@ pub const SWITCHES: [SwitchMetadata; 99] = [
     },
     SwitchMetadata {
         key: "approval.guest_invite",
-        category: SwitchCategory::SecurityPolicy,
-        default_enabled: false,
-        requires_sidecar: None,
-        sidecars: &[],
-        display_group: "Governance, Approvals & Telemetry",
-    },
-    SwitchMetadata {
-        key: "approval.hr_expense",
-        category: SwitchCategory::SecurityPolicy,
-        default_enabled: false,
-        requires_sidecar: None,
-        sidecars: &[],
-        display_group: "Governance, Approvals & Telemetry",
-    },
-    SwitchMetadata {
-        key: "approval.hr_leave",
         category: SwitchCategory::SecurityPolicy,
         default_enabled: false,
         requires_sidecar: None,
@@ -847,11 +831,9 @@ pub const SWITCHES: [SwitchMetadata; 99] = [
     },
 ];
 
-pub const DEFINITIONS: [(&'static str, bool); 99] = [
+pub const DEFINITIONS: [(&'static str, bool); 97] = [
     ("approval.group_moderation", false),
     ("approval.guest_invite", false),
-    ("approval.hr_expense", false),
-    ("approval.hr_leave", false),
     ("approval.mail_external", false),
     ("approval.rbac", false),
     ("chat.chain_notary", false),

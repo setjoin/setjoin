@@ -79,7 +79,7 @@ SELECT get_tag_id('Inbox', :mb_ret) AS inbox_ret \gset
 
 -- Deterministic 64-hex digests for every scenario
 SELECT repeat('01', 32) AS s_att,
-       repeat('02', 32) AS s_hr,
+       repeat('02', 32) AS s_retained,
        repeat('03', 32) AS s_chat,
        repeat('04', 32) AS s_uav,
        repeat('05', 32) AS s_cav,
@@ -115,7 +115,7 @@ SELECT repeat('01', 32) AS s_att,
 INSERT INTO public.blobs (sha256, minio_ref, size_bytes, content_type, created_at)
 SELECT sha, 'mailblobs/' || sha, 100, 'application/octet-stream', now() - interval '48 hours'
   FROM unnest(ARRAY[
-    :'s_att', :'s_hr', :'s_chat', :'s_uav', :'s_cav',
+    :'s_att', :'s_retained', :'s_chat', :'s_uav', :'s_cav',
     :'s_inline', :'s_unlinked', :'s_shared_raw', :'s_shared_copy', :'s_inactive',
     :'s_msg_raw', :'s_outq', :'s_outq_hot', :'s_journal', :'s_held_inb', :'s_edisc',
     :'s_hold_retain_until', :'s_hold_worm_until', :'s_hold_worm_age',
@@ -138,12 +138,13 @@ RETURNING id AS msg_main_id, received_at AS msg_main_at \gset
 INSERT INTO public.message_attachments (message_id, received_at, blob_sha256, filename, content_type, size_bytes)
 VALUES (:msg_main_id, :'msg_main_at', :'s_att', 'a.bin', 'application/octet-stream', 100);
 
--- (3) hr_expense_receipts.blob_sha256
-INSERT INTO public.approval_requests (consumer_type, requester_user_id, subject, payload, approver_kind, approver_ref, expires_at)
-VALUES ('hr.expense', :uid_main, 'exp', '{}'::jsonb, 'user', :uid_main, now() + interval '1 day')
-RETURNING id AS appr_hr_id \gset
-INSERT INTO public.hr_expense_receipts (approval_request_id, line_index, blob_sha256, filename)
-VALUES (:appr_hr_id, 0, :'s_hr', 'receipt.pdf');
+-- (3) Retention remains independent of member file access.
+WITH receipt AS (
+    SELECT jsonb_build_object('id', -334, 'blob_sha256', :'s_retained',
+                              'approval_request_id', -8, 'filename', 'receipt.pdf') AS data
+)
+INSERT INTO public.retired_approval_records(record_kind,source_key,record_data,record_digest,blob_sha256)
+SELECT 'receipt','-334',data,sha256(convert_to(data::text,'UTF8')), :'s_retained' FROM receipt;
 
 -- (4) chat_link_previews.image_blob_sha256
 INSERT INTO public.chat_link_previews (url_hash, url, status, image_blob_sha256)
@@ -201,7 +202,7 @@ VALUES ('gc-search', :uid_main, '{}'::jsonb, :'s_edisc');
 
 -- ── 3. Verify all 11 live roots return true from blob_has_live_reference ─────
 SELECT is(public.blob_has_live_reference(:'s_att'), true, 'root 1: message_attachments.blob_sha256 is live');
-SELECT is(public.blob_has_live_reference(:'s_hr'), true, 'root 2: hr_expense_receipts.blob_sha256 is live');
+SELECT is(public.blob_has_live_reference(:'s_retained'), true, 'root 2: retired_approval_records.blob_sha256 is live');
 SELECT is(public.blob_has_live_reference(:'s_chat'), true, 'root 3: chat_link_previews.image_blob_sha256 is live');
 SELECT is(public.blob_has_live_reference(:'s_uav'), true, 'root 4: users.avatar_sha256 is live');
 SELECT is(public.blob_has_live_reference(:'s_cav'), true, 'root 5: contacts.avatar_sha256 is live');
@@ -318,7 +319,7 @@ SELECT is(
 SELECT is(
   (SELECT count(*)::int FROM public.blob_gc_state
     WHERE blob_sha256 IN (
-      :'s_att', :'s_hr', :'s_chat', :'s_uav', :'s_cav',
+      :'s_att', :'s_retained', :'s_chat', :'s_uav', :'s_cav',
       :'s_inline', :'s_shared_raw', :'s_shared_copy',
       :'s_msg_raw', :'s_outq', :'s_outq_hot', :'s_journal', :'s_held_inb', :'s_edisc'
     ) AND gc_state <> 'active'),
@@ -370,7 +371,7 @@ SET LOCAL ROLE setjoin_owner;
 SELECT is(
   (SELECT count(*)::int FROM public.blob_live_catalog()
     WHERE sha256 IN (
-      :'s_att', :'s_hr', :'s_chat', :'s_uav', :'s_cav',
+      :'s_att', :'s_retained', :'s_chat', :'s_uav', :'s_cav',
       :'s_inline', :'s_shared_raw', :'s_shared_copy',
       :'s_msg_raw', :'s_outq', :'s_outq_hot', :'s_journal', :'s_held_inb', :'s_edisc'
     )),

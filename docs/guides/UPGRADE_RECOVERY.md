@@ -139,6 +139,30 @@ separate objects and keys. Verify all components.
    restore evidence. Recheck those records before starting the new service.
    Object reclamation belongs to normal reference-aware garbage collection.
 
+### Before crossing V334
+
+1. On the old release, stop accepting HR leave and expense requests. Resolve
+   pending approvals and failed applications with the records owner. Only
+   applied, denied, cancelled, expired and skipped requests can be archived.
+   Keep the original decisions, audit history and applicable legal holds.
+2. Stop writers, notification drains and blob GC. Verify an independent
+   backup and restore, including every receipt's size and SHA-256 against the
+   actual object. SQL checks references and row images. It cannot read object
+   bytes. Preserve the original installation if any receipt is unavailable.
+3. Apply the migration through the maintenance command. It archives terminal
+   requests and decisions, policies, receipts, matching queued notifications
+   and the retired configuration. The transaction refuses inconsistent links,
+   ambiguous approval events, dependent workflows and an inventory above
+   25,000 records or 64 MiB of serialized row images. On refusal, retain the
+   previous installation. Reconcile the inventory or agree on a supervised
+   export and verification plan with the records owner before retrying.
+4. Compare counts, source keys, digests and receipt references in the
+   restricted archive against the pre-upgrade inventory. Rehearse restore
+   with those records present. Verify unrelated governance approvals and
+   feature settings, then restart. The worker can read archived records.
+   End users cannot download files through retired approvals. Keep the
+   retained copies until authorized disposition under the applicable policy.
+
 ## Verification before leaving recovery
 
 Verify the journal chain, manifest digest, one-active-intent invariant, database

@@ -1,17 +1,19 @@
 -- V183 feature registry authority: classification, reducers, fence, audit,
 -- notification, cutover, and skew-safe rollback.
 BEGIN;
-SELECT plan(22);
+SELECT plan(24);
 SELECT set_config('app.capture_notify', 'on', false);
 
 SELECT is((SELECT mode FROM feature_toggle_registry_state WHERE singleton),
   'observe', 'registry starts in observe mode');
 SELECT is((SELECT registry_digest FROM feature_toggle_registry_state WHERE singleton),
-  '6b67628b3dd0a5e1b4daa453bee1e0128b4c37787c7562f1f602eb18c7183858',
-  'installed digest is the current compiled registry (V311 projection)');
+  '7a95f54230a74dc2b344ef090679deabbec1e798c9e94a59b0a5d96ffa457cc1',
+  'installed digest is the current compiled registry (V334 projection)');
 SELECT is(feature_registry_classify('feature.imap'), 'known', 'compiled key classifies known');
 SELECT is(feature_registry_classify('feature.agent_access'), 'known',
   'V311 classifies feature.agent_access as known');
+SELECT is(feature_registry_classify('approval.hr_expense'), 'unknown', 'expense approval is retired');
+SELECT is(feature_registry_classify('approval.hr_leave'), 'unknown', 'leave approval is retired');
 SELECT is(feature_registry_classify('legacy.example'), 'unknown', 'uncompiled key classifies unknown');
 
 SELECT lives_ok($$SELECT feature_toggle_set('feature.imap',false,1,'127.0.0.1','registry pgTAP known set')$$,
@@ -32,7 +34,7 @@ SELECT lives_ok($$SELECT feature_toggle_set('legacy.example',true,1,'127.0.0.1',
 -- V275__feature_toggle_registry_projection.sql rotated the compiled digest
 -- (feature-registry-gen over the current key set); pass the CURRENT digest so
 -- this assertion exercises V183's unknown-rows arm (BZ262), not digest skew.
-SELECT throws_ok($$SELECT feature_toggle_registry_mode_set('enforce','6b67628b3dd0a5e1b4daa453bee1e0128b4c37787c7562f1f602eb18c7183858',1,'127.0.0.1','cutover blocked')$$,
+SELECT throws_ok($$SELECT feature_toggle_registry_mode_set('enforce','7a95f54230a74dc2b344ef090679deabbec1e798c9e94a59b0a5d96ffa457cc1',1,'127.0.0.1','cutover blocked')$$,
   'BZ262', NULL, 'unknown rows block observe to enforce');
 SELECT lives_ok($$SELECT feature_toggle_delete_unknown('legacy.example',1,'127.0.0.1','clean drift')$$,
   'unknown cleanup succeeds in observe');
@@ -43,7 +45,7 @@ SELECT throws_ok($$SELECT feature_toggle_delete_unknown('feature.imap',1,'127.0.
 
 -- V275 rotated the installed digest (see above); cutover needs the compiled
 -- digest that matches the installed projection state.
-SELECT lives_ok($$SELECT feature_toggle_registry_mode_set('enforce','6b67628b3dd0a5e1b4daa453bee1e0128b4c37787c7562f1f602eb18c7183858',1,'127.0.0.1','registry is clean')$$,
+SELECT lives_ok($$SELECT feature_toggle_registry_mode_set('enforce','7a95f54230a74dc2b344ef090679deabbec1e798c9e94a59b0a5d96ffa457cc1',1,'127.0.0.1','registry is clean')$$,
   'clean matching registry enters enforce');
 SELECT throws_ok($$INSERT INTO feature_toggles(key,enabled) VALUES('legacy.direct',true)$$,
   'BZ262', NULL, 'legacy direct unknown DML is fenced in enforce');

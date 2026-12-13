@@ -9,10 +9,10 @@
       "notes": "FK to public.blobs(sha256); message attachment references."
     },
     {
-      "table": "hr_expense_receipts",
+      "table": "retired_approval_records",
       "column": "blob_sha256",
-      "predicate": "her.blob_sha256 = p_sha256",
-      "notes": "FK to public.blobs(sha256); HR expense receipt blobs."
+      "predicate": "ar.blob_sha256 = p_sha256",
+      "notes": "The blob foreign key preserves archived receipts independently of active requests."
     },
     {
       "table": "chat_link_previews",

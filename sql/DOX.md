@@ -1933,6 +1933,16 @@ from golden business-effect comparisons. See the [executor contract](../server/c
 
 ## Approval governance
 
+Before V334, [verify the retained records](../docs/guides/UPGRADE_RECOVERY.md#before-crossing-v334).
+Only a dedicated migration transaction can move V110 rows. It checks FORCE
+RLS visibility as the worker, takes a locked inventory, validates workflow
+dependencies and checks the copy before removing the exact originals.
+`retired_approval_records` retains the original kind, key, JSON image and
+SHA-256 digest. Receipt references remain indexed GC roots. The application
+cannot read the archive or use it for downloads. Reprovisioning must preserve
+worker read-only access and the generation column grant. Check both with
+[retention tests](tests/retired_approval_records.pg).
+
 V334 limits global policy management to `mail.external_send`, `mail.group_moderation`,
 `rbac.jit_activation`, `guest.invite`, `drive.export` and `drive.share`.
 Use the [typed policy commands](reducers/README.md#approval-governance) with the
