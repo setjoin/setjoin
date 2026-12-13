@@ -139,7 +139,7 @@ impl Env {
                 )
                 .await?;
         }
-        common::restore_receipts(&self.c, &self.receipts).await;
+        common::assert_receipts_unchanged(&self.c, &self.receipts).await;
         fixture::remove(&self.c, &self.a).await?;
         fixture::remove(&self.c, &self.b).await?;
         if !setjoin_conformance::active_metrics(&metrics?.2) {
@@ -187,10 +187,9 @@ pub(crate) struct Exchange{
 }
 
 impl Exchange{
-    pub(crate) fn verify(mut self,expected:Expected,receipts:&[&str])->Result<(),Err>{
+    pub(crate) fn verify(mut self,expected:Expected)->Result<(),Err>{
         let status=expected.0;
         factors::verify(&self.route,self.reply,expected)?;
-        for command in receipts {factors::receipt(&mut self.wanted,command);}
         if self.attempted && status<500{
             let attempts=self.wanted["attempts"].as_array_mut().ok_or("attempt list")?;
             let attempt=&self.after["attempts"][attempts.len()];
@@ -282,7 +281,7 @@ async fn authorize_case(env:&Env,kind:&str)->Result<(),Err>{
         "request-object"=>rejection("request_not_supported",""),
         _=>return Err("unknown authorization case".into()),
     };
-    exchange.verify(expected,&[])
+    exchange.verify(expected)
 }
 
 pub(crate) const SCOPES:[&str;4]=["openid","email","profile","offline_access"];
@@ -305,7 +304,7 @@ fn expect_pending(mut x:Exchange,kind:&str,method:&str)->Result<String,Err>{
     rows.push(json!({"id":id,"client_id":CLIENT,"redirect_uri":uri,"state":"state-339","nonce":"nonce-339",
         "code_challenge":challenge,"code_challenge_method":method,"scopes":scopes,"user_id":null,"prompt":"","max_age":null,
         "created_at":row["created_at"],"expires_at":row["expires_at"],"done":false,"auth_time":null,"acr":null,"amr":[],"code_hash":null}));
-    x.verify(redirect(&format!("/auth/oidc/op/complete?id={id}"),true),&["oidc-authorize"])?;
+    x.verify(redirect(&format!("/auth/oidc/op/complete?id={id}"),true))?;
     Ok(id)
 }
 pub(crate) async fn pending(env: &Env) -> Result<String, Err> {
@@ -390,7 +389,7 @@ async fn consent(env:&Env,id:&str,head:bool)->Result<Expected,Err>{
 pub(crate) async fn complete_flow(env:&Env,id:&str,auth:&str)->Result<Reply,Err>{
     let pending=env.send("GET",&format!("/auth/oidc/op/complete?id={id}"),String::new(),&[("authorization",auth)]).await?;
     let csrf=csrf_of(&pending.reply.2).ok_or("completion page has no synchronizer")?;
-    pending.verify(consent(env,id,false).await?,&[])?;
+    pending.verify(consent(env,id,false).await?)?;
     let mut post=env.send("POST","/auth/oidc/op/complete",format!("id={id}&csrf={csrf}"),
         &[("authorization",auth),("content-type","application/x-www-form-urlencoded")]).await?;
     let row=check::row_mut(&mut post.wanted["requests"],"id",&json!(id))?;
@@ -400,7 +399,7 @@ pub(crate) async fn complete_flow(env:&Env,id:&str,auth:&str)->Result<Reply,Err>
     row["acr"]=json!("aal2");
     row["amr"]=json!(["pwd","user","swk"]);
     let reply=post.reply.clone();
-    post.verify((302,json!({"location":format!("/authorize/callback?id={id}")}),json!("")),&["oidc-complete"])?;
+    post.verify((302,json!({"location":format!("/authorize/callback?id={id}")}),json!("")))?;
     Ok(reply)
 }
 
@@ -424,7 +423,7 @@ pub(crate) async fn complete(kind:&str)->Result<(),Err>{
             "anonymous"=>redirect(&format!("/?continue=%2Fauth%2Foidc%2Fop%2Fcomplete%3Fid%3D{id}"),false),
             _=>return Err("unknown completion case".into()),
         };
-        exchange.verify(expected,&[])
+        exchange.verify(expected)
     }.await;
     env.close().await?;
     result
@@ -477,7 +476,7 @@ pub(crate) async fn publish_code(env:&Env,id:&str,auth:&str)->Result<String,Err>
     check_code(&code,id)?;
     let row=check::row_mut(&mut x.wanted["requests"],"id",&json!(id))?;
     row["code_hash"]=json!(format!("\\x{}",crate::common::http::digest(&code)));
-    x.verify(redirect(&format!("{REDIRECT}?code={code}&state=state-339"),true),&["oidc-code"])?;
+    x.verify(redirect(&format!("{REDIRECT}?code={code}&state=state-339"),true))?;
     Ok(code)
 }
 pub(crate) async fn callback(kind:&str)->Result<(),Err>{
@@ -492,11 +491,11 @@ async fn callback_case(env:&Env,kind:&str)->Result<(),Err>{
         if kind=="success"{return Ok(())}
     }
     let mut path=format!("/authorize/callback?id={id}");
-    let (expected,receipts):(_, &[_])=match kind{
-        "invalid-input"=>{path="/authorize/callback".into();(plain(400,"auth request callback is missing id"),&[])},
-        "cross-tenant"=>(plain(400,"auth request not found"),&[]),
-        "repeat"=>(rejection("server_error","authorization request is missing, expired, incomplete, or already has a code"),&["oidc-code"]),
+    let expected=match kind{
+        "invalid-input"=>{path="/authorize/callback".into();plain(400,"auth request callback is missing id")},
+        "cross-tenant"=>plain(400,"auth request not found"),
+        "repeat"=>rejection("server_error","authorization request is missing, expired, incomplete, or already has a code"),
         _=>return Err("unknown callback case".into()),
     };
-    env.send("GET",&path,String::new(),&[("authorization",&auth)]).await?.verify(expected,receipts)
+    env.send("GET",&path,String::new(),&[("authorization",&auth)]).await?.verify(expected)
 }

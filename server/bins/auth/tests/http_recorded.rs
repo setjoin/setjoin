@@ -163,26 +163,63 @@ async fn password_login_issues_a_verifiable_pair_for_the_proven_user() {
     .with_threat_gate(&db.dsn)
     .await
     .unwrap();
-    let rejected = server
+    let historical = uuid::Uuid::new_v4().to_string();
+    client.execute(
+        "INSERT INTO rust_operation_receipts(operation_id,family,command) VALUES($1::text::uuid,'F21','login-mint')",
+        &[&historical],
+    ).await.unwrap();
+    let before = common::receipt_ids(&client).await;
+    for input in [
+        json!({"email":email,"password":"Password1!","uid":999999}),
+        json!({"email":email,"password":"Password1!","dpop_jwk":[]}),
+    ] {
+        let rejected = server
+            .handle(
+                Request::post("/auth/login")
+                    .body(body(input.to_string()))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(rejected.status(), 400);
+        assert!(!rejected.headers().contains_key("x-operation-id"));
+        assert!(!rejected.headers().contains_key("set-cookie"));
+        assert_eq!(
+            rejected.headers()["content-type"],
+            "application/problem+json"
+        );
+        let error = rejected.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&error).unwrap(),
+            json!({"type":"about:blank","title":"Bad Request","status":400,
+                   "detail":"invalid JSON","instance":"/auth/login"})
+        );
+    }
+    let reset = server
         .handle(
-            Request::post("/auth/login")
+            Request::post("/auth/forgot-password/reset")
                 .body(body(
-                    json!({"email":email,"password":"Password1!","uid":999999}).to_string(),
+                    json!({"email":email,"reset_token":7,"new_password":"NewPassword2!"})
+                        .to_string(),
                 ))
                 .unwrap(),
         )
         .await;
-    assert_eq!(rejected.status(), 400);
-    assert_eq!(
-        rejected.headers()["content-type"],
-        "application/problem+json"
-    );
-    let error = rejected.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(reset.status(), 400);
+    assert_eq!(reset.headers()["cache-control"], "no-store");
+    assert!(!reset.headers().contains_key("x-operation-id"));
+    let error = reset.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(
         serde_json::from_slice::<Value>(&error).unwrap(),
-        json!({"type":"about:blank","title":"Bad Request","status":400,
-               "detail":"invalid JSON","instance":"/auth/login"})
+        json!({"error":"invalid JSON"})
     );
+    assert!(client
+        .query_opt(
+            "SELECT 1 FROM oauth_tokens WHERE user_id=$1",
+            &[&actor.user]
+        )
+        .await
+        .unwrap()
+        .is_none());
 
     let resp = server
         .handle(
@@ -193,8 +230,12 @@ async fn password_login_issues_a_verifiable_pair_for_the_proven_user() {
                 .unwrap(),
         )
         .await;
+    assert!(!resp.headers().contains_key("x-operation-id"));
     let status = resp.status();
     let b = resp.into_body().collect().await.unwrap().to_bytes();
+    let fresh = db.connect().await.unwrap();
+    common::assert_receipts_unchanged(&fresh, &before).await;
+    assert_eq!(client.execute("DELETE FROM rust_operation_receipts WHERE operation_id=$1::text::uuid AND family='F21' AND command='login-mint'", &[&historical]).await.unwrap(), 1);
     client
         .execute("DELETE FROM auth_event_log WHERE email=$1", &[&email])
         .await

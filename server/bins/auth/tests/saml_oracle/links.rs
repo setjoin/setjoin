@@ -78,7 +78,7 @@ impl Env {
             self.base.c.execute("DELETE FROM identity_media_admissions WHERE user_id=$1",&[&user]).await?;
             cleanup_identity(&self.base.c, user).await?;
         }
-        common::restore_receipts(&self.base.c, &self.receipts).await;
+        common::assert_receipts_unchanged(&self.base.c, &self.receipts).await;
         fixture::remove(&self.base.c, &self.a).await?;
         fixture::remove(&self.base.c, &self.b).await?;
         self.base.close().await

@@ -99,16 +99,7 @@ async fn browser_login_credentials_over_direct_tls_and_malformed_forwarded_host(
     .unwrap();
     let flags:String=c.query_one("SELECT coalesce(jsonb_agg(to_jsonb(t)),'[]')::text FROM feature_toggles t WHERE key='feature.rate_limit'",&[]).await.unwrap().get(0);
     c.batch_execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.rate_limit',false) ON CONFLICT(key) DO UPDATE SET enabled=false").await.unwrap();
-    let receipts: Vec<String> = c
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F21'",
-            &[],
-        )
-        .await
-        .unwrap()
-        .iter()
-        .map(|r| r.get(0))
-        .collect();
+    let receipts = crate::common::receipt_ids(&c).await;
     let server = AuthServer::load(
         setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).unwrap(),
         setjoin_auth::Config::for_secret(f["secret"].as_str().unwrap().into()),
@@ -168,7 +159,7 @@ async fn browser_login_credentials_over_direct_tls_and_malformed_forwarded_host(
         assert!(stored);
     }
     drop(server);
-    c.execute("DELETE FROM rust_operation_receipts WHERE family='F21' AND operation_id::text<>ALL($1::text[])",&[&receipts]).await.unwrap();
+    crate::common::assert_receipts_unchanged(&c, &receipts).await;
     c.execute("DELETE FROM auth_event_log WHERE user_id=$1", &[&a.user])
         .await
         .unwrap();

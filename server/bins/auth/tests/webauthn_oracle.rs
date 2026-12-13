@@ -359,7 +359,7 @@ Ok::<(),Err>(())
         &[&vec![a.user, b.user]],
     )
     .await?;
-    common::restore_receipts(&c, &receipts).await;
+    common::assert_receipts_unchanged(&c, &receipts).await;
     if let Some(value) = saved_rate {
         c.execute(
             "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.rate_limit'",
@@ -1106,7 +1106,7 @@ async fn dpop_webauthn_bound_management_and_login_finish_issuance() {
             &[&a.user, &null_floor],
         )
         .await;
-    common::restore_receipts(&c, &receipts).await;
+    common::assert_receipts_unchanged(&c, &receipts).await;
     let _ = fixture::remove(&c, &a).await;
     for (key, saved) in [
         ("feature.rate_limit", saved_rate),

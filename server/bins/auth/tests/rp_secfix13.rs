@@ -107,7 +107,7 @@ impl World {
                 c.execute("UPDATE identity_sources SET read_mode=$1 WHERE provider_key='oidc:idfed2'", &[mode]).await.unwrap();
             }
         }
-        common::restore_receipts(c, &self.receipts).await;
+        common::assert_receipts_unchanged(c, &self.receipts).await;
         c.execute("DELETE FROM identity_match_candidates WHERE candidate_user_id=ANY($1)", &[&vec![self.a.user, self.b.user]]).await.unwrap();
         settlement::cleanup_identity(c, self.a.user).await.unwrap();
         fx::remove(c, &self.a).await.unwrap();

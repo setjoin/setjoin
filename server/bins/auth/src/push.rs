@@ -173,18 +173,8 @@ impl AuthServer {
                 ),
                 _ => Self::failure(500, "re-authentication failed", &path),
             },
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut r = Self::failure(
-                    503,
-                    "Re-authentication outcome unavailable. Inspect the operation before retrying.",
-                    &path,
-                );
-                set_header(
-                    r.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                r
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "Re-authentication outcome unavailable.", &path)
             }
             setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e))
                 if e.hint.as_deref() == Some("possession_invalid_target") =>
@@ -312,18 +302,8 @@ impl AuthServer {
                 }
                 _ => Self::failure(500, "internal error", &path),
             },
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut r = Self::failure(
-                    503,
-                    "TOTP possession outcome unavailable. Inspect the operation before retrying.",
-                    &path,
-                );
-                set_header(
-                    r.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                r
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "TOTP possession outcome unavailable.", &path)
             }
             setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e))
                 if e.hint.as_deref() == Some("possession_invalid_target") =>
@@ -411,18 +391,8 @@ impl AuthServer {
                 }
                 _ => Self::failure(500, "internal error", &path),
             },
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut r = Self::failure(
-                    503,
-                    "Recovery-code outcome unavailable. Inspect the operation before retrying.",
-                    &path,
-                );
-                set_header(
-                    r.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                r
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "Recovery-code outcome unavailable.", &path)
             }
             setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e))
                 if e.hint.as_deref() == Some("backup_generation_failed") =>
@@ -476,14 +446,8 @@ impl AuthServer {
                 Some("reauth" | "revoked") => Self::totp_reauth(path),
                 _ => Self::failure(500, "internal error", path),
             },
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut r=Self::failure(503,"Native device registration outcome unavailable. Inspect the operation before retrying.",path);
-                set_header(
-                    r.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                r
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "Native device registration outcome unavailable.", path)
             }
             _ => Self::failure(500, "internal error", path),
         }
@@ -676,18 +640,8 @@ impl AuthServer {
         };
         match push::harvest(&self.auth_db, &pending, nonce, token).await {
             setjoin_pg::CommandOutcome::Committed(true) => {}
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut r = Self::failure(
-                    503,
-                    "Push harvest outcome unavailable. Inspect the operation before retrying.",
-                    &path,
-                );
-                set_header(
-                    r.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                return r;
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                return Self::failure(503, "Push harvest outcome unavailable.", &path)
             }
             _ => return Self::wire_json(200, "{\"approved\":false}\n".into()),
         }
@@ -788,18 +742,8 @@ impl AuthServer {
             setjoin_pg::CommandOutcome::Committed(_) => {
                 Self::failure(400, "invalid or expired challenge", &path)
             }
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut r = Self::failure(
-                    503,
-                    "Push approval outcome unavailable. Inspect the operation before retrying.",
-                    &path,
-                );
-                set_header(
-                    r.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                r
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "Push approval outcome unavailable.", &path)
             }
             _ => Self::failure(500, "internal error", &path),
         }
@@ -857,18 +801,8 @@ impl AuthServer {
             setjoin_pg::CommandOutcome::Committed(push::Generated::Limited) => {
                 Self::failure(429, "too many push challenges, wait before retrying", &path)
             }
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut r = Self::failure(
-                    503,
-                    "Push challenge outcome unavailable. Inspect the operation before retrying.",
-                    &path,
-                );
-                set_header(
-                    r.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                r
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "Push challenge outcome unavailable.", &path)
             }
             _ => Self::failure(500, "failed to generate challenge", &path),
         }
@@ -916,14 +850,8 @@ impl AuthServer {
                             json!({"status":"mfa_required","mfa_required":true,"mfa_method":"push","mfa_token":token,"nonce":nonce,"ttl_seconds":120,"fallback":["totp","backup_codes"]}),
                         );
                     }
-                    setjoin_pg::CommandOutcome::Unknown { operation } => {
-                        let mut reply=Self::failure(503,"Push challenge outcome unavailable. Inspect the operation before retrying.",path);
-                        set_header(
-                            reply.headers_mut(),
-                            "x-operation-id",
-                            &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                        );
-                        return reply;
+                    setjoin_pg::CommandOutcome::Unknown { .. } => {
+                        return Self::failure(503, "Push challenge outcome unavailable.", path)
                     }
                     _ => {}
                 }

@@ -1,4 +1,4 @@
-//! Real PostgreSQL COMMIT cuts, fresh proof lookup and failed reads during RP completion.
+//! RP publication at both COMMIT cuts, fresh assertion scope and failed reads.
 use crate::rp::*;
 use crate::revoke;
 use crate::wire;
@@ -70,16 +70,17 @@ async fn lost(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
         env.c.execute("UPDATE users SET oidc_subject='foreign-subject',oidc_issuer=$2 WHERE id=$1",&[&b.user,&idp::ISSUER]).await?;
         env.c.query_one("SELECT identity_auth_link($1,$1,'oidc',$2,'actor-subject','oidc:idfed2','IDFED2 commit fixture')",&[&a.user,&idp::ISSUER]).await?;
         if normalized{
+            env.c.query_one("SELECT identity_auth_link($1,$1,'oidc',$2,'foreign-subject','oidc:idfed2','IDFED2 foreign control')",&[&b.user,&idp::ISSUER]).await?;
             env.c.execute("UPDATE identity_sources SET read_mode='normalized' WHERE provider_key='oidc:idfed2'",&[]).await?;
         }
         let response=request(env.gw.addr,"GET","/auth/oidc/login?provider=idfed2",String::new(),&[]).await?;let flow=flows::flow(response,"GET",None)?;
         let cookie=flow.iter().map(|(k,v)|format!("{k}={v}")).collect::<Vec<_>>().join("; ");
         let new_email=format!("changed@{}",email.split_once('@').unwrap().1);
         let code=env.idp.state.code(&flow["oidc_verifier"],&flow["oidc_nonce"],json!({"email":new_email,"email_verified":true}));
-        let db=Db::for_case("IDFED2-commit").unwrap();let marker=match kind{"settle"=>"rp-settle",_=>"rp-mint"};
+        let db=Db::for_case("IDFED2-commit").unwrap();let marker=match kind{"settle"=>"rust_identity_rp_settle(",_=>"rust_identity_rp_mint("};
         let work=kind=="settle"||normalized;
-        let (dsn,task)=wire::multiplex_commit_cut_proxy(if work{&db.dsn}else{db.app.as_deref().unwrap_or(&db.dsn)},cut,marker).await;let mut proxy=Proxy(task);
-        let mut cfg=Config::for_secret(fixture()["secret"].as_str().unwrap().into());cfg.signing_alg="ES256".into();cfg.dsn=db.dsn.clone();cfg.direct_dsn=db.dsn.clone();cfg.worker_dsn=Some(if work{dsn.clone()}else{db.dsn.clone()});cfg.oidc_rp_enabled=true;
+        let (dsn,task)=wire::multiplex_commit_cut_proxy(if work{db.worker_dsn()}else{db.app_dsn()},cut,marker).await;let mut proxy=Proxy(task);
+        let mut cfg=Config::for_secret(fixture()["secret"].as_str().unwrap().into());cfg.signing_alg="ES256".into();cfg.dsn=db.dsn.clone();cfg.direct_dsn=db.dsn.clone();cfg.worker_dsn=Some(if work{dsn.clone()}else{db.worker_dsn().to_owned()});cfg.oidc_rp_enabled=true;
         let duration=std::time::Duration::from_secs(3);
         let exec=setjoin_pg::AppPool::from_dsn_with(if work{db.app.as_deref().unwrap_or(&db.dsn)}else{&dsn},4,setjoin_pg::Timeouts{pool_wait:duration,create:duration,statement:duration}).map_err(|e|e.0)?;
         let auth=auth_server(Arc::new(AuthServer::load_with_rp_http(exec,cfg,idp::http()?).await?)).await;let gw=gateway(auth.addr,false).await;
@@ -88,25 +89,45 @@ async fn lost(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
         gw.close().await;auth.close().await;let response=response?;
         if tokio::time::timeout(std::time::Duration::from_secs(10),&mut proxy.0).await???!=cut{return Err("wrong COMMIT cut".into());}
         if response.0!=503||response.2.contains("access_token")||response.2.contains("refresh_token")||response.1.get("location").is_some()||flows::cookies(&response.1).contains_key("access_token"){return Err(format!("unknown commit published success/credentials: {} {}",response.0,response.2).into());}
-        let operation=setjoin_contracts::ids::OperationId(*uuid::Uuid::parse_str(response.1["x-operation-id"].as_str().ok_or("missing operation ID")?)?.as_bytes());
-        let clean_exec=setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?;
-        let worker_app=setjoin_pg::AppPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?;
-        let worker_exec=setjoin_pg::AdminWorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?;
-        let clean=setjoin_pg::AuthDb::from_pools(clean_exec,worker_exec.clone());
-        let worker=setjoin_pg::AuthDb::from_pools(worker_app,worker_exec);
-        let kind=if kind=="settle"{setjoin_identity::rp::Operation::Settle}else{setjoin_identity::rp::Operation::Mint};
-        let (fresh,_)=assertion(&env,"actor-subject",&email).await?;let (foreign,_)=assertion(&env,"foreign-subject",&other).await?;
+        assert!(response.1.get("x-operation-id").is_none());
+        let clean_exec=setjoin_pg::AppPool::from_dsn(db.app_dsn(),4).map_err(|e|e.0)?;
+        let clean_worker=setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(),4).map_err(|e|e.0)?;
+        let clean=setjoin_pg::AuthDb::from_pools(clean_exec,clean_worker);
+        let (fresh,_)=assertion(&env,"actor-subject",&email).await?;
+        let (foreign,_)=assertion(&env,"foreign-subject",&other).await?;
+        use setjoin_identity::rp::Lookup;
+        let Lookup::Existing(owner) = fresh.resolve(&clean, &clean).await.map_err(|e|e.message)?
+            else {return Err("owner assertion no longer resolves".into())};
+        let Lookup::Existing(other) = foreign.resolve(&clean, &clean).await.map_err(|e|e.message)?
+            else {return Err("foreign assertion no longer resolves".into())};
+        assert_eq!(owner.user().user(), a.user);
+        assert_eq!(other.user().user(), b.user);
         let committed=cut==wire::CommitCut::AfterCommit;
-        if setjoin_identity::rp::lookup_assertion(&clean,&worker,&fresh,operation,kind).await.map_err(|e|e.message)?!=committed{return Err("fresh assertion lookup disagrees with COMMIT".into());}
-        if setjoin_identity::rp::lookup_assertion(&clean,&worker,&foreign,operation,kind).await.unwrap_or(false){return Err("foreign assertion observed receipt".into());}
-        let row=env.c.query_one("SELECT email,(SELECT count(*) FROM oauth_tokens WHERE user_id=$1),(SELECT count(*) FROM sessions WHERE user_id=$1),(SELECT count(*) FROM login_events WHERE user_id=$1) FROM users WHERE id=$1",&[&a.user]).await?;
-        // The IdP-asserted address never rewrites the account (#547), committed or not.
-        let expected_email=&email;
-        if row.get::<_,String>(0)!=*expected_email||row.get::<_,i64>(1)!=if marker=="rp-mint"&&committed{1}else{0}||row.get::<_,i64>(2)!=i64::from(normalized)||row.get::<_,i64>(3)!=i64::from(normalized){return Err("commit fence/tail effects differ".into());}
+        let fresh_db=db.connect().await?;
+        let row=fresh_db.query_one("SELECT email,
+            (SELECT count(*) FROM oauth_tokens WHERE user_id=$1),
+            (SELECT count(*) FROM sessions WHERE user_id=$1),
+            (SELECT count(*) FROM login_events WHERE user_id=$1),
+            (SELECT count(*) FROM identity_link_events WHERE user_id=$1 AND action='entitlements_reconciled')
+            FROM users WHERE id=$1",&[&owner.user().user()]).await?;
+        // The IdP-asserted address never rewrites the account (#547).
+        assert_eq!(row.get::<_,String>(0),email);
+        assert_eq!(row.get::<_,i64>(1),i64::from(kind!="settle" && committed));
+        assert_eq!(row.get::<_,i64>(2),i64::from(normalized));
+        assert_eq!(row.get::<_,i64>(3),i64::from(normalized));
+        assert_eq!(row.get::<_,i64>(4),i64::from(kind!="settle" || committed));
+        let other_effects=fresh_db.query_one("SELECT
+            (SELECT count(*) FROM oauth_tokens WHERE user_id=$1),
+            (SELECT count(*) FROM identity_link_events WHERE user_id=$1 AND action='entitlements_reconciled')",
+            &[&other.user().user()]).await?;
+        assert_eq!(other_effects.get::<_,i64>(0),0);
+        assert_eq!(other_effects.get::<_,i64>(1),0);
+        assert_eq!(common::receipt_ids(&fresh_db).await,receipts);
         env.c.execute("UPDATE users SET enabled=false WHERE id=$1",&[&a.user]).await?;
-        if setjoin_identity::rp::lookup_assertion(&clean,&worker,&fresh,operation,kind).await.is_ok(){return Err("disabled assertion observed receipt".into());}
+        let disabled=fresh.resolve(&clean,&clean).await;
         env.c.execute("UPDATE users SET enabled=true WHERE id=$1",&[&a.user]).await?;
-        println!("RP-COMMIT: {marker} {cut:?} withheld credentials; fresh owner-only lookup verified");Ok::<(),Err>(())
+        assert!(matches!(disabled,Ok(Lookup::Missing(_))),"disabled assertion still resolved");
+        Ok::<(),Err>(())
     }.await;
     if normalized {
         if let Some(mode) = &old_mode {
@@ -118,7 +139,7 @@ async fn lost(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
                 .await?;
         }
     }
-    common::restore_receipts(&env.c, &receipts).await;
+    common::assert_receipts_unchanged(&env.c, &receipts).await;
     settlement::cleanup_identity(&env.c, a.user).await?;
     settlement::cleanup_identity(&env.c, b.user).await?;
     fixture::remove(&env.c, &a).await?;
@@ -162,7 +183,7 @@ async fn lost_link(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
     let env = link::Env::start().await?;
     let result=async{
         let mut cookie=format!("access_token={}",env.token);let mut method="POST";let mut path="/auth/oidc/link?provider=idfed2".to_owned();
-        let marker=if kind=="begin"{"rp-link-begin"}else{"rp-link-finish"};
+        let marker=if kind=="begin"{"rust_identity_rp_link_begin("}else{"rust_identity_rp_link_finish("};
         if kind=="finish"{
             let response=request(env.base.gw.addr,"POST",&path,String::new(),&[("cookie",&cookie)]).await?;
             if response.0!=302{return Err("fault link setup failed".into());}
@@ -172,7 +193,7 @@ async fn lost_link(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
             method="GET";path=setjoin_identity::oidc::query_response("/auth/oidc/callback",&[("state",&flow["oidc_state"]),("code",&code)],false);
         }
         let db=Db::for_case("IDFED2-link-commit").unwrap();let mut listener=db.listen("identity_link").await?;
-        let (dsn,task)=wire::multiplex_commit_cut_proxy(&db.dsn,cut,marker).await;let mut proxy=Proxy(task);
+        let (dsn,task)=wire::multiplex_commit_cut_proxy(db.worker_dsn(),cut,marker).await;let mut proxy=Proxy(task);
         let mut cfg=Config::for_secret(fixture()["secret"].as_str().unwrap().into());cfg.signing_alg="ES256".into();cfg.dsn=db.dsn.clone();cfg.direct_dsn=db.dsn.clone();cfg.worker_dsn=Some(dsn);cfg.oidc_rp_enabled=true;
         let exec=setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?;
         let auth=auth_server(Arc::new(AuthServer::load_with_rp_http(exec,cfg,idp::http()?).await?)).await;let gw=gateway(auth.addr,false).await;
@@ -180,30 +201,38 @@ async fn lost_link(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
         gw.close().await;auth.close().await;let response=response?;
         if tokio::time::timeout(std::time::Duration::from_secs(10),&mut proxy.0).await???!=cut{return Err("wrong link COMMIT cut".into());}
         if response.0!=503||response.1.get("location").is_some()||flows::cookies(&response.1).get("identity_link_flow").is_some_and(|v|!v.is_empty())||flows::cookies(&response.1).get("oidc_verifier").is_some_and(|v|!v.is_empty()){return Err("unknown link commit published flow or success".into());}
-        let operation=setjoin_contracts::ids::OperationId(*uuid::Uuid::parse_str(response.1["x-operation-id"].as_str().ok_or("missing link operation ID")?)?.as_bytes());
-        let clean=setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?;
-        let clean_worker=setjoin_pg::AdminWorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?;
+        assert!(response.1.get("x-operation-id").is_none());
+        let clean=setjoin_pg::AppPool::from_dsn(db.app_dsn(),4).map_err(|e|e.0)?;
+        let clean_worker=setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(),4).map_err(|e|e.0)?;
         let clean_db=setjoin_pg::AuthDb::from_pools(clean.clone(),clean_worker);
         let keys=setjoin_authz::signing_keys::KeySet::load(&clean,fixture()["secret"].as_str().unwrap().as_bytes(),setjoin_config_secret::CryptoProfile::Standard).await?;
         let proof=setjoin_identity::session::Session::verify(&env.token,Some(&keys),None,"mailserver").ok_or("fresh link session verification")?;
-        let operation_kind=if kind=="begin"{setjoin_identity::rp::Operation::LinkBegin}else{setjoin_identity::rp::Operation::LinkFinish};
+        let actor=common::active_session(&clean,&env.token,env.a.user).await;
         let committed=cut==wire::CommitCut::AfterCommit;
-        if setjoin_identity::rp::lookup_session(&clean_db,&proof,operation,operation_kind).await.map_err(|e|e.message)?!=committed{return Err("link receipt disagrees with COMMIT".into());}
         let email:String=env.base.c.query_one("SELECT email FROM users WHERE id=$1",&[&env.b.user]).await?.get(0);let raw=settlement::session_token(env.b.user,&email,"aal2").await?;
         let foreign=setjoin_identity::session::Session::verify(&raw,Some(&keys),None,"mailserver").ok_or("foreign signature verification")?;
-        if setjoin_identity::rp::lookup_session(&clean_db,&foreign,operation,operation_kind).await.unwrap_or(false){return Err("foreign link principal observed receipt".into());}
+        let owned=setjoin_identity::identity_links::list(&clean_db,&proof).await.map_err(|e|e.message)?;
+        let other=setjoin_identity::identity_links::list(&clean_db,&foreign).await.map_err(|e|e.message)?;
+        assert_eq!(other["items"],json!([]));
+        assert_eq!(owned["items"].as_array().unwrap().len(),usize::from(kind=="finish"&&committed));
+        if kind=="finish"&&committed {
+            assert_eq!(owned["items"][0]["kind"],"oidc");
+            assert_eq!(owned["items"][0]["state"],"active");
+        }
         let effects=env.effects().await?;
         let expected_links=if kind=="finish"&&committed{1}else{0};let expected_elevations=if kind=="finish"||committed{1}else{0};
         if effects["actor_identity"]["links"].as_array().unwrap().len()!=expected_links||effects["store"]["actor_elevations"].as_array().unwrap().len()!=expected_elevations{return Err(format!("link commit effects differ: {effects}").into());}
         if kind=="finish"&&effects["store"]["actor_elevations"][0]!=committed{return Err("elevation consumption split from link".into());}
+        assert_eq!(effects["store"]["foreign_elevations"],0);
+        assert_eq!(effects["store"]["foreign_anchors"],0);
+        assert_eq!(effects["foreign_identity"]["links"],json!([]));
         let notify=listener.drain(&env.base.c).await?;if notify.len()!=expected_links{return Err("link NOTIFY escaped its commit".into());}
         env.base.c.execute("INSERT INTO session_revocations(user_id,scope,jti,reason,not_before,expires_at) VALUES($1,'jti','idfed2-session','IDFED2 fixture',now(),now()+interval '1 hour')",&[&env.a.user]).await?;
-        if setjoin_identity::rp::lookup_session(&clean_db,&proof,operation,operation_kind).await.is_ok(){return Err("revoked link session retained receipt authority".into());}
+        let revoked=setjoin_authz::push::revocation(&clean,&actor).await;
         env.base.c.execute("DELETE FROM session_revocations WHERE user_id=$1 AND scope='jti' AND jti='idfed2-session'",&[&env.a.user]).await?;
-        env.base.c.execute("UPDATE users SET enabled=false WHERE id=$1",&[&env.a.user]).await?;
-        if setjoin_identity::rp::lookup_session(&clean_db,&proof,operation,operation_kind).await.is_ok(){return Err("disabled link user retained receipt authority".into());}
-        env.base.c.execute("UPDATE users SET enabled=true WHERE id=$1",&[&env.a.user]).await?;
-        println!("RP-COMMIT: {marker} {cut:?} withheld publication; live owner-only lookup and atomic effects verified");Ok::<(),Err>(())
+        assert!(revoked.unwrap());
+        common::assert_disabled(&env.base.c,&clean,&actor).await;
+        Ok::<(),Err>(())
     }.await;
     env.close().await?;
     result
@@ -430,19 +459,14 @@ async fn n7_sso_guest_scope() -> Result<(), Err> {
     let pristine = guest_function_pristine(&env.c).await;
     let identity = settlement::cleanup_identity(&env.c, a.user).await;
     let removed = fixture::remove(&env.c, &a).await;
-    // Non-panicking receipt restore (common::restore_receipts unwraps) so teardown always settles.
-    let receipts_restored = env
-        .c
-        .execute("DELETE FROM rust_operation_receipts WHERE family='F21' AND operation_id::text<>ALL($1::text[])", &[&receipts])
-        .await
-        .map(|_| ());
+    let receipt_check = common::check_receipts(&env.c, &receipts).await;
     // #431: shared oidc:idfed2 source rows are left for the throwaway CI database; the sweep
     // is provider-wide and would remove other cases' rows.
     let closed = env.close().await;
     let cleanup = pristine
         .and(identity)
         .and(removed.map_err(|e| -> Err { e.into() }))
-        .and(receipts_restored.map_err(|e| -> Err { e.into() }))
+        .and(receipt_check)
         .and(closed);
     settle(result, cleanup)
 }
@@ -543,7 +567,7 @@ async fn failclosed_sso_risk() -> Result<(), Err> {
             .map_err(Into::into);
         cleanup = settle(cleanup, removed);
     }
-    // Residue rows (SSO receipts, identity sources and their evidence, login events) are left
+    // Residue rows (identity sources and their evidence, login events) are left
     // for the throwaway CI database (#431).
     let closed = env.close().await;
     cleanup = settle(cleanup, closed);
@@ -693,7 +717,7 @@ async fn failclosed_454_legacy_lookup_faults_refuse_jit() -> Result<(), Err> {
     let env = flows::Env::configured(false, idp::ISSUER, json!({"jit_enabled":true})).await?;
     let mut account = None;
     let mut jit_control_user = None;
-    let mut receipts = None;
+    let receipts = common::receipt_ids(&env.c).await;
     let responses = async {
         let a = account.insert(fixture::account(&env.c, "rp-legacy-lookup-fault").await?);
         let email: String = env.c
@@ -732,16 +756,6 @@ async fn failclosed_454_legacy_lookup_faults_refuse_jit() -> Result<(), Err> {
         else {
             return Err("JIT control identity must be unclaimed".into());
         };
-        receipts = Some(
-            env.c.query(
-                "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F21' AND command IN ('rp-settle','rp-mint')",
-                &[],
-            ).await?
-            .iter()
-            .map(|r| r.try_get::<_, String>(0))
-            .collect::<Result<Vec<_>, _>>()?,
-        );
-
         // Address lookup needs this predicate. JIT's insert triggers use the claim lookup,
         // so leave their function and table permissions intact.
         let guard = revoke::revoke(
@@ -816,17 +830,7 @@ async fn failclosed_454_legacy_lookup_faults_refuse_jit() -> Result<(), Err> {
         cleanup = settle(cleanup, settlement::cleanup_identity(&env.c, a.user).await);
         cleanup = settle(cleanup, fixture::remove(&env.c, a).await);
     }
-    // Env's RP advisory lock keeps these receipt commands serialized through cleanup.
-    if let Some(receipts) = receipts.filter(|_| unexpected_jit) {
-        let restored = env.c.execute(
-            "DELETE FROM rust_operation_receipts WHERE family='F21' AND command IN ('rp-settle','rp-mint') AND operation_id::text<>ALL($1::text[])",
-            &[&receipts],
-        )
-        .await
-        .map(|_| ())
-        .map_err(Into::into);
-        cleanup = settle(cleanup, restored);
-    }
+    cleanup = settle(cleanup, common::check_receipts(&env.c, &receipts).await);
     cleanup = settle(cleanup, env.close().await);
 
     let result = responses.and_then(|(exact, address_control, address)| {

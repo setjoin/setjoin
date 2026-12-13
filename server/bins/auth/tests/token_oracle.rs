@@ -1,5 +1,8 @@
 //! HTTP and committed state for token administration, policies, devices
 //! and operator reload. Exercise every declared listener with fresh accounts.
+#[path = "common/webauthn_commit.rs"]
+mod commit;
+use commit::{CommitCut, Publication};
 #[path = "token_oracle/bootstrap.rs"]
 mod bootstrap;
 use crate::common;
@@ -204,6 +207,15 @@ async fn run(route:&str,kind:&str)->Result<(),Err>{
 }
 
 async fn mounted(route:&str,kind:&str,mount:Mount)->Result<(),Err>{
+    exercise(route, kind, mount, None).await
+}
+
+async fn exercise(
+    route: &str,
+    kind: &str,
+    mount: Mount,
+    loss: Option<(&'static str, &'static str, CommitCut)>,
+) -> Result<(), Err> {
     let db = Db::for_case("IDLOGIN3-http").expect("database required");
     let c = db.connect().await?;
     c.query_one(
@@ -273,7 +285,12 @@ async fn mounted(route:&str,kind:&str,mount:Mount)->Result<(),Err>{
         c.execute("INSERT INTO session_revocations(user_id,scope,jti,reason,not_before,expires_at) VALUES($1,'jti','idlogin3-actor','fixture',now(),now()+interval '1 hour')",&[&seed.a.user]).await?;
     }
 
-        let exec=setjoin_pg::AppPool::from_dsn(db.app_dsn(),4).map_err(|e|e.0)?;
+        let (exec,mut publication) = if let Some((sql,action,cut))=loss {
+            let (pool,proxy)=Publication::pool(&db,&mut cfg,sql,route=="scim",cut).await?;
+            (pool,Some((action,proxy)))
+        } else {
+            (setjoin_pg::AppPool::from_dsn(db.app_dsn(),4).map_err(|e|e.0)?,None)
+        };
         let auth=common::listener::auth_server(Arc::new(AuthServer::load(exec.clone(),cfg).await?.with_threat_gate(db.worker_dsn()).await?)).await;
         let gw=gateway_front_door(auth.addr,exec,mount).await;
         let result=async{
@@ -677,10 +694,30 @@ async fn mounted(route:&str,kind:&str,mount:Mount)->Result<(),Err>{
         let mut last_jti=None;
         for step in 0..if kind=="repeat"{2}else{1}{
             let reply=request(gw.addr,method,&uri,payload.clone(),&headers).await?;
-            let after=seed.snapshot(&c,&since).await?;
+            let lost=match publication.take(){
+                Some((action,proxy))=>Some((action,proxy.committed().await?)),
+                None=>None,
+            };
+            let after=if lost.is_some() {
+                seed.snapshot(&db.connect().await?,&since).await?
+            }else{
+                seed.snapshot(&c,&since).await?
+            };
             let mut wanted=before;
             let mut notices=Notices::default();
-            let expected=scenario.expected(step,&reply,&mut wanted,&after,&mut notices,&mut last_jti).await?;
+            let expected=if let Some((action,committed))=lost {
+                if committed {
+                    if route=="bootstrap" {
+                        scenario.interrupted_registration(&mut wanted,&after)?;
+                    } else {
+                        // Reuse all success-side row, audit and notification checks.
+                        scenario.expected(step,&reply,&mut wanted,&after,&mut notices,&mut last_jti).await?;
+                    }
+                }
+                problem(503,&path,&format!("{action} outcome unavailable."))
+            } else {
+                scenario.expected(step,&reply,&mut wanted,&after,&mut notices,&mut last_jti).await?
+            };
             factors::verify(&path,reply,expected)?;
             check::same("committed state",&wanted,&after)?;
             notices.check(revoke.drain(&c).await?,audit.drain(&c).await?,foreign_audit.drain(&c).await?)?;
@@ -738,7 +775,7 @@ async fn mounted(route:&str,kind:&str,mount:Mount)->Result<(),Err>{
             "scim"=>seed.scim_cleanup(&c).await?,
             _=>{}
         }
-        common::restore_receipts(&c,&receipts).await;
+        common::assert_receipts_unchanged(&c,&receipts).await;
         seed.cleanup(&c).await?;
         result
 }
@@ -1491,7 +1528,7 @@ async fn cleanup_terms_gateway(
     receipts: &[String],
 ) -> Result<(), Err> {
     seed.cleanup(c).await?;
-    common::restore_receipts(c, receipts).await;
+    common::assert_receipts_unchanged(c, receipts).await;
     c.query_one(
         "SELECT pg_advisory_unlock(hashtextextended('identity-http-fixtures',0))",
         &[],
@@ -2602,3 +2639,41 @@ async fn dpop_issuance_bound_routes_and_uri_edge_cases() {
     }
     result.unwrap();
 }
+
+macro_rules! lost_identity_commit {
+    ($test:ident, $route:literal, $sql:literal, $action:literal) => {
+        #[tokio::test]
+        async fn $test() -> Result<(), Err> {
+            let _serial = SERIAL.lock().await;
+            for cut in [CommitCut::BeforeCommit, CommitCut::AfterCommit] {
+                exercise($route, "success", Mount::Auth, Some(($sql, $action, cut))).await?;
+            }
+            Ok(())
+        }
+    };
+}
+
+lost_identity_commit!(
+    lost_terms_acceptance,
+    "accept",
+    "record_tou_acceptance(",
+    "Acceptance"
+);
+lost_identity_commit!(
+    lost_device_registration,
+    "bootstrap",
+    "rust_identity_device_register(",
+    "Device registration"
+);
+lost_identity_commit!(
+    lost_webpush_registration,
+    "webpush",
+    "rust_identity_webpush_register(",
+    "Device registration"
+);
+lost_identity_commit!(
+    lost_session_revocation,
+    "scim",
+    "revoke_user_sessions(",
+    "Session revocation"
+);

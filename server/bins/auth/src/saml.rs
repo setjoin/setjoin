@@ -175,15 +175,8 @@ impl AuthServer {
             );
         match flow.persist(&worker).await {
             setjoin_pg::CommandOutcome::Committed(_) => {}
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut reply =
-                    Self::failure(503, "identity link authorization could not start", "");
-                set_header(
-                    reply.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                return reply;
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                return Self::failure(503, "identity link authorization could not start", "")
             }
             _ => return Self::failure(503, "identity link authorization could not start", ""),
         }
@@ -271,14 +264,8 @@ impl AuthServer {
                     .header("content-type", "application/json"),
                 body(raw),
             ),
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut reply = Self::failure(503, "identity unlink commit failed", "");
-                set_header(
-                    reply.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                reply
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "identity unlink commit failed", "")
             }
             setjoin_pg::CommandOutcome::RolledBack(
                 setjoin_pg::Rejection::Statement(error) | setjoin_pg::Rejection::Body(error),
@@ -831,14 +818,8 @@ impl AuthServer {
                 }
                 _ => Self::rp_classified_link_failure(&value, req.uri().path()),
             },
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut reply = Self::failure(503, "identity link commit failed", "");
-                set_header(
-                    reply.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                reply
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "identity link commit failed", "")
             }
             _ => Self::failure(503, "identity link transaction unavailable", ""),
         };

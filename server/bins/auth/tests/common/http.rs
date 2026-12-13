@@ -17,6 +17,7 @@ pub async fn receive(
     let status = head.status.as_u16();
     let bytes = incoming.collect().await?.to_bytes();
     let headers = &head.headers;
+    check::header(headers, "x-operation-id", None)?;
     let date = headers.get("date").ok_or("no HTTP date")?.to_str()?;
     check::header(headers, "date", Some(date))?;
     jiff::fmt::rfc2822::parse(date)?;

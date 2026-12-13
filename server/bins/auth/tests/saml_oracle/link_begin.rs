@@ -42,9 +42,8 @@ async fn begin(env:&links::Env,kind:&str)->Result<(),Err>{
             let sealed=response.1["set-cookie"][0].as_str().and_then(|s|s.strip_prefix("identity_link_flow="))
                 .and_then(|s|s.split(';').next()).ok_or("missing link authorization cookie")?;
             let grant=common::factors::Elevation{user:env.a.user,access:&env.token,jti:"gofree-idfed3-session-a",
-                kind:"saml",provider:"saml:34101",command:"saml-link-begin"};
+                kind:"saml",provider:"saml:34101"};
             let flow=grant.verify(sealed,flows::fixture()["secret"].as_str().unwrap().as_bytes(),x.started,&mut x.wanted,&x.after)?;
-            common::factors::receipt_pair(&env.base.c,env.a.user,&flow["flowId"],grant.command,grant.command).await?;
             let cookie=format!("identity_link_flow={sealed}; Path=/; Max-Age=600; HttpOnly; SameSite=Strict");
             if kind=="sp-session"{
                 verify(path,response,tracking::session("POST",Some(&cookie)))?;

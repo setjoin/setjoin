@@ -190,14 +190,8 @@ impl AuthServer {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 invalid()
             }
-            CommandOutcome::Unknown { operation } => {
-                let mut reply = Self::recovery_json(503, json!({"error":"internal error"}));
-                set_header(
-                    reply.headers_mut(),
-                    "x-operation-id",
-                    &uuid::Uuid::from_bytes(operation.0).to_string(),
-                );
-                reply
+            CommandOutcome::Unknown { .. } => {
+                Self::recovery_json(503, json!({"error":"internal error"}))
             }
             _ => Self::recovery_json(500, json!({"error":"internal error"})),
         }

@@ -1,7 +1,7 @@
 //! Check the durable effects of removing an identity, including the first
 //! successful command in a retry case and preservation of the other owner.
 use crate::saml::*;
-use common::{factors::receipt,http::{digest,fresh_id,timestamp}};
+use common::http::{digest,fresh_id,timestamp};
 use observation::Observed;
 
 pub async fn run(kind:&str)->Result<(),Err>{
@@ -85,8 +85,6 @@ async fn unlink(env:&links::Env,kind:&str)->Result<(),Err>{
             (403,headers,body)
         }
         "success" | "realtime" | "repeat" | "at-limit" => {
-            receipt(&mut observed.wanted,"identity-unlink");
-            receipt(&mut observed.wanted,"identity-unlink");
             let mut body=json!({"unlinked":true,"replayed":kind=="repeat","linkId":env.link.to_string()});
             if kind!="repeat"{
                 let response:Value=serde_json::from_str(&reply.2)?;

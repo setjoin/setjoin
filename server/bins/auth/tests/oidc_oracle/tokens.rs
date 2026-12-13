@@ -51,7 +51,7 @@ fn json_headers(token:bool)->Value{
     if token {h["cache-control"]=json!("no-store");h["pragma"]=json!("no-cache");}
     h
 }
-fn oauth_error(token:bool,kind:&str,description:&str)->Expected{
+pub(crate) fn oauth_error(token:bool,kind:&str,description:&str)->Expected{
     let status=match kind{"invalid_client"=>401,"server_error"=>500,_=>400};
     let mut error=json!({"error":kind});
     if !description.is_empty(){error["error_description"]=json!(description)}
@@ -161,8 +161,7 @@ fn issued(mut x:Exchange,owner:i64,code:Option<&str>,previous:Option<&Issued>,sc
     let seconds=body["expires_in"].as_i64().ok_or("missing token validity")?;
     if !(exp-jiff::Timestamp::now().as_second()-1..=300).contains(&seconds){return Err("wire validity disagrees with expiry".into())}
     let wire=format!("{{\"access_token\":\"{access}\",\"token_type\":\"Bearer\",\"refresh_token\":\"{refresh}\",\"expires_in\":{seconds},\"id_token\":\"{id}\",\"scope\":\"{}\"}}\n",scopes.join(" "));
-    let commands:&[_]=if previous.is_some(){&["oidc-rotate"]}else{&["oidc-consume","oidc-access","oidc-refresh-attach"]};
-    x.verify((200,json_headers(true),json!(wire)),commands)?;
+    x.verify((200,json_headers(true),json!(wire)))?;
     Ok(Issued{access,id,refresh,jti})
 }
 
@@ -221,12 +220,12 @@ async fn code_exchange(env:&Env,kind:&str)->Result<(),Err>{
         "attach-statement"=>{
             consume(&mut x,&id)?;
             anchor(&mut x,env.a.user,&SCOPES,None,None)?;
-            return x.verify(oauth_error(true,"server_error","set refresh hash: database unavailable"),&["oidc-consume","oidc-access"])
+            return x.verify(oauth_error(true,"server_error","set refresh hash: database unavailable"))
         }
         _=>return Err("unknown code exchange scenario".into()),
     };
-    let receipts:&[_]=if consumed{consume(&mut x,&id)?;&["oidc-consume"]}else{&[]};
-    x.verify(oauth_error(true,kind,description),receipts)
+    if consumed { consume(&mut x,&id)?; }
+    x.verify(oauth_error(true,kind,description))
 }
 pub(crate) async fn refresh(kind:&str)->Result<(),Err>{
     grants::both(kind,rotate).await
@@ -247,12 +246,12 @@ async fn rotate(env:&Env,kind:&str)->Result<(),Err>{
             issued(x,env.a.user,None,Some(&first),scopes)?;
             Ok(())
         }
-        "cross-tenant"|"invalid-input"=>x.verify(oauth_error(true,"invalid_grant",""),&[]),
-        "scope-widen"=>x.verify(oauth_error(true,"invalid_scope",""),&[]),
-        "attach-statement"=>x.verify(oauth_error(true,"server_error","refresh rotation: database unavailable"),&[]),
+        "cross-tenant"|"invalid-input"=>x.verify(oauth_error(true,"invalid_grant","")),
+        "scope-widen"=>x.verify(oauth_error(true,"invalid_scope","")),
+        "attach-statement"=>x.verify(oauth_error(true,"server_error","refresh rotation: database unavailable")),
         "repeat"=>{
             revoke_row(&mut x,&prior.ok_or("missing prior rotation")?.jti)?;
-            x.verify(oauth_error(true,"invalid_grant",""),&["oidc-refresh-reuse"])
+            x.verify(oauth_error(true,"invalid_grant",""))
         }
         _=>Err("unknown refresh scenario".into()),
     }
@@ -267,13 +266,13 @@ fn profile_reply(x:&Exchange,owner:i64)->Result<Expected,Err>{
 pub(crate) async fn profile(env:&Env,issued:&Issued,active:bool)->Result<(),Err>{
     let x=env.send("GET","/userinfo",String::new(),&[("authorization",&format!("Bearer {}",issued.access))]).await?;
     let expected=if active{profile_reply(&x,env.a.user)?}else{(403,json_headers(false),json!("{}\n"))};
-    x.verify(expected,&[])
+    x.verify(expected)
 }
 
 pub(crate) async fn revoke(env:&Env,issued:&Issued)->Result<(),Err>{
     let mut x=env.send("POST","/revoke",format!("client_id={CLIENT}&token={}",issued.access),&[FORM]).await?;
     revoke_row(&mut x,&issued.jti)?;
-    x.verify((200,json_headers(false),json!("")),&["oidc-revoke"])
+    x.verify((200,json_headers(false),json!("")))
 }
 
 pub(crate) async fn consumer(route:&str,kind:&str)->Result<(),Err>{
@@ -306,30 +305,30 @@ async fn consume_case(env:&Env,first:&Issued,route:&str,kind:&str)->Result<(),Er
   if kind=="post-secret"{payload.push_str("&client_secret=client-secret-339");}
   let method=if route=="userinfo"{"GET"}else{"POST"};let mut headers=vec![("content-type","application/x-www-form-urlencoded")];if route=="userinfo"{headers.push(("authorization",bearer.as_str()));}if route=="introspect"&&kind!="post-secret"{headers.push(("authorization",basic.as_str()));}
     let mut x=env.send(method,&path,payload,&headers).await?;
-    let (expected,commands):(Expected,&[_])=match (route,kind){
-        ("userinfo","success")=>(profile_reply(&x,env.a.user)?,&[]),
-        ("userinfo","legacy"|"invalid-input"|"cross-tenant")=>(grants::plain(401,"access token invalid"),&[]),
+    let expected=match (route,kind){
+        ("userinfo","success")=>profile_reply(&x,env.a.user)?,
+        ("userinfo","legacy"|"invalid-input"|"cross-tenant")=>grants::plain(401,"access token invalid"),
         ("introspect","success")=>{
             let wire=format!("{{\"active\":true,\"scope\":\"{}\",\"client_id\":\"{CLIENT}\",\"sub\":\"{}\"}}\n",
                 SCOPES.join(" "),env.a.user);
-            ((200,json_headers(false),json!(wire)),&[])
+            (200,json_headers(false),json!(wire))
         }
-        ("introspect","post-secret")=>(grants::plain(401,"ErrorType=invalid_client Parent=no client credentials provided"),&[]),
-        ("introspect","legacy"|"cross-tenant"|"invalid-input")=>((200,json_headers(false),json!("{\"active\":false}\n")),&[]),
+        ("introspect","post-secret")=>grants::plain(401,"ErrorType=invalid_client Parent=no client credentials provided"),
+        ("introspect","legacy"|"cross-tenant"|"invalid-input")=>(200,json_headers(false),json!("{\"active\":false}\n")),
         ("revoke","success")=>{
             revoke_row(&mut x,&first.jti)?;
-            ((200,json_headers(false),json!("")),&["oidc-revoke"])
+            (200,json_headers(false),json!(""))
         }
-        ("revoke","legacy"|"invalid-input"|"cross-tenant"|"repeat")=>((200,json_headers(false),json!("")),&["oidc-revoke-empty"]),
-        ("revoke","statement-failure"|"invalid-statement")=>(oauth_error(false,"server_error","token revocation failed"),&[]),
+        ("revoke","legacy"|"invalid-input"|"cross-tenant"|"repeat")=>(200,json_headers(false),json!("")),
+        ("revoke","statement-failure"|"invalid-statement")=>oauth_error(false,"server_error","token revocation failed"),
         ("end_session","success"|"repeat")=>{
             if kind=="success"{revoke_row(&mut x,&first.jti)?;}
-            ((302,json!({"location":"/","vary":"Origin"}),json!("")),&["oidc-end-session"])
+            (302,json!({"location":"/","vary":"Origin"}),json!(""))
         }
-        ("end_session","cross-tenant")=>(oauth_error(false,"invalid_request","client_id does not match azp of id_token_hint"),&[]),
-        ("end_session","invalid-input")=>(oauth_error(false,"invalid_request","id_token_hint invalid"),&[]),
-        ("end_session","statement-failure")=>(oauth_error(false,"server_error","error terminating session"),&[]),
+        ("end_session","cross-tenant")=>oauth_error(false,"invalid_request","client_id does not match azp of id_token_hint"),
+        ("end_session","invalid-input")=>oauth_error(false,"invalid_request","id_token_hint invalid"),
+        ("end_session","statement-failure")=>oauth_error(false,"server_error","error terminating session"),
         _=>return Err("unknown token consumer scenario".into()),
     };
-    x.verify(expected,commands)
+    x.verify(expected)
 }

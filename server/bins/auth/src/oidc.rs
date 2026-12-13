@@ -90,12 +90,9 @@ impl AuthServer {
         self.oidc_cors(req, reply)
     }
     fn oidc_error(error: oidc::OAuthError) -> Response<Body> {
-        let mut reply = Response::builder()
+        let reply = Response::builder()
             .status(error.status())
             .header("content-type", "application/json");
-        if let Some(operation) = error.operation {
-            reply = reply.header("x-operation-id", setjoin_pg::operation_hex(operation));
-        }
         finish_response(reply, body(error.wire()))
     }
     pub(super) async fn oidc_oauth(&self, req: Request<Body>) -> Response<Body> {
@@ -436,9 +433,7 @@ impl AuthServer {
             let operation=setjoin_contracts::ids::OperationId(*uuid::Uuid::new_v4().as_bytes());
             match oidc::bind_code(&self.auth_db,&request,&code,operation).await {
                 setjoin_pg::CommandOutcome::Committed(true)=>Self::oidc_redirect(req.method(),&oidc::query_response(request.redirect(),&[("code",&code),("state",request.state())],false)),
-                setjoin_pg::CommandOutcome::Unknown{operation}=>{
-                    let mut reply=Self::oidc_callback_error(req.method(),&request,"server_error","authorization code binding outcome unknown");set_header(reply.headers_mut(), "x-operation-id", &(setjoin_pg::operation_hex(operation)));reply
-                },
+                setjoin_pg::CommandOutcome::Unknown{..}=>Self::oidc_callback_error(req.method(),&request,"server_error","authorization code binding outcome unknown"),
                 _=>Self::oidc_callback_error(req.method(),&request,"server_error","authorization request is missing, expired, incomplete, or already has a code"),
             }
         }.await;
@@ -657,15 +652,6 @@ impl AuthServer {
                 method,
                 &oidc::query_response("/authorize/callback", &[("id", id)], false),
             ),
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut r = Self::failure(400, "Invalid authorization request", "");
-                set_header(
-                    r.headers_mut(),
-                    "x-operation-id",
-                    &(setjoin_pg::operation_hex(operation)),
-                );
-                r
-            }
             _ => Self::failure(400, "Invalid authorization request", ""),
         }
     }
@@ -776,7 +762,6 @@ impl AuthServer {
             }
             match oidc::create_request(&self.auth_db,&client,get("redirect_uri"),get("state"),get("nonce"),get("code_challenge"),get("code_challenge_method"),&scopes,get("prompt"),max_age,setjoin_contracts::ids::OperationId(*uuid::Uuid::new_v4().as_bytes())).await {
                 setjoin_pg::CommandOutcome::Committed(id)=>Self::oidc_redirect(&method,&format!("/auth/oidc/op/complete?id={id}")),
-                setjoin_pg::CommandOutcome::Unknown{operation}=>{let mut r=Self::oidc_plain(500,"unable to save auth request");set_header(r.headers_mut(), "x-operation-id", &(setjoin_pg::operation_hex(operation)));r},
                 _=>Self::oidc_plain(500,"unable to save auth request"),
             }
         }.await;

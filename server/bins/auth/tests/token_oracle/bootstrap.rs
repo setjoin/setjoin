@@ -61,15 +61,8 @@ impl Scenario<'_>{
             if secret.len()!=64||!secret.bytes().all(|b|b.is_ascii_hexdigit())||secret==FOREIGN_SECRET{
                 return Err("invalid generated device secret".into());
             }
-            let devices=wanted["desktop"].as_array_mut().unwrap();
-            let id=fresh_id(actual,devices.last())?;
+            let id = self.created_device(actual, wanted)?;
             self.envelope(owner,id,secret).await?;
-            devices.push(json!({"id":id,"user_id":owner,"device_name":"Oracle device","platform":"desktop","os_version":"oracle-os",
-                "app_version":"1.2.3","fingerprint":"idlogin3-fingerprint-0123456789abcdef","hmac_secret":null,
-                "hmac_secret_enc":actual["hmac_secret_enc"],"hmac_secret_key_id":"v1","compliance_status":"unknown",
-                "wipe_requested":false,"created_at":last_seen,"updated_at":last_seen,"last_seen":last_seen,"push_token_enc":null,
-                "push_provider":null,"device_public_key":null,"push_enabled":true,"revoked_at":null,"enroll_state":"unenrolled",
-                "enrolled_by":null,"approved_by":null,"approved_at":null,"credential_kind":"hmac"}));
             id
         }else{
             if !secret.is_empty(){return Err("registration repeated the device secret".into())}
@@ -78,12 +71,56 @@ impl Scenario<'_>{
             device["last_seen"]=last_seen.clone();
             device["id"].as_i64().unwrap()
         };
-        let events=wanted["events"].as_array_mut().unwrap();
-        let event=&after["events"][events.len()];
-        let event_id=fresh_id(event,events.last())?;
+        self.registration_event(id,last_seen,wanted,after)?;
+        Ok(outcome::wire(201,json!({"device_id":id,"hmac_secret":secret,"registered_at":body["registered_at"]})))
+    }
+
+    fn created_device(&self, actual: &Value, wanted: &mut Value) -> Result<i64, Err> {
+        let owner = self.seed.a.user;
+        let last_seen = &actual["last_seen"];
+        let devices = wanted["desktop"].as_array_mut().unwrap();
+        let id = fresh_id(actual, devices.last())?;
+        devices.push(json!({"id":id,"user_id":owner,"device_name":"Oracle device","platform":"desktop","os_version":"oracle-os",
+                "app_version":"1.2.3","fingerprint":"idlogin3-fingerprint-0123456789abcdef","hmac_secret":null,
+                "hmac_secret_enc":actual["hmac_secret_enc"],"hmac_secret_key_id":"v1","compliance_status":"unknown",
+                "wipe_requested":false,"created_at":last_seen,"updated_at":last_seen,"last_seen":last_seen,"push_token_enc":null,
+                "push_provider":null,"device_public_key":null,"push_enabled":true,"revoked_at":null,"enroll_state":"unenrolled",
+                "enrolled_by":null,"approved_by":null,"approved_at":null,"credential_kind":"hmac"}));
+        Ok(id)
+    }
+
+    fn registration_event(
+        &self,
+        id: i64,
+        last_seen: &Value,
+        wanted: &mut Value,
+        after: &Value,
+    ) -> Result<(), Err> {
+        let events = wanted["events"].as_array_mut().unwrap();
+        let event = &after["events"][events.len()];
+        let event_id = fresh_id(event, events.last())?;
         events.push(json!({"id":event_id,"device_id":id,"event_type":"registered","severity":"info","details":{},
             "event_data":{"platform":"desktop","os_version":"oracle-os","app_version":"1.2.3"},
             "occurred_at":last_seen,"created_at":last_seen}));
-        Ok(outcome::wire(201,json!({"device_id":id,"hmac_secret":secret,"registered_at":body["registered_at"]})))
+        Ok(())
+    }
+
+    pub(super) fn interrupted_registration(
+        &self,
+        wanted: &mut Value,
+        after: &Value,
+    ) -> Result<(), Err> {
+        let mut rows = after["desktop"].clone();
+        let actual = check::row_mut(&mut rows, "user_id", &json!(self.seed.a.user))?;
+        let last_seen = &actual["last_seen"];
+        timestamp(last_seen, self.started)?;
+        let sealed = actual["hmac_secret_enc"]
+            .as_str()
+            .ok_or("missing device envelope")?;
+        if !sealed.starts_with("\\x454b3031") || sealed == wanted["desktop"][0]["hmac_secret_enc"] {
+            return Err("expected a new EK01 device envelope".into());
+        }
+        let id = self.created_device(actual, wanted)?;
+        self.registration_event(id, last_seen, wanted, after)
     }
 }

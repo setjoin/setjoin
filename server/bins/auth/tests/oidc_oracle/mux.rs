@@ -27,5 +27,9 @@ pub(super) async fn check(env:&grants::Env,route:&str,kind:&str)->Result<(),Err>
         "invalid-input"=>("{",vec![]),
         _=>return Err("unknown namespace check".into()),
     };
-    env.send("GET",path,body.into(),&hs).await?.verify((404,headers,json!("404 page not found\n")),&[])
+    env.send("GET", path, body.into(), &hs).await?.verify((
+        404,
+        headers,
+        json!("404 page not found\n"),
+    ))
 }

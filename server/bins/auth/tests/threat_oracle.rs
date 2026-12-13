@@ -1496,7 +1496,7 @@ async fn native_open(
 async fn native_close(n: Native, ips: &[String]) -> Result<(), Err> {
     let cleaned = cleanup(&n.c, &n.fx, ips).await;
     let restored = restore_flags(&n.c, &n.saved).await;
-    common::restore_receipts(&n.c, &n.receipts).await;
+    common::assert_receipts_unchanged(&n.c, &n.receipts).await;
     cleaned.and(restored)
 }
 

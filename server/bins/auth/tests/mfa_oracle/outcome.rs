@@ -78,70 +78,13 @@ impl Ceremony<'_> {
             }
             ("begin", _) => self.begin(&mut wanted, after, raw)?,
             ("remove", _) => self.remove(&mut wanted)?,
-            ("setup" | "bootstrap-setup", _) => self.setup(&mut wanted, after).await?,
+            ("setup" | "bootstrap-setup", _) => self.setup(&mut wanted, after, true).await?,
             ("confirm" | "bootstrap-confirm", _) => self.confirm(&mut wanted, after, raw).await?,
             ("verify", _) => self.verify(&mut wanted, after, raw)?,
             _ => return Err("unknown TOTP contract".into()),
         };
-        // The signed-in user command has its own receipt, including a
-        // committed refusal. Issuance additionally commits a family receipt.
-        let receipts: &[&str] = match (self.route, self.kind, self.step) {
-            (
-                _,
-                "unknown-owner" | "unauthenticated" | "impersonated" | "oversized" | "json-type"
-                | "malformed" | "trailing" | "folded" | "wrong-type" | "expired-token"
-                | "malformed-amr" | "malformed-fence",
-                _,
-            ) => &[],
-            ("setup", _, _) => &["mfa-setup"],
-            (_, "invalid-input", _) => &[],
-            ("begin", "cross-tenant", _) => &[],
-            ("begin", _, 0) => &["mfa-cycle", "mfa-begin", "mfa-begin"],
-            ("begin", _, 1) => &["mfa-cycle"],
-            ("remove", _, _) => &["mfa-remove"],
-            ("bootstrap-setup", _, _) => &["mfa-bootstrap-setup"],
-            ("confirm", _, _) => &["mfa-confirm"],
-            ("bootstrap-confirm", "success" | "guest" | "repeat", 0) => &[],
-            ("bootstrap-confirm", _, _) => &["mfa-bootstrap-confirm"],
-            ("verify", "fault-counter" | "fault-reset" | "corrupt-secret", _) => &[],
-            (
-                "verify",
-                "revoked-challenge" | "identity-stale" | "stale-credential" | "fault-anchor",
-                0,
-            ) => &["mfa-cycle", "mfa-mint"],
-            (
-                "verify",
-                "success"
-                | "repeat"
-                | "elapsed-code-replay"
-                | "secret-whitespace"
-                | "legacy-amr"
-                | "guest",
-                0,
-            ) => &[],
-            ("verify", _, _) => &["mfa-cycle"],
-            ("subtree" | "login-totp" | "login-bootstrap", _, _) => &[],
-            _ => return Err("unknown receipt contract".into()),
-        };
-        wanted["receipts"]
-            .as_array_mut()
-            .unwrap()
-            .extend(receipts.iter().map(|r| json!(r)));
-        if expected.0 == 200 && matches!(self.route, "verify" | "bootstrap-confirm") {
-            let (command, scoped) = if self.route == "verify" {
-                ("mfa-mint", "mfa-mint")
-            } else {
-                ("mfa-bootstrap", "mfa-bootstrap-confirm")
-            };
-            factors::receipt_pair(
-                self.c,
-                self.owner,
-                &wanted["oauth"][0]["family_id"],
-                command,
-                scoped,
-            )
-            .await?;
-        }
+        // The complete before/after projection includes the identity receipt
+        // inventory. Only business rows may change, including on refusals.
         factors::verify(path, reply, expected)?;
         check::same("factor, mailbox, audit and session rows", &wanted, after)?;
         Ok(())
@@ -293,7 +236,12 @@ impl Ceremony<'_> {
         reauth(self.path)
     }
 
-    async fn setup(&self, wanted: &mut Value, after: &Value) -> Result<Expected, Err> {
+    async fn setup(
+        &self,
+        wanted: &mut Value,
+        after: &Value,
+        acknowledged: bool,
+    ) -> Result<Expected, Err> {
         let bootstrap = self.route == "bootstrap-setup";
         let path = self.path;
         let expected = match self.kind {
@@ -352,7 +300,7 @@ impl Ceremony<'_> {
                     wanted["pending"] = json!([{"user_id":self.owner,"id":id,"secret_enc":row["secret_enc"],"staged_by_jti":"idmfa1-actor",
                         "staged_via":if bootstrap{"enroll_setup"}else{"totp_setup"},"created_at":row["created_at"],"expires_at":row["expires_at"]}]);
                     wanted["grants"][0]["target_ref"] = json!(id);
-                    if !bootstrap && self.kind != "fault-audit" {
+                    if acknowledged && !bootstrap && self.kind != "fault-audit" {
                         audit(wanted, self.owner, "totp_setup_initiated", None);
                     }
                 }
@@ -433,7 +381,6 @@ impl Ceremony<'_> {
                 wanted["grants"] = json!([]);
                 audit(wanted, self.owner, "totp_confirmed", None);
                 if bootstrap {
-                    wanted["receipts"] = json!(["mfa-bootstrap", "mfa-bootstrap-confirm"]);
                     self.issue(wanted, after, raw)?
                 } else {
                     (204, json!({}), json!(""))
@@ -488,7 +435,6 @@ impl Ceremony<'_> {
                 0,
             ) => {
                 self.accepted(wanted, after, false)?;
-                wanted["receipts"] = json!(["mfa-cycle", "mfa-mint", "mfa-mint"]);
                 self.issue(wanted, after, raw)?
             }
             (kind, 0) => {
@@ -512,5 +458,80 @@ impl Ceremony<'_> {
             _ => return Err("unexpected TOTP verification step".into()),
         };
         Ok(expected)
+    }
+}
+
+impl Ceremony<'_> {
+    /// Compare the full two-account snapshot after losing the reply. Neither
+    /// outcome may expose the challenge, provisioning key, session or token.
+    pub async fn expect_lost(
+        &self,
+        action: &str,
+        committed: bool,
+        mint: bool,
+        mut wanted: Value,
+        after: &Value,
+        reply: (u16, Value, String),
+    ) -> Result<(), Err> {
+        let expected = problem(503, self.path, &format!("{action} outcome unavailable."));
+        match self.route {
+            "begin" | "verify" => {
+                // A later mint failure cannot undo the earlier counter claim.
+                if mint || committed {
+                    self.accepted(&mut wanted, after, false)?;
+                }
+                if mint && committed {
+                    let row = &after["oauth"][0];
+                    let id = common::http::fresh_id(row, None)?;
+                    let family =
+                        uuid::Uuid::parse_str(row["family_id"].as_str().ok_or("missing family")?)?;
+                    let hash = row["token_hash"]
+                        .as_str()
+                        .and_then(|s| s.strip_prefix("\\x"))
+                        .ok_or("missing refresh hash")?;
+                    if family.get_version_num() != 4
+                        || hash.len() != 64
+                        || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        return Err("invalid refresh anchor".into());
+                    }
+                    lifetime(row, "issued_at", 2_592_000, self.sign_in.started)?;
+                    wanted["oauth"] = json!([{"id":id,"user_id":self.owner,"client_id":null,"token_hash":row["token_hash"],
+                        "token_type":"refresh","scope":[],"issued_at":row["issued_at"],"expires_at":row["expires_at"],
+                        "revoked_at":null,"revoked_by":null,"previous_token_hash":null,"last_used_at":null,"last_used_protocol":null,
+                        "rotated_at":null,"family_id":family.to_string()}]);
+                }
+            }
+            "setup" | "bootstrap-setup" if committed => {
+                // An acknowledged setup starts a separate best-effort audit.
+                self.setup(&mut wanted, after, false).await?;
+            }
+            "confirm" if committed => {
+                self.confirm(&mut wanted, after, &reply.2).await?;
+            }
+            "login-bootstrap" if committed => {
+                let row = &after["grants"][0];
+                for (name, length) in [("token_hash", 64), ("session_jti", 32)] {
+                    let value = row[name].as_str().ok_or("missing password-bound grant")?;
+                    if value.len() != length || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err("invalid bootstrap grant evidence".into());
+                    }
+                }
+                lifetime(row, "created_at", 300, self.sign_in.started)?;
+                wanted["grants"] = json!([{"user_id":self.owner,"token_hash":row["token_hash"],"session_jti":row["session_jti"],
+                    "token_scope":"mfa_pending","operation":"bootstrap.totp.enroll","proof_method":"password",
+                    "proving_factor_id":null,"bound_factor_generation":2,"target_ref":null,"refresh_family_id":null,
+                    "created_at":row["created_at"],"expires_at":row["expires_at"]}]);
+            }
+            "setup" | "bootstrap-setup" | "confirm" | "login-bootstrap" => {}
+            _ => return Err("unknown interrupted ceremony".into()),
+        }
+        factors::verify(self.path, reply, expected)?;
+        check::same(
+            "factor, mailbox, audit and session rows after commit loss",
+            &wanted,
+            after,
+        )?;
+        Ok(())
     }
 }

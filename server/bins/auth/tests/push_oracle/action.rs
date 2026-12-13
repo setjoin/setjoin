@@ -193,11 +193,11 @@ impl Trial<'_> {
     }
 
     pub(super) fn indeterminate(&self) -> Expected {
-        let (_, _, action) = self.command();
+        let (_, action) = self.command();
         problem(
             503,
             self.action.path(),
-            &format!("{action} outcome unavailable. Inspect the operation before retrying."),
+            &format!("{action} outcome unavailable."),
         )
     }
 
@@ -354,7 +354,7 @@ impl Trial<'_> {
         })
     }
 
-    async fn issue(&self, wanted: &mut Value, after: &Value, raw: &str) -> Result<Expected, Err> {
+    fn issue(&self, wanted: &mut Value, after: &Value, raw: &str) -> Result<Expected, Err> {
         if self.committed_only() {
             return Ok(self.indeterminate());
         }
@@ -368,20 +368,8 @@ impl Trial<'_> {
         } else {
             "password"
         };
-        receipt(wanted, "mfa-mint");
-        receipt(wanted, "mfa-mint");
-        let expected = self
-            .account()
-            .issue(wanted, after, raw, methods, method, false)?;
-        factors::receipt_pair(
-            self.c,
-            self.a.user,
-            &wanted["oauth"][0]["family_id"],
-            "mfa-mint",
-            "mfa-mint",
-        )
-        .await?;
-        Ok(expected)
+        self.account()
+            .issue(wanted, after, raw, methods, method, false)
     }
 
     fn login(&self, wanted: &mut Value, after: &Value, raw: &str) -> Result<Expected, Err> {
@@ -422,7 +410,6 @@ impl Trial<'_> {
             _ if step > 0 => return Ok(refused),
             _ => {}
         }
-        receipt(wanted, "mfa-push-approve");
         let challenge = &mut wanted["push"][0];
         let verified = &after["push"][0]["verified_at"];
         match self.kind {
@@ -473,7 +460,6 @@ impl Trial<'_> {
                 "too many push challenges, wait before retrying",
             ));
         }
-        receipt(wanted, "mfa-push-send");
         let nonce = if self.committed_only() {
             after["push"][0]["nonce"]
                 .as_str()
@@ -519,7 +505,6 @@ impl Trial<'_> {
                     audit(wanted, user, "mfa_reauth_refused", Some("missing password"));
                     return Ok(problem(400, path, "password is required"));
                 }
-                receipt(wanted, "mfa-password-grant");
                 if self.kind == "cross-tenant" {
                     let u = check::row_mut(&mut wanted["users"], "id", &json!(user))?;
                     u["possession_password_failed_attempts"] = json!(1);
@@ -537,7 +522,6 @@ impl Trial<'_> {
                     err.2["code"] = json!("invalid_operation");
                     return Ok(err);
                 }
-                receipt(wanted, "mfa-totp-grant");
                 if self.kind == "lockout" && step == 1 {
                     return Ok(problem(
                         429,
@@ -556,7 +540,6 @@ impl Trial<'_> {
                 if self.action == Register && invalid {
                     return Ok(problem(400, path, "provider and push_token are required"));
                 }
-                receipt(wanted, self.command().1);
                 if refused || invalid {
                     let note = if self.action == Register {
                         "native device register without a valid possession proof"
@@ -585,10 +568,9 @@ impl Trial<'_> {
                 if refused {
                     return Ok(problem(401, path, "invalid or used backup code"));
                 }
-                receipt(wanted, "mfa-backup-consume");
                 let u = check::row_mut(&mut wanted["users"], "id", &json!(actor))?;
                 u["totp_backup_codes_enc"] = json!([]);
-                self.issue(wanted, after, raw).await
+                self.issue(wanted, after, raw)
             }
             Verify => {
                 if invalid {
@@ -603,14 +585,11 @@ impl Trial<'_> {
                 if invalid {
                     return Ok(problem(400, path, "nonce is required"));
                 }
-                if !matches!(self.kind, "unapproved" | "cross-tenant") {
-                    receipt(wanted, "mfa-push-harvest");
-                }
                 if refused || matches!(self.kind, "unapproved" | "expired" | "foreign-session") {
                     return Ok(wire(200, json!({"approved":false})));
                 }
                 wanted["push"][0]["session_id"] = Value::Null;
-                self.issue(wanted, after, raw).await
+                self.issue(wanted, after, raw)
             }
             Approve => self.approve(step, wanted, after),
             SendPush => self.send(step, wanted, after, raw),
