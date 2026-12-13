@@ -109,10 +109,7 @@ describe('consoleForPath resolves every CONSOLES path uniquely', () => {
 	});
 
 	it('every nav item path maps to exactly one console (no ambiguous prefix)', () => {
-		// Longest-prefix match means a path like /admin/updates/server
-		// should not accidentally resolve to the shorter /admin/updates
-		// unless they are in the same console.  This is already covered
-		// by the uniqueness test above; this is a double-check.
+		expect(consoleForPath('/admin/updates/server')).toBe(consoleForPath('/admin/system'));
 		const mismatches: string[] = [];
 		for (const c of CONSOLES) {
 			for (const item of c.items) {

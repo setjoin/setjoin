@@ -2438,7 +2438,6 @@
 		"margin-bottom: 8px",
 		"margin-top: 20px",
 		"margin-top: 4px",
-		"margin: 0 0 8px",
 		"margin: 4px 0 0",
 		"margin: 8px 0 0",
 		"max-height: 48px",
@@ -2459,10 +2458,6 @@
 		"max-width: 960px",
 		"padding: 8px",
 		"padding: 8px 12px"
-	],
-	"routes/admin/(system)/updates/server/+page.svelte": [
-		"max-width: 960px",
-		"min-height: 40px"
 	],
 	"routes/admin/(system)/webhooks/+page.svelte": [
 		"gap: 12px",

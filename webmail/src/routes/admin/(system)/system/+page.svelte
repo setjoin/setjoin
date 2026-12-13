@@ -2,7 +2,8 @@
 
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
-	import { adminFetch } from '$lib/admin/client';
+	import ServerVersion from './ServerVersion.svelte';
+	import { adminFetch, adminSystemVersion, type SystemVersion } from '$lib/admin/client';
 	import { createResponseStatusError, getUnavailableStatus, isUnavailableError } from '$lib/admin/unavailable';
 	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
 	import { adminConsoles, adminPermissions, hasPermission } from '$lib/stores/auth';
@@ -15,7 +16,7 @@
 
 	let health = $state<any>({});
 	let backups = $state<any[]>([]);
-	let version = $state<any>({});
+	let version = $state<SystemVersion | null>();
 	let schemaVersion = $state({ current: 0, expected: 0, up_to_date: true });
 	let unavailableError = $state<unknown>(null);
 	let backupRunning = $state(false);
@@ -123,13 +124,9 @@
 	}
 	async function loadVersion() {
 		try {
-			const res = await adminFetch('/admin/system/version');
-			if (res.ok) {
-				version = await res.json();
-			} else if ((res.status === 404 || res.status === 503) && !unavailableError) {
-				unavailableError = createResponseStatusError(res);
-			}
+			version = await adminSystemVersion();
 		} catch (e) {
+			version = null;
 			if (isUnavailableError(e) && !unavailableError) unavailableError = e;
 		}
 		try {
@@ -395,9 +392,9 @@
 		</Card>
 	</div>
 
-	<h2 class="sj-section-head">Gateway</h2>
+	<h2 class="sj-section-head">{t('admin.system.release.title')}</h2>
 	<div class="sj-info-row">
-		<span class="sj-version-info">v{version.version || '...'} ({version.gitHash || '...'}) &middot; {version.go || '...'} &middot; {version.platform || '...'} &middot; up {version.uptime ? Math.floor(version.uptime / 86400) + 'd' : '...'}</span>
+		<ServerVersion {version} />
 		{#if schemaVersion.expected > 0}
 			<Badge variant={schemaVersion.up_to_date ? 'success' : 'warning'} label={schemaVersion.up_to_date ? 'Schema: ' + schemaVersion.current + '/' + schemaVersion.expected + ' OK' : 'Schema: ' + schemaVersion.current + '/' + schemaVersion.expected + ' ' + (schemaVersion.expected - schemaVersion.current) + ' pending'} />
 		{/if}
@@ -538,14 +535,6 @@
 			{/snippet}
 		</Card>
 	{/if}
-
-	<h2 class="sj-section-head">Server updates</h2>
-	<Card>
-		{#snippet children()}
-			<p class="sj-upgrade-copy">Transactional update planning and durable progress are available here. Host execution remains fail-closed until the installation passes its recovery and runtime gates.</p>
-			<a class="sj-inline-link" href="/admin/updates/server">Open server updates</a>
-		{/snippet}
-	</Card>
 </div>
 
 {#if pendingDeleteBackup}
@@ -677,11 +666,6 @@
 		flex-wrap: wrap;
 		gap: 8px;
 	}
-	.sj-version-info {
-		font-size: var(--text-sm);
-		color: var(--text-secondary);
-		font-family: var(--font-mono);
-	}
 
 	.sj-backup-actions { display: flex; gap: 8px; margin-bottom: 12px; }
 	.sj-actions { display: flex; gap: 4px; }
@@ -732,8 +716,6 @@
 	.sj-brand-preview { display: flex; align-items: center; gap: 12px; margin-top: 4px; }
 	.sj-brand-logo { max-height: 48px; }
 
-	.sj-upgrade-copy { margin: 0 0 8px; color: var(--text-secondary); font-size: var(--text-sm); }
-	.sj-inline-link { color: var(--text-accent); font-size: var(--text-sm); font-weight: 500; }
 	.sj-dialog-copy { margin: 0; font-size: var(--text-sm); color: var(--text-secondary); }
 	.sj-ha-form { display: flex; flex-direction: column; gap: var(--space-3); }
 
