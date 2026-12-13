@@ -1,6 +1,6 @@
 -- Verify the live post-migration catalog after provisioning and reducer reload.
 BEGIN;
-SELECT plan(27);
+SELECT plan(30);
 SELECT is((SELECT count(*) FROM schema_migrations WHERE version=336),1::bigint,'V336 applied once');
 SELECT is((SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace
            AND relname ~ '^upgrade_' AND relname !~ '^upgrade_history($|_)'),0::bigint,
@@ -54,7 +54,10 @@ SELECT is(backup_upgrade_input()->>'timelineId',(SELECT timeline_id::text FROM i
 RESET ROLE;
 SET LOCAL ROLE setjoin_worker;
 SELECT throws_ok('SELECT backup_upgrade_input()','42501',NULL,'worker cannot call owner reader');
-SELECT throws_ok('SELECT * FROM schema_migration_evidence','42501',NULL,'worker cannot read owner evidence');
+SELECT ok(has_table_privilege('setjoin_worker','public.schema_migration_evidence','SELECT') AND NOT has_table_privilege('setjoin_worker','public.schema_migration_evidence','INSERT,UPDATE,DELETE,TRUNCATE'),'worker has read-only SELECT on schema_migration_evidence for pg_dump');
+SELECT ok(has_sequence_privilege('setjoin_worker','public.upgrade_history_id_seq','SELECT') AND NOT has_sequence_privilege('setjoin_worker','public.upgrade_history_id_seq','USAGE,UPDATE'),'worker has read-only SELECT on upgrade_history_id_seq for pg_dump');
+SELECT throws_ok($$INSERT INTO public.schema_migration_evidence(schema_version,release_id,manifest_digest,migration_id,migration_sha256) VALUES(999998,'fixture',repeat('a',64),'fixture.sql',repeat('b',64))$$,'42501',NULL,'worker cannot insert owner evidence');
+SELECT throws_ok('DELETE FROM public.schema_migration_evidence','42501',NULL,'worker cannot delete owner evidence');
 SELECT is((SELECT count(*) FROM installation_identity_read()),1::bigint,'deletion worker sees one identity');
 RESET ROLE;
 SET LOCAL ROLE setjoin_app;

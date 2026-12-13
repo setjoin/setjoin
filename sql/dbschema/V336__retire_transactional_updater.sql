@@ -754,11 +754,12 @@ BEGIN
         REVOKE ALL ON public.upgrade_history FROM PUBLIC, setjoin_app, setjoin_worker;
         GRANT SELECT ON public.upgrade_history TO setjoin_app, setjoin_worker;
         REVOKE ALL ON SEQUENCE public.upgrade_history_id_seq FROM PUBLIC, setjoin_app, setjoin_worker;
+        GRANT SELECT ON SEQUENCE public.upgrade_history_id_seq TO setjoin_worker;
     END IF;
     IF to_regclass('public.installation_identity') IS NOT NULL THEN
         REVOKE ALL ON public.installation_identity, public.schema_migration_evidence,
             public.backup_recovery_sets, public.backup_restore_proofs FROM PUBLIC, setjoin_app, setjoin_worker;
-        GRANT SELECT ON public.installation_identity TO setjoin_worker;
+        GRANT SELECT ON public.installation_identity, public.schema_migration_evidence TO setjoin_worker;
         GRANT SELECT, INSERT ON public.backup_recovery_sets, public.backup_restore_proofs TO setjoin_worker;
         -- FOR SHARE serializes proof registration with invalidation.
         GRANT UPDATE(status) ON public.backup_recovery_sets TO setjoin_worker;

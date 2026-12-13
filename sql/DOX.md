@@ -1384,7 +1384,10 @@ constraints lose `system_upgrade`. V001 `upgrade_history` stays read-only.
 The V178 evidence rows are copied and compared under `setjoin_owner` before
 the old table is dropped. The new `schema_migration_evidence` retains FORCE RLS
 and the original owner policy. The signed V336 row goes into this table
-before commit. Neither runtime role can read it or call `backup_upgrade_input()`.
+before commit. Neither runtime role can mutate it or call `backup_upgrade_input()`,
+and `setjoin_app` has no access; `setjoin_worker` retains read-only `SELECT` on
+`schema_migration_evidence` and `upgrade_history_id_seq` so `pg_dump` via
+`DB_BACKUP_DSN` can lock and snapshot them without write privileges.
 Runtime roles lose direct writes to the identity. The worker can insert sets
 and proofs and update set status. The app uses the bounded worker-owned functions.
 Reapply `scripts/provision-roles.sql` after loading reducers. It provisions only
