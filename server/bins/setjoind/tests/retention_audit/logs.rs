@@ -11,6 +11,12 @@ impl Call<'_> {
                     "messageTraceDays":2,"mailboxAuditLogDays":3,"authEventDays":4,"webhookDeliveryDays":5
                 }),
             ),
+            ("log_get", "updated") => Expected::json(
+                200,
+                json!({
+                    "messageTraceDays":7, "mailboxAuditLogDays":null, "authEventDays":null, "webhookDeliveryDays":30
+                }),
+            ),
             ("log_get", "broken-config" | "missing-config") => Expected::json(
                 200,
                 json!({
@@ -46,7 +52,7 @@ impl Call<'_> {
                         json!({"key":key,"encrypted":false,"operation":"update"}),
                     ));
                 }
-                Expected::empty("retention.logs.set")
+                Expected::empty()
             }
             ("log_prune", "success" | "invalid" | "repeat" | "probe") => {
                 let count = if matches!(self.label, "repeat" | "probe") {
@@ -64,7 +70,6 @@ impl Call<'_> {
                         {"table":"delivery_attempts","deleted":0}
                     ]),
                 )
-                .command("retention.prune")
             }
             _ => return Err("unhandled log retention input".into()),
         };

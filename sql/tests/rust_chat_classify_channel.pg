@@ -1,0 +1,83 @@
+-- The F12 console must commit the complete upgrade or leave a regular channel intact.
+BEGIN;
+SELECT plan(26);
+
+SELECT mk_account('chat-classify') AS mb \gset
+SELECT user_id AS actor FROM mailboxes WHERE id = :mb \gset
+INSERT INTO admin_role_groups(name, permissions)
+VALUES ('classify-chat', ARRAY['chat.compliance_manage']) RETURNING id AS role_id \gset
+INSERT INTO admin_role_assignments(user_id, role_group_id) VALUES (:actor, :role_id);
+UPDATE feature_toggles SET enabled = true WHERE key = 'feature.chat_compliance';
+INSERT INTO chat_channels(kind, name, created_by, federated_room_id)
+VALUES ('channel', 'federated', :actor, 'classification-room') RETURNING id AS ch \gset
+
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(format($$ SELECT rust_chat_classify_channel(%s, %s, 'gxp', 60, 'governance') $$, :actor, :ch),
+    'BZ210', NULL, 'a room binding refuses the upgrade');
+RESET ROLE;
+SELECT ok((SELECT classification = 'regular' AND retention_days IS NULL AND worm_mode IS NULL
+             FROM chat_channels WHERE id = :ch),
+    'a refused upgrade leaves both retention settings untouched');
+
+UPDATE chat_channels SET federated_room_id = NULL, retention_days = 15, worm_mode = 'governance' WHERE id = :ch;
+SELECT format($$ SELECT rust_chat_classify_channel(%s, %s, 'gxp', 60, 'compliance') $$, :actor, :ch) AS classify \gset
+SELECT ok(NOT has_function_privilege('setjoin_app',
+    'public.rust_chat_classify_channel(bigint,bigint,text,integer,text)', 'execute'),
+    'the application credential cannot execute this cross-channel command');
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(:'classify', '42501', NULL, 'the app role cannot submit a verified actor');
+RESET ROLE;
+
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(format($$ SELECT rust_chat_classify_channel(%s,%s,%L,%L,%L) $$,
+    :actor, :ch, cls, days, worm), 'BZ195', NULL, label)
+FROM (VALUES
+    ('regular', 60, 'governance', 'wrong transition'),
+    (NULL,      60, 'governance', 'missing transition'),
+    ('gxp',     -1, 'governance', 'negative retention'),
+    ('gxp',      0, 'governance', 'zero retention'),
+    ('gxp',   NULL, 'governance', 'missing retention'),
+    ('gxp',     60, 'other',      'unknown WORM mode'),
+    ('gxp',     60, NULL,         'missing WORM mode')
+) AS inputs(cls, days, worm, label);
+SELECT throws_ok(format($$ SELECT rust_chat_classify_channel(%s,-1,'gxp',60,'governance') $$, :actor),
+    'BZ195', NULL, 'a missing channel cannot succeed');
+SELECT throws_ok(format($$ SELECT rust_chat_classify_channel(%s,%s,'gxp',60,'governance') $$, id, :ch),
+    '42501', NULL, 'invalid or unprivileged actor')
+FROM (VALUES ('NULL'), ('0'), ('999999999')) AS actors(id);
+RESET ROLE;
+
+UPDATE feature_toggles SET enabled = false WHERE key = 'feature.chat_compliance';
+SELECT throws_ok(:'classify', 'BZ195', NULL, 'the live feature gate still applies');
+UPDATE feature_toggles SET enabled = true WHERE key = 'feature.chat_compliance';
+UPDATE users SET enabled = false WHERE id = :actor;
+SELECT throws_ok(:'classify', '42501', NULL, 'a disabled actor cannot exercise the grant');
+UPDATE users SET enabled = true WHERE id = :actor;
+UPDATE admin_role_assignments SET expires_at = now() - interval '1 hour' WHERE user_id = :actor;
+SELECT throws_ok(:'classify', '42501', NULL, 'expired grant cannot classify');
+UPDATE admin_role_assignments SET expires_at = NULL, eligible = true WHERE user_id = :actor;
+UPDATE feature_toggles SET enabled = true WHERE key = 'rbac.jit';
+SELECT throws_ok(:'classify', '42501', NULL, 'inactive JIT grant cannot classify');
+UPDATE admin_role_assignments SET eligible = false WHERE user_id = :actor;
+UPDATE admin_role_groups SET permissions = ARRAY['chat.compliance_view'] WHERE id = :role_id;
+SELECT throws_ok(:'classify', '42501', NULL, 'view authority cannot classify');
+SELECT ok((SELECT classification = 'regular' AND retention_days = 15 AND worm_mode = 'governance'
+             FROM chat_channels WHERE id = :ch), 'all denials preserve the preexisting preset');
+SELECT is((SELECT count(*) FROM chat_audit_log WHERE channel_id = :ch), 0::bigint,
+    'denials add no classification event');
+
+UPDATE admin_role_groups SET permissions = ARRAY['chat.compliance_manage'] WHERE id = :role_id;
+SET LOCAL ROLE setjoin_worker;
+SELECT is(rust_chat_classify_channel(:actor, :ch, 'gxp', 60, 'compliance'), :ch::bigint,
+    'the worker confirms the locked channel');
+SELECT throws_ok(format($$ SELECT rust_chat_classify_channel(%s,%s,'gxp',90,'governance') $$, :actor, :ch),
+    'BZ195', NULL, 'a second classification with different settings is refused');
+RESET ROLE;
+SELECT ok((SELECT classification = 'gxp' AND retention_days = 60 AND worm_mode = 'compliance'
+             FROM chat_channels WHERE id = :ch), 'the first complete upgrade is authoritative');
+SELECT is((SELECT array_agg(user_id ORDER BY id) FROM chat_audit_log
+            WHERE channel_id = :ch AND action = 'classification.change'), ARRAY[:actor::bigint],
+    'the chain contains the verified actor exactly once');
+
+SELECT * FROM finish();
+ROLLBACK;

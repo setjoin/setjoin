@@ -1,8 +1,8 @@
 //! F12 gateway registration shared by executable and HTTP replay.
 use crate::{Body, BoxFuture, Intercept, RequestContext};
-use http_body_util::BodyExt;
 use hyper::{Method, Request, Response, StatusCode};
 use setjoin_authz::token::KeySource;
+use setjoin_http_wire::input::read_json_object;
 use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::Arc;
 
@@ -130,14 +130,14 @@ impl<K: KeySource + 'static> Intercept for ChatRoute<K> {
             } else {
                 None
             };
-            let Some(proof) = proof else {
-                let mut operation = [0; 16];
-                if getrandom::getrandom(&mut operation).is_ok() {
-                    setjoin_chat::denied(&factory, &principal, &path, manage, operation).await;
-                }
-                let mut response = problem(403, "Forbidden", "", &c, request_id);
+            let denied = async |id: String| {
+                setjoin_chat::denied(&factory, &principal, &path, manage, nonce).await;
+                let mut response = problem(403, "Forbidden", "", &c, id);
                 response.headers_mut().remove("content-language");
-                return response;
+                response
+            };
+            let Some(proof) = proof else {
+                return denied(request_id).await;
             };
             match setjoin_chat::enabled(&factory).await {
                 Ok(true) => {}
@@ -248,27 +248,14 @@ impl<K: KeySource + 'static> Intercept for ChatRoute<K> {
                     request_id,
                 );
             }
-            let mut bytes = Vec::new();
-            while let Some(frame) = r.body_mut().frame().await {
-                let Ok(frame) = frame else {
-                    return problem(400, "invalid JSON", &path, &c, request_id);
-                };
-                if let Some(data) = frame.data_ref() {
-                    if bytes.len() + data.len() > 1 << 20 {
-                        return problem(400, "invalid JSON", &path, &c, request_id);
-                    };
-                    bytes.extend_from_slice(data);
-                }
-            }
-            let body = match decode_mutation(action, &bytes) {
-                Ok(b) => b,
-                Err(_) => return problem(400, "invalid JSON", &path, &c, request_id),
-            };
             let mut operation = [0; 16];
             if getrandom::getrandom(&mut operation).is_err() {
                 return problem(500, "database error", &path, &c, request_id);
             }
-            if action == "classification" {
+            let outcome = if action == "classification" {
+                let Ok(body) = read_json_object::<Classification>(&mut r, 1 << 20).await else {
+                    return problem(400, "invalid JSON", &path, &c, request_id);
+                };
                 if body.classification != "gxp" {
                     return problem(
                         400,
@@ -278,7 +265,7 @@ impl<K: KeySource + 'static> Intercept for ChatRoute<K> {
                         request_id,
                     );
                 }
-                if body.retention_days.unwrap_or(0) <= 0 {
+                if body.retention_days <= 0 {
                     return problem(
                         400,
                         "retentionDays must be a positive integer",
@@ -296,47 +283,38 @@ impl<K: KeySource + 'static> Intercept for ChatRoute<K> {
                         request_id,
                     );
                 }
-                let days = match i32::try_from(body.retention_days.unwrap_or(0)) {
+                let days = match i32::try_from(body.retention_days) {
                     Ok(v) => v,
                     Err(_) => return problem(500, "database error", &path, &c, request_id),
                 };
-                match run_classification_knobs(
+                crate::mailboxes::worker_write_contract(
                     &worker,
                     &proof,
-                    id,
-                    days,
-                    &body.worm_mode,
+                    &setjoin_chat::sql::CHANNEL_SET_CLASSIFICATION,
+                    &[
+                        &proof.actor().get(),
+                        &id,
+                        &body.classification,
+                        &days,
+                        &body.worm_mode,
+                    ],
                     operation,
-                )
-                .await
-                {
-                    setjoin_pg::CommandOutcome::Committed(()) => {}
-                    setjoin_pg::CommandOutcome::Unknown { operation } => {
-                        return unknown(operation, &path, &c, request_id)
-                    }
-                    _ => return problem(500, "database error", &path, &c, request_id),
-                }
-                if getrandom::getrandom(&mut operation).is_err() {
-                    return problem(500, "database error", &path, &c, request_id);
-                }
-            }
-            let days = match body.retention_days.map(i32::try_from).transpose() {
-                Ok(v) => v,
-                Err(_) => return problem(500, "database error", &path, &c, request_id),
-            };
-            let outcome = if action == "classification" {
-                setjoin_chat::classification(
-                    &factory,
-                    &principal,
-                    &proof,
-                    id,
-                    &body.classification,
-                    operation,
+                    |rows| setjoin_chat::classified_channel(rows, id),
                 )
                 .await
             } else if action == "retention" {
+                let Ok(body) = read_json_object::<Retention>(&mut r, 1 << 20).await else {
+                    return problem(400, "invalid JSON", &path, &c, request_id);
+                };
+                let days = match body.retention_days.map(i32::try_from).transpose() {
+                    Ok(v) => v,
+                    Err(_) => return problem(500, "database error", &path, &c, request_id),
+                };
                 setjoin_chat::retention(&factory, &principal, &proof, id, days, operation).await
             } else {
+                let Ok(body) = read_json_object::<Hold>(&mut r, 1 << 20).await else {
+                    return problem(400, "invalid JSON", &path, &c, request_id);
+                };
                 setjoin_chat::hold(
                     &factory,
                     &principal,
@@ -352,84 +330,18 @@ impl<K: KeySource + 'static> Intercept for ChatRoute<K> {
                 setjoin_pg::CommandOutcome::Committed(()) => {
                     setjoin_http_wire::response::no_content(c.identity.proto, &request_id)
                 }
+                setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(ref e))
+                    if action == "classification" && e.sqlstate.as_deref() == Some("42501") =>
+                {
+                    denied(request_id).await
+                }
                 setjoin_pg::CommandOutcome::RolledBack(ref e) => {
                     eprintln!("chat rejected: {}", e.log_summary());
                     rejected(e, &path, &c, request_id)
                 }
-                setjoin_pg::CommandOutcome::Unknown { operation } => {
-                    unknown(operation, &path, &c, request_id)
-                }
+                setjoin_pg::CommandOutcome::Unknown { .. } => unknown(&path, &c, request_id),
             }
         })
-    }
-}
-/// Go commits this one-statement knob preset independently of classification
-/// on the cross-tenant worker pool (without a separate `admin_audit_log` row).
-/// A missing channel is still a successful zero-row preset, as in frozen Go.
-async fn run_classification_knobs(
-    worker: &WorkerPool,
-    proof: &setjoin_authz::principals::AdminPermissionProof,
-    channel: i64,
-    days: i32,
-    worm: &str,
-    operation: [u8; 16],
-) -> setjoin_pg::CommandOutcome<(), setjoin_pg::StatementFailure> {
-    let op = setjoin_contracts::ids::OperationId(operation);
-    let mut tx = match worker.begin_read_write().await {
-        Ok(tx) => tx,
-        Err(e) => {
-            return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e));
-        }
-    };
-    let actor = proof.actor().get();
-    let op_hex = setjoin_pg::operation_hex(op);
-    let body: Result<(), setjoin_pg::StatementFailure> = async {
-        let rows = tx
-            .query_contract(
-                &setjoin_chat::sql::CLASSIFICATION_KNOBS,
-                &[&channel, &days, &worm, &actor],
-            )
-            .await?;
-        if rows.is_empty() {
-            return Err(setjoin_pg::StatementFailure {
-                hint: None,
-                sqlstate: Some("42501".into()),
-                message: "compliance authority changed".into(),
-            });
-        }
-        tx.execute(
-            "INSERT INTO public.rust_operation_receipts(operation_id, family, command) \
-             VALUES ($1::text::uuid, $2, $3)",
-            &[
-                (&op_hex, setjoin_pg::Type::TEXT),
-                (&"F12", setjoin_pg::Type::TEXT),
-                (&"classification.knobs", setjoin_pg::Type::TEXT),
-            ],
-        )
-        .await?;
-        Ok(())
-    }
-    .await;
-    match body {
-        Ok(()) => match tx.commit().await {
-            Ok(()) => setjoin_pg::CommandOutcome::Committed(()),
-            Err(e) => {
-                if let Some(code) = e.sqlstate.as_deref() {
-                    if setjoin_pg::commit_failure_observation(Some(code))
-                        == setjoin_contracts::command::CommitObservation::RolledBack
-                    {
-                        return setjoin_pg::CommandOutcome::RolledBack(
-                            setjoin_pg::Rejection::CommitRefused(code.to_owned()),
-                        );
-                    }
-                }
-                setjoin_pg::CommandOutcome::Unknown { operation: op }
-            }
-        },
-        Err(e) => {
-            let _ = tx.rollback().await;
-            setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e))
-        }
     }
 }
 
@@ -656,86 +568,31 @@ fn csv_response(
     response
 }
 
-#[derive(Default)]
-struct MutationBody {
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Hold {
     on: bool,
     reason: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Retention {
+    // Only an explicit null clears the override. An absent key is invalid.
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     retention_days: Option<i64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Classification {
     classification: String,
+    retention_days: i64,
     worm_mode: String,
 }
-pub(crate) use setjoin_http_wire::input::Fields;
-fn decode_mutation(action: &str, bytes: &[u8]) -> Result<MutationBody, ()> {
-    let fields: Fields = setjoin_http_wire::input::parse_json(bytes).map_err(|_| ())?;
-    let mut out = MutationBody::default();
-    for (key, raw) in fields.0 {
-        if !matches!(
-            (action, key.as_str()),
-            ("hold", "on" | "reason")
-                | ("retention", "retentionDays")
-                | (
-                    "classification",
-                    "classification" | "retentionDays" | "wormMode"
-                )
-        ) {
-            return Err(());
-        }
-        let value: serde_json::Value = serde_json::from_str(raw.get()).map_err(|_| ())?;
-        match (action, key.as_str()) {
-            ("hold", "on") => {
-                if !value.is_null() {
-                    out.on = value.as_bool().ok_or(())?
-                }
-            }
-            ("hold", "reason") => {
-                out.reason = if value.is_null() {
-                    None
-                } else {
-                    Some(value.as_str().ok_or(())?.into())
-                }
-            }
-            ("retention" | "classification", "retentionDays") => {
-                if value.is_null() {
-                    if action == "retention" {
-                        out.retention_days = None;
-                    }
-                } else {
-                    out.retention_days = Some(value.as_i64().ok_or(())?);
-                }
-            }
-            ("classification", "classification") => {
-                if !value.is_null() {
-                    out.classification = value.as_str().ok_or(())?.into()
-                }
-            }
-            ("classification", "wormMode") => {
-                if !value.is_null() {
-                    out.worm_mode = value.as_str().ok_or(())?.into()
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(out)
-}
 
-// encoding/json replaces malformed UTF-8 and unpaired UTF-16 escapes inside
-// strings. Preserve paired escapes and escaped backslashes before Serde parses.
-
-pub(super) fn unknown(
-    operation: setjoin_contracts::ids::OperationId,
-    path: &str,
-    c: &RequestContext,
-    id: String,
-) -> Response<Body> {
-    let mut response = problem(503, "chat command outcome unknown", path, c, id);
-    response.headers_mut().insert(
-        "x-operation-id",
-        setjoin_pg::operation_hex(operation)
-            .parse()
-            .expect("opaque operation ID"),
-    );
-    response
+pub(super) fn unknown(path: &str, c: &RequestContext, id: String) -> Response<Body> {
+    problem(503, "chat command outcome unknown", path, c, id)
 }
 
 // ParseLimitOffset deliberately ignores strconv.Atoi's error. Range failures

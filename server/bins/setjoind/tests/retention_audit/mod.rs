@@ -1,6 +1,6 @@
 //! Retention policies, log configuration, auditing and content operations.
 use crate::{
-    chat_contract::{self, Expected, Receipts, Reply, Window, Writer, SERIAL},
+    chat_contract::{self, Expected, Reply, Window, Writer, SERIAL},
     common::{self, BoxError},
 };
 use hyper::{Request, Response};
@@ -262,7 +262,6 @@ async fn run(action: &str, label: &str) -> Result<(), BoxError> {
     let db = Db::for_case("retention").ok_or("database required")?;
     let owner = db.connect().await?;
     let saved = state::Saved::open(&owner).await?;
-    let receipts = Receipts::open(&owner, "F04").await?;
     let a = fixture::account(&owner, "compl2-admin").await?;
     let other = fixture::account(&owner, "compl2-foreign").await?;
     let permissions = match label {
@@ -319,7 +318,6 @@ async fn run(action: &str, label: &str) -> Result<(), BoxError> {
     .catch_unwind()
     .await;
     saved.restore(&f, action, label).await?;
-    receipts.cleanup(&owner).await?;
     owner
         .execute("DELETE FROM admin_role_groups WHERE id=$1", &[&role])
         .await?;
@@ -401,8 +399,18 @@ impl Fixture<'_> {
         metrics?;
         if label.starts_with("commit-") {
             let normal = Writer::open(self.db, "fresh", false).await;
-            chat_contract::on_host(gateway(&normal, "fresh")?, |addr| {
-                self.call(addr, "purge", "missing")
+            let after = label == "commit-after";
+            let read = match action {
+                "create" | "update" | "delete" => ("policies", "success"),
+                "log_set" if after => ("log_get", "updated"),
+                "log_set" | "log_prune" => ("log_get", "success"),
+                "audit_set" => ("audit_policy", if after { "updated" } else { "success" }),
+                "purge" => ("search", if after { "purged" } else { "success" }),
+                _ => return Err("missing retention read after disconnect".into()),
+            };
+            chat_contract::on_host(gateway(&normal, "fresh")?, |addr| async move {
+                self.call(addr, read.0, read.1).await?;
+                self.call(addr, "purge", "missing").await
             })
             .await?;
         }
@@ -454,7 +462,6 @@ impl Fixture<'_> {
             .header("authorization", format!("Bearer {token}"))
             .body(common::full(input.body))?;
         let c = self.owner;
-        let receipts = Receipts::open(c, "F04").await?;
         let channels = [
             "admin:alert".into(),
             "config_changed".into(),
@@ -504,27 +511,7 @@ impl Fixture<'_> {
             "commit-after" => call.expected()?.unknown(),
             _ => call.expected()?,
         };
-        let operation = label
-            .starts_with("commit-")
-            .then(|| reply.operation())
-            .transpose()?;
         let mut extra = Vec::new();
-        if let Some(handle) = operation {
-            extra.push(("x-operation-id", handle));
-            let command = match action {
-                "create" => "retention.create",
-                "update" => "retention.update",
-                "delete" => "retention.delete",
-                "log_set" => "retention.logs.set",
-                "log_prune" => "retention.prune",
-                "audit_set" => "audit.policy.set",
-                "purge" => "content.purge",
-                _ => return Err("unknown retention receipt".into()),
-            };
-            receipts
-                .resolve(self.db, token, command, handle, label == "commit-after")
-                .await?;
-        }
         if expected.body["instance"]
             .as_str()
             .is_some_and(|s| !s.is_empty())
@@ -538,9 +525,6 @@ impl Fixture<'_> {
         }
         let notifications = call.notifications;
         check::same(label, &before, &after)?;
-        receipts
-            .check(c, &window, &expected.commands, operation)
-            .await?;
         window.audit(c, &expected.audits).await?;
         for channel in &channels {
             let wanted = notifications
@@ -613,9 +597,7 @@ impl Call<'_> {
         audit["notes"] = json!(self.path);
         audit["before_state"] =
             json!({"actor":"x@test","target":self.path,"missingPermission":reason});
-        Expected::error(403, "Forbidden")
-            .command("console.denied")
-            .audit(audit)
+        Expected::error(403, "Forbidden").audit(audit)
     }
 
     fn expected(&mut self) -> Result<Expected, BoxError> {

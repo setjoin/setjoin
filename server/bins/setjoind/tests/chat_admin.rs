@@ -50,6 +50,14 @@ crate::chat_contract::cases! {
     hold_rejects_ambiguous_keys => ("hold", "ambiguous-keys"),
     classification_bad_days => ("classification", "bad-days"),
     classification_bad_worm => ("classification", "bad-worm"),
+    classification_duplicate => ("classification", "duplicate"),
+    classification_identity => ("classification", "identity"),
+    classification_null_days => ("classification", "null-days"),
+    classification_trailing => ("classification", "trailing"),
+    classification_disabled => ("classification", "disabled"),
+    classification_revoked_while_waiting => ("classification", "revoked"),
+    classification_concurrent => ("classification", "concurrent"),
+    hold_null_on => ("hold", "null-on"),
     classification_federated => ("classification", "federated"),
     verify_broken => ("verify", "broken"),
     verify_notarized => ("verify", "notarized"),
@@ -57,17 +65,21 @@ crate::chat_contract::cases! {
     verify_notary_mismatch => ("verify", "notary-mismatch"),
     verify_anchors => ("verify", "anchors"),
     hold_rollback => ("hold", "rollback"),
+    classification_commit_refused => ("classification", "deferred-fault"),
+    classification_without_receipt_insert => ("classification", "receipt-fault"),
     classification_rollback => ("classification", "rollback"),
     list_audit_fault => ("list", "audit-fault"),
     retention_pg_range => ("retention", "pg-range"),
     hold_surrogate => ("hold", "surrogate"),
     hold_unknown_number => ("hold", "unknown-number"),
+    retention_commit_after => ("retention", "commit-after"),
+    retention_commit_before => ("retention", "commit-before"),
+    retention_missing_key => ("retention", "missing-key"),
+    retention_clear_override => ("retention", "clear"),
     hold_commit_after => ("hold", "commit-after"),
     hold_commit_before => ("hold", "commit-before"),
     classification_commit_after => ("classification", "commit-after"),
     classification_commit_before => ("classification", "commit-before"),
-    classification_commit_knobs_after => ("classification", "commit-knobs-after"),
-    classification_commit_knobs_before => ("classification", "commit-knobs-before"),
     hold_stays_local_with_remote_auth => ("hold", "remote-auth"),
     retention_stays_local_with_remote_auth => ("retention", "remote-auth"),
     classification_stays_local_with_remote_auth => ("classification", "remote-auth"),
@@ -131,9 +143,8 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
     };
     common::assert_native_route(12, method, canonical);
     let db = Db::for_case("chat-admin").ok_or("missing Chat test DB")?;
-    let owner = db.connect().await?;
+    let mut owner = db.connect().await?;
     let (account, foreign) = principal_pair(&owner, "chat1-admin", "chat1-foreign").await?;
-    let original_receipts = chat_contract::Receipts::open(&owner, "F12").await?;
     let role: i64 = owner
         .query_one(
             "INSERT INTO admin_role_groups(name,permissions)
@@ -222,6 +233,14 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         owner.execute(r#"SELECT chat_access_audit($1,$2,'chain.anchor','channel',$2,NULL,'{"idFrom":1,"idTo":1,"count":1,"digest":"wrong-digest"}'::jsonb,
              NULL,NULL)"#,&[&account.user,&channel]).await?;
     }
+    if matches!(case, "clear" | "missing-key") {
+        owner
+            .execute(
+                "UPDATE chat_channels SET retention_days=90 WHERE id=$1",
+                &[&channel],
+            )
+            .await?;
+    }
     if case == "gxp-floor" {
         owner
             .execute(
@@ -236,40 +255,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
             )
             .await?;
     }
-    let fault = if matches!(case, "rollback" | "audit-fault") {
-        let name = format!("test_chat1_fault_{}", account.user);
-        let table = if case == "audit-fault" {
-            "admin_audit_log"
-        } else {
-            "chat_audit_log"
-        };
-        let predicate = if case == "audit-fault" {
-            format!(
-                "NEW.user_id={} AND NEW.action='chat_channel_admin_list'",
-                account.user
-            )
-        } else {
-            format!("NEW.channel_id={channel}")
-        };
-
-        let sql=format!("BEGIN;
-                CREATE FUNCTION public.{name}() RETURNS trigger
-                LANGUAGE plpgsql AS $$ BEGIN IF {predicate} THEN RAISE EXCEPTION 'chat1 admin audit fault';
-                END IF;
-                RETURN NEW;
-                END $$;
-                CREATE TRIGGER {name} BEFORE INSERT ON public.{table}
-                FOR EACH ROW EXECUTE FUNCTION public.{name}();
-                COMMIT;");
-        if let Err(error) = owner.batch_execute(&sql).await {
-            let _ = owner.batch_execute("ROLLBACK").await;
-            return Err(error.into());
-        }
-        Some((name, table))
-    } else {
-        None
-    };
-    let knobs = case.starts_with("commit-knobs-");
+    let fault = faults::WriteFault::install(&mut owner, case, account.user, channel).await?;
 
     let mut app_dsn = db.app_dsn().to_owned();
     let mut worker_dsn = db
@@ -279,7 +265,11 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         .to_owned();
     let mut cut_task = None;
     if case.starts_with("commit-") {
-        let target = if knobs { &mut worker_dsn } else { &mut app_dsn };
+        let target = if route == "classification" {
+            &mut worker_dsn
+        } else {
+            &mut app_dsn
+        };
         let (dsn, task) = common::commit::commit_cut_proxy(
             target,
             if case.ends_with("after") {
@@ -355,7 +345,6 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         let outcome = async {
             for attempt in 0..attempts {
                 let mut expected = seed.snapshot(&owner).await?;
-                let receipts = chat_contract::Receipts::open(&owner, "F12").await?;
                 let window = Window::open(&db, &owner, &channels).await?;
                 let actor = if case == "foreign" {
                     foreign.user
@@ -367,6 +356,11 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                 } else {
                     "chat-admin"
                 };
+                let wire_body = if route == "classification" && attempt > 0 {
+                    request::body(route, "different")
+                } else {
+                    wire_body.clone()
+                };
                 let request = Request::builder()
                     .method(method)
                     .uri(&path)
@@ -375,8 +369,13 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                     .header("authorization", format!("Bearer {}", token(actor)))
                     .header("x-request-id", request_id)
                     .header("content-type", "application/json")
-                    .body(common::full(wire_body.clone()))?;
-                let reply = Reply::receive(common::send(address, request).await).await;
+                    .body(common::full(wire_body))?;
+                let reply = if matches!(case, "concurrent" | "revoked") {
+                    seed.contended(&db, &owner, address, request, case == "revoked")
+                        .await?
+                } else {
+                    Reply::receive(common::send(address, request).await).await
+                };
                 let id = if request_id.is_empty() {
                     let new_id = reply.header("x-request-id")?;
                     if new_id == prior_id
@@ -402,17 +401,10 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                     if committed != case.ends_with("after") {
                         return Err("unexpected commit boundary".into());
                     }
-                    let command = match (route, knobs) {
-                        ("classification", true) => "classification.knobs",
-                        ("classification", false) => "chat_channel_set_classification",
-                        ("hold", false) => "chat_channel_set_hold",
-                        _ => return Err("missing admin receipt command".into()),
-                    };
-                    receipts
-                        .resolve_mailbox(&db, actor, command, &reply, committed)
-                        .await?;
                 }
-                let step = if attempt == 0 && attempts > 1 {
+                let step = if matches!(case, "concurrent" | "receipt-fault")
+                    || (attempt == 0 && attempts > 1)
+                {
                     "success"
                 } else {
                     case
@@ -435,14 +427,6 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                     &expected,
                     &seed.snapshot(&owner).await?,
                 )?;
-                let reported = if case.ends_with("after") {
-                    Some(reply.operation()?)
-                } else {
-                    None
-                };
-                receipts
-                    .check(&owner, &window, call.commands(), reported)
-                    .await?;
                 window.audit(&owner, &audit).await?;
                 window.quiet(&owner).await?;
             }
@@ -453,8 +437,12 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         outcome?;
         if case.starts_with("commit-") {
             let normal = host(db.app_dsn(), db.worker_dsn())?;
-            chat_contract::on_host(normal, |address| {
-                seed.set_retention(&db, &owner, address, &channels)
+            let db = &db;
+            let owner = &owner;
+            chat_contract::on_host(normal, |address| async move {
+                seed.read_channel(db, owner, address, &channels, route, case == "commit-after")
+                    .await?;
+                seed.set_retention(db, owner, address, &channels).await
             })
             .await?;
         }
@@ -471,12 +459,8 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         task.abort();
         let _ = task.await;
     }
-    if let Some((name, table)) = fault {
-        owner
-            .batch_execute(&format!(
-                "DROP TRIGGER {name} ON public.{table}; DROP FUNCTION public.{name}();"
-            ))
-            .await?;
+    if let Some(fault) = fault {
+        fault.finish(&owner).await?;
     }
     owner
         .batch_execute(&format!(
@@ -499,7 +483,6 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         .execute("DELETE FROM admin_role_groups WHERE id=$1", &[&role])
         .await?;
     settings.restore(&owner).await?;
-    original_receipts.cleanup(&owner).await?;
     remove_principal(&owner, &account).await?;
     remove_principal(&owner, &foreign).await?;
     match result {
@@ -511,7 +494,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
 fn host(app_dsn: &str, worker_dsn: &str) -> Result<Gateway, BoxError> {
     let exec = common::patient_exec(app_dsn, 1)?.with_audit_keys("22".repeat(32), String::new());
     let worker =
-        common::patient_worker(worker_dsn, 1)?.with_audit_keys("22".repeat(32), String::new());
+        common::patient_worker(worker_dsn, 2)?.with_audit_keys("22".repeat(32), String::new());
     let adapter = setjoin_http_adapters::chat::ChatRoute {
         tx_factory: common::tx_factory_with(&exec, &worker),
         exec,
@@ -568,6 +551,146 @@ struct Fixture<'a> {
 }
 
 impl Fixture<'_> {
+    /// Hold the channel until the real worker transactions have reached its lock.
+    /// The second request uses a different preset and cannot overwrite the winner.
+    async fn contended(
+        &self,
+        db: &Db,
+        owner: &Client,
+        address: std::net::SocketAddr,
+        first: Request<common::TestBody>,
+        revoke: bool,
+    ) -> Result<Reply, BoxError> {
+        async fn wait_for_workers(observer: &Client, count: i64) -> Result<(), BoxError> {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    let blocked: i64 = observer
+                        .query_one(
+                            "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+                             AND usename='setjoin_worker' AND wait_event_type='Lock'",
+                            &[],
+                        )
+                        .await?
+                        .try_get(0)?;
+                    if blocked == count {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await?
+        }
+
+        let mut connection = db.connect().await?;
+        let blocker = connection.transaction().await?;
+        blocker
+            .query_one(
+                "SELECT id FROM chat_channels WHERE id=$1 FOR UPDATE",
+                &[&self.channel],
+            )
+            .await?;
+        let release = async {
+            wait_for_workers(owner, 1).await?;
+            if revoke {
+                assert_eq!(
+                    blocker
+                        .execute(
+                            "DELETE FROM admin_role_assignments WHERE user_id=$1",
+                            &[&self.actor.user]
+                        )
+                        .await?,
+                    1
+                );
+                blocker.commit().await?;
+                return Ok::<_, BoxError>(());
+            }
+            let path = format!("/admin/chat-channels/{}/classification", self.channel);
+            let second = Request::post(format!("/api{path}"))
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header(
+                    "authorization",
+                    format!("Bearer {}", token(self.actor.user)),
+                )
+                .header("content-type", "application/json")
+                .header("x-request-id", "contender")
+                .body(common::full(request::body("classification", "different")))?;
+            let unlock = async {
+                wait_for_workers(owner, 2).await?;
+                blocker.commit().await?;
+                Ok::<_, BoxError>(())
+            };
+            let (second, result) = tokio::join!(common::send(address, second), unlock);
+            result?;
+            Reply::receive(second).await.json(
+                "contender",
+                422,
+                &chat_contract::reducer_problem(&path, "BZ195").1,
+                &[("content-language", "en")],
+            )
+        };
+        let (first, result) = tokio::join!(common::send(address, first), release);
+        result?;
+        Ok(Reply::receive(first).await)
+    }
+
+    async fn read_channel(
+        &self,
+        db: &Db,
+        owner: &Client,
+        address: std::net::SocketAddr,
+        channels: &[String],
+        action: &str,
+        committed: bool,
+    ) -> Result<(), BoxError> {
+        let before = self.snapshot(owner).await?;
+        let window = Window::open(db, owner, channels).await?;
+        let req = Request::get(request::path(
+            "list",
+            "success",
+            self.channel,
+            self.channel_owner,
+        ))
+        .header("host", "mail.test")
+        .header(
+            "authorization",
+            format!("Bearer {}", token(self.actor.user)),
+        )
+        .header("x-request-id", "fresh-list")
+        .body(common::full(""))?;
+        let reply = Reply::receive(common::send(address, req).await).await;
+        let mut entry = json!({
+            "id":self.channel,"kind":"channel","name":"chat1-fixture","classification":"regular",
+            "legalHold":false,"lastPurgedSeq":0,"memberCount":1,"caseHoldCount":0,
+            "participants":before["profile"]
+        });
+        if committed {
+            if action == "hold" {
+                entry["legalHold"] = json!(true);
+                entry["legalHoldReason"] = json!("chat1-matter");
+            } else {
+                entry["retentionDays"] = json!(30);
+                entry["effectiveRetentionDays"] = json!(30);
+                if action == "classification" {
+                    entry["classification"] = json!("gxp");
+                    entry["wormMode"] = json!("governance");
+                }
+            }
+        }
+        reply.json("fresh-list", 200, &json!([entry]), &[])?;
+        check::same("fresh channel read", &before, &self.snapshot(owner).await?)?;
+        let mut audit = chat_contract::audit(
+            Some(self.actor.user),
+            "chat_channel_admin_list",
+            "chat_channel",
+            None,
+        );
+        audit["ip"] = json!("127.0.0.1");
+        audit["notes"] = json!("");
+        window.audit(owner, &[audit]).await?;
+        window.quiet(owner).await
+    }
+
     async fn set_retention(
         &self,
         db: &Db,
@@ -587,14 +710,13 @@ impl Fixture<'_> {
             )
             .header("content-type", "application/json")
             .header("x-request-id", "fresh-retention")
-            .body(common::full(r#"{"retentionDays":30}"#))?;
+            .body(common::full(r#"{"retentionDays":60}"#))?;
         let mut before = self.snapshot(c).await?;
-        let receipts = chat_contract::Receipts::open(c, "F12").await?;
         let window = Window::open(db, c, channels).await?;
         let reply = Reply::receive(common::send(address, request).await).await;
         let call = Call {
             route: "retention",
-            case: "success",
+            case: "fresh",
             path,
         };
         let audit = call
@@ -605,7 +727,6 @@ impl Fixture<'_> {
             &before,
             &self.snapshot(c).await?,
         )?;
-        receipts.check(c, &window, call.commands(), None).await?;
         window.audit(c, &audit).await?;
         window.quiet(c).await
     }
@@ -686,39 +807,16 @@ struct Call<'a> {
 }
 
 impl Call<'_> {
-    fn commands(&self) -> &'static [&'static str] {
-        match (self.route, self.case) {
-            (_, "foreign") => &["console.denied"],
-            ("list", "success" | "remote-auth" | "repeat" | "offset-overflow") => {
-                &["chat_channel_admin_list"]
-            }
-            ("audit", "success" | "remote-auth" | "repeat" | "csv" | "csv-fault") => {
-                &["chat_channel_audit_read"]
-            }
-            ("hold", "success" | "remote-auth" | "request-ids" | "repeat" | "commit-after") => {
-                &["chat_channel_set_hold"]
-            }
-            ("retention", "success" | "remote-auth" | "repeat") => &["chat_channel_set_retention"],
-            ("classification", "success" | "remote-auth" | "commit-after") => {
-                &["classification.knobs", "chat_channel_set_classification"]
-            }
-            (
-                "classification",
-                "rollback" | "repeat" | "federated" | "commit-before" | "commit-knobs-after",
-            ) => &["classification.knobs"],
-            _ => &[],
-        }
-    }
-
     fn problem(&self) -> Option<Value> {
         let basic = |status, detail| Some(check::problem(status, &self.path, detail));
         let reducer = |code: &str| Some(crate::chat_contract::reducer_problem(&self.path, code).1);
         match (self.route, self.case) {
             (_, "disabled") => Some(check::problem(404, "", "not found")),
-            (_, "foreign") => Some(check::problem(403, "", "Forbidden")),
+            (_, "foreign" | "revoked") => Some(check::problem(403, "", "Forbidden")),
             (
                 _,
-                "bad-json" | "ambiguous-keys" | "surrogate" | "unknown-number" | "invalid-utf8",
+                "bad-json" | "ambiguous-keys" | "surrogate" | "unknown-number" | "invalid-utf8"
+                | "duplicate" | "identity" | "trailing" | "null-days" | "null-on" | "missing-key",
             ) => basic(400, "invalid JSON"),
             (_, "bad-id" | "encoded-bad-id") | ("verify", "invalid") => {
                 basic(400, "invalid channel id")
@@ -739,15 +837,12 @@ impl Call<'_> {
             ("classification", "federated") => reducer("BZ210"),
             ("retention", "gxp-floor") => reducer("BZ192"),
             ("hold" | "retention", "invalid") | ("classification", "repeat") => reducer("BZ195"),
-            (
-                _,
-                "commit-before" | "commit-after" | "commit-knobs-before" | "commit-knobs-after",
-            ) => basic(503, "chat command outcome unknown"),
+            (_, "commit-before" | "commit-after") => basic(503, "chat command outcome unknown"),
             (
                 _,
                 "query-fault" | "verify-fault" | "parse-fault" | "read-fault" | "notary-fault"
                 | "live-fault" | "notary-row-fault" | "anchor-parse-fault" | "anchor-fault"
-                | "pg-range" | "rollback",
+                | "pg-range" | "rollback" | "deferred-fault",
             ) => basic(500, "database error"),
             _ => None,
         }
@@ -780,11 +875,8 @@ impl Call<'_> {
             if error["instance"] != "" {
                 extra.push(("content-language", "en"));
             }
-            if status == 503 {
-                extra.push(("x-operation-id", reply.operation()?));
-            }
             reply.json(id, status, &error, &extra)?;
-            if self.case == "foreign" {
+            if matches!(self.case, "foreign" | "revoked") {
                 let permission = if matches!(self.route, "list" | "audit" | "verify") {
                     "chat.compliance_view|chat.compliance_manage"
                 } else {
@@ -805,7 +897,7 @@ impl Call<'_> {
                 }
                 (
                     "hold" | "retention" | "classification",
-                    "success" | "remote-auth" | "request-ids" | "repeat",
+                    "success" | "remote-auth" | "request-ids" | "repeat" | "clear" | "fresh",
                 ) => reply.api(id, 204, None, &[])?,
                 (
                     "list",
@@ -930,46 +1022,37 @@ impl Call<'_> {
                 )
                 .await?;
             }
-            "retention" if success || self.case == "repeat" => {
+            "retention" if success || matches!(self.case, "repeat" | "clear" | "fresh") => {
                 let before = ch["retention_days"].clone();
-                ch["retention_days"] = json!(30);
+                let days = match self.case {
+                    "clear" => None,
+                    "fresh" => Some(60),
+                    _ => Some(30),
+                };
+                ch["retention_days"] = json!(days);
                 seed.channel_audit(
                     c,
                     state,
                     window,
                     "retention.change",
                     json!({"retentionDays":before}),
-                    json!({"retentionDays":30}),
+                    json!({"retentionDays":days}),
                 )
                 .await?;
             }
-            // The preset has its own transaction. A failed classification
-            // leaves the committed retention and WORM values in place.
-            "classification"
-                if success
-                    || matches!(
-                        self.case,
-                        "rollback"
-                            | "repeat"
-                            | "federated"
-                            | "commit-knobs-after"
-                            | "commit-before"
-                    ) =>
-            {
+            "classification" if success => {
                 ch["retention_days"] = json!(30);
                 ch["worm_mode"] = json!("governance");
-                if success {
-                    ch["classification"] = json!("gxp");
-                    seed.channel_audit(
-                        c,
-                        state,
-                        window,
-                        "classification.change",
-                        json!({"classification":"regular"}),
-                        json!({"classification":"gxp"}),
-                    )
-                    .await?;
-                }
+                ch["classification"] = json!("gxp");
+                seed.channel_audit(
+                    c,
+                    state,
+                    window,
+                    "classification.change",
+                    json!({"classification":"regular"}),
+                    json!({"classification":"gxp"}),
+                )
+                .await?;
             }
             _ => {}
         }

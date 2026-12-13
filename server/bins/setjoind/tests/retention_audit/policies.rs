@@ -109,9 +109,7 @@ impl Call<'_> {
             .as_array_mut()
             .unwrap()
             .sort_by_key(|item| item["id"].as_i64());
-        Ok(Expected::json(201, json!({"id":id}))
-            .command("retention.create")
-            .audit(log))
+        Ok(Expected::json(201, json!({"id":id})).audit(log))
     }
 
     fn update(&mut self) -> Result<Expected, BoxError> {
@@ -135,7 +133,7 @@ impl Call<'_> {
         log["after_state"] = policy(entry);
         log["ip"] = json!("127.0.0.1");
         log["notes"] = json!("");
-        Ok(Expected::empty("retention.update").audit(log))
+        Ok(Expected::empty().audit(log))
     }
 
     fn delete(&mut self) -> Result<Expected, BoxError> {
@@ -156,6 +154,6 @@ impl Call<'_> {
         log["before_state"] = json!({"name":"Domain policy","domainId":self.f.a.domain});
         log["ip"] = json!("127.0.0.1");
         log["notes"] = json!("");
-        Ok(Expected::empty("retention.delete").audit(log))
+        Ok(Expected::empty().audit(log))
     }
 }

@@ -77,7 +77,7 @@ pub(super) async fn store(label: &str, flushed: Arc<tokio::sync::Notify>) -> (So
 impl Call<'_> {
     pub(super) fn export(&self) -> Result<Expected, BoxError> {
         let a = self.fixture.account;
-        let rejected = |status, detail| Expected::error(status, detail).command("export.authorize");
+        let rejected = |status, detail| Expected::error(status, detail);
         let outcome = match self.label {
             "byte-ids" | "bad-escape" => Expected::error(400, "invalid URL encoding"),
             "missing-ids" | "semicolon" => Expected::error(400, "ids required"),
@@ -111,7 +111,7 @@ impl Call<'_> {
                     "missing-blob" => Expected::error(500, "failed to export message blob"),
                     _ => Expected::artifact(),
                 };
-                expected.command("export.authorize").audit(log)
+                expected.audit(log)
             }
             _ => return Err("unhandled export selection".into()),
         };

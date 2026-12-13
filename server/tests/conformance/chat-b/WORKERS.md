@@ -10,8 +10,8 @@ from a separate connection.
 Twenty inputs cover metadata and cached results, fetches, redirects, gzip, page
 and image limits, destination policy, and pending and error cache hits. Local
 HTTP peers check request order. The tests verify the preview row, full message
-payload, sequence number, channel notification and exactly one receipt for
-each committed claim, cache write, message update or blob operation. A rejected
+payload, sequence number, channel notification and unchanged set of operation
+receipts across claims, cache writes, message updates and blob operations. A rejected
 page leaves an error cache entry. A rejected image preserves the available text.
 
 The image case checks the uploaded bytes and content type, temporary and final

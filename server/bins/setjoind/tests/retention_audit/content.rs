@@ -72,6 +72,7 @@ impl Call<'_> {
         let b = self.f.other;
         let indices: &[usize] = match self.label {
             "success" | "from-only" | "empty-mailboxes" | "kql" | "kql-mailbox" => &[3, 2, 1, 0],
+            "purged" => &[3, 1],
             "mailboxes" => &[1, 0],
             "from-filter" | "date-from" | "date-to" | "kql-negated" => &[],
             _ => return Err("unknown search fixture".into()),
@@ -80,7 +81,8 @@ impl Call<'_> {
         let mut rows = Vec::new();
         for &i in indices {
             let mailbox = &self.before["mailboxes"][i / 2]["email"];
-            let time: jiff::Timestamp = self.before["messages"][i]["received_at"]
+            let index = if self.label == "purged" { i / 2 } else { i };
+            let time: jiff::Timestamp = self.before["messages"][index]["received_at"]
                 .as_str()
                 .ok_or("message timestamp")?
                 .parse()?;
@@ -124,9 +126,7 @@ impl Call<'_> {
             "held_count":held,"not_found_count":missing,"mailbox_ids":mailboxes,"purged_at":purged_at
         });
         let body = json!({"deleted":ids.len(),"held":held,"notFound":missing});
-        Ok(Expected::json(200, body)
-            .command("content.purge")
-            .audit(log))
+        Ok(Expected::json(200, body).audit(log))
     }
 
     fn destroy(&mut self, account: &fixture::Account, at: &Value) -> Result<(), BoxError> {

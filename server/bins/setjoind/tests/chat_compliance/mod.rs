@@ -1,6 +1,6 @@
 //! Public F04 chat retention, case oversight and streamed evidence exports.
 use crate::{
-    chat_contract::{self, Expected, Receipts, Reply, Window, Writer, SERIAL},
+    chat_contract::{self, Expected, Reply, Window, Writer, SERIAL},
     common::{self, BoxError},
 };
 use hyper::{Request, Response};
@@ -306,7 +306,6 @@ async fn run(action: &str, label: &str) -> Result<(), BoxError> {
     let db = Db::for_case("chat-compliance").ok_or("database required")?;
     let owner = db.connect().await?;
     let saved = state::Saved::open(&owner).await?;
-    let receipts = Receipts::open(&owner, "F04").await?;
     let a = fixture::account(&owner, "compl3-admin").await?;
     let other = fixture::account(&owner, "compl3-other").await?;
     let permissions = match label {
@@ -349,7 +348,6 @@ async fn run(action: &str, label: &str) -> Result<(), BoxError> {
     .catch_unwind()
     .await;
     saved.restore(&owner, &a, action, label).await?;
-    receipts.cleanup(&owner).await?;
     owner
         .execute("DELETE FROM admin_role_groups WHERE id=$1", &[&role])
         .await?;
@@ -407,6 +405,13 @@ impl Fixture<'_> {
         if label.starts_with("commit-") {
             let normal = Writer::open(self.db, "fresh", false).await;
             chat_contract::on_host(gateway(self.db, &normal, store)?, |address| async move {
+                let view = match action {
+                    "create" | "update" | "delete" => "policies",
+                    "hold" | "release" => "holds",
+                    "read" | "search" | "export" => "cases",
+                    _ => return Err("missing console read after disconnect".into()),
+                };
+                self.call(address, view, "readback", 0, None).await?;
                 self.call(address, "holds", "fresh", 0, None).await?;
                 Ok(())
             })
@@ -445,7 +450,6 @@ impl Fixture<'_> {
             .header("authorization", format!("Bearer {}", token(self.a.user)))
             .body(common::full(request::body(action, label, self.a)))?;
         let c = self.owner;
-        let receipts = Receipts::open(c, "F04").await?;
         let mut before = self.state().await?;
         let window = Window::open(self.db, c, &self.channels()).await?;
         if label == "query-failure" {
@@ -479,29 +483,7 @@ impl Fixture<'_> {
             "commit-after" => call.expected()?.unknown(),
             _ => call.expected()?,
         };
-        let operation = if matches!(label, "commit-before" | "commit-after") {
-            Some(reply.operation()?)
-        } else {
-            None
-        };
         let mut extra = Vec::new();
-        if let Some(op) = operation {
-            extra.push(("x-operation-id", op));
-            let command = if matches!(action, "create" | "update" | "delete") {
-                "chat.policy"
-            } else {
-                "chat.oversight"
-            };
-            receipts
-                .resolve(
-                    self.db,
-                    token(self.a.user),
-                    command,
-                    op,
-                    label == "commit-after",
-                )
-                .await?;
-        }
         if expected.body["instance"]
             .as_str()
             .is_some_and(|p| !p.is_empty())
@@ -531,9 +513,6 @@ impl Fixture<'_> {
         }
         check::same("chat compliance rows", &before, &after)?;
         window.audit(c, &expected.audits).await?;
-        receipts
-            .check(c, &window, &expected.commands, operation)
-            .await?;
         window.quiet(c).await?;
         self.objects(label)?;
         Ok(reply.bytes.len())

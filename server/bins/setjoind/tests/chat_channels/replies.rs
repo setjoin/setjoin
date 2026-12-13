@@ -113,9 +113,6 @@ impl Fixture<'_> {
                 };
                 extra.push(("content-language", language));
             }
-            if status == 503 {
-                extra.push(("x-operation-id", reply.operation()?));
-            }
             reply.json(REQUEST_ID, status, &error, &extra)?;
             return Ok(true);
         }
@@ -135,14 +132,23 @@ impl Fixture<'_> {
             }
             ("browse", "success" | "foreign") | ("pins" | "messages", "success") => json!([]),
             ("conversations", "foreign") => json!({"attachmentsEnabled":true,"conversations":[]}),
-            ("conversations", "success") => json!({"attachmentsEnabled":true,"conversations":[{
-                "channelId":channel,"kind":"channel","name":"chat2-fixture","topic":null,"changeSeq":0,
-                "lastReadSeq":0,"classification":"regular","retentionDays":null,"notifLevel":"all",
-                "postPermission":"all","broadcastPermission":"admins","federatedPeerDomain":null,
-                "federatedRemoteId":null,"federatedRoomId":null,"isFederatedRoomHub":false,
-                "federatedRoomRemoved":false,"spaceId":null,"meetingId":null,"hasExternalMembers":false,
-                "unreadCount":0,"hasMention":false,"lastMessagePreview":null,"memberIds":[user]
-            }]}),
+            ("conversations", "success" | "committed") => {
+                let count = usize::from(case == "committed");
+                let preview = (count == 1).then(|| {
+                    json!({
+                        "authorId":user, "snippet":"https://example.test/path", "msgType":"text",
+                        "createdAt":before["chat_messages"][0]["created_at"]
+                    })
+                });
+                json!({"attachmentsEnabled":true,"conversations":[{
+                    "channelId":channel,"kind":"channel","name":"chat2-fixture","topic":null,"changeSeq":count,
+                    "lastReadSeq":0,"classification":"regular","retentionDays":null,"notifLevel":"all",
+                    "postPermission":"all","broadcastPermission":"admins","federatedPeerDomain":null,
+                    "federatedRemoteId":null,"federatedRoomId":null,"isFederatedRoomHub":false,
+                    "federatedRoomRemoved":false,"spaceId":null,"meetingId":null,"hasExternalMembers":false,
+                    "unreadCount":count,"hasMention":false,"lastMessagePreview":preview,"memberIds":[user]
+                }]})
+            }
             ("roster" | "mention_search", "success") => {
                 let mut member = json!({"userId":user,"displayName":"chat2-actor","avatarSha256":null,"external":false,"removed":false});
                 if self.route == "roster" {

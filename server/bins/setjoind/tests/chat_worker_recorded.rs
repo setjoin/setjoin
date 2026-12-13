@@ -34,9 +34,11 @@ async fn unfurl_reap_tick() -> Result<(), BoxError> {
         owner.execute("INSERT INTO chat_link_previews(url_hash,url,status,image_blob_sha256,fetched_at) VALUES($1,$2,$3,$4,$5::text::timestamptz)",&[hash,&format!("https://{prefix}.test/{i}"),&status,&image,&date]).await?;
     }
     let pool = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
+    let receipts = common::operation_receipts(&owner).await?;
     for tick in 0..=2 {
         if tick > 0 {
             setjoin_worker_adapters::chat_workers::reap(&pool).await?;
+            assert_eq!(common::operation_receipts(&owner).await?, receipts);
         }
         for (i, hash) in hashes.iter().enumerate() {
             let row = owner
@@ -290,15 +292,7 @@ async fn run_unfurl(case: &str) -> Result<(), BoxError> {
     let url = format!("http://{host}:{}/{case}/{}", peer.port(), account.user);
     use sha2::{Digest, Sha256};
     let hash = format!("{:x}", Sha256::digest(url.as_bytes()));
-    let old: std::collections::BTreeSet<String> = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F12'",
-            &[],
-        )
-        .await?
-        .into_iter()
-        .map(|r| r.get(0))
-        .collect();
+    let receipts = common::operation_receipts(&owner).await?;
     if matches!(case, "cached" | "pending" | "error") {
         let status = if case == "cached" { "ok" } else { case };
         owner.execute("INSERT INTO chat_link_previews(url_hash,url,title,description,status) VALUES($1,$2,'Cached title','Cached description',$3)",&[&hash,&url,&status]).await?;
@@ -360,8 +354,8 @@ async fn run_unfurl(case: &str) -> Result<(), BoxError> {
         message,
         user: account.user,
     };
-    let previous: Vec<_> = old.iter().cloned().collect();
-    preview.database(&owner, &previous).await?;
+    preview.database(&owner).await?;
+    assert_eq!(common::operation_receipts(&owner).await?, receipts);
     preview.requests(&requests.lock().unwrap(), &storage.lock().unwrap());
     // #552 emits one channel wake-up and leaves per-member channels quiet.
     assert!(listener.drain(&owner).await?.is_empty());
@@ -400,18 +394,6 @@ async fn run_unfurl(case: &str) -> Result<(), BoxError> {
             &[&channel, &account.user],
         )
         .await?;
-    for r in owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F12'",
-            &[],
-        )
-        .await?
-    {
-        let id: String = r.get(0);
-        if !old.contains(&id) {
-            owner.execute("DELETE FROM rust_operation_receipts WHERE operation_id=$1::text::uuid AND family='F12'",&[&id]).await?;
-        }
-    }
     setjoin_conformance::fixture::remove(&owner, &account).await?;
     Ok(())
 }
@@ -435,6 +417,7 @@ async fn unfurl_reaper_waits_for_hourly_tick() -> Result<(), BoxError> {
     for (hash, date) in [(&expired, "2000-01-01"), (&fresh, "2099-01-01")] {
         owner.execute("INSERT INTO chat_link_previews(url_hash,url,status,fetched_at) VALUES($1,$2,'pending',$3::text::timestamptz)",&[hash,&format!("https://gofree-chat3.test/{hash}"),&date]).await?;
     }
+    let receipts = common::operation_receipts(&owner).await?;
     tokio::time::pause();
     // Keep the reactor runnable while querying PostgreSQL: only explicit advance
     // moves this clock, rather than Tokio's automatic idle-time advancement.
@@ -479,6 +462,7 @@ async fn unfurl_reaper_waits_for_hourly_tick() -> Result<(), BoxError> {
     keeper.abort();
     let _ = keeper.await;
     tokio::time::resume();
+    assert_eq!(common::operation_receipts(&owner).await?, receipts);
     owner
         .execute(
             "DELETE FROM chat_link_previews WHERE url_hash=ANY($1::text[])",

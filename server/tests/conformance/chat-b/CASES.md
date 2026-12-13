@@ -36,10 +36,11 @@ reads may legitimately return an empty collection to another principal.
 Each call compares all visible fields, mailbox state, memberships, messages,
 revisions, pins, saves, reactions, poll options
 and votes, scheduled actions, preview and blob rows. Bind generated IDs,
-UUIDs and timestamps to the actual inserts. Check receipts, chain validity,
+UUIDs and timestamps to the actual inserts. Check chain validity,
 administrative audit and ordered notifications for both principals.
-The entitlement denial case enables routine auditing, verifies the
-`app_blocked` receipt and audit, then restores the prior policy.
+Operation receipts must remain unchanged. The entitlement denial case
+enables routine auditing, verifies the `app_blocked` audit, then restores
+the prior policy.
 
 The dispatch test exercises all 17 member registrations plus the bare
 `/chat/` mount with an independently configured authentication endpoint.

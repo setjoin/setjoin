@@ -90,14 +90,6 @@ impl Reply {
         Ok(value)
     }
 
-    pub fn operation(&self) -> Result<&str, BoxError> {
-        let op = self.header("x-operation-id")?;
-        if op.len() != 32 || !op.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("invalid operation handle".into());
-        }
-        Ok(op)
-    }
-
     pub fn api(
         &self,
         id: &str,
@@ -105,6 +97,7 @@ impl Reply {
         media: Option<&str>,
         extra: &[(&str, &str)],
     ) -> Result<(), BoxError> {
+        check::header(&self.headers, "x-operation-id", None)?;
         if self.bytes.len() > 2048 {
             if self.status != status {
                 return Err(format!("expected HTTP {status}, got {}", self.status).into());
@@ -157,6 +150,7 @@ pub struct Window {
     pub last: i64,
     pub since: jiff::Timestamp,
     listeners: Vec<(String, Listener)>,
+    receipts: Vec<String>,
 }
 
 impl Window {
@@ -174,6 +168,7 @@ impl Window {
             last,
             since,
             listeners,
+            receipts: common::operation_receipts(c).await?,
         })
     }
 
@@ -240,6 +235,8 @@ impl Window {
     }
 
     pub async fn quiet(mut self, c: &Client) -> Result<(), BoxError> {
+        // Neither console nor member CRUD may create or alter any effect receipt.
+        assert_eq!(common::operation_receipts(c).await?, self.receipts);
         for (channel, listener) in &mut self.listeners {
             if !listener.drain(c).await?.is_empty() {
                 return Err(format!("unexpected notification on {channel}").into());
@@ -503,102 +500,10 @@ impl ComplianceSettings {
     }
 }
 
-/// Receipts are generated inside the same PG transaction as each command.
-/// A rejected request must leave the full prior set intact. A lost COMMIT
-/// response must point at the same command's durable row or a confirmed gap.
-pub struct Receipts {
-    family: &'static str,
-    before: Value,
-}
-
-impl Receipts {
-    pub async fn open(c: &Client, family: &'static str) -> Result<Self, BoxError> {
-        let before = rows(
-            c,
-            "SELECT to_jsonb(r)::text
-             FROM rust_operation_receipts r
-             WHERE family=$1 ORDER BY committed_at,operation_id",
-            &[&family],
-        )
-        .await?;
-        Ok(Self { family, before })
-    }
-
-    pub async fn check(
-        &self,
-        c: &Client,
-        window: &Window,
-        commands: &[&str],
-        operation: Option<&str>,
-    ) -> Result<(), BoxError> {
-        let after = Self::open(c, self.family).await?.before;
-        let mut expected = self.before.clone();
-        for &command in commands {
-            let records = expected.as_array().ok_or("receipt list")?;
-            let row = &after[records.len()];
-            let id = row["operation_id"]
-                .as_str()
-                .ok_or("command did not obtain receipt")?;
-            if setjoin_contracts::ids::parse_nonzero_uuid(id).as_deref() != Some(id)
-                || records.iter().any(|r| r["operation_id"] == id)
-            {
-                return Err("invalid or reused receipt".into());
-            }
-            append(
-                &mut expected,
-                json!({
-                    "operation_id":id,"family":self.family,"command":command,"committed_at":window.generated(&row["committed_at"])?
-                }),
-            )?;
-        }
-        check::same("operation receipts", &expected, &after)?;
-        if let Some(handle) = operation {
-            let latest = after
-                .as_array()
-                .and_then(|list| list.last())
-                .map(|row| row["operation_id"].as_str());
-            let id = setjoin_contracts::ids::parse_nonzero_uuid(handle)
-                .ok_or("invalid operation handle")?;
-            let present: bool = c
-                .query_one(
-                    "SELECT EXISTS(SELECT 1
-                     FROM rust_operation_receipts
-                     WHERE family=$1 AND operation_id=$2::text::uuid)",
-                    &[&self.family, &id],
-                )
-                .await?
-                .get(0);
-            if present == commands.is_empty() || (present && latest != Some(Some(&id))) {
-                return Err("COMMIT receipt does not match HTTP handle".into());
-            }
-        }
-        Ok(())
-    }
-
-    pub async fn cleanup(&self, c: &Client) -> Result<(), BoxError> {
-        let existing = self
-            .before
-            .as_array()
-            .ok_or("receipt list")?
-            .iter()
-            .map(|row| row["operation_id"].as_str().ok_or("missing receipt id"))
-            .collect::<Result<Vec<_>, _>>()?;
-        c.execute(
-            "DELETE FROM rust_operation_receipts
-             WHERE family=$1 AND NOT(operation_id::text=ANY($2))",
-            &[&self.family, &existing],
-        )
-        .await?;
-        Ok(())
-    }
-}
-
-/// F04 JSON and no-content replies. A committed, negative result can
-/// carry a command receipt. The audit list is independent of HTTP status.
+/// The audit list is independent of HTTP status, including refused commits.
 pub struct Expected {
     pub status: u16,
     pub body: Value,
-    pub commands: Vec<&'static str>,
     pub audits: Vec<Value>,
 }
 
@@ -607,7 +512,6 @@ impl Expected {
         Self {
             status,
             body,
-            commands: Vec::new(),
             audits: Vec::new(),
         }
     }
@@ -621,13 +525,8 @@ impl Expected {
         Self::json(status, check::problem(status, "", detail))
     }
 
-    pub fn empty(command: &'static str) -> Self {
-        Self::json(204, Value::Null).command(command)
-    }
-
-    pub fn command(mut self, command: &'static str) -> Self {
-        self.commands.push(command);
-        self
+    pub fn empty() -> Self {
+        Self::json(204, Value::Null)
     }
 
     pub fn audit(mut self, row: Value) -> Self {
@@ -636,7 +535,7 @@ impl Expected {
     }
 
     /// A COMMIT fault changes the transport result. The caller still
-    /// asserts the independently expected command, rows and audit effects.
+    /// asserts the independently expected rows and audit effects.
     pub fn unknown(mut self) -> Self {
         self.status = 503;
         self.body = check::problem(503, "", "operation outcome unknown");
@@ -867,99 +766,6 @@ pub fn reducer_problem(path: &str, code: &str) -> (u16, Value) {
     body["retryable"] = json!(false);
 
     (status, body)
-}
-
-impl Receipts {
-    /// Resolve an F12 command with the same authenticated principal's mailbox.
-    pub async fn resolve_mailbox(
-        &self,
-        db: &Db,
-        user: i64,
-        command: &'static str,
-        reply: &Reply,
-        committed: bool,
-    ) -> Result<(), BoxError> {
-        use setjoin_contracts::ids::{ActorId, OperationId};
-        use setjoin_pg::{OperationLookup, ReceiptCommand};
-        let operation = reply.operation()?;
-        let mut id = [0; 16];
-        for (i, byte) in id.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&operation[i * 2..i * 2 + 2], 16)?;
-        }
-        let pool = common::patient_exec(db.app_dsn(), 1)?;
-        let factory = setjoin_authz::principals::TxFactory::new(pool);
-        let actor = ActorId::new(user).map_err(|_| "actor id")?;
-        let mb = factory
-            .mint_capability_primary_mailbox(actor, "", "127.0.0.1")
-            .await
-            .map_err(|_| "primary mailbox lookup failed")?;
-        let cap = mb.require_read().map_err(|_| "no read capability")?;
-        let receipt = ReceiptCommand {
-            family: self.family,
-            command,
-        };
-        let found = factory
-            .lookup_mailbox_command(&cap, OperationId(id), receipt)
-            .await
-            .map_err(|_| "mailbox receipt lookup failed")?;
-        let expected = if committed {
-            OperationLookup::Committed
-        } else {
-            OperationLookup::Absent
-        };
-        if found != expected {
-            return Err("wrong outcome after losing COMMIT".into());
-        }
-        Ok(())
-    }
-
-    /// Resolve the HTTP operation through the caller's authenticated receipt API.
-    pub async fn resolve(
-        &self,
-        db: &Db,
-        token: String,
-        command: &'static str,
-        handle: &str,
-        committed: bool,
-    ) -> Result<(), BoxError> {
-        let mut bytes = [0; 16];
-        for (i, b) in bytes.iter_mut().enumerate() {
-            *b = u8::from_str_radix(&handle[i * 2..i * 2 + 2], 16)?;
-        }
-        let app = common::patient_exec(db.app_dsn(), 1)?;
-        let mut headers = hyper::HeaderMap::new();
-        headers.insert("authorization", format!("Bearer {token}").parse()?);
-        let keys = std::sync::Arc::new(common::recovery_keys());
-        let verified =
-            setjoin_authz::authorize_request(&app, &keys, "mailserver", &headers, "http")
-                .await
-                .ok_or("receipt authority")?;
-        let factory = setjoin_authz::principals::TxFactory::new(app);
-        let user = factory
-            .mint_user_from_authorized(&verified, "127.0.0.1")
-            .await
-            .map_err(|_| "receipt principal")?;
-        let result = factory
-            .lookup_user_command(
-                &user,
-                setjoin_contracts::ids::OperationId(bytes),
-                setjoin_pg::ReceiptCommand {
-                    family: self.family,
-                    command,
-                },
-            )
-            .await
-            .map_err(|_| "receipt lookup failed")?;
-        let wanted = if committed {
-            setjoin_pg::OperationLookup::Committed
-        } else {
-            setjoin_pg::OperationLookup::Absent
-        };
-        if result != wanted {
-            return Err("incorrect COMMIT resolution".into());
-        }
-        Ok(())
-    }
 }
 
 /// Serve one fixture on a fresh listener, including the distinct operation

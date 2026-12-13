@@ -22,9 +22,7 @@ impl Call<'_> {
         row["before_state"] =
             json!({"actor":"discovery@test","target":path,"missingPermission":permission});
         row["notes"] = json!(path);
-        Expected::error(403, "Forbidden")
-            .command("console.denied")
-            .audit(row)
+        Expected::error(403, "Forbidden").audit(row)
     }
 
     fn read_cases(&self) -> Result<Expected, BoxError> {
@@ -61,6 +59,30 @@ impl Call<'_> {
             Ok(entry)
         };
         let body = match (f.action, self.label) {
+            ("list", "readback") => {
+                // Project the independently checked case rows in newest-first order.
+                let searches = self.before["searches"].as_array().ok_or("searches")?;
+                let mut ordered = rows.as_array().ok_or("cases")?.iter().collect::<Vec<_>>();
+                ordered.sort_by_key(|row| std::cmp::Reverse(row["created_at"].as_str()));
+                let mut list = Vec::new();
+                for row in ordered {
+                    let mut case = json!({
+                        "id":row["id"], "name":row["name"], "createdBy":f.account.user,
+                        "status":row["status"], "createdAt":timestamp(&row["created_at"])?,
+                        "updatedAt":timestamp(&row["updated_at"])?,
+                        "searchCount":searches.iter().filter(|s| s["case_id"] == row["id"]).count()
+                    });
+                    if row["description"].as_str().is_some_and(|s| !s.is_empty()) {
+                        case["description"] = row["description"].clone();
+                    }
+                    if !row["closed_at"].is_null() {
+                        case["closedBy"] = json!(f.account.user);
+                        case["closedAt"] = json!(timestamp(&row["closed_at"])?);
+                    }
+                    list.push(case);
+                }
+                Value::Array(list)
+            }
             ("list", "success" | "invalid" | "large-head" | "head" | "large-json") => {
                 json!([build(0)?, build(1)?])
             }
@@ -112,7 +134,6 @@ impl Call<'_> {
             ("associate", "invalid") => Expected::error(400, "searchId and caseId required"),
             ("associate", "missing-search" | "repeat") => {
                 Expected::error(404, "search not found or already associated with a case")
-                    .command("search.associate")
             }
             ("associate", "missing-case") | (_, "audit-failure" | "query-failure") => {
                 Expected::error(500, "database error")
@@ -120,7 +141,7 @@ impl Call<'_> {
             ("associate", "success" | "closed") => {
                 self.before["searches"][0]["case_id"] =
                     json!(if label == "closed" { 970002 } else { 970001 });
-                Expected::empty("search.associate")
+                Expected::empty()
             }
             ("create", "success" | "repeat") => {
                 let cases = &mut self.before["cases"];
@@ -144,10 +165,10 @@ impl Call<'_> {
                     .as_array_mut()
                     .unwrap()
                     .sort_by_key(|v| v["id"].as_i64());
-                Expected::json(201, json!({"id":id})).command("case.create")
+                Expected::json(201, json!({"id":id}))
             }
             ("update", "empty" | "empty-name") => Expected::error(400, "no fields to update"),
-            ("update", "missing") => Expected::error(404, "case not found").command("case.update"),
+            ("update", "missing") => Expected::error(404, "case not found"),
             ("update", "success" | "repeat" | "closed" | "clear") => {
                 let target = if label == "closed" { 970002 } else { 970001 };
                 let index = self.before["cases"]
@@ -162,21 +183,20 @@ impl Call<'_> {
                 row["updated_at"] = self
                     .window
                     .generated(&self.after["cases"][index]["updated_at"])?;
-                Expected::empty("case.update")
+                Expected::empty()
             }
             ("delete", "missing" | "associated" | "repeat") => {
                 Expected::error(409, "case not found or has associated searches")
-                    .command("case.delete")
             }
             ("delete", "success") => {
                 self.before["cases"]
                     .as_array_mut()
                     .ok_or("case list")?
                     .remove(0);
-                Expected::empty("case.delete")
+                Expected::empty()
             }
             ("close", "missing" | "closed" | "repeat") => {
-                Expected::error(404, "case not found or already closed").command("case.close")
+                Expected::error(404, "case not found or already closed")
             }
             ("close", "success" | "empty") => {
                 let reason = if label == "empty" {
@@ -200,7 +220,7 @@ impl Call<'_> {
                 log["before_state"] = json!({"reason":reason});
                 log["ip"] = json!("127.0.0.1");
                 log["notes"] = json!("");
-                Expected::empty("case.close").audit(log)
+                Expected::empty().audit(log)
             }
             ("hold" | "release", _) => self.hold()?,
             _ => return Err(format!("unhandled eDiscovery operation {} {label}", f.action).into()),
@@ -226,15 +246,13 @@ impl Call<'_> {
         for index in 0..changed {
             self.before["messages"][index]["held"] = json!(on);
         }
-        let (command, action, body) = if on {
+        let (action, body) = if on {
             (
-                "message.hold",
                 "ediscovery_hold",
                 json!({"held":changed,"total":total,"legal_hold_objects":0}),
             )
         } else {
             (
-                "message.release",
                 "ediscovery_release",
                 json!({"released":changed,"total":total}),
             )
@@ -243,6 +261,6 @@ impl Call<'_> {
         row["before_state"] = ids;
         row["ip"] = json!("127.0.0.1");
         row["notes"] = json!("");
-        Ok(Expected::json(200, body).command(command).audit(row))
+        Ok(Expected::json(200, body).audit(row))
     }
 }

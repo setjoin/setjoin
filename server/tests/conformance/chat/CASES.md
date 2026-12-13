@@ -22,7 +22,7 @@ another user's channel across domains. Members without a grant receive 403
 and a separate `console.denied` audit with the actual channel path.
 
 The request pool runs as the constrained application role. Organization-wide
-reads and the classification settings update use the explicit worker pool.
+reads and the entire classification command use the explicit worker pool.
 The test executor binds protected audit keys on both pools. The owner fixture
 creates and removes local data, including temporary fault triggers and schemas.
 
@@ -32,7 +32,8 @@ Each request has its own pre-call row snapshot, receipt set, audit high-water
 mark and notification listeners. Tests compare the complete response,
 participant IDs and names, unmodified columns, channel sequence and settings,
 membership, chain acts, administrative audits and both principals' mailbox
-state. The verifier must account for every chain row. These routes emit no
+state. Operation receipts must remain unchanged. The verifier must account
+for every chain row. These routes emit no
 notifications. Repeats get a second comparison with the new baseline.
 
 Additional cases cover disabled features, malformed JSON including literal
@@ -43,9 +44,15 @@ mount returns a plain 404. CSV cases validate formula handling, row content
 and the chain summary. Verification exercises broken and truncated chains,
 notarized heads, mismatches, anchors and read failures.
 
-The six COMMIT cuts exercise both sides of hold, classification settings and
-classification reducer commits. A 503 response must carry the exact operation
-handle. Resolve it under the original principal, compare effects once and issue
-a new retention operation over fresh pools. A committed settings change survives
-a later reducer refusal. The suite also checks generated UUIDs, all six local
-routes with a remote authentication endpoint configured, and host metrics.
+The six COMMIT cuts exercise both sides of hold, retention and classification.
+Each returns 503 without an operation ID. Check durable effects once, then use
+fresh pools to read the channel list as the administrator and set retention
+to 60 days. Never repeat the uncertain write.
+
+Classification tests check concurrent transitions with different presets, a
+grant revoked while waiting for the channel lock, a refused audit insert and
+a refused COMMIT. Failed transitions preserve both settings and the audit
+chain. Blocking receipt inserts must leave an existing effect marker intact
+and allow classification to commit. The suite also checks generated UUIDs,
+all six local routes with a remote authentication endpoint configured and
+host metrics.
