@@ -259,14 +259,18 @@ inside its transaction. The fixture crate never ships in the gateway.
 `setjoind` accepts systemd `Accept=no` TCP descriptors beginning at fd 3
 when `LISTEN_PID` matches. The host validates all inherited descriptors, marks
 them close-on-exec and clears the activation environment. Systemd retains the
-listeners across restarts. The next host can accept queued connections while
-the old one drains accepted connections within its shutdown deadline.
+listeners across restarts. New connections queue while the old host drains
+accepted HTTP requests within its shutdown deadline. The replacement accepts
+the queued connections after startup. Existing mail and federation sessions
+end with their listeners.
 
 `LISTEN_FDNAMES` identifies up to nine sockets. HTTP uses `http` and `https`,
 the dedicated identity listener uses `auth`, and protocols use `imap`, `imaps`,
-`smtp`, `smtps`, `submission` and `federation`. Only one anonymous HTTP socket
-is accepted. A mismatched subsystem, retired name or malformed descriptor
-fails before readiness. See [host activation](bins/setjoind/DOX.md#contract).
+`smtp`, `smtps`, `submission` and `federation`. The packaged service pins its
+eight possible listeners by name and address. Only standalone launches outside
+the package catalog accept a single anonymous HTTP socket or a separate auth
+descriptor. A mismatched subsystem, retired name or malformed descriptor fails
+before readiness. See [host activation](bins/setjoind/DOX.md#contract).
 
 `suite_misc` runs `socket_activation`, `host_launch`, `in_process_boot` and
 `cli_and_guards` on parent-owned descriptors. The deployment rehearsal checks

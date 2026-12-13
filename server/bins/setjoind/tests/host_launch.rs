@@ -49,7 +49,7 @@ fn spawn_with_activated_fds(
     exe: &Path,
     args: &[&str],
     listeners: &[TcpListener],
-    fd_names: &str,
+    fd_names: impl AsRef<std::ffi::OsStr>,
     envs: &[(&str, &str)],
 ) -> common::OwnedChild {
     let raw_fds: Vec<i32> = listeners.iter().map(AsRawFd::as_raw_fd).collect();
@@ -57,7 +57,7 @@ fn spawn_with_activated_fds(
     let mut cmd = Command::new("python3");
     cmd.env_clear()
         .arg("-c")
-        .arg("import os, sys; os.environ['LISTEN_PID'] = str(os.getpid()); os.execv(sys.argv[1], sys.argv[1:])")
+        .arg("import os, sys; os.environ.setdefault('LISTEN_PID', str(os.getpid())); os.execv(sys.argv[1], sys.argv[1:])")
         .arg(exe)
         .args(args)
         .env("LISTEN_FDS", &count_str)
@@ -91,6 +91,240 @@ fn spawn_with_activated_fds(
         });
     }
     common::OwnedChild::spawn(&mut cmd)
+}
+
+// ARCH-042 requires the packaged service to use PID 1's listeners. A
+// foreign activation must never fall back to binding a second HTTP port.
+#[test]
+fn packaged_service_refuses_a_foreign_pid() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (path, notify) = common::bind_notify_socket(tmp.path());
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = http.local_addr().unwrap().to_string();
+    let mut child = spawn_with_activated_fds(
+        Path::new(common::setjoind_bin()),
+        &["--subsystems=http"],
+        &[http],
+        "http",
+        &[
+            ("SETJOIND_SOCKET_HTTP", &address),
+            ("GATEWAY_LISTEN", &address),
+            ("LISTEN_PID", "1"),
+            ("NOTIFY_SOCKET", path.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(
+        child.wait_exit(Duration::from_secs(5)).unwrap().code(),
+        Some(1)
+    );
+    let error = child.read_stderr();
+    assert!(error.contains("LISTEN_PID"), "{error}");
+    assert!(common::drain_notify(&notify).is_empty());
+}
+
+// A systemd ListenStream can drift independently from the service's
+// configuration. Even a valid TCP listener for the wrong port is unsafe.
+#[test]
+fn packaged_service_checks_listeners_before_accepting() {
+    use std::io::Write;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (path, notify) = common::bind_notify_socket(tmp.path());
+    let listeners = [
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+    ];
+    let http = listeners[0].local_addr().unwrap();
+    let tls = listeners[1].local_addr().unwrap();
+    let mut queued = std::net::TcpStream::connect(http).unwrap();
+    queued
+        .write_all(
+            b"GET /_gateway/healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+    queued.set_nonblocking(true).unwrap();
+    let addr = http.to_string();
+    let https = tls.to_string();
+    let port = http.port().to_string();
+    for (n, names, pins, detail) in [
+        (
+            2,
+            "https:http",
+            vec![("SETJOIND_SOCKET_HTTPS", https.as_str())],
+            "address",
+        ),
+        (
+            1,
+            "http",
+            vec![("SETJOIND_SOCKET_HTTP", port.as_str())],
+            "address",
+        ),
+        (
+            1,
+            "http",
+            vec![("SETJOIND_SOCKET_HTTPS", https.as_str())],
+            "https",
+        ),
+        (
+            1,
+            "imap",
+            vec![("SETJOIND_SOCKET_IMAP", addr.as_str())],
+            "http",
+        ),
+        (2, "http:auth", vec![], "auth"),
+        (2, "http:submission", vec![], "submission"),
+        (2, "http:http", vec![], "more than one"),
+        (1, "setjoind.socket", vec![], "name"),
+        (1, "", vec![], "name"),
+        (1, "http:https", vec![], "LISTEN_FDNAMES"),
+        (2, "http", vec![("LISTEN_FDS", "1")], "count"),
+        (1, "http", vec![("LISTEN_FDS", "0")], "LISTEN_FDS"),
+        (1, "http", vec![("LISTEN_FDS", "abc")], "LISTEN_FDS"),
+        (1, "http", vec![("LISTEN_FDS", "+1")], "LISTEN_FDS"),
+        (1, "http", vec![("LISTEN_FDS", "2")], "descriptor"),
+    ] {
+        let mut envs = vec![
+            ("SETJOIND_SOCKET_HTTP", addr.as_str()),
+            ("GATEWAY_LISTEN", addr.as_str()),
+            ("NOTIFY_SOCKET", path.to_str().unwrap()),
+        ];
+        envs.extend(pins);
+        let mut child = spawn_with_activated_fds(
+            Path::new(common::setjoind_bin()),
+            &["--subsystems=http"],
+            &listeners[..n],
+            names,
+            &envs,
+        );
+        let status = child.wait_exit(Duration::from_secs(5));
+        assert!(status.is_some(), "accepted {names} with bad {detail}");
+        assert_eq!(status.unwrap().code(), Some(1));
+        let error = child.read_stderr();
+        assert!(
+            error.contains("socket activation") && error.contains(detail),
+            "{names} expected {detail}: {error}"
+        );
+        assert!(common::drain_notify(&notify).is_empty());
+        let pending = queued.peek(&mut [0]);
+        assert!(matches!(pending, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    }
+}
+
+#[test]
+fn packaged_service_refuses_non_utf8_descriptor_names_before_readiness() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (path, notify) = common::bind_notify_socket(tmp.path());
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = http.local_addr().unwrap().to_string();
+    let mut child = spawn_with_activated_fds(
+        Path::new(common::setjoind_bin()),
+        &["--subsystems=http"],
+        &[http],
+        std::ffi::OsStr::from_bytes(b"bad-\xff"),
+        &[
+            ("SETJOIND_SOCKET_HTTP", &address),
+            ("GATEWAY_LISTEN", &address),
+            ("NOTIFY_SOCKET", path.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(
+        child.wait_exit(Duration::from_secs(5)).unwrap().code(),
+        Some(1)
+    );
+    let error = child.read_stderr();
+    assert!(error.contains("socket activation") && error.contains("name"));
+    assert!(common::drain_notify(&notify).is_empty());
+}
+
+#[tokio::test]
+async fn packaged_service_accepts_http_when_an_optional_socket_cannot_bind() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (path, notify) = common::bind_notify_socket(tmp.path());
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = http.local_addr().unwrap().to_string();
+    let optional = occupied.local_addr().unwrap().to_string();
+    // A partial service environment is never an unpinned standalone launch.
+    let mut missing = spawn_with_activated_fds(
+        Path::new(common::setjoind_bin()),
+        &["--subsystems=http"],
+        &[http.try_clone().unwrap()],
+        "http",
+        &[
+            ("SETJOIND_SOCKET_FEDERATION", &optional),
+            ("GATEWAY_LISTEN", &address),
+            ("NOTIFY_SOCKET", path.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(
+        missing
+            .wait_exit(Duration::from_secs(5))
+            .expect("accepted an unconfigured primary descriptor")
+            .code(),
+        Some(1)
+    );
+    assert!(missing
+        .read_stderr()
+        .contains("unconfigured descriptor http"));
+    assert!(common::drain_notify(&notify).is_empty());
+    let mut child = spawn_with_activated_fds(
+        Path::new(common::setjoind_bin()),
+        &["--subsystems=http"],
+        &[http],
+        "http",
+        &[
+            ("SETJOIND_SOCKET_HTTP", &address),
+            ("SETJOIND_SOCKET_FEDERATION", &optional),
+            ("GATEWAY_LISTEN", &address),
+            ("NOTIFY_SOCKET", path.to_str().unwrap()),
+        ],
+    );
+    common::wait_notify(&notify, &mut child, "READY=1", Duration::from_secs(10));
+    let response = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!("http://{address}/_gateway/healthz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.text().await.unwrap(), "ok\n");
+    child.send_sigterm();
+    common::wait_notify(&notify, &mut child, "STOPPING=1", Duration::from_secs(5));
+    assert!(child.wait_exit(Duration::from_secs(30)).unwrap().success());
+}
+
+#[test]
+fn packaged_service_refuses_the_same_socket_under_two_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (path, notify) = common::bind_notify_socket(tmp.path());
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = http.local_addr().unwrap().to_string();
+    let mut child = spawn_with_activated_fds(
+        Path::new(common::setjoind_bin()),
+        &["--subsystems=http"],
+        &[http.try_clone().unwrap(), http],
+        "http:https",
+        &[
+            ("SETJOIND_SOCKET_HTTP", &address),
+            ("SETJOIND_SOCKET_HTTPS", &address),
+            ("NOTIFY_SOCKET", path.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(
+        child.wait_exit(Duration::from_secs(5)).unwrap().code(),
+        Some(1)
+    );
+    let error = child.read_stderr();
+    assert!(
+        error.contains("socket activation") && error.contains("duplicate address"),
+        "{error}"
+    );
+    assert!(common::drain_notify(&notify).is_empty());
 }
 
 #[tokio::test]

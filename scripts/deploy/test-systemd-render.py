@@ -35,6 +35,7 @@ def main():
             assert f"Requires={directory.name}.socket\n" in service
             assert "CapabilityBoundingSet=\n" in service
             assert "Type=notify\n" in service
+            assert "TimeoutStopSec=40\n" in service
             assert (
                 "StateDirectory=setjoin/" not in service
                 and "postgresql.service" not in service
@@ -47,6 +48,11 @@ def main():
                     assert f"ConditionPathExists={directory}/setjoind\n" in unit
                     fd = "https" if name.endswith("-https.socket") else "http"
                     assert f"FileDescriptorName={fd}\n" in unit
+                    assert "Accept=no\n" in unit
+                    assert (
+                        f"Environment=SETJOIND_SOCKET_{fd.upper()}=127.0.0.1:"
+                        f"{18443 if fd == 'https' else 18090}\n" in service
+                    )
                     assert (
                         f"ListenStream=127.0.0.1:{18443 if fd == 'https' else 18090}\n"
                         in unit
@@ -71,6 +77,16 @@ def main():
             "protocols-submission.socket",
             "protocols-federation.socket",
         }
+        assert sorted(
+            line
+            for line in units["protocols.service"].splitlines()
+            if line.startswith("Environment=SETJOIND_SOCKET_")
+        ) == [
+            "Environment=SETJOIND_SOCKET_FEDERATION=127.0.0.1:17443",
+            "Environment=SETJOIND_SOCKET_HTTP=127.0.0.1:18090",
+            "Environment=SETJOIND_SOCKET_SMTP=127.0.0.1:2525",
+            "Environment=SETJOIND_SOCKET_SUBMISSION=127.0.0.1:2587",
+        ]
         for file in (
             "setjoind.env",
             "setjoind-auth.env",

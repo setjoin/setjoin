@@ -161,12 +161,22 @@ check_setjoind_layout() {
 # Check installed and staged unit identities without touching the service
 # manager. Accept only the directives emitted for a unified release.
 check_setjoind_registration() {
-  python3 - "$1" "${2:-}" "${SETJOIN_SOCKETS[@]}" <<'PY'
+  _check_setjoind_registration pinned "$1" "${2:-}"
+}
+
+# Only for the explicit first adoption of an authenticated pre-package layout.
+# The installed service and all newly staged registrations use the pinned check.
+check_legacy_setjoind_registration() {
+  _check_setjoind_registration legacy "$1" "${2:-}"
+}
+
+_check_setjoind_registration() {
+  python3 - "$1" "$2" "$3" "${SETJOIN_SOCKETS[@]}" <<'PY'
 import ipaddress
 from pathlib import Path
 import sys
 
-directory, runtime, *sockets = sys.argv[1:]
+layout, directory, runtime, *sockets = sys.argv[1:]
 directory = Path(directory)
 
 
@@ -206,13 +216,22 @@ if (not program.startswith("/") or not program.endswith("/current/setjoind") or
     sys.exit("invalid current release registration")
 require(service, "[Unit]", "Requires", "setjoind.socket")
 require(service, "[Service]", "Type", "notify")
+require(service, "[Service]", "TimeoutStopSec", "40")
 require(service, "[Service]", "ExecStart", f"{program} --subsystems=all")
 for file in service.get(("[Service]", "EnvironmentFile"), []):
     if Path(file.removeprefix("-").strip('"\'')).name in {"config.env", "db-credentials.env", "auth.env", "gateway.env"}:
         sys.exit("broad or obsolete environment file")
+pins = []
+if any("SETJOIND_SOCKET_" in value for value in service.get(("[Service]", "UnsetEnvironment"), [])):
+    sys.exit("listener settings cannot be unset")
 for value in service.get(("[Service]", "Environment"), []):
+    if not value:
+        sys.exit("service environment cannot be reset")
     if "DB_OWNER_DSN=" in value or "DB_DIRECT_OWNER_DSN=" in value:
         sys.exit("privileged credential in service")
+    if "SETJOIND_SOCKET_" in value:
+        pins.append(value)
+expected = []
 for name in sockets:
     path = directory / name
     if name != "setjoind.socket" and not (path.exists() or path.is_symlink()):
@@ -221,8 +240,11 @@ for name in sockets:
     fd = "http" if name == "setjoind.socket" else name.removeprefix("setjoin-").removesuffix(".socket")
     require(socket, "[Unit]", "ConditionPathExists", program)
     require(socket, "[Socket]", "Service", "setjoind.service")
+    require(socket, "[Socket]", "Accept", "no")
     require(socket, "[Socket]", "FileDescriptorName", fd)
     listener = require(socket, "[Socket]", "ListenStream")
+    if layout != "legacy":
+        expected.append(f"SETJOIND_SOCKET_{fd.upper()}={listener}")
     if fd == "http":
         host, _, port = listener.rpartition(":")
         try:
@@ -230,5 +252,7 @@ for name in sockets:
                 raise ValueError
         except ValueError:
             sys.exit("invalid primary HTTP listener")
+if sorted(pins) != sorted(expected):
+    sys.exit("service listener configuration does not match registered sockets")
 PY
 }
