@@ -20,7 +20,7 @@ fn every_registration_has_one_listener_and_owner() {
         (6, Outer, LocalRust, 56),
         (7, Outer, LocalRust, 35),
         (7, Endpoint, LocalRust, 1),
-        (8, Outer, LocalRust, 103),
+        (8, Outer, LocalRust, 92),
         (8, Outer, RustAuth, 2),
         (8, Endpoint, LocalRust, 2),
         (9, Outer, LocalRust, 20),

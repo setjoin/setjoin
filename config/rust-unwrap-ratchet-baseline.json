@@ -27,7 +27,7 @@
       "panic": 0
     },
     "server/bins/mailctl/src/direct.rs": {
-      "unwrap": 4,
+      "unwrap": 2,
       "expect": 0,
       "panic": 0
     },
@@ -82,7 +82,7 @@
       "panic": 0
     },
     "server/bins/mailctl/src/part_b.rs": {
-      "unwrap": 11,
+      "unwrap": 9,
       "expect": 1,
       "panic": 0
     },
@@ -253,11 +253,6 @@
     },
     "server/crates/backup/src/local.rs": {
       "unwrap": 2,
-      "expect": 0,
-      "panic": 0
-    },
-    "server/crates/backup/src/recovery.rs": {
-      "unwrap": 5,
       "expect": 0,
       "panic": 0
     },

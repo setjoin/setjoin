@@ -92,6 +92,7 @@ UPDATE backup_recovery_sets SET created_at=now()-interval '92 days',expires_at=n
  WHERE recovery_set_id=:'sid';
 UPDATE backup_restore_proofs SET proved_at=now()-interval '91 days' WHERE proof_id=:'pid';
 SELECT is(backup_recovery_set_read(:actor,:'sid')#>>'{restoreProof,staleWarning}','true','90 day warning');
+INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES (:other_id,1,:actor);
 UPDATE users SET enabled=false WHERE id=:actor;
 SELECT throws_ok(format('SELECT backup_recovery_set_read(%s)',:actor),'BZ250',NULL,'disabled admin loses access');
 SELECT * FROM finish();

@@ -151,7 +151,7 @@ def created(requested, tables, effects):
         external_sender_warning=True,
         local_overrides={},
         clocks="created_at updated_at",
-        zero="factor_generation possession_password_failed_attempts possession_webauthn_failed_attempts totp_failed_attempts",
+        zero="approval_delegation_revision factor_generation possession_password_failed_attempts possession_webauthn_failed_attempts totp_failed_attempts",
         disabled="is_admin mfa_exempt must_change_password push_mfa_enabled totp_enabled",
         empty="""ad_object_guid ad_sam_account ad_upn ad_usn_changed avatar_sha256 department_id first_name
           job_title krb5_principal last_login_at last_login_country last_login_ip last_name last_synced_at

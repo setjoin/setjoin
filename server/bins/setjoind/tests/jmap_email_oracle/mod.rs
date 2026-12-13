@@ -276,7 +276,7 @@ fn scope(fx: &Fx, spec: &Spec) -> Scope {
             "details->>'mailbox_id'=ANY($1::bigint[]::text[])",
         );
     }
-    scope.include("upgrade_control_state", "singleton");
+    scope.include("installation_identity", "singleton");
     if spec.route == "GET /.well-known/jmap" {
         scope.include("feature_toggles","key IN ('feature.caldav','feature.carddav','feature.tasks','feature.drive','feature.chat','feature.meet','feature.external_sender_warn','feature.agent_access','feature.guest_accounts','approval.guest_invite')");
         scope.include("user_app_entitlements", "user_id=ANY($2)");
