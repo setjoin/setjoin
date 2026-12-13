@@ -1,23 +1,35 @@
--- pgTAP: adding identity.transition must preserve every prior approval-engine
--- consumer. A drop/re-add CHECK migration that forgets an older consumer is a
--- cross-feature outage even though the identity transition itself still works.
+-- The two storage CHECKs must stay in sync. Personal queue membership and
+-- policy editing are intentionally narrower than either storage constraint.
 BEGIN;
-SELECT plan(1);
+SELECT plan(28);
+CREATE TEMP TABLE storage_consumers (consumer_type text PRIMARY KEY);
+INSERT INTO storage_consumers VALUES
+  ('rbac.jit_activation'), ('mail.external_send'), ('mail.group_moderation'),
+  ('drive.share'), ('drive.export'), ('drive.access'), ('guest.invite'),
+  ('identity.transition'), ('mailbox.purge'), ('system_upgrade');
+SELECT lives_ok(format($q$
+    INSERT INTO approval_policies(consumer_type,name,priority,conditions,requires_approval,approver_spec)
+    VALUES (%L,'consumer compatibility',9090,'{}',false,'{"kind":"manager"}')
+$q$, consumer_type), 'policy storage retains ' || consumer_type) FROM storage_consumers;
+SELECT lives_ok(format($q$
+    INSERT INTO approval_requests(consumer_type,subject,payload,approver_kind,approver_ref,expires_at)
+    VALUES (%L,'consumer compatibility','{}','user',9090,now()+interval '1 hour')
+$q$, consumer_type), 'request storage retains ' || consumer_type) FROM storage_consumers;
 
-SELECT lives_ok($$
-    INSERT INTO approval_policies(
-        consumer_type,name,priority,conditions,requires_approval,approver_spec
-    ) VALUES
-        ('rbac.jit_activation','identity compat rbac',9090,'{}',false,'{"kind":"manager"}'),
-        ('mail.external_send','identity compat external send',9090,'{}',false,'{"kind":"manager"}'),
-        ('mail.group_moderation','identity compat moderation',9090,'{}',false,'{"kind":"manager"}'),
-        ('hr.leave','identity compat leave',9090,'{}',false,'{"kind":"manager"}'),
-        ('hr.expense','identity compat expense',9090,'{}',false,'{"kind":"manager"}'),
-        ('drive.share','identity compat drive share',9090,'{}',false,'{"kind":"manager"}'),
-        ('drive.export','identity compat drive export',9090,'{}',false,'{"kind":"manager"}'),
-        ('guest.invite','identity compat guest invite',9090,'{}',false,'{"kind":"manager"}'),
-        ('identity.transition','identity compat transition',9090,'{}',false,'{"kind":"manager"}')
-$$, 'identity approval migration preserves every existing consumer type');
+SELECT throws_ok(format($q$
+    INSERT INTO approval_policies(consumer_type,name,priority,conditions,approver_spec)
+    VALUES (%L,'retired',9090,'{}','{"kind":"manager"}')
+$q$, consumer), '23514', NULL, 'policy storage rejects ' || consumer)
+  FROM unnest(ARRAY['hr.leave','hr.expense','unknown.consumer']) consumer;
+SELECT throws_ok(format($q$
+    INSERT INTO approval_requests(consumer_type,subject,payload,approver_kind,approver_ref,expires_at)
+    VALUES (%L,'retired','{}','user',9090,now()+interval '1 hour')
+$q$, consumer), '23514', NULL, 'request storage rejects ' || consumer)
+  FROM unnest(ARRAY['hr.leave','hr.expense','unknown.consumer']) consumer;
+SELECT ok(to_regprocedure('public.hr_request_create(bigint,text,jsonb)') IS NULL,
+          'retired submission reducer cannot be called');
+SELECT ok(to_regprocedure('public.hr_approval_decide(bigint,bigint,text,text)') IS NULL,
+          'retired decision reducer cannot be called');
 
 SELECT * FROM finish();
 ROLLBACK;

@@ -6,7 +6,7 @@
 -- Seed ids in the 960xx/96xxx range — no conflict with other test files.
 
 BEGIN;
-SELECT plan(16);
+SELECT plan(18);
 
 -- ── Fixtures ──────────────────────────────────────────────────────────────
 INSERT INTO domains (id, name, is_local) OVERRIDING SYSTEM VALUE VALUES (96000, 'modgrp.test', TRUE);
@@ -175,6 +175,14 @@ SELECT is(
      JOIN approval_requests r ON r.id=h.approval_request_id
     WHERE r.subject LIKE 'Moderate post from ext2@outside.test%'),
   0, 'deny drops the held_inbound_messages row');
+
+INSERT INTO approval_requests(consumer_type, subject, payload, approver_kind, approver_ref, expires_at)
+VALUES ('mail.group_moderation', 'Missing hold', '{}', 'user', 96001, now() + interval '1 hour')
+RETURNING id AS missing \gset
+SELECT throws_ok(format('SELECT group_moderation_approval_decide(%s,96001,''approve'',NULL)', :missing),
+          'BZ108', NULL, 'missing held mail cannot be released');
+SELECT is((SELECT status FROM approval_requests WHERE id = :missing), 'pending',
+          'a missing hold rolls back the attempted decision');
 
 SELECT * FROM finish();
 ROLLBACK;

@@ -7,7 +7,7 @@
 -- No conflict with other 956xx files.
 
 BEGIN;
-SELECT plan(9);
+SELECT plan(17);
 
 -- ── Fixtures ──────────────────────────────────────────────────────────────────
 INSERT INTO domains (id, name, is_local)
@@ -65,14 +65,21 @@ INSERT INTO approval_requests
   (95905, 'rbac.jit_activation', 95601, 'denied-e',
    '{}'::jsonb, 'user', 95602, now()-interval '1 hour', 'denied');
 
--- (f) hr.leave — past expires_at, pending → must expire, no side effect (falls
+-- (f) guest.invite — expires_at equals now(), pending → must expire, no side effect (falls
 -- through the sweep's consumer-type CASE ELSE branch cleanly, same as rbac.jit_activation)
 INSERT INTO approval_requests
   (id, consumer_type, requester_user_id, subject, payload, approver_kind, approver_ref, expires_at, status)
   OVERRIDING SYSTEM VALUE VALUES
-  (95906, 'hr.leave', 95601, 'hr-leave-expire-f',
-   '{"leave_type":"annual"}'::jsonb, 'user', 95602, now()-interval '1 minute', 'pending');
+  (95906, 'guest.invite', 95601, 'guest-expire-f',
+   '{}'::jsonb, 'user', 95602, now(), 'pending');
 
+-- Protected workflows own both the request and the companion transition.
+INSERT INTO approval_requests
+  (consumer_type, requester_user_id, subject, payload, approver_kind, approver_ref, expires_at)
+SELECT consumer, 95601, 'dedicated', '{}', 'user', 95602, now() - interval '1 minute'
+FROM unnest(ARRAY['identity.transition','mailbox.purge','system_upgrade']) consumer;
+
+SET LOCAL ROLE setjoin_worker;
 -- ── Run the reducer ───────────────────────────────────────────────────────────
 SELECT is(
   (SELECT approval_expire_due()),
@@ -124,11 +131,28 @@ SELECT is(
   'denied',
   '(e) non-pending (denied) request is not changed by expiry sweep');
 
--- (f) hr.leave: status → expired, no error, no on-expire side effect
+-- (f) guest.invite: status → expired, no error, no on-expire side effect
 SELECT is(
   (SELECT status FROM approval_requests WHERE id = 95906),
   'expired',
-  '(f) hr.leave past-due request is marked expired (no on-expire side effect)');
+  '(f) guest.invite request expires at equality');
 
+SELECT is((SELECT count(*) FROM approval_requests WHERE subject = 'dedicated' AND status = 'pending'),
+          3::bigint, 'generic sweep leaves dedicated workflow state intact');
+SELECT is((SELECT count(*) FROM approval_requests WHERE status = 'expired' AND revision = 2 AND decided_at IS NOT NULL),
+          4::bigint, 'expiry stamps time and advances one revision');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE action = 'approval_expired' AND user_id IS NULL),
+          4::bigint, 'one system audit per expired request');
+SELECT is((SELECT count(*) FROM notify_intents n JOIN approval_requests r
+             ON n.payload::jsonb = jsonb_build_object('request_id',r.id,'status','expired')
+            WHERE n.channel = 'approval_decided' AND r.status = 'expired'),
+          4::bigint, 'each expiry produces the normal decision event');
+SELECT is(approval_expire_due(), 0, 'a second run cannot repeat any effects');
+INSERT INTO approval_requests(consumer_type, requester_user_id, subject, payload, approver_kind, approver_ref, expires_at)
+SELECT 'guest.invite',95601,'batch','{}','user',95602,now() FROM generate_series(1, 101);
+SELECT is(approval_expire_due(), 100, 'worker bounds a batch to one hundred pending requests');
+SELECT is(approval_expire_due(), 1, 'next batch clears the remainder');
+SELECT is(approval_expire_due(), 0, 'last pass finds no duplicate work');
+RESET ROLE;
 SELECT * FROM finish();
 ROLLBACK;

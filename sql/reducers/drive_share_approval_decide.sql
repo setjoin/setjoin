@@ -27,7 +27,12 @@ BEGIN
   v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment);
 
   SELECT requester_user_id, payload INTO v_req
-    FROM approval_requests WHERE id = p_request_id;
+    FROM public.approval_requests
+   WHERE id = p_request_id AND consumer_type = 'drive.share'
+     AND status = v_status AND decided_by_user_id = p_actor;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'approval request does not match drive.share' USING ERRCODE = 'BZ108';
+  END IF;
 
   IF v_status = 'approved' THEN
     IF (v_req.payload->>'role') NOT IN ('manager','editor','viewer') THEN
@@ -48,7 +53,12 @@ BEGIN
         v_space_id,'user',v_grantee,NULL,'member_grant');
     END IF;
 
-    UPDATE approval_requests SET status = 'applied' WHERE id = p_request_id;
+    UPDATE public.approval_requests ar SET status = 'applied'
+     WHERE ar.id = p_request_id AND ar.consumer_type = 'drive.share'
+       AND ar.status = 'approved' AND ar.decided_by_user_id = p_actor;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'approval was not applied' USING ERRCODE = 'BZ108';
+    END IF;
     PERFORM drive_access_audit(p_actor, v_space_id, 'share.approved',
                                'user', v_grantee,
                                NULL, jsonb_build_object('role', v_req.payload->>'role',

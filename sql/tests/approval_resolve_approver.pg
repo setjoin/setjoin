@@ -1,7 +1,7 @@
 -- approval_resolve_approver.pg — pgTAP tests for the fail-closed approver resolver.
 -- Covers: manager hit, manager NULL + skip, manager NULL no-fallback (fail-closed), named kind.
 BEGIN;
-SELECT plan(6);
+SELECT plan(8);
 
 -- fixtures: domain + users. manager_id FK requires user 20 to exist.
 INSERT INTO domains (id, name, is_local) OVERRIDING SYSTEM VALUE VALUES (90901, 'appres.test', TRUE);
@@ -29,5 +29,9 @@ SELECT is((SELECT ref FROM approval_resolve_approver(11, '{"kind":"named","user_
 SELECT is((SELECT kind FROM approval_resolve_approver(11, '{"kind":"role_group","role_group_id":3}'::jsonb)), 'role_group', 'role_group kind resolves');
 SELECT is((SELECT ref  FROM approval_resolve_approver(11, '{"kind":"role_group","role_group_id":3}'::jsonb)), 3::bigint,      'role_group ref resolves');
 
+SELECT is((SELECT ref FROM approval_resolve_approver(10, '{"kind":"default_admin"}')),
+          77::bigint, 'explicit default admin selects the configured admin even with a manager');
+SELECT is((SELECT ref FROM approval_resolve_approver(10, '{"kind":"skip"}')),
+          20::bigint, 'legacy root skip retains the previous fail-closed manager behavior');
 SELECT * FROM finish();
 ROLLBACK;

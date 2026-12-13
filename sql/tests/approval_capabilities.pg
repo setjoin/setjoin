@@ -1,7 +1,7 @@
 -- The existing personal approval inbox is discoverable only when it has
 -- relevant work or the signed-in user has a request of their own.
 BEGIN;
-SELECT plan(9);
+SELECT plan(11);
 SELECT mk_account('approval-requester') AS ma, mk_account('approval-direct') AS mb,
        mk_account('approval-role') AS mc, mk_account('approval-expired') AS md,
        mk_account('approval-guest') AS me, mk_account('approval-other') AS mf \gset
@@ -70,6 +70,20 @@ SELECT set_config('app.current_user_id', :ub::text, true);
 SELECT set_config('app.current_mailbox_id', :mb::text, true);
 SELECT is(effective_capabilities(:mb) #>> '{apps,approvals}', 'false',
   'a completed assignment alone does not open the pending queue');
+RESET ROLE;
+INSERT INTO approval_requests(consumer_type, requester_user_id, subject, payload, approver_kind, approver_ref, expires_at)
+VALUES ('mailbox.purge', :uf, 'protected request', '{}', 'user', :ub, now() + interval '1 hour'),
+       ('identity.transition', :uf, 'protected decision', '{}', 'user', :ub, now() + interval '1 hour'),
+       ('guest.invite', :ua, 'expired pending decision', '{}', 'user', :ub, now());
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :uf::text, true);
+SELECT set_config('app.current_mailbox_id', :mf::text, true);
+SELECT is(effective_capabilities(:mf) #>> '{apps,approvals}', 'false',
+  'dedicated requests do not open the generic requester inbox');
+SELECT set_config('app.current_user_id', :ub::text, true);
+SELECT set_config('app.current_mailbox_id', :mb::text, true);
+SELECT is(effective_capabilities(:mb) #>> '{apps,approvals}', 'false',
+  'protected and expired assignments do not open the generic decision inbox');
 RESET ROLE;
 SELECT * FROM finish();
 ROLLBACK;
