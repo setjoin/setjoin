@@ -105,9 +105,7 @@ fn map_outcome<T>(outcome: CommandOutcome<T, StatementFailure>) -> Result<T, Age
     match outcome {
         CommandOutcome::Committed(value) => Ok(value),
         CommandOutcome::RolledBack(rej) => Err(map_rejection(rej)),
-        CommandOutcome::Unknown { operation } => Err(AgentError::Unavailable(format!(
-            "command outcome unknown: {operation:?}"
-        ))),
+        CommandOutcome::Unknown { operation } => Err(AgentError::UnknownOutcome(operation)),
     }
 }
 
@@ -573,6 +571,22 @@ pub fn audit_entries_to_csv(entries: &[AdminAgentAuditEntry]) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn unknown_admin_and_personal_operations_preserve_the_same_identifier() {
+        let operation = OperationId([0xab; 16]);
+        let error = map_outcome::<()>(CommandOutcome::Unknown { operation })
+            .expect_err("unknown admin commit");
+        let personal = crate::unwrap_user_outcome::<()>(CommandOutcome::Unknown { operation })
+            .expect_err("unknown personal commit");
+        assert_eq!(error, personal);
+        assert_eq!(personal, AgentError::UnknownOutcome(operation));
+        let other = map_outcome::<()>(CommandOutcome::Unknown {
+            operation: OperationId([0xcd; 16]),
+        })
+        .expect_err("different unknown admin commit");
+        assert_ne!(error, other);
+    }
 
     #[test]
     fn csv_export_escapes_spreadsheet_formulas() {

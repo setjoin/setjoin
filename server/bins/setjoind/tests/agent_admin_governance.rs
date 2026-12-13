@@ -843,7 +843,7 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
         .unwrap();
     assert_eq!(search_b.status(), 200);
 
-    let stage_mail_a = client
+    let misspelled_body = client
         .post(format!("{base}/api/v1/agent/mail/send"))
         .header("authorization", format!("Bearer {sja_a}"))
         .header("content-type", "application/json")
@@ -858,12 +858,40 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
         .send()
         .await
         .unwrap();
+    assert_eq!(misspelled_body.status(), 400);
+    let error: Value = misspelled_body.json().await.unwrap();
+    assert_eq!(error["code"], "invalid_json");
+
+    let stage_mail_a = client
+        .post(format!("{base}/api/v1/agent/mail/send"))
+        .bearer_auth(&sja_a)
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "to": [{"email": "peer@doma727.test"}],
+                "subject": "Pending Mail 727",
+                "bodyText": "Confirm before send"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
     assert_eq!(stage_mail_a.status(), 202);
     let stage_mail_v: Value = stage_mail_a.json().await.unwrap();
     let pa_mail_a_id = stage_mail_v["actionId"]
         .as_str()
         .expect("mail actionId")
         .to_owned();
+    let preview = client
+        .get(format!("{base}/api/v1/agent/confirm/{pa_mail_a_id}"))
+        .bearer_auth(&user_a_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preview.status(), 200);
+    let action: Value = preview.json().await.unwrap();
+    assert_eq!(action["payload"]["bodyText"], "Confirm before send");
 
     // Also stage a calendar:act PendingAgentAction on user_b (event delete/attendee invite)
     let cal_b_id: i64 = owner
@@ -886,7 +914,7 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
             json!({
                 "to": [{"email": "peer@domb727.test"}],
                 "subject": "Pending Mail B 727",
-                "textBody": "Confirm before send B"
+                "bodyText": "Confirm before send B"
             })
             .to_string(),
         )
@@ -1135,7 +1163,7 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
             json!({
                 "to": [{"email": "peer@doma727.test"}],
                 "subject": "Should fail after ceiling tighten",
-                "textBody": "Blocked"
+                "bodyText": "Blocked"
             })
             .to_string(),
         )
