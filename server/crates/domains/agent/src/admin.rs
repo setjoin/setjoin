@@ -25,7 +25,7 @@ pub use setjoin_edge_contract::generated::{
     AdminAgentFeatureSetRequest, AdminAgentGrantRevokeRequest, AdminAgentOAuthClientRevokeRequest,
     AdminAgentOAuthClientUpsertRequest, AdminAgentPolicySetRequest,
 };
-use setjoin_pg::{AuditEvent, CommandOutcome, ReceiptCommand, Rejection, Row, StatementFailure};
+use setjoin_pg::{AuditEvent, CommandOutcome, Rejection, Row, StatementFailure};
 use sha2::{Digest as _, Sha256};
 
 use crate::actions::validate_uuid_param;
@@ -83,13 +83,6 @@ fn envelope(
         binding: accepted_contract(),
         payload_digest: Digest(Sha256::digest(payload.as_bytes()).into()),
         command: (),
-    }
-}
-
-fn receipt(command: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: FAMILY,
-        command,
     }
 }
 
@@ -219,7 +212,6 @@ pub async fn set_feature(
             deadline(),
             &sql::ADMIN_FEATURE_SET,
             &[&req.enabled, &reason, &ip_opt],
-            Some(receipt("agent_admin_feature_set")),
             |rows, _audited| parse_json_rows::<AdminAgentFeatureSetResponse>(&rows),
         )
         .await;
@@ -291,7 +283,6 @@ pub async fn set_policy(
                 &reason,
                 &ip_opt,
             ],
-            Some(receipt("agent_admin_policy_set")),
             |rows, _audited| parse_json_rows::<AdminAgentPolicySetResponse>(&rows),
         )
         .await;
@@ -343,7 +334,6 @@ pub async fn upsert_client(
                 &reason,
                 &ip_opt,
             ],
-            Some(receipt("agent_admin_oauth_client_upsert")),
             |rows, _audited| parse_json_rows::<AdminAgentOAuthClientResponse>(&rows),
         )
         .await;
@@ -379,7 +369,6 @@ pub async fn revoke_client(
             deadline(),
             &sql::ADMIN_OAUTH_CLIENT_REVOKE,
             &[&client_id, &revoke_active_grants, &reason, &ip_opt],
-            Some(receipt("agent_admin_oauth_client_revoke")),
             |rows, _audited| parse_json_rows::<AdminAgentOAuthClientRevokeResponse>(&rows),
         )
         .await;
@@ -456,7 +445,6 @@ pub async fn revoke_grant(
             deadline(),
             &sql::ADMIN_GRANT_REVOKE,
             &[&perms_owned, &grant_id, &reason, &ip_opt],
-            Some(receipt("agent_admin_grant_revoke")),
             |rows, _audited| parse_json_rows::<AdminAgentGrantRevokeResponse>(&rows),
         )
         .await;

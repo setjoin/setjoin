@@ -79,11 +79,9 @@
 //! ```compile_fail
 //! use setjoin_authz::principals::{SubmitCapability, TxFactory};
 //! use setjoin_contracts::command::CommandEnvelope;
-//! use setjoin_pg::ReceiptCommand;
 //! use std::time::Instant;
 //! async fn escalate_effect(factory: &TxFactory, cap: &SubmitCapability, env: &CommandEnvelope<()>) {
-//!     let cmd = ReceiptCommand { family: "t", command: "c" };
-//!     let _ = factory.run_mailbox_effect_write(cap, cmd, env, Instant::now(), async |_tx| Ok(())).await;
+//!     let _ = factory.run_mailbox_effect_write(cap, env, Instant::now(), async |_tx| Ok(())).await;
 //! }
 //! ```
 //!
@@ -127,8 +125,8 @@ use setjoin_contracts::{
 use setjoin_pg::{
     AdminReadTx, AdminSensitiveRead, AdminWorkerPool, AdminWriteTx, AppPool, AuditEvent,
     CommandOutcome, MailboxTx, OperationLookup, Param, PreAuthReadTx, ReadOnly, ReadWrite,
-    ReceiptCommand, Rejection, Row, SqlContract, Standard, StatementFailure, ToSql, Type,
-    Unaudited, UserTx, VerifiedAdmin, VerifiedMailbox, VerifiedUser,
+    Rejection, Row, SqlContract, Standard, StatementFailure, ToSql, Type, Unaudited, UserTx,
+    VerifiedAdmin, VerifiedMailbox, VerifiedUser,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1786,7 +1784,6 @@ SELECT ra.role_group_id, \
     }
 
     /// Run a 1-RTT pipelined `BEGIN READ WRITE` mailbox [`SqlContract`] write.
-    #[allow(clippy::too_many_arguments)]
     pub async fn run_mailbox_write_contract_pipelined<C, T, P>(
         &self,
         cap: &MutateCapability,
@@ -1794,7 +1791,6 @@ SELECT ra.role_group_id, \
         deadline: Instant,
         contract: &'static SqlContract,
         values: &[&(dyn ToSql + Sync)],
-        receipt: Option<ReceiptCommand>,
         project: P,
     ) -> CommandOutcome<T, StatementFailure>
     where
@@ -1807,7 +1803,6 @@ SELECT ra.role_group_id, \
                 deadline,
                 contract,
                 values,
-                receipt,
                 project,
             )
             .await
@@ -1826,7 +1821,6 @@ SELECT ra.role_group_id, \
     }
 
     /// Run a 1-RTT pipelined `BEGIN READ WRITE` calendar write from a [`CalendarCapability`].
-    #[allow(clippy::too_many_arguments)]
     pub async fn run_calendar_write_pipelined<C, T, P>(
         &self,
         cap: &CalendarCapability,
@@ -1834,27 +1828,17 @@ SELECT ra.role_group_id, \
         deadline: Instant,
         sql: &'static str,
         params: &[Param<'_>],
-        receipt: Option<ReceiptCommand>,
         project: P,
     ) -> CommandOutcome<T, StatementFailure>
     where
         P: FnOnce(Vec<Row>) -> Result<T, StatementFailure>,
     {
         self.pool
-            .run_mailbox_write_pipelined(
-                envelope,
-                cap.verified(),
-                deadline,
-                sql,
-                params,
-                receipt,
-                project,
-            )
+            .run_mailbox_write_pipelined(envelope, cap.verified(), deadline, sql, params, project)
             .await
     }
 
     /// Run a 1-RTT pipelined `BEGIN READ WRITE` calendar [`SqlContract`] write.
-    #[allow(clippy::too_many_arguments)]
     pub async fn run_calendar_write_contract_pipelined<C, T, P>(
         &self,
         cap: &CalendarCapability,
@@ -1862,7 +1846,6 @@ SELECT ra.role_group_id, \
         deadline: Instant,
         contract: &'static SqlContract,
         values: &[&(dyn ToSql + Sync)],
-        receipt: Option<ReceiptCommand>,
         project: P,
     ) -> CommandOutcome<T, StatementFailure>
     where
@@ -1875,21 +1858,8 @@ SELECT ra.role_group_id, \
                 deadline,
                 contract,
                 values,
-                receipt,
                 project,
             )
-            .await
-    }
-
-    /// Look up whether a receipted calendar command committed under current authority.
-    pub async fn lookup_calendar_command(
-        &self,
-        cap: &CalendarCapability,
-        operation: OperationId,
-        command: ReceiptCommand,
-    ) -> Result<OperationLookup, StatementFailure> {
-        self.pool
-            .lookup_mailbox_command(cap.verified(), operation, command)
             .await
     }
 
@@ -1911,7 +1881,6 @@ SELECT ra.role_group_id, \
     }
 
     /// Run a 1-RTT pipelined mailbox write strictly from a [`MutateCapability`].
-    #[allow(clippy::too_many_arguments)]
     pub async fn run_mailbox_write_pipelined<C, T, P>(
         &self,
         cap: &MutateCapability,
@@ -1919,22 +1888,13 @@ SELECT ra.role_group_id, \
         deadline: Instant,
         sql: &'static str,
         params: &[Param<'_>],
-        receipt: Option<ReceiptCommand>,
         project: P,
     ) -> CommandOutcome<T, StatementFailure>
     where
         P: FnOnce(Vec<Row>) -> Result<T, StatementFailure>,
     {
         self.pool
-            .run_mailbox_write_pipelined(
-                envelope,
-                cap.verified(),
-                deadline,
-                sql,
-                params,
-                receipt,
-                project,
-            )
+            .run_mailbox_write_pipelined(envelope, cap.verified(), deadline, sql, params, project)
             .await
     }
 
@@ -1942,7 +1902,6 @@ SELECT ra.role_group_id, \
     /// `continuity_recovery_receipt_context`) strictly from a [`ReadCapability`]
     /// on `AppPool` (`setjoin_app`, `NOBYPASSRLS`). Preserves the compile-fail
     /// separation preventing [`ReadCapability`] from calling `run_mailbox_write`.
-    #[allow(clippy::too_many_arguments)]
     pub async fn run_mailbox_audited_read_contract<C, T, P>(
         &self,
         cap: &ReadCapability,
@@ -1950,7 +1909,6 @@ SELECT ra.role_group_id, \
         deadline: Instant,
         contract: &'static SqlContract,
         values: &[&(dyn ToSql + Sync)],
-        receipt: Option<ReceiptCommand>,
         project: P,
     ) -> CommandOutcome<T, StatementFailure>
     where
@@ -1963,7 +1921,6 @@ SELECT ra.role_group_id, \
                 deadline,
                 contract,
                 values,
-                receipt,
                 project,
             )
             .await
@@ -2014,7 +1971,6 @@ SELECT ra.role_group_id, \
     }
 
     /// Run a 1-RTT pipelined submission contract from a [`SubmitCapability`].
-    #[allow(clippy::too_many_arguments)]
     pub async fn run_mailbox_submit_contract_pipelined<C, T, P>(
         &self,
         cap: &SubmitCapability,
@@ -2022,7 +1978,6 @@ SELECT ra.role_group_id, \
         deadline: Instant,
         contract: &'static SqlContract,
         values: &[&(dyn ToSql + Sync)],
-        receipt: Option<ReceiptCommand>,
         project: P,
     ) -> CommandOutcome<T, StatementFailure>
     where
@@ -2035,14 +1990,12 @@ SELECT ra.role_group_id, \
                 deadline,
                 contract,
                 values,
-                receipt,
                 project,
             )
             .await
     }
 
     /// Run a 1-RTT pipelined owner-only contract from an [`OwnerCapability`].
-    #[allow(clippy::too_many_arguments)]
     pub async fn run_owner_write_contract_pipelined<C, T, P>(
         &self,
         cap: &OwnerCapability,
@@ -2050,7 +2003,6 @@ SELECT ra.role_group_id, \
         deadline: Instant,
         contract: &'static SqlContract,
         values: &[&(dyn ToSql + Sync)],
-        receipt: Option<ReceiptCommand>,
         project: P,
     ) -> CommandOutcome<T, StatementFailure>
     where
@@ -2063,14 +2015,12 @@ SELECT ra.role_group_id, \
                 deadline,
                 contract,
                 values,
-                receipt,
                 project,
             )
             .await
     }
 
     /// Run a 1-RTT pipelined submission write from a [`SubmitCapability`].
-    #[allow(clippy::too_many_arguments)]
     pub async fn run_mailbox_submit_pipelined<C, T, P>(
         &self,
         cap: &SubmitCapability,
@@ -2078,22 +2028,13 @@ SELECT ra.role_group_id, \
         deadline: Instant,
         sql: &'static str,
         params: &[Param<'_>],
-        receipt: Option<ReceiptCommand>,
         project: P,
     ) -> CommandOutcome<T, StatementFailure>
     where
         P: FnOnce(Vec<Row>) -> Result<T, StatementFailure>,
     {
         self.pool
-            .run_mailbox_write_pipelined(
-                envelope,
-                cap.verified(),
-                deadline,
-                sql,
-                params,
-                receipt,
-                project,
-            )
+            .run_mailbox_write_pipelined(envelope, cap.verified(), deadline, sql, params, project)
             .await
     }
 
@@ -2137,14 +2078,13 @@ SELECT ra.role_group_id, \
             .await
     }
 
-    /// Run a receipted mailbox effect write strictly from a [`MutateCapability`]
+    /// Run a bounded mailbox effect write strictly from a [`MutateCapability`]
     /// (`Owner | full_access` ONLY) with `SET LOCAL idle_in_transaction_session_timeout = 8000`,
     /// bounded peripheral timeout (`<= 5s`), bounded concurrency semaphore, and
     /// preamble advisory lock preceding row locks (`#481`, `#546a`).
     pub async fn run_mailbox_effect_write<C, T, F>(
         &self,
         cap: &MutateCapability,
-        command: ReceiptCommand,
         envelope: &CommandEnvelope<C>,
         deadline: Instant,
         body: F,
@@ -2153,17 +2093,16 @@ SELECT ra.role_group_id, \
         F: AsyncFnOnce(&mut MailboxTx<ReadWrite>) -> Result<T, StatementFailure>,
     {
         self.pool
-            .run_mailbox_effect_write(command, envelope, cap.verified(), deadline, body)
+            .run_mailbox_effect_write(envelope, cap.verified(), deadline, body)
             .await
     }
 
-    /// Run a receipted mailbox submission effect write strictly from a
+    /// Run a bounded mailbox submission effect write strictly from a
     /// [`SubmitCapability`] (`Owner | full_access | send_as | send_on_behalf`),
     /// keeping submission separate from [`MutateCapability`] (#546a).
     pub async fn run_mailbox_submit_effect_write<C, T, F>(
         &self,
         cap: &SubmitCapability,
-        command: ReceiptCommand,
         envelope: &CommandEnvelope<C>,
         deadline: Instant,
         body: F,
@@ -2172,7 +2111,7 @@ SELECT ra.role_group_id, \
         F: AsyncFnOnce(&mut MailboxTx<ReadWrite>) -> Result<T, StatementFailure>,
     {
         self.pool
-            .run_mailbox_effect_write(command, envelope, cap.verified(), deadline, body)
+            .run_mailbox_effect_write(envelope, cap.verified(), deadline, body)
             .await
     }
 
@@ -2214,18 +2153,22 @@ SELECT ra.role_group_id, \
             .await
     }
 
-    /// Resolve whether a receipted mailbox command committed under current
-    /// authority, waiting on the same advisory operation lock before reading at
-    /// `READ COMMITTED READ ONLY` (#546a).
-    pub async fn lookup_mailbox_command(
+    /// Resolve a JMAP submission after re-establishing submit authority.
+    /// An unrelated read or mutate capability does not permit this lookup.
+    ///
+    /// ```compile_fail
+    /// use setjoin_authz::principals::{ReadCapability, TxFactory};
+    /// use setjoin_contracts::ids::OperationId;
+    /// async fn read_only(factory: &TxFactory, cap: &ReadCapability, op: OperationId) {
+    ///     let _ = factory.lookup_submission(cap, op).await;
+    /// }
+    /// ```
+    pub async fn lookup_submission(
         &self,
-        cap: &ReadCapability,
+        cap: &SubmitCapability,
         operation: OperationId,
-        command: ReceiptCommand,
     ) -> Result<OperationLookup, StatementFailure> {
-        self.pool
-            .lookup_mailbox_command(cap.verified(), operation, command)
-            .await
+        self.pool.lookup_submission(cap.verified(), operation).await
     }
 
     // ---- Mailbox-less User transactions ----
@@ -2279,7 +2222,6 @@ SELECT ra.role_group_id, \
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn run_agent_write_contract_pipelined<C, T, P>(
         &self,
         principal: &AgentPrincipal,
@@ -2287,7 +2229,6 @@ SELECT ra.role_group_id, \
         deadline: Instant,
         contract: &'static SqlContract,
         values: &[&(dyn ToSql + Sync)],
-        receipt: Option<ReceiptCommand>,
         project: P,
     ) -> CommandOutcome<T, StatementFailure>
     where
@@ -2300,13 +2241,11 @@ SELECT ra.role_group_id, \
                 deadline,
                 contract,
                 values,
-                receipt,
                 project,
             )
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn run_user_write_contract_pipelined<C, T, P>(
         &self,
         principal: &UserPrincipal,
@@ -2314,7 +2253,6 @@ SELECT ra.role_group_id, \
         deadline: Instant,
         contract: &'static SqlContract,
         values: &[&(dyn ToSql + Sync)],
-        receipt: Option<ReceiptCommand>,
         project: P,
     ) -> CommandOutcome<T, StatementFailure>
     where
@@ -2327,7 +2265,6 @@ SELECT ra.role_group_id, \
                 deadline,
                 contract,
                 values,
-                receipt,
                 project,
             )
             .await
@@ -2348,7 +2285,6 @@ SELECT ra.role_group_id, \
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn run_user_write_pipelined<C, T, P>(
         &self,
         principal: &UserPrincipal,
@@ -2356,7 +2292,6 @@ SELECT ra.role_group_id, \
         deadline: Instant,
         sql: &'static str,
         params: &[Param<'_>],
-        receipt: Option<ReceiptCommand>,
         project: P,
     ) -> CommandOutcome<T, StatementFailure>
     where
@@ -2369,20 +2304,18 @@ SELECT ra.role_group_id, \
                 deadline,
                 sql,
                 params,
-                receipt,
                 project,
             )
             .await
     }
 
-    /// Run a receipted mailbox-less user effect write transaction with
+    /// Run a bounded mailbox-less user effect write transaction with
     /// `SET LOCAL idle_in_transaction_session_timeout = 8000`, `<= 5s`
     /// peripheral timeout, bounded concurrency semaphore, and preamble
     /// advisory lock (`#481`, `#546a`).
     pub async fn run_user_effect_write<C, T, F>(
         &self,
         principal: &UserPrincipal,
-        command: ReceiptCommand,
         envelope: &CommandEnvelope<C>,
         deadline: Instant,
         body: F,
@@ -2391,26 +2324,7 @@ SELECT ra.role_group_id, \
         F: AsyncFnOnce(&mut UserTx<ReadWrite>) -> Result<T, StatementFailure>,
     {
         self.pool
-            .run_user_effect_write(
-                command,
-                envelope,
-                &principal.verified_user(),
-                deadline,
-                body,
-            )
-            .await
-    }
-
-    /// Resolve whether a receipted mailbox-less user command committed under
-    /// current authority (#546a).
-    pub async fn lookup_user_command(
-        &self,
-        principal: &UserPrincipal,
-        operation: OperationId,
-        command: ReceiptCommand,
-    ) -> Result<OperationLookup, StatementFailure> {
-        self.pool
-            .lookup_user_command(&principal.verified_user(), operation, command)
+            .run_user_effect_write(envelope, &principal.verified_user(), deadline, body)
             .await
     }
 
@@ -2456,7 +2370,6 @@ SELECT ra.role_group_id, \
         audit: &AuditEvent,
         contract: &'static SqlContract,
         values: &[&(dyn ToSql + Sync)],
-        receipt: Option<ReceiptCommand>,
         project: P,
     ) -> CommandOutcome<T, StatementFailure>
     where
@@ -2473,7 +2386,6 @@ SELECT ra.role_group_id, \
                 audit,
                 contract,
                 values,
-                receipt,
                 project,
             )
             .await
@@ -2481,8 +2393,7 @@ SELECT ra.role_group_id, \
 
     /// Run a [`SqlAuditPosture::ReducerWritesCoreAudit`] admin reducer contract
     /// inside an [`AdminWriteTx<Unaudited>`], binding `$1` (`p_actor`) from `proof`,
-    /// recording optional `receipt` on `Audited`, and rolling back cleanly on `NoOp`.
-    #[allow(clippy::too_many_arguments)]
+    /// committing only on `Audited` and waiting for rollback on `NoOp`.
     pub async fn run_admin_audited_reducer_contract<C, T, P>(
         &self,
         proof: &AdminPermissionProof,
@@ -2490,7 +2401,6 @@ SELECT ra.role_group_id, \
         deadline: Instant,
         contract: &'static SqlContract,
         rest_values: &[&(dyn ToSql + Sync)],
-        receipt: Option<ReceiptCommand>,
         project: P,
     ) -> CommandOutcome<T, StatementFailure>
     where
@@ -2504,7 +2414,7 @@ SELECT ra.role_group_id, \
             .execute_audited_reducer_contract(contract, rest_values)
             .await
         {
-            Ok(setjoin_pg::AdminReducerOutcome::Audited { mut tx, rows }) => {
+            Ok(setjoin_pg::AdminReducerOutcome::Audited { tx, rows }) => {
                 let value = match project(rows, true) {
                     Ok(v) => v,
                     Err(e) => {
@@ -2512,12 +2422,6 @@ SELECT ra.role_group_id, \
                         return CommandOutcome::RolledBack(Rejection::Body(e));
                     }
                 };
-                if let Some(cmd) = receipt {
-                    if let Err(e) = tx.record_receipt(cmd).await {
-                        let _ = tx.rollback().await;
-                        return CommandOutcome::RolledBack(Rejection::Statement(e));
-                    }
-                }
                 match tx.commit().await {
                     CommandOutcome::Committed(()) => CommandOutcome::Committed(value),
                     CommandOutcome::RolledBack(r) => CommandOutcome::RolledBack(r),
@@ -2525,7 +2429,9 @@ SELECT ra.role_group_id, \
                 }
             }
             Ok(setjoin_pg::AdminReducerOutcome::NoOp { tx, rows }) => {
-                let _ = tx.rollback().await;
+                if let Err(e) = tx.rollback().await {
+                    return CommandOutcome::RolledBack(Rejection::Statement(e));
+                }
                 match project(rows, false) {
                     Ok(v) => CommandOutcome::Committed(v),
                     Err(e) => CommandOutcome::RolledBack(Rejection::Body(e)),
@@ -2582,7 +2488,6 @@ SELECT ra.role_group_id, \
         audit: &AuditEvent,
         sql: &'static str,
         params: &[Param<'_>],
-        receipt: Option<ReceiptCommand>,
         project: P,
     ) -> CommandOutcome<T, StatementFailure>
     where
@@ -2599,7 +2504,6 @@ SELECT ra.role_group_id, \
                 audit,
                 sql,
                 params,
-                receipt,
                 project,
             )
             .await

@@ -120,7 +120,7 @@ impl StatementFailure {
     }
 }
 
-/// The executor's answer. `Unknown` carries the operation ID for lookup and
+/// The executor's answer. `Unknown` carries the internal correlation ID and
 /// is never a success.
 #[derive(Debug)]
 pub enum CommandOutcome<T, E> {

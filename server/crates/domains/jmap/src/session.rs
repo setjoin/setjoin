@@ -2,7 +2,7 @@
 //! only the same named system_config keys Go exposes to ordinary members.
 use setjoin_authz::principals::{OwnerCapability, ReadCapability, TxFactory, UserPrincipal};
 use setjoin_contracts::command::CommandEnvelope;
-use setjoin_pg::{CommandOutcome, ReceiptCommand, StatementFailure};
+use setjoin_pg::{CommandOutcome, StatementFailure};
 use std::collections::BTreeMap;
 
 use crate::sql;
@@ -170,10 +170,6 @@ pub async fn register_device(
             std::time::Instant::now() + std::time::Duration::from_secs(10),
             &sql::SESSION_REGISTER_DEVICE,
             &[&mailbox, &fingerprint, &platform],
-            Some(ReceiptCommand {
-                family: "jmap",
-                command: "session.device",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())

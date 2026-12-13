@@ -1,5 +1,5 @@
 //! Device enrollment, approval and revocation in the administrative console.
-use super::{command, deadline, done, envelope, invalid, opt, s, sql, StatementFailure};
+use super::{deadline, done, envelope, invalid, opt, s, sql, StatementFailure};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 
 use setjoin_pg::{CommandOutcome, Rejection};
@@ -146,7 +146,6 @@ pub async fn transition_admin(
             deadline(),
             contract,
             &[&device, &to, &reason],
-            Some(command("device_enroll_transition")),
             |rows, audited| {
                 if audited && rows.len() == 1 {
                     Ok(())
@@ -183,7 +182,6 @@ pub async fn transition(
             deadline(),
             contract,
             &[&actor, &device, &to, &reason],
-            Some(command("device_enroll_transition")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())

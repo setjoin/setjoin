@@ -579,9 +579,7 @@ pub async fn handle(
                     },
                 ),
                 CommandOutcome::RolledBack(_) => problem(500, "database error"),
-                CommandOutcome::Unknown { operation } => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, &id)
-                }
+                CommandOutcome::Unknown { .. } => unknown_outcome(c.scheme, &id),
             }
         }
         Action::QuarantineUserList => {
@@ -640,9 +638,7 @@ pub async fn handle(
                 CommandOutcome::RolledBack(_) => {
                     status_problem(500, "database error", c.scheme, &id)
                 }
-                CommandOutcome::Unknown { operation } => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, &id)
-                }
+                CommandOutcome::Unknown { .. } => unknown_outcome(c.scheme, &id),
             }
         }
         Action::QuarantineAdminList => {
@@ -705,9 +701,7 @@ pub async fn handle(
                 CommandOutcome::RolledBack(_) => {
                     status_problem(500, "database error", c.scheme, &id)
                 }
-                CommandOutcome::Unknown { operation } => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, &id)
-                }
+                CommandOutcome::Unknown { .. } => unknown_outcome(c.scheme, &id),
             }
         }
         Action::DmarcLive => {

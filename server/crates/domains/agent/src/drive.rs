@@ -480,7 +480,6 @@ pub async fn drive_read_text(
                 crate::deadline(),
                 &sql::DRIVE_AUDIT_VIEW,
                 &[&uid, &space_id, &ver_id_num],
-                None,
                 |_| Ok(()),
             )
             .await;
@@ -863,7 +862,6 @@ pub async fn drive_write_draft(
                 &base_version_opt,
                 &note_opt,
             ],
-            None,
             parse_reducer_json_owned,
         )
         .await;

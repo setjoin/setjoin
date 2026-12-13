@@ -1,5 +1,5 @@
 //! F04 chat-compliance, organization-wide authority rather than channel membership.
-use super::{command as receipt_cmd, deadline, envelope, finish, invalid, quote, sql};
+use super::{deadline, envelope, finish, invalid, quote, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -108,7 +108,6 @@ pub async fn holds(
             deadline(),
             &sql::CHAT_HOLDS_AUDIT,
             &[&actor_id, &case, &ip],
-            Some(receipt_cmd("chat.audit")),
             |_| Ok(()),
         )
         .await;
@@ -212,7 +211,6 @@ pub async fn policy(
                 &confirm,
                 &ip,
             ],
-            Some(receipt_cmd("chat.policy")),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, String>(0).ok())
@@ -262,7 +260,6 @@ pub async fn command(
             deadline(),
             &sql::CHAT_COMMAND,
             &[&actor_id, &signed_non_admin, &action, &data, &ip],
-            Some(receipt_cmd("chat.oversight")),
             |rows| parse_command_result(&rows),
         )
         .await

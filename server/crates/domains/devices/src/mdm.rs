@@ -1,5 +1,5 @@
 //! Device compliance, wipe requests and mobile device management policies.
-use super::{command, deadline, done, envelope, input, invalid, opt, s, sql, StatementFailure};
+use super::{deadline, done, envelope, input, invalid, opt, s, sql, StatementFailure};
 use input::{Kind, V};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, Rejection, Row};
@@ -175,7 +175,6 @@ pub async fn arm_wipe(
             deadline(),
             &sql::MDM_ARM_WIPE,
             &[&device, &level, &domain_scope, &actor, &ip],
-            Some(command("mdm_wipe_arm")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -408,7 +407,6 @@ pub async fn create_policy(
                 &heartbeat,
                 &grace,
             ],
-            Some(command("mdm_policy_create")),
             |rows| match rows.as_slice() {
                 [row] => row.try_get(0).map_err(|_| invalid()),
                 _ => Err(invalid()),
@@ -456,7 +454,6 @@ pub async fn update_policy(
                 &p.heartbeat_interval_secs,
                 &p.grace_period_mins,
             ],
-            Some(command("mdm_policy_update")),
             |rows| match rows.as_slice() {
                 [row] => row
                     .try_get::<_, i64>(0)
@@ -492,7 +489,6 @@ pub async fn delete_policy(
             deadline(),
             &sql::MDM_DELETE_POLICY,
             &[&id],
-            Some(command("mdm_policy_delete")),
             |rows| match rows.as_slice() {
                 [row] => match row.try_get::<_, String>(0).map_err(|_| invalid())?.as_str() {
                     "200" => Ok(Deleted::Done),
@@ -528,7 +524,6 @@ pub async fn reorder_policies(
             deadline(),
             &sql::MDM_REORDER_POLICIES,
             &[&list],
-            Some(command("mdm_policy_reorder")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())

@@ -56,11 +56,6 @@ pub async fn save(
     run_audited(
         factory,
         admin,
-        if id == 0 {
-            "ca_auth_strength_create"
-        } else {
-            "ca_auth_strength_update"
-        },
         operation,
         &format!(
             "{id}:{ip}:{}:{}:{combinations:?}:{}",
@@ -94,7 +89,6 @@ pub async fn delete(
     run_audited(
         factory,
         admin,
-        "ca_auth_strength_delete",
         operation,
         &format!("{id}:{ip}"),
         &sql::STRENGTH_SET,

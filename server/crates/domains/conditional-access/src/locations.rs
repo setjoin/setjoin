@@ -61,11 +61,6 @@ pub async fn save(
     run_audited(
         factory,
         admin,
-        if id == 0 {
-            "ca_named_location_create"
-        } else {
-            "ca_named_location_update"
-        },
         operation,
         &format!(
             "{id}:{ip}:{}:{}:{cidrs:?}:{countries:?}:{}",
@@ -102,7 +97,6 @@ pub async fn soft_delete(
     run_audited(
         factory,
         admin,
-        "ca_named_location_delete",
         operation,
         &format!("{id}:{ip}"),
         &sql::LOCATION_SET,
@@ -131,7 +125,6 @@ pub async fn restore(
     run_audited(
         factory,
         admin,
-        "ca_named_location_restore",
         operation,
         &format!("{id}:{ip}"),
         &sql::LOCATION_RESTORE,

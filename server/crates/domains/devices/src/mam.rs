@@ -1,5 +1,5 @@
 //! MAM console. Registry ids and authoritative device ids are distinct namespaces.
-use super::{command, deadline, done, envelope, invalid, sql, StatementFailure};
+use super::{deadline, done, envelope, invalid, sql, StatementFailure};
 use serde_json::{json, Value};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, Rejection};
@@ -54,7 +54,6 @@ pub async fn set_global(
             deadline(),
             &sql::MAM_SET_GLOBAL,
             &[&payload],
-            Some(command("mam_global_policy_set")),
             |rows| {
                 rows.first()
                     .ok_or_else(invalid)?
@@ -87,7 +86,6 @@ pub async fn notify(
             deadline(),
             &sql::MAM_NOTIFY,
             &[&payload],
-            Some(command("mam_policy_notify")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -139,7 +137,6 @@ pub async fn set_group(
             deadline(),
             &sql::MAM_SET_GROUP,
             &[&group, &id, &payload],
-            Some(command("mam_group_policy_set")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -172,7 +169,6 @@ pub async fn delete_group(
             deadline(),
             &sql::MAM_DELETE_GROUP,
             &[&group, &id, &key],
-            Some(command("mam_group_policy_delete")),
             |rows| Ok(!rows.is_empty()),
         )
         .await
@@ -298,7 +294,6 @@ pub async fn log_event(
             deadline(),
             &sql::MAM_LOG_EVENT,
             &[&device, &event, &severity, &details, &domain_scope],
-            Some(command("mam_device_event")),
             |rows| Ok(!rows.is_empty()),
         )
         .await
@@ -326,7 +321,6 @@ pub async fn set_device(
             deadline(),
             &sql::MAM_SET_DEVICE,
             &[&device, &domain_scope, &payload],
-            Some(command("mam_device_policy_set")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -363,7 +357,6 @@ pub async fn delete_device(
             deadline(),
             &sql::MAM_DELETE_DEVICE,
             &[&device, &key, &domain_scope],
-            Some(command("mam_device_policy_delete")),
             |rows| Ok(!rows.is_empty()),
         )
         .await

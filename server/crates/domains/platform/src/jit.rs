@@ -1,6 +1,6 @@
 //! Platform slice `system-features`, group `jit-defaults`: the global just-in-time role
 //! activation defaults (`/admin/system/jit-defaults`), Go's `JITHandler`.
-use super::{command, deadline, done, envelope, invalid, sql};
+use super::{deadline, done, envelope, invalid, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -46,7 +46,6 @@ pub async fn put(
             deadline(),
             &sql::JIT_DEFAULTS_PUT,
             &[&minutes, &required],
-            Some(command("jit_defaults_set")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(render(minutes, required))

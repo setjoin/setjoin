@@ -357,7 +357,6 @@ fn run_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let raw = write(
             cx,
             &scope,
-            "mail_work.set",
             write_sql!(FAMILY_MAIL_WORK_SET),
             &[
                 (&thread_id, Type::TEXT),
@@ -425,7 +424,6 @@ fn run_action<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let raw = write(
             cx,
             &scope,
-            "mail_work.action",
             write_sql!(FAMILY_MAIL_WORK_ACTION_ENQUEUE),
             &[
                 (&thread_id, Type::TEXT),
@@ -560,7 +558,6 @@ fn run_policy_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let raw = write(
             cx,
             &scope,
-            "mail_work.policy_set",
             write_sql!(FAMILY_MAIL_WORK_SLA_POLICY_SET),
             &[
                 (&operation_id, Type::TEXT),
@@ -636,7 +633,6 @@ fn run_notification_preferences_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let raw = write(
             cx,
             &scope,
-            "mail_work.notification_preferences_set",
             write_sql!(FAMILY_MAIL_WORK_NOTIFICATION_PREFERENCES_SET),
             &[
                 (&operation_id, Type::TEXT),

@@ -1,7 +1,7 @@
 //! JMAP HTTP blob authority. Account selectors never supply the actor identity.
 use setjoin_authz::principals::{ReadCapability, TxFactory, UserPrincipal};
 use setjoin_contracts::command::CommandEnvelope;
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 
 use crate::sql;
 
@@ -58,10 +58,6 @@ pub async fn account_upload(
                 &quota,
                 &staging_key,
             ],
-            Some(ReceiptCommand {
-                family: "jmap",
-                command: "blob.upload",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())
@@ -112,10 +108,6 @@ pub async fn recovery_context(
             std::time::Instant::now() + std::time::Duration::from_secs(10),
             &sql::HTTP_BLOB_RECOVERY_CONTEXT,
             &[&mailbox, &message, &boot],
-            Some(ReceiptCommand {
-                family: "jmap",
-                command: "recovery.raw",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())
@@ -147,10 +139,6 @@ pub async fn recovery_receipt_contexts(
             std::time::Instant::now() + std::time::Duration::from_secs(10),
             &sql::HTTP_BLOB_RECOVERY_RECEIPT_CONTEXTS,
             &[&mailbox, &ids, &boot],
-            Some(ReceiptCommand {
-                family: "jmap",
-                command: "recovery.receipt",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())

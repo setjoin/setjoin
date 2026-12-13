@@ -1,10 +1,10 @@
 //! CardDAV's verified-user data access (#427). No request-owned identity.
-use crate::{actor_scoped_op, command, deadline, user_envelope};
+use crate::{deadline, user_envelope};
 use serde::Deserialize;
 use serde_json::Value;
 use setjoin_authz::principals::{ReadCapability, TxFactory, UserPrincipal};
 use setjoin_contracts::ids::OperationId;
-use setjoin_pg::{CommandOutcome, OperationLookup, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 use std::collections::HashMap;
 
 /// Go RequireApp's independent, best-effort routine denial audit.
@@ -26,7 +26,6 @@ pub async fn blocked_audit(
             deadline(),
             &crate::sql::CARDDAV_BLOCKED_AUDIT,
             &[&uid, &ip],
-            None,
             |_| Ok(()),
         )
         .await
@@ -191,18 +190,6 @@ impl Operation {
     }
 }
 
-fn remap_unknown<T>(
-    outcome: CommandOutcome<T, StatementFailure>,
-    external: OperationId,
-) -> CommandOutcome<T, StatementFailure> {
-    match outcome {
-        CommandOutcome::Unknown { .. } => CommandOutcome::Unknown {
-            operation: external,
-        },
-        other => other,
-    }
-}
-
 pub struct ContactTarget<'a> {
     pub book: i64,
     pub id: i64,
@@ -259,7 +246,7 @@ fn acknowledged(raw: &Value, kind: Operation, contact: i64) -> bool {
 }
 
 /// Per-item refusal is a committed reducer result. For a successful PUT the
-/// version read and receipt must also succeed before the transaction commits.
+/// version read must also succeed before the transaction commits.
 pub async fn publish(
     tx_factory: &TxFactory,
     user: &UserPrincipal,
@@ -269,8 +256,6 @@ pub async fn publish(
     operation: [u8; 16],
 ) -> CommandOutcome<Publication, StatementFailure> {
     let uid = user.user().get();
-    let external = OperationId(operation);
-    let scoped = actor_scoped_op(user.user(), external);
     let ContactTarget {
         book,
         id: contact,
@@ -278,10 +263,10 @@ pub async fn publish(
     } = target;
     let env = user_envelope(
         user,
-        scoped,
+        OperationId(operation),
         &format!("{}:{book}:{contact}:{payload}", kind.command()),
     );
-    let outcome = tx_factory
+    tx_factory
         .run_user_write(user, &env, deadline(), async |tx| {
             let rows = match kind {
                 Operation::Create => {
@@ -316,11 +301,9 @@ pub async fn publish(
                 }
                 Publication::Stored(saved.etag)
             };
-            tx.record_receipt(scoped, command(kind.command())).await?;
             Ok(publication)
         })
-        .await;
-    remap_unknown(outcome, external)
+        .await
 }
 
 /// Org-wide ADR-004 directory view, reached only through the verified user's
@@ -389,7 +372,6 @@ pub async fn gal_record(
             deadline(),
             &crate::sql::CARDDAV_GAL_RECORD,
             &[&uid, &ids],
-            None,
             |_| Ok(()),
         )
         .await;
@@ -438,7 +420,7 @@ fn decode_gal_sync(rows: &[Row]) -> Result<GalSync, StatementFailure> {
 }
 
 /// gal_changes journals the disclosed members. Decode its complete result
-/// before committing either that journal or the operation receipt.
+/// before committing that journal.
 pub async fn gal_sync(
     tx_factory: &TxFactory,
     user: &UserPrincipal,
@@ -447,23 +429,20 @@ pub async fn gal_sync(
     operation: [u8; 16],
 ) -> CommandOutcome<GalSync, StatementFailure> {
     let uid = user.user().get();
-    let external = OperationId(operation);
-    let scoped = actor_scoped_op(user.user(), external);
-    let env = user_envelope(user, scoped, &format!("gal_sync:{uid}:{micros}:{count}"));
-    remap_unknown(
-        tx_factory
-            .run_user_write(user, &env, deadline(), async |tx| {
-                let rows = tx
-                    .query_contract(&crate::sql::CARDDAV_GAL_SYNC, &[&uid, &micros, &count])
-                    .await?;
-                let delta = decode_gal_sync(&rows)?;
-                tx.record_receipt(scoped, command("carddav-gal-sync"))
-                    .await?;
-                Ok(delta)
-            })
-            .await,
-        external,
-    )
+    let env = user_envelope(
+        user,
+        OperationId(operation),
+        &format!("gal_sync:{uid}:{micros}:{count}"),
+    );
+    tx_factory
+        .run_user_write(user, &env, deadline(), async |tx| {
+            let rows = tx
+                .query_contract(&crate::sql::CARDDAV_GAL_SYNC, &[&uid, &micros, &count])
+                .await?;
+            let delta = decode_gal_sync(&rows)?;
+            Ok(delta)
+        })
+        .await
 }
 
 pub async fn primary_mailbox(
@@ -477,42 +456,4 @@ pub async fn primary_mailbox(
     rows.first()
         .map(|row| row.try_get(0).map_err(|_| crate::invalid()))
         .transpose()
-}
-
-/// Code-owned recovery categories. A receipt proves transaction commitment,
-/// never per-item success or continuing access to a resource.
-#[derive(Clone, Copy)]
-pub enum OutcomeKind {
-    Create,
-    Update,
-    Delete,
-    GalSync,
-}
-impl OutcomeKind {
-    fn command(self) -> &'static str {
-        match self {
-            Self::Create => "carddav-put-create",
-            Self::Update => "carddav-put-update",
-            Self::Delete => "carddav-delete",
-            Self::GalSync => "carddav-gal-sync",
-        }
-    }
-}
-
-/// Fresh verified-user lookup takes the same actor/operation lock as publication
-/// and only observes that actor's hashed receipt under current identity admission.
-pub async fn lookup_operation(
-    tx_factory: &TxFactory,
-    user: &UserPrincipal,
-    operation: OperationId,
-    kind: OutcomeKind,
-) -> Result<bool, StatementFailure> {
-    let scoped = actor_scoped_op(user.user(), operation);
-    match tx_factory
-        .lookup_user_command(user, scoped, command(kind.command()))
-        .await?
-    {
-        OperationLookup::Committed => Ok(true),
-        _ => Ok(false),
-    }
 }

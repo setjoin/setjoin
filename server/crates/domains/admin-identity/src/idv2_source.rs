@@ -2,12 +2,12 @@
 //! in one sealed envelope. Reducers only receive the ciphertext.
 use super::idv2::{compact, valid_source_key};
 use super::idv2_writes::BODY_MAX;
-use super::{deadline, envelope, invalid, s, sql, FAMILY};
+use super::{deadline, envelope, invalid, s, sql};
 use serde_json::value::RawValue;
 use serde_json::Value;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_http_wire::input::{parse_json, Object};
-use setjoin_pg::{CommandOutcome, ReceiptCommand, StatementFailure};
+use setjoin_pg::{CommandOutcome, StatementFailure};
 use std::collections::BTreeMap;
 
 /// A validated source document.
@@ -272,13 +272,6 @@ pub fn stored_plaintext(document: &str, secrets: &BTreeMap<String, String>) -> S
     )
 }
 
-fn command(name: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: FAMILY,
-        command: name,
-    }
-}
-
 /// Everything `identity_source_config_apply` takes besides the actor.
 pub struct Apply<'a> {
     pub document: &'a Document,
@@ -328,7 +321,6 @@ pub async fn apply(
                 &input.idempotency,
                 &input.reason,
             ],
-            Some(command("identity_source_config_apply")),
             |rows| {
                 rows.first()
                     .ok_or_else(invalid)?
@@ -381,7 +373,6 @@ pub async fn set_secret(
                 &idempotency,
                 &reason,
             ],
-            Some(command("identity_source_secret_set")),
             |rows| {
                 rows.first()
                     .ok_or_else(invalid)?

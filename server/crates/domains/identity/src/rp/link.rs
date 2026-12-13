@@ -89,17 +89,12 @@ impl LinkFlow {
     pub async fn persist(&self, worker: &AuthDb) -> CommandOutcome<Value, StatementFailure> {
         let w = &self.0;
         let hash = hex_hash(&w.session_hash).expect("own hash");
-        let (command, sql) = if w.kind == "saml" {
-            ("saml-link-begin", &crate::sql::RP_LINK_L98)
+        let sql = if w.kind == "saml" {
+            &crate::sql::RP_LINK_L98
         } else {
-            ("rp-link-begin", &crate::sql::RP_LINK_L103)
+            &crate::sql::RP_LINK_L103
         };
         worker
-            .clone()
-            .with_user_receipt(setjoin_pg::ReceiptCommand {
-                family: "F21",
-                command,
-            })
             .run_user_command_contract(
                 setjoin_contracts::ids::ActorId::new(w.user_id).expect("verified session"),
                 setjoin_contracts::ids::OperationId(
@@ -273,17 +268,12 @@ impl AuthorizedLink {
             .map(|g| serde_json::to_string(g).unwrap());
         let mappings = serde_json::to_string(provider.mappings()).unwrap();
         let operation = uuid::Uuid::new_v4();
-        let (command, sql) = if w.kind == "saml" {
-            ("saml-link-finish", &crate::sql::RP_LINK_L266)
+        let sql = if w.kind == "saml" {
+            &crate::sql::RP_LINK_L266
         } else {
-            ("rp-link-finish", &crate::sql::RP_LINK_L268)
+            &crate::sql::RP_LINK_L268
         };
         worker
-            .clone()
-            .with_user_receipt(setjoin_pg::ReceiptCommand {
-                family: "F21",
-                command,
-            })
             .run_user_command_contract(
                 setjoin_contracts::ids::ActorId::new(w.user_id).expect("verified link session"),
                 setjoin_contracts::ids::OperationId(*operation.as_bytes()),

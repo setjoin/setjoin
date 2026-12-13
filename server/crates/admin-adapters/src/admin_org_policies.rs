@@ -367,16 +367,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
             let full = |status: u16, detail: &str| problem(status, detail, &go_path, &c, &id);
             let plain = |status: u16, detail: &str| c.problem(status, detail, &id);
             let database = || full(500, "database error");
-            let unknown = |operation| {
-                let mut response = c.problem(503, "operation outcome unknown", &id);
-                response.headers_mut().insert(
-                    "x-operation-id",
-                    setjoin_pg::operation_hex(operation)
-                        .parse()
-                        .expect("operation"),
-                );
-                response
-            };
+            let unknown = || c.problem(503, "operation outcome unknown", &id);
             let status_only = |status: u16| {
                 let mut response =
                     crate::jmap::reply::response(String::new(), c.identity.proto, id.clone());
@@ -439,7 +430,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     {
                         CommandOutcome::Committed(new) => reply(format!("{{\"id\":{new}}}\n")),
                         CommandOutcome::RolledBack(e) => failed(&e),
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::DeptUpdate => {
@@ -481,7 +472,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     {
                         CommandOutcome::Committed(()) => status_only(204),
                         CommandOutcome::RolledBack(e) => failed(&e),
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::DeptDelete => {
@@ -506,7 +497,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     {
                         CommandOutcome::Committed(()) => status_only(204),
                         CommandOutcome::RolledBack(e) => failed(&e),
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::DeptAssign => {
@@ -534,7 +525,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     {
                         CommandOutcome::Committed(()) => status_only(204),
                         CommandOutcome::RolledBack(e) => failed(&e),
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::PolicyList => match db::policies(&factory, &admin_proof).await {
@@ -584,7 +575,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                                 plain(500, "failed to create policy")
                             }
                         }
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::PolicyUpdate => {
@@ -628,7 +619,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                             Some("23505") => plain(409, "priority already in use"),
                             _ => plain(500, "update failed"),
                         },
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::PolicyDelete => {
@@ -647,7 +638,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                         CommandOutcome::Committed(true) => status_only(204),
                         CommandOutcome::Committed(false) => plain(404, "policy not found"),
                         CommandOutcome::RolledBack(_) => plain(500, "delete failed"),
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::PolicyReorder => {
@@ -672,7 +663,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                             Some("23505") => plain(409, "priority already in use"),
                             _ => plain(500, "reorder update failed"),
                         },
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::PolicyPreview => {
@@ -758,7 +749,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                             with_status(202, format!("{{\"jobId\":{job}}}\n"))
                         }
                         CommandOutcome::RolledBack(_) => plain(500, "failed to enqueue apply job"),
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::PolicyApplyStatus => {

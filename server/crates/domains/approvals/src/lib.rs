@@ -15,7 +15,7 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{Digest, Generation, OperationId},
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 use sha2::{Digest as _, Sha256};
 
 fn deadline() -> std::time::Instant {
@@ -177,10 +177,6 @@ pub async fn cancel_request(
             deadline(),
             &sql::CANCEL_REQUEST,
             &[&request, &uid],
-            Some(ReceiptCommand {
-                family: "F10",
-                command: "approval_request_cancel",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())
@@ -213,16 +209,13 @@ pub async fn decide_consumer(
     comment: Option<&str>,
     operation: [u8; 16],
 ) -> CommandOutcome<String, StatementFailure> {
-    let (command, contract) = match consumer {
-        "hr.leave" | "hr.expense" => ("hr_approval_decide", &sql::DECIDE_HR),
-        "rbac.jit_activation" => ("rbac_approval_decide", &sql::DECIDE_RBAC),
-        "drive.export" => ("drive_export_approval_decide", &sql::DECIDE_DRIVE_EXPORT),
-        "drive.share" => ("drive_share_approval_decide", &sql::DECIDE_DRIVE_SHARE),
-        "mail.external_send" => ("mail_external_approval_decide", &sql::DECIDE_MAIL_EXTERNAL),
-        "mail.group_moderation" => (
-            "group_moderation_approval_decide",
-            &sql::DECIDE_GROUP_MODERATION,
-        ),
+    let contract = match consumer {
+        "hr.leave" | "hr.expense" => &sql::DECIDE_HR,
+        "rbac.jit_activation" => &sql::DECIDE_RBAC,
+        "drive.export" => &sql::DECIDE_DRIVE_EXPORT,
+        "drive.share" => &sql::DECIDE_DRIVE_SHARE,
+        "mail.external_send" => &sql::DECIDE_MAIL_EXTERNAL,
+        "mail.group_moderation" => &sql::DECIDE_GROUP_MODERATION,
         _ => return CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(invalid())),
     };
     let uid = user.user().get();
@@ -235,10 +228,6 @@ pub async fn decide_consumer(
             deadline(),
             contract,
             &[&request, &uid, &decision, &comment],
-            Some(ReceiptCommand {
-                family: "F10",
-                command,
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())
@@ -377,10 +366,6 @@ pub async fn console_denied(
             deadline(),
             &sql::CONSOLE_DENIED,
             &[&before, &path],
-            Some(ReceiptCommand {
-                family: "F10",
-                command: "console.denied",
-            }),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -407,10 +392,6 @@ pub async fn create_policy(
             deadline(),
             &sql::POLICY_CREATE,
             &[&uid, &body],
-            Some(ReceiptCommand {
-                family: "F10",
-                command: "rust_approval_policy_create",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())
@@ -440,10 +421,6 @@ pub async fn audit_policy_created(
             deadline(),
             &sql::AUDIT_POLICY_CREATED,
             &[&uid, &id, &after, &ip],
-            Some(ReceiptCommand {
-                family: "F10",
-                command: "approval_policy_create_audit",
-            }),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -473,10 +450,6 @@ pub async fn update_policy(
             deadline(),
             &sql::POLICY_UPDATE,
             &[&uid, &id, &body],
-            Some(ReceiptCommand {
-                family: "F10",
-                command: "rust_approval_policy_update",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())
@@ -505,10 +478,6 @@ pub async fn audit_policy_change(
             deadline(),
             &sql::AUDIT_POLICY_CHANGE,
             &[&uid, &action, &id, &after, &ip],
-            Some(ReceiptCommand {
-                family: "F10",
-                command: "approval_policy_audit",
-            }),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -535,10 +504,6 @@ pub async fn delete_policy(
             deadline(),
             &sql::POLICY_DELETE,
             &[&uid, &id],
-            Some(ReceiptCommand {
-                family: "F10",
-                command: "rust_approval_policy_delete",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())
@@ -563,10 +528,6 @@ pub async fn reorder_policies(
             deadline(),
             &sql::POLICY_REORDER,
             &[&uid, &body],
-            Some(ReceiptCommand {
-                family: "F10",
-                command: "rust_approval_policy_reorder",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())
@@ -664,10 +625,6 @@ pub async fn submit_hr(
             deadline(),
             &sql::SUBMIT_HR,
             &[&uid, &kind, &form],
-            Some(ReceiptCommand {
-                family: "F10",
-                command: "hr_request_create",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())
@@ -723,14 +680,6 @@ pub async fn decide_drive_access(
                 .first()
                 .and_then(|r| r.try_get(0).ok())
                 .ok_or_else(invalid)?;
-            tx.record_receipt(
-                OperationId(operation),
-                ReceiptCommand {
-                    family: "F10",
-                    command: "drive_access_approval_decide",
-                },
-            )
-            .await?;
             Ok(status)
         })
         .await

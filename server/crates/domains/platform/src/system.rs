@@ -1,6 +1,6 @@
 //! Platform slice `system-features`, group `system`: version, schema version, process
 //! status and the backup run queue (`/admin/system/*`).
-use super::{command, deadline, done, envelope, invalid, s, sql};
+use super::{deadline, done, envelope, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -102,7 +102,6 @@ pub async fn backup_enqueue(
             deadline(),
             &sql::SYSTEM_BACKUP_ENQUEUE,
             &[],
-            Some(command("backup_enqueue")),
             |rows| match rows.as_slice() {
                 [row] => Ok(done(format!(
                     "{{\"run_id\":{},\"status\":\"enqueued\"}}",

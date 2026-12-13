@@ -48,7 +48,6 @@ pub async fn email_get(
             deadline,
             &sql::EMAIL_GET,
             &[&mailbox, &actor, &ids, &properties],
-            None,
             |rows| {
                 let row = rows.first().ok_or_else(|| StatementFailure {
                     hint: None,

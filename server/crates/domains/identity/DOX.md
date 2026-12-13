@@ -61,10 +61,10 @@ cases in `guest_scope.rs` and `rp_faults.rs`, the `identity_model_*` cases in `r
 `rust_identity_login_mint` calls Go's local identity-person fence and inserts
 one refresh anchor only under that same enabled user and password hash. This is
 the entire Go transaction; it has no audit, state bump or notify. The user-scoped transport transaction must receive an explicit COMMIT
-acknowledgement before tokens are returned. A lost result returns a family
-operation UUID, never success; `lookup_mint` requires a freshly verified password
-and constrains the anchor to that current authority. The family UUID is correlation,
-never authority. No blind retry.
+acknowledgement before tokens are returned. On a lost result, withhold
+tokens and never retry blindly. `lookup_mint` requires a freshly verified
+password and checks the refresh anchor under that current authority.
+The family UUID is only an internal correlation key.
 
 Auth-event log, `rust_identity_signin_record`, and sessions insertion remain
 separate best-effort statements/transactions exactly as Go's HTTP tail. Known
@@ -107,7 +107,7 @@ RFC7009 revocation repeats the authenticated client/null-client constraint and
 presented hash in its UPDATE, along with the token row's resolved user. It is
 Go's one-statement transaction: no audit, notify or family-wide revocation is
 added. User scope and explicit COMMIT use the existing auth command executor.
-Unknown returns 503 plus an operation UUID, never success or a retry. Fresh
+An unknown commit returns 503 and never triggers a retry. Fresh
 client-authenticated RFC7662 introspection recovers the token's visible state.
 
 Terms reads and acceptance use SessionProof's verified user, never body/query
@@ -168,7 +168,7 @@ or rotation. Bound access-token admission is native in `bins/auth` (#352).
 
 Logout calls the existing `revoke_user_sessions` boundary, including audit,
 critical-event notify, OAuth/runtime/possession cleanup. Unknown COMMIT returns
-503 and `X-Operation-ID`. Logout does not clear the cookie.
+503 without an operation ID. Logout does not clear the cookie.
 
 Refresh uses `rust_identity_refresh` for the person/row fences, admission,
 linear grace-window rotation, integrity containment and reuse/disable revocation.
@@ -179,12 +179,9 @@ retries without publishing. The transport waits for explicit COMMIT before
 returning credentials. The best-effort auth-event log is independent.
 Refresh adds neither a browser cookie nor a sessions row.
 
-The refresh publishing reducer records only opaque `rust_operation_receipts`
-metadata from the infrastructure's transaction-local operation ID. Unknown
-returns 401 with `X-Operation-ID`. A fresh signed refresh proof and the
-same operation lock can look up the marker. Disabled or revoked authority
-cannot turn into a false absence. The independent auth event is written
-before COMMIT on another pool lease.
+An uncertain refresh returns 401 without disclosing credentials or an
+operation ID. Refresh anchors and revocation state remain authoritative.
+The independent auth event is written before COMMIT on another pool lease.
 
 ## Credential writes (#332)
 
@@ -220,8 +217,8 @@ Authenticated factor work consumes a session-bound proof. Login and
 bootstrap consume a signed pending principal. The verified actor supplies
 ownership. Hold the person and user locks through verification. Independent
 audit and login effects keep their transaction boundaries, including the
-bootstrap tail before COMMIT. Actor-bound receipts support outcome lookup
-under fresh authority without returning credentials or replaying writes.
+bootstrap tail before COMMIT. Withhold credentials and do not replay a
+write whose outcome is unknown.
 See [TOTP transactions and tests](TOTP.md) for lockout, counter claims,
 pending revocation and statement and COMMIT failures.
 
@@ -270,7 +267,7 @@ key before impersonation/proof work, as Go does. One reducer consumes the full
 applicable session grant tuple, encrypts the delivery token with deployment-only
 PGP context, inserts the owned device, advances generation and checks audit.
 Refusal audit is independent; any later write failure restores the proof.
-Unknown COMMIT returns an actor-bound operation ID without reporting204.
+An unknown COMMIT withholds the 204 response and any operation ID.
 
 Push status reads approval under the signed pending principal, then commits one
 owned, live, exact-token harvest CAS independently before MFA minting. A locked
@@ -341,7 +338,7 @@ ceremony. The returned random challenge is stored only as its SHA-256 binding;
 operation, target, token scope, JTI and family come from verified admission and
 validated operation. Begin consumes no grant, stages no factor, and adds no
 audit, generation or notification. Options require user verification; they list
-only live UV-capable credentials. Actor-bound receipts withhold output on Unknown.
+only live UV-capable credentials. Withhold output on an unknown commit.
 
 Finish peeks only the verified user's live scope/JTI ceremony, checks the exact
 operation/target, then retains the canonical fence through the shared RP's
@@ -360,13 +357,12 @@ challenge and checks the live owned key and counter. See
 retains hwk AMR and binds the challenge to the initiating pending token.
 The counter claim commits independently of final credential issuance.
 
-All #336 publishing commands use the existing actor-bound commit receipt seam.
-The code-owned `totp::Operation` categories also enumerate password/TOTP grants,
-backup generation/consumption, native registration, push approval/send/harvest
-management begin/finish and recovery budget/push. Fresh Session lookup repeats current enabled,
-credential/transition and durable revocation checks and cannot recover secrets.
-`push_oracle commit_*` cuts both sides of actual PostgreSQL COMMIT for these
-commands and proves atomic effects, no output, and actor-only recovery.
+Password and TOTP grants, backup generation and consumption, native
+registration, push approval, send and harvest, management begin and finish,
+and recovery budget and push use verified actor scope. Keep enabled-user,
+credential, transition and durable revocation checks. The `push_oracle`
+commit tests interrupt both sides of PostgreSQL COMMIT and check atomic
+effects and withheld output without a generic operation receipt.
 
 ## Directory connector census (#337, #338)
 
@@ -423,7 +419,7 @@ The verified SAML ACS (#546, owner decision on #534) is described in [ACS.md](AC
 registrations. The HTTP adapter is `crates/admin-adapters/src/identity_self_service.rs`;
 the setjoind router owns these paths. See the [transaction and HTTP contract](SELF_SERVICE.md).
 Run `suite_admin::identity_self_service` against disposable PostgreSQL to
-check response fields and headers, scoped rows, operation receipts, audit,
+check response fields and headers, scoped rows, absence of operation receipts, audit,
 notifications and storage calls. Keep the credential and mail fixtures
 under `tests/conformance/identity-self-service/fixtures`.
 
@@ -434,10 +430,12 @@ discovery, then one user-scoped `rust_guest_invite_disclosure` (no receipt).
 POST: discovery, then the read reducer's guest->user->invite locks held through
 profile hashing (bounded by `guest_invite::PROOF_TIMEOUT` = 15 s while SQL read,
 write and commit remain under the 2 s `Timeouts::statement` bound, #383) and one
-token-bound `rust_guest_invite_accept_finish` write (receipted). Internal 500s
-log `StatementFailure` sqlstate and message without parameters or secrets (#383). Passwords over 72 bytes or containing NUL are never bound (flags). Deadline/failure: 500 after
-acknowledged rollback or discarded connection, zero partial writes; lost COMMIT:
-500 plus `X-Operation-ID`. No notification is sent. `readiness` reports
+token-bound `rust_guest_invite_accept_finish` write. Internal 500s log
+`StatementFailure` SQLSTATE and message without parameters or secrets (#383).
+Passwords over 72 bytes or containing NUL are never bound. A deadline or
+failure returns 500 after acknowledged rollback or connection discard.
+A lost COMMIT returns 500 without an operation ID. No notification is sent.
+`readiness` reports
 BYPASSRLS/reducer posture.
 The #347 password checks block common and
 recently used passwords with the change-password messages. Accept records the

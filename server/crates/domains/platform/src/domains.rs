@@ -1,5 +1,5 @@
 //! Admin email-domain editor and scoped writes.
-use super::{command, deadline, done, envelope, invalid, s, sql};
+use super::{deadline, done, envelope, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -115,7 +115,6 @@ pub async fn create(
                 &d.max_message_bytes,
                 &d.quota_bytes,
             ],
-            Some(command("domain_create")),
             |rows| {
                 rows.first()
                     .filter(|_| rows.len() == 1)
@@ -201,7 +200,6 @@ pub async fn update(
                 &id,
                 &domain_scope,
             ],
-            Some(command("domain_update")),
             |rows| match rows.len() {
                 0 => Ok(Updated::NotFound),
                 1 => Ok(Updated::Ok),
@@ -243,7 +241,6 @@ pub async fn delete(
             deadline(),
             &sql::DOMAINS_DELETE,
             &[&id, &domain_scope],
-            Some(command("domain_delete")),
             |rows| match rows.len() {
                 0 => Ok(false),
                 1 => Ok(true),

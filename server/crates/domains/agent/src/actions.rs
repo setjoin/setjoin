@@ -113,7 +113,6 @@ pub async fn stage_pending_action(
                 &ttl_seconds,
                 &client_ip,
             ],
-            None,
             parse_reducer_json_owned,
         )
         .await;
@@ -369,7 +368,6 @@ pub async fn get_agent_action_status(
             deadline(),
             &sql::PENDING_ACTION_GET,
             &[&uid, &clean_id],
-            None,
             parse_reducer_json_owned,
         )
         .await;
@@ -417,7 +415,6 @@ pub async fn confirm_preview<K: KeySource + 'static>(
             deadline(),
             &sql::PENDING_ACTION_GET,
             &[&uid, &clean_id],
-            None,
             parse_reducer_json_owned,
         )
         .await;
@@ -523,7 +520,6 @@ pub async fn confirm_decide<K: KeySource + 'static>(
             deadline(),
             &sql::PENDING_ACTION_GET,
             &[&uid, &clean_id],
-            None,
             parse_reducer_json_owned,
         )
         .await;
@@ -577,7 +573,6 @@ pub async fn confirm_decide<K: KeySource + 'static>(
                 deadline(),
                 &sql::PENDING_ACTION_REJECT,
                 &[&uid, &clean_id, &reason_txt, &client_ip],
-                None,
                 parse_reducer_json_owned,
             )
             .await;
@@ -664,7 +659,6 @@ pub async fn confirm_decide<K: KeySource + 'static>(
                         deadline(),
                         &sql::PENDING_ACTION_CLAIM_AND_EXECUTE_MAILBOX,
                         &[&uid, &clean_id, &client_ip],
-                        None,
                         parse_reducer_json_owned,
                     )
                     .await
@@ -679,7 +673,6 @@ pub async fn confirm_decide<K: KeySource + 'static>(
                         deadline(),
                         &sql::PENDING_ACTION_CLAIM_AND_EXECUTE_MAILBOX,
                         &[&uid, &clean_id, &client_ip],
-                        None,
                         parse_reducer_json_owned,
                     )
                     .await
@@ -703,7 +696,6 @@ pub async fn confirm_decide<K: KeySource + 'static>(
                 deadline(),
                 &sql::PENDING_ACTION_CLAIM_AND_EXECUTE,
                 &[&uid, &clean_id, &client_ip],
-                None,
                 parse_reducer_json_owned,
             )
             .await

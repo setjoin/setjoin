@@ -1,5 +1,5 @@
 //! Slice `settings` (#306): `/settings/*` routes.
-use super::{command, deadline, done, first_i64, invalid, s, user_envelope};
+use super::{deadline, done, first_i64, invalid, s, user_envelope};
 use serde_json::{value::RawValue, Value};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, Row, StatementFailure};
@@ -70,7 +70,6 @@ pub async fn imap_put(
                 &body.exposed_tag_ids,
                 &body.folder_separator,
             ],
-            Some(command("imap.put")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -158,7 +157,6 @@ pub async fn view_put(
             deadline(),
             &crate::sql::VIEW_PREFS_PUT,
             &[&uid, &prefs],
-            Some(command("view.put")),
             |rows| rows.first().map(|_| ()).ok_or_else(invalid),
         )
         .await
@@ -208,7 +206,6 @@ pub async fn undo_put(
             deadline(),
             &crate::sql::UNDO_DELAY_PUT,
             &[&uid, &delay],
-            Some(command("undo.put")),
             |rows| rows.first().map(|_| ()).ok_or_else(invalid),
         )
         .await
@@ -258,7 +255,6 @@ pub async fn newsletter_put(
             deadline(),
             &crate::sql::NEWSLETTER_PUT,
             &[&uid, &patch],
-            Some(command("newsletter.put")),
             |rows| rows.first().map(|_| ()).ok_or_else(invalid),
         )
         .await
@@ -329,7 +325,6 @@ pub async fn signature_put(
             deadline(),
             &crate::sql::SIGNATURE_PUT,
             &[&uid, &alias, &html, &text, &is_default, &default_for],
-            Some(command("signature.put")),
             |rows| first_i64(&rows).map(|id| id >= 0),
         )
         .await
@@ -350,7 +345,6 @@ pub async fn signature_delete(
             deadline(),
             &crate::sql::SIGNATURE_DELETE,
             &[&uid, &id],
-            Some(command("signature.delete")),
             |rows| first_i64(&rows).map(|n| n > 0),
         )
         .await

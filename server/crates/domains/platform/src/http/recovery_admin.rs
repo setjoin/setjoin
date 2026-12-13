@@ -287,9 +287,7 @@ async fn incident_mutation(
             setjoin_pg::Rejection::Statement(error) | setjoin_pg::Rejection::Body(error),
         ) => refused(&error, r, c, id),
         CommandOutcome::RolledBack(_) => problem(500, "recovery control operation failed", c, id),
-        CommandOutcome::Unknown { operation } => {
-            unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-        }
+        CommandOutcome::Unknown { .. } => unknown_outcome(c.scheme, id),
     }
 }
 
@@ -535,9 +533,7 @@ async fn open(
             setjoin_pg::Rejection::Statement(error) | setjoin_pg::Rejection::Body(error),
         ) => refused(&error, r, c, id),
         CommandOutcome::RolledBack(_) => problem(500, "recovery control operation failed", c, id),
-        CommandOutcome::Unknown { operation } => {
-            unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-        }
+        CommandOutcome::Unknown { .. } => unknown_outcome(c.scheme, id),
     }
 }
 
@@ -583,8 +579,6 @@ async fn accept(
             setjoin_pg::Rejection::Statement(error) | setjoin_pg::Rejection::Body(error),
         ) => refused(&error, r, c, id),
         CommandOutcome::RolledBack(_) => problem(500, "recovery control operation failed", c, id),
-        CommandOutcome::Unknown { operation } => {
-            unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-        }
+        CommandOutcome::Unknown { .. } => unknown_outcome(c.scheme, id),
     }
 }

@@ -778,9 +778,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                                 &id,
                             )
                         }
-                        CommandOutcome::Unknown { operation } => {
-                            return unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
                     };
                     let Some(generation) = positive_generation(&raw, "generation") else {
                         return c.problem(
@@ -841,9 +839,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         }
                         CommandOutcome::Committed(v) => c.problem(v.status, &v.detail, &id),
                         CommandOutcome::RolledBack(_) => c.problem(500, "update failed", &id),
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     };
                 }
                 Action::Plan => {
@@ -1374,9 +1370,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         CommandOutcome::RolledBack(e) => {
                             rejection(&e, "identity job cancel failed", &go_path, &c, &id)
                         }
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     };
                 }
                 Action::Decision => {
@@ -1493,9 +1487,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                         CommandOutcome::RolledBack(e) => {
                             rejection(&e, "identity conflict decision failed", &go_path, &c, &id)
                         }
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     };
                 }
                 _ => {}
@@ -1632,7 +1624,7 @@ fn finish_generation(
     let raw = match outcome {
         CommandOutcome::Committed(raw) => raw.unwrap_or_default(),
         CommandOutcome::RolledBack(e) => return rejection(&e, failed, go_path, c, id),
-        CommandOutcome::Unknown { operation } => return unknown_outcome(operation, c, id),
+        CommandOutcome::Unknown { .. } => return unknown_outcome(c, id),
     };
     let Some(generation) = positive_generation(&raw, "generation") else {
         return c.problem(500, invalid, id);
@@ -1782,19 +1774,8 @@ pub(crate) fn rejection(
     }
 }
 
-pub(crate) fn unknown_outcome(
-    operation: setjoin_contracts::ids::OperationId,
-    c: &RequestContext,
-    id: &str,
-) -> Response<Body> {
-    let mut response = c.problem(503, "operation outcome unknown", id);
-    response.headers_mut().insert(
-        "x-operation-id",
-        setjoin_pg::operation_hex(operation)
-            .parse()
-            .expect("operation"),
-    );
-    response
+pub(crate) fn unknown_outcome(c: &RequestContext, id: &str) -> Response<Body> {
+    c.problem(503, "operation outcome unknown", id)
 }
 
 /// `writeIdentityRawJSON`: strong ETag over the body, 304 on a matching

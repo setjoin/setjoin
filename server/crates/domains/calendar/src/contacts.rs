@@ -108,7 +108,6 @@ pub async fn write_contact(
                 &contact.anniversary,
                 &upsert,
             ],
-            None,
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, i64>(0).ok())
@@ -144,7 +143,6 @@ pub async fn remove_contact(
             deadline(),
             &crate::sql::REMOVE_CONTACT,
             &[&owner, &book, &uid],
-            None,
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, i64>(0).ok())
@@ -179,7 +177,6 @@ pub async fn notify_import(
             deadline(),
             &crate::sql::NOTIFY_IMPORT,
             &[&owner],
-            None,
             |_| Ok(()),
         )
         .await

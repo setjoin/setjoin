@@ -1,7 +1,7 @@
 //! Conditional access (F03) slice `remaining`: the user-risk dashboard routes. Both run on
 //! `AdminWorkerPool` via `TxFactory` (`AdminReadTx` / `AdminWriteTx<Unaudited -> Audited>`).
 use super::policies::compact;
-use super::{command, deadline, done, envelope, invalid, s, sql};
+use super::{deadline, done, envelope, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_pg::{AuditEvent, CommandOutcome, Rejection, StatementFailure};
 
@@ -75,14 +75,10 @@ pub async fn reset(
     if !ip.is_empty() {
         audit = audit.with_ip(ip);
     }
-    let mut tx = match tx.record_audit(&audit).await {
+    let tx = match tx.record_audit(&audit).await {
         Ok(tx) => tx,
         Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
     };
-    if let Err(e) = tx.record_receipt(command("user_risk_reset")).await {
-        let _ = tx.rollback().await;
-        return CommandOutcome::RolledBack(Rejection::Statement(e));
-    }
     match tx.commit().await {
         CommandOutcome::Committed(()) => CommandOutcome::Committed(true),
         CommandOutcome::RolledBack(r) => CommandOutcome::RolledBack(r),

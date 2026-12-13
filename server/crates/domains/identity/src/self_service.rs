@@ -9,38 +9,13 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{Digest, OperationId},
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, StatementFailure};
+use setjoin_pg::{CommandOutcome, StatementFailure};
 use sha2::{Digest as _, Sha256};
 use std::time::{Duration, Instant};
 
-fn actor_bound_operation(operation: [u8; 16], actor: i64) -> OperationId {
-    let mut op_hex = String::with_capacity(32);
-    for b in operation {
-        use std::fmt::Write as _;
-        let _ = write!(&mut op_hex, "{b:02x}");
-    }
-    let digest = Sha256::digest(format!("{op_hex}:{actor}").as_bytes());
-    let mut bound = [0u8; 16];
-    bound.copy_from_slice(&digest[..16]);
-    OperationId(bound)
-}
-
-fn preserve_operation_id<T>(
-    outcome: CommandOutcome<T, StatementFailure>,
-    operation: [u8; 16],
-) -> CommandOutcome<T, StatementFailure> {
-    match outcome {
-        CommandOutcome::Committed(value) => CommandOutcome::Committed(value),
-        CommandOutcome::RolledBack(error) => CommandOutcome::RolledBack(error),
-        CommandOutcome::Unknown { .. } => CommandOutcome::Unknown {
-            operation: OperationId(operation),
-        },
-    }
-}
-
 fn user_envelope(user: &UserPrincipal, operation: [u8; 16], tag: &str) -> CommandEnvelope<()> {
     CommandEnvelope {
-        operation: actor_bound_operation(operation, user.user().get()),
+        operation: OperationId(operation),
         authority: AuthorityKey {
             actor: user.user(),
             scope: ResourceScope::User(user.user()),
@@ -124,17 +99,13 @@ pub async fn user_certificate_store(
             default_deadline(),
             &sql::SELF_SERVICE_L47,
             &[&user, &label, &cert, &key, &before, &after],
-            Some(ReceiptCommand {
-                family: "F21",
-                command: "self-service.cert.store",
-            }),
             |_| Ok(()),
         )
         .await
 }
 
 /// The reducer owns delete + survivor promotion as one atomic transaction.
-/// Failed phase verdicts abort this outer transaction too, leaving no receipt.
+/// Failed phase verdicts abort this outer transaction too.
 pub async fn user_certificate_delete(
     factory: &TxFactory,
     principal: &UserPrincipal,
@@ -143,8 +114,7 @@ pub async fn user_certificate_delete(
 ) -> CommandOutcome<(), StatementFailure> {
     let user = principal.user().get();
     let envelope = user_envelope(principal, operation, "self-service.cert.delete");
-    let receipt_op = envelope.operation;
-    let outcome = factory
+    factory
         .run_user_write(principal, &envelope, default_deadline(), async move |tx| {
             let rows = tx
                 .query_contract(&sql::SELF_SERVICE_L67, &[&user, &id])
@@ -160,18 +130,9 @@ pub async fn user_certificate_delete(
                     hint: None,
                 });
             }
-            tx.record_receipt(
-                receipt_op,
-                ReceiptCommand {
-                    family: "F21",
-                    command: "self-service.cert.delete",
-                },
-            )
-            .await?;
             Ok(())
         })
-        .await;
-    preserve_operation_id(outcome, operation)
+        .await
 }
 
 pub async fn user_certificate_default(
@@ -182,8 +143,7 @@ pub async fn user_certificate_default(
 ) -> CommandOutcome<(), StatementFailure> {
     let user = principal.user().get();
     let envelope = user_envelope(principal, operation, "self-service.cert.default");
-    let receipt_op = envelope.operation;
-    let outcome = factory
+    factory
         .run_user_write(principal, &envelope, default_deadline(), async move |tx| {
             let rows = tx
                 .query_contract(&sql::SELF_SERVICE_L83, &[&user, &id])
@@ -199,18 +159,9 @@ pub async fn user_certificate_default(
                     hint: None,
                 });
             }
-            tx.record_receipt(
-                receipt_op,
-                ReceiptCommand {
-                    family: "F21",
-                    command: "self-service.cert.default",
-                },
-            )
-            .await?;
             Ok(())
         })
-        .await;
-    preserve_operation_id(outcome, operation)
+        .await
 }
 
 pub async fn user_certificates(
@@ -301,16 +252,12 @@ pub async fn recipient_certificate_store(
             default_deadline(),
             &sql::SELF_SERVICE_L150,
             &[&user, &email, &cert, &fingerprint, &before, &after, &label],
-            Some(ReceiptCommand {
-                family: "F21",
-                command: "self-service.recipient.store",
-            }),
             |_| Ok(()),
         )
         .await
 }
 
-/// One ownership-scoped DELETE; a missing row aborts the infrastructure receipt.
+/// A missing row aborts the ownership-scoped DELETE.
 pub async fn recipient_certificate_delete(
     factory: &TxFactory,
     principal: &UserPrincipal,
@@ -319,8 +266,7 @@ pub async fn recipient_certificate_delete(
 ) -> CommandOutcome<(), StatementFailure> {
     let user = principal.user().get();
     let envelope = user_envelope(principal, operation, "self-service.recipient.delete");
-    let receipt_op = envelope.operation;
-    let outcome = factory
+    factory
         .run_user_write(principal, &envelope, default_deadline(), async move |tx| {
             let rows = tx
                 .query_contract(&sql::SELF_SERVICE_L164, &[&user, &id])
@@ -340,18 +286,9 @@ pub async fn recipient_certificate_delete(
                     });
                 }
             }
-            tx.record_receipt(
-                receipt_op,
-                ReceiptCommand {
-                    family: "F21",
-                    command: "self-service.recipient.delete",
-                },
-            )
-            .await?;
             Ok(())
         })
-        .await;
-    preserve_operation_id(outcome, operation)
+        .await
 }
 
 /// Latest non-completed job owned by the actor (#327).
@@ -411,10 +348,6 @@ pub async fn migration_history_delete(
             default_deadline(),
             &sql::SELF_MIGRATION_HISTORY_DELETE,
             &[&user],
-            Some(ReceiptCommand {
-                family: "F21",
-                command: "self-service.migration.delete",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, i64>(0).ok())
@@ -509,10 +442,6 @@ pub async fn migration_job_insert(
             default_deadline(),
             &sql::SELF_MIGRATION_JOB_INSERT,
             &[&user, &source, &config, &mailbox, &strategy],
-            Some(ReceiptCommand {
-                family: "F21",
-                command: "self-service.migration.start",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, Option<i64>>(0).ok())
@@ -626,10 +555,6 @@ pub async fn webhook_create(
             default_deadline(),
             &sql::SELF_WEBHOOK_CREATE,
             &[&user, &url, &events, &sealed, &key],
-            Some(ReceiptCommand {
-                family: "F21",
-                command: "self-service.webhook.create",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())
@@ -659,10 +584,6 @@ pub async fn webhook_delete(
             default_deadline(),
             &sql::SELF_WEBHOOK_DELETE,
             &[&user, &id],
-            Some(ReceiptCommand {
-                family: "F21",
-                command: "self-service.webhook.delete",
-            }),
             |rows| {
                 Ok(rows
                     .first()
@@ -747,10 +668,6 @@ pub async fn app_password_create(
             default_deadline(),
             &sql::SELF_SERVICE_L418,
             &[&user, &name, &label, &hash],
-            Some(ReceiptCommand {
-                family: "F21",
-                command: "self-service.app.create",
-            }),
             |_| Ok(()),
         )
         .await;
@@ -780,10 +697,6 @@ pub async fn app_password_revoke(
             default_deadline(),
             &sql::SELF_SERVICE_L454,
             &[&user, &id],
-            Some(ReceiptCommand {
-                family: "F21",
-                command: "self-service.app.revoke",
-            }),
             |rows| Ok(!rows.is_empty()),
         )
         .await
@@ -1000,10 +913,6 @@ pub async fn read_receipt(
             default_deadline(),
             &sql::SELF_READ_RECEIPT_SEND,
             &[&mb_id, &message, &email, &consent],
-            Some(ReceiptCommand {
-                family: "F21",
-                command: "self-service.read-receipt",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, String>(0).ok())

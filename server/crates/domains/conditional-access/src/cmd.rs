@@ -1,5 +1,5 @@
 //! Shared admin reducer-contract helpers for `setjoin-conditional-access` (F03).
-use super::{command, deadline, envelope, invalid, sql};
+use super::{deadline, envelope, invalid, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_pg::{CommandOutcome, Rejection, Row, StatementFailure, ToSql};
 use setjoin_sql_catalog::SqlContract;
@@ -18,11 +18,9 @@ pub(crate) enum PolicyLock<'a> {
 
 /// Run a `ReducerWritesCoreAudit` admin reducer contract through `TxFactory`,
 /// binding `$1 = p_actor` from `admin`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_audited<T>(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
-    name: &'static str,
     operation: [u8; 16],
     payload: &str,
     contract: &'static SqlContract,
@@ -37,7 +35,6 @@ pub(crate) async fn run_audited<T>(
             deadline(),
             contract,
             rest_values,
-            Some(command(name)),
             |rows, _audited| decode(&rows),
         )
         .await
@@ -51,7 +48,6 @@ pub(crate) async fn run_audited<T>(
 pub(crate) async fn run_checked_audited<T>(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
-    name: &'static str,
     operation: [u8; 16],
     payload: &str,
     lock: PolicyLock<'_>,
@@ -107,7 +103,7 @@ pub(crate) async fn run_checked_audited<T>(
         .execute_audited_reducer_contract(write_contract, write_rest_values)
         .await
     {
-        Ok(setjoin_pg::AdminReducerOutcome::Audited { mut tx, rows }) => {
+        Ok(setjoin_pg::AdminReducerOutcome::Audited { tx, rows }) => {
             let value = match decode(&rows) {
                 Ok(v) => v,
                 Err(e) => {
@@ -115,10 +111,6 @@ pub(crate) async fn run_checked_audited<T>(
                     return CommandOutcome::RolledBack(Rejection::Body(e));
                 }
             };
-            if let Err(e) = tx.record_receipt(command(name)).await {
-                let _ = tx.rollback().await;
-                return CommandOutcome::RolledBack(Rejection::Statement(e));
-            }
             match tx.commit().await {
                 CommandOutcome::Committed(()) => CommandOutcome::Committed(value),
                 CommandOutcome::RolledBack(r) => CommandOutcome::RolledBack(r),
@@ -126,7 +118,9 @@ pub(crate) async fn run_checked_audited<T>(
             }
         }
         Ok(setjoin_pg::AdminReducerOutcome::NoOp { tx, rows }) => {
-            let _ = tx.rollback().await;
+            if let Err(e) = tx.rollback().await {
+                return CommandOutcome::RolledBack(Rejection::Statement(e));
+            }
             match decode(&rows) {
                 Ok(value) => CommandOutcome::Committed(value),
                 Err(e) => CommandOutcome::RolledBack(Rejection::Body(e)),

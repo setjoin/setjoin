@@ -473,9 +473,12 @@ public-only SM2 verification without `JWT_SECRET` or an SM2 private key.
 - `TxFactory` exposes distinct capability-typed helpers (`run_mailbox_effect_write(&MutateCapability)`,
   `run_mailbox_submit_effect_write(&SubmitCapability)`, `run_calendar_locked_tx(&CalendarCapability)`,
   `run_mailbox_locked_tx(&MutateCapability)`, `run_user_effect_write(&UserPrincipal)`,
-  `lookup_{mailbox,user}_command`) plus a `pub(crate)` pre-auth credential-proof seam
-  (`begin_pre_auth_read` / `run_pre_auth_read_contract`, exposed strictly on `PolicyGate`
-  via `PolicyGate::with_tx_factory` and banned in `crates/domains/*`).
+  `lookup_submission(&SubmitCapability, OperationId)`). Only current submit
+  authority can look up a JMAP submission. Ordinary mutations retain principal
+  validation, operation locks and audit requirements without a receipt input.
+- A `pub(crate)` pre-auth credential-proof seam
+  (`begin_pre_auth_read` / `run_pre_auth_read_contract`) is exposed strictly on `PolicyGate`
+  via `PolicyGate::with_tx_factory` and banned in `crates/domains/*`.
 - `GroupResolver::subscribe_listen_hub` subscribes to `group_membership_changed` over
   `#543a`'s single-backend `ListenHub`. It caches only while the membership listener
   and its PostgreSQL connection are live. Disconnects, reconnects and listener shutdown

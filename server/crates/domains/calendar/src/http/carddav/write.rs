@@ -139,13 +139,7 @@ pub(super) async fn handle(
             };
             return empty(failure(&result[failures][&key]), id);
         }
-        CommandOutcome::Unknown { operation } => {
-            return crate::http::unknown_outcome(
-                &setjoin_pg::operation_hex(operation),
-                c.scheme,
-                &id,
-            )
-        }
+        CommandOutcome::Unknown { .. } => return crate::http::unknown_outcome(c.scheme, &id),
         CommandOutcome::RolledBack(_) => return empty(500, id),
     };
     let mut response = empty(

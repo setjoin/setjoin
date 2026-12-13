@@ -394,7 +394,7 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
             let failed = |e: CommandOutcome<(), setjoin_pg::StatementFailure>| match e {
                 CommandOutcome::Committed(()) => raw_ok(),
                 CommandOutcome::RolledBack(_) => c.problem(500, "database error", &id),
-                CommandOutcome::Unknown { operation } => unknown_outcome(operation, &c, &id),
+                CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
             };
             let path = r.uri().path().to_owned();
             // Known reducer validation failures carry a route-specific detail.
@@ -409,7 +409,7 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                     c.problem(400, business.map_or("", |b| b.1), &id)
                 }
                 CommandOutcome::RolledBack(_) => c.problem(500, "database error", &id),
-                CommandOutcome::Unknown { operation } => unknown_outcome(operation, &c, &id),
+                CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
             };
             match what {
                 Action::ImapGet => loaded(db::imap_get(&factory, &user).await),
@@ -457,9 +457,7 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                     match db::undo_put(&factory, &user, delay, operation).await {
                         CommandOutcome::Committed(()) => json(db::undo_body(delay)),
                         CommandOutcome::RolledBack(_) => c.problem(500, "database error", &id),
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::NewsletterGet => loaded(db::newsletter_get(&factory, &user).await),
@@ -528,9 +526,7 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                             c.problem(400, "signature limit reached", &id)
                         }
                         CommandOutcome::RolledBack(_) => c.problem(500, "database error", &id),
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::NotificationGet => loaded(prefs::notification_get(&factory, &user).await),
@@ -744,9 +740,7 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                                     c.problem(500, "sync preferences update failed", &id)
                                 })
                         }
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::SessionsList => {
@@ -796,9 +790,7 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                         CommandOutcome::RolledBack(_) => {
                             c.problem(500, "failed to update profile", &id)
                         }
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::QuotaGet => match profile::quota_get(&factory, &user).await {
@@ -819,27 +811,21 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                             c.problem(404, "not found", &id)
                         }
                         CommandOutcome::RolledBack(_) => c.problem(500, "database error", &id),
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::SessionsRevokeAll => {
                     match security::sessions_revoke_all(&factory, &user, operation).await {
                         CommandOutcome::Committed(()) => json(status_body("revoked-all")),
                         CommandOutcome::RolledBack(_) => c.problem(500, "database error", &id),
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::SecureAccount => {
                     match security::secure_account(&factory, &user, &client_ip, operation).await {
                         CommandOutcome::Committed(()) => json(status_body("secured")),
                         CommandOutcome::RolledBack(_) => c.problem(500, "database error", &id),
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::SignatureDelete => {
@@ -854,9 +840,7 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                             c.problem(404, "signature not found", &id)
                         }
                         CommandOutcome::RolledBack(_) => c.problem(500, "database error", &id),
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
             }

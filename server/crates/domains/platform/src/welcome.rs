@@ -1,6 +1,6 @@
 //! Platform slice `system-features`, group `welcome-email`: the org-wide welcome message
 //! (`/admin/system/welcome-email*`), Go's `WelcomeEmailHandler`.
-use super::{command, deadline, done, envelope, invalid, s, sql};
+use super::{deadline, done, envelope, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 use std::collections::BTreeMap;
@@ -104,7 +104,6 @@ pub async fn put(
             deadline(),
             &sql::WELCOME_PUT,
             &[&value, &actor_id],
-            Some(command("welcome_email_set")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())

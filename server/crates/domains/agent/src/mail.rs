@@ -725,7 +725,6 @@ pub async fn mail_upsert_draft(
             deadline(),
             &sql::MAIL_UPSERT_DRAFT,
             &[&mb_id, &uid, &draft_id_opt, &payload_json],
-            None,
             parse_reducer_json_owned,
         )
         .await;
@@ -954,7 +953,6 @@ pub async fn mail_organize(
             deadline(),
             &sql::MAIL_ORGANIZE,
             &[&mb_id, &uid, &msg_ids, &ops_json],
-            None,
             parse_reducer_json_owned,
         )
         .await;

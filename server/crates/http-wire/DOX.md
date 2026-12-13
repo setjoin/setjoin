@@ -9,8 +9,10 @@ a canonical title, public detail and an empty instance. Use `instance_problem`
 for a request path or `render_problem` for a typed or translated problem.
 The reducer adapter retains typed business codes. Preserve optional
 `remediation`, `remediation_tou_id`, `holderId` and `retryable`, including
-explicit false. Unknown commits use HTTP 503 with an operation ID. Never
-project database messages, hints, tokens or private input into error text.
+explicit false. On an unknown commit, `unknown_outcome` and `unknown_commit`
+return HTTP 503 with the request ID. Only `unknown_effect` adds
+`X-Operation-ID` for a durable effect with an authorized lookup.
+Never project database messages, hints, tokens or private input into error text.
 
 A typed response may flatten the shared problem into a fixed extension
 schema. Keep the standard fields intact. The [conditional access preview](../domains/conditional-access/DOX.md)

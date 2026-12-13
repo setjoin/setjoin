@@ -313,8 +313,8 @@ impl JmapCommands {
                         ctx.identity.proto,
                         a.request_id.clone(),
                     ),
-                    CommandOutcome::Unknown { operation } => {
-                        crate::http::errors::unknown_outcome(operation, ctx, rid)
+                    CommandOutcome::Unknown { .. } => {
+                        crate::http::errors::unknown_outcome(ctx, rid)
                     }
                     CommandOutcome::RolledBack(Rejection::Statement(failure)) => status_problem(
                         super::submission_actions::reducer_status(failure.sqlstate.as_deref()),
@@ -539,8 +539,8 @@ impl JmapCommands {
         )
         .await
         {
-            CommandOutcome::Unknown { operation } => {
-                return crate::http::errors::unknown_outcome(operation, ctx, rid)
+            CommandOutcome::Unknown { .. } => {
+                return crate::http::errors::unknown_outcome(ctx, rid)
             }
             CommandOutcome::Committed(()) => {}
             // #310: do not report 200 "unsubscribed" when audit/sender-block write fails.

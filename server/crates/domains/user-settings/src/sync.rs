@@ -1,5 +1,5 @@
 //! `PUT /user/offline/sync-preferences` (#307).
-use super::{command, deadline, invalid, mailbox_envelope};
+use super::{deadline, invalid, mailbox_envelope};
 use serde_json::Value;
 use setjoin_authz::principals::{MutateCapability, ReadCapability, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
@@ -123,7 +123,6 @@ pub async fn put(
                 &p.network,
                 &p.prefetch,
             ],
-            Some(command("sync.put")),
             |rows| rows.first().map(|_| ()).ok_or_else(invalid),
         )
         .await

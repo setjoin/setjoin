@@ -29,12 +29,12 @@ queries derive identity from verified context. Database rules R1–R4 apply.
 
 ## Transactions and storage
 
-HTTP mutations call their reducers through `setjoin_pg::run_receipted_command`.
-Its trusted `$1` to `$3` are mailbox, actor and operation ID. Targets start at
-`$4`. Data, audit, state, notifications and the operation receipt commit
+HTTP mutations call scoped reducers through `TxFactory`. The trusted
+`$1` to `$3` bindings are mailbox, actor and internal operation ID.
+Targets start at `$4`. Data, audit, state and notifications commit
 together. A definite rollback uses the reducer's error classification.
-Unknown returns 503 with `X-Operation-ID`. Use `lookup_command` to resolve the
-outcome before inferring success from deduplication or a no-op.
+An unknown outcome returns 503 without a lookup ID. Deduplication or a
+no-op cannot by itself establish an earlier commit.
 
 | HTTP operation | Reducer and external effects |
 | --- | --- |
@@ -93,7 +93,6 @@ Missing objects and interrupted reads return an error to the Chat adapter
 before it sends HTTP headers. See `suite_chat` tests under `chat_messages::image_`.
 
 Blob GET checks the actor's mail attachments and linked personal contact photos.
-It also checks HR receipt requester, approver, governed-role and super-admin access.
 Unknown or malformed hashes return 404. Malformed URL encoding returns 400 before
 storage access. Cold objects smaller than 10 MiB buffer once, falling back to
 streaming if the buffered read fails after `head_object`. The cache has a
@@ -128,8 +127,8 @@ send_as, send_on_behalf and full_access admit the exact selected shared mailbox,
 while manage_calendar alone does not. Each request rechecks grants, so revocation
 denies the next range or conditional read before any bytes or 304. Own attachments
 remain readable across the actor's mailboxes even with another account selector.
-Normal `/api/blobs` accepts an owned mail attachment, an authorized HR receipt
-or an avatar linked through the user's personal address book and verified by
+Normal `/api/blobs` accepts an owned mail attachment or an avatar
+linked through the user's personal address book and verified by
 `blob_uploaded_by`. An upload alone gives no download authority. Deduplicated
 uploads record each additional uploader without a second quota charge. Only the
 linked contact is a GC root for its photo.
@@ -181,7 +180,7 @@ Before readiness, `WorkerSupervisor::boot` verifies that the worker credential
 can see roots across tenants. Without that privilege startup fails closed.
 See `blob_cleanup_refuses_a_credential_without_bypassrls`.
 
-See [RECEIPTS.md](RECEIPTS.md) for operation receipts, protected audits and WORM retry handoff (#419).
+See [RECEIPTS.md](RECEIPTS.md) for recovery evidence, protected audits and WORM retry handoff (#419).
 
 ## Mark-and-Sweep S3 Blob GC (#550 V292, #551 V293)
 

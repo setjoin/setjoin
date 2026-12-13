@@ -22,7 +22,7 @@ F05 covers `mailboxes` (19 routes), `migration` (16 routes),
 - Reads run on the request pool (`mailbox_effective_type`, tag-sourced folder
   counts). `ListFolders` reads nullable `role` as `""` so user-created folders
   are included (#206). Reject the entire list if any row fails to decode.
-- Create and update use one receipted statement each. The target domain
+- Create and update use one statement each. The target domain
   and admin scope are checked together. Create defaults a missing or nonpositive
   `quotaBytes` to 50 GiB (#206). Delete uses `rust_admin_mailbox_delete` on the
   worker credential. Folder writes call `rust_admin_folder_*`. A nonpositive
@@ -40,8 +40,8 @@ F05 covers `mailboxes` (19 routes), `migration` (16 routes),
   delete return 204 for a missing folder. The tests cover integer boundaries.
 - The eight lifecycle console routes each use one reducer call on the worker
   credential (`mailbox_lifecycle_*`, `mailbox_retained_list`, `mailbox_purge_*`).
-  Reads return the reducer's JSONB text. A failed write rolls back without
-  publishing its receipt. `lifecycle::classify` maps BZ300-BZ313 and the approval
+  Reads return the reducer's JSONB text. A refused write rolls back.
+  `lifecycle::classify` maps BZ300-BZ313 and the approval
   codes BZ106-BZ110. Other failures return a fixed per-route 500. Decode a
   single strict JSON value up to 64 KiB. A decode failure returns a 400 Problem.
   Lifecycle checks bind the idempotency digest to the exact request fields
@@ -75,7 +75,7 @@ Authority revocation stops the stream.
 - MBOX splits on `From ` lines longer than five bytes and the message index
   counts skipped blanks. EML permits an empty message. ZIP limits are 10,000
   entries, 128 MiB per entry, 2 GiB total and ratio 100. Skip other suffixes.
-  Store raw bytes by SHA-256 as `message/rfc822` before the receipted reducer
+  Store raw bytes by SHA-256 as `message/rfc822` before the reducer
   call. The core `mailbox.import` audit is a separate best-effort statement.
   The result reports the imported count and failures.
 - `mimeutil` re-exports `setjoin-mime` for import and migration. It supports
@@ -104,8 +104,8 @@ Provider tests isolate all external dependencies.
 - Reads require a mail console grant and writes and consent start require
   `mail.pipeline`. Domain-scoped admins receive a `console.denied` audit row.
   `migration_jobs` and `system_config` are installation-wide resources.
-  Verify organization-wide access and the actor on every receipted write.
-- Writes are one receipted statement each (job delete, profile upsert/delete) or the existing
+  Verify organization-wide access and the actor on every write.
+- Writes are one statement each (job delete, profile upsert/delete) or the existing
   `m365_consent_state_mint` reducer for the actor (consent start). The callback uses
   `m365_consent_state_consume` before verification and `m365_consent_complete` afterwards;
   source-identity auxiliary projection uses the atomic wrapper documented in `MICROSOFT.md`.
@@ -125,7 +125,7 @@ Use `cargo test --locked -p setjoind --test suite_calendar_mail` with the
 `mailboxes::`, `mailbox_io::` or `migration::` filter on the assigned
 disposable database. The tests send real HTTP requests, including initial
 and repeat calls. They check complete replies, scoped PG rows, state,
-idempotency, receipts, audit and notifications. Lifecycle tests cover
+idempotency, absence of operation receipts, audit and notifications. Lifecycle tests cover
 approval, retention and generation changes. Import/export uses a stateful
 object-store fixture and checks the full sequence of calls. Migration
 checks consent redirects against persisted state and the returned cookie.

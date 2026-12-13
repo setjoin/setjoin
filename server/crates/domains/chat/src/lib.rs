@@ -12,7 +12,7 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{ActorId, Digest, Generation, OperationId},
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, SqlContract, StatementFailure, ToSql};
+use setjoin_pg::{CommandOutcome, SqlContract, StatementFailure, ToSql};
 use sha2::{Digest as _, Sha256};
 use std::time::{Duration, Instant};
 
@@ -42,13 +42,6 @@ pub(crate) fn envelope(
     }
 }
 
-pub(crate) fn receipt(command: &'static str) -> ReceiptCommand {
-    ReceiptCommand {
-        family: "F12",
-        command,
-    }
-}
-
 fn result_error() -> StatementFailure {
     StatementFailure {
         hint: None,
@@ -67,25 +60,17 @@ async fn compliance_command(
 ) -> CommandOutcome<(), StatementFailure> {
     let env = envelope(user.user(), user.generation(), operation, name);
     factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            contract,
-            values,
-            Some(receipt(name)),
-            |rows| {
-                if rows.is_empty() {
-                    Err(StatementFailure {
-                        hint: None,
-                        sqlstate: Some("42501".into()),
-                        message: "compliance authority changed".into(),
-                    })
-                } else {
-                    Ok(())
-                }
-            },
-        )
+        .run_user_write_contract_pipelined(user, &env, deadline(), contract, values, |rows| {
+            if rows.is_empty() {
+                Err(StatementFailure {
+                    hint: None,
+                    sqlstate: Some("42501".into()),
+                    message: "compliance authority changed".into(),
+                })
+            } else {
+                Ok(())
+            }
+        })
         .await
 }
 

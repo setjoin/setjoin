@@ -24,8 +24,8 @@ mailbox and rule row locks whenever a program is supplied or the resulting rule
 is enabled for server execution. Send-time actions
 are reserved for admin rules. Each personal mutation writes a mailbox audit row,
 bumps the Rule token and enqueues one owner-only sync bell in the same transaction.
-Retroactive apply calls `rules_apply_retroactive` in a mailbox write transaction
-with an operation receipt. The reducer authenticates the mailbox owner and
+Retroactive apply calls `rules_apply_retroactive` in a mailbox write transaction.
+The reducer authenticates the mailbox owner and
 deduplicates before enforcing the three-active-sweep limit across current and
 legacy sweeps. A duplicate returns 202 with its existing handle. A new request at
 the limit returns 429. Status reads prefer `rules_retro_sweeps` and include the

@@ -104,7 +104,6 @@ struct Error {
     kind: &'static str,
     detail: &'static str,
     title: Option<&'static str>,
-    operation: Option<setjoin_contracts::ids::OperationId>,
 }
 
 impl Error {
@@ -114,7 +113,6 @@ impl Error {
             kind,
             detail,
             title: None,
-            operation: None,
         }
     }
 
@@ -138,15 +136,12 @@ impl Error {
         Self::new(503, "service-unavailable", "service unavailable")
     }
 
-    fn unknown(operation: setjoin_contracts::ids::OperationId) -> Self {
-        Self {
-            operation: Some(operation),
-            ..Self::new(
-                503,
-                "operation-outcome-unknown",
-                "operation outcome unknown",
-            )
-        }
+    fn unknown() -> Self {
+        Self::new(
+            503,
+            "operation-outcome-unknown",
+            "operation outcome unknown",
+        )
     }
 
     fn write(reason: Rejection<StatementFailure>) -> Self {
@@ -730,7 +725,7 @@ impl RuleRequest {
     fn committed(outcome: CommandOutcome<String, StatementFailure>) -> Result<String, Error> {
         match outcome {
             CommandOutcome::Committed(value) => Ok(value),
-            CommandOutcome::Unknown { operation } => Err(Error::unknown(operation)),
+            CommandOutcome::Unknown { .. } => Err(Error::unknown()),
             CommandOutcome::RolledBack(reason) => Err(Error::write(reason)),
         }
     }
@@ -742,7 +737,7 @@ impl RuleRequest {
     ) -> Result<String, Error> {
         match outcome {
             CommandOutcome::Committed(value) => Ok(value),
-            CommandOutcome::Unknown { operation } => Err(Error::unknown(operation)),
+            CommandOutcome::Unknown { .. } => Err(Error::unknown()),
             CommandOutcome::RolledBack(Rejection::Body(CappedError::CapReached)) => Err(limit),
             CommandOutcome::RolledBack(
                 Rejection::Statement(error) | Rejection::Body(CappedError::Statement(error)),
@@ -794,7 +789,7 @@ impl RuleRequest {
     }
 
     fn render(&self, error: Error) -> Response<Body> {
-        let mut response = typed(
+        typed(
             &self.r,
             &self.context,
             &self.id,
@@ -802,13 +797,7 @@ impl RuleRequest {
             error.kind,
             error.detail,
             error.title,
-        );
-        if let Some(operation) = error.operation {
-            if let Ok(value) = setjoin_pg::operation_hex(operation).parse() {
-                response.headers_mut().insert("x-operation-id", value);
-            }
-        }
-        response
+        )
     }
 }
 

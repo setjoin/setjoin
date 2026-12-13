@@ -194,9 +194,7 @@ pub async fn handle_authorized(
             match storage.cancel_migration(factory, admin, migration).await {
                 Ok(body) => reply(body, 200),
                 Err(StorageFailure::Problem(status, detail)) => problem(status, &detail),
-                Err(StorageFailure::Unknown(operation)) => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-                }
+                Err(StorageFailure::Unknown(_)) => unknown_outcome(c.scheme, id),
             }
         }
         Action::MigrateStart => {
@@ -215,9 +213,7 @@ pub async fn handle_authorized(
             {
                 Ok(body) => reply(body, 202),
                 Err(StorageFailure::Problem(status, detail)) => problem(status, &detail),
-                Err(StorageFailure::Unknown(operation)) => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-                }
+                Err(StorageFailure::Unknown(_)) => unknown_outcome(c.scheme, id),
             }
         }
         Action::DrScanStart => {
@@ -230,9 +226,7 @@ pub async fn handle_authorized(
             {
                 Ok(body) => reply(body, 202),
                 Err(StorageFailure::Problem(status, detail)) => problem(status, &detail),
-                Err(StorageFailure::Unknown(operation)) => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-                }
+                Err(StorageFailure::Unknown(_)) => unknown_outcome(c.scheme, id),
             }
         }
         Action::DrReconcile => {
@@ -256,9 +250,7 @@ pub async fn handle_authorized(
                     id,
                 ),
                 Err(StorageFailure::Problem(status, detail)) => problem(status, &detail),
-                Err(StorageFailure::Unknown(operation)) => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-                }
+                Err(StorageFailure::Unknown(_)) => unknown_outcome(c.scheme, id),
             }
         }
         Action::StorageStatus => {
@@ -304,9 +296,7 @@ pub async fn handle_authorized(
                     problem(404, "row not found or not dead-lettered")
                 }
                 CommandOutcome::RolledBack(_) => db_error(),
-                CommandOutcome::Unknown { operation } => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-                }
+                CommandOutcome::Unknown { .. } => unknown_outcome(c.scheme, id),
             }
         }
         Action::BulkDetail => {
@@ -330,9 +320,7 @@ pub async fn handle_authorized(
                 CommandOutcome::Committed(false) => {
                     problem(409, "job not found or not in error state")
                 }
-                CommandOutcome::Unknown { operation } => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-                }
+                CommandOutcome::Unknown { .. } => unknown_outcome(c.scheme, id),
             }
         }
         Action::DrScanList => match storage_db::dr_scan_list(factory, admin).await {

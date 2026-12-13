@@ -179,7 +179,6 @@ fn contact_card_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             cx,
             &scope,
             set_sql!("jmap_contact"),
-            "contact_card.set",
             args.raw("create"),
             args.raw("update"),
             args.strings("destroy"),
@@ -220,7 +219,6 @@ fn contact_card_merge<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let raw = write(
             cx,
             &scope,
-            "contact_card.merge",
             write_sql!(FAMILY_CONTACT_MERGE),
             &[(&keep_id, Type::INT8), (&drop_id, Type::INT8)],
         )

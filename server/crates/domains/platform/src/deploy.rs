@@ -524,7 +524,6 @@ impl Inner {
                     crate::deadline(),
                     &crate::sql::DEPLOY_FENCE_SET,
                     &[&actor_id, &detail],
-                    Some(crate::command("deploy_fence_set")),
                     |_| Ok(()),
                 )
                 .await,
@@ -559,7 +558,6 @@ impl Inner {
                 crate::deadline(),
                 &crate::sql::DEPLOY_STEP_UPSERT,
                 &[&step.name, &db_status, &output, &error],
-                Some(crate::command("deployment_step_upsert")),
                 |_| Ok(()),
             )
             .await;

@@ -2,17 +2,15 @@
 
 See the [Blobs contract](DOX.md) for the storage and recovery routes.
 
-## Foundation receipts and protected audits
+## Recovery evidence and protected audits
 
-The shared [executor contract](../../pg/DOX.md#rust-operation-receipts-257265)
-owns V276's `rust_operation_receipts`, `ReceiptCommand` static family/command
-labels, `run_receipted_command` and `lookup_command`. Every F16 mutator uses its
-existing reducer name as command and `F16` as family. Record only successful
-transaction attempts, including reducer no-ops; a new attempt has a new operation
-ID. Failed decoding, receipt insertion or command execution rolls back together.
-Unknown retains the original ID for authenticated lookup; never replay it.
+The [executor contract](../../pg/DOX.md#mail-effect-receipts-257265779)
+keeps F16 mutations in scoped transactions. They do not write
+`rust_operation_receipts`. Preserve signed continuity receipts, recovery
+inventory, idempotency and WORM retry state. On uncertain commit, retain
+the affected objects and withhold success. Never replay the command.
 
-Check the receipt separately from the scoped business rows. Assert the
+Check the absence of operation receipts separately from business rows. Assert the
 response, committed state, audit, notifications and external operations
 for every call, including repeats and failed attempts.
 

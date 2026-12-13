@@ -2221,7 +2221,7 @@ async fn phase546a_tx_factory_pool_separation_rbac_proof_effect_helpers_and_list
     };
     use setjoin_pg::{
         AdminWorkerPool, AuditEvent, ColumnSpec, CommandOutcome, ListenHub, OperationLookup,
-        ReceiptCommand, RlsCheck, SqlAuditPosture, SqlContract, SqlScope, Type,
+        RlsCheck, SqlAuditPosture, SqlContract, SqlScope, Type,
     };
     use std::time::Instant;
 
@@ -2372,28 +2372,18 @@ async fn phase546a_tx_factory_pool_separation_rbac_proof_effect_helpers_and_list
         command: (),
     };
 
-    let cmd_mut = ReceiptCommand {
-        family: "authz546a",
-        command: "mutate_effect",
-    };
     let env_mut = mk_env(0xA1, mb_auth);
     let out_mut = factory
-        .run_mailbox_effect_write(
-            &mb_p.require_mutate().unwrap(),
-            cmd_mut,
-            &env_mut,
-            dl,
-            async |tx| {
-                let rows = tx
-                    .query(
-                        "SELECT (NOT r.rolsuper AND NOT r.rolbypassrls), current_user::text \
+        .run_mailbox_effect_write(&mb_p.require_mutate().unwrap(), &env_mut, dl, async |tx| {
+            let rows = tx
+                .query(
+                    "SELECT (NOT r.rolsuper AND NOT r.rolbypassrls), current_user::text \
                            FROM pg_roles r WHERE r.rolname = current_user",
-                        &[],
-                    )
-                    .await?;
-                Ok((rows[0].get::<_, bool>(0), rows[0].get::<_, String>(1)))
-            },
-        )
+                    &[],
+                )
+                .await?;
+            Ok((rows[0].get::<_, bool>(0), rows[0].get::<_, String>(1)))
+        })
         .await;
     match out_mut {
         CommandOutcome::Committed((non_bypass, role)) => {
@@ -2406,21 +2396,16 @@ async fn phase546a_tx_factory_pool_separation_rbac_proof_effect_helpers_and_list
     }
     assert_eq!(
         factory
-            .lookup_mailbox_command(&mb_p.require_read().unwrap(), env_mut.operation, cmd_mut)
+            .lookup_submission(&mb_p.require_submit().unwrap(), env_mut.operation)
             .await
             .unwrap(),
-        OperationLookup::Committed
+        OperationLookup::Absent,
     );
 
-    let cmd_sub = ReceiptCommand {
-        family: "authz546a",
-        command: "submit_effect",
-    };
     let env_sub = mk_env(0xA2, mb_auth);
     let out_sub = factory
         .run_mailbox_submit_effect_write(
             &mb_p.require_submit().unwrap(),
-            cmd_sub,
             &env_sub,
             dl,
             async |tx| {
@@ -2467,13 +2452,9 @@ async fn phase546a_tx_factory_pool_separation_rbac_proof_effect_helpers_and_list
         .await;
     assert!(matches!(out_lock, CommandOutcome::Committed(id) if id == alice.user));
 
-    let cmd_usr = ReceiptCommand {
-        family: "authz546a",
-        command: "user_effect",
-    };
     let env_usr = mk_env(0xA5, user_auth);
     let out_usr = factory
-        .run_user_effect_write(&user_p, cmd_usr, &env_usr, dl, async |tx| {
+        .run_user_effect_write(&user_p, &env_usr, dl, async |tx| {
             let rows = tx
                 .query(
                     "SELECT (NOT r.rolsuper AND NOT r.rolbypassrls), current_user::text \
@@ -2493,13 +2474,13 @@ async fn phase546a_tx_factory_pool_separation_rbac_proof_effect_helpers_and_list
         }
         other => panic!("expected Committed user effect write, got {other:?}"),
     }
-    assert_eq!(
-        factory
-            .lookup_user_command(&user_p, env_usr.operation, cmd_usr)
-            .await
-            .unwrap(),
-        OperationLookup::Committed
-    );
+    for op in [env_mut.operation, env_sub.operation, env_usr.operation] {
+        let markers: i64 = owner.query_one(
+            "SELECT count(*) FROM public.rust_operation_receipts WHERE operation_id = $1::text::uuid",
+            &[&setjoin_pg::operation_hex(op)],
+        ).await.unwrap().get(0);
+        assert_eq!(markers, 0);
+    }
 
     // 2. RBAC permission proofs + AdminWorkerPool execution (`setjoin_worker`).
     let dom_tok = jwt_for(domain_admin.user);
@@ -2634,14 +2615,6 @@ async fn phase546a_tx_factory_pool_separation_rbac_proof_effect_helpers_and_list
     let _ = listener_handle.await;
 
     // Clean up test fixtures.
-    for op in [env_mut.operation, env_sub.operation, env_usr.operation] {
-        let _ = owner
-            .execute(
-                "DELETE FROM public.rust_operation_receipts WHERE operation_id = $1::text::uuid",
-                &[&setjoin_pg::operation_hex(op)],
-            )
-            .await;
-    }
     let _ = owner
         .execute(
             "DELETE FROM user_group_members WHERE group_id = $1 AND user_id = $2",

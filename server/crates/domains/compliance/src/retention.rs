@@ -1,5 +1,5 @@
 //! Scoped retention policies and log configuration through `TxFactory`.
-use super::{command, deadline, envelope, finish, invalid, quote, sql};
+use super::{deadline, envelope, finish, invalid, quote, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -58,7 +58,6 @@ pub async fn create(
             deadline(),
             &sql::RETENTION_CREATE,
             &[&scope, &patch, &ip],
-            Some(command("retention.create")),
             |rows, audited| {
                 if audited {
                     rows.first()
@@ -94,7 +93,6 @@ pub async fn update(
             deadline(),
             &sql::RETENTION_UPDATE,
             &[&scope, &id, &patch, &ip],
-            Some(command("retention.update")),
             |rows, audited| {
                 if audited {
                     rows.first()
@@ -129,7 +127,6 @@ pub async fn delete(
             deadline(),
             &sql::RETENTION_DELETE,
             &[&scope, &id, &ip],
-            Some(command("retention.delete")),
             |rows, audited| {
                 if audited {
                     rows.first()
@@ -198,7 +195,6 @@ pub async fn log_set(
             deadline(),
             &sql::RETENTION_LOG_SET,
             &[&actor_id, &vals],
-            Some(command("retention.logs.set")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -230,7 +226,6 @@ pub async fn prune(
             deadline(),
             &sql::RETENTION_LOG_PRUNE,
             &[&actor_id],
-            Some(command("retention.prune")),
             |rows| {
                 let mut values = Vec::with_capacity(rows.len());
                 for row in rows {

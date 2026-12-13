@@ -2,7 +2,7 @@
 use crate::{sql, Failure, SetOutcome};
 use setjoin_authz::principals::{OwnerCapability, TxFactory, UserPrincipal};
 use setjoin_contracts::command::CommandEnvelope;
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Rejection, StatementFailure};
+use setjoin_pg::{CommandOutcome, Rejection, StatementFailure};
 
 #[derive(Default)]
 pub struct Primary {
@@ -114,10 +114,6 @@ pub async fn set(
             std::time::Instant::now() + std::time::Duration::from_secs(10),
             &sql::IDENTITY_SET,
             &[&mailbox, create, update, destroy],
-            Some(ReceiptCommand {
-                family: "jmap",
-                command: "identity.set",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())

@@ -117,7 +117,6 @@ pub async fn create_grant(
                 &token_prefix,
                 &client_ip,
             ],
-            None,
             |rows| parse_reducer_json(&rows),
         )
         .await;
@@ -202,7 +201,6 @@ pub async fn update_grant(
                 &req.allow_delegated_mailboxes,
                 &client_ip,
             ],
-            None,
             |rows| parse_reducer_json(&rows),
         )
         .await;
@@ -258,7 +256,6 @@ pub async fn revoke_grant(
             deadline(),
             &sql::REVOKE_GRANT,
             &[&uid, &grant_id_owned, &"user_revoked", &client_ip],
-            None,
             |rows| parse_reducer_json(&rows),
         )
         .await;

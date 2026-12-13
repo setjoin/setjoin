@@ -245,7 +245,6 @@ async fn context(
     let raw = write(
         cx,
         scope,
-        "continuity.context",
         write_sql!(FAMILY_CONTINUITY_CONTEXT_ISSUE),
         &[(&boot_epoch, Type::TEXT)],
     )
@@ -350,7 +349,6 @@ fn present<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let raw = write(
             cx,
             &scope,
-            "continuity.witness",
             write_sql!(FAMILY_CONTINUITY_CLIENT_WITNESS_RECORD),
             &[
                 (&digest, Type::TEXT),

@@ -1,9 +1,9 @@
 //! Admin identity (F01) slice `roles`: role groups, memberships, the permission
 //! catalog and a user's effective permissions.
-use super::{count as count_one, deadline, decode_rows, done, envelope, invalid, s, sql, FAMILY};
+use super::{count as count_one, deadline, decode_rows, done, envelope, invalid, s, sql};
 use serde_json::json;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Rejection, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, Rejection, Row, StatementFailure};
 
 /// `roles.manage`: the only gate of every route in this slice.
 pub const ROLES_MANAGE: [&str; 1] = ["roles.manage"];
@@ -529,10 +529,6 @@ pub async fn protection_denied(
             deadline(),
             &sql::PROTECTION_DENIED_AUDIT,
             &[&actor, &target, &after, &ip],
-            Some(ReceiptCommand {
-                family: FAMILY,
-                command: "admin_protection.denied",
-            }),
             |rows| count_one(&rows).map(|_| ()),
         )
         .await;
@@ -576,10 +572,6 @@ pub async fn create_role(
                 &role.domain_scope,
                 &ip,
             ],
-            Some(ReceiptCommand {
-                family: FAMILY,
-                command: "role_create",
-            }),
             |rows, _audited| match rows.as_slice() {
                 [row] => row.try_get::<_, i64>(0).map_err(|_| invalid()),
                 _ => Err(invalid()),
@@ -643,10 +635,6 @@ pub async fn update_role(
                 &classes,
                 &ip,
             ],
-            Some(ReceiptCommand {
-                family: FAMILY,
-                command: "role_update",
-            }),
             |rows, _audited| verdict(&rows, 204),
         )
         .await
@@ -673,10 +661,6 @@ pub async fn delete_role(
             deadline(),
             &sql::ROLE_DELETE,
             &[&domain_scope, &id, &ip],
-            Some(ReceiptCommand {
-                family: FAMILY,
-                command: "role_delete",
-            }),
             |rows, _audited| verdict(&rows, 204),
         )
         .await
@@ -742,10 +726,6 @@ pub async fn assign_member(
                 &detail,
                 &ip,
             ],
-            Some(ReceiptCommand {
-                family: FAMILY,
-                command: "role_assign",
-            }),
             |rows, _audited| verdict(&rows, 201),
         )
         .await
@@ -774,10 +754,6 @@ pub async fn remove_member(
             deadline(),
             &sql::ROLE_REMOVE,
             &[&domain_scope, &role, &user, &ip],
-            Some(ReceiptCommand {
-                family: FAMILY,
-                command: "role_revoke",
-            }),
             |rows, _audited| verdict(&rows, 204),
         )
         .await
@@ -831,10 +807,6 @@ pub async fn enqueue_bulk(
                 &job.scope_id,
                 &job.eligible,
             ],
-            Some(ReceiptCommand {
-                family: FAMILY,
-                command: "role_bulk_enqueue",
-            }),
             |rows| match rows.as_slice() {
                 [row] => row.try_get::<_, i64>(0).map_err(|_| invalid()),
                 _ => Err(invalid()),

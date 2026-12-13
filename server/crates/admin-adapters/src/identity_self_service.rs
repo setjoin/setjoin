@@ -226,7 +226,7 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
                     }
                     CommandOutcome::Committed(false) => c.problem(404, "not found", &id),
                     CommandOutcome::RolledBack(_) => c.problem(500, "database error", &id),
-                    CommandOutcome::Unknown { operation } => unknown_outcome(operation, &c, &id),
+                    CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                 };
             }
             if crate::routes::path_score("/auth/me/webhooks", r.uri().path()).is_some() {
@@ -301,9 +301,7 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
                             *response.status_mut() = hyper::StatusCode::CREATED;
                             response
                         }
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                         _ => c.problem(500, "create failed", &id),
                     };
                 }
@@ -346,7 +344,7 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
                     CommandOutcome::Committed(body) => {
                         crate::jmap::reply::response(body, c.identity.proto, id)
                     }
-                    CommandOutcome::Unknown { operation } => unknown_outcome(operation, &c, &id),
+                    CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     _ => c.problem(500, "database error", &id),
                 };
             }
@@ -517,7 +515,7 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
                     }
                     CommandOutcome::Committed(false) => c.problem(404, "not found", &id),
                     CommandOutcome::RolledBack(_) => c.problem(500, "database error", &id),
-                    CommandOutcome::Unknown { operation } => unknown_outcome(operation, &c, &id),
+                    CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                 };
             }
             if r.method() == Method::POST {
@@ -556,7 +554,7 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
                         c.problem(409, "maximum 10 app passwords reached", &id)
                     }
                     CommandOutcome::RolledBack(_) => c.problem(500, "database error", &id),
-                    CommandOutcome::Unknown { operation } => unknown_outcome(operation, &c, &id),
+                    CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                 };
             }
             match setjoin_identity::self_service::app_passwords(&factory, &principal).await {

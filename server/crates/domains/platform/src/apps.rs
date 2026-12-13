@@ -1,6 +1,6 @@
 //! Platform slice `terms-remaining`, group `apps`: the curated-application console
 //! (`/admin/apps*`), the application half of Go's `OfficeHandler`.
-use super::{command, deadline, envelope, invalid, sql};
+use super::{deadline, envelope, invalid, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -49,7 +49,6 @@ pub async fn request(
             deadline(),
             &sql::APPS_OPERATION_REQUEST,
             &[&kind, &provider, &generation, &key, &body, &reason],
-            Some(command("office_app_operation_request")),
             |rows, _audited| text(&rows),
         )
         .await
@@ -77,7 +76,6 @@ pub async fn recover(
             deadline(),
             &sql::APPS_OPERATION_RECOVER,
             &[&operation_id, &generation, &reason],
-            Some(command("office_app_operation_recover_request")),
             |rows, _audited| text(&rows),
         )
         .await

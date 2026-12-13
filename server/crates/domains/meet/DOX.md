@@ -30,9 +30,9 @@ entitlement (with a separate `app_blocked` audit) and LiveKit configuration
 (503 if unavailable) before dispatch. The verified user is the
 only identity; `p_user_id` and the transaction-local user GUC come from it, never from
 the body, path or query. Reads use READ ONLY scoped transactions; the four mutators
-call the existing `meeting_*` reducers through `run_receipted_command` with family
-`F13` (`$1` mailbox, `$2` actor, `$3` operation). An unacknowledged COMMIT returns 503
-plus `X-Operation-ID`. No reducer is added or changed.
+call the existing `meeting_*` reducers through scoped user writes
+(`$1` mailbox, `$2` actor, `$3` operation). An unacknowledged COMMIT
+returns 503 without an operation ID.
 
 The [HTTP decoder](src/http/mod.rs) reads a single bounded JSON document.
 Fields use exact names. Invalid JSON returns 400. A body over the 1 MiB
@@ -60,10 +60,10 @@ JSON twirp calls to RoomService/Egress (`CreateRoom`, `RemoveParticipant`,
 follows a committed reducer result and its failure is reported (502), never
 rolled back. Authenticated routes keep the gate order above; `join`, `kick`,
 `end`, `knock`, `requests/{reqId}` and the four `breakouts` routes call the
-existing reducers through `run_receipted_command` (family `F13`); `join` runs
-`meeting_join` then `meeting_get` as two statements of one receipted transaction
-(`run_receipted_effect`: `meeting_get` is STABLE and would not see the join in one
-statement), `end` and `knock` read their
+existing reducers through scoped user writes. `join` runs `meeting_join`
+then `meeting_get` as two statements in one `run_user_effect_write`
+transaction. A STABLE `meeting_get` would not see the join in the same
+statement. `end` and `knock` read their
 follow-up rows in separate scoped reads.
 
 Unauthenticated: the guest lobby (`public/meet/{slug}/join-request` POST/GET) and
@@ -96,8 +96,8 @@ stop, captions stop, presentation end/revoke, checkpoint and annotation reads) a
 flag-gated. A missing egress runtime or ASR URL is the 503 problem (`DELETE captions`
 answers 204 instead, after clearing the flag).
 
-Every write is one receipted reducer call (`run_receipted_command`, family `F13`); a
-peripheral (Egress start/stop, ASR start/stop) only follows the committed fact.
+Each write is one reducer call. Egress and ASR start or stop only
+after the corresponding commit.
 Recording start is reducer, room lookup, Egress `StartRoomCompositeEgress`, then
 `meeting_recording_bind_egress` (a failed or busy start binds `p_ok=false`, so the banner
 rolls back); captions start rolls the flag back the same way. The staging key
@@ -124,8 +124,8 @@ asrbot binary. The gateway owns catchalls and the Meet crate owns RTC.
 
 `src/http/c.rs` implements this slice. Local capture: all four are new intent
 behind `feature.meet_local_recording` (OFF is a plain 404 before the path parses); the
-two reads are never flag-gated. Lease, heartbeat and stop are one receipted reducer call
-each (`meeting_local_capture_lease_*`, family `F13`); register validates the descriptor
+two reads are never flag-gated. Lease, heartbeat and stop call one
+`meeting_local_capture_lease_*` reducer each. Register validates the descriptor
 before calling the reducer. Check the media segment, recomputed coverage
 and canonical JSON SHA-256 seal (keys sorted, number literals verbatim,
 `integrityDigest` cleared to null). Pass the original bytes to the reducer.

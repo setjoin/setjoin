@@ -177,8 +177,8 @@ impl Ctx<'_> {
     fn database(&self) -> Response<Body> {
         self.c.problem(500, "database error", self.id)
     }
-    fn unknown(&self, operation: setjoin_contracts::ids::OperationId) -> Response<Body> {
-        unknown_outcome(operation, self.c, self.id)
+    fn unknown(&self) -> Response<Body> {
+        unknown_outcome(self.c, self.id)
     }
 }
 
@@ -360,7 +360,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
             match ca::locations::save(factory, admin, ip, id, &location, operation).await {
                 CommandOutcome::Committed(id) => x.json(ca::done(format!("{{\"id\":{id}}}")), 200),
                 CommandOutcome::RolledBack(e) => x.failed(rejection(what, &e)),
-                CommandOutcome::Unknown { operation } => x.unknown(operation),
+                CommandOutcome::Unknown { .. } => x.unknown(),
             }
         }
         LocationDelete => {
@@ -370,7 +370,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
             match ca::locations::soft_delete(factory, admin, ip, id, operation).await {
                 CommandOutcome::Committed(()) => x.no_content(),
                 CommandOutcome::RolledBack(e) => x.failed(rejection(what, &e)),
-                CommandOutcome::Unknown { operation } => x.unknown(operation),
+                CommandOutcome::Unknown { .. } => x.unknown(),
             }
         }
         LocationRestore => {
@@ -380,7 +380,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
             match ca::locations::restore(factory, admin, ip, id, operation).await {
                 CommandOutcome::Committed(id) => x.json(ca::done(format!("{{\"id\":{id}}}")), 200),
                 CommandOutcome::RolledBack(e) => x.failed(rejection(what, &e)),
-                CommandOutcome::Unknown { operation } => x.unknown(operation),
+                CommandOutcome::Unknown { .. } => x.unknown(),
             }
         }
         StrengthList => match ca::strengths::list(factory, admin).await {
@@ -417,7 +417,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
             match ca::strengths::save(factory, admin, ip, id, &strength, operation).await {
                 CommandOutcome::Committed(id) => x.json(ca::done(format!("{{\"id\":{id}}}")), 200),
                 CommandOutcome::RolledBack(e) => x.failed(rejection(what, &e)),
-                CommandOutcome::Unknown { operation } => x.unknown(operation),
+                CommandOutcome::Unknown { .. } => x.unknown(),
             }
         }
         StrengthDelete => {
@@ -427,7 +427,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
             match ca::strengths::delete(factory, admin, ip, id, operation).await {
                 CommandOutcome::Committed(()) => x.no_content(),
                 CommandOutcome::RolledBack(e) => x.failed(rejection(what, &e)),
-                CommandOutcome::Unknown { operation } => x.unknown(operation),
+                CommandOutcome::Unknown { .. } => x.unknown(),
             }
         }
         Principals => {
@@ -459,7 +459,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
             match ca::console::set_break_glass(factory, admin, ip, &ids, operation).await {
                 CommandOutcome::Committed(()) => x.no_content(),
                 CommandOutcome::RolledBack(e) => x.failed(rejection(what, &e)),
-                CommandOutcome::Unknown { operation } => x.unknown(operation),
+                CommandOutcome::Unknown { .. } => x.unknown(),
             }
         }
         SigninLog => {
@@ -524,7 +524,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
                     x.json(ca::done(format!("{{\"revocation_id\":{id}}}")), 200)
                 }
                 CommandOutcome::RolledBack(e) => x.failed(rejection(what, &e)),
-                CommandOutcome::Unknown { operation } => x.unknown(operation),
+                CommandOutcome::Unknown { .. } => x.unknown(),
             }
         }
         SessionsLog => match ca::console::sessions_log(factory, admin).await {
@@ -551,7 +551,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
                     }
                 }
                 CommandOutcome::RolledBack(e) => x.failed(rejection(what, &e)),
-                CommandOutcome::Unknown { operation } => x.unknown(operation),
+                CommandOutcome::Unknown { .. } => x.unknown(),
             }
         }
         Why => {
@@ -634,7 +634,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
             match ca::console::import(factory, admin, document.get(), &mode, operation).await {
                 CommandOutcome::Committed(body) => x.json(body, 200),
                 CommandOutcome::RolledBack(e) => x.failed(rejection(what, &e)),
-                CommandOutcome::Unknown { operation } => x.unknown(operation),
+                CommandOutcome::Unknown { .. } => x.unknown(),
             }
         }
         Diff => {
@@ -679,7 +679,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
                 CommandOutcome::Committed(true) => x.no_content(),
                 CommandOutcome::Committed(false) => x.c.problem(404, "user_risk not found", x.id),
                 CommandOutcome::RolledBack(_) => x.database(),
-                CommandOutcome::Unknown { operation } => x.unknown(operation),
+                CommandOutcome::Unknown { .. } => x.unknown(),
             }
         }
     }

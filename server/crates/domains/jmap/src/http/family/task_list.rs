@@ -500,10 +500,7 @@ mod tests {
             r#"{"description":"request failed","type":"invalidArguments"}"#
         );
 
-        let unknown = MethodError::new(
-            "serverFail",
-            "commit outcome unknown; look up operation 0102",
-        );
+        let unknown = MethodError::new("serverFail", "commit outcome unknown");
         assert_eq!(set_key_error(unknown.clone()).unwrap_err(), unknown);
     }
 

@@ -7,7 +7,7 @@
 //! release and reject use the `QUARANTINE_ADMIN_RELEASE|REJECT` `WorkerBypass` contracts
 //! executed by the gateway composition root so cross-tenant FORCE RLS (`V287`) is satisfied
 //! without adding a separate admin audit row.
-use super::{command, deadline, done, invalid, mailbox_envelope, s, sql};
+use super::{deadline, done, invalid, mailbox_envelope, s, sql};
 use setjoin_authz::principals::{
     AdminPermissionProof, MutateCapability, ReadCapability, TxFactory, UserPrincipal,
 };
@@ -225,7 +225,6 @@ pub async fn user_resolve(
             deadline(),
             contract,
             &[&user, &id],
-            Some(command(name)),
             first_bool,
         )
         .await

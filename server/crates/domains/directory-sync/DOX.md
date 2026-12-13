@@ -36,14 +36,14 @@ Domain scope 0 is global. Sync log is global-only (scoped admins get `[]`).
 
 Conflict resolution updates `sync_conflicts` (setting `resolved_by` to the actor) and
 writes a core audit row (`ad_conflict_resolve` / `ad_conflict_resolve_all`) atomically in
-one CTE statement with the foundation receipt (`F02`); rows affected select 204 or 404
+one CTE statement. The affected row count selects 204 or 404
 (#157). Field policy keeps `admin_can_reach_perm` as a pre-check and repeats it inside
 the write statement (R3), records `set_by` on upsert, writes a core audit row
 (`ad_field_policy_set` / `ad_field_policy_clear`) atomically, and answers 500 on write
 failure (#157). `POST /admin/ad/principal` calls the existing `ad_principal_set` reducer
 unchanged after reach and old-principal reads; its user-row lock, live permission recheck,
 audit and `admin:alert` notify commit in the reducer. Unknown commit outcomes answer 503
-with `X-Operation-ID`.
+without an operation ID.
 
 ## Response contracts
 
@@ -58,13 +58,13 @@ values answer 400 (#159).
 ## Failure handling and checks
 
 Configuration writes accept a single object up to 1 MiB. Other directory write
-bodies are bounded at 8 MiB. A lost commit acknowledgement returns 503 with
-`X-Operation-ID`. Sync health distinguishes a missing log entry from failure to
+bodies are bounded at 8 MiB. A lost commit acknowledgement returns 503 without
+an operation ID. Sync health distinguishes a missing log entry from failure to
 load or decode the log or pending conflicts. A failed read returns 500 and
 discards partial data. With no configured worker the status is `unknown`.
 
 Use `suite_admin` with the `directory_sync::` and `scim::` filters for administrative
-routes, scoped access, paging, audit, notification and receipt checks. See the
+routes, scoped access, paging, audit, notification and absence of operation receipts. See the
 LDAP and AD sections below for the network and scheduled worker tests.
 
 ## SCIM (#375)
@@ -130,8 +130,8 @@ returns 400 without a directory search.
 `PUT config` validates `ldap_sync_enabled`, `ldap_sync_tls`, `ldap_sync_user_filter`, and
 `ldap_sync_subject_attribute` up front (400 with zero rows persisted, #179), seals `*_enc`
 keys with `setjoin-config-secret` (the `[ENCRYPTED]` echo preserves the stored secret, an
-absent one is `500 failed to save LDAP config`), upserts all keys in one receipted
-statement (`F02`/`ldap_config_set`), reloads and wakes the loop once (coalesced `Notify`, #179).
+absent one is `500 failed to save LDAP config`), upserts all keys in one
+statement, reloads and wakes the loop once (coalesced `Notify`, #179).
 `DryRun(5)` (test-connection) issues a single bounded paged search (`size=5`, `sizeLimit=5`)
 and stops at the sample limit instead of paging the full directory (#179). Search failures are
 classified distinctly (`ConnClass::Search`) from network errors (#179).
@@ -187,8 +187,8 @@ include the entry DN (#183). Enabled is Go's resolved `feature.ad_sync`, which p
 The gateway resolves YAML/environment before wiring it (#414), and keeps disabled
 handlers native; their worker is absent, as in Go.
 
-Config write: the shared `ldap::admin::put_config` with `Kind::Ad` (description `AD sync
-config`, receipt `F02`/`ad_config_set`); health is `health_for(.., "ad")`.
+AD configuration uses the shared `ldap::admin::put_config` with `Kind::Ad`
+and description `AD sync config`. Health uses `health_for(.., "ad")`.
 
 `RUST_WORKERS_ON` accepts `ad-sync`, `ad-toggle-observer`, `identity-toggle-observer`
 and `identity-metrics`. AD sync and its toggle observer need `AD_SYNC_ENABLED=true`
@@ -208,7 +208,7 @@ Run `cargo test -p setjoind --test suite_serial_platform -- ad_runtime:: --test-
 with an isolated PostgreSQL database and permission to bind `127.0.0.1:636`.
 The tests exercise the gateway and scheduled worker using a loopback LDAPS peer
 and an ephemeral DNS SRV service. They check every request, operation sequence,
-account, link, quarantine, log, audit, configuration receipt and committed cursor.
+account, link, quarantine, log, audit, configuration and committed cursor.
 Use the lane database wrapper to isolate the shared AD source and configuration.
 
 ## Gateway configuration (#414)

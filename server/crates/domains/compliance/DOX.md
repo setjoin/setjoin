@@ -34,13 +34,13 @@ parameters. Each write reads one complete UTF-8 JSON object within 1 MiB. Use
 exact field names. Duplicate, unknown and malformed fields, invalid list
 entries and trailing input fail before mutation. The server supplies `createdBy`.
 
-Create, update, delete and search association bind the verified actor and write
-an operation receipt without additional audit, state or notification changes.
+Create, update, delete and search association bind the verified actor.
+They add no operation receipt, audit, state or notification changes.
 Closed cases may be edited and searches may be associated with them. Closing
 uses `rust_compliance_case_close`. Holds and releases use the worker-owned
 `rust_compliance_message_hold`. Both reducers commit the audit and change
 together. Update or audit failure rolls back with 500 (#218). An unknown
-outcome returns 503 and `X-Operation-ID`.
+outcome returns 503 without an operation ID.
 
 WORM uses the five-argument overload from `V283__compliance_message_hold_refs.sql`.
 With `WORM_MODE` enabled, `WORM_LEGAL_HOLD_ENABLED` defaults on. The adapter
@@ -90,7 +90,7 @@ disconnect cancels outstanding work. HEAD drains object reads.
 Use [the HTTP cases](../../../tests/conformance/compliance/CASES.md) and
 `sql/tests/rust_compliance.pg`. Native `suite_chat` tests exercise all 12
 routes, compare HTTP responses and database state, verify audit chains and
-notifications, and resolve COMMIT faults by receipt.
+notifications, and check committed effects after interrupted COMMITs.
 
 ## Chat compliance (#291)
 
@@ -216,7 +216,7 @@ filters accept sender-only searches without a text clause. Invalid dates,
 NUL input, unclosed quotes and trailing operators return 400 (#218, #219,
 #436). Bound text-array values preserve exact signed mailbox IDs.
 
-Purge calls `content_purge_messages` in the foundation receipt transaction.
+Purge calls `content_purge_messages` in one scoped transaction.
 The verified token supplies actor ID and email. The reason requires at least
 ten Unicode characters. Purge checks per-message hold state, which includes
 holds stamped at delivery. Changing only a mailbox flag later does not
@@ -229,7 +229,7 @@ adds `destroyed` journal rows, advances `mailboxes.jmap_email_state` and sends
 
 Run `suite_chat` against disposable PostgreSQL databases. The `ediscovery`,
 `retention_audit` and `chat_compliance` modules check complete replies, scoped
-state, actor-bound audits, notifications, receipts and local object requests.
-Cases with lost COMMIT acknowledgements resolve the operation under the same
-principal, compare the committed or rolled-back state and send a distinct
-operation over a fresh connection. Never replay an uncertain write.
+state, actor-bound audits, notifications, absence of operation receipts and
+local object requests. For lost COMMIT acknowledgements, compare the durable
+state under the same principal and send a distinct operation over a fresh
+connection. Never replay an uncertain write.

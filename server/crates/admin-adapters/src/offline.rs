@@ -327,9 +327,7 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
                             return classified(&e, &c, &id, &segment_path(&path))
                                 .unwrap_or_else(|| c.problem(500, "device action failed", &id));
                         }
-                        CommandOutcome::Unknown { operation } => {
-                            return unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
                     }
                 }
                 Action::Size => {
@@ -386,9 +384,7 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
                             }
                             return c.problem(500, "ack failed", &id);
                         }
-                        CommandOutcome::Unknown { operation } => {
-                            return unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
                     }
                 }
                 Action::Preview => {
@@ -505,9 +501,7 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
                                 },
                             )
                         }
-                        CommandOutcome::Unknown { operation } => {
-                            return unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
                     }
                 }
             };

@@ -1,6 +1,6 @@
 //! Platform slice `system-features`, group `config`: `system_config` list, read, write and
 //! export (`/admin/system/config*`).
-use super::{command, deadline, done, envelope, invalid, s, sql};
+use super::{deadline, done, envelope, invalid, s, sql};
 use serde_json::Value;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
@@ -140,7 +140,6 @@ pub async fn set(
             deadline(),
             &sql::CONFIG_SET,
             &[&key, &value, &encrypted],
-            Some(command("config_set")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -231,7 +230,6 @@ pub async fn import_item(
             deadline(),
             &sql::CONFIG_IMPORT_ITEM,
             &[&key, &value, &description],
-            Some(command("config_import_item")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())

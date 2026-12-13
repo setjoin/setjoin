@@ -105,7 +105,6 @@ pub async fn set_break_glass(
     run_audited(
         factory,
         admin,
-        "ca_break_glass_set",
         operation,
         &format!("{ip}:{ids:?}"),
         &sql::BREAK_GLASS_SET,
@@ -263,7 +262,6 @@ pub async fn revoke_sessions(
     run_audited(
         factory,
         admin,
-        "revoke_user_sessions",
         operation,
         &target.to_string(),
         &sql::REVOKE_USER_SESSIONS,
@@ -339,7 +337,6 @@ pub async fn instantiate(
     run_checked_audited(
         factory,
         admin,
-        "ca_template_instantiate",
         operation,
         slug,
         PolicyLock::FenceOnly,
@@ -401,7 +398,6 @@ pub async fn import(
     run_checked_audited(
         factory,
         admin,
-        "ca_policy_import",
         operation,
         &format!("{mode}:{document}"),
         PolicyLock::FenceOnly,

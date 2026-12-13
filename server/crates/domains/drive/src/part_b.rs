@@ -72,10 +72,6 @@ pub async fn create_branch(
             deadline(),
             &sql::CREATE_BRANCH,
             &[&actor, &node, &payload],
-            Some(ReceiptCommand {
-                family: "F14",
-                command: "drive_branch_create",
-            }),
             |rows| first_json(&rows),
         )
         .await
@@ -174,7 +170,6 @@ pub async fn simple_read(
 async fn run_json_write(
     factory: &TxFactory,
     user: &UserPrincipal,
-    command: &'static str,
     contract: &'static SqlContract,
     values: &[&(dyn ToSql + Sync)],
     digest_source: &[u8],
@@ -182,25 +177,15 @@ async fn run_json_write(
 ) -> CommandOutcome<Value, StatementFailure> {
     let env = user_envelope(user.user(), user.generation(), operation, digest_source);
     factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            contract,
-            values,
-            Some(ReceiptCommand {
-                family: "F14",
-                command,
-            }),
-            |rows| first_json(&rows),
-        )
+        .run_user_write_contract_pipelined(user, &env, deadline(), contract, values, |rows| {
+            first_json(&rows)
+        })
         .await
 }
 
 async fn run_void_write(
     factory: &TxFactory,
     user: &UserPrincipal,
-    command: &'static str,
     contract: &'static SqlContract,
     values: &[&(dyn ToSql + Sync)],
     digest_source: &[u8],
@@ -208,18 +193,9 @@ async fn run_void_write(
 ) -> CommandOutcome<Value, StatementFailure> {
     let env = user_envelope(user.user(), user.generation(), operation, digest_source);
     factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            contract,
-            values,
-            Some(ReceiptCommand {
-                family: "F14",
-                command,
-            }),
-            |_| Ok(Value::Null),
-        )
+        .run_user_write_contract_pipelined(user, &env, deadline(), contract, values, |_| {
+            Ok(Value::Null)
+        })
         .await
 }
 
@@ -239,7 +215,6 @@ pub async fn simple_write(
             run_void_write(
                 factory,
                 user,
-                "drive_version_label_set",
                 &sql::SET_LABEL,
                 &[&actor, &target, &payload],
                 digest,
@@ -251,7 +226,6 @@ pub async fn simple_write(
             run_void_write(
                 factory,
                 user,
-                "drive_version_label_remove",
                 &sql::REMOVE_LABEL,
                 &[&actor, &target, &payload],
                 digest,
@@ -263,7 +237,6 @@ pub async fn simple_write(
             run_json_write(
                 factory,
                 user,
-                "drive_branch_resolve",
                 &sql::RESOLVE_BRANCH,
                 &[&actor, &target, &payload],
                 digest,
@@ -275,7 +248,6 @@ pub async fn simple_write(
             run_json_write(
                 factory,
                 user,
-                "drive_alarm_create",
                 &sql::CREATE_ALARM,
                 &[&actor, &payload],
                 digest,
@@ -287,7 +259,6 @@ pub async fn simple_write(
             run_void_write(
                 factory,
                 user,
-                "drive_alarm_delete",
                 &sql::DELETE_ALARM,
                 &[&actor, &target],
                 digest,
@@ -296,15 +267,9 @@ pub async fn simple_write(
             .await
         }
         "patch_branch" => {
-            let cmd = if body.get("status").is_some() {
-                "drive_branch_set_status"
-            } else {
-                "drive_branch_rename"
-            };
             run_void_write(
                 factory,
                 user,
-                cmd,
                 &sql::PATCH_BRANCH,
                 &[&actor, &target, &payload],
                 digest,
@@ -316,7 +281,6 @@ pub async fn simple_write(
             run_void_write(
                 factory,
                 user,
-                "drive_alarm_update",
                 &sql::UPDATE_ALARM,
                 &[&actor, &target, &payload],
                 digest,
@@ -328,7 +292,6 @@ pub async fn simple_write(
             run_void_write(
                 factory,
                 user,
-                "drive_node_purge_restore",
                 &sql::PURGE_RESTORE,
                 &[&actor, &target],
                 digest,
@@ -340,7 +303,6 @@ pub async fn simple_write(
             run_json_write(
                 factory,
                 user,
-                "office_local_open_accept",
                 &sql::OFFICE_LOCAL_OPEN,
                 &[&actor, &target, &payload],
                 digest,
@@ -352,7 +314,6 @@ pub async fn simple_write(
             run_json_write(
                 factory,
                 user,
-                "office_launch_revoke",
                 &sql::OFFICE_REVOKE,
                 &[&actor, &target, &payload],
                 digest,
@@ -364,7 +325,6 @@ pub async fn simple_write(
             run_json_write(
                 factory,
                 user,
-                "drive_file_put_version",
                 &sql::PUT_VERSION,
                 &[&actor, &target, &payload],
                 digest,
@@ -376,7 +336,6 @@ pub async fn simple_write(
             run_json_write(
                 factory,
                 user,
-                "drive_file_restore_version_with_manifest",
                 &sql::RESTORE_VERSION,
                 &[&actor, &target, &payload],
                 digest,
@@ -388,7 +347,6 @@ pub async fn simple_write(
             run_json_write(
                 factory,
                 user,
-                "office_launch_begin",
                 &sql::OFFICE_LAUNCH,
                 &[&actor, &target, &payload],
                 digest,
@@ -400,7 +358,6 @@ pub async fn simple_write(
             run_json_write(
                 factory,
                 user,
-                "drive_export_request",
                 &sql::REQUEST_EXPORT,
                 &[&actor, &payload],
                 digest,
@@ -412,7 +369,6 @@ pub async fn simple_write(
             run_json_write(
                 factory,
                 user,
-                "drive_export_consume",
                 &sql::CONSUME_EXPORT,
                 &[&actor, &payload],
                 digest,
@@ -484,7 +440,6 @@ pub async fn audit_view(
     run_void_write(
         factory,
         user,
-        "drive_access_audit_view",
         &sql::AUDIT_VIEW,
         &[&actor, &space, &version],
         digest.as_bytes(),

@@ -420,9 +420,7 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                             reply(out, if update { 200 } else { 201 })
                         }
                         CommandOutcome::RolledBack(e) => refused(&e),
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::PolicyDelete | Action::PolicyRestore => {
@@ -442,9 +440,7 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                     match outcome {
                         CommandOutcome::Committed(()) => no_content(),
                         CommandOutcome::RolledBack(e) => refused(&e),
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::PolicyRestoreFromAudit => {
@@ -478,9 +474,7 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                             200,
                         ),
                         CommandOutcome::RolledBack(e) => refused(&e),
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::PolicyReorder => {
@@ -502,9 +496,7 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                     match db::reorder(&factory, &admin, &ip, &ids, operation).await {
                         CommandOutcome::Committed(()) => no_content(),
                         CommandOutcome::RolledBack(e) => refused(&e),
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::PolicyPromote => {
@@ -576,9 +568,7 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                     match db::promote(&factory, &admin, target, operation).await {
                         CommandOutcome::Committed(out) => reply(out, 200),
                         CommandOutcome::RolledBack(e) => refused(&e),
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
             }

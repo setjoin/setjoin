@@ -79,17 +79,13 @@ helper.
 
 ## Recovery and tests
 
-Every TOTP user transaction attaches an actor-bound foundation commit receipt.
-`lookup_operation` accepts a newly verified Session, the returned opaque ID and
-a code-owned operation category; it rechecks enabled identity, credential fence,
-durable revocation and transition admission under the same operation lock.
-Another user's valid credential cannot recover the result. The receipt reveals
-only whether the transaction committed; recovery never returns bearer tokens or
-repeats an uncertain write. `mfa_faults` cuts the PostgreSQL connection
-before and after removal COMMIT. Check a fresh `/auth/me` response,
-generation and audit counts, proof
-consumption, lookup and foreign or disabled authority. Independent audit
-tails do not acquire these receipts.
+TOTP user transactions preserve actor scope, credential fences, enabled
+identity checks, durable revocation and transition admission. A lost COMMIT
+withholds credentials and the operation ID. Never replay an uncertain
+write. `mfa_faults` cuts the PostgreSQL connection before and after removal
+COMMIT. Check a fresh `/auth/me` response, generation, audit counts, proof
+consumption and foreign or disabled authority. Neither the publishing
+transaction nor independent audit tails acquire an operation receipt.
 
 Public password recovery uses `cycle_for` with its sealed credential lookup
 principal. Both consumers serialize on the same user row, counter claim,

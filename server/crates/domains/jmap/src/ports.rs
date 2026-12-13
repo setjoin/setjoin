@@ -98,11 +98,12 @@ pub trait SubmissionTransaction: Send {
         &'a mut self,
         query: BoundContract<'a>,
     ) -> BoxFuture<'a, Result<u64, StatementFailure>>;
-    fn record_receipt(
+    fn lock_submission(
         &mut self,
+        submit: &setjoin_authz::principals::SubmitCapability,
         operation: OperationId,
-        command: setjoin_pg::ReceiptCommand,
     ) -> BoxFuture<'_, Result<(), StatementFailure>>;
+    fn record_submission(&mut self) -> BoxFuture<'_, Result<(), StatementFailure>>;
     fn commit(self: Box<Self>) -> BoxFuture<'static, Result<(), StatementFailure>>;
     fn rollback(self: Box<Self>) -> BoxFuture<'static, Result<(), StatementFailure>>;
 }

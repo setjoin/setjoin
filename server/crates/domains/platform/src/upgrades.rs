@@ -1,6 +1,6 @@
 //! Platform slice `updates-deploy`, group `upgrades`: the release-first upgrade control
 //! plane (`/admin/system/upgrades/*`).
-use super::{command, deadline, envelope, invalid, sql};
+use super::{deadline, envelope, invalid, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -161,7 +161,6 @@ pub async fn challenge_complete(
             deadline(),
             &sql::UPGRADE_CHALLENGE_COMPLETE,
             &[&challenge, &session, &factor, &amr_vec, &acr],
-            Some(command("upgrade_challenge_complete")),
             |rows, _audited| text(&rows),
         )
         .await
@@ -191,7 +190,6 @@ pub async fn challenge_issue(
             deadline(),
             &sql::UPGRADE_CHALLENGE_ISSUE,
             &[&release, &reason, &schedule, &digest, &key],
-            Some(command("upgrade_challenge_issue")),
             |rows, _audited| text(&rows),
         )
         .await
@@ -222,7 +220,6 @@ pub async fn intent_request(
             deadline(),
             &sql::UPGRADE_INTENT_REQUEST,
             &[&release, &reason, &schedule, &digest, &elevation, &key],
-            Some(command("upgrade_intent_request")),
             |rows, _audited| text(&rows),
         )
         .await
@@ -249,7 +246,6 @@ pub async fn intent_cancel(
             deadline(),
             &sql::UPGRADE_INTENT_CANCEL,
             &[&intent, &generation, &reason],
-            Some(command("upgrade_intent_cancel")),
             |rows, _audited| text(&rows),
         )
         .await
@@ -284,7 +280,6 @@ pub async fn recovery_set_record(
             &[
                 &set_id, &timeline, &source, &schema, &manifest, &checks, &created, &expires,
             ],
-            Some(command("upgrade_recovery_set_record")),
             |rows, _audited| text(&rows),
         )
         .await
@@ -314,7 +309,6 @@ pub async fn restore_proof_record(
             deadline(),
             &sql::UPGRADE_RESTORE_PROOF_RECORD,
             &[&proof, &set_id, &target, &checks, &proved],
-            Some(command("upgrade_restore_proof_record")),
             |rows, _audited| text(&rows),
         )
         .await

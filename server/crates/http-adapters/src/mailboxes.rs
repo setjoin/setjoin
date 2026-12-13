@@ -401,16 +401,8 @@ pub fn render(
     setjoin_http_wire::response::render_problem(&problem, language, c.identity.proto, id)
 }
 
-pub fn unknown_outcome(
-    operation: setjoin_contracts::ids::OperationId,
-    c: &RequestContext,
-    id: &str,
-) -> Response<Body> {
-    setjoin_http_wire::response::unknown_outcome(
-        &setjoin_pg::operation_hex(operation),
-        c.identity.proto,
-        id,
-    )
+pub fn unknown_outcome(c: &RequestContext, id: &str) -> Response<Body> {
+    setjoin_http_wire::response::unknown_outcome(c.identity.proto, id)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -721,9 +713,7 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
                         CommandOutcome::Committed(Some(mailbox)) => created(mailbox),
                         CommandOutcome::Committed(None) => full(400, "user not found"),
                         CommandOutcome::RolledBack(_) => database(),
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::Update => {
@@ -771,9 +761,7 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
                         CommandOutcome::Committed(true) => status_only(204),
                         CommandOutcome::Committed(false) => full(404, "mailbox not found"),
                         CommandOutcome::RolledBack(_) => database(),
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::Delete => {
@@ -819,9 +807,7 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
                             full(403, "access denied: mailbox not in domain scope")
                         }
                         CommandOutcome::RolledBack(_) => database(),
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::Folders => {
@@ -864,9 +850,7 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
                     {
                         CommandOutcome::Committed(folder) => created(folder),
                         CommandOutcome::RolledBack(e) => refused(&e),
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::FolderUpdate | Action::FolderDelete => {
@@ -909,9 +893,7 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
                     match outcome {
                         CommandOutcome::Committed(()) => status_only(204),
                         CommandOutcome::RolledBack(e) => refused(&e),
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::LifecyclePreview
@@ -1095,9 +1077,7 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
                                 CommandOutcome::RolledBack(e) => {
                                     rolled(&e, "mailbox lifecycle transition failed")
                                 }
-                                CommandOutcome::Unknown { operation } => {
-                                    unknown_outcome(operation, &c, &id)
-                                }
+                                CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                             }
                         }
                         Action::PurgeSchedule => {
@@ -1154,9 +1134,7 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
                                 CommandOutcome::RolledBack(e) => {
                                     rolled(&e, "mailbox purge scheduling failed")
                                 }
-                                CommandOutcome::Unknown { operation } => {
-                                    unknown_outcome(operation, &c, &id)
-                                }
+                                CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                             }
                         }
                         Action::PurgeApproval => {
@@ -1186,9 +1164,7 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
                                 CommandOutcome::RolledBack(e) => {
                                     rolled(&e, "mailbox purge approval failed")
                                 }
-                                CommandOutcome::Unknown { operation } => {
-                                    unknown_outcome(operation, &c, &id)
-                                }
+                                CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                             }
                         }
                         _ => {
@@ -1239,9 +1215,7 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
                                         "mailbox purge cancellation failed"
                                     },
                                 ),
-                                CommandOutcome::Unknown { operation } => {
-                                    unknown_outcome(operation, &c, &id)
-                                }
+                                CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                             }
                         }
                     }

@@ -134,14 +134,7 @@ fn set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
                 args: "null".to_owned(),
             });
         };
-        let raw = seam::write(
-            cx,
-            &scope,
-            "Calendar/set",
-            SET_UPDATE_SQL,
-            &[(&update, Type::TEXT)],
-        )
-        .await?;
+        let raw = seam::write(cx, &scope, SET_UPDATE_SQL, &[(&update, Type::TEXT)]).await?;
         Ok(Answer {
             name: "Calendar/set",
             args: raw,
@@ -203,7 +196,6 @@ fn share_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let raw = seam::write(
             cx,
             &scope,
-            "jmap_calendar_share_set",
             SHARE_SET_SQL,
             &[
                 (&calendar_id, Type::INT8),

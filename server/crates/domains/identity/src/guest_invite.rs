@@ -7,9 +7,7 @@ use crate::password::{
 use serde_json::Value;
 use setjoin_config_secret::CryptoProfile;
 use setjoin_contracts::ids::{ActorId, OperationId};
-use setjoin_pg::{
-    AuthDb, CommandOutcome, ProvenContract, ReceiptCommand, Rejection, Row, StatementFailure, Type,
-};
+use setjoin_pg::{AuthDb, CommandOutcome, ProvenContract, Rejection, Row, StatementFailure, Type};
 use sha2::{Digest, Sha256};
 
 const REJECT: &str = "guest invite terminal reject";
@@ -248,10 +246,6 @@ pub async fn accept(
     let digest = bound.map(common_password_digest);
     let candidate = bound.unwrap_or("").to_owned();
     let token = hash.clone();
-    let worker = worker.clone().with_user_receipt(ReceiptCommand {
-        family: "F21",
-        command: "guest_invite_accept",
-    });
     settle(
         "accept",
         worker

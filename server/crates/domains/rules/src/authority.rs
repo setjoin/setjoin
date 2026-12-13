@@ -4,7 +4,7 @@ use setjoin_authz::{
     principals::{TxFactory, UserPrincipal},
     AuthContext,
 };
-use setjoin_pg::{ReceiptCommand, StatementFailure};
+use setjoin_pg::StatementFailure;
 
 pub const MAIL_CONSOLE: [&str; 5] = [
     "domains.read",
@@ -83,10 +83,6 @@ pub async fn denied(
             deadline(),
             &crate::sql::AUTHORITY_DENIED_AUDIT,
             &[&before, &path],
-            Some(ReceiptCommand {
-                family: "F09",
-                command: "console.denied",
-            }),
             project_text0,
         )
         .await;

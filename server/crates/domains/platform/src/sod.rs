@@ -1,6 +1,6 @@
 //! Platform slice `system-features`, group `sod-mode`: the 等保三级 separation-of-duties
 //! switch (`/admin/dengbao/sod-mode`), Go's `SodModeHandler`.
-use super::{command, deadline, done, envelope, invalid, s, sql};
+use super::{deadline, done, envelope, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -64,7 +64,6 @@ pub async fn put(
             deadline(),
             &sql::SOD_MODE_SET,
             &[&enabled, &ip],
-            Some(command("sod_mode_set")),
             |rows, _audited| {
                 let text: String = rows
                     .first()

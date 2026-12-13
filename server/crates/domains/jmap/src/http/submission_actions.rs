@@ -122,8 +122,8 @@ impl JmapCommands {
                 Some(raw) => reply::response(raw + "\n", ctx.identity.proto, request_id),
                 None => status_problem(500, "undo failed", ctx.identity.proto, &request_id),
             },
-            CommandOutcome::Unknown { operation } => {
-                crate::http::errors::unknown_outcome(operation, ctx, &request_id)
+            CommandOutcome::Unknown { .. } => {
+                crate::http::errors::unknown_outcome(ctx, &request_id)
             }
             CommandOutcome::RolledBack(Rejection::Statement(failure)) => {
                 let (status, detail) = match failure.sqlstate.as_deref() {
@@ -227,14 +227,6 @@ impl JmapCommands {
                                 sqlstate: None,
                                 message: "recall reducer returned no row".into(),
                             })?;
-                        wtx.record_receipt(
-                            op,
-                            setjoin_pg::ReceiptCommand {
-                                family: "jmap",
-                                command: "email_submission.recall",
-                            },
-                        )
-                        .await?;
                         Ok(raw)
                     }
                     .await;
@@ -286,9 +278,7 @@ impl JmapCommands {
                     hyper::StatusCode::from_u16(status).expect("static status");
                 response
             }
-            CommandOutcome::Unknown { operation } => {
-                crate::http::errors::unknown_outcome(operation, ctx, request_id)
-            }
+            CommandOutcome::Unknown { .. } => crate::http::errors::unknown_outcome(ctx, request_id),
             CommandOutcome::RolledBack(Rejection::Statement(failure)) => status_problem(
                 reducer_status(failure.sqlstate.as_deref()),
                 "database error",

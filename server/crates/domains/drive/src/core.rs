@@ -38,18 +38,9 @@ async fn write_json(
 ) -> CommandOutcome<Value, StatementFailure> {
     let env = user_envelope(user.user(), user.generation(), operation, name.as_bytes());
     factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            contract,
-            values,
-            Some(ReceiptCommand {
-                family: "F14",
-                command: name,
-            }),
-            |rows| decode(&rows),
-        )
+        .run_user_write_contract_pipelined(user, &env, deadline(), contract, values, |rows| {
+            decode(&rows)
+        })
         .await
 }
 
@@ -63,18 +54,9 @@ async fn write_void(
 ) -> CommandOutcome<Value, StatementFailure> {
     let env = user_envelope(user.user(), user.generation(), operation, name.as_bytes());
     factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            contract,
-            values,
-            Some(ReceiptCommand {
-                family: "F14",
-                command: name,
-            }),
-            |rows| decode_void(&rows),
-        )
+        .run_user_write_contract_pipelined(user, &env, deadline(), contract, values, |rows| {
+            decode_void(&rows)
+        })
         .await
 }
 
@@ -528,56 +510,44 @@ where
     let actor = user.user().get();
     let env = user_envelope(user.user(), user.generation(), operation, sha.as_bytes());
     factory
-        .run_user_effect_write(
-            user,
-            ReceiptCommand {
-                family: "F14",
-                command: "drive_chunk_register",
-            },
-            &env,
-            deadline(),
-            async move |tx| {
-                let scope: String = if let (Some(target), Some(epoch)) = (target, epoch) {
-                    let rows = tx
-                        .query_contract(
-                            &sql::CHUNK_BOUND_UPLOAD,
-                            &[&actor, &space, &target, &epoch],
-                        )
-                        .await?;
-                    rows.first()
-                        .and_then(|r| r.try_get(0).ok())
-                        .ok_or_else(|| StatementFailure {
-                            sqlstate: None,
-                            hint: None,
-                            message: "no rows in result set".into(),
-                        })?
-                } else {
-                    tx.query_contract(&sql::CHUNK_UPLOAD_REQUIRE, &[&actor, &space])
-                        .await?
-                        .first()
-                        .and_then(|r| r.try_get(0).ok())
-                        .ok_or_else(|| StatementFailure {
-                            sqlstate: None,
-                            hint: None,
-                            message: "no rows in result set".into(),
-                        })?
-                };
-                tx.query_contract(&sql::CHUNK_ADVISORY_LOCK, &[&scope, &sha])
+        .run_user_effect_write(user, &env, deadline(), async move |tx| {
+            let scope: String = if let (Some(target), Some(epoch)) = (target, epoch) {
+                let rows = tx
+                    .query_contract(&sql::CHUNK_BOUND_UPLOAD, &[&actor, &space, &target, &epoch])
                     .await?;
-                promote(format!("drive/{scope}/{sha}")).await?;
-                if let (Some(target), Some(epoch)) = (target, epoch) {
-                    tx.query_contract(
-                        &sql::CHUNK_REGISTER_BOUND,
-                        &[&actor, &space, &target, &epoch, &sha, &size],
-                    )
+                rows.first()
+                    .and_then(|r| r.try_get(0).ok())
+                    .ok_or_else(|| StatementFailure {
+                        sqlstate: None,
+                        hint: None,
+                        message: "no rows in result set".into(),
+                    })?
+            } else {
+                tx.query_contract(&sql::CHUNK_UPLOAD_REQUIRE, &[&actor, &space])
+                    .await?
+                    .first()
+                    .and_then(|r| r.try_get(0).ok())
+                    .ok_or_else(|| StatementFailure {
+                        sqlstate: None,
+                        hint: None,
+                        message: "no rows in result set".into(),
+                    })?
+            };
+            tx.query_contract(&sql::CHUNK_ADVISORY_LOCK, &[&scope, &sha])
+                .await?;
+            promote(format!("drive/{scope}/{sha}")).await?;
+            if let (Some(target), Some(epoch)) = (target, epoch) {
+                tx.query_contract(
+                    &sql::CHUNK_REGISTER_BOUND,
+                    &[&actor, &space, &target, &epoch, &sha, &size],
+                )
+                .await?;
+            } else {
+                tx.query_contract(&sql::CHUNK_REGISTER, &[&actor, &space, &sha, &size])
                     .await?;
-                } else {
-                    tx.query_contract(&sql::CHUNK_REGISTER, &[&actor, &space, &sha, &size])
-                        .await?;
-                }
-                Ok(Value::Null)
-            },
-        )
+            }
+            Ok(Value::Null)
+        })
         .await
 }
 
@@ -595,21 +565,12 @@ pub async fn preview_query(
         b"drive_preview_query",
     );
     factory
-        .run_user_effect_write(
-            user,
-            ReceiptCommand {
-                family: "F14",
-                command: "drive_preview_query",
-            },
-            &env,
-            deadline(),
-            async |tx| {
-                let rows = tx
-                    .query_contract(&sql::PREVIEW_QUERY, &[&actor, &version])
-                    .await?;
-                decode(&rows)
-            },
-        )
+        .run_user_effect_write(user, &env, deadline(), async |tx| {
+            let rows = tx
+                .query_contract(&sql::PREVIEW_QUERY, &[&actor, &version])
+                .await?;
+            decode(&rows)
+        })
         .await
 }
 

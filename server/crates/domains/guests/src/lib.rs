@@ -10,7 +10,7 @@ use setjoin_contracts::{
     command::CommandEnvelope,
     ids::{ActorId, Digest, Generation, OperationId},
 };
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Rejection, StatementFailure};
+use setjoin_pg::{CommandOutcome, Rejection, StatementFailure};
 use sha2::{Digest as _, Sha256};
 
 fn invalid() -> StatementFailure {
@@ -96,7 +96,7 @@ pub async fn profile_domains(
         .ok_or_else(invalid)
 }
 
-/// One receipted reducer call mirrors Go's entire save/read transaction.
+/// One reducer call mirrors Go's entire save/read transaction.
 pub async fn save_profile(
     factory: &TxFactory,
     proof: &AdminPermissionProof,
@@ -117,10 +117,6 @@ pub async fn save_profile(
             deadline(),
             &sql::PROFILE_SAVE,
             &[&id, &body],
-            Some(ReceiptCommand {
-                family: "F11",
-                command: "guest_profile_save",
-            }),
             |rows, _| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())
@@ -149,10 +145,6 @@ pub async fn delete_profile(
             deadline(),
             &sql::PROFILE_DELETE,
             &[&id],
-            Some(ReceiptCommand {
-                family: "F11",
-                command: "guest_profile_delete",
-            }),
             |rows, _| {
                 if rows.len() == 1 {
                     Ok(())
@@ -230,10 +222,6 @@ pub async fn set_status(
             deadline(),
             &sql::SET_STATUS,
             &[&id, &action, &expires],
-            Some(ReceiptCommand {
-                family: "F11",
-                command: "guest_status",
-            }),
             |rows, _| match rows.first().and_then(|r| r.try_get::<_, bool>(0).ok()) {
                 Some(true) => Ok(()),
                 Some(false) => Err(StatementFailure {
@@ -269,10 +257,6 @@ pub async fn assign_profile(
             deadline(),
             &sql::ASSIGN_PROFILE,
             &[&actor, &id, &profile],
-            Some(ReceiptCommand {
-                family: "F11",
-                command: "guest_profile_apply",
-            }),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -305,10 +289,6 @@ pub async fn transfer(
             deadline(),
             &sql::TRANSFER,
             &[&id, &sponsor],
-            Some(ReceiptCommand {
-                family: "F11",
-                command: "guest_transfer",
-            }),
             |rows, _| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())
@@ -358,10 +338,6 @@ pub async fn set_domain(
             deadline(),
             &sql::SET_DOMAIN,
             &[&actor, &domain, &host, &email, &remove],
-            Some(ReceiptCommand {
-                family: "F11",
-                command: "guest_invite_domain_set",
-            }),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -394,10 +370,6 @@ pub async fn console_denied(
             deadline(),
             &sql::CONSOLE_DENIED,
             &[&before, &path],
-            Some(ReceiptCommand {
-                family: "F11",
-                command: "console.denied",
-            }),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -431,10 +403,6 @@ pub async fn revoke(
             deadline(),
             &sql::REVOKE_INVITE,
             &[&id, &invite],
-            Some(ReceiptCommand {
-                family: "F11",
-                command: "guest_invite_revoke",
-            }),
             |rows, _| {
                 let result: String = rows
                     .first()
@@ -475,10 +443,6 @@ pub async fn submit(
             deadline(),
             &sql::SUBMIT_INVITE_REQUEST,
             &[&actor, &email, &message],
-            Some(ReceiptCommand {
-                family: "F11",
-                command: "guest_invite_request_create",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())
@@ -593,10 +557,6 @@ pub async fn invite(
                     deadline(),
                     &sql::INVITE_CREATE,
                     &[&email, &name, &expires, &profile, &hash],
-                    Some(ReceiptCommand {
-                        family: "F11",
-                        command: "guest_invite",
-                    }),
                     |rows, _| {
                         Prepared::decode(
                             rows.first()
@@ -615,10 +575,6 @@ pub async fn invite(
                     deadline(),
                     &sql::INVITE_REINVITE,
                     &[&guest, &expires, &hash],
-                    Some(ReceiptCommand {
-                        family: "F11",
-                        command: "guest_reinvite",
-                    }),
                     |rows, _| {
                         Prepared::decode(
                             rows.first()

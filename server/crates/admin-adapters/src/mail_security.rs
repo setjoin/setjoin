@@ -163,14 +163,6 @@ impl MailSecurityWorkerPort for GatewayMailSecurityWorkerPort<'_> {
                 if count != 6 {
                     return Err(unexpected());
                 }
-                tx.record_receipt(
-                    op,
-                    setjoin_pg::ReceiptCommand {
-                        family: setjoin_mail_security::FAMILY,
-                        command: "antiphish.put",
-                    },
-                )
-                .await?;
                 Ok(())
             }
             .await;

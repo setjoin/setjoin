@@ -253,16 +253,7 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
                 *response.status_mut() = hyper::StatusCode::from_u16(status).expect("status");
                 response
             };
-            let unknown = |operation| {
-                let mut response = c.problem(503, "operation outcome unknown", &id);
-                response.headers_mut().insert(
-                    "x-operation-id",
-                    setjoin_pg::operation_hex(operation)
-                        .parse()
-                        .expect("operation"),
-                );
-                response
-            };
+            let unknown = || c.problem(503, "operation outcome unknown", &id);
             // A refusal decided by a reducer, a protection denial, or the database failing.
             let failed = |error: Rejection<setjoin_pg::StatementFailure>, target: i64| {
                 let (factory, user_principal, c, id, go_path, ip) =
@@ -408,7 +399,7 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
                             status_only(204)
                         }
                         CommandOutcome::RolledBack(e) => failed(e, target).await,
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::Delete => {
@@ -454,7 +445,7 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
                             status_only(204)
                         }
                         CommandOutcome::RolledBack(e) => failed(e, target).await,
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::Password => {
@@ -507,7 +498,7 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
                     {
                         CommandOutcome::Committed(()) => status_only(204),
                         CommandOutcome::RolledBack(e) => failed(e, target).await,
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::Secure | Action::SignIns => {
@@ -527,7 +518,7 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
                     match db::secure(&factory, &admin_proof, target, scope, &ip, operation).await {
                         CommandOutcome::Committed(()) => reply("{\"status\":\"secured\"}\n".into()),
                         CommandOutcome::RolledBack(_) => plain(500, "database error"),
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::RevokeAppPassword => {
@@ -555,7 +546,7 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
                             Some(p) => plain(p.status, &p.detail),
                             None => plain(500, "database error"),
                         },
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
             }
@@ -597,7 +588,7 @@ async fn create(
     full: &(dyn Fn(u16, &str) -> Response<Body> + Sync),
     _reply: &(dyn Fn(String) -> Response<Body> + Sync),
     created: &(dyn Fn(u16, String) -> Response<Body> + Sync),
-    unknown: &(dyn Fn(setjoin_contracts::ids::OperationId) -> Response<Body> + Sync),
+    unknown: &(dyn Fn() -> Response<Body> + Sync),
 ) -> Response<Body> {
     if req.email.is_empty() || req.password.is_empty() {
         return full(400, "email and password required");
@@ -654,7 +645,7 @@ async fn create(
             Some(p) => full(p.status, &p.detail),
             None => full(500, "database error"),
         },
-        CommandOutcome::Unknown { operation } => unknown(operation),
+        CommandOutcome::Unknown { .. } => unknown(),
     }
 }
 

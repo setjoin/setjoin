@@ -1564,7 +1564,6 @@ pub async fn calendar_propose_mutate(
                 &event_id_opt,
                 &payload_json,
             ],
-            None,
             parse_reducer_json_owned,
         )
         .await;

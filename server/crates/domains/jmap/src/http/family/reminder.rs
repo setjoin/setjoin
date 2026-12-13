@@ -81,21 +81,13 @@ fn dismiss<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let scope = resolve(cx, args.str("accountId")).await?;
         let reminder_id = args.str("reminderId");
         let raw = if args.bool("all") || reminder_id.is_empty() {
-            write(
-                cx,
-                &scope,
-                "reminder.dismiss_all",
-                write_sql!(FAMILY_REMINDER_DISMISS_ALL),
-                &[],
-            )
-            .await?
+            write(cx, &scope, write_sql!(FAMILY_REMINDER_DISMISS_ALL), &[]).await?
         } else {
             let rid = super::parse_id(reminder_id)
                 .ok_or_else(|| MethodError::new("invalidArguments", "invalid reminderId"))?;
             write(
                 cx,
                 &scope,
-                "reminder.dismiss",
                 write_sql!(FAMILY_REMINDER_DISMISS),
                 &[(&rid, Type::INT8)],
             )
@@ -123,7 +115,6 @@ fn snooze<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let raw = write(
             cx,
             &scope,
-            "reminder.snooze",
             write_sql!(FAMILY_REMINDER_SNOOZE),
             &[(&rid, Type::INT8), (&until, Type::TEXT)],
         )

@@ -30,13 +30,13 @@ async fn assert_problem(reply: Response<Body>, expected: Value) {
 }
 
 #[tokio::test]
-async fn an_uncertain_office_commit_keeps_the_legacy_detail_and_lookup_id() {
+async fn an_uncertain_office_commit_keeps_the_detail_and_omits_the_lookup_id() {
     let unknown: CommandOutcome<(), _> = CommandOutcome::Unknown {
         operation: OperationId([0xab; 16]),
     };
     let reply = command_result(unknown, "/api/admin/apps/key", "https", "req").unwrap_err();
     assert_eq!(reply.status(), 503);
-    assert_eq!(reply.headers()["x-operation-id"], "ab".repeat(16));
+    assert!(!reply.headers().contains_key("x-operation-id"));
     assert!(!reply.headers().contains_key("content-language"));
     assert_problem(
         *reply,

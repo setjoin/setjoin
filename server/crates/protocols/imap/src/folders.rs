@@ -288,7 +288,6 @@ impl Session {
                 "INSERT INTO tags (mailbox_id, name, tag_type, sort_order, imap_expose) \
                  VALUES ($1, $2, 'user', 999, TRUE) ON CONFLICT (mailbox_id, name) DO NOTHING",
                 &[(&mailbox, Type::INT8), (&name, Type::TEXT)],
-                None,
                 |_| Ok(()),
             )
             .await;
@@ -404,7 +403,6 @@ impl Session {
                     (&mailbox, Type::INT8),
                     (&old, Type::TEXT),
                 ],
-                None,
                 |_| Ok(()),
             )
             .await;

@@ -198,11 +198,9 @@ fn map_agent_error(err: AgentError, c: &RequestContext, id: &str) -> Response<Bo
         AgentError::Forbidden(msg) => crate::compliance::problem(403, &msg, c, id),
         AgentError::NotFound(msg) => crate::compliance::problem(404, &msg, c, id),
         AgentError::Conflict(msg) => crate::compliance::problem(409, &msg, c, id),
-        AgentError::UnknownOutcome(operation) => setjoin_http_wire::response::unknown_outcome(
-            &setjoin_pg::operation_hex(operation),
-            c.identity.proto,
-            id,
-        ),
+        AgentError::UnknownOutcome(_) => {
+            setjoin_http_wire::response::unknown_outcome(c.identity.proto, id)
+        }
         AgentError::Unavailable(_) => {
             crate::compliance::problem(503, setjoin_agent::SERVICE_UNAVAILABLE_DETAIL, c, id)
         }
@@ -559,7 +557,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unknown_admin_commit_has_a_lookup_header() {
+    fn unknown_admin_commit_omits_the_lookup_header() {
         let ctx = RequestContext {
             identity: setjoin_http_adapters::ClientIdentity {
                 client_ip: "127.0.0.1".parse().unwrap(),
@@ -569,7 +567,7 @@ mod tests {
         let operation = setjoin_contracts::ids::OperationId([0x9d; 16]);
         let response = map_agent_error(AgentError::UnknownOutcome(operation), &ctx, "admin-policy");
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(response.headers()["x-operation-id"], "9d".repeat(16));
+        assert!(!response.headers().contains_key("x-operation-id"));
         assert_eq!(response.headers()["x-request-id"], "admin-policy");
         assert_eq!(response.headers()[CONTENT_TYPE], "application/problem+json");
     }

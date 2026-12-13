@@ -162,7 +162,6 @@ pub async fn admin_command(
             super::deadline(),
             contract,
             &[&mailbox_id, &action, &payload],
-            Some(super::command("offline.command")),
             |rows, audited| {
                 if !audited {
                     return Err(invalid());
@@ -200,7 +199,6 @@ pub async fn command(
             super::deadline(),
             contract,
             &[&actor, &mailbox_id, &action, &payload],
-            Some(super::command("offline.command")),
             |rows| {
                 rows.first()
                     .ok_or_else(invalid)?

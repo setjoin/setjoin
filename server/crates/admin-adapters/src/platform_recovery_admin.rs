@@ -50,13 +50,9 @@ async fn recovery_write(
         command: (),
     };
     worker
-        .run_receipted_write(
+        .run_enveloped_write(
             &envelope,
             auth.authority(),
-            setjoin_pg::ReceiptCommand {
-                family: "F08",
-                command: name,
-            },
             auth.actor(),
             std::time::Instant::now() + std::time::Duration::from_secs(30),
             sql,

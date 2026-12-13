@@ -116,7 +116,7 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
                     e.problem(409, "domain already exists")
                 }
                 CommandOutcome::RolledBack(_) => e.problem(500, "database error"),
-                CommandOutcome::Unknown { operation } => e.unknown(operation),
+                CommandOutcome::Unknown { .. } => e.unknown(),
             }
         }
         Action::DomainUpdate => {
@@ -158,7 +158,7 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
                     e.problem(409, "domain already exists")
                 }
                 CommandOutcome::RolledBack(_) => e.database(),
-                CommandOutcome::Unknown { operation } => e.unknown(operation),
+                CommandOutcome::Unknown { .. } => e.unknown(),
             }
         }
         _ => {
@@ -172,7 +172,7 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
                 CommandOutcome::Committed(true) => e.no_content(),
                 CommandOutcome::Committed(false) => e.problem(404, "domain not found"),
                 CommandOutcome::RolledBack(_) => e.database(),
-                CommandOutcome::Unknown { operation } => e.unknown(operation),
+                CommandOutcome::Unknown { .. } => e.unknown(),
             }
         }
     }

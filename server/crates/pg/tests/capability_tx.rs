@@ -21,7 +21,7 @@ use setjoin_contracts::{
 use setjoin_db::lifecycle::accepted_contract;
 use setjoin_pg::{
     mint, operation_hex, AppPool, AuditEvent, CommandOutcome, PgBouncerAttestation, PlanCacheHint,
-    PreparedStatementMode, ReceiptCommand, Rejection, Timeouts, Type, WorkerPool,
+    PreparedStatementMode, Rejection, Timeouts, Type, WorkerPool,
 };
 use std::{
     net::SocketAddr,
@@ -248,6 +248,24 @@ async fn setup_fixture(test: &str) -> Option<Fixture> {
 }
 
 impl Fixture {
+    async fn assert_no_receipt(&self, op: OperationId, scope: &str) {
+        let count: i64 = self
+            .owner
+            .query_one(
+                "SELECT count(*) FROM public.rust_operation_receipts
+              WHERE operation_id IN ($1::text::uuid,
+                substr(encode(digest($1::text || ':' || $2::text, 'sha256'), 'hex'), 1, 32)::uuid)",
+                &[&operation_hex(op), &scope],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            count, 0,
+            "neither bare nor scoped CRUD receipts are allowed"
+        );
+    }
+
     async fn cleanup(self) {
         let mbs = vec![self.mailbox_a, self.mailbox_b];
         let users = vec![self.user_a, self.user_b];
@@ -923,7 +941,6 @@ async fn user_tx_installs_empty_mailbox_guc_and_verified_actor() {
                     current_setting('app.current_user_id', true)::bigint, \
                     current_setting('app.rust_operation_id', true)",
             &[],
-            None,
             |rows| {
                 Ok((
                     rows[0].get::<_, Option<String>>(0),
@@ -1010,7 +1027,6 @@ async fn admin_write_and_sensitive_read_commit_core_audit_under_lean_policy_and_
             &audit2,
             "SELECT 1::int4",
             &[],
-            None,
             |rows| Ok(rows[0].get::<_, i32>(0)),
         )
         .await;
@@ -1235,13 +1251,9 @@ async fn tcp_proxy_proves_1rtt_pipelined_and_2rtt_interactive_and_large_multichu
         proxy.rtts()
     );
 
-    // B) Warm 1-RTT pipelined write WITH receipt = 1 RTT!
+    // B) An ordinary write still completes in a single round trip.
     let env = make_envelope(mb.authority());
     fx.created_ops.push(env.operation);
-    let cmd = ReceiptCommand {
-        family: "F18",
-        command: "test.pipelined_1rtt",
-    };
     proxy.reset();
     let out = pool
         .run_mailbox_write_pipelined(
@@ -1250,7 +1262,6 @@ async fn tcp_proxy_proves_1rtt_pipelined_and_2rtt_interactive_and_large_multichu
             deadline(),
             "UPDATE messages SET is_read = TRUE WHERE id = $1 AND mailbox_id = $2 RETURNING id",
             &[(&fx.message_a, Type::INT8), (&fx.mailbox_a, Type::INT8)],
-            Some(cmd),
             |rows| Ok(rows[0].get::<_, i64>(0)),
         )
         .await;
@@ -1261,8 +1272,20 @@ async fn tcp_proxy_proves_1rtt_pipelined_and_2rtt_interactive_and_large_multichu
     assert_eq!(
         proxy.rtts(),
         1,
-        "expected exactly 1 RTT for warm pipelined receipted write, got {}",
+        "expected exactly 1 RTT for warm pipelined write, got {}",
         proxy.rtts()
+    );
+
+    let observed = fx.owner.query_one(
+        "SELECT is_read, (SELECT count(*) FROM rust_operation_receipts WHERE operation_id = $3::text::uuid)
+         FROM messages WHERE id = $1 AND mailbox_id = $2",
+        &[&fx.message_a, &fx.mailbox_a, &operation_hex(env.operation)],
+    ).await.unwrap();
+    assert!(observed.get::<_, bool>(0));
+    assert_eq!(
+        observed.get::<_, i64>(1),
+        0,
+        "ordinary writes do not emit receipts"
     );
 
     // C) Interactive write (BEGIN+preamble 1 RTT + query 1 RTT + COMMIT 1 RTT <= 3 RTTs, vs 6-8 previously).
@@ -1291,7 +1314,6 @@ async fn tcp_proxy_proves_1rtt_pipelined_and_2rtt_interactive_and_large_multichu
             deadline(),
             "SELECT g::int4, repeat('X', 1024) FROM generate_series(1, 256) AS g",
             &[],
-            None,
             |rows| {
                 let total_bytes: usize = rows.iter().map(|r| r.get::<_, String>(1).len()).sum();
                 Ok((rows.len(), total_bytes))
@@ -1334,11 +1356,6 @@ async fn client_side_tosql_and_nul_failures_in_pipeline_never_send_commit_or_wri
         .await
         .unwrap();
 
-    let cmd = ReceiptCommand {
-        family: "F18",
-        command: "test.preencode_fail",
-    };
-
     // Case 1: Mismatched ToSql type in step 3
     let env1 = make_envelope(mb.authority());
     let bad_num: i32 = 7;
@@ -1350,7 +1367,6 @@ async fn client_side_tosql_and_nul_failures_in_pipeline_never_send_commit_or_wri
             deadline(),
             "SELECT $1::text",
             &[(&bad_num, Type::TEXT)],
-            Some(cmd),
             |_| Ok(()),
         )
         .await;
@@ -1375,7 +1391,6 @@ async fn client_side_tosql_and_nul_failures_in_pipeline_never_send_commit_or_wri
             deadline(),
             "SELECT $1::text",
             &[(&failing, Type::TEXT)],
-            Some(cmd),
             |_| Ok(()),
         )
         .await;
@@ -1393,9 +1408,7 @@ async fn client_side_tosql_and_nul_failures_in_pipeline_never_send_commit_or_wri
     let env3 = make_envelope(mb.authority());
     proxy.reset();
     let out3 = pool
-        .run_mailbox_write_pipelined(&env3, &mb, deadline(), "SELECT 1\0", &[], Some(cmd), |_| {
-            Ok(())
-        })
+        .run_mailbox_write_pipelined(&env3, &mb, deadline(), "SELECT 1\0", &[], |_| Ok(()))
         .await;
     assert!(
         matches!(out3, CommandOutcome::RolledBack(Rejection::Statement(_))),
@@ -1460,9 +1473,7 @@ async fn step1_begin_error_quarantines_and_classifies_tightened_truth_table() {
     proxy.mode.store(FAULT_ALL_DB_ERR, Ordering::SeqCst);
     let env_a = make_envelope(mb.authority());
     let out_a = pool
-        .run_mailbox_write_pipelined(&env_a, &mb, deadline(), "SELECT 1::int4", &[], None, |_| {
-            Ok(())
-        })
+        .run_mailbox_write_pipelined(&env_a, &mb, deadline(), "SELECT 1::int4", &[], |_| Ok(()))
         .await;
     assert!(
         matches!(out_a, CommandOutcome::RolledBack(Rejection::Unavailable)),
@@ -1481,9 +1492,7 @@ async fn step1_begin_error_quarantines_and_classifies_tightened_truth_table() {
     proxy.mode.store(FAULT_AUTOCOMMIT_HAZARD, Ordering::SeqCst);
     let env_b = make_envelope(mb.authority());
     let out_b = pool
-        .run_mailbox_write_pipelined(&env_b, &mb, deadline(), "SELECT 1::int4", &[], None, |_| {
-            Ok(())
-        })
+        .run_mailbox_write_pipelined(&env_b, &mb, deadline(), "SELECT 1::int4", &[], |_| Ok(()))
         .await;
     assert!(
         matches!(out_b, CommandOutcome::Unknown { operation } if operation == env_b.operation),
@@ -1501,9 +1510,7 @@ async fn step1_begin_error_quarantines_and_classifies_tightened_truth_table() {
     proxy.mode.store(FAULT_TRANSPORT_DROP, Ordering::SeqCst);
     let env_c = make_envelope(mb.authority());
     let out_c = pool
-        .run_mailbox_write_pipelined(&env_c, &mb, deadline(), "SELECT 1::int4", &[], None, |_| {
-            Ok(())
-        })
+        .run_mailbox_write_pipelined(&env_c, &mb, deadline(), "SELECT 1::int4", &[], |_| Ok(()))
         .await;
     assert!(
         matches!(out_c, CommandOutcome::Unknown { operation } if operation == env_c.operation),
@@ -1544,12 +1551,8 @@ async fn mid_pipeline_bz001_returns_bz001_not_25p02_and_recycles_cleanly_on_pool
 
     // Business step calls jmap_calendar_event_set_occurrence with in-scope mailbox_a
     // and nonexistent master_id -> raises real BZ001 without tripping GUC binding!
-    // Step 4 (receipt insert) receives 25P02; step 5 (COMMIT) rolls back cleanly.
+    // COMMIT closes the aborted transaction without masking the first error.
     let env = make_envelope(mb.authority());
-    let cmd = ReceiptCommand {
-        family: "F17",
-        command: "test.bz001_mid_pipeline",
-    };
     let out = pool
         .run_mailbox_write_pipelined(
             &env,
@@ -1557,7 +1560,6 @@ async fn mid_pipeline_bz001_returns_bz001_not_25p02_and_recycles_cleanly_on_pool
             deadline(),
             "SELECT jmap_calendar_event_set_occurrence($1, -9999999::bigint, now(), 'this', '{}'::jsonb)::text",
             &[(&fx.mailbox_a, Type::INT8)],
-            Some(cmd),
             |_| Ok(()),
         )
         .await;
@@ -1609,7 +1611,6 @@ async fn mid_pipeline_bz001_returns_bz001_not_25p02_and_recycles_cleanly_on_pool
         Instant::now() + Duration::from_secs(10),
         "SELECT pg_sleep(5)::text",
         &[],
-        None,
         |_| Ok(()),
     );
     assert!(
@@ -1779,7 +1780,6 @@ async fn held_lock_cancel_request_releases_advisory_xact_lock_promptly_before_st
         Instant::now() + Duration::from_secs(30),
         "SELECT pg_advisory_xact_lock($1), pg_sleep(25)::text",
         &lock_params,
-        None,
         |_| Ok(()),
     );
     assert!(
@@ -1850,7 +1850,6 @@ async fn opt_in_prepared_lru_cap_force_custom_plan_and_unnamed_zero_typeinfo() {
             deadline(),
             "SELECT $1::int8, $2::text",
             &[(&fx.mailbox_a, Type::INT8), (&"world", Type::TEXT)],
-            None,
             |_| Ok(()),
         )
         .await;
@@ -2201,10 +2200,8 @@ async fn phase546a_audited_reducer_contract_enforces_db_core_audit_proof() {
 }
 
 #[tokio::test]
-async fn phase546a_effect_writes_lock_order_semaphore_lookup_iterated_and_pre_auth() {
-    use setjoin_pg::{
-        ColumnSpec, OperationLookup, RlsCheck, SqlAuditPosture, SqlContract, SqlScope,
-    };
+async fn phase546a_effect_writes_lock_order_semaphore_iterated_and_pre_auth() {
+    use setjoin_pg::{ColumnSpec, RlsCheck, SqlAuditPosture, SqlContract, SqlScope};
     let Some(mut fx) = setup_fixture("546a_effect_preauth").await else {
         return;
     };
@@ -2235,15 +2232,11 @@ async fn phase546a_effect_writes_lock_order_semaphore_lookup_iterated_and_pre_au
     let has_explicit_worker = explicit_worker_dsn().is_some();
 
     // 1. Mailbox effect write: idle_in_transaction_session_timeout = 8s,
-    //    #481 prelock_mailbox_hierarchy, durable receipt, lookup_mailbox_command.
-    let cmd_mb = ReceiptCommand {
-        family: "test546a",
-        command: "mailbox_effect",
-    };
+    //    #481 prelock_mailbox_hierarchy, no durable receipt.
     let env_mb = make_envelope(mb.authority());
     fx.created_ops.push(env_mb.operation);
     let out = app_pool
-        .run_mailbox_effect_write(cmd_mb, &env_mb, &mb, deadline(), async |tx| {
+        .run_mailbox_effect_write(&env_mb, &mb, deadline(), async |tx| {
             tx.prelock_mailbox_hierarchy().await?;
             let rows = tx
                 .query(
@@ -2273,30 +2266,14 @@ async fn phase546a_effect_writes_lock_order_semaphore_lookup_iterated_and_pre_au
         }
         other => panic!("expected Committed mailbox effect write, got {other:?}"),
     }
-    assert_eq!(
-        app_pool
-            .lookup_mailbox_command(&mb, env_mb.operation, cmd_mb)
-            .await
-            .unwrap(),
-        OperationLookup::Committed
-    );
-    assert_eq!(
-        app_pool
-            .lookup_mailbox_command(&mb, OperationId([0xEE; 16]), cmd_mb)
-            .await
-            .unwrap(),
-        OperationLookup::Absent
-    );
+    fx.assert_no_receipt(env_mb.operation, &fx.user_a.to_string())
+        .await;
 
-    // 2. User effect write + lookup_user_command.
-    let cmd_u = ReceiptCommand {
-        family: "test546a",
-        command: "user_effect",
-    };
+    // 2. User effect write is also bounded without a generic marker.
     let env_u = make_envelope(user.authority());
     fx.created_ops.push(env_u.operation);
     let out_u = app_pool
-        .run_user_effect_write(cmd_u, &env_u, &user, deadline(), async |tx| {
+        .run_user_effect_write(&env_u, &user, deadline(), async |tx| {
             let rows = tx
                 .query(
                     "SELECT current_setting('idle_in_transaction_session_timeout'), \
@@ -2325,13 +2302,8 @@ async fn phase546a_effect_writes_lock_order_semaphore_lookup_iterated_and_pre_au
         }
         other => panic!("expected Committed user effect write, got {other:?}"),
     }
-    assert_eq!(
-        app_pool
-            .lookup_user_command(&user, env_u.operation, cmd_u)
-            .await
-            .unwrap(),
-        OperationLookup::Committed
-    );
+    fx.assert_no_receipt(env_u.operation, &fx.user_a.to_string())
+        .await;
 
     // 3. ReadOnly rejects the entire result if PostgreSQL fails on the third row.
     static ITER_MB: SqlContract = SqlContract {
@@ -2461,7 +2433,7 @@ async fn auth_db_from_pools_enforces_user_scoped_and_pre_auth_scopes() {
         assert_eq!(rows[0].get::<_, String>(3), "setjoin_app");
     }
 
-    // 2. UserScoped command with receipt inserts sha256(op_hex:actor) receipt on AppPool.
+    // 2. UserScoped commands preserve the verified actor on AppPool.
     static USER_CMD_NOOP: setjoin_pg::SqlContract = setjoin_pg::SqlContract {
         id: "test674.user_cmd_noop",
         domain: "test",
@@ -2480,11 +2452,7 @@ async fn auth_db_from_pools_enforces_user_scoped_and_pre_auth_scopes() {
         audit: setjoin_pg::SqlAuditPosture::Standard,
     };
     let op = next_op();
-    let receipted = auth_db.with_user_receipt(ReceiptCommand {
-        family: "test674",
-        command: "user_cmd",
-    });
-    let outcome = receipted
+    let outcome = auth_db
         .run_user_command_contract(actor, op, &USER_CMD_NOOP, &[], |rows| {
             Ok((
                 rows[0].get::<_, String>(0),
@@ -2506,31 +2474,7 @@ async fn auth_db_from_pools_enforces_user_scoped_and_pre_auth_scopes() {
         }
         other => panic!("expected Committed user command, got {other:?}"),
     }
-    let op_hex = operation_hex(op);
-    let actor_str = fx.user_a.to_string();
-    let receipt_exists: bool = fx
-        .owner
-        .query_one(
-            "SELECT EXISTS(SELECT 1 FROM public.rust_operation_receipts \
-              WHERE operation_id = substr(encode(digest($1::text || ':' || $2::text, 'sha256'), 'hex'), 1, 32)::uuid \
-                AND family = 'test674' AND command = 'user_cmd')",
-            &[&op_hex, &actor_str],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    assert!(
-        receipt_exists,
-        "AuthDb user command must write actor-salted receipt"
-    );
-    let _ = fx
-        .owner
-        .execute(
-            "DELETE FROM public.rust_operation_receipts \
-              WHERE operation_id = substr(encode(digest($1::text || ':' || $2::text, 'sha256'), 'hex'), 1, 32)::uuid",
-            &[&op_hex, &actor_str],
-        )
-        .await;
+    fx.assert_no_receipt(op, &fx.user_a.to_string()).await;
 
     // 3. AuthPreScope read & iterated read run on AdminWorkerPool / PreAuthReadTx (BYPASSRLS).
     static PRE_AUTH_QUERY: setjoin_pg::SqlContract = setjoin_pg::SqlContract {
@@ -2720,7 +2664,6 @@ async fn auth_db_from_pools_worker_bypass_proven_contract_and_protocol_tx_invari
         .run_worker_proven_contract(
             actor,
             proven_op,
-            None,
             setjoin_pg::ProvenContract::new(&WORKER_FOLLOWUP),
             |rows| {
                 Ok((
@@ -2743,7 +2686,6 @@ async fn auth_db_from_pools_worker_bypass_proven_contract_and_protocol_tx_invari
         .run_worker_proven_contract(
             actor,
             next_op(),
-            None,
             setjoin_pg::ProvenContract::new(&USER_FOLLOWUP),
             |_| Ok(()),
         )
@@ -2756,17 +2698,13 @@ async fn auth_db_from_pools_worker_bypass_proven_contract_and_protocol_tx_invari
         "run_worker_proven_contract must reject non-WorkerBypass contract"
     );
 
-    // 2. AuthDb proof commands enforce parent/follow-up scope and tail + receipt invariants.
+    // 2. AuthDb proof commands enforce parent and follow-up scope, run the tail and omit markers.
     let auth_db = setjoin_pg::AuthDb::from_pools(app_pool, admin_pool)
         .with_audit_keys("w-enc-674".into(), "w-hmac-674".into());
     let tail_ran = Arc::new(AtomicBool::new(false));
     let tail_flag = Arc::clone(&tail_ran);
     let async_op = next_op();
     let async_out = auth_db
-        .with_user_receipt(ReceiptCommand {
-            family: "test674",
-            command: "async_proof",
-        })
         .run_user_async_proof_command_contract_with_proof_timeout_and_tail(
             actor,
             async_op,
@@ -2796,24 +2734,11 @@ async fn auth_db_from_pools_worker_bypass_proven_contract_and_protocol_tx_invari
         }
         other => panic!("expected Committed async proof, got {other:?}"),
     }
-    let async_op_hex = operation_hex(async_op);
-    let actor_str = fx.user_a.to_string();
-    let _ = fx
-        .owner
-        .execute(
-            "DELETE FROM public.rust_operation_receipts \
-              WHERE operation_id = substr(encode(digest($1::text || ':' || $2::text, 'sha256'), 'hex'), 1, 32)::uuid",
-            &[&async_op_hex, &actor_str],
-        )
-        .await;
+    fx.assert_no_receipt(async_op, &fx.user_a.to_string()).await;
 
     // UserScoped proof returning WorkerBypass follow-up ProvenContract MUST fail closed.
     let refused_op = next_op();
     let escalate_out = auth_db
-        .with_user_receipt(ReceiptCommand {
-            family: "test674",
-            command: "refused_proof",
-        })
         .run_user_proof_command_contract(
             actor,
             refused_op,
@@ -2831,12 +2756,8 @@ async fn auth_db_from_pools_worker_bypass_proven_contract_and_protocol_tx_invari
         "UserScoped parent must refuse WorkerBypass ProvenContract follow-up: {escalate_out:?}"
     );
 
-    let refused_receipts: i64 = fx.owner.query_one(
-        "SELECT count(*) FROM public.rust_operation_receipts
-          WHERE operation_id = substr(encode(digest($1::text || ':' || $2::text, 'sha256'), 'hex'), 1, 32)::uuid",
-        &[&operation_hex(refused_op), &actor_str],
-    ).await.unwrap().get(0);
-    assert_eq!(refused_receipts, 0);
+    fx.assert_no_receipt(refused_op, &fx.user_a.to_string())
+        .await;
 
     static USER_CONTEXT: setjoin_pg::SqlContract = setjoin_pg::SqlContract {
         sql: "SELECT current_setting('app.current_user_id', true), COALESCE(current_setting('app.audit_hmac_key', true), '')",
@@ -2876,27 +2797,16 @@ async fn auth_db_from_pools_worker_bypass_proven_contract_and_protocol_tx_invari
         CommandOutcome::RolledBack(Rejection::Statement(_))
     ));
 
-    // 3. Protocol command + lookup_protocol_operation + receipt-free protocol_tx.
+    // 3. Neither protocol transaction mode writes a receipt.
     let proto_op = next_op();
-    let proto_cmd = ReceiptCommand {
-        family: "test674",
-        command: "proto_cmd",
-    };
     let proto_out = auth_db
-        .run_protocol_command_contract(
-            "scope674",
-            proto_op,
-            proto_cmd,
-            &WORKER_PROTO_READ,
-            &[],
-            |rows| {
-                Ok((
-                    rows[0].get::<_, String>(0),
-                    rows[0].get::<_, String>(1),
-                    rows[0].get::<_, bool>(2),
-                ))
-            },
-        )
+        .run_protocol_command_contract("scope674", proto_op, &WORKER_PROTO_READ, &[], |rows| {
+            Ok((
+                rows[0].get::<_, String>(0),
+                rows[0].get::<_, String>(1),
+                rows[0].get::<_, bool>(2),
+            ))
+        })
         .await;
     match proto_out {
         CommandOutcome::Committed((uid, mb, bypass)) => {
@@ -2906,29 +2816,7 @@ async fn auth_db_from_pools_worker_bypass_proven_contract_and_protocol_tx_invari
         }
         other => panic!("expected Committed protocol command, got {other:?}"),
     }
-    assert!(
-        auth_db
-            .lookup_protocol_operation("scope674", proto_op, proto_cmd)
-            .await
-            .expect("lookup committed protocol op"),
-        "committed protocol command must be visible via lookup_protocol_operation"
-    );
-    assert!(
-        !auth_db
-            .lookup_protocol_operation("scope674", next_op(), proto_cmd)
-            .await
-            .expect("lookup absent protocol op"),
-        "absent protocol command must return false"
-    );
-    let proto_op_hex = operation_hex(proto_op);
-    let _ = fx
-        .owner
-        .execute(
-            "DELETE FROM public.rust_operation_receipts \
-              WHERE operation_id = substr(encode(digest($1::text || ':scope674', 'sha256'), 'hex'), 1, 32)::uuid",
-            &[&proto_op_hex],
-        )
-        .await;
+    fx.assert_no_receipt(proto_op, "scope674").await;
 
     let (p_uid, p_mb, p_bypass) = auth_db
         .run_protocol_tx_contract(&WORKER_PROTO_READ, &[], |rows| {
@@ -3321,7 +3209,6 @@ async fn worker_session_lock_skip_gucs_and_contract_helpers() {
         .run_protocol_command_contract(
             "test",
             next_op(),
-            ReceiptCommand { family: "test", command: "op" },
             &TEST_USER_SCOPED_SELECT,
             &[(&v, Type::INT8)],
             |_| Ok(()),
@@ -3431,33 +3318,38 @@ async fn protocol_command_rollback_and_scope_mismatches() {
         .await
         .is_err());
 
-    let rcpt = ReceiptCommand { family: "test", command: "proto" };
     // 1. admit() refusal
     let out1 = auth_db
-        .run_protocol_command_contract("t", next_op(), rcpt, &BAD_DDL, &[], |_| Ok(()))
+        .run_protocol_command_contract("t", next_op(), &BAD_DDL, &[], |_| Ok(()))
         .await;
     assert!(matches!(out1, CommandOutcome::RolledBack(Rejection::Statement(_))));
     // 2. SQL error inside tx -> rollback
     let out2 = auth_db
-        .run_protocol_command_contract("t", next_op(), rcpt, &DIV_ZERO, &[(&zero, Type::INT4)], |_| Ok(()))
+        .run_protocol_command_contract(
+            "t",
+            next_op(),
+            &DIV_ZERO,
+            &[(&zero, Type::INT4)],
+            |_| Ok(()),
+        )
         .await;
     assert!(matches!(out2, CommandOutcome::RolledBack(Rejection::Statement(_))));
     // 3. decode() error -> rollback
     let out3: CommandOutcome<(), _> = auth_db
-        .run_protocol_command_contract("t", next_op(), rcpt, &PROTO_OK, &[(&v, Type::INT8)], |_| {
+        .run_protocol_command_contract("t", next_op(), &PROTO_OK, &[(&v, Type::INT8)], |_| {
             Err(StatementFailure { sqlstate: None, hint: None, message: "decode failed".into() })
         })
         .await;
     assert!(matches!(out3, CommandOutcome::RolledBack(Rejection::Statement(_))));
-    // 4. success + receipt lookup
+    // 4. success without a receipt
     let op_ok = next_op();
     let out4 = auth_db
-        .run_protocol_command_contract("t", op_ok, rcpt, &PROTO_OK, &[(&v, Type::INT8)], |rows| {
+        .run_protocol_command_contract("t", op_ok, &PROTO_OK, &[(&v, Type::INT8)], |rows| {
             Ok(rows[0].get::<_, i64>(0))
         })
         .await;
     assert!(matches!(out4, CommandOutcome::Committed(55)));
-    assert!(auth_db.lookup_protocol_operation("t", op_ok, rcpt).await.unwrap());
+    fx.assert_no_receipt(op_ok, "t").await;
 
     fx.cleanup().await;
 }
@@ -3662,10 +3554,6 @@ async fn auth_db_contracts_and_admin_worker_pool_timeout_faults() {
 
     // 2. AuthDb::run_protocol_tx_contract + AdminWorkerPool autocommit timeouts + statement errors
     let admin = worker.admin_pool();
-    let rcpt = ReceiptCommand {
-        family: "test",
-        command: "timeout",
-    };
     assert!(auth_db
         .run_protocol_tx_contract(&PROTO_SLEEP, &[], |_| Ok(()))
         .await
@@ -3676,7 +3564,7 @@ async fn auth_db_contracts_and_admin_worker_pool_timeout_faults() {
         .is_err());
 
     let out_cmd = auth_db
-        .run_protocol_command_contract("t_to", next_op(), rcpt, &PROTO_SLEEP, &[], |_| Ok(()))
+        .run_protocol_command_contract("t_to", next_op(), &PROTO_SLEEP, &[], |_| Ok(()))
         .await;
     assert!(matches!(out_cmd, CommandOutcome::RolledBack(Rejection::Statement(_))));
 
@@ -3708,10 +3596,9 @@ async fn auth_db_contracts_and_admin_worker_pool_timeout_faults() {
     };
     let bad_env = make_envelope(wrong_ak);
     let bad_auth_out = worker
-        .run_receipted_write(
+        .run_enveloped_write(
             &bad_env,
             expected_ak,
-            rcpt,
             actor,
             Instant::now() + Duration::from_secs(2),
             "SELECT 1::int4",
@@ -3742,7 +3629,7 @@ async fn auth_db_contracts_and_admin_worker_pool_timeout_faults() {
         .await
         .is_err());
     let closed_out = closed_auth_db
-        .run_protocol_command_contract("t_closed", next_op(), rcpt, &PROTO_SLEEP, &[], |_| Ok(()))
+        .run_protocol_command_contract("t_closed", next_op(), &PROTO_SLEEP, &[], |_| Ok(()))
         .await;
     assert!(matches!(closed_out, CommandOutcome::RolledBack(_)));
 
@@ -3765,7 +3652,7 @@ async fn auth_db_contracts_and_admin_worker_pool_timeout_faults() {
 
 
 #[tokio::test]
-async fn auth_db_proof_success_worker_proven_receipt_and_boot_helpers() {
+async fn auth_db_proof_success_worker_proven_command_and_boot_helpers() {
     use setjoin_pg::{
         boot::MonthlyPartitions, AuthDb, ProvenContract, RlsCheck, SqlAuditPosture, SqlContract,
         SqlScope, Timeouts, Type, WorkerPool,
@@ -3807,10 +3694,6 @@ async fn auth_db_proof_success_worker_proven_receipt_and_boot_helpers() {
         .expect("database fixture required (set TEST_DB_DSN or DB_DSN)");
     let actor = ActorId::new(fx.user_a).unwrap();
     let v: i64 = 77;
-    let rcpt = ReceiptCommand {
-        family: "test",
-        command: "p3",
-    };
 
     let app = AppPool::from_dsn(&fx.app_dsn, 2).expect("AppPool");
     let worker = WorkerPool::from_dsn(&fx.worker_dsn, 2).expect("WorkerPool");
@@ -3883,31 +3766,38 @@ async fn auth_db_proof_success_worker_proven_receipt_and_boot_helpers() {
     // run_worker_proven_contract: scope mismatch, param count mismatch in into_statement, and commit
     let wrong_proven = ProvenContract::new(&USER_OK).bind(v, Type::INT8);
     let p_wrong = admin
-        .run_worker_proven_contract(actor, next_op(), None, wrong_proven, |_| Ok(()))
+        .run_worker_proven_contract(actor, next_op(), wrong_proven, |_| Ok(()))
         .await;
     assert!(matches!(p_wrong, CommandOutcome::RolledBack(Rejection::Statement(_))));
 
     let bad_param_proven = ProvenContract::new(&PROTO_BAD_PARAM);
     let p_badp = admin
-        .run_worker_proven_contract(actor, next_op(), None, bad_param_proven, |_| Ok(()))
+        .run_worker_proven_contract(actor, next_op(), bad_param_proven, |_| Ok(()))
         .await;
     assert!(matches!(p_badp, CommandOutcome::RolledBack(Rejection::Statement(_))));
 
     let ok_proven = ProvenContract::new(&PROTO_OK).bind(v, Type::INT8);
     let p_ok = admin
-        .run_worker_proven_contract(actor, next_op(), Some(rcpt), ok_proven, |rows| {
+        .run_worker_proven_contract(actor, next_op(), ok_proven, |rows| {
             Ok(rows[0].get::<_, i64>(0))
         })
         .await;
     assert!(matches!(p_ok, CommandOutcome::Committed(77)));
 
-    // 3. WorkerPool::run_receipted_write duplicate receipt failure rollback (L5189-5199)
+    // 3. A historical marker cannot interfere with ordinary commands.
+    // A duplicate on an admitted effect must roll back the actual mutation.
     let dup_env = make_envelope(mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1)).authority());
+    let op = dup_env.operation;
+    let mut first = worker.begin_read_write().await.unwrap();
+    first
+        .record_effect(op, setjoin_pg::MailEffect::SmtpInbound)
+        .await
+        .unwrap();
+    first.commit().await.unwrap();
     let w_first = worker
-        .run_receipted_write(
+        .run_enveloped_write(
             &dup_env,
             dup_env.authority,
-            rcpt,
             actor,
             Instant::now() + Duration::from_secs(2),
             "SELECT 1::int4",
@@ -3916,19 +3806,43 @@ async fn auth_db_proof_success_worker_proven_receipt_and_boot_helpers() {
         )
         .await;
     assert!(matches!(w_first, CommandOutcome::Committed(())));
-    let w_dup = worker
-        .run_receipted_write(
-            &dup_env,
-            dup_env.authority,
-            rcpt,
-            actor,
-            Instant::now() + Duration::from_secs(2),
-            "SELECT 1::int4",
-            &[],
-            |_| Ok(()),
+    let mut duplicate = worker.begin_read_write().await.unwrap();
+    let updated = duplicate
+        .execute(
+            "UPDATE messages SET is_read=TRUE WHERE mailbox_id=$1 AND id=$2",
+            &[(&fx.mailbox_a, Type::INT8), (&fx.message_a, Type::INT8)],
         )
-        .await;
-    assert!(matches!(w_dup, CommandOutcome::RolledBack(Rejection::Statement(_))));
+        .await
+        .unwrap();
+    assert_eq!(updated, 1);
+    let failure = duplicate
+        .record_effect(op, setjoin_pg::MailEffect::SmtpInbound)
+        .await
+        .unwrap_err();
+    assert_eq!(failure.sqlstate.as_deref(), Some("23505"));
+    duplicate.rollback().await.unwrap();
+    let row = fx
+        .owner
+        .query_one(
+            "SELECT is_read, (SELECT command FROM public.rust_operation_receipts
+                          WHERE operation_id=$3::text::uuid AND family='smtp')
+           FROM messages WHERE mailbox_id=$1 AND id=$2",
+            &[&fx.mailbox_a, &fx.message_a, &operation_hex(op)],
+        )
+        .await
+        .unwrap();
+    assert!(!row.get::<_, bool>(0));
+    assert_eq!(row.get::<_, String>(1), "inbound");
+    assert_eq!(
+        fx.owner
+            .execute(
+                "DELETE FROM public.rust_operation_receipts WHERE operation_id=$1::text::uuid",
+                &[&operation_hex(op)]
+            )
+            .await
+            .unwrap(),
+        1
+    );
 
     // 4. boot.rs helpers against live DB
     if let Ok(mp) = MonthlyPartitions::connect(&fx.app_dsn).await {
@@ -3961,8 +3875,8 @@ async fn auth_db_proof_success_worker_proven_receipt_and_boot_helpers() {
 #[tokio::test]
 async fn p4_commit_refused_session_lock_preauth_and_revocation_errors() {
     use setjoin_pg::{
-        AppPool, AuthDb, ColumnSpec, CommandOutcome, ReceiptCommand, Rejection, RlsCheck,
-        SqlAuditPosture, SqlContract, SqlScope, Timeouts, Type, WorkerPool,
+        AppPool, AuthDb, ColumnSpec, CommandOutcome, Rejection, RlsCheck, SqlAuditPosture,
+        SqlContract, SqlScope, Timeouts, Type, WorkerPool,
     };
 
     let fx = setup_fixture("p4_commit_refused_and_locks")
@@ -4020,13 +3934,15 @@ async fn p4_commit_refused_session_lock_preauth_and_revocation_errors() {
         .unwrap();
     assert_eq!(retry[0].get::<_, i32>(0), 2);
 
-    let rcpt = ReceiptCommand {
-        family: "test_p4",
-        command: "commit_refused",
-    };
     w_proxy.mode.store(FAULT_COMMIT_REFUSED, Ordering::SeqCst);
     let pcmd_refused = pw_auth
-        .run_protocol_command_contract("p4_scope", next_op(), rcpt, &PROTO_INT_P4, &[(&two, Type::INT4)], |r| Ok(r[0].get::<_, i32>(0)))
+        .run_protocol_command_contract(
+            "p4_scope",
+            next_op(),
+            &PROTO_INT_P4,
+            &[(&two, Type::INT4)],
+            |r| Ok(r[0].get::<_, i32>(0)),
+        )
         .await;
     assert!(matches!(pcmd_refused, CommandOutcome::RolledBack(Rejection::CommitRefused(ref c)) if c == "40001"));
 
@@ -4036,16 +3952,29 @@ async fn p4_commit_refused_session_lock_preauth_and_revocation_errors() {
         .await;
     assert!(ptx_refused.is_err());
 
-    // Duplicate OperationId in run_protocol_command_contract (covers receipt INSERT failure -> rollback)
+    // The protocol correlation ID is not an idempotency key.
     let dup_op = next_op();
     let first = pw_auth
-        .run_protocol_command_contract("p4_dup", dup_op, rcpt, &PROTO_INT_P4, &[(&two, Type::INT4)], |r| Ok(r[0].get::<_, i32>(0)))
+        .run_protocol_command_contract(
+            "p4_dup",
+            dup_op,
+            &PROTO_INT_P4,
+            &[(&two, Type::INT4)],
+            |r| Ok(r[0].get::<_, i32>(0)),
+        )
         .await;
     assert!(matches!(first, CommandOutcome::Committed(2)));
     let second = pw_auth
-        .run_protocol_command_contract("p4_dup", dup_op, rcpt, &PROTO_INT_P4, &[(&two, Type::INT4)], |r| Ok(r[0].get::<_, i32>(0)))
+        .run_protocol_command_contract(
+            "p4_dup",
+            dup_op,
+            &PROTO_INT_P4,
+            &[(&two, Type::INT4)],
+            |r| Ok(r[0].get::<_, i32>(0)),
+        )
         .await;
-    assert!(matches!(second, CommandOutcome::RolledBack(Rejection::Statement(_))));
+    assert!(matches!(second, CommandOutcome::Committed(2)));
+    fx.assert_no_receipt(dup_op, "p4_dup").await;
 
     // 2. FAULT_COMMIT_REFUSED on run_user_command_contract
     let a_proxy = BeginFaultProxy::start(parse_target_addr(&fx.app_dsn)).await;
@@ -4057,8 +3986,7 @@ async fn p4_commit_refused_session_lock_preauth_and_revocation_errors() {
     // Warm up app pool connection
     let _ = pa_app.run_user_read_pipelined(&verified, "SELECT 1::int4", &[]).await.unwrap();
     a_proxy.mode.store(FAULT_COMMIT_REFUSED, Ordering::SeqCst);
-    let receipted = pa_auth.with_user_receipt(rcpt);
-    let ucmd_refused = receipted
+    let ucmd_refused = pa_auth
         .run_user_command_contract(actor_id, next_op(), &USER_NOOP_P4, &[], |r| Ok(r[0].get::<_, String>(0)))
         .await;
     assert!(matches!(ucmd_refused, CommandOutcome::RolledBack(Rejection::CommitRefused(ref c)) if c == "40001"));

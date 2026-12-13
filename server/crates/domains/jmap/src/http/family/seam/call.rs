@@ -5,7 +5,7 @@
 //!
 //! The seam binds these placeholders, never family code: `$1` the scope
 //! mailbox, `$2` the verified actor (`scope.auth.actor()`, the session user,
-//! the same value the receipted command binds) and, on a write, `$3` the
+//! the same value the command binds) and, on a write, `$3` the
 //! operation. Family params follow them. A reducer parameter that carries the
 //! acting user's authority receives `$2` and nothing else
 //! (`db::actor_arguments_are_seam_bound`). The registered method selects the
@@ -20,8 +20,8 @@ use setjoin_authz::principals::PrincipalError;
 use setjoin_contracts::command::CommandEnvelope;
 use setjoin_contracts::ids::{Digest, MailboxId, OperationId};
 use setjoin_pg::{
-    operation_hex, CommandOutcome, MailboxTx, Param, ReadWrite, ReceiptCommand, Rejection, Row,
-    StatementFailure, Type,
+    operation_hex, CommandOutcome, MailboxTx, Param, ReadWrite, Rejection, Row, StatementFailure,
+    Type,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -32,7 +32,7 @@ use crate::ports::JmapScope;
 
 /// `read_sql!`'s tail: the seam-bound actor guard.
 const READ_TAIL: &str = " WHERE $2::bigint>0";
-/// `write_sql!`'s tail: the receipt guard ($2 actor, $3 operation).
+/// `write_sql!`'s tail: the operation guard ($2 actor, $3 operation).
 const WRITE_TAIL: &str = " WHERE $2::bigint>0 AND $3::text<>''";
 
 fn reducer_call() -> &'static Regex {
@@ -150,13 +150,9 @@ fn settle<T>(
 ) -> Result<T, MethodError> {
     match outcome {
         CommandOutcome::Committed(value) => Ok(value),
-        CommandOutcome::Unknown { operation } => Err(MethodError::new(
-            "serverFail",
-            &format!(
-                "commit outcome unknown; look up operation {}",
-                crate::http::reply::hex(&operation.0)
-            ),
-        )),
+        CommandOutcome::Unknown { .. } => {
+            Err(MethodError::new("serverFail", "commit outcome unknown"))
+        }
         CommandOutcome::RolledBack(Rejection::Statement(failure))
         | CommandOutcome::RolledBack(Rejection::Body(failure)) => Err(project(&failure)),
         CommandOutcome::RolledBack(_) => Err(MethodError::server_fail()),
@@ -254,7 +250,6 @@ async fn scoped_read(
 pub(crate) async fn write(
     cx: &Cx<'_>,
     scope: &Scope,
-    command: &'static str,
     sql: Sql,
     params: &[Param<'_>],
 ) -> Result<String, MethodError> {
@@ -262,14 +257,13 @@ pub(crate) async fn write(
     if !owner_bound(sql, Shape::Write, params.len()) {
         return Err(refuse(cx, "write"));
     }
-    scoped_write(cx, scope, command, sql, params).await
+    scoped_write(cx, scope, sql, params).await
 }
 
-/// One receipted scoped statement with the seam's `$1`, `$2` and `$3`.
+/// One scoped statement with the seam's `$1`, `$2` and `$3`.
 async fn scoped_write(
     cx: &Cx<'_>,
     scope: &Scope,
-    command: &'static str,
     sql: &'static str,
     params: &[Param<'_>],
 ) -> Result<String, MethodError> {
@@ -296,52 +290,30 @@ async fn scoped_write(
     ];
     bindings.extend(params.iter().map(|(value, ty)| (*value, ty.clone())));
     let deadline = Instant::now() + crate::http::COMMAND_DEADLINE;
-    let receipt = Some(ReceiptCommand {
-        family: "jmap",
-        command,
-    });
     let outcome = match cx.method.gate {
         Gate::Submit | Gate::Collaborate => {
             let cap = principal.require_submit().map_err(|_| forbidden())?;
             tx_factory
-                .run_mailbox_submit_pipelined(
-                    &cap,
-                    &envelope,
-                    deadline,
-                    sql,
-                    &bindings,
-                    receipt,
-                    |rows| first_text(&rows),
-                )
+                .run_mailbox_submit_pipelined(&cap, &envelope, deadline, sql, &bindings, |rows| {
+                    first_text(&rows)
+                })
                 .await
         }
         Gate::Personal => {
             principal.require_owner().map_err(|_| forbidden())?;
             let cap = principal.require_mutate().map_err(|_| forbidden())?;
             tx_factory
-                .run_mailbox_write_pipelined(
-                    &cap,
-                    &envelope,
-                    deadline,
-                    sql,
-                    &bindings,
-                    receipt,
-                    |rows| first_text(&rows),
-                )
+                .run_mailbox_write_pipelined(&cap, &envelope, deadline, sql, &bindings, |rows| {
+                    first_text(&rows)
+                })
                 .await
         }
         Gate::Mutate => {
             let cap = principal.require_mutate().map_err(|_| forbidden())?;
             tx_factory
-                .run_mailbox_write_pipelined(
-                    &cap,
-                    &envelope,
-                    deadline,
-                    sql,
-                    &bindings,
-                    receipt,
-                    |rows| first_text(&rows),
-                )
+                .run_mailbox_write_pipelined(&cap, &envelope, deadline, sql, &bindings, |rows| {
+                    first_text(&rows)
+                })
                 .await
         }
         Gate::Read => {
@@ -361,7 +333,6 @@ async fn scoped_write(
                     deadline,
                     contract,
                     &values,
-                    receipt,
                     |rows| first_text(&rows),
                 )
                 .await
@@ -428,7 +399,6 @@ pub(crate) async fn set_batch(
     cx: &Cx<'_>,
     scope: &Scope,
     sql: SetSql,
-    command: &'static str,
     create: Option<&str>,
     update: Option<&str>,
     destroy: Option<&[String]>,
@@ -467,10 +437,6 @@ pub(crate) async fn set_batch(
     let mailbox = scope.mailbox;
     let actor = scope.auth.actor().get();
     let deadline = Instant::now() + crate::http::COMMAND_DEADLINE;
-    let receipt = ReceiptCommand {
-        family: "jmap",
-        command,
-    };
     let body = async move |tx: &mut MailboxTx<ReadWrite>| {
         let mut parts = Vec::new();
         if let Some(create) = &create {
@@ -521,20 +487,20 @@ pub(crate) async fn set_batch(
         Gate::Submit | Gate::Collaborate => {
             let cap = principal.require_submit().map_err(|_| forbidden())?;
             tx_factory
-                .run_mailbox_submit_effect_write(&cap, receipt, &envelope, deadline, body)
+                .run_mailbox_submit_effect_write(&cap, &envelope, deadline, body)
                 .await
         }
         Gate::Personal => {
             principal.require_owner().map_err(|_| forbidden())?;
             let cap = principal.require_mutate().map_err(|_| forbidden())?;
             tx_factory
-                .run_mailbox_effect_write(&cap, receipt, &envelope, deadline, body)
+                .run_mailbox_effect_write(&cap, &envelope, deadline, body)
                 .await
         }
         Gate::Mutate | Gate::Read => {
             let cap = principal.require_mutate().map_err(|_| forbidden())?;
             tx_factory
-                .run_mailbox_effect_write(&cap, receipt, &envelope, deadline, body)
+                .run_mailbox_effect_write(&cap, &envelope, deadline, body)
                 .await
         }
     };
@@ -582,25 +548,25 @@ pub(crate) enum ScopedQuery<'a> {
         after: Option<&'a str>,
         before: Option<&'a str>,
     },
-    /// QuickStep/apply, quicksteps.go:147-165 (receipted write).
+    /// QuickStep/apply, quicksteps.go:147-165 (scoped write).
     QuickStepApply { id: i64, message: i64 },
 }
 
 impl ScopedQuery<'_> {
-    /// `(method, receipt command of a write or None for a read, sql)`.
-    fn spec(self) -> (&'static str, Option<&'static str>, &'static str) {
+    /// The method and statement shape determine the bound prefix.
+    fn spec(self) -> (&'static str, Shape, &'static str) {
         match self {
             ScopedQuery::CalendarGetShared { .. } => {
-                ("Calendar/getShared", None, CALENDAR_GET_SHARED)
+                ("Calendar/getShared", Shape::Read, CALENDAR_GET_SHARED)
             }
-            ScopedQuery::CalendarEventGetShared { .. } => {
-                ("CalendarEvent/getShared", None, CALENDAR_EVENT_GET_SHARED)
-            }
-            ScopedQuery::QuickStepApply { .. } => (
-                "QuickStep/apply",
-                Some("quick_step_apply"),
-                QUICK_STEP_APPLY,
+            ScopedQuery::CalendarEventGetShared { .. } => (
+                "CalendarEvent/getShared",
+                Shape::Read,
+                CALENDAR_EVENT_GET_SHARED,
             ),
+            ScopedQuery::QuickStepApply { .. } => {
+                ("QuickStep/apply", Shape::Write, QUICK_STEP_APPLY)
+            }
         }
     }
 
@@ -616,18 +582,18 @@ impl ScopedQuery<'_> {
 }
 
 /// Run one reviewed scoped statement under its own method only: READ ONLY for
-/// a read, receipted for a write; the seam binds `$1`, `$2` (and `$3`).
+/// a read, read-write for a write; the seam binds `$1`, `$2` (and `$3`).
 pub(crate) async fn query(
     cx: &Cx<'_>,
     scope: &Scope,
     statement: ScopedQuery<'_>,
 ) -> Result<String, MethodError> {
-    let (method, command, sql) = statement.spec();
+    let (method, shape, sql) = statement.spec();
     if method != cx.method.name {
         return Err(refuse(cx, "scoped query"));
     }
-    match (statement, command) {
-        (ScopedQuery::CalendarGetShared { owner_email }, None) => {
+    match (statement, shape) {
+        (ScopedQuery::CalendarGetShared { owner_email }, Shape::Read) => {
             scoped_read(cx, scope, sql, &[(&owner_email, Type::TEXT)]).await
         }
         (
@@ -636,7 +602,7 @@ pub(crate) async fn query(
                 after,
                 before,
             },
-            None,
+            Shape::Read,
         ) => {
             scoped_read(
                 cx,
@@ -650,15 +616,8 @@ pub(crate) async fn query(
             )
             .await
         }
-        (ScopedQuery::QuickStepApply { id, message }, Some(command)) => {
-            scoped_write(
-                cx,
-                scope,
-                command,
-                sql,
-                &[(&id, Type::INT8), (&message, Type::INT8)],
-            )
-            .await
+        (ScopedQuery::QuickStepApply { id, message }, Shape::Write) => {
+            scoped_write(cx, scope, sql, &[(&id, Type::INT8), (&message, Type::INT8)]).await
         }
         _ => Err(refuse(cx, "scoped query")),
     }
@@ -751,10 +710,6 @@ pub(crate) async fn rsvp_on_behalf(
                 (&manager_email, Type::TEXT),
                 (&status, Type::TEXT),
             ],
-            Some(ReceiptCommand {
-                family: "jmap",
-                command: "calendar_event.rsvp_on_behalf",
-            }),
             |rows| first_text(&rows),
         )
         .await;
@@ -1245,7 +1200,7 @@ mod tests {
         };
     }
 
-    /// A scoped write statement: Go's reducer call plus the receipt guard ($2 actor, $3 operation).
+    /// A scoped write statement: Go's reducer call plus the operation guard ($2 actor, $3 operation).
     /// Family params start at `$4`.
     macro_rules! write_sql {
         ($sql:literal) => {
@@ -1451,7 +1406,7 @@ mod tests {
         let placeholder = Regex::new(r"\$([0-9]+)").expect("placeholder pattern");
         let mut methods = BTreeSet::new();
         for statement in SCOPED_QUERIES {
-            let (method, command, sql) = statement.spec();
+            let (method, shape, sql) = statement.spec();
             assert!(methods.insert(method), "{method} has exactly one statement");
             assert!(
                 METHOD_METADATA
@@ -1464,13 +1419,13 @@ mod tests {
                 .captures_iter(sql)
                 .map(|c| c[1].parse().expect("placeholder"))
                 .collect();
-            let seam = if command.is_some() { 3 } else { 2 };
+            let seam = shape.seam_bound();
             let expected: BTreeSet<usize> = (1..=seam + statement.arity()).collect();
             assert_eq!(
                 numbers, expected,
                 "{sql}: every seam placeholder and param is referenced"
             );
-            if command.is_some() {
+            if shape == Shape::Write {
                 assert!(sql.ends_with(WRITE_TAIL), "{sql}");
             } else {
                 assert!(sql.ends_with("$2::bigint>0"), "{sql}");
@@ -1492,7 +1447,11 @@ mod tests {
             }
             for registered in crate::http::family::registered() {
                 if registered.name == method {
-                    assert_eq!(registered.mutator, command.is_some(), "{method} mutator");
+                    assert_eq!(
+                        registered.mutator,
+                        shape == Shape::Write,
+                        "{method} mutator"
+                    );
                     assert!(registered.account, "{method} resolves a scope");
                 }
             }
@@ -1677,48 +1636,42 @@ mod tests {
         .await
         .is_err());
         assert_eq!(refusals(), start + 3, "well-formed read passed the seam");
-        assert!(write(&cx, &scope, "probe", Sql("SELECT f($1)::text"), &[])
+        assert!(write(&cx, &scope, Sql("SELECT f($1)::text"), &[])
             .await
             .is_err());
         assert_eq!(
             refusals(),
             start + 4,
-            "write without the receipt tail refused"
+            "write without the operation tail refused"
         );
-        assert!(
-            write(&cx, &scope, "probe", write_sql!("SELECT f($1)::text"), &[])
-                .await
-                .is_err()
-        );
+        assert!(write(&cx, &scope, write_sql!("SELECT f($1)::text"), &[])
+            .await
+            .is_err());
         assert_eq!(refusals(), start + 4, "well-formed write passed the seam");
         let rogue = SetSql::new(
             "SELECT f($2,$1)::text WHERE $2::bigint>0",
             "SELECT g($1,$3::text::jsonb)::text WHERE $2::bigint>0",
             "SELECT h($1,$3::bigint[])::text WHERE $2::bigint>0",
         );
-        assert!(
-            set_batch(&cx, &scope, rogue, "probe", Some("{}"), None, None)
-                .await
-                .is_err()
-        );
+        assert!(set_batch(&cx, &scope, rogue, Some("{}"), None, None)
+            .await
+            .is_err());
         assert_eq!(refusals(), start + 5, "rogue set statement refused");
         let stale = SetSql::new(
             "SELECT f_set_create($1,$2::text::jsonb)::text",
             "SELECT f_set_update($1,$2::text::jsonb)::text",
             "SELECT f_set_destroy($1,$2::bigint[])::text",
         );
-        assert!(
-            set_batch(&cx, &scope, stale, "probe", Some("{}"), None, None)
-                .await
-                .is_err()
-        );
+        assert!(set_batch(&cx, &scope, stale, Some("{}"), None, None)
+            .await
+            .is_err());
         assert_eq!(
             refusals(),
             start + 6,
             "a set statement with the payload at $2 refused"
         );
         assert!(
-            set_batch(&cx, &scope, set_sql!("f"), "probe", Some("{}"), None, None)
+            set_batch(&cx, &scope, set_sql!("f"), Some("{}"), None, None)
                 .await
                 .is_err()
         );

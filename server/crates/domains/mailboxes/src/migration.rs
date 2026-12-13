@@ -7,7 +7,7 @@
 //! / `rust_system_config_delete` reducers; `migration_jobs` reads execute under
 //! `AdminRead` (`AdminPermissionProof`) and job creation is bound to the
 //! verified `UserPrincipal`.
-use super::{command, deadline, envelope, invalid, s, sql};
+use super::{deadline, envelope, invalid, s, sql};
 use ring::{aead, hkdf, rand::SecureRandom};
 use serde_json::Value;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
@@ -219,7 +219,6 @@ pub async fn mint_consent(
             deadline(),
             &sql::MIGRATION_MINT_CONSENT,
             &[&uid, &token, &cloud, &ttl_seconds],
-            Some(command("migration.m365.consent")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -524,7 +523,6 @@ pub async fn consume_consent(
             deadline(),
             &sql::MIGRATION_CONSUME_CONSENT,
             &[&uid, &token],
-            Some(command("migration.m365.consume")),
             |rows| match rows.as_slice() {
                 [row] => row.try_get::<_, String>(0).map_err(|_| invalid()),
                 _ => Err(invalid()),
@@ -550,7 +548,6 @@ pub async fn complete_consent(
             deadline(),
             &sql::MIGRATION_COMPLETE_CONSENT,
             &[&uid, &wrapped, &notes],
-            Some(command("migration.m365.complete")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())

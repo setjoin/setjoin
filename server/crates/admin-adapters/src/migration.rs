@@ -408,9 +408,7 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                         CommandOutcome::Committed(true) => status_only(204),
                         CommandOutcome::Committed(false) => problem(404, "job not found"),
                         CommandOutcome::RolledBack(_) => problem(500, "delete failed"),
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::SourceGet => {
@@ -470,9 +468,7 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                     {
                         CommandOutcome::Committed(()) => status_only(204),
                         CommandOutcome::RolledBack(_) => problem(500, "delete failed"),
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::PutImap => {
@@ -864,9 +860,7 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                         CommandOutcome::RolledBack(_) => {
                             return text_error(500, "failed to start consent flow", &c, &id)
                         }
-                        CommandOutcome::Unknown { operation } => {
-                            return unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
                     }
                     let body = if r.method() == Method::GET {
                         format!("<a href=\"{}\">Found</a>.\n\n", html_escape(&consent))
@@ -923,7 +917,7 @@ async fn save(
     {
         CommandOutcome::Committed(_) => None,
         CommandOutcome::RolledBack(_) => Some(c.problem(500, "save failed", id)),
-        CommandOutcome::Unknown { operation } => Some(unknown_outcome(operation, c, id)),
+        CommandOutcome::Unknown { .. } => Some(unknown_outcome(c, id)),
     }
 }
 
@@ -938,7 +932,7 @@ fn default_port(p: i64) -> i64 {
 
 /// Go's `AdminAPI.Start`: one job per target, keyed on the target user so
 /// multi-target bulk starts succeed concurrently under `migration_one_active_per_user`
-/// while preserving org-wide admin authorization and receipted actor provenance (#229, #317).
+/// while preserving org-wide admin authorization and verified actor provenance (#229, #317).
 #[allow(clippy::too_many_arguments)]
 async fn start(
     factory: &TxFactory,
@@ -1049,7 +1043,7 @@ async fn start(
             }
             continue;
         };
-        // One receipt per job: the request's operation id, varied by target.
+        // Correlate each job with its target in the batch.
         let mut op = operation;
         op[15] = op[15].wrapping_add(index as u8);
         let sealed_slice: &[u8] = &sealed;
@@ -1070,7 +1064,7 @@ async fn start(
                     first_error = format!("failed to create job for {}", target.target_email);
                 }
             }
-            CommandOutcome::Unknown { operation } => return unknown_outcome(operation, c, id),
+            CommandOutcome::Unknown { .. } => return unknown_outcome(c, id),
         }
     }
     if ids.is_empty() {
@@ -1149,7 +1143,7 @@ async fn callback(
     let cloud = match db::consume_consent(factory, user, &state, operation).await {
         CommandOutcome::Committed(cloud) => cloud,
         CommandOutcome::RolledBack(_) => return error(400, "invalid or expired state"),
-        CommandOutcome::Unknown { operation } => return finish(unknown_outcome(operation, c, id)),
+        CommandOutcome::Unknown { .. } => return finish(unknown_outcome(c, id)),
     };
     let stored = match db::config(factory, user, "m365.app").await {
         Some((v, true)) => v,
@@ -1192,7 +1186,7 @@ async fn callback(
     {
         CommandOutcome::Committed(()) => {}
         CommandOutcome::RolledBack(_) => return error(500, "failed to save config"),
-        CommandOutcome::Unknown { operation } => return finish(unknown_outcome(operation, c, id)),
+        CommandOutcome::Unknown { .. } => return finish(unknown_outcome(c, id)),
     }
     let body = if r.method() == Method::GET {
         "<a href=\"/admin/migration?m365_connected=true\">Found</a>.\n\n"

@@ -47,7 +47,6 @@ fn invalid_code() -> OAuthError {
 pub(super) async fn write<T, D>(
     exec: &AuthDb,
     user: i64,
-    command: &'static str,
     sql: &'static setjoin_pg::SqlContract,
     params: &[Param<'_>],
     decode: D,
@@ -60,11 +59,6 @@ where
         ActorId::new(user).map_err(|_| OAuthError::new("server_error", "invalid OIDC subject"))?;
     let operation = OperationId(*uuid::Uuid::new_v4().as_bytes());
     match exec
-        .clone()
-        .with_user_receipt(setjoin_pg::ReceiptCommand {
-            family: "F21",
-            command,
-        })
         .run_user_command_contract(actor, operation, sql, params, decode)
         .await
     {
@@ -141,7 +135,6 @@ async fn consume(exec: &AuthDb, code: &str, client_id: &str) -> Result<Authoriza
     write(
         exec,
         user,
-        "oidc-consume",
         &crate::sql::OIDC_GRANTS_L159,
         &[
             (&user, Type::INT8),
@@ -275,7 +268,6 @@ async fn mint_fresh(
     write(
         exec,
         user,
-        "oidc-access",
         &crate::sql::OIDC_GRANTS_L301,
         &[
             (&id, Type::TEXT),
@@ -306,7 +298,6 @@ async fn mint_fresh(
         write(
             exec,
             user,
-            "oidc-refresh-attach",
             &crate::sql::OIDC_GRANTS_L314,
             &[
                 (&id, Type::TEXT),
@@ -464,7 +455,6 @@ pub async fn refresh_exchange(
             write(
                 exec,
                 user,
-                "oidc-refresh-reuse",
                 &crate::sql::OIDC_GRANTS_L458,
                 &[
                     (&user, Type::INT8),
@@ -516,7 +506,6 @@ pub async fn refresh_exchange(
     let expiry = write(
         exec,
         user,
-        "oidc-rotate",
         &crate::sql::OIDC_GRANTS_L505,
         &[
             (&user, Type::INT8),

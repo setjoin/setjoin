@@ -185,16 +185,7 @@ impl<K: KeySource + 'static> Intercept for AdminAccessReviewsRoute<K> {
             };
             let full = |status: u16, detail: &str| problem(status, detail, &go_path, &c, &id);
             let database = || full(500, "database error");
-            let unknown = |operation| {
-                let mut response = c.problem(503, "operation outcome unknown", &id);
-                response.headers_mut().insert(
-                    "x-operation-id",
-                    setjoin_pg::operation_hex(operation)
-                        .parse()
-                        .expect("operation"),
-                );
-                response
-            };
+            let unknown = || c.problem(503, "operation outcome unknown", &id);
             let status_only = |status: u16| {
                 let mut response =
                     crate::jmap::reply::response(String::new(), c.identity.proto, id.clone());
@@ -251,7 +242,7 @@ impl<K: KeySource + 'static> Intercept for AdminAccessReviewsRoute<K> {
                             response
                         }
                         CommandOutcome::RolledBack(e) => failed(&e),
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::Decide => {
@@ -279,7 +270,7 @@ impl<K: KeySource + 'static> Intercept for AdminAccessReviewsRoute<K> {
                     {
                         CommandOutcome::Committed(()) => status_only(204),
                         CommandOutcome::RolledBack(e) => failed(&e),
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::DecideBulk => {
@@ -308,7 +299,7 @@ impl<K: KeySource + 'static> Intercept for AdminAccessReviewsRoute<K> {
                         // The reducer's jsonb text is written as is, without a newline.
                         CommandOutcome::Committed(result) => reply(result),
                         CommandOutcome::RolledBack(e) => failed(&e),
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
                 Action::Close => {
@@ -327,7 +318,7 @@ impl<K: KeySource + 'static> Intercept for AdminAccessReviewsRoute<K> {
                     {
                         CommandOutcome::Committed(()) => status_only(204),
                         CommandOutcome::RolledBack(e) => failed(&e),
-                        CommandOutcome::Unknown { operation } => unknown(operation),
+                        CommandOutcome::Unknown { .. } => unknown(),
                     }
                 }
             }

@@ -477,8 +477,8 @@ impl<K: KeySource + 'static> Intercept for ExchangeRoute<K> {
                         };
                         return response;
                     }
-                    CommandOutcome::Unknown { operation } => {
-                        return crate::mailboxes::unknown_outcome(operation, &c, &id)
+                    CommandOutcome::Unknown { .. } => {
+                        return crate::mailboxes::unknown_outcome(&c, &id)
                     }
                     CommandOutcome::RolledBack(error) => {
                         return refusal(&error, &path, &c, &id, &lang)
@@ -829,9 +829,7 @@ async fn bundle(
             *response.status_mut() = hyper::StatusCode::CREATED;
             response
         }
-        CommandOutcome::Unknown { operation } => {
-            crate::mailboxes::unknown_outcome(operation, c, id)
-        }
+        CommandOutcome::Unknown { .. } => crate::mailboxes::unknown_outcome(c, id),
         CommandOutcome::RolledBack(error) => {
             let _ = store.remove(&key).await;
             refusal(&error, &path, c, id, &lang)
@@ -1005,9 +1003,7 @@ async fn publish(
             *response.status_mut() = hyper::StatusCode::CREATED;
             response
         }
-        CommandOutcome::Unknown { operation } => {
-            crate::mailboxes::unknown_outcome(operation, c, id)
-        }
+        CommandOutcome::Unknown { .. } => crate::mailboxes::unknown_outcome(c, id),
         CommandOutcome::RolledBack(error) => {
             let _ = store.remove(&key).await;
             refusal(&error, &path, c, id, &lang)

@@ -337,11 +337,6 @@ impl Assertion {
         let user = resolution.user.user;
         let operation = setjoin_contracts::ids::OperationId(*uuid::Uuid::new_v4().as_bytes());
         let outcome = worker
-            .clone()
-            .with_user_receipt(setjoin_pg::ReceiptCommand {
-                family: "F21",
-                command: "rp-settle",
-            })
             .run_user_command_contract(
                 setjoin_contracts::ids::ActorId::new(user)
                     .map_err(|_| failed("SSO entitlement transaction unavailable"))?,
@@ -446,29 +441,24 @@ impl Resolution {
         let user = self.user.user;
         let hash = Sha256::digest(refresh.as_bytes()).to_vec();
         let fence = self.fence.as_ref().map(Value::to_string);
-        exec.clone()
-            .with_user_receipt(setjoin_pg::ReceiptCommand {
-                family: "F21",
-                command: "rp-mint",
-            })
-            .run_user_command_contract(
-                setjoin_contracts::ids::ActorId::new(user).expect("resolved user"),
-                setjoin_contracts::ids::OperationId(
-                    *uuid::Uuid::parse_str(family)
-                        .expect("generated family")
-                        .as_bytes(),
-                ),
-                &crate::sql::RP_ACCOUNT_L449,
-                &[
-                    (&user, Type::INT8),
-                    (&fence, Type::TEXT),
-                    (&hash, Type::BYTEA),
-                    (&expiry, Type::INT8),
-                    (&family, Type::TEXT),
-                ],
-                json_row,
-            )
-            .await
+        exec.run_user_command_contract(
+            setjoin_contracts::ids::ActorId::new(user).expect("resolved user"),
+            setjoin_contracts::ids::OperationId(
+                *uuid::Uuid::parse_str(family)
+                    .expect("generated family")
+                    .as_bytes(),
+            ),
+            &crate::sql::RP_ACCOUNT_L449,
+            &[
+                (&user, Type::INT8),
+                (&fence, Type::TEXT),
+                (&hash, Type::BYTEA),
+                (&expiry, Type::INT8),
+                (&family, Type::TEXT),
+            ],
+            json_row,
+        )
+        .await
     }
 }
 
@@ -566,11 +556,6 @@ impl Resolution {
         let family = operation.to_string();
         let fence = f.to_string();
         worker
-            .clone()
-            .with_user_receipt(setjoin_pg::ReceiptCommand {
-                family: "F21",
-                command: "rp-mint",
-            })
             .run_user_async_proof_command_contract_with_tail(
                 setjoin_contracts::ids::ActorId::new(user).expect("resolved principal"),
                 setjoin_contracts::ids::OperationId(*operation.as_bytes()),

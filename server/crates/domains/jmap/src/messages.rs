@@ -7,7 +7,7 @@
 //! and decoded by the pure helpers here; writes run via [`TxFactory`].
 use setjoin_authz::principals::{MutateCapability, TxFactory, UserPrincipal};
 use setjoin_contracts::command::CommandEnvelope;
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 use std::time::Instant;
 
 use crate::sql;
@@ -53,7 +53,6 @@ pub async fn set_focus(
 ) -> CommandOutcome<(), StatementFailure> {
     let mailbox = mutate.mailbox().get();
     let actor = mutate.actor().get();
-    let operation = envelope.operation;
     tx_factory
         .run_mailbox_write(mutate, envelope, deadline, async move |tx| {
             let rows = tx
@@ -66,14 +65,6 @@ pub async fn set_focus(
                     message: "message not found".into(),
                 });
             }
-            tx.record_receipt(
-                operation,
-                ReceiptCommand {
-                    family: "jmap",
-                    command: "message.focus",
-                },
-            )
-            .await?;
             Ok(())
         })
         .await
@@ -136,10 +127,6 @@ pub async fn record_unsubscribe(
             deadline,
             &sql::MESSAGES_RECORD_UNSUBSCRIBE,
             &[&uid, &target, &sender],
-            Some(ReceiptCommand {
-                family: "jmap",
-                command: "message.unsubscribe",
-            }),
             |_| Ok(()),
         )
         .await

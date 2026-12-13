@@ -303,7 +303,6 @@ fn set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             let raw = write(
                 cx,
                 &scope,
-                "calendar_event.create",
                 write_sql!(FAMILY_JMAP_CALENDAR_EVENT_SET_CREATE),
                 &[(&cx.email(), Type::TEXT), (&creates, Type::TEXT)],
             )
@@ -316,7 +315,6 @@ fn set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             let raw = write(
                 cx,
                 &scope,
-                "calendar_event.update",
                 write_sql!(FAMILY_JMAP_CALENDAR_EVENT_SET_UPDATE),
                 &[(&updates, Type::TEXT)],
             )
@@ -330,7 +328,6 @@ fn set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             let raw = write(
                 cx,
                 &scope,
-                "calendar_event.destroy",
                 write_sql!(FAMILY_JMAP_CALENDAR_EVENT_SET_DESTROY),
                 &[(&pg_ids, Type::INT8_ARRAY)],
             )
@@ -379,7 +376,6 @@ async fn finalize_create(cx: &Cx<'_>, scope: &seam::Scope, creates_raw: &str, ra
     if let Ok(bookings_raw) = write(
         cx,
         scope,
-        "calendar_event.finalize_bookings",
         write_sql!(FAMILY_CALENDAR_FINALIZE_CREATE_BOOKINGS),
         &[(&event_ids, Type::INT8_ARRAY)],
     )
@@ -535,7 +531,6 @@ fn import_ics<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let raw = write(
             cx,
             &scope,
-            "calendar_event.import",
             write_sql!(FAMILY_CALENDAR_IMPORT_ICS),
             &[
                 (&cx.email(), Type::TEXT),
@@ -718,7 +713,6 @@ fn rsvp<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             write(
                 cx,
                 &scope,
-                "calendar_event.rsvp",
                 write_sql!(FAMILY_JMAP_CALENDAR_EVENT_RSVP),
                 &[
                     (&event_id, Type::INT8),
@@ -848,7 +842,6 @@ fn set_occurrence<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let out = write(
             cx,
             &scope,
-            "calendar_event.set_occurrence",
             write_sql!(FAMILY_JMAP_CALENDAR_EVENT_SET_OCCURRENCE),
             &[
                 (&master_id, Type::INT8),
@@ -897,7 +890,6 @@ fn send_update<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let out = write(
             cx,
             &scope,
-            "calendar_event.send_update",
             write_sql!(FAMILY_JMAP_CALENDAR_EVENT_SEND_UPDATE),
             &[(&event_id, Type::INT8)],
         )

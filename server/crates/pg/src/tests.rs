@@ -211,7 +211,6 @@ fn classify_write_pipeline_covers_all_truth_table_branches() {
             &StepObs::Ok,
             &StepObs::Ok,
             Some(&StepObs::Ok),
-            Some(&StepObs::Ok),
             &StepObs::Ok,
             false,
         ),
@@ -222,7 +221,6 @@ fn classify_write_pipeline_covers_all_truth_table_branches() {
             &StepObs::Ok,
             &StepObs::Ok,
             &StepObs::Ok,
-            None,
             None,
             &StepObs::Ok,
             true,
@@ -237,7 +235,6 @@ fn classify_write_pipeline_covers_all_truth_table_branches() {
             &StepObs::TransportError,
             &StepObs::TransportError,
             None,
-            None,
             &StepObs::TransportError,
             false,
         ),
@@ -250,7 +247,6 @@ fn classify_write_pipeline_covers_all_truth_table_branches() {
             &db_err("53300"),
             &db_err("53300"),
             &db_err("53300"),
-            Some(&db_err("53300")),
             Some(&db_err("53300")),
             &db_err("53300"),
             false,
@@ -268,7 +264,6 @@ fn classify_write_pipeline_covers_all_truth_table_branches() {
             &db_err("53300"),
             &StepObs::Ok,
             None,
-            None,
             &StepObs::Ok,
             false,
         ),
@@ -280,7 +275,6 @@ fn classify_write_pipeline_covers_all_truth_table_branches() {
             &db_err("53300"),
             &db_err("53300"),
             Some(&StepObs::TransportError),
-            None,
             &StepObs::TransportError,
             false,
         ),
@@ -291,7 +285,6 @@ fn classify_write_pipeline_covers_all_truth_table_branches() {
             &db_err("53300"),
             &db_err("53300"),
             &db_err("53300"),
-            None,
             Some(&StepObs::Ok),
             &StepObs::Ok,
             false,
@@ -299,7 +292,7 @@ fn classify_write_pipeline_covers_all_truth_table_branches() {
         PurePipelineDecision::Unknown
     ));
 
-    // 5. Mid-pipeline DB error (step 2 preamble / step 3 BZ001, step 5 25P02):
+    // 5. Mid-pipeline DB error (step 2 preamble / step 3 BZ001, audit 25P02):
     //    - COMMIT Ok + !closed -> RolledBack(first), recycle=true
     //    - COMMIT Ok + closed  -> RolledBack(first), recycle=false
     //    - COMMIT TransportError -> RolledBack(first), recycle=false
@@ -308,7 +301,6 @@ fn classify_write_pipeline_covers_all_truth_table_branches() {
             &StepObs::Ok,
             &db_err("42501"),
             &db_err("25P02"),
-            None,
             None,
             &StepObs::Ok,
             true,
@@ -323,7 +315,6 @@ fn classify_write_pipeline_covers_all_truth_table_branches() {
             &StepObs::Ok,
             &StepObs::Ok,
             &db_err("BZ001"),
-            None,
             Some(&db_err("25P02")),
             &StepObs::Ok,
             false,
@@ -338,7 +329,6 @@ fn classify_write_pipeline_covers_all_truth_table_branches() {
             &StepObs::Ok,
             &StepObs::Ok,
             &db_err("BZ001"),
-            None,
             Some(&db_err("25P02")),
             &StepObs::TransportError,
             false,
@@ -356,20 +346,18 @@ fn classify_write_pipeline_covers_all_truth_table_branches() {
             &StepObs::Ok,
             &StepObs::TransportError,
             None,
-            None,
             &StepObs::TransportError,
             false,
         ),
         PurePipelineDecision::Unknown
     ));
 
-    // 7. Step 6 (COMMIT) definite-abort SQLSTATE (40001) -> RolledBack(CommitRefused), recycle iff !closed
+    // 7. COMMIT definite-abort SQLSTATE (40001) -> RolledBack(CommitRefused), recycle iff !closed
     assert!(matches!(
         classify_write_pipeline_obs(
             &StepObs::Ok,
             &StepObs::Ok,
             &StepObs::Ok,
-            None,
             None,
             &db_err("40001"),
             false,
@@ -385,7 +373,6 @@ fn classify_write_pipeline_covers_all_truth_table_branches() {
             &StepObs::Ok,
             &StepObs::Ok,
             None,
-            None,
             &db_err("40001"),
             true,
         ),
@@ -395,13 +382,12 @@ fn classify_write_pipeline_covers_all_truth_table_branches() {
         } if code == "40001"
     ));
 
-    // 8. Step 6 (COMMIT) ambiguous SQLSTATE (08006) or TransportError -> Unknown
+    // 8. COMMIT ambiguous SQLSTATE (08006) or TransportError -> Unknown
     assert!(matches!(
         classify_write_pipeline_obs(
             &StepObs::Ok,
             &StepObs::Ok,
             &StepObs::Ok,
-            None,
             None,
             &db_err("08006"),
             false,
@@ -413,7 +399,6 @@ fn classify_write_pipeline_covers_all_truth_table_branches() {
             &StepObs::Ok,
             &StepObs::Ok,
             &StepObs::Ok,
-            None,
             None,
             &StepObs::TransportError,
             false,
@@ -648,7 +633,6 @@ async fn run_mailbox_audited_read_contract_rejects_mailbox_read_write() {
             std::time::Instant::now() + Duration::from_secs(5),
             &RW_CONTRACT,
             &[&mailbox_id],
-            None,
             |_| Ok(()),
         )
         .await;

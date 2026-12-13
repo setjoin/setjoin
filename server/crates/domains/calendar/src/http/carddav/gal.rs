@@ -281,13 +281,7 @@ pub(super) async fn report(
                 return report::invalid_token(c, id)
             }
             CommandOutcome::Committed(carddav::GalSync::Changes(changes)) => changes,
-            CommandOutcome::Unknown { operation } => {
-                return crate::http::unknown_outcome(
-                    &setjoin_pg::operation_hex(operation),
-                    c.scheme,
-                    &id,
-                )
-            }
+            CommandOutcome::Unknown { .. } => return crate::http::unknown_outcome(c.scheme, &id),
             CommandOutcome::RolledBack(_) => return reply(500, String::new(), None, c.scheme, id),
         };
         let mut responses = vec![];

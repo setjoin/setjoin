@@ -2,10 +2,9 @@
 //!
 //! Every route is one reducer call on `TxFactory`; the reducers own the audit,
 //! state and notify effects. Reads return the reducer's `jsonb` text verbatim,
-//! as Go writes the raw bytes. A write runs in one receipted command, so a
-//! refusal (BZ business error) rolls back with no receipt and an Unknown
-//! outcome never reports success.
-use super::{command, deadline, envelope, invalid, sql};
+//! as Go writes the raw bytes. A reducer refusal (BZ business error) rolls back
+//! the command. An unknown COMMIT outcome never reports success.
+use super::{deadline, envelope, invalid, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, Rejection, Row, StatementFailure};
 
@@ -190,7 +189,6 @@ pub async fn transition(
                 &t.auth_time,
                 &t.delivery,
             ],
-            Some(command("mailbox.lifecycle.transition")),
             |rows, _| answer(&rows),
         )
         .await
@@ -233,7 +231,6 @@ pub async fn purge_schedule(
                 &p.reason,
                 &p.approver,
             ],
-            Some(command("mailbox.purge.schedule")),
             |rows, _| answer(&rows),
         )
         .await
@@ -261,7 +258,6 @@ pub async fn purge_approval(
             deadline(),
             &sql::LIFECYCLE_PURGE_APPROVAL,
             &[&request, &actor, &decision, &comment],
-            Some(command("mailbox.purge.approval")),
             |rows| answer(&rows),
         )
         .await
@@ -288,7 +284,6 @@ pub async fn purge_execute(
             deadline(),
             &sql::LIFECYCLE_PURGE_EXECUTE,
             &[&purge, &key, &digest],
-            Some(command("mailbox.purge.execute")),
             |rows, _| answer(&rows),
         )
         .await
@@ -316,7 +311,6 @@ pub async fn purge_cancel(
             deadline(),
             &sql::LIFECYCLE_PURGE_CANCEL,
             &[&purge, &key, &digest, &reason],
-            Some(command("mailbox.purge.cancel")),
             |rows, _| answer(&rows),
         )
         .await

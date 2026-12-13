@@ -3,7 +3,7 @@
 All 29 routes mount under `/api`. The [gateway adapter](../../admin-adapters/src/user_settings.rs)
 admits a member and derives the principal from the verified request. Path IDs, query
 parameters and request fields select targets only. [SQL contracts](src/sql.rs) bind
-the actor or the authorized primary mailbox. Mutations use one receipted statement
+the actor or the authorized primary mailbox. Mutations use one statement
 or a reducer for changes spanning multiple statements.
 
 | Source | Operations |
@@ -112,7 +112,7 @@ suite. The parallel lane uses the same suite through its database clone wrapper.
 
 Each scenario starts a real gateway and samples both fixture accounts before
 and after every request, including each repeat. Assert status, headers, complete
-body, scoped database rows, operation receipts, audit, queued notifications and
+body, scoped database rows, absence of operation receipts, audit, queued notifications and
 the events from live listeners. Keep expected outcomes independent of the
 implementation. The isolated failure cases temporarily hide a selected column,
 add a scoped rejecting constraint, or add a partition for a non-finite history

@@ -208,7 +208,6 @@ pub async fn reactivate_blob_v2(
             super::deadline(),
             &sql::STORAGE_REACTIVATE_BLOB_V2,
             &[&sha, &staging_key],
-            Some(super::command("storage.reactivate_blob_v2")),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, String>(0).ok())
@@ -243,7 +242,6 @@ pub async fn reimport_blob(
             super::deadline(),
             &sql::STORAGE_REIMPORT_BLOB,
             &[&sha, &object_ref, &size, &content_type],
-            Some(super::command("storage.reimport_blob")),
             |_| Ok(()),
         )
         .await
@@ -270,7 +268,6 @@ pub async fn reconcile_count(
             super::deadline(),
             &sql::STORAGE_RECONCILE_COUNT,
             &[&id, &count],
-            Some(super::command("storage.reconcile_count")),
             |_| Ok(()),
         )
         .await
@@ -308,7 +305,6 @@ pub async fn begin_scan(
             super::deadline(),
             &sql::STORAGE_BEGIN_SCAN,
             &[],
-            Some(super::command("storage.scan_start")),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())
@@ -338,7 +334,6 @@ pub async fn begin_migration(
             super::deadline(),
             &sql::STORAGE_BEGIN_MIGRATION,
             &[&target],
-            Some(super::command("storage.migration_start")),
             |rows| {
                 rows.first()
                     .and_then(|r| r.try_get(0).ok())

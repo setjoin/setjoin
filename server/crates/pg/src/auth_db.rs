@@ -15,8 +15,8 @@ use crate::AdminWorkerPool;
 use crate::{
     capability::{run_pool_user_command_inner, WorkerAuthInner},
     pipeline::{execute_read_pipeline, Preamble},
-    AppPool, CommandOutcome, Param, ProvenStatement, ReceiptCommand, Rejection, Row, SqlContract,
-    SqlScope, StatementFailure, ToSql, Type,
+    AppPool, CommandOutcome, Param, ProvenStatement, Rejection, Row, SqlContract, SqlScope,
+    StatementFailure, ToSql, Type,
 };
 use setjoin_contracts::ids::{ActorId, OperationId};
 use std::future::Future;
@@ -141,7 +141,6 @@ fn validate_params(
 pub struct AuthDb {
     app: AppPool,
     worker: WorkerAuthInner,
-    user_receipt: Option<ReceiptCommand>,
 }
 
 impl AuthDb {
@@ -152,7 +151,6 @@ impl AuthDb {
         Self {
             app,
             worker: worker.into_inner(),
-            user_receipt: None,
         }
     }
 
@@ -170,7 +168,6 @@ impl AuthDb {
                 pool,
                 audit_keys: keys,
             },
-            user_receipt: None,
         }
     }
 
@@ -182,16 +179,6 @@ impl AuthDb {
                 .app
                 .with_audit_keys(encryption_key.clone(), audit_hmac_key.clone()),
             worker: self.worker.with_audit_keys(encryption_key, audit_hmac_key),
-            user_receipt: self.user_receipt,
-        }
-    }
-
-    /// Attach code-owned commit receipt metadata to subsequent user commands.
-    pub fn with_user_receipt(&self, command: ReceiptCommand) -> Self {
-        Self {
-            app: self.app.clone(),
-            worker: self.worker.clone(),
-            user_receipt: Some(command),
         }
     }
 
@@ -356,7 +343,6 @@ impl AuthDb {
         run_pool_user_command_inner(
             pool,
             keys,
-            self.user_receipt,
             user,
             operation,
             contract.sql,
@@ -400,7 +386,6 @@ impl AuthDb {
         run_pool_user_command_inner(
             pool,
             keys,
-            self.user_receipt,
             user,
             operation,
             proof_contract.sql,
@@ -452,7 +437,6 @@ impl AuthDb {
         run_pool_user_command_inner(
             pool,
             keys,
-            self.user_receipt,
             user,
             operation,
             proof_contract.sql,
@@ -512,7 +496,6 @@ impl AuthDb {
         run_pool_user_command_inner(
             pool,
             keys,
-            self.user_receipt,
             user,
             operation,
             proof_contract.sql,
@@ -533,7 +516,6 @@ impl AuthDb {
         &self,
         scope: &str,
         operation: OperationId,
-        command: ReceiptCommand,
         contract: &'static SqlContract,
         params: &[Param<'_>],
         decode: D,
@@ -554,7 +536,7 @@ impl AuthDb {
             ));
         }
         self.worker
-            .run_protocol_command(scope, operation, command, contract.sql, params, decode)
+            .run_protocol_command(scope, operation, contract.sql, params, decode)
             .await
     }
 
@@ -578,18 +560,6 @@ impl AuthDb {
         }
         self.worker
             .run_protocol_tx(contract.sql, params, decode)
-            .await
-    }
-
-    /// Look up an anonymous protocol operation receipt on the worker pool.
-    pub async fn lookup_protocol_operation(
-        &self,
-        scope: &str,
-        operation: OperationId,
-        command: ReceiptCommand,
-    ) -> Result<bool, StatementFailure> {
-        self.worker
-            .lookup_protocol_operation(scope, operation, command)
             .await
     }
 }

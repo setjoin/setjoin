@@ -165,13 +165,7 @@ pub(super) async fn put(
     } = match outcome {
         CommandOutcome::Committed(Some(saved)) => saved,
         CommandOutcome::Committed(None) => return write_failed(&r, &c, id),
-        CommandOutcome::Unknown { operation } => {
-            return crate::http::unknown_outcome(
-                &setjoin_pg::operation_hex(operation),
-                c.scheme,
-                &id,
-            )
-        }
+        CommandOutcome::Unknown { .. } => return crate::http::unknown_outcome(c.scheme, &id),
         CommandOutcome::RolledBack(_) => return write_failed(&r, &c, id),
     };
     if !event.rrule.is_empty() {
@@ -214,12 +208,8 @@ pub(super) async fn put(
             {
                 CommandOutcome::Committed(version) => etag = version,
                 CommandOutcome::RolledBack(_) => {}
-                CommandOutcome::Unknown { operation } => {
-                    return crate::http::unknown_outcome(
-                        &setjoin_pg::operation_hex(operation),
-                        c.scheme,
-                        &id,
-                    );
+                CommandOutcome::Unknown { .. } => {
+                    return crate::http::unknown_outcome(c.scheme, &id);
                 }
             }
         }
@@ -289,9 +279,7 @@ pub(super) async fn delete(
                 write_failed(&r, &c, id)
             }
         }
-        CommandOutcome::Unknown { operation } => {
-            crate::http::unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, &id)
-        }
+        CommandOutcome::Unknown { .. } => crate::http::unknown_outcome(c.scheme, &id),
         CommandOutcome::RolledBack(_) => write_failed(&r, &c, id),
     }
 }
@@ -332,7 +320,6 @@ pub(super) async fn mkcalendar(
         command::CommandEnvelope,
         ids::{Digest, Generation, MailboxId, OperationId},
     };
-    use setjoin_pg::ReceiptCommand;
     use setjoin_pg::Type;
     use sha2::{Digest as _, Sha256};
 
@@ -484,10 +471,6 @@ pub(super) async fn mkcalendar(
                 (&desc_opt, Type::TEXT),
                 (&timezone, Type::TEXT),
             ],
-            Some(ReceiptCommand {
-                family: "F17",
-                command: "caldav-mkcalendar",
-            }),
             |rows| {
                 Ok(rows
                     .first()
@@ -506,9 +489,7 @@ pub(super) async fn mkcalendar(
             }
             response
         }
-        CommandOutcome::Unknown { operation } => {
-            crate::http::unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, &id)
-        }
+        CommandOutcome::Unknown { .. } => crate::http::unknown_outcome(c.scheme, &id),
         CommandOutcome::RolledBack(_) => dav_xml_error(
             500,
             "valid-calendar-object-resource",

@@ -444,7 +444,6 @@ async fn sharing_worker_read_json(
 
 async fn sharing_worker_write<T, P>(
     worker: &setjoin_pg::WorkerPool,
-    command_name: &'static str,
     contract: &'static setjoin_pg::SqlContract,
     values: &[&(dyn setjoin_pg::ToSql + Sync)],
     operation: [u8; 16],
@@ -462,34 +461,11 @@ where
     };
     let body: Result<T, setjoin_pg::StatementFailure> = async {
         let rows = tx.query_contract(contract, values).await?;
-        let value = project(&rows)?;
-        tx.record_receipt(
-            op,
-            setjoin_pg::ReceiptCommand {
-                family: "F14",
-                command: command_name,
-            },
-        )
-        .await?;
-        Ok(value)
+        project(&rows)
     }
     .await;
     match body {
-        Ok(value) => match tx.commit().await {
-            Ok(()) => setjoin_pg::CommandOutcome::Committed(value),
-            Err(e) => {
-                if let Some(code) = e.sqlstate.as_deref() {
-                    if setjoin_pg::commit_failure_observation(Some(code))
-                        == setjoin_contracts::command::CommitObservation::RolledBack
-                    {
-                        return setjoin_pg::CommandOutcome::RolledBack(
-                            setjoin_pg::Rejection::CommitRefused(code.to_owned()),
-                        );
-                    }
-                }
-                setjoin_pg::CommandOutcome::Unknown { operation: op }
-            }
-        },
+        Ok(value) => tx.commit_outcome(op, value).await,
         Err(f) => {
             let _ = tx.rollback().await;
             setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(f))
@@ -555,7 +531,6 @@ async fn sharing_grant(
     let actor = user.user().get();
     sharing_worker_write(
         worker,
-        "mailbox_delegate_grant",
         &setjoin_drive::sql::DELEGATE_GRANT,
         &[&actor, &mailbox, &email, &permission],
         operation,
@@ -592,7 +567,6 @@ async fn sharing_revoke(
     let actor = user.user().get();
     sharing_worker_write(
         worker,
-        "mailbox_delegate_revoke",
         &setjoin_drive::sql::DELEGATE_REVOKE,
         &[&actor, &mailbox, &grantee],
         operation,
@@ -621,7 +595,6 @@ async fn sharing_set_default(
     let actor = user.user().get();
     sharing_worker_write(
         worker,
-        "sharing_default_set",
         &setjoin_drive::sql::USER_SET_DEFAULT,
         &[&actor, &audience, &audience_ref, &level],
         operation,
@@ -649,7 +622,6 @@ async fn sharing_clear_default(
     let actor = user.user().get();
     sharing_worker_write(
         worker,
-        "sharing_default_clear",
         &setjoin_drive::sql::USER_CLEAR_DEFAULT,
         &[&actor, &id],
         operation,

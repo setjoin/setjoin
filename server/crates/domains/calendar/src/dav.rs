@@ -1,10 +1,10 @@
 //! CalDAV's owned-data backend. All caller identity comes from sealed principals;
 //! Resource SQL carries the verified user in the same ownership predicate.
-use crate::{actor_scoped_op, command, deadline, invalid, user_envelope};
+use crate::{deadline, invalid, user_envelope};
 use serde_json::{json, Value};
 use setjoin_authz::principals::{CalendarCapability, TxFactory, UserPrincipal};
 use setjoin_contracts::ids::OperationId;
-use setjoin_pg::{CommandOutcome, OperationLookup, ReadWrite, Row, StatementFailure, UserTx};
+use setjoin_pg::{CommandOutcome, ReadWrite, Row, StatementFailure, UserTx};
 
 pub struct Calendar {
     pub id: i64,
@@ -213,18 +213,6 @@ pub async fn free_busy(
     Ok(())
 }
 
-fn remap_unknown<T>(
-    outcome: CommandOutcome<T, StatementFailure>,
-    external: OperationId,
-) -> CommandOutcome<T, StatementFailure> {
-    match outcome {
-        CommandOutcome::Unknown { .. } => CommandOutcome::Unknown {
-            operation: external,
-        },
-        other => other,
-    }
-}
-
 pub struct SavedEvent {
     pub id: i64,
     pub etag: String,
@@ -280,10 +268,12 @@ pub async fn create(
     operation: [u8; 16],
 ) -> CommandOutcome<Option<SavedEvent>, StatementFailure> {
     let uid = user.user().get();
-    let external = OperationId(operation);
-    let scoped = actor_scoped_op(user.user(), external);
-    let env = user_envelope(user, scoped, &format!("create:{calendar}:{payload}"));
-    let outcome = tx_factory
+    let env = user_envelope(
+        user,
+        OperationId(operation),
+        &format!("create:{calendar}:{payload}"),
+    );
+    tx_factory
         .run_user_write(user, &env, deadline(), async |tx| {
             let rows = tx
                 .query_contract(
@@ -292,12 +282,9 @@ pub async fn create(
                 )
                 .await?;
             let saved = saved_event(tx, &rows, uid, None).await?;
-            tx.record_receipt(scoped, command("caldav-put-create"))
-                .await?;
             Ok(saved)
         })
-        .await;
-    remap_unknown(outcome, external)
+        .await
 }
 
 pub async fn update(
@@ -309,14 +296,12 @@ pub async fn update(
     operation: [u8; 16],
 ) -> CommandOutcome<Option<SavedEvent>, StatementFailure> {
     let uid = user.user().get();
-    let external = OperationId(operation);
-    let scoped = actor_scoped_op(user.user(), external);
     let env = user_envelope(
         user,
-        scoped,
+        OperationId(operation),
         &format!("update:{calendar}:{event}:{payload}"),
     );
-    let outcome = tx_factory
+    tx_factory
         .run_user_write(user, &env, deadline(), async |tx| {
             let rows = tx
                 .query_contract(
@@ -325,12 +310,9 @@ pub async fn update(
                 )
                 .await?;
             let saved = saved_event(tx, &rows, uid, Some(event)).await?;
-            tx.record_receipt(scoped, command("caldav-put-update"))
-                .await?;
             Ok(saved)
         })
-        .await;
-    remap_unknown(outcome, external)
+        .await
 }
 
 pub async fn occurrence(
@@ -343,14 +325,12 @@ pub async fn occurrence(
     operation: [u8; 16],
 ) -> CommandOutcome<String, StatementFailure> {
     let uid = user.user().get();
-    let external = OperationId(operation);
-    let scoped = actor_scoped_op(user.user(), external);
     let env = user_envelope(
         user,
-        scoped,
+        OperationId(operation),
         &format!("occurrence:{calendar}:{event}:{instant}:{patch}"),
     );
-    let outcome = tx_factory
+    tx_factory
         .run_user_write(user, &env, deadline(), async |tx| {
             tx.query_contract(
                 &crate::sql::DAV_OCCURRENCE,
@@ -358,12 +338,9 @@ pub async fn occurrence(
             )
             .await?;
             let version = stored_etag(tx, event, uid).await?;
-            tx.record_receipt(scoped, command("caldav-put-occurrence"))
-                .await?;
             Ok(version)
         })
-        .await;
-    remap_unknown(outcome, external)
+        .await
 }
 
 pub async fn destroy(
@@ -374,28 +351,26 @@ pub async fn destroy(
     operation: [u8; 16],
 ) -> CommandOutcome<String, StatementFailure> {
     let uid = user.user().get();
-    let external = OperationId(operation);
-    let scoped = actor_scoped_op(user.user(), external);
-    let env = user_envelope(user, scoped, &format!("destroy:{calendar}:{event}"));
-    remap_unknown(
-        tx_factory
-            .run_user_write_contract_pipelined(
-                user,
-                &env,
-                deadline(),
-                &crate::sql::DAV_DESTROY,
-                &[&uid, &calendar, &event],
-                Some(command("caldav-delete")),
-                |rows| {
-                    Ok(rows
-                        .first()
-                        .map(|r| r.get(0))
-                        .unwrap_or_else(|| "{}".into()))
-                },
-            )
-            .await,
-        external,
-    )
+    let env = user_envelope(
+        user,
+        OperationId(operation),
+        &format!("destroy:{calendar}:{event}"),
+    );
+    tx_factory
+        .run_user_write_contract_pipelined(
+            user,
+            &env,
+            deadline(),
+            &crate::sql::DAV_DESTROY,
+            &[&uid, &calendar, &event],
+            |rows| {
+                Ok(rows
+                    .first()
+                    .map(|r| r.get(0))
+                    .unwrap_or_else(|| "{}".into()))
+            },
+        )
+        .await
 }
 
 /// Go RequireApp's independent, best-effort routine denial audit.
@@ -417,7 +392,6 @@ pub async fn blocked_audit(
             deadline(),
             &crate::sql::DAV_BLOCKED_AUDIT,
             &[&uid, &ip],
-            None,
             |_| Ok(()),
         )
         .await
@@ -426,41 +400,5 @@ pub async fn blocked_audit(
         CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e))
         | CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(e)) => Err(e),
         _ => Err(crate::invalid()),
-    }
-}
-
-/// Receipt categories are code-owned; HTTP input cannot choose arbitrary
-/// families or receipt names. Lookup requires a freshly verified user proof.
-#[derive(Clone, Copy)]
-pub enum Operation {
-    Create,
-    Update,
-    Occurrence,
-    Delete,
-}
-impl Operation {
-    fn command(self) -> &'static str {
-        match self {
-            Self::Create => "caldav-put-create",
-            Self::Update => "caldav-put-update",
-            Self::Occurrence => "caldav-put-occurrence",
-            Self::Delete => "caldav-delete",
-        }
-    }
-}
-
-pub async fn lookup_operation(
-    tx_factory: &TxFactory,
-    user: &UserPrincipal,
-    operation: OperationId,
-    kind: Operation,
-) -> Result<bool, StatementFailure> {
-    let scoped = actor_scoped_op(user.user(), operation);
-    match tx_factory
-        .lookup_user_command(user, scoped, command(kind.command()))
-        .await?
-    {
-        OperationLookup::Committed => Ok(true),
-        _ => Ok(false),
     }
 }

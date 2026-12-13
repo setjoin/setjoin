@@ -4,8 +4,8 @@
 //! Go's `FeaturesHandler`. The compiled registry (`shared/toggle` definitions, operator
 //! semantics and the registry digest) is ported here; mutation authority stays in the V183
 //! reducers `feature_toggle_set`, `feature_toggle_delete_unknown` and
-//! `feature_toggle_registry_mode_set`, each one receipted statement.
-use super::{command, deadline, done, envelope, invalid, s, sql};
+//! `feature_toggle_registry_mode_set`, each in one statement.
+use super::{deadline, done, envelope, invalid, s, sql};
 use crate::registry_data::DEFINITIONS;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
@@ -294,7 +294,6 @@ pub async fn delete_unknown(
             deadline(),
             &sql::FEATURE_TOGGLE_DELETE_UNKNOWN,
             &[&key, &actor_id, &ip, &reason],
-            Some(command("feature_toggle_delete_unknown")),
             |rows| one_jsonb(&rows).map(|_| ()),
         )
         .await
@@ -326,7 +325,6 @@ pub async fn set_registry_mode(
             deadline(),
             &sql::FEATURE_TOGGLE_REGISTRY_MODE_SET,
             &[&mode, &digest, &actor_id, &ip, &reason],
-            Some(command("feature_toggle_registry_mode_set")),
             |rows| one_jsonb(&rows),
         )
         .await
@@ -494,7 +492,6 @@ pub async fn update_switch(
             deadline(),
             &sql::SWITCH_UPDATE,
             &[&key, &enabled, &ip, &reason, &require_registered],
-            Some(command("admin_switch_update")),
             |rows, audited| {
                 if !audited && rows.is_empty() {
                     return Ok(false);

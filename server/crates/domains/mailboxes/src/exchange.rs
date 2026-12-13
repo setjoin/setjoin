@@ -1,7 +1,7 @@
 //! Exchange assessment control plane (#294). Capability-gated admin reads and
 //! audited reducer calls; HTTP authentication and live grants precede these
 //! adapters.
-use super::{command, deadline, envelope, invalid, sql};
+use super::{deadline, envelope, invalid, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -49,7 +49,7 @@ pub async fn runs(
     serde_json::to_string(&values.map_err(|_| invalid())?).map_err(|_| invalid())
 }
 
-/// Existing Go reducer, same transaction plus the shared operation receipt.
+/// Run the existing reducer in one transaction.
 #[allow(clippy::too_many_arguments)]
 pub async fn create_project(
     factory: &TxFactory,
@@ -69,7 +69,6 @@ pub async fn create_project(
             deadline(),
             &sql::EXCHANGE_CREATE_PROJECT,
             &[&key, &digest, &domain, &name, &retention],
-            Some(command("exchange.project.create")),
             |rows, _| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, String>(0).ok())
@@ -115,7 +114,6 @@ pub async fn create_run(
                 &r.catalog,
                 &r.collector,
             ],
-            Some(command("exchange.run.create")),
             |rows, _| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, String>(0).ok())
@@ -147,7 +145,6 @@ pub async fn transition(
             deadline(),
             &sql::EXCHANGE_TRANSITION,
             &[&run, &generation, &state, &error],
-            Some(command("exchange.run.transition")),
             |rows, _| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, String>(0).ok())
@@ -179,7 +176,6 @@ pub async fn attest(
             deadline(),
             &sql::EXCHANGE_ATTEST,
             &[&run, &kind, &digest, &statement],
-            Some(command("exchange.attestation.create")),
             |rows, _| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, String>(0).ok())
@@ -229,7 +225,6 @@ pub async fn decide(
                 &d.reason,
                 &d.expires,
             ],
-            Some(command("exchange.decision.set")),
             |rows, _| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, String>(0).ok())
@@ -259,7 +254,6 @@ pub async fn resolve(
             deadline(),
             &sql::EXCHANGE_RESOLVE,
             &[&run, &generation],
-            Some(command("exchange.claim.resolve")),
             |rows, _| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, String>(0).ok())
@@ -299,7 +293,6 @@ pub async fn request_deletion(
             deadline(),
             &sql::EXCHANGE_REQUEST_DELETION,
             &[&d.project, &d.scope, &d.run, &d.artifact, &d.reason],
-            Some(command("exchange.delete.request")),
             |rows, _| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, String>(0).ok())
@@ -358,7 +351,6 @@ pub async fn missing_reason(
             deadline(),
             &sql::EXCHANGE_MISSING_REASON,
             &[&actor, &ip, &permission],
-            Some(command("exchange.reason_missing")),
             |rows| {
                 if rows.len() == 1 {
                     Ok(())
@@ -455,7 +447,6 @@ pub async fn commit_bundle(
                 &b.sealed.aad_sha256,
                 &b.retention,
             ],
-            Some(command("exchange.artifact.commit")),
             |rows, _| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, String>(0).ok())
@@ -533,7 +524,6 @@ pub async fn publish(
                 &receipt.key_id,
                 &receipt.signature,
             ],
-            Some(command("exchange.publication.create")),
             |rows, _| {
                 rows.first()
                     .and_then(|r| r.try_get::<_, String>(0).ok())

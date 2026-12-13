@@ -11,7 +11,7 @@ use setjoin_authz::principals::{
     OwnerCapability, ReadCapability, SubmitCapability, TxFactory, UserPrincipal,
 };
 use setjoin_contracts::command::CommandEnvelope;
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Row, StatementFailure};
+use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 
 use crate::sql;
 
@@ -50,7 +50,7 @@ pub async fn query(
 #[derive(Clone, Copy, Debug)]
 pub struct Submission;
 
-/// The same sender-scoped reducer Go calls, with a durable transaction receipt.
+/// Cancel a scheduled submission under the verified sender scope.
 pub async fn cancel(
     tx_factory: &TxFactory,
     submit: &SubmitCapability,
@@ -66,10 +66,6 @@ pub async fn cancel(
             deadline,
             &sql::SUBMISSION_CANCEL,
             &[&mailbox, &email_id],
-            Some(ReceiptCommand {
-                family: "jmap",
-                command: "submission.cancel",
-            }),
             |rows| decode_submission_result(&rows),
         )
         .await
@@ -82,15 +78,32 @@ pub struct ProcessedSize {
     pub size_bytes: i64,
 }
 
+fn invalid_submission() -> StatementFailure {
+    StatementFailure {
+        hint: None,
+        sqlstate: None,
+        message: "invalid submission reducer result".into(),
+    }
+}
+
+/// A creation batch can contain only per-item refusals. The JSONB object
+/// comes from the reducer and must be decoded before choosing a marker.
+pub(crate) fn has_creation(result: &str) -> Result<bool, StatementFailure> {
+    let value: serde_json::Value =
+        serde_json::from_str(result).map_err(|_| invalid_submission())?;
+    let created = value
+        .get("created")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(invalid_submission)?;
+    Ok(!created.is_empty())
+}
+
 /// Decode a single-column JSONB text result from a submission reducer contract.
 pub fn decode_submission_result(rows: &[Row]) -> Result<String, StatementFailure> {
-    rows.first()
-        .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
-        .ok_or_else(|| StatementFailure {
-            hint: None,
-            sqlstate: None,
-            message: "submission reducer returned no row".into(),
-        })
+    let [row] = rows else {
+        return Err(invalid_submission());
+    };
+    row.try_get(0).map_err(|_| invalid_submission())
 }
 
 /// Decode rows produced by [`crate::sql::SUBMISSION_LOCK_DRAFT`].
@@ -115,17 +128,11 @@ pub fn decode_draft_lock(rows: &[Row]) -> Result<Option<(String, i64)>, Statemen
 pub fn decode_submission_with_not_created(
     rows: &[Row],
 ) -> Result<(String, Vec<String>), StatementFailure> {
-    let row = rows.first().ok_or_else(|| StatementFailure {
-        hint: None,
-        sqlstate: None,
-        message: "submission reducer returned no row".into(),
-    })?;
-    let res_text: String = row.try_get(0).map_err(|_| StatementFailure {
-        hint: None,
-        sqlstate: None,
-        message: "submission reducer returned null".into(),
-    })?;
-    let not_created_keys: Vec<String> = row.try_get(1).unwrap_or_default();
+    let [row] = rows else {
+        return Err(invalid_submission());
+    };
+    let res_text = row.try_get(0).map_err(|_| invalid_submission())?;
+    let not_created_keys = row.try_get(1).map_err(|_| invalid_submission())?;
     Ok((res_text, not_created_keys))
 }
 
@@ -145,10 +152,6 @@ pub async fn undo(
             deadline,
             &sql::SUBMISSION_UNDO,
             &[&mailbox, &email_id],
-            Some(ReceiptCommand {
-                family: "jmap",
-                command: "submission.undo",
-            }),
             |rows| decode_submission_result(&rows),
         )
         .await
@@ -208,10 +211,6 @@ pub async fn recall(
             deadline,
             &sql::SUBMISSION_RECALL,
             &[&message_id, &actor, &mailbox],
-            Some(ReceiptCommand {
-                family: "jmap",
-                command: "submission.recall",
-            }),
             |rows| {
                 rows.first()
                     .and_then(|row| row.try_get::<_, Option<String>>(0).ok().flatten())

@@ -497,9 +497,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                                 &id,
                             )
                         }
-                        CommandOutcome::Unknown { operation } => {
-                            return unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
                     };
                     let Some(job) = member_text(&raw, "jobId") else {
                         return c.problem(
@@ -611,9 +609,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                         CommandOutcome::RolledBack(e) => {
                             return rejection(&e, "identity canary failed", &go_path, &c, &id)
                         }
-                        CommandOutcome::Unknown { operation } => {
-                            return unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
                     };
                     let Some(next) = member_text(&raw, "generation") else {
                         return c.problem(500, "identity canary returned an invalid response", &id);
@@ -665,9 +661,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                         CommandOutcome::RolledBack(e) => {
                             rejection(&e, "identity rollback failed", &go_path, &c, &id)
                         }
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
                 Action::DiagCreate => {
@@ -762,9 +756,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                                 &id,
                             )
                         }
-                        CommandOutcome::Unknown { operation } => {
-                            return unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
                     };
                     let Some(job) = member_text(&raw, "jobId") else {
                         return c.problem(
@@ -880,9 +872,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                         CommandOutcome::RolledBack(_) => {
                             return c.problem(404, "identity diagnostic bundle not found", &id)
                         }
-                        CommandOutcome::Unknown { operation } => {
-                            return unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => return unknown_outcome(&c, &id),
                     };
                     let chunked = bundle.artifact.len() > 2048;
                     let mut response =
@@ -953,9 +943,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                         CommandOutcome::RolledBack(e) => {
                             rejection(&e, "identity diagnostic deletion failed", &go_path, &c, &id)
                         }
-                        CommandOutcome::Unknown { operation } => {
-                            unknown_outcome(operation, &c, &id)
-                        }
+                        CommandOutcome::Unknown { .. } => unknown_outcome(&c, &id),
                     }
                 }
             }

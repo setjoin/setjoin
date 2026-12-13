@@ -134,9 +134,7 @@ pub async fn handle(
                 CommandOutcome::RolledBack(_) => {
                     status_problem(500, "failed to store trust anchor", c.scheme, id)
                 }
-                CommandOutcome::Unknown { operation } => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-                }
+                CommandOutcome::Unknown { .. } => unknown_outcome(c.scheme, id),
             }
         }
         Action::SmimeDelete => {
@@ -156,9 +154,7 @@ pub async fn handle(
                 CommandOutcome::RolledBack(_) => {
                     status_problem(500, "database error", c.scheme, id)
                 }
-                CommandOutcome::Unknown { operation } => {
-                    unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
-                }
+                CommandOutcome::Unknown { .. } => unknown_outcome(c.scheme, id),
             }
         }
         _ => unreachable!("only smime actions are dispatched here"),

@@ -236,7 +236,6 @@ async fn touch_app_password(app: &AppPool, actor: ActorId, token_hash: &str) {
             "UPDATE app_passwords SET last_used_at = now() \
              WHERE user_id = $1 AND token_hash = $2 AND revoked_at IS NULL",
             &[(&user, Type::INT8), (&token_hash, Type::TEXT)],
-            None,
             |_| Ok(()),
         )
         .await;
@@ -255,7 +254,6 @@ async fn touch_app_password(app: &AppPool, actor: ActorId, token_hash: &str) {
             deadline,
             "UPDATE users SET last_login_at = now() WHERE id = $1",
             &[(&user, Type::INT8)],
-            None,
             |_| Ok(()),
         )
         .await;
@@ -290,7 +288,6 @@ pub async fn upgrade_legacy_password(
                 (&old, Type::TEXT),
                 (&new, Type::TEXT),
             ],
-            None,
             |_| Ok(()),
         )
         .await;

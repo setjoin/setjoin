@@ -365,7 +365,7 @@ pub async fn handle_authorized(
             {
                 Ok(CommandOutcome::Committed(_)) => setjoin_http_wire::response::no_content(c.scheme, id),
                 Ok(CommandOutcome::RolledBack(_)) | Err(()) => status_problem(500, "database error", c.scheme, id),
-                Ok(CommandOutcome::Unknown { operation }) => unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id),
+                Ok(CommandOutcome::Unknown { .. }) => unknown_outcome(c.scheme, id),
             }
         }
         Action::Appcast

@@ -1,5 +1,5 @@
 //! Terms-of-use documents and their audited mutations.
-use super::{command, deadline, done, envelope, invalid, s, sql};
+use super::{deadline, done, envelope, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -107,7 +107,6 @@ pub async fn create(
                 &doc.enabled,
                 &ip,
             ],
-            Some(command("tou_create")),
             |rows, _audited| {
                 let doc = status_of(&rows)?;
                 Ok(Done::Created(doc["id"].as_i64().ok_or_else(invalid)?))
@@ -144,7 +143,6 @@ pub async fn update(
                 &doc.enabled,
                 &ip,
             ],
-            Some(command("tou_update")),
             |rows, _audited| outcome(&status_of(&rows)?),
         )
         .await
@@ -171,7 +169,6 @@ pub async fn delete(
             deadline(),
             &sql::TERMS_DELETE,
             &[&id, &ip],
-            Some(command("tou_delete")),
             |rows, _audited| outcome(&status_of(&rows)?),
         )
         .await
