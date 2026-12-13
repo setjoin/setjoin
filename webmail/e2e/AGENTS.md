@@ -9,6 +9,7 @@ Owns Playwright specs/fixtures/helpers. New specs import `test`/`expect` from `.
 - [CI posture & graduation criteria](DOX.md#ci-posture--graduation-criteria)
 - [Project routing — tags, not skips](DOX.md#project-routing--tags-not-skips)
 - [Seeded fixtures (fixtures/seed.sql)](DOX.md#seeded-fixtures-fixturesseedsql)
+- [Approval workflows](DOX.md#approval-workflows) — isolated held mail, signed confirmation and policy persistence
 - [The rules that keep the suite deterministic, including personal and admin policy replay](DOX.md#the-rules-that-keep-the-suite-deterministic)
 - [Helpers (helpers.ts)](DOX.md#helpers-helpersts)
 - [Live-stack gated specs](DOX.md#live-stack-gated-specs)

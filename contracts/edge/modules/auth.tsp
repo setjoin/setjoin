@@ -408,7 +408,7 @@ alias IdentityLinkResult =
   | ConflictProblem
   | UnprocessableEntityProblem
   | TooManyRequestsProblem
-  | UnknownOutcomeProblem;
+  | ServiceUnavailableProblem;
 
 @tag("Auth")
 @route("/auth")
@@ -555,7 +555,7 @@ interface AuthApi {
     | UnsupportedMediaTypeProblem
     | LockedProblem
     | TooManyRequestsProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("Prove possession of an enrolled TOTP authenticator to mint a re-auth grant.")

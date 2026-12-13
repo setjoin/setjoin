@@ -5918,7 +5918,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -6069,7 +6068,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -6159,7 +6157,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -6248,7 +6245,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -7105,7 +7101,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -7392,7 +7387,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -7558,7 +7552,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -7642,7 +7635,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -7786,7 +7778,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -7938,7 +7929,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -8022,7 +8012,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -8119,7 +8108,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -8207,7 +8195,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -8306,7 +8293,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -8466,7 +8452,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -8554,7 +8539,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -8711,7 +8695,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -8886,7 +8869,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -9043,7 +9025,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -9129,7 +9110,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -9221,7 +9201,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -9308,7 +9287,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -10751,7 +10729,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -16049,7 +16026,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -16124,7 +16100,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -16219,7 +16194,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -16294,7 +16268,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -20772,7 +20745,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -20869,7 +20841,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -21250,7 +21221,6 @@ export interface operations {
             /** @description Service unavailable. */
             503: {
                 headers: {
-                    "X-Operation-ID"?: string;
                     [name: string]: unknown;
                 };
                 content: {

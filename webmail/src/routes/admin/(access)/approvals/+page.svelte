@@ -1,18 +1,12 @@
 <svelte:options runes={true} />
 
-<!--
-	Admin approval-policy console (Task 13 — spec §11).
-	Tabbed by consumer type (RBAC/JIT · External send · Group moderation) + Audit log.
-	Read gate: approvals.view or approvals.manage.
-	Write gate: approvals.manage (Add policy / Edit / Delete / Reorder).
-	All queries run inside RunUserScoped on the backend (FORCE RLS on approval_policies).
--->
-
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { Card, Button, ListSkeleton, Spinner, Tabs, showToast } from '$lib/components/ui';
 	import type { TabItem } from '$lib/components/ui';
+	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
+	import { classifyAdminUnavailable } from '$lib/admin/unavailable';
 	import Icon from '$lib/components/Icon.svelte';
 	import PolicyEditor from './PolicyEditor.svelte';
 	import {
@@ -29,39 +23,35 @@
 	import { parseError } from '$lib/errors';
 	import { t } from '$lib/i18n';
 
-	type TabId = 'rbac' | 'external_send' | 'group_mod' | 'hr_leave' | 'hr_expense' | 'audit';
+	type TabId = ApprovalConsumerType | 'audit';
 
-	const TABS: TabItem[] = [
-		{ id: 'rbac', label: t('admin.approvals.tab.rbac') },
-		{ id: 'external_send', label: t('admin.approvals.tab.external_send') },
-		{ id: 'group_mod', label: t('admin.approvals.tab.group_mod') },
-		{ id: 'hr_leave', label: t('admin.approvals.tab.hr_leave') },
-		{ id: 'hr_expense', label: t('admin.approvals.tab.hr_expense') },
+	const tabs: TabItem[] = $derived([
+		{ id: 'rbac.jit_activation', label: t('admin.approvals.tab.rbac') },
+		{ id: 'mail.external_send', label: t('admin.approvals.tab.external_send') },
+		{ id: 'mail.group_moderation', label: t('admin.approvals.tab.group_mod') },
+		{ id: 'guest.invite', label: t('approvals.consumer.guest_invite') },
+		{ id: 'drive.share', label: t('approvals.consumer.drive_share') },
+		{ id: 'drive.export', label: t('approvals.consumer.drive_export') },
 		{ id: 'audit', label: t('admin.approvals.tab.audit') },
-	];
+	]);
 
-	const CONSUMER_FOR_TAB: Record<string, ApprovalConsumerType> = {
-		rbac: 'rbac.jit_activation',
-		external_send: 'mail.external_send',
-		group_mod: 'mail.group_moderation',
-		hr_leave: 'hr.leave',
-		hr_expense: 'hr.expense',
-	};
-
-	let activeTab = $state<TabId>('rbac');
+	let activeTab = $state<TabId>('rbac.jit_activation');
 	let policies = $state<ApprovalPolicy[]>([]);
 	let auditRows = $state<ApprovalRequestAuditRow[]>([]);
 	let auditOffset = $state(0);
 	let auditHasMore = $state(true);
 	let loading = $state(false);
-	let auditLoading = $state(false);
+	let loadGeneration = 0;
+	let unavailable = $state<unknown>(null);
 	let error = $state('');
+	let readFailed = $derived(!!error && (activeTab === 'audit' ? auditRows.length === 0 : policies.length === 0));
 
 	let editorOpen = $state(false);
 	let editTarget = $state<ApprovalPolicy | null>(null);
 
 	let deleteTarget = $state<ApprovalPolicy | null>(null);
 	let deleting = $state(false);
+	let deleteError = $state('');
 
 	// aria-live announcement for keyboard reorder
 	let announcement = $state('');
@@ -70,91 +60,66 @@
 
 	onMount(() => loadTab(activeTab));
 
-	async function loadTab(tab: TabId) {
-		if (tab === 'audit') {
-			await loadAudit(0);
-			return;
-		}
+	async function loadTab(tab: TabId, offset = 0) {
+		const generation = ++loadGeneration;
 		loading = true;
+		unavailable = null;
 		error = '';
+		dragSrcIdx = null;
+		announcement = '';
+		policies = [];
+		if (offset === 0) auditRows = [];
 		try {
-			policies = await adminListApprovalPolicies(CONSUMER_FOR_TAB[tab]);
-		} catch (e) {
-			error = parseError(e).message;
-		} finally {
-			loading = false;
-		}
-	}
-
-	async function loadAudit(offset: number) {
-		auditLoading = true;
-		try {
-			const rows = await adminListApprovalAudit(50, offset);
-			if (offset === 0) {
-				auditRows = rows;
-			} else {
+			if (tab === 'audit') {
+				const rows = await adminListApprovalAudit(50, offset);
+				if (generation !== loadGeneration) return;
 				auditRows = [...auditRows, ...rows];
+				auditOffset = offset + rows.length;
+				auditHasMore = rows.length === 50;
+			} else {
+				const rows = await adminListApprovalPolicies(tab);
+				if (generation === loadGeneration) policies = rows;
 			}
-			auditOffset = offset + rows.length;
-			auditHasMore = rows.length === 50;
 		} catch (e) {
-			error = parseError(e).message;
+			if (generation !== loadGeneration) return;
+			if (classifyAdminUnavailable(e)) unavailable = e;
+			else error = parseError(e).message;
 		} finally {
-			auditLoading = false;
+			if (generation === loadGeneration) loading = false;
 		}
 	}
 
 	function changeTab(id: string) {
 		activeTab = id as TabId;
-		error = '';
-		loadTab(activeTab);
+		void loadTab(activeTab);
 	}
-
-	// ── drag-to-reorder (native HTML5) ───────────────────────────────────────
 
 	let dragSrcIdx = $state<number | null>(null);
+	let reordering = $state(false);
 
-	function onDragStart(idx: number) {
-		dragSrcIdx = idx;
-	}
-
-	function onDragOver(e: DragEvent, idx: number) {
-		e.preventDefault();
-		if (dragSrcIdx === null || dragSrcIdx === idx) return;
-		const reordered = [...policies];
-		const [moved] = reordered.splice(dragSrcIdx, 1);
-		reordered.splice(idx, 0, moved);
-		policies = reordered;
-		dragSrcIdx = idx;
-	}
-
-	async function onDrop() {
+	async function movePolicy(from: number | null, to: number) {
 		dragSrcIdx = null;
-		await commitReorder();
-	}
-
-	// ── keyboard move-up / move-down ─────────────────────────────────────────
-
-	async function movePolicy(idx: number, dir: -1 | 1) {
-		const next = idx + dir;
-		if (next < 0 || next >= policies.length) return;
+		if (!canManage || activeTab === 'audit' || reordering || from === null ||
+			from === to || !policies[from] || !policies[to]) return;
+		const generation = loadGeneration;
 		const reordered = [...policies];
-		[reordered[idx], reordered[next]] = [reordered[next], reordered[idx]];
-		policies = reordered;
-		announcement = t('admin.approvals.order_announce')
-			.replace('{pos}', String(next + 1))
-			.replace('{total}', String(policies.length));
-		await commitReorder();
-	}
-
-	async function commitReorder() {
-		if (!canManage) return;
-		const ct = CONSUMER_FOR_TAB[activeTab];
-		if (!ct) return;
+		const [moved] = reordered.splice(from, 1);
+		reordered.splice(to, 0, moved);
+		reordering = true;
+		error = '';
+		announcement = '';
 		try {
-			await adminReorderApprovalPolicies(ct, policies.map((p) => p.id));
+			// The server checks the entire consumer set, including disabled rows.
+			await adminReorderApprovalPolicies(activeTab, reordered.map((p) => p.id));
+			if (generation !== loadGeneration) return;
+			policies = reordered;
+			announcement = t('admin.approvals.order_announce', {
+				pos: String(to + 1), total: String(policies.length),
+			});
 		} catch (e) {
-			error = parseError(e).message;
+			if (generation === loadGeneration) error = parseError(e).message;
+		} finally {
+			reordering = false;
 		}
 	}
 
@@ -184,19 +149,21 @@
 	// ── delete ────────────────────────────────────────────────────────────────
 
 	function confirmDelete(p: ApprovalPolicy) {
+		deleteError = '';
 		deleteTarget = p;
 	}
 
 	async function doDelete() {
 		if (!deleteTarget) return;
 		deleting = true;
+		deleteError = '';
 		try {
 			await adminDeleteApprovalPolicy(deleteTarget.id);
 			showToast(t('admin.approvals.deleted'));
 			deleteTarget = null;
 			await loadTab(activeTab);
 		} catch (e) {
-			error = parseError(e).message;
+			deleteError = parseError(e).message;
 		} finally {
 			deleting = false;
 		}
@@ -218,15 +185,15 @@
 			<h1 class="ap-title">{t('admin.approvals.title')}</h1>
 			<p class="ap-subtitle">{t('admin.approvals.subtitle')}</p>
 		</div>
-		{#if canManage && activeTab !== 'audit'}
-			<Button variant="primary" onclick={openCreate}>
+		{#if canManage && activeTab !== 'audit' && !unavailable && !loading && !readFailed}
+			<Button variant="primary" disabled={reordering} onclick={openCreate}>
 				<Icon name="Plus" size={16} />
 				{t('admin.approvals.add_policy')}
 			</Button>
 		{/if}
 	</div>
 
-	<Tabs items={TABS} active={activeTab} onChange={changeTab} />
+	<Tabs items={tabs} active={activeTab} onChange={changeTab} />
 
 	<!-- aria-live region for keyboard reorder announcements -->
 	<div aria-live="polite" aria-atomic="true" class="ap-sr-only">{announcement}</div>
@@ -235,7 +202,11 @@
 		<p class="ap-error" role="alert">{error}</p>
 	{/if}
 
-	{#if activeTab !== 'audit'}
+	{#if unavailable}
+		<AdminUnavailableState error={unavailable} onRetry={() => loadTab(activeTab)} />
+	{:else if readFailed}
+		<div><Button onclick={() => loadTab(activeTab)}>{t('common.retry')}</Button></div>
+	{:else if activeTab !== 'audit'}
 		<!-- Policy list tab content -->
 		{#if loading}
 			<div class="ap-loading"><ListSkeleton rows={5} variant="table" label={t('loading.admin')} /></div>
@@ -245,133 +216,144 @@
 					<p class="ap-empty__title">{t('admin.approvals.empty_title')}</p>
 					<p class="ap-empty__body">{t('admin.approvals.empty_body')}</p>
 					{#if canManage}
-						<Button variant="primary" onclick={openCreate}>{t('admin.approvals.add_policy')}</Button>
+						<Button variant="primary" disabled={reordering} onclick={openCreate}>{t('admin.approvals.add_policy')}</Button>
 					{/if}
 				</div>
 			</Card>
 		{:else}
 			<p class="ap-hint">{t('admin.approvals.precedence_hint')}</p>
 			<Card flush>
-				<table class="ap-table">
-					<thead>
-						<tr>
-							<th>{t('admin.approvals.col_name')}</th>
-							<th>{t('admin.approvals.col_requires')}</th>
-							<th>{t('admin.approvals.col_approver')}</th>
-							<th>{t('admin.approvals.col_enabled')}</th>
-							<th class="ap-th-actions">{t('admin.approvals.col_actions')}</th>
-						</tr>
-					</thead>
-					<tbody>
-						{#each policies as policy, idx (policy.id)}
-							<tr
-								class="ap-row"
-								draggable={canManage}
-								ondragstart={() => onDragStart(idx)}
-								ondragover={(e) => onDragOver(e, idx)}
-								ondrop={onDrop}
-							>
-								<td class="ap-td-name">
-									{#if canManage}
-										<span class="ap-drag-handle" aria-hidden="true">⠿</span>
-									{/if}
-									<span>{policy.name}</span>
-								</td>
-								<td>
-									{#if policy.requiresApproval}
-										<span class="ap-badge ap-badge--yes">{t('admin.approvals.val_yes')}</span>
-									{:else}
-										<span class="ap-badge ap-badge--no">{t('admin.approvals.val_no')}</span>
-									{/if}
-								</td>
-								<td>{approverLabel(policy)}</td>
-								<td>
-									{#if policy.enabled}
-										<span class="ap-badge ap-badge--yes">{t('admin.approvals.col_enabled')}</span>
-									{:else}
-										<span class="ap-badge ap-badge--no">—</span>
-									{/if}
-								</td>
-								<td class="ap-td-actions">
-									{#if canManage}
-										<button
-											type="button"
-											class="ap-icon-btn"
-											aria-label={t('admin.approvals.move_up')}
-											disabled={idx === 0}
-											onclick={() => movePolicy(idx, -1)}
-										>
-											<Icon name="ChevronUp" size={16} />
-										</button>
-										<button
-											type="button"
-											class="ap-icon-btn"
-											aria-label={t('admin.approvals.move_down')}
-											disabled={idx === policies.length - 1}
-											onclick={() => movePolicy(idx, 1)}
-										>
-											<Icon name="ChevronDown" size={16} />
-										</button>
-										<button
-											type="button"
-											class="ap-icon-btn"
-											aria-label={t('admin.approvals.edit')}
-											onclick={() => openEdit(policy)}
-										>
-											<Icon name="Pencil" size={16} />
-										</button>
-										<button
-											type="button"
-											class="ap-icon-btn ap-icon-btn--danger"
-											aria-label={t('admin.approvals.delete')}
-											onclick={() => confirmDelete(policy)}
-										>
-											<Icon name="Trash2" size={16} />
-										</button>
-									{/if}
-								</td>
+				<!-- Allow keyboard scrolling when the full table exceeds the viewport. -->
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+				<div class="ap-table-scroll" role="region" tabindex="0" aria-label={t('admin.approvals.title')}>
+					<table class="ap-table">
+						<thead>
+							<tr>
+								<th>{t('admin.approvals.col_name')}</th>
+								<th>{t('admin.approvals.col_requires')}</th>
+								<th>{t('admin.approvals.col_approver')}</th>
+								<th>{t('admin.approvals.col_enabled')}</th>
+								<th class="ap-th-actions">{t('admin.approvals.col_actions')}</th>
 							</tr>
-						{/each}
-					</tbody>
-				</table>
+						</thead>
+						<tbody>
+							{#each policies as policy, idx (policy.id)}
+								<tr
+									class="ap-row"
+									draggable={canManage && !reordering}
+									ondragstart={() => (dragSrcIdx = idx)}
+									ondragover={(e) => e.preventDefault()}
+									ondrop={() => movePolicy(dragSrcIdx, idx)}
+									ondragend={() => (dragSrcIdx = null)}
+								>
+									<td class="ap-td-name">
+										{#if canManage}
+											<span class="ap-drag-handle" aria-hidden="true">⠿</span>
+										{/if}
+										<span>{policy.name}</span>
+									</td>
+									<td>
+										{#if policy.requiresApproval}
+											<span class="ap-badge ap-badge--yes">{t('admin.approvals.val_yes')}</span>
+										{:else}
+											<span class="ap-badge ap-badge--no">{t('admin.approvals.val_no')}</span>
+										{/if}
+									</td>
+									<td>{approverLabel(policy)}</td>
+									<td>
+										{#if policy.enabled}
+											<span class="ap-badge ap-badge--yes">{t('admin.approvals.col_enabled')}</span>
+										{:else}
+											<span class="ap-badge ap-badge--no">—</span>
+										{/if}
+									</td>
+									<td class="ap-td-actions">
+										{#if canManage}
+											<button
+												type="button"
+												class="ap-icon-btn"
+												aria-label={t('admin.approvals.move_up')}
+												disabled={reordering || idx === 0}
+												onclick={() => movePolicy(idx, idx - 1)}
+											>
+												<Icon name="ChevronUp" size={16} />
+											</button>
+											<button
+												type="button"
+												class="ap-icon-btn"
+												aria-label={t('admin.approvals.move_down')}
+												disabled={reordering || idx === policies.length - 1}
+												onclick={() => movePolicy(idx, idx + 1)}
+											>
+												<Icon name="ChevronDown" size={16} />
+											</button>
+											<button
+												type="button"
+												class="ap-icon-btn"
+												aria-label={t('admin.approvals.edit')}
+												disabled={reordering}
+												onclick={() => openEdit(policy)}
+											>
+												<Icon name="Pencil" size={16} />
+											</button>
+											<button
+												type="button"
+												class="ap-icon-btn ap-icon-btn--danger"
+												aria-label={t('admin.approvals.delete')}
+												disabled={reordering}
+												onclick={() => confirmDelete(policy)}
+											>
+												<Icon name="Trash2" size={16} />
+											</button>
+										{/if}
+									</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
 			</Card>
 		{/if}
 	{:else}
 		<!-- Audit log tab content -->
 		<h2 class="ap-audit-title">{t('admin.approvals.audit.title')}</h2>
-		{#if auditLoading && auditRows.length === 0}
+		{#if loading && auditRows.length === 0}
 			<div class="ap-loading"><ListSkeleton rows={5} variant="table" label={t('admin.approvals.audit.loading')} /></div>
 		{:else if auditRows.length === 0}
 			<Card><p class="ap-audit-empty">{t('admin.approvals.audit.empty')}</p></Card>
 		{:else}
 			<Card flush>
-				<table class="ap-table">
-					<thead>
-						<tr>
-							<th>{t('admin.approvals.audit.col_subject')}</th>
-							<th>{t('admin.approvals.audit.col_consumer')}</th>
-							<th>{t('admin.approvals.audit.col_status')}</th>
-							<th>{t('admin.approvals.audit.col_requested')}</th>
-							<th>{t('admin.approvals.audit.col_decided')}</th>
-						</tr>
-					</thead>
-					<tbody>
-						{#each auditRows as row (row.id)}
-							<tr class="ap-row">
-								<td>{row.subject}</td>
-								<td class="ap-mono">{row.consumerType}</td>
-								<td><span class="ap-badge ap-badge--status">{row.status}</span></td>
-								<td class="ap-mono">{row.createdAt.slice(0, 16)}</td>
-								<td class="ap-mono">{row.decidedAt ? row.decidedAt.slice(0, 16) : '—'}</td>
+				<!-- Allow keyboard scrolling when the full table exceeds the viewport. -->
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+				<div class="ap-table-scroll" role="region" tabindex="0" aria-label={t('admin.approvals.audit.title')}>
+					<table class="ap-table">
+						<thead>
+							<tr>
+								<th>{t('admin.approvals.audit.col_subject')}</th>
+								<th>{t('admin.approvals.audit.col_consumer')}</th>
+								<th>{t('admin.approvals.audit.col_status')}</th>
+								<th>{t('admin.approvals.audit.col_requested')}</th>
+								<th>{t('admin.approvals.audit.col_decided')}</th>
 							</tr>
-						{/each}
-					</tbody>
-				</table>
+						</thead>
+						<tbody>
+							{#each auditRows as row (row.id)}
+								<tr class="ap-row">
+									<td>{row.subject}</td>
+									<td class="ap-mono">{row.consumerType}</td>
+									<td><span class="ap-badge ap-badge--status">{row.status}</span></td>
+									<td class="ap-mono">{row.createdAt.slice(0, 16)}</td>
+									<td class="ap-mono">{row.decidedAt ? row.decidedAt.slice(0, 16) : '—'}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
 			</Card>
 			{#if auditHasMore}
 				<div class="ap-load-more">
-					<Button variant="ghost" onclick={() => loadAudit(auditOffset)} disabled={auditLoading}>
-						{#if auditLoading}<Spinner />{/if}
+					<Button variant="ghost" onclick={() => loadTab('audit', auditOffset)} disabled={loading}>
+						{#if loading}<Spinner />{/if}
 						{t('admin.approvals.audit.load_more')}
 					</Button>
 				</div>
@@ -380,14 +362,15 @@
 	{/if}
 </div>
 
-<!-- PolicyEditor dialog -->
-<PolicyEditor
-	open={editorOpen}
-	policy={editTarget}
-	consumerType={CONSUMER_FOR_TAB[activeTab] ?? 'rbac.jit_activation'}
-	onsave={handleSave}
-	oncancel={() => (editorOpen = false)}
-/>
+{#if activeTab !== 'audit'}
+	<PolicyEditor
+		open={editorOpen}
+		policy={editTarget}
+		consumerType={activeTab}
+		onsave={handleSave}
+		oncancel={() => (editorOpen = false)}
+	/>
+{/if}
 
 <!-- Inline delete confirmation — Escape closes, confirm button gets initial focus -->
 {#if deleteTarget}
@@ -403,6 +386,7 @@
 			<p class="ap-confirm-msg">
 				{t('admin.approvals.delete_confirm').replace('{name}', deleteTarget.name)}
 			</p>
+			{#if deleteError}<p class="ap-error" role="alert">{deleteError}</p>{/if}
 			<div class="ap-confirm-actions">
 				<Button variant="ghost" onclick={() => (deleteTarget = null)} disabled={deleting}>
 					{t('admin.approvals.editor.cancel')}
@@ -424,6 +408,9 @@
 		padding: var(--space-6);
 		max-width: 900px;
 	}
+	.ap-page :global([role="tablist"]) {
+		flex-wrap: wrap;
+	}
 	.ap-header {
 		display: flex;
 		align-items: flex-start;
@@ -443,12 +430,12 @@
 	}
 	.ap-hint {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		margin: 0;
 	}
 	.ap-error {
 		font-size: var(--text-sm);
-		color: var(--text-danger);
+		color: var(--danger-fg);
 	}
 	.ap-loading {
 		display: flex;
@@ -467,7 +454,7 @@
 		text-align: center;
 	}
 	.ap-empty__title {
-		font-size: var(--text-base);
+		font-size: var(--text-md);
 		font-weight: var(--weight-medium);
 		color: var(--text-primary);
 		margin: 0;
@@ -476,6 +463,22 @@
 		font-size: var(--text-sm);
 		color: var(--text-secondary);
 		margin: 0;
+	}
+	.ap-table-scroll {
+		overflow-x: auto;
+	}
+	.ap-table-scroll:focus-visible {
+		outline: none;
+		box-shadow: var(--focus-ring);
+		border-radius: var(--radius-sm);
+	}
+
+	@media (forced-colors: active) {
+		.ap-table-scroll:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+			box-shadow: none;
+		}
 	}
 	.ap-table {
 		width: 100%;
@@ -508,8 +511,8 @@
 	}
 	.ap-drag-handle {
 		cursor: grab;
-		color: var(--text-tertiary);
-		font-size: var(--text-base);
+		color: var(--text-caption);
+		font-size: var(--text-md);
 		line-height: 1;
 		user-select: none;
 	}
@@ -539,8 +542,8 @@
 		cursor: default;
 	}
 	.ap-icon-btn--danger:hover:not(:disabled) {
-		background: var(--red-50);
-		color: var(--text-danger);
+		background: var(--danger-bg);
+		color: var(--danger-fg);
 	}
 	.ap-badge {
 		display: inline-flex;
@@ -551,15 +554,15 @@
 		font-weight: var(--weight-medium);
 	}
 	.ap-badge--yes {
-		background: var(--green-50);
-		color: var(--green-700);
+		background: var(--success-bg);
+		color: var(--success-fg);
 	}
 	.ap-badge--no {
 		background: var(--gray-100);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 	.ap-badge--status {
-		background: var(--surface-subtle);
+		background: var(--surface-sunken);
 		color: var(--text-secondary);
 		font-family: var(--font-mono);
 	}
@@ -578,7 +581,7 @@
 		padding: var(--space-6);
 		text-align: center;
 		font-size: var(--text-sm);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 	.ap-load-more {
 		display: flex;

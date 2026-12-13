@@ -108,23 +108,6 @@
 		"lib/components/meet/WhiteboardPanel.svelte": [
 			"--surface-base"
 		],
-		"routes/admin/(access)/approvals/+page.svelte": [
-			"--green-50",
-			"--green-700",
-			"--red-50",
-			"--surface-subtle",
-			"--text-base",
-			"--text-danger"
-		],
-		"routes/admin/(access)/approvals/ApproverSpecPicker.svelte": [
-			"--surface-base",
-			"--text-base",
-			"--text-danger"
-		],
-		"routes/admin/(access)/approvals/PolicyEditor.svelte": [
-			"--surface-base",
-			"--text-danger"
-		],
 		"routes/admin/(access)/chat-compliance/+page.svelte": [
 			"--red-50",
 			"--text-base",

@@ -417,12 +417,6 @@
 		"margin-top: 12px",
 		"padding-top: 12px"
 	],
-	"lib/components/NewHrRequestDialog.svelte": [
-		"gap: 4px",
-		"min-height: 44px",
-		"min-width: 140px",
-		"min-width: 44px"
-	],
 	"lib/components/NewsletterBundle.svelte": [
 		"gap: 12px",
 		"gap: 12px",
@@ -1507,9 +1501,6 @@
 		"padding: 0 4px",
 		"padding: 0 4px",
 		"width: 100px"
-	],
-	"routes/admin/(access)/approvals/PolicyEditor.svelte": [
-		"min-width: 380px"
 	],
 	"routes/admin/(access)/chat-compliance/+page.svelte": [
 		"gap: 4px",

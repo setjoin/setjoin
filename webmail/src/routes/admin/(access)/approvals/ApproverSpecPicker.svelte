@@ -2,7 +2,7 @@
 
 <!--
 	ApproverSpecPicker — builds an ApproverSpec object.
-	Root kind selector: manager / named / role_group / default_admin / skip.
+	Root kind selector: manager / named / role_group / default_admin.
 	Manager shows a fallback-chain builder.
 -->
 
@@ -12,17 +12,17 @@
 
 	interface Props {
 		value: ApproverSpec;
+		allowSkip?: boolean;
 		onchange?: (spec: ApproverSpec) => void;
 	}
 
-	let { value = $bindable({ kind: 'default_admin' }), onchange }: Props = $props();
+	let { allowSkip = false, value = $bindable({ kind: 'default_admin' }), onchange }: Props = $props();
 
 	const KINDS: { id: ApproverKind; label: string }[] = [
 		{ id: 'manager', label: t('admin.approvals.spec.manager') },
 		{ id: 'named', label: t('admin.approvals.spec.named') },
 		{ id: 'role_group', label: t('admin.approvals.spec.role_group') },
 		{ id: 'default_admin', label: t('admin.approvals.spec.default_admin') },
-		{ id: 'skip', label: t('admin.approvals.spec.skip') },
 	];
 
 	const FALLBACK_KINDS: { id: ApproverFallbackStep['kind']; label: string }[] = [
@@ -91,6 +91,8 @@
 				id="approver-user-id"
 				type="number"
 				min="1"
+				max={Number.MAX_SAFE_INTEGER}
+				required
 				class="spec-picker__input"
 				value={value.userId ?? ''}
 				oninput={(e) => emit({ userId: Number((e.target as HTMLInputElement).value) || undefined })}
@@ -107,6 +109,8 @@
 				id="approver-role-group-id"
 				type="number"
 				min="1"
+				max={Number.MAX_SAFE_INTEGER}
+				required
 				class="spec-picker__input"
 				value={value.roleGroupId ?? ''}
 				oninput={(e) =>
@@ -122,6 +126,7 @@
 				<div class="spec-picker__fallback-row">
 					<select
 						class="spec-picker__select"
+						aria-label={t('admin.approvals.spec.fallback_label')}
 						value={step.kind}
 						onchange={(e) =>
 							updateFallback(i, {
@@ -129,7 +134,9 @@
 							})}
 					>
 						{#each FALLBACK_KINDS as fk (fk.id)}
-							<option value={fk.id}>{fk.label}</option>
+							{#if allowSkip || fk.id !== 'skip'}
+								<option value={fk.id}>{fk.label}</option>
+							{/if}
 						{/each}
 					</select>
 					{#if step.kind === 'named'}
@@ -137,6 +144,9 @@
 							type="number"
 							min="1"
 							class="spec-picker__input spec-picker__input--sm"
+							required
+							max={Number.MAX_SAFE_INTEGER}
+							aria-label={t('admin.approvals.spec.named_ph')}
 							placeholder={t('admin.approvals.spec.named_ph')}
 							value={step.userId ?? ''}
 							oninput={(e) =>
@@ -162,6 +172,7 @@
 
 <style>
 	.spec-picker {
+		min-width: 0;
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-md);
 		padding: var(--space-3);
@@ -202,28 +213,31 @@
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-md);
 		font-size: var(--text-sm);
-		background: var(--surface-base);
+		background: var(--surface-card);
 		color: var(--text-primary);
 	}
 	.spec-picker__input--sm {
 		width: 100px;
 	}
 	.spec-picker__select {
+		max-width: 100%;
 		height: 36px;
 		padding: 0 var(--space-2);
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-md);
 		font-size: var(--text-sm);
-		background: var(--surface-base);
+		background: var(--surface-card);
 		color: var(--text-primary);
 	}
 	.spec-picker__fallback {
+		min-width: 0;
 		border: none;
 		padding: 0;
 		margin-top: var(--space-2);
 	}
 	.spec-picker__fallback-row {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: var(--space-2);
 		margin-top: var(--space-1);
@@ -232,8 +246,8 @@
 		background: transparent;
 		border: none;
 		cursor: pointer;
-		color: var(--text-danger);
-		font-size: var(--text-base);
+		color: var(--danger-fg);
+		font-size: var(--text-md);
 		padding: 0 4px;
 		line-height: 1;
 	}

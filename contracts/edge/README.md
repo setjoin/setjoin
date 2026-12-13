@@ -22,6 +22,10 @@ Schema-first TypeSpec definitions that compile to the committed OpenAPI 3.1 base
 - `scripts/gen-rust-dtos.mjs` — deterministic OpenAPI 3.1 → plain `serde` Rust DTO generator.
 - `approved-breaking.json` — explicit sunset waiver ledger for planned breaking changes.
 
+## Unknown outcomes
+
+An ordinary 503 response for administration, sharing, or authentication carries no recoverable operation ID. Guest invitation and reinvitation may return the delivery-unconfirmed JSON body alongside the Problem Details alternative. Refresh the relevant state before retrying. Only an operation that durably records a recoverable effect may declare an `X-Operation-ID` response header on its own envelope.
+
 ## Authoring & Compilation
 
 ```bash

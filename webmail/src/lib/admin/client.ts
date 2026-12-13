@@ -3783,11 +3783,12 @@ export type ApprovalConsumerType =
   | "rbac.jit_activation"
   | "mail.external_send"
   | "mail.group_moderation"
-  | "hr.leave"
-  | "hr.expense";
+  | "guest.invite"
+  | "drive.share"
+  | "drive.export";
 
 export type ApproverKind =
-  "manager" | "named" | "role_group" | "default_admin" | "skip";
+  "manager" | "named" | "role_group" | "default_admin";
 
 export interface ApproverFallbackStep {
   kind: "default_admin" | "named" | "skip";
@@ -3816,7 +3817,7 @@ export interface ApprovalPolicy {
 
 export interface ApprovalRequestAuditRow {
   id: number;
-  consumerType: ApprovalConsumerType;
+  consumerType: ApprovalConsumerType | "drive.access";
   requesterUserId?: number; // absent for mail.group_moderation (external sender)
   subject: string;
   status: string;
@@ -3864,15 +3865,15 @@ export async function adminListApprovalPolicies(
   return rows.map((row) => ({ ...row, approverSpec: pickerApprover(row.approverSpec) }));
 }
 
-function storedApprover({ userId, roleGroupId, fallback, ...spec }: ApproverSpec) {
+function storedApprover({ kind, userId, roleGroupId, fallback }: ApproverSpec) {
+  if (kind === "named") return { kind, user_id: userId };
+  if (kind === "role_group") return { kind, role_group_id: roleGroupId };
+  if (kind !== "manager") return { kind };
   return {
-    ...spec,
-    user_id: userId,
-    role_group_id: roleGroupId,
-    fallback: fallback?.map(({ userId, ...step }) => ({
-      ...step,
-      user_id: step.kind === "named" ? userId : undefined,
-    })),
+    kind,
+    fallback: fallback?.map((step) => step.kind === "named"
+      ? { kind: step.kind, user_id: step.userId }
+      : { kind: step.kind }),
   };
 }
 
@@ -3911,7 +3912,7 @@ export async function adminUpdateApprovalPolicy(
 
 /** DELETE /admin/approval-policies/{id} */
 export async function adminDeleteApprovalPolicy(id: number): Promise<void> {
-  await adminFetch(`/admin/approval-policies/${id}`, { method: "DELETE" });
+  await adminFetch(`/admin/approval-policies/${id}`, { method: "DELETE", onError: problemDetail });
 }
 
 /** POST /admin/approval-policies/reorder */
@@ -3922,6 +3923,7 @@ export async function adminReorderApprovalPolicies(
   await adminFetch("/admin/approval-policies/reorder", {
     method: "POST",
     body: JSON.stringify({ consumerType, orderedIds }),
+    onError: problemDetail,
   });
 }
 

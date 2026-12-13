@@ -111,11 +111,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -230,11 +225,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -297,11 +287,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -372,11 +357,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -1137,11 +1117,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -1345,11 +1320,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -1473,11 +1443,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -1541,11 +1506,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -1641,11 +1601,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/json:
               schema:
@@ -1763,11 +1718,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -1826,11 +1776,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -1895,11 +1840,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -1964,11 +1904,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -2043,11 +1978,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/json:
               schema:
@@ -2177,11 +2107,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -2246,11 +2171,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -2359,11 +2279,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -2492,11 +2407,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -2615,11 +2525,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -2688,11 +2593,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -2760,11 +2660,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -2840,11 +2735,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -3892,11 +3782,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -8127,11 +8012,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -8190,11 +8070,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -8253,11 +8128,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -8316,11 +8186,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -11702,11 +11567,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -11792,11 +11652,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
@@ -12083,11 +11938,6 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '503':
           description: Service unavailable.
-          headers:
-            X-Operation-ID:
-              required: false
-              schema:
-                type: string
           content:
             application/problem+json:
               schema:
