@@ -1,6 +1,6 @@
 -- #340: public SSO settlement/mint effect seams, no HTTP-owned principal.
 BEGIN;
-SELECT plan(19);
+SELECT plan(20);
 INSERT INTO domains(name,is_local) VALUES('rust-idfed2-pgtap.test',true) RETURNING id AS dom \gset
 INSERT INTO users(username,email,domain_id,display_name,password_hash,enabled) VALUES('rp-actor','rp-actor@rust-idfed2-pgtap.test',:dom,'rp test','x',true) RETURNING id AS actor \gset
 INSERT INTO users(username,email,domain_id,display_name,password_hash,enabled) VALUES('rp-other','rp-other@rust-idfed2-pgtap.test',:dom,'rp test','x',true) RETURNING id AS other \gset
@@ -34,5 +34,9 @@ SELECT set_config('app.rust_operation_id','34000000-0000-4000-8000-000000000104'
 SELECT is(rust_identity_rp_link_finish(:actor,'https://failure.pgtap-idfed2.test','failed','oidc:pgtap-failure','34000000-0000-4000-8000-000000000202',digest('rp-session','sha256'),'["engineering"]','[{"idp_group":"engineering","department_id":-1}]',false)->>'status','mapping_failed','mapping failure aborts authorized linking');
 SELECT is((SELECT count(*) FROM user_identity_links WHERE user_id=:actor AND external_subject='failed'),0::bigint,'failed mapping leaves no durable link');
 SELECT ok((SELECT consumed_at IS NULL FROM identity_auth_link_elevations WHERE flow_id='34000000-0000-4000-8000-000000000202' AND user_id=:actor),'failed mapping preserves elevation');
+SELECT is((SELECT count(*) FROM rust_operation_receipts WHERE operation_id IN (
+  '34000000-0000-4000-8000-000000000101','34000000-0000-4000-8000-000000000102',
+  '34000000-0000-4000-8000-000000000103','34000000-0000-4000-8000-000000000104')),
+  0::bigint,'RP link creation and settlement create no operation receipts');
 SELECT * FROM finish();
 ROLLBACK;

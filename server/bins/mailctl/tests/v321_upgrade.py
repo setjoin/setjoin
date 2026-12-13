@@ -9,6 +9,8 @@ import subprocess
 import urllib.parse
 from pathlib import Path
 
+import v334_approval_retirement
+
 
 SQL = Path(__file__).resolve().parents[4] / "sql"
 MIGRATIONS = {
@@ -54,7 +56,7 @@ def check_result(result, failure=None):
 
 def assert_source_parity():
     """Pin superseded history and verify every current reducer against its last delivery."""
-    require(HEAD >= 324 and sorted(MIGRATIONS) == list(range(319, HEAD + 1)))
+    require(HEAD >= 334 and sorted(MIGRATIONS) == list(range(319, HEAD + 1)))
     # V322 replaces V321 rule bodies. V323 supersedes V322 submission writers.
     for version, digest in {
         321: "32fab452d8cdc8ea3f9a09e2ffb0ad2fbdbdda8ce25b58c909f56abe73eb6455",
@@ -72,7 +74,7 @@ def assert_source_parity():
         332: (b"drive_file_put_version",),
     }
     counts = {321: 16, 322: 20, 323: 12, 324: 6, 327: 1, 328: 2, 329: 1,
-              330: 1, 331: 1, 332: 1, 333: 4}
+              330: 1, 331: 1, 332: 1, 333: 4, 334: 26}
     latest = {}
     for version in range(321, HEAD + 1):
         migration = MIGRATIONS[version].read_bytes()
@@ -84,6 +86,11 @@ def assert_source_parity():
             path, names = match.groups()
             end = blocks[index + 1].start() if index + 1 < len(blocks) else len(migration)
             block = migration[match.end():end]
+            # V322 delivered the entire file. V334 replaces this one reducer
+            # under its function name. V322 itself is pinned above.
+            if version == 322 and path == b"sql/reducers/mail_external_approval_decide.sql":
+                require(names is None)
+                names = b"mail_external_approval_decide"
             selected = names.split(b", ") if names else partial.get(version, (None,))
             for name in selected:
                 latest[path, name] = (block, len(selected) > 1)
@@ -129,11 +136,11 @@ class Rehearsal:
             )
         require(self.sql("SELECT pg_has_role(current_user,'setjoin_worker','USAGE')") == "t")
 
-    def psql(self, *args, role=OWNER, failure=None):
+    def psql(self, *args, role=OWNER, failure=None, stdin=None):
         result = subprocess.run(
             ["psql", "-XwqAt", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose",
              "-d", self.dsns[role], *args],
-            capture_output=True, text=True, timeout=30,
+            input=stdin, capture_output=True, text=True, timeout=30,
         )
         return check_result(result, failure)
 
@@ -141,7 +148,16 @@ class Rehearsal:
         return self.psql("-c", statement, role=role)
 
     def replay(self, version, failure=None):
-        # V333 starts with LOCK and relies on the caller's transaction.
+        # Never commit an obsolete function over the current one. Exercise
+        # the original statements and discard their transaction at the end.
+        if 321 <= version <= 332 and failure is None:
+            raw = MIGRATIONS[version].read_text(encoding="utf-8")
+            require(re.findall(r"^(?:BEGIN|COMMIT|ROLLBACK);", raw, re.M) == ["BEGIN;", "COMMIT;"])
+            prefix, sep, rest = raw.rpartition("\nCOMMIT;")
+            require(sep and not rest.strip(), version)
+            self.psql("-f", "-", stdin=prefix + "\nROLLBACK;\n")
+            return
+        # V333 and later require the caller's transaction.
         flags = ["--single-transaction"] if version >= 333 else []
         self.psql(*flags, "-f", str(MIGRATIONS[version]), failure=failure)
 
@@ -580,9 +596,11 @@ class Rehearsal:
             self.v320_worker_drift(mailbox, other_actor)
         historical = self.seed_pre_upgrade_submissions()
         drafts = self.seed_pre_upgrade_drafts()
+        approvals = v334_approval_retirement.prepare(self, require)
         upgrade_out = self.apply()
         require(f"database schema is now at version {HEAD}" in upgrade_out, upgrade_out)
         applied = self.ledger()
+        v334_approval_retirement.verify(self, require, approvals)
         require([line.split("|")[0] for line in applied] == [str(v) for v in range(318, HEAD + 1)])
         require(self.sql(LEGACY_USER_COLUMN) == "f")
         require(
@@ -615,16 +633,18 @@ class Rehearsal:
                 self.replay(version, '42P07: relation "blob_dedup_uploads" already exists')
                 require(self.sql("SELECT 'public.blob_dedup_uploads'::regclass::oid") == oid)
                 require(self.ledger() == applied)
-            elif version == 333:
+            elif version >= 333:
                 self.psql("-f", str(MIGRATIONS[version]),
                           failure="25P01: LOCK TABLE can only be used in transaction blocks")
                 require(self.ledger() == applied)
-                self.replay(version)
+                self.replay(version, f"V{version} requires the V{version - 1} schema")
+                require(self.ledger() == applied)
             else:
                 self.replay(version)
         replay_out = self.apply()
         require(replay_out == f"database schema is up to date (version {HEAD})", replay_out)
         require(self.ledger() == applied)
+        v334_approval_retirement.verify(self, require, approvals)
         self.verify_personal_replay(mailbox, actor)
         self.verify_pre_upgrade_submissions(*historical)
         self.verify_old_drafts(*drafts, sent)

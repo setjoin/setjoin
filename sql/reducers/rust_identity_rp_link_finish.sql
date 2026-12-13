@@ -15,8 +15,6 @@ BEGIN
     IF NOT COALESCE((v_result->>'reconciled')::boolean,false) THEN
         RAISE EXCEPTION 'normalized SSO entitlement reconciliation refused' USING ERRCODE='BZ230',HINT='{"type":"identity_subject_conflict"}';
     END IF;
-    INSERT INTO rust_operation_receipts(operation_id,family,command)
-    VALUES(current_setting('app.rust_operation_id')::uuid,'F21','rp-link-finish');
     RETURN jsonb_build_object('status','linked');
 EXCEPTION WHEN OTHERS THEN
     GET STACKED DIAGNOSTICS v_hint=PG_EXCEPTION_HINT;

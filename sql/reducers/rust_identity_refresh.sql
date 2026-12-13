@@ -70,10 +70,6 @@ BEGIN
     UPDATE oauth_tokens SET rotated_at=now() WHERE user_id=p_user_id AND token_hash=v_tip.token_hash;
     INSERT INTO oauth_tokens(user_id,token_hash,token_type,previous_token_hash,expires_at,family_id)
     VALUES(p_user_id,p_new_hash,'refresh',v_tip.token_hash,now()+make_interval(secs=>p_expiry_seconds),COALESCE(v_tip.family_id,p_new_family));
-    IF NULLIF(current_setting('app.rust_operation_id',true),'') IS NOT NULL THEN
-        INSERT INTO rust_operation_receipts(operation_id,family,command)
-        VALUES(current_setting('app.rust_operation_id')::uuid,'F21','refresh');
-    END IF;
     RETURN v_context;
 END;
 $$;
