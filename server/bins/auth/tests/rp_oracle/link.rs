@@ -94,6 +94,52 @@ impl Env {
     }
 }
 
+#[tokio::test]
+async fn rp_queries_require_one_valid_value_per_decoded_name() {
+    let _serial = SERIAL.lock().await;
+    for outer in [false, true] {
+        let env = Env::start_with(outer, json!({})).await.unwrap();
+        let result = async {
+            let access = format!("access_token={}", env.token);
+            for (method, path, fields) in [
+                ("GET", flows::LOGIN, "provider=idfed2"),
+                ("POST", LINK, "provider=idfed2"),
+                ("GET", flows::CALLBACK, "state=flow&code=example"),
+                (
+                    "GET",
+                    "/auth/oidc/link/complete",
+                    "provider=idfed2&token=example",
+                ),
+            ] {
+                let duplicate = if path == flows::CALLBACK {
+                    "%63ode=other"
+                } else if path.ends_with("/complete") {
+                    "%74oken=other"
+                } else {
+                    "%70rovider=other"
+                };
+                for suffix in [duplicate, "return_to=%FF", "bad%2=ignored"] {
+                    let watch = Watch::start(&env.base, &[&env.a, &env.b]).await?;
+                    let reply = request(
+                        env.base.gw.addr,
+                        method,
+                        &format!("{path}?{fields}&{suffix}"),
+                        String::new(),
+                        &[("cookie", &access)],
+                    )
+                    .await?;
+                    verify(path, reply, problem(400, path, "invalid OIDC query"))?;
+                    watch.unchanged(&env.base).await?;
+                }
+            }
+            Ok::<(), Err>(())
+        }
+        .await;
+        env.close().await.unwrap();
+        result.unwrap();
+    }
+}
+
 pub(crate) async fn begin(kind:&str)->Result<(),Err>{
     let _serial=SERIAL.lock().await;
     for outer in [false,true]{

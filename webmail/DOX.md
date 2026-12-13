@@ -127,6 +127,10 @@ the page counts UTF-8 bytes before submit, and the activation handler rejects an
 oversized password with 400 before any invite/account/audit write. Accepted
 credentials are hashed through the shared crypto-profile-aware entry point.
 
+The root login page uses the typed Edge client to load `GET /auth/oidc/providers`
+without a login redirect. Each named provider gets one sign-in link. If discovery
+fails, the password form remains available.
+
 OIDC Provider login continuation is the one post-auth protocol hand-off the
 root login page accepts. An anonymous `/auth/oidc/op/complete?id=…` request is
 redirected to `/?continue=…`; `$lib/auth/oidcContinue.ts` allows only that exact

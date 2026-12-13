@@ -246,30 +246,14 @@ impl AuthServer {
         let Some(link) = link else {
             return Self::failure(400, "invalid identity unlink", "");
         };
-        // Go decodes one JSON value through a 16KiB MaxBytesReader. Return as
-        // soon as that value is complete; trailing bytes are never decoded.
-        use http_body_util::BodyExt;
-        let mut raw = Vec::new();
-        let reason = loop {
-            match super::ingress::fields(&raw, &["reason"]) {
-                Ok(fields) => break fields.get("reason").filter(|s| !s.is_empty()).cloned(),
-                Err(e) if !e.is_eof() => break None,
-                _ => {}
-            }
-            if raw.len() == 16 << 10 {
-                break None;
-            }
-            match req.body_mut().frame().await {
-                Some(Ok(frame)) => {
-                    if let Ok(data) = frame.into_data() {
-                        raw.extend_from_slice(&data[..data.len().min((16 << 10) - raw.len())]);
-                    }
-                }
-                _ => break None,
-            }
-        };
-        let Some(reason) = reason else {
-            return Self::failure(400, "invalid identity unlink", "");
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Unlink {
+            reason: String,
+        }
+        let reason = match setjoin_http_wire::input::read_json_object(&mut req, 16 << 10).await {
+            Ok(Unlink { reason }) if !reason.is_empty() => reason,
+            _ => return Self::failure(400, "invalid identity unlink", ""),
         };
         let worker = self
             .recovery_worker
@@ -872,10 +856,10 @@ impl AuthServer {
     ) -> Response<Body> {
         let ip = self.client_ip(&req).to_string();
         let secure = self.totp_secure(&req);
-        let token = setjoin_identity::issuance::query(req.uri().query().unwrap_or(""))
-            .get("token")
-            .cloned()
-            .unwrap_or_default();
+        let Some(query) = ingress::federation_query(req.uri()) else {
+            return Self::failure(400, "invalid identity link flow", req.uri().path());
+        };
+        let token = query.get("token").map_or("", String::as_str);
         let Some(flow) = super::rp::cookie_value(req.headers(), "identity_link_flow") else {
             return Self::failure(401, "linking session expired", req.uri().path());
         };
@@ -883,7 +867,7 @@ impl AuthServer {
             return Self::failure(400, "invalid identity link flow", req.uri().path());
         }
         let (mut reply, actor) =
-            boxed(|| self.saml_link_callback(&req, None, Some(&token), &reg, &flow)).await;
+            boxed(|| self.saml_link_callback(&req, None, Some(token), &reg, &flow)).await;
         append_header(
             reply.headers_mut(),
             "set-cookie",

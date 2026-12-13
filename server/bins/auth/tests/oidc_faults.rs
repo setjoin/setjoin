@@ -1,10 +1,14 @@
 //! OIDC publication under PostgreSQL COMMIT wire loss and refusal on unreadable rows.
-use crate::{common,common::listener::auth_server,provider::{grants,tokens,SERIAL,request,corpus,Err,gateway}};
+use crate::webauthn_commit as wire;
+use crate::{
+    common,
+    common::listener::auth_server,
+    provider::{gateway, grants, request, tokens, Err, SERIAL},
+};
 use serde_json::Value;
-use setjoin_auth::{AuthServer,Config};
+use setjoin_auth::{AuthServer, Config};
 use setjoin_conformance::harness::Db;
 use std::sync::Arc;
-use crate::webauthn_commit as wire;
 struct Proxy(tokio::task::JoinHandle<std::io::Result<wire::CommitCut>>);
 impl Drop for Proxy {
     fn drop(&mut self) {
@@ -43,7 +47,8 @@ async fn lost(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
   let app_base=db.app_dsn();
   let (dsn,task)=wire::multiplex_commit_cut_proxy(if work{&worker_base}else{app_base},cut,marker).await;let mut proxy=Proxy(task);
   let fixture:Value=serde_json::from_str(include_str!("../../../tests/conformance/identity-login/keys.json"))?;
-  let mut cfg=Config::for_secret(fixture["secret"].as_str().unwrap().into());cfg.dsn=app_base.to_owned();cfg.worker_dsn=Some(if work{dsn.clone()}else{worker_base});cfg.oidc_enabled=true;cfg.oidc_hostname="auth.idfed1.test".into();cfg.oidc_private_key=corpus().join("op-private.pem").to_str().unwrap().into();cfg.oidc_public_key=corpus().join("op-public.pem").to_str().unwrap().into();
+  let mut cfg=Config::for_secret(fixture["secret"].as_str().unwrap().into());cfg.dsn=app_base.to_owned();cfg.worker_dsn=Some(if work{dsn.clone()}else{worker_base});cfg.oidc_enabled=true;cfg.oidc_hostname="auth.idfed1.test".into();
+  let _op_dir = common::oidc::configure(&mut cfg);
   let duration=std::time::Duration::from_secs(3);let exec=setjoin_pg::AppPool::from_dsn_with(if work{app_base}else{&dsn},4,setjoin_pg::Timeouts{pool_wait:duration,create:duration,statement:duration}).map_err(|e|e.0)?;
   let auth=auth_server(Arc::new(AuthServer::load(exec,cfg).await?.with_threat_gate(db.worker_dsn()).await?)).await;let gw=gateway(auth.addr,false).await;
   let response=request(gw.addr,method,&path,payload,&headers).await;
@@ -169,10 +174,7 @@ async fn unreadable_token_scopes_refuse_userinfo_and_introspection() -> Result<(
 
     let _serial = SERIAL.lock().await;
     let (c, app) = decode_db().await?;
-    let key = oidc::SigningKey::load(
-        corpus().join("op-private.pem").to_str().unwrap(),
-        corpus().join("op-public.pem").to_str().unwrap(),
-    )?;
+    let key = crate::common::oidc::signing_key()?;
     let cipher = oidc::CodeCipher::new(b"OIDC scope decode fixture")?;
     let client = format!("oidc-decode-{}", uuid::Uuid::new_v4());
     let token = uuid::Uuid::new_v4().to_string();

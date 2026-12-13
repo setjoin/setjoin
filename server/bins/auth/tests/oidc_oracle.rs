@@ -314,11 +314,7 @@ fn signed_vectors_verify_with_the_unchanged_op_key() {
     let fixture: Value =
         serde_json::from_slice(&std::fs::read(corpus().join("interop-go-tokens.json")).unwrap())
             .unwrap();
-    let key = setjoin_identity::oidc::SigningKey::load(
-        corpus().join("op-private.pem").to_str().unwrap(),
-        corpus().join("op-public.pem").to_str().unwrap(),
-    )
-    .unwrap();
+    let key = crate::common::oidc::signing_key().unwrap();
     let access = fixture["access"].as_str().unwrap();
     let id = fixture["id"].as_str().unwrap();
     let ac = key.verify(access).unwrap();

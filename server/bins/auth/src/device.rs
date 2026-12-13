@@ -7,9 +7,10 @@ use hyper::body::Body as _;
 use hyper::{HeaderMap, Method, Request, Response};
 use serde_json::{json, Value};
 use setjoin_authz::device::{DeviceRequest, VerifiedDevice};
+use setjoin_http_wire::input::{parse_json, Object};
 use setjoin_identity::device_trust::{self, CheckinError, Event};
 
-/// deviceIDFromBody reads at most this prefix and restores only the prefix.
+/// Reject the entire check-in if it exceeds this limit, before proof admission.
 const CHECKIN_CAP: usize = 64 << 10;
 /// shared/device.MaxChallengeBodyBytes plus the one byte proving it was exceeded.
 const CHALLENGE_READ: usize = (1 << 20) + 1;
@@ -254,7 +255,7 @@ fn decode_checkin(raw: &[u8]) -> Result<Checkin, serde_json::Error> {
         #[serde(rename = "device_id")]
         _device_id: i64,
         policy_version: i64,
-        events: Vec<CheckinEvent>,
+        events: Vec<Object<CheckinEvent>>,
     }
     #[derive(Default, serde::Deserialize)]
     #[serde(default, deny_unknown_fields)]
@@ -266,13 +267,13 @@ fn decode_checkin(raw: &[u8]) -> Result<Checkin, serde_json::Error> {
         data: String,
     }
 
-    let request: Request = setjoin_http_wire::input::parse_json(raw)?;
+    let Object(request): Object<Request> = parse_json(raw)?;
     Ok(Checkin {
         policy_version: request.policy_version,
         events: request
             .events
             .into_iter()
-            .map(|event| Event {
+            .map(|Object(event)| Event {
                 kind: event.kind,
                 data: event.data,
             })

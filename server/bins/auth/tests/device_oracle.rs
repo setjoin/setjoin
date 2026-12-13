@@ -120,6 +120,9 @@ fn step(route: &str, kind: &str, s: &Seed, etag: Option<&str>, nonce: &str) -> S
             "malformed-id" => format!(r#"{{"device_id":"{a}"}}"#),
             "malformed-json" => "{bad".to_owned(),
             "invalid-events" => format!(r#"{{"device_id":{a},"events":"os_update"}}"#),
+            "positional-event" => format!(
+                r#"{{"device_id":{a},"events":[["os_update","2026-01-02T03:04:05Z","17.1"]]}}"#
+            ),
             "null-event" => format!(r#"{{"device_id":{a},"events":[null,{{"type":"crash"}}]}}"#),
             "folded-keys" => format!(
                 r#"{{"DEVICE_ID":{a},"Events":[{{"TYPE":"os_update","Data":"folded"}}],"Policy_Version":0}}"#
@@ -435,7 +438,7 @@ impl ResultKind {
             "not-modified" => Self::NotModified,
             "invalid-input" | "malformed-id" | "malformed-json" | "oversize" |
             "duplicate-id" | "folded-keys" => Self::MissingId,
-            "invalid-events" | "null-event" => Self::InvalidBody,
+            "invalid-events" | "null-event" | "positional-event" => Self::InvalidBody,
             "event-flood" => Self::TooManyEvents,
             "head" => Self::Head,
             "cross-tenant" | "missing-proof" | "bad-hmac" | "expired" |
@@ -659,6 +662,7 @@ cases!("checkin" =>
     device_checkin_wipe: "wipe",
     device_checkin_group: "group",
     device_checkin_invalid_events: "invalid-events",
+    device_checkin_positional_event: "positional-event",
     device_checkin_null_event: "null-event",
     device_checkin_folded_keys: "folded-keys",
     device_checkin_duplicate_id: "duplicate-id",

@@ -1,9 +1,14 @@
-//! Authentication JSON is validated in full before a handler sees its fields.
+//! Authentication input is validated in full before a handler sees its fields.
 
 use serde::de::Error;
 use serde_json::{Map, Value};
 use setjoin_http_wire::input::{parse_json, Object};
 use std::collections::BTreeMap;
+
+/// Federation requests must not discard malformed fields or collapse repeated names.
+pub fn federation_query(uri: &hyper::Uri) -> Option<BTreeMap<String, String>> {
+    setjoin_identity::issuance::form(uri.query().unwrap_or_default().as_bytes()).ok()
+}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +30,19 @@ pub fn login(raw: &[u8]) -> serde_json::Result<Login> {
         return Err(serde_json::Error::custom("expected dpop_jwk object"));
     }
     Ok(input)
+}
+
+/// Refresh admission and rotation must agree on the entire request.
+pub fn refresh_token(raw: &[u8]) -> serde_json::Result<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Refresh {
+        #[serde(default)]
+        refresh_token: String,
+    }
+
+    let Object(input): Object<Refresh> = parse_json(raw)?;
+    Ok(input.refresh_token)
 }
 
 /// Extract the string fields used by a route. Additional fields can belong

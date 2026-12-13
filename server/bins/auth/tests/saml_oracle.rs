@@ -153,6 +153,11 @@ unlink_floor!(unlink_floor_malformed, "malformed");
 unlink_floor!(unlink_floor_empty_reason, "empty-reason");
 unlink_floor!(unlink_floor_oversized, "oversized");
 unlink_floor!(unlink_floor_trailing_large, "trailing-large");
+unlink_floor!(unlink_rejects_unknown_fields, "extra-field");
+unlink_floor!(unlink_rejects_duplicate_reason, "duplicate-reason");
+unlink_floor!(unlink_rejects_trailing_document, "trailing-value");
+unlink_floor!(unlink_accepts_exactly_16_kib, "at-limit");
+unlink_floor!(unlink_rejects_valid_prefix_past_16_kib, "past-limit");
 
 #[path = "saml_oracle/ssrf.rs"]
 mod ssrf;

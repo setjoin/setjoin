@@ -30,19 +30,15 @@ impl AuthServer {
             }),
         )
     }
-    pub(super) async fn rp_login(&self, req: Request<Body>) -> Response<Body> {
+    pub(super) fn rp_login(&self, req: Request<Body>) -> Response<Body> {
         // Lax (#548): the IdP's redirect to the callback is a cross-site top-level GET, which a
         // browser does not send SameSite=Strict cookies on. State, nonce and PKCE bind the callback.
-        let site = "Lax";
-        self.rp_login_site(req, site).await
-    }
-    /// `site` is the flow cookies' SameSite. An explicit link uses `Lax` (#547): the IdP's
-    /// redirect back to the callback is a cross-site navigation that must carry them.
-    async fn rp_login_site(&self, req: Request<Body>, site: &str) -> Response<Body> {
         let Some(registry) = &self.rp else {
             return Self::not_found();
         };
-        let query = setjoin_identity::issuance::query(req.uri().query().unwrap_or(""));
+        let Some(query) = ingress::federation_query(req.uri()) else {
+            return Self::failure(400, "invalid OIDC query", req.uri().path());
+        };
         let requested = query.get("provider").map_or("", String::as_str);
         // #331: when only one OIDC provider is configured, omit ?provider= defaults to it.
         let provider = if requested.is_empty() {
@@ -53,6 +49,18 @@ impl AuthServer {
         let Some(provider) = provider else {
             return Self::failure(400, "unknown OIDC provider", req.uri().path());
         };
+        self.rp_login_site(req, "Lax", &provider, &query)
+    }
+
+    /// `site` is the flow cookies' SameSite. An explicit link uses `Lax` (#547): the IdP's
+    /// redirect back to the callback is a cross-site navigation that must carry them.
+    fn rp_login_site(
+        &self,
+        req: Request<Body>,
+        site: &str,
+        provider: &setjoin_identity::rp::Provider,
+        query: &std::collections::BTreeMap<String, String>,
+    ) -> Response<Body> {
         let flow = match provider.authorization() {
             Ok(flow) => flow,
             Err(_) => return Self::failure(500, "internal error", req.uri().path()),
@@ -139,13 +147,15 @@ impl AuthServer {
         if self.rp.is_none() {
             return Self::not_found();
         }
+        let Some(query) = ingress::federation_query(req.uri()) else {
+            return Self::failure(400, "invalid OIDC query", req.uri().path());
+        };
         // #351/#454: login-time CA & device-trust flags decide natively before token
         // exchange or any identity/profile write.
         let (ca_enabled, dt_enabled) = match self.ca_flags().await {
             Ok(v) => v,
             Err(()) => return Self::failure(500, "internal error", req.uri().path()),
         };
-        let query = setjoin_identity::issuance::query(req.uri().query().unwrap_or(""));
         if cookie_value(req.headers(), "oidc_state").as_deref()
             != Some(query.get("state").map_or("", String::as_str))
         {
@@ -700,7 +710,9 @@ impl AuthServer {
                 )),
             );
         }
-        let query = setjoin_identity::issuance::query(req.uri().query().unwrap_or(""));
+        let Some(query) = ingress::federation_query(req.uri()) else {
+            return Self::failure(400, "invalid OIDC query", req.uri().path());
+        };
         let Some(provider) = self
             .rp
             .as_ref()
@@ -740,7 +752,7 @@ impl AuthServer {
                 ""
             }
         );
-        let mut reply = self.rp_login_site(req, site).await;
+        let mut reply = self.rp_login_site(req, site, &provider, &query);
         let rest = reply
             .headers()
             .get_all("set-cookie")
@@ -983,7 +995,9 @@ impl AuthServer {
         if self.rp.is_none() {
             return Self::not_found();
         }
-        let query = setjoin_identity::issuance::query(req.uri().query().unwrap_or(""));
+        let Some(query) = ingress::federation_query(req.uri()) else {
+            return Self::failure(400, "invalid OIDC query", req.uri().path());
+        };
         let token = query.get("token").cloned().unwrap_or_default();
         let Some(provider) = self
             .rp

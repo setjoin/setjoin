@@ -23,15 +23,11 @@ impl Idp {
             self,
             pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
         };
-        let op = corpus().with_file_name("identity-oidc");
         let state = Arc::new(State {
             calls: Mutex::new(Vec::new()),
             codes: Mutex::new(BTreeMap::new()),
             discovery: Mutex::new(json!({})),
-            key: setjoin_identity::oidc::SigningKey::load(
-                op.join("op-private.pem").to_str().unwrap(),
-                op.join("op-public.pem").to_str().unwrap(),
-            )?,
+            key: crate::common::oidc::signing_key()?,
         });
         let certs = CertificateDer::pem_file_iter(corpus().join("idp-cert.pem"))?
             .collect::<Result<Vec<_>, _>>()?;

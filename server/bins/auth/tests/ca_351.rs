@@ -485,13 +485,8 @@ struct FakeOidcHttp {
 
 impl FakeOidcHttp {
     fn new() -> Result<Self, Err> {
-        let op =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/identity-oidc");
         Ok(Self {
-            key: setjoin_identity::oidc::SigningKey::load(
-                op.join("op-private.pem").to_str().unwrap(),
-                op.join("op-public.pem").to_str().unwrap(),
-            )?,
+            key: crate::common::oidc::signing_key()?,
             codes: Mutex::new(BTreeMap::new()),
         })
     }

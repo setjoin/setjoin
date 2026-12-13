@@ -48,7 +48,19 @@ async fn unlink(env:&links::Env,kind:&str)->Result<(),Err>{
         }else if kind=="aal1"{flows::access(&env.base.c,env.a.user,"aal1","gofree-idfed3-session-a").await?}else{env.token.clone()};
         let cookie=format!("access_token={token}");let mut headers=if kind=="no-session"{Vec::new()}else{vec![("cookie",cookie.as_str())]};
         if kind=="csrf"{headers.push(("origin","https://foreign.idfed3.test"));headers.push(("sec-fetch-site","cross-site"));}
-        let payload=if kind=="malformed"{"{bad".into()}else if kind=="empty-reason"{"{\"reason\":\"\"}".into()}else if kind=="oversized"{format!("{{\"reason\":\"{}\"}}","x".repeat(17<<10))}else if kind=="trailing-large"{format!("{{\"ReAsOn\":\"IDFED3 unlink\"}}{}","x".repeat(20<<10))}else{"{\"reason\":\"IDFED3 unlink\"}".into()};
+    let valid = r#"{"reason":"IDFED3 unlink"}"#;
+    let payload = match kind {
+        "malformed" => "{bad".into(),
+        "empty-reason" => r#"{"reason":""}"#.into(),
+        "oversized" => json!({"reason":"x".repeat(17 << 10)}).to_string(),
+        "trailing-large" => format!(r#"{{"ReAsOn":"IDFED3 unlink"}}{}"#, "x".repeat(20 << 10)),
+        "extra-field" => r#"{"reason":"IDFED3 unlink","ignored":true}"#.into(),
+        "duplicate-reason" => r#"{"reason":"IDFED3 unlink","re\u0061son":"other"}"#.into(),
+        "trailing-value" => format!("{valid} {{}}"),
+        "at-limit" => format!("{valid:<16384}"),
+        "past-limit" => format!("{valid:<16385}"),
+        _ => valid.into(),
+    };
     let watch=env.watch().await?;
     let reply=request(env.base.gw.addr,"DELETE",&path,payload,&headers).await?;
     let mut observed=watch.finish(&env.base).await?;
@@ -62,14 +74,17 @@ async fn unlink(env:&links::Env,kind:&str)->Result<(),Err>{
             body["retryable"]=json!(false);
             (status,headers,body)
         }
-        "invalid-input"|"malformed"|"empty-reason"|"oversized"|"trailing-large"=>problem(400,"","invalid identity unlink"),
+        "invalid-input" | "malformed" | "empty-reason" | "oversized" | "trailing-large"
+        | "extra-field" | "duplicate-reason" | "trailing-value" | "past-limit" => {
+            problem(400, "", "invalid identity unlink")
+        }
         "no-session"=>common::factors::unauthorized(),
         "aal1"=>problem(403,"","fresh AAL2 step-up is required"),
         "csrf"=>{
             let (headers,body)=common::http::csrf(env.base.outer);
             (403,headers,body)
         }
-        "success"|"realtime"|"repeat"=>{
+        "success" | "realtime" | "repeat" | "at-limit" => {
             receipt(&mut observed.wanted,"identity-unlink");
             receipt(&mut observed.wanted,"identity-unlink");
             let mut body=json!({"unlinked":true,"replayed":kind=="repeat","linkId":env.link.to_string()});

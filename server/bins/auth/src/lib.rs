@@ -942,7 +942,7 @@ impl AuthServer {
         if matches!(req.method(), &Method::GET | &Method::HEAD)
             && req.uri().path() == "/auth/oidc/login"
         {
-            return boxed(|| self.rp_login(req)).await;
+            return self.rp_login(req);
         }
         if matches!(req.method(), &Method::GET | &Method::HEAD)
             && req.uri().path() == "/auth/oidc/callback"
@@ -1494,13 +1494,12 @@ impl AuthServer {
             Ok(b) => b.to_bytes(),
             Err(_) => return Self::failure(400, "invalid JSON", &path),
         };
-        let input = match ingress::fields(&raw, &["refresh_token"]) {
+        let token = match ingress::refresh_token(&raw) {
             Ok(v) => v,
             Err(_) => return Self::failure(400, "invalid JSON", &path),
         };
-        let token = input.get("refresh_token").map_or("", String::as_str);
         let Some(session) = setjoin_identity::session::Session::verify(
-            token,
+            &token,
             self.keys.as_deref(),
             self.legacy.as_ref(),
             &self.config.issuer,
