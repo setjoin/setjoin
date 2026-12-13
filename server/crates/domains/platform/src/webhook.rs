@@ -364,15 +364,23 @@ impl Claim {
     }
 
     fn is_valid(&self) -> bool {
+        let Ok(Value::Object(body)) = serde_json::from_str(self.request_body.get()) else {
+            return false;
+        };
         self.id > 0
             && self.subscription_id > 0
             && self.attempt > 0
+            && !self.url.trim().is_empty()
+            && !self.event_id.trim().is_empty()
+            && !self.event_type.trim().is_empty()
+            && body
+                .get("id")
+                .is_none_or(|id| id.as_str() == Some(self.event_id.as_str()))
+            && body
+                .get("type")
+                .is_none_or(|kind| kind.as_str() == Some(self.event_type.as_str()))
             && setjoin_contracts::ids::parse_nonzero_uuid(&self.operation).as_deref()
                 == Some(self.operation.as_str())
-            && matches!(
-                serde_json::from_str::<Value>(self.request_body.get()),
-                Ok(Value::Object(_) | Value::Null)
-            )
     }
 }
 

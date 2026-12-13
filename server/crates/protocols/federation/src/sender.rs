@@ -245,11 +245,20 @@ impl Sender {
             let rows = pg(self
                 .db
                 .query(
-                    "SELECT peer_seq, stanza_id, content_type, payload, public.federation_outbox_operation(o)::text
-			   FROM federation_outbox o
-			  WHERE peer_domain=$1 AND peer_seq > $2
-			  ORDER BY peer_seq
-			  LIMIT $3",
+                    "WITH frames AS MATERIALIZED (
+                        SELECT o.peer_domain, o.peer_seq, o.stanza_id, o.content_type, o.payload,
+                               public.federation_outbox_operation(o) AS operation
+                          FROM public.federation_outbox o
+                         WHERE o.peer_domain=$1 AND o.peer_seq > $2
+                         ORDER BY o.peer_seq LIMIT $3 FOR UPDATE
+                     ), pinned AS (
+                        UPDATE public.federation_outbox o SET sent_operation=f.operation
+                          FROM frames f
+                         WHERE o.peer_domain=$1 AND o.peer_seq=f.peer_seq
+                           AND o.sent_operation IS DISTINCT FROM f.operation
+                     )
+                     SELECT peer_seq, stanza_id, content_type, payload, operation::text
+                       FROM frames ORDER BY peer_seq",
                     &[
                         (&self.peer, Type::TEXT),
                         (&low, Type::INT8),
@@ -404,9 +413,19 @@ impl Sender {
                 )));
             }
             match c.pending.get(&peer_seq) {
-                Some(operation) => operation.clone(),
-                None if peer_seq <= c.acked => return Ok(()),
+                Some(operation) => Some(operation.clone()),
+                None if peer_seq <= c.acked => None,
                 None => return Err(FedError::other("federation: ack for an unsent frame")),
+            }
+        };
+        let operation = match operation {
+            Some(operation) => operation,
+            None => {
+                let Some(operation) = pg(self.db.unsettled_operation(&self.peer, peer_seq).await)?
+                else {
+                    return Ok(()); // Already settled, possibly reaped.
+                };
+                operation
             }
         };
         self.db

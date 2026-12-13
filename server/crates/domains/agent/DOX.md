@@ -32,7 +32,8 @@ arguments. Supplied values must match the tool type, including every array
 member and each named address or attendee. Integer fields require JSON
 integers within the target range. ID fields supporting decimal strings
 also check the positive signed 64-bit range. Check pagination, list bounds
-and enumerated choices before dispatch. Invalid fields return a tool
+and enumerated choices before dispatch. Supplied timestamps, including
+calendar aliases, must pass strict RFC 3339 parsing before handler entry. Invalid fields return a tool
 `invalid_arguments` error. Non-object arguments return JSON-RPC `-32602`.
 
 REST errors use the shared [HTTP problem response](../../http-wire/DOX.md).

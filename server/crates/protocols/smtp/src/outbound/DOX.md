@@ -63,9 +63,10 @@ separate dot line without appending a blank line to an already terminated body.
   changed claim confirm settlement. An absent receipt with the original
   sending claim proves rollback. On inconclusive evidence log the operation
   ID and stop. A receipt alone never authorizes another SMTP exchange.
-- Retry the local settlement once on proven rollback. If it fails again,
-  apply the existing guarded defer or bounce policy without an orphan trace
-  or receipt. A future attempt can repeat remote delivery when local
+- Retry local settlement once on proven rollback. For partial acceptance,
+  the final fallback writes the same recipient positions and evidence. If
+  that fails, leave the claim unresolved for recovery. For full acceptance
+  the fallback retains the guarded defer or bounce policy. A future attempt can repeat remote delivery when local
   settlement failed permanently, or when the final SMTP reply was lost.
 - Above 1000 pending or deferred rows, including future-due entries, log the
   depth and notify `admin:alert` with type queue_backlog and the numeric depth.

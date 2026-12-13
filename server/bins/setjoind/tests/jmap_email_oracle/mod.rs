@@ -83,6 +83,19 @@ fn token(key: &SigningKey, user: i64, native: bool, admin: bool) -> String {
 }
 
 pub async fn run(db: &Db, case: &str, cut: Option<CommitCut>) -> Result<(), BoxError> {
+    run_case(db, case, cut, None).await
+}
+
+pub async fn malformed_submission(db: &Db, result: &str) -> Result<(), BoxError> {
+    run_case(db, "submission-set", None, Some(result)).await
+}
+
+async fn run_case(
+    db: &Db,
+    case: &str,
+    cut: Option<CommitCut>,
+    malformed: Option<&str>,
+) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let spec = spec(case);
     let owner = db.connect().await?;
@@ -130,6 +143,9 @@ pub async fn run(db: &Db, case: &str, cut: Option<CommitCut>) -> Result<(), BoxE
             .await?;
     }
     let fault = match spec.case {
+        "submission-set" if malformed.is_some() => {
+            Some("jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)")
+        }
         "identity-set-database-fault" => Some("jmap_identity_set_destroy(bigint,bigint[])"),
         "mailbox-set-database-fault" => Some("jmap_mailbox_set_create(bigint,jsonb)"),
         "mailbox-get-database-fault" => Some("jmap_mailbox_get(bigint,bigint[],text[])"),
@@ -143,11 +159,20 @@ pub async fn run(db: &Db, case: &str, cut: Option<CommitCut>) -> Result<(), BoxE
             )
             .await?[0]
             .get(0);
-        let injected = source.replacen(
-            "BEGIN",
-            "BEGIN\nRAISE EXCEPTION 'injected database cancellation' USING ERRCODE='57014';",
-            1,
-        );
+        let injected = if let Some(result) = malformed {
+            // Run the real scheduled send, corrupting only its final response.
+            source.replacen(
+                "RETURN jsonb_build_object(",
+                &format!("RETURN '{result}'::jsonb; RETURN jsonb_build_object("),
+                1,
+            )
+        } else {
+            source.replacen(
+                "BEGIN",
+                "BEGIN\nRAISE EXCEPTION 'injected database cancellation' USING ERRCODE='57014';",
+                1,
+            )
+        };
         if injected == source {
             return Err("could not inject reducer cancellation".into());
         }
@@ -163,9 +188,16 @@ pub async fn run(db: &Db, case: &str, cut: Option<CommitCut>) -> Result<(), BoxE
         .await?;
     let mut fx = cases::fixture(&owner, &spec).await?;
 
-    let result = AssertUnwindSafe(execute(db, &owner, &mut fx, &spec, cut))
-        .catch_unwind()
-        .await;
+    let result = AssertUnwindSafe(execute(
+        db,
+        &owner,
+        &mut fx,
+        &spec,
+        cut,
+        malformed.is_some(),
+    ))
+    .catch_unwind()
+    .await;
     let mut cleanup = Vec::new();
     if let Some(definition) = definition {
         owner.batch_execute(&definition).await?;
@@ -279,6 +311,7 @@ async fn execute(
     fx: &mut Fx,
     spec: &Spec,
     cut: Option<CommitCut>,
+    malformed: bool,
 ) -> Result<(), BoxError> {
     for key in TOGGLES {
         let enabled = false;
@@ -556,6 +589,17 @@ async fn execute(
                 };
 
                 let mut effects = watch.finish(&scope, owner).await?;
+                if malformed {
+                    let body: Value = serde_json::from_slice(&bytes)?;
+                    assert_eq!(body["methodResponses"][0][0], "error");
+                    assert_eq!(
+                        body["methodResponses"][0][1],
+                        wire::problem("serverFail", 500, "database error")
+                    );
+                    assert!(!headers.contains_key("x-operation-id"));
+                    effects.verify()?;
+                    continue;
+                }
                 let reply = Reply {
                     status,
                     headers: &headers,

@@ -124,7 +124,7 @@ fn download_assets_refuse_separators_and_dot_dot() {
 }
 
 #[test]
-fn published_specs_retain_attachment_transfer_without_client_ingest() {
+fn published_specs_retain_attachment_transfer_without_retired_surfaces() {
     use setjoin_static::openapi::{FULL_JSON, FULL_YAML, PUBLIC_JSON, PUBLIC_YAML};
     for (name, bytes) in [
         ("public JSON", PUBLIC_JSON),
@@ -141,6 +141,8 @@ fn published_specs_retain_attachment_transfer_without_client_ingest() {
             "/api/admin/system/recovery/",
             "/jmap/recovery-raw/",
             "MailRecovery",
+            "hr.leave",
+            "hr.expense",
         ] {
             assert!(!spec.contains(retired), "{name} advertises {retired}");
         }

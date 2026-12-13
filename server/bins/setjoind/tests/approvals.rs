@@ -690,6 +690,9 @@ async fn moderation_delivery_and_receipt_commit_together() -> Result<(), common:
     held_mail::moderation().await
 }
 
+#[path = "approvals/races.rs"]
+mod races;
+
 #[path = "common/approval_governance.rs"]
 mod governance;
 

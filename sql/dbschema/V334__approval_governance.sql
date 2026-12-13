@@ -158,6 +158,7 @@ BEGIN
          WHERE n.channel IN ('approval_created','approval_decided')
            AND ((n.payload::jsonb->>'request_id') IS NULL
                OR (n.payload::jsonb->>'request_id') !~ '^[1-9][0-9]*$'
+               OR r.id IS NULL
                OR ((r.consumer_type=ANY(v_retired) OR (n.payload::jsonb->>'consumer_type')=ANY(v_retired))
                    AND (n.channel='approval_created' OR n.payload::jsonb ? 'consumer_type')
                    AND r.consumer_type IS DISTINCT FROM n.payload::jsonb->>'consumer_type'))

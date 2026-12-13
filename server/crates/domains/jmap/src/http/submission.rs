@@ -457,7 +457,7 @@ async fn worker_submission_create(
             }
             res_text
         };
-        let has_creation = crate::submission::has_creation(&res_text)?;
+        let has_creation = crate::submission::validate_creations(create, &res_text)?;
         if has_creation {
             tx.record_submission().await?;
         }

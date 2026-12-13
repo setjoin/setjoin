@@ -601,7 +601,10 @@ impl OutboundWorker {
                 results.len()
             )
         });
-        for attempt in 0..2 {
+        // The terminal local write must retain every accepted position for a
+        // partial delivery. A blanket deferral would resend those recipients.
+        let attempts = if failed > 0 { 3 } else { 2 };
+        for attempt in 0..attempts {
             match self
                 .settle(item, &accepted, &first.host, error.as_deref())
                 .await
@@ -614,11 +617,18 @@ impl OutboundWorker {
                     );
                     return;
                 }
-                Err(SettlementFailure::RolledBack(reason)) if attempt == 0 => {
+                Err(SettlementFailure::RolledBack(reason)) if attempt + 1 < attempts => {
                     eprintln!(
                         "outbound-mail: retrying local settlement for queue id={}: {reason}",
                         item.id
                     );
+                }
+                Err(SettlementFailure::RolledBack(reason)) if failed > 0 => {
+                    eprintln!(
+                        "outbound-mail: partial settlement failed for queue id={}: {reason}",
+                        item.id
+                    );
+                    return;
                 }
                 Err(SettlementFailure::RolledBack(reason)) => {
                     self.failed(

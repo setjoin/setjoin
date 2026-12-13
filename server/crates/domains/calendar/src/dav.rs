@@ -349,7 +349,7 @@ pub async fn destroy(
     calendar: i64,
     event: i64,
     operation: [u8; 16],
-) -> CommandOutcome<String, StatementFailure> {
+) -> CommandOutcome<(), StatementFailure> {
     let uid = user.user().get();
     let env = user_envelope(
         user,
@@ -364,10 +364,15 @@ pub async fn destroy(
             &crate::sql::DAV_DESTROY,
             &[&uid, &calendar, &event],
             |rows| {
-                Ok(rows
-                    .first()
-                    .map(|r| r.get(0))
-                    .unwrap_or_else(|| "{}".into()))
+                let [row] = rows.as_slice() else {
+                    return Err(invalid());
+                };
+                let raw: &str = row.try_get(0).map_err(|_| invalid())?;
+                let result: Value = serde_json::from_str(raw).map_err(|_| invalid())?;
+                if result["destroyed"] != json!([event]) || result["notDestroyed"] != json!({}) {
+                    return Err(invalid());
+                }
+                Ok(())
             },
         )
         .await

@@ -1448,7 +1448,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - `crates/schema` (`setjoin-schema`) — embedded canonical SQL catalog; [contract](crates/schema/DOX.md) (#354).
 - `crates/backup` (`setjoin-backup`) — backup formats and transports; [contract](crates/backup/DOX.md) (#355).
 - Unflagged request admission: [authz DOX](crates/authz/DOX.md).
-- Rust operation receipts: [foundation contract](crates/pg/DOX.md#rust-operation-receipts-257265).
+- Rust operation receipts: [foundation contract](crates/pg/DOX.md#mail-effect-receipts-257265779).
 - Protected audit GUCs: [named foundation allowlist](crates/pg/DOX.md#protected-audit-gucs).
 - F16 defaults ON with qualified replays; [family contract](crates/domains/blobs/DOX.md).
 - `crates/domains/office` (`setjoin-office`, #270) — F15 Office with the shared curated-app response format. See [contract](crates/domains/office/DOX.md).

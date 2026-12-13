@@ -229,6 +229,8 @@ BEGIN
         ('public.federation_ack(text,bigint)'),
         ('public.federation_outbox_operation(public.federation_outbox)'),
         ('public.webhook_delivery_operation(public.webhook_deliveries)'),
+        ('public.webhook_delivery_payload(public.webhook_deliveries)'),
+        ('public.webhook_delivery_guard()'),
         ('public.webhook_delivery_settle(bigint,uuid,boolean,boolean,integer,text,integer,text,uuid,boolean)'),
         -- L2-C4 (V253): the security-event outbox enqueue is the single writer
         -- of the FORCE-RLS-deny-all security_event_outbox. It deliberately

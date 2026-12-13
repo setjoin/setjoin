@@ -556,7 +556,11 @@ async fn concurrent_legacy_egress_is_sent_and_receipted_once_per_subscription(
         WorkerPool::from_dsn_with(db.worker_dsn(), 4, pool_timeouts())?,
         codec(),
     );
-    let mut event = CloudEvent::new("test", "user.updated", serde_json::json!({"n": 1}));
+    let mut event = CloudEvent::new(
+        "urn:setjoin:mailwork",
+        "user.updated",
+        serde_json::json!({"n": 1}),
+    );
     tokio::join!(one.dispatch(&event), two.dispatch(&event));
     tokio::join!(one.quiesce(), two.quiesce());
     assert_eq!(
@@ -598,6 +602,7 @@ async fn concurrent_legacy_egress_is_sent_and_receipted_once_per_subscription(
             .await?,
         1
     );
+    event.time = "2099-12-31T23:59:59Z".into();
     one.dispatch(&event).await;
     one.quiesce().await;
     assert!(rows(&owner, sub).await?.is_empty());
@@ -605,7 +610,16 @@ async fn concurrent_legacy_egress_is_sent_and_receipted_once_per_subscription(
     two.quiesce().await;
     assert!(rows(&owner, sub).await?.is_empty());
 
-    // A publication can also recreate a pending row independently of enqueue.
+    for (kind, n) in [("user.updated", 2), ("mail.received", 1)] {
+        event.kind = kind.into();
+        event.data = serde_json::json!({"n":n});
+        let error = two.enqueue_durable(&event).await.unwrap_err();
+        assert_eq!(error, "webhook event key already has a different payload");
+        assert!(rows(&owner, sub).await?.is_empty());
+    }
+    event.kind = "user.updated".into();
+    event.data = serde_json::json!({"n":1});
+    // The same guard protects publication fanout and direct enqueue.
     owner
         .execute(
             "INSERT INTO webhook_deliveries(subscription_id,event_id,event_type,request_body,attempt,status)
@@ -613,6 +627,7 @@ async fn concurrent_legacy_egress_is_sent_and_receipted_once_per_subscription(
             &[&sub, &event.id, &event.marshal()],
         )
         .await?;
+    assert!(rows(&owner, sub).await?.is_empty());
     two.deliver_pending_event(&event.id).await;
     two.quiesce().await;
     assert_eq!(

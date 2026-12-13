@@ -37,6 +37,36 @@ done
 [ "${SETJOIN_REQUIRED_START_ORDER[*]}" = "setjoind setjoin-updater" ] || fail "incorrect dependency order"
 [ "${SETJOIN_STOP_ORDER[0]} ${SETJOIN_STOP_ORDER[1]}" = "setjoin-updater setjoind" ] || fail "stop updater before the core"
 
+# Exercise the installer's own generation and config line, starting without a file.
+(
+  CONFIG_ENV="$tmp/link.env"
+  SETJOIND_AUTH_ENV="$tmp/prior-private.env"
+  FORCE=false
+  NONINTERACTIVE=1
+  info() { :; }
+  die() { fail "$@"; }
+  source <(sed -n '/^get_env_from() {/,/^get_env() /p; /^gen_or_keep() {/,/^}$/p' "$INSTALL")
+  render_keys() {
+    source <(sed -n '/^gen_or_keep JWT_SECRET /p; /^gen_or_keep APPROVAL_LINK_SECRET /p; /^\[\[ "\$APPROVAL_LINK_SECRET"/p' "$INSTALL")
+    [[ "$APPROVAL_LINK_SECRET" =~ ^[0-9a-f]{64}$ && "$APPROVAL_LINK_SECRET" != "$JWT_SECRET" ]] || fail "approval key generation"
+    printf 'JWT_SECRET=%s\nAPPROVAL_LINK_SECRET=%s\n' "$JWT_SECRET" "$APPROVAL_LINK_SECRET" >"$CONFIG_ENV"
+  }
+  require_text 'approval key template' 'APPROVAL_LINK_SECRET=$APPROVAL_LINK_SECRET' "$INSTALL"
+  render_keys
+  first="$APPROVAL_LINK_SECRET"
+  unset APPROVAL_LINK_SECRET
+  render_keys
+  [ "$APPROVAL_LINK_SECRET" = "$first" ] || fail "rerun rotated approval key"
+  printf 'JWT_SECRET=%s\n' "$JWT_SECRET" >"$CONFIG_ENV"
+  unset APPROVAL_LINK_SECRET
+  render_keys
+  [ "$APPROVAL_LINK_SECRET" != "$first" ] || fail "upgrade did not generate a missing key"
+  printf 'APPROVAL_LINK_SECRET=%s\n' "$first" >"$SETJOIND_AUTH_ENV"
+  printf 'JWT_SECRET=%s\n' "$JWT_SECRET" >"$CONFIG_ENV"
+  render_keys
+  [ "$APPROVAL_LINK_SECRET" = "$first" ] || fail "reinstall rotated refresh key"
+)
+
 cat >"$tmp/config.env" <<'ENV'
 DB_DSN=postgres://app@example/db
 DB_DIRECT_DSN=postgres://listener@example/db
@@ -58,7 +88,9 @@ DB_DIRECT_OWNER_DSN=must-not-leak
 UPDATER_DSN=must-not-leak
 ENV
 printf '%s\n' DB_OWNER_DSN=must-not-leak DB_WORKER_DSN=postgres://worker@example/db >"$tmp/credentials"
+grep '^APPROVAL_LINK_SECRET=' "$tmp/link.env" >>"$tmp/config.env"
 render_setjoind_auth_env "$tmp/private" "$tmp/config.env" "$tmp/credentials"
+grep -Fxf <(grep '^APPROVAL_LINK_SECRET=' "$tmp/link.env") "$tmp/private" >/dev/null || fail "approval key projection"
 for key in DB_ENCRYPTION_KEY AUDIT_HMAC_KEY JWT_SECRET JWT_MAIL_ATTACHMENT_SECRET JWT_MAIL_ATTACHMENT_PREVIOUS_SECRET METRICS_TOKEN SM2_PRIVATE_KEY_FILE BACKUP_SECRET_KEY SETJOIN_SETUP_TOKEN WEBAUTHN_RP_ID DB_WORKER_DSN; do
   grep -q "^$key=" "$tmp/private" || fail "missing private setting $key"
 done

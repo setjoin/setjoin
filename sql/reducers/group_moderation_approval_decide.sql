@@ -1,10 +1,11 @@
 -- group_moderation_approval_decide: inbound group-moderation consumer wrapper (T8).
 -- Delegates to approval_decide (SoD + approver-authorization + audit + notify), then:
---   approved → REPLAY the held delivery via deliver(<the 32 stored args>). deliver()
+--   approved → replay the stored arguments with the held group ID. Delivery
 --              expands the group to members exactly as a live inbound would, reusing the
 --              PERSISTED verdict verbatim (NO S/MIME / DMARC / spam re-verify — the
 --              verdict columns are read straight out of deliver_params). The held row is
---              dropped; status becomes 'applied'.
+--              dropped only after at least one member receives the message. Otherwise
+--              BZ109 rolls back the decision and the approval remains retryable.
 --   denied   → drop the held row (the post never reaches the members).
 -- SECURITY INVOKER (no privilege elevation). Returns the final lifecycle status
 -- ('applied' | 'denied'). Errors propagate from approval_decide (BZ106 SoD /
@@ -18,6 +19,7 @@ CREATE OR REPLACE FUNCTION group_moderation_approval_decide(
 DECLARE
   v_status text;
   v_p      jsonb;
+  v_group  bigint;
 BEGIN
   v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment);
 
@@ -28,12 +30,14 @@ BEGIN
      AND EXISTS (SELECT 1 FROM public.approval_requests r
                   WHERE r.id = h.approval_request_id AND r.consumer_type = 'mail.group_moderation'
                     AND r.status = v_status AND r.decided_by_user_id = p_actor)
-  RETURNING h.deliver_params INTO v_p;
+  RETURNING h.deliver_params, h.group_id INTO v_p, v_group;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'held group message not found' USING ERRCODE = 'BZ108';
   END IF;
   IF v_status = 'approved' THEN
-    PERFORM public.deliver_json(v_p);
+    IF v_group IS NULL OR public.deliver_json_internal(v_p, v_group) IS NULL THEN
+      RAISE EXCEPTION 'no group member received the held message' USING ERRCODE = 'BZ109';
+    END IF;
     UPDATE public.approval_requests ar SET status = 'applied'
      WHERE ar.id = p_request_id AND ar.consumer_type = 'mail.group_moderation'
        AND ar.status = 'approved' AND ar.decided_by_user_id = p_actor;

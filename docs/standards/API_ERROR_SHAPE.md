@@ -18,7 +18,9 @@ and [response helpers](../../server/crates/http-wire/src/response.rs).
 - Map known reducer errors to public text and typed fields. Keep `code`,
   `remediation`, `remediation_tou_id`, `holderId` and `retryable` when set,
   including `retryable: false`. Keep database messages, hints and private
-  input out of responses. Preserve the operation ID on an uncertain commit.
+  input out of responses. On an uncertain commit, withhold success and omit
+  operation IDs for ordinary writes. Expose an ID only when the affected
+  operation has a documented recovery contract for its durable effect receipt.
 - A route can extend the shared object with documented fields, such as
   `invalid-params` or the [policy promotion preview](../../server/crates/domains/conditional-access/DOX.md#policy-operations-313-760).
   Extensions cannot override standard fields.

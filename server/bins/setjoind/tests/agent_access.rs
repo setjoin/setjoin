@@ -460,6 +460,14 @@ async fn agent_access_foundation_end_to_end() {
     assert_eq!(positional["id"], 7);
     assert_eq!(positional["error"]["code"], -32602);
 
+    let tool_audit = "SELECT count(*) FROM agent_audit_log WHERE agent_grant_id=$1::text::uuid
+        AND tool_or_action IN ('mail_search','calendar_list','calendar_freebusy','calendar_propose_mutate')";
+    let before: i64 = owner
+        .query_one(tool_audit, &[&grant_id])
+        .await
+        .unwrap()
+        .get(0);
+
     for (tool, args) in [
         ("agent_who_am_i", json!({"unexpected":true})),
         (
@@ -468,6 +476,22 @@ async fn agent_access_foundation_end_to_end() {
         ),
         ("mail_search", json!({"limit": 2147483648_i64})),
         ("mail_search", json!({"hasAttachment":1})),
+        ("mail_search", json!({"after":" "})),
+        ("mail_search", json!({"before":"2026-02-30T01:01:01Z"})),
+        ("calendar_list", json!({"start":"today"})),
+        ("calendar_list", json!({"end":""})),
+        (
+            "calendar_freebusy",
+            json!({"start":" ","end":"2026-01-01T00:00:00Z"}),
+        ),
+        (
+            "calendar_freebusy",
+            json!({"start":"2026-01-01T00:00:00Z","end":"tomorrow"}),
+        ),
+        (
+            "calendar_propose_mutate",
+            json!({"action":"create","start":" "}),
+        ),
         (
             "mail_send",
             json!({"to":[{"email":"a@example.test"}],"ttlSeconds":"later"}),
@@ -508,6 +532,16 @@ async fn agent_access_foundation_end_to_end() {
             serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(detail["error"], "invalid_arguments", "{tool}");
     }
+
+    assert_eq!(
+        owner
+            .query_one(tool_audit, &[&grant_id])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        before,
+        "invalid arguments must not reach tool handlers"
+    );
 
     let sse_call_resp = client
         .post(format!("{base}/mcp"))

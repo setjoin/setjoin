@@ -12478,7 +12478,7 @@ components:
       type: object
       properties:
         id:              { type: integer, format: int64 }
-        consumerType:    { type: string, enum: [rbac.jit_activation, mail.external_send, mail.group_moderation, hr.leave, hr.expense, guest.invite, drive.export, drive.share, drive.access] }
+        consumerType:    { type: string, enum: [rbac.jit_activation, mail.external_send, mail.group_moderation, guest.invite, drive.export, drive.share, drive.access] }
         subject:         { type: string }
         status:          { type: string, enum: [pending, approved, denied, expired] }
         requesterUserId: { type: integer, format: int64 }

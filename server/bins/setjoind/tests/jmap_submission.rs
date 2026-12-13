@@ -140,3 +140,29 @@ async fn submission_attachment_preprocessing_runs_natively_in_rust() -> Result<(
     run(&db, "submission-attachment-deferred", None).await?;
     run(&db, "submission-attachment-invalid-id", None).await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_creation_evidence_rolls_back_scheduling_and_receipts() -> Result<(), BoxError> {
+    let db = Db::for_case("malformed_creation_evidence").ok_or("database required")?;
+    let owner = db.connect().await?;
+    let receipts = "SELECT count(*) FROM rust_operation_receipts WHERE family='jmap' AND command='submission.set'";
+    let before: i64 = owner.query_one(receipts, &[]).await?.get(0);
+    for result in [
+        r#"{"created":{"x":null}}"#,
+        r#"{"created":{"s":null}}"#,
+        r#"{"created":{"s":{}}}"#,
+        r#"{"created":{"s":{"id":""}}}"#,
+        r#"{"created":{"s":{"id":"1"}},"notCreated":{"s":{"type":"bad"}}}"#,
+        r#"{"created":{}}"#,
+        r#"{"created":{"other":{"id":"1"}}}"#,
+        r#"{"created":{},"notCreated":{"s":{"type":" "}}}"#,
+        r#"{"created":{"s":{"id":"1"}},"notCreated":null}"#,
+    ] {
+        crate::jmap_email_oracle::malformed_submission(&db, result).await?;
+        assert_eq!(
+            owner.query_one(receipts, &[]).await?.get::<_, i64>(0),
+            before
+        );
+    }
+    Ok(())
+}

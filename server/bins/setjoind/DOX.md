@@ -39,7 +39,9 @@ retain historical names ending in `_recorded` or `_oracle`.
 The `approvals_startup` case in `suite_misc` exercises split HTTP and worker
 startup, key separation, refused credentials and executable route dispatch.
 The `approvals` cases in `suite_admin` check atomic policy effects,
-live authorization, delivery, link consent and replay.
+live authorization, delivery, link consent and replay. The [concurrency
+tests](tests/approvals/races.rs) observe blocking backends, expiry and
+the resulting audit and notification records on independent connections.
 
 `suite_misc` includes `socket_activation::failed_http_bind_preserves_the_activated_auth_queue_for_restart`, which queues a health request on a parent-owned socket, forces a bind failure, then restarts on the same socket under [ARCH-042](../../../docs/adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md). Only the replacement may serve that request or probe the sidecar.
 

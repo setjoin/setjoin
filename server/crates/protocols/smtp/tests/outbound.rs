@@ -180,6 +180,12 @@ enum Settlement {
     Concurrent,
     Cut(CommitCut),
     Unavailable,
+    RefusedTwice,
+}
+
+#[tokio::test]
+async fn partial_acceptance_survives_two_local_commit_refusals() {
+    partial_delivery(Settlement::RefusedTwice).await;
 }
 
 async fn partial_delivery(scenario: Settlement) {
@@ -313,6 +319,23 @@ async fn partial_delivery(scenario: Settlement) {
             .await
             .unwrap();
     }
+    if scenario == Settlement::RefusedTwice {
+        // Sequence increments survive the two rolled-back transactions.
+        owner.batch_execute("
+            CREATE SEQUENCE smtp_local_attempt;
+            CREATE FUNCTION smtp_refuse_twice() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+              IF nextval('smtp_local_attempt') <= 2 THEN
+                RAISE EXCEPTION 'settlement refused' USING ERRCODE='23514';
+              END IF;
+              RETURN NEW;
+            END $$;
+            CREATE CONSTRAINT TRIGGER smtp_refuse_twice AFTER INSERT ON rust_operation_receipts
+              DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.family='smtp' AND NEW.command='outbound')
+              EXECUTE FUNCTION smtp_refuse_twice();
+            GRANT USAGE ON SEQUENCE smtp_local_attempt TO setjoin_worker;
+        ").await.unwrap();
+    }
     // Tick 1: one@dest.test fails (450), two@dest.test succeeds (250).
     if scenario == Settlement::Concurrent {
         // Keep both workers behind the same row lock until each has read
@@ -358,6 +381,21 @@ async fn partial_delivery(scenario: Settlement) {
             .batch_execute("GRANT SELECT ON public.rust_operation_receipts TO setjoin_worker")
             .await
             .unwrap();
+    }
+    if scenario == Settlement::RefusedTwice {
+        let attempts: i64 = owner
+            .query_one("SELECT last_value FROM smtp_local_attempt", &[])
+            .await
+            .unwrap()
+            .get(0);
+        owner
+            .batch_execute(
+                "DROP TRIGGER smtp_refuse_twice ON rust_operation_receipts;
+            DROP FUNCTION smtp_refuse_twice(); DROP SEQUENCE smtp_local_attempt",
+            )
+            .await
+            .unwrap();
+        assert_eq!(attempts, 3);
     }
     if let Some((_, _, _, count)) = &proxy {
         tokio::time::timeout(std::time::Duration::from_secs(3), async {

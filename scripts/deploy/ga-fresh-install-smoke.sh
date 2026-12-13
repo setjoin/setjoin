@@ -348,6 +348,7 @@ else
   # Post-dsn-split, config.env no longer carries the privileged tiers: the
   # owner DSN lives in the credential file.
   grep -q '^DB_ENCRYPTION_KEY=' /etc/setjoin/config.env
+  previous_approval_key=$(sed -n 's/^APPROVAL_LINK_SECRET=//p' /etc/setjoin/config.env)
   grep -q '^DB_DIRECT_OWNER_DSN=' /etc/setjoin/db-credentials.d/db-credentials.env
   echo ">> preserve existing config.env for install resume"
 fi
@@ -369,6 +370,14 @@ export S3_SECRET_KEY="$SMOKE_S3_PASS"
 bash deploy/scripts/install.sh
 
 source deploy/scripts/lib-livekit.sh
+approval_key=$(config_env_value /etc/setjoin/config.env APPROVAL_LINK_SECRET)
+[[ "$approval_key" =~ ^[0-9a-f]{64}$ ]]
+[[ "$approval_key" != "$(config_env_value /etc/setjoin/config.env JWT_SECRET)" ]]
+[[ "$approval_key" = "$(config_env_value /etc/setjoin/setjoind-auth.env APPROVAL_LINK_SECRET)" ]]
+if [ -n "${previous_approval_key:-}" ]; then
+  [[ "$approval_key" = "$previous_approval_key" ]]
+fi
+unset approval_key previous_approval_key
 systemctl is-active --quiet setjoind.service
 systemctl is-active --quiet setjoind.socket
 test -L /opt/setjoin/current

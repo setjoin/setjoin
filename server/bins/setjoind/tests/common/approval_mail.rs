@@ -221,6 +221,13 @@ pub async fn moderation() -> Result<(), BoxError> {
     let owner = db.connect().await?;
     let member = fixture::account(&owner, "moderated-member").await?;
     let reviewer = fixture::account(&owner, "moderated-reviewer").await?;
+    let full = fixture::account(&owner, "moderated-full").await?;
+    owner
+        .execute(
+            "UPDATE mailboxes SET quota_bytes=used_bytes+1 WHERE id=$1",
+            &[&full.mailbox],
+        )
+        .await?;
     owner
         .execute(
             "SELECT set_config('app.audit_hmac_key',$1,false)",
@@ -330,6 +337,28 @@ pub async fn moderation() -> Result<(), BoxError> {
             assert!(std::str::from_utf8(&consent.bytes)?.contains("Moderate post"));
             assert_state(&owner, id, "pending").await?;
             let before = approval_admin::receipt_ids(&owner).await?;
+            if label == "approve" && cut.is_none() {
+                owner.execute("DELETE FROM distribution_group_members WHERE group_id=$1 AND mailbox_id=$2",
+                    &[&group,&member.mailbox]).await?;
+                for failed in [None, Some(full.mailbox)] {
+                    if let Some(mailbox) = failed {
+                        owner.execute("INSERT INTO distribution_group_members(group_id,mailbox_id) VALUES($1,$2)",
+                            &[&group,&mailbox]).await?;
+                    }
+                    let rejected = click(address, approve, "POST").await?;
+                    assert_eq!(rejected.status, 500);
+                    assert!(std::str::from_utf8(&rejected.bytes)?.contains("Please try again"));
+                    assert!(!rejected.headers.contains_key("x-operation-id"));
+                    assert_state(&owner,id,"pending").await?;
+                    owner.query_one("SELECT 1 FROM held_inbound_messages WHERE approval_request_id=$1 AND group_id=$2",
+                        &[&id,&group]).await?;
+                    assert!(decided.drain(&owner).await?.is_empty());
+                    assert_eq!(approval_admin::receipt_ids(&owner).await?, before);
+                }
+                // Keep the over-quota member in the group for the successful retry.
+                owner.execute("INSERT INTO distribution_group_members(group_id,mailbox_id) VALUES($1,$2)",
+                    &[&group,&member.mailbox]).await?;
+            }
             let (reply, approved) = if label == "race" {
                 let (peer, second) = approval_admin::serve(&db).await?;
                 let mut locker = db.connect().await?;
@@ -404,6 +433,8 @@ pub async fn moderation() -> Result<(), BoxError> {
             assert_eq!(held.len(), usize::from(!committed));
             let arrivals=owner.query("SELECT dmarc_result,smime_status,smime_signer_email FROM messages WHERE mailbox_id=$1 AND raw_ref=$2",&[&member.mailbox,&reference]).await?;
             assert_eq!(arrivals.len(), usize::from(delivery));
+            assert!(owner.query("SELECT 1 FROM messages WHERE mailbox_id=$1 AND raw_ref=$2",
+                &[&full.mailbox,&reference]).await?.is_empty());
             if delivery {
                 let marker = receipt(&owner, &before, "group_moderation").await?;
                 if cut.is_some() {
@@ -439,6 +470,7 @@ pub async fn moderation() -> Result<(), BoxError> {
     owner
         .execute("DELETE FROM mailboxes WHERE id=$1", &[&mailbox])
         .await?;
+    common::remove_blob_account(&owner, &full).await?;
     common::remove_blob_account(&owner, &member).await?;
     common::remove_blob_account(&owner, &reviewer).await?;
     result

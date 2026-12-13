@@ -35,8 +35,11 @@ the reviewer narrows them. An approval needs a canonical nonnegative string
 Both held-mail wrappers require the worker pool for cross-mailbox delivery.
 External sends recheck DLP at release. A block leaves the request pending.
 A new DLP override workflow is outside this implementation and remains a
-release hold. Only a validated `applied` mail release writes a durable F10
-receipt. A missing receipt rolls back the delivery. A lost commit returns
+release hold. Only a validated `applied` mail release writes a durable
+`mail/external_send` or `mail/group_moderation` receipt. Group release requires
+at least one successful member delivery. An empty or failed distribution
+keeps the link retryable. A missing receipt rolls back the delivery.
+A lost commit returns
 503 without replay. Include `X-Operation-ID` only for an uncertain release.
 
 ## Global policies

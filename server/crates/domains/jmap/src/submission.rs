@@ -86,15 +86,45 @@ fn invalid_submission() -> StatementFailure {
     }
 }
 
-/// A creation batch can contain only per-item refusals. The JSONB object
-/// comes from the reducer and must be decoded before choosing a marker.
-pub(crate) fn has_creation(result: &str) -> Result<bool, StatementFailure> {
-    let value: serde_json::Value =
-        serde_json::from_str(result).map_err(|_| invalid_submission())?;
-    let created = value
+/// Reconcile the exact batch passed to the reducer after S/MIME preprocessing.
+/// Each submitted key must have exactly one creation or refusal.
+pub(crate) fn validate_creations(
+    create: Option<&str>,
+    result: &str,
+) -> Result<bool, StatementFailure> {
+    use serde_json::{Map, Value};
+    use setjoin_contracts::json::parse_json;
+
+    let submitted: Map<String, Value> =
+        parse_json(create.unwrap_or("{}").as_bytes()).map_err(|_| invalid_submission())?;
+    let result: Map<String, Value> =
+        parse_json(result.as_bytes()).map_err(|_| invalid_submission())?;
+    let created = result
         .get("created")
-        .and_then(serde_json::Value::as_object)
+        .and_then(Value::as_object)
         .ok_or_else(invalid_submission)?;
+    let rejected = match result.get("notCreated") {
+        None => None,
+        Some(Value::Object(items)) => Some(items),
+        _ => return Err(invalid_submission()),
+    };
+    let valid = |item: &Value, field: &str| {
+        item.get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    if created.len() + rejected.map_or(0, Map::len) != submitted.len()
+        || created
+            .iter()
+            .any(|(key, item)| !submitted.contains_key(key) || !valid(item, "id"))
+        || rejected.is_some_and(|items| {
+            items.iter().any(|(key, item)| {
+                !submitted.contains_key(key) || created.contains_key(key) || !valid(item, "type")
+            })
+        })
+    {
+        return Err(invalid_submission());
+    }
     Ok(!created.is_empty())
 }
 

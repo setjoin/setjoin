@@ -37,7 +37,12 @@ requires at least `dm` scope.
 The sender binds each peer sequence to the exact frame sent. The first ACK
 for that frame records a `federation/outbox` receipt in the same transaction
 as the outbox update, monotonic peer cursor and any eligible direct-chat
-delivery tick. Duplicate ACKs and ephemeral typing add no receipts.
+delivery tick. The cursor bounds sending. An older first ACK outside the cache or
+after reconnect resolves the unacknowledged peer and sequence in the outbox.
+V335 pins the selected frame's UUID in `sent_operation` before writing to
+the stream. Settlement locks and rechecks that operation against the current
+content. Pre-upgrade frames without a pin use the retained row. Duplicate ACKs and ephemeral
+typing add no receipts.
 
 After an uncertain commit, lock the matching frame in a fresh transaction
 and read the peer cursor and scoped receipt again. Confirmation requires

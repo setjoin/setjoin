@@ -173,7 +173,8 @@ async fn resolve_settlement(
     let rows = tx
         .query(
             "SELECT status='success' AND response_code=$5 AND lease_owner IS NULL,
-                COALESCE(lease_owner=$2::text::uuid AND lease_expires_at>clock_timestamp(),false)
+                COALESCE(lease_owner=$2::text::uuid AND lease_expires_at>clock_timestamp(),false),
+                public.webhook_delivery_payload(d)::text
            FROM webhook_deliveries d
           WHERE d.id=$1 AND public.webhook_delivery_operation(d)=$3::text::uuid
             AND d.attempt=$4
@@ -193,16 +194,26 @@ async fn resolve_settlement(
     };
     let complete: bool = row.try_get(0).map_err(|e| e.to_string())?;
     let live: bool = row.try_get(1).map_err(|e| e.to_string())?;
+    let payload: String = row.try_get(2).map_err(|e| e.to_string())?;
+    let (family, dispatch) = setjoin_pg::WEBHOOK_DISPATCH;
+    let (_, companion) = setjoin_pg::WEBHOOK_DISPATCH_PAYLOAD;
     let receipts = tx
         .query(
             "SELECT 1 FROM public.rust_operation_receipts
-          WHERE operation_id=$1::text::uuid AND family='webhook' AND command='dispatch'",
-            &[(&lease.operation, Type::TEXT)],
+              WHERE family=$3 AND ((operation_id=$1::text::uuid AND command=$4)
+                 OR (operation_id=$2::text::uuid AND command=$5))",
+            &[
+                (&lease.operation, Type::TEXT),
+                (&payload, Type::TEXT),
+                (&family, Type::TEXT),
+                (&dispatch, Type::TEXT),
+                (&companion, Type::TEXT),
+            ],
         )
         .await
         .map_err(|e| e.message)?;
     match (complete, live, receipts.len()) {
-        (true, false, 1) => Ok(true),
+        (true, false, 2) => Ok(true),
         (false, true, 0) => settle(tx, lease, outcome).await,
         _ => Err("webhook settlement is inconclusive".into()),
     }
@@ -266,58 +277,22 @@ impl WebhookStore for GatewayWebhookStore {
         body: &'a str,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            // Roll back the entire fan-out if even one subscription already
-            // knows this key with a different payload. Mail-work regenerates
-            // the envelope time when reclaiming its outbox. Keep the original
-            // signed body and compare every other field on those retries.
-            let mut tx = self.0.begin_read_write().await.map_err(|e| e.message)?;
-            let result = tx
-                .query(
-                    "WITH matching AS (
-                     SELECT s.id FROM webhook_subscriptions s WHERE is_active AND scope='organization'
-                       AND event_types @> $1::text::jsonb
-                       AND NOT EXISTS (
-                         SELECT 1 FROM public.rust_operation_receipts r
-                          WHERE r.family='webhook' AND r.command='dispatch'
-                            AND r.operation_id=public.webhook_delivery_operation(
-                              jsonb_populate_record(NULL::public.webhook_deliveries, jsonb_build_object(
-                                'subscription_id',s.id,'event_id',$2::text,'event_type',$3::text,
-                                'request_body',$4::text::jsonb))))
-                 ), enqueued AS (
-                     INSERT INTO webhook_deliveries AS d
-                         (subscription_id,event_id,event_type,request_body,attempt,status)
-                     SELECT id,$2,$3,$4::text::jsonb,0,'pending' FROM matching ORDER BY id
-                     ON CONFLICT(subscription_id,event_id) DO UPDATE SET event_type=d.event_type
-                       WHERE d.event_type=EXCLUDED.event_type AND (
-                         d.request_body=EXCLUDED.request_body
-                         OR (d.request_body->>'source'='urn:setjoin:mailwork'
-                             AND d.request_body-'time'=EXCLUDED.request_body-'time'))
-                     RETURNING 1
-                 )
-                 SELECT (SELECT count(*) FROM matching)=(SELECT count(*) FROM enqueued)",
-                    &[
-                        (&types_json, Type::TEXT),
-                        (&event_id, Type::TEXT),
-                        (&event_type, Type::TEXT),
-                        (&body, Type::TEXT),
-                    ],
-                )
-                .await
-                .map_err(|e| e.message)
-                .and_then(|rows| {
-                    let [row] = rows.as_slice() else {
-                        return Err("unexpected webhook enqueue count".into());
-                    };
-                    match row.try_get::<_, bool>(0).map_err(|e| e.to_string())? {
-                        true => Ok(()),
-                        false => Err("webhook event key already has a different payload".into()),
-                    }
-                });
-            if let Err(error) = result {
-                let _ = tx.rollback().await;
-                return Err(error);
-            }
-            tx.commit().await.map_err(|e| e.message)
+            // The shared insert guard suppresses accepted retries. Also check
+            // the winner of a concurrent insert under the unique key lock.
+            self.query(
+                "INSERT INTO webhook_deliveries AS d
+                    (subscription_id,event_id,event_type,request_body,attempt,status)
+                 SELECT s.id,$2,$3,$4::text::jsonb,0,'pending'
+                   FROM webhook_subscriptions s WHERE is_active AND scope='organization'
+                    AND event_types @> $1::text::jsonb ORDER BY s.id
+                 ON CONFLICT(subscription_id,event_id) DO UPDATE
+                   SET request_body=CASE WHEN public.webhook_delivery_payload(d)=public.webhook_delivery_payload(EXCLUDED)
+                                         THEN d.request_body ELSE EXCLUDED.request_body END,
+                       event_type=EXCLUDED.event_type",
+                vec![Arg::Text(types_json.to_owned()),Arg::Text(event_id.to_owned()),
+                     Arg::Text(event_type.to_owned()),Arg::Text(body.to_owned())],
+            ).await?;
+            Ok(())
         })
     }
 
@@ -416,13 +391,6 @@ impl WebhookStore for GatewayWebhookStore {
                   WHERE s.id=$1 AND s.is_active AND s.url=$2 AND s.event_types @> jsonb_build_array($4::text)
                     AND (s.scope='organization' OR (s.scope='self' AND s.user_id=$6))
                     AND ($7::bigint IS NULL OR EXISTS (SELECT 1 FROM mailboxes WHERE id=$7 AND user_id=$6))
-                    AND NOT EXISTS (
-                      SELECT 1 FROM public.rust_operation_receipts r
-                       WHERE r.family='webhook' AND r.command='dispatch'
-                         AND r.operation_id=public.webhook_delivery_operation(
-                           jsonb_populate_record(NULL::public.webhook_deliveries, jsonb_build_object(
-                             'subscription_id',s.id,'event_id',$3::text,'event_type',$4::text,
-                             'request_body',$5::text::jsonb))))
                  ON CONFLICT (subscription_id,event_id) DO NOTHING
                  RETURNING d.id,d.lease_owner::text,public.webhook_delivery_operation(d)::text",
                 params,

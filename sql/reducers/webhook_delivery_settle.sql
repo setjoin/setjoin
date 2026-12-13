@@ -20,9 +20,11 @@ DECLARE
   v_max_retries integer;
   v_event_id text;
   v_status text;
+  v_payload uuid;
+  v_written integer;
 BEGIN
-  SELECT d.attempt,s.retry_enabled,s.max_retries,d.event_id
-    INTO v_attempt,v_retry_enabled,v_max_retries,v_event_id
+  SELECT d.attempt,s.retry_enabled,s.max_retries,d.event_id,public.webhook_delivery_payload(d)
+    INTO v_attempt,v_retry_enabled,v_max_retries,v_event_id,v_payload
     FROM webhook_deliveries d
     JOIN webhook_subscriptions s ON s.id=d.subscription_id
    WHERE d.id=p_delivery_id AND d.lease_owner=p_worker_id
@@ -60,8 +62,10 @@ BEGIN
 
   IF p_succeeded AND p_response_code BETWEEN 200 AND 299 THEN
     INSERT INTO public.rust_operation_receipts(operation_id, family, command)
-    VALUES (p_operation, 'webhook', 'dispatch');
-    IF NOT FOUND THEN
+    VALUES (p_operation, 'webhook', 'dispatch'),
+           (v_payload, 'webhook', 'dispatch_payload');
+    GET DIAGNOSTICS v_written = ROW_COUNT;
+    IF v_written <> 2 THEN
       RAISE EXCEPTION 'Missing webhook dispatch receipt'
         USING ERRCODE='BZ301', HINT='{"type":"invalidArguments"}';
     END IF;

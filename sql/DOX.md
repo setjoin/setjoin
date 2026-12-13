@@ -437,9 +437,9 @@ The `messages` and `message_tags` parent policies from V003 are enabled and forc
 
 ### Inbound delivery
 
-- **`deliver()`** (`reducers/deliver_group_vacation.sql`) — full inbound delivery pipeline: alias → mailbox resolution, catch-all fallback, distribution group expansion (recursive, depth-guarded at 10), quota check, spam score threshold (from `system_config.spam_threshold`, default 5.0), tag assignment (Inbox or Spam), thread-ID computation, IMAP UID assignment, SPF/DKIM/DMARC results stored, inbound transport rules, retention tagging, journaling, vacation auto-reply, smart mute check, first-time sender detection, anti-phishing flag propagation (`is_external`, `sender_display_name`, `is_name_spoof`, `is_first_time`), and a single `notify_state_change(mailbox_id, folder_tag_id)` at the mutation boundary (bumps email + tag state, pushes on `tag:{mailbox_id}` — this is also the fix for the historical missed-bump where delivery shipped a stale state token). **Attachment-metadata source (`p_source_message_id`/`p_source_received_at`, both DEFAULT NULL):** when set (local-delivery fan-out from `send()`, threaded from the sender's draft), the delivered copy gets the source's `message_attachments` rows copied onto its own `(message_id, received_at)` key — without this a locally-delivered copy had `has_attachments=TRUE` but zero `message_attachments` rows, so Email/get showed `attachments:[]`/`inlineImages:null` and cid: images rendered as raw text. NULL for genuine SMTP inbound (no prior rows exist to copy) and system sends (vacation/NDR/DSN). Threaded through group fan-out. Test: `tests/local_delivery_attachments.pg`. **`deliver_json(p_params jsonb)`** (`reducers/deliver_json.sql`) is a thin wrapper that unpacks a jsonb object keyed by parameter name into the 32 positional `deliver()` args (keys 33-35 default) — the single owner of the key→position mapping, called by both the live Go inbound path (`storeAndDeliver`) and `group_moderation_approval_decide`'s held-message replay, replacing a hand-numbered `SELECT deliver($1..$32)` string and a duplicate unpack.
+- **`deliver()`** (`reducers/deliver_group_vacation.sql`) — full inbound delivery pipeline: alias → mailbox resolution, catch-all fallback, distribution group expansion (recursive, depth-guarded at 10), quota check, spam score threshold (from `system_config.spam_threshold`, default 5.0), tag assignment (Inbox or Spam), thread-ID computation, IMAP UID assignment, SPF/DKIM/DMARC results stored, inbound transport rules, retention tagging, journaling, vacation auto-reply, smart mute check, first-time sender detection, anti-phishing flag propagation (`is_external`, `sender_display_name`, `is_name_spoof`, `is_first_time`), and a single `notify_state_change(mailbox_id, folder_tag_id)` at the mutation boundary (bumps email + tag state, pushes on `tag:{mailbox_id}` — this is also the fix for the historical missed-bump where delivery shipped a stale state token). **Attachment-metadata source (`p_source_message_id`/`p_source_received_at`, both DEFAULT NULL):** when set (local-delivery fan-out from `send()`, threaded from the sender's draft), the delivered copy gets the source's `message_attachments` rows copied onto its own `(message_id, received_at)` key — without this a locally-delivered copy had `has_attachments=TRUE` but zero `message_attachments` rows, so Email/get showed `attachments:[]`/`inlineImages:null` and cid: images rendered as raw text. NULL for genuine SMTP inbound (no prior rows exist to copy) and system sends (vacation/NDR/DSN). Threaded through group fan-out. Test: `tests/local_delivery_attachments.pg`. **`deliver_json(p_params jsonb)`** shares its 32 stored arguments with held delivery via `deliver_json_internal`. Both public entry points preserve the NULL result for ordinary group delivery. The moderation reducer passes the held group ID separately to require a successful leaf delivery.
 - **Storage quota — deliberately NO ceiling CHECK** (Wave 8, V090). `mailboxes.used_bytes <= quota_bytes` is enforced ONLY in the reducer layer: the race-safe guarded-WHERE increment in `deliver()` (`UPDATE … SET used_bytes = used_bytes + p_size_bytes WHERE id = … AND used_bytes + p_size_bytes <= quota_bytes` → `IF NOT FOUND THEN RAISE over_quota`) plus `check_quota()` pre-checks. A column `CHECK (used_bytes <= quota_bytes)` is **intentionally absent** because over-quota is a LEGITIMATE state (it's a *transition* invariant, not a *state* one — CONTEXT.md): an admin lowering `quota_bytes` below current `used_bytes` (`internal/admin/admin_mailboxes.go`, no `>= used_bytes` guard) and `startup_recovery()`'s reconciliation overwrite (`UPDATE mailboxes SET used_bytes = SUM(size)` — quota-unaware) both land legitimate over-states; a ceiling CHECK would reject them and turn a routine admin action into a constraint error. The same reasoning holds for the daily sending ceiling (`sending_sent_today <= sending_quota_day`, admin lower-the-limit + cron reset window). What V090 DOES add is the safe *floor* (`used_bytes >= 0`, `sending_sent_today >= 0`) — see the V090 migration entry. Do not "helpfully" add a ceiling CHECK; `tests/quota_floor.pg` asserts the admin-lower-quota and reconciliation over-states stay allowed.
-- **Distribution group expansion** (inside `deliver()`) — detects a group via `EXISTS (SELECT 1 FROM distribution_groups WHERE mailbox_id = v_mailbox.id)` (the satellite table, not `mailboxes.type`) → `expand_group()` → recursive `deliver()` calls per member; group itself gets no message row. Depth guard at 10 hops.
+- **Distribution group expansion** (inside `deliver()`) — detects a group via `EXISTS (SELECT 1 FROM distribution_groups WHERE mailbox_id = v_mailbox.id)` (the satellite table, not `mailboxes.type`) → `expand_group()` → recursive `deliver_internal()` calls per member. The group itself gets no message row. Depth guard at 10 hops.
 - **Catch-all delivery** — if alias and direct-email lookups fail, `deliver()` falls back to `domains.catch_all_mailbox_id`.
 - **Vacation auto-reply** (`deliver_group_vacation.sql`) — evaluates recipient's vacation config, sends auto-reply via `send()` (skips if sender is a bounce address or has already received a reply within the vacation window). **A5 (V086):** the reply body is chosen by sender locality — external senders get `body_external`/`body_external_html` (falling back to the internal body when blank), internal senders get `body_text`/`body_html`. The `external_audience` gate (all/contacts/none) decides whether an external sender is replied to at all; `contacts` checks the OWNER's address book (`contacts`⋈`addressbooks` on the owner's `mailbox_id`). The self-service writer/reader is `set_vacation`/`get_vacation` (`set_vacation.sql`) — `p_mailbox_id`-scoped, not JMAP-stateful (no state bump).
 - **Smart mute** (inside `deliver()`) — checks user's Muted tag and matching rules; moves thread to Muted tag if active.
@@ -1461,7 +1461,11 @@ subscriptions in SQL and replays through `(subscription_id,event_id)`. V212 is
 the generator-owned registry projection; the flag remains OFF. Proof:
 `webhook_delivery_claim`/`webhook_delivery_complete` additionally lease only
 fixed-executor capacity, recheck active/retry/max-attempt policy, and fence every
-settlement by lease owner; circuit-open outcomes persist a future retry. Proof:
+settlement by lease owner. V335 binds the immutable envelope to a stable
+subscription and event ID. A successful 2xx writes opaque dispatch and
+payload markers together. The insert guard suppresses matching retries
+after log pruning and rejects conflicts. Only `urn:setjoin:mailwork` may
+regenerate the top-level time. Circuit-open outcomes persist a future retry.
 The third bounded group uses worker-only `smtp_inbound_deliver` and
 `smtp_submission_send` wrappers plus `webhook_mail_committed_publish`. The helper
 derives subject user/mailbox from the committed message, suppresses ownerless
@@ -1961,7 +1965,12 @@ DEFAULT 5000)` (`reducers/prune_rust_operation_receipts.sql`) using
 `cron_retention_days('rust_operation_receipts_retain_days', 30)` and
 `ORDER BY committed_at, operation_id LIMIT p_batch_size` over PK `operation_id`.
 Receipt insertion commits with the command; Rust-only receipt rows are excluded
-from golden business-effect comparisons. See the [executor contract](../server/crates/pg/DOX.md#rust-operation-receipts-257265).
+from golden business-effect comparisons. See the [executor contract](../server/crates/pg/DOX.md#mail-effect-receipts-257265779).
+
+V335 pins the selected federation frame UUID in `federation_outbox.sent_operation`.
+A late first ACK must still match the current row before settlement. Webhook
+delivery writes separate opaque dispatch and payload UUIDs together so pruning
+the delivery log preserves replay and conflict checks during receipt retention.
 
 ## Approval governance
 
@@ -2000,15 +2009,18 @@ recheck the expiry time and authority after locking the pending request.
 Requester cancellation and the worker expiry sweep use the same lifecycle
 events as decisions. Expiry handles at most 100 due personal requests per
 call and skips locked rows. The consumer's apply or cleanup, request status,
-audit and notification commit together. External send release runs the
+audit and notification commit together. Moderation binds the held group to
+the resolved mailbox and requires a surviving member copy, including nested
+expansion. An empty or entirely failed fan-out rolls back the decision and
+restores the hold. External send release runs the
 original submission through `send`, including current DLP enforcement. A
 DLP rejection rolls back the decision. No override is available, which
 leaves the override acceptance criterion open for #779 and #801.
 
 Run the policy, lifecycle, expiry, delegation, capability and retained consumer
-pgTAP suites. For concurrent writers run PostgreSQL `isolationtester` with
-`tests/approval_races.spec` on a disposable pgTAP clone. Require seven
-waits and completions, the `approvals isolated` result and no errors.
+pgTAP suites. The nextest `suite_admin` [approval races](../server/bins/setjoind/tests/approvals/races.rs)
+check seven blocked writers via `pg_stat_activity`, nonblocking expiry with
+`SKIP LOCKED`, and the committed revisions, generations, audits and intents.
 
 ### Rust Drive core transaction wrappers (#274)
 
@@ -2773,8 +2785,7 @@ references the table or the reducers.
 ## Rust shared identity unlink (#341)
 
 `rust_identity_unlink` invokes unchanged `identity_auth_unlink` with the verified
-session owner and writes an actor-bound opaque F21 receipt in that same
-transaction. Ownership checks, alternate recovery, detach generation, grant and
+session owner. Unlink is an ordinary write without a durable receipt. Ownership checks, alternate recovery, detach generation, grant and
 session/token revocation, audit and notifications remain in the existing reducer.
 No request-owned user identifier or second mutation path is introduced.
 

@@ -8,8 +8,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Copy)]
 enum Scenario {
     Malformed,
-    InvalidOperation,
-    InvalidBody,
+    InvalidField(&'static str, &'static str),
     OverCapacity,
     CommitFailed,
     Timeout,
@@ -76,14 +75,10 @@ impl WebhookStore for ClaimStore {
         let claim = serde_json::json!({"id":1,"operation":"5e51ec42-9584-4241-a0d9-61c3b7b9e09c","subscription_id":2,"event_id":"event-3","event_type":"system.health_alert","request_body":{},"attempt":1,"url":"https://unused.invalid"});
         let raw = match self.scenario {
             Scenario::Malformed => "{".into(),
-            Scenario::InvalidOperation | Scenario::InvalidBody => {
+            Scenario::InvalidField(field, raw) => {
                 let mut late = claim.clone();
                 late["id"] = serde_json::json!(2);
-                if matches!(self.scenario, Scenario::InvalidOperation) {
-                    late["operation"] = serde_json::json!("invalid");
-                } else {
-                    late["request_body"] = serde_json::json!([]);
-                }
+                late[field] = serde_json::from_str(raw).unwrap();
                 serde_json::json!([claim, late]).to_string()
             }
             Scenario::OverCapacity => {
@@ -166,7 +161,20 @@ async fn uncertain_webhook_commit_never_dispatches_or_loads_secrets() {
 #[tokio::test]
 async fn malformed_or_over_capacity_webhook_claims_roll_back() {
     assert_no_dispatch(Scenario::Malformed, "rollback").await;
-    assert_no_dispatch(Scenario::InvalidOperation, "rollback").await;
-    assert_no_dispatch(Scenario::InvalidBody, "rollback").await;
+    for (field, raw) in [
+        ("operation", r#""invalid""#),
+        ("request_body", "[]"),
+        ("request_body", "null"),
+        ("request_body", r#"{"id":"other"}"#),
+        ("request_body", r#"{"type":"other"}"#),
+        ("request_body", r#"{"type":null}"#),
+        ("event_id", r#""""#),
+        ("event_id", r#""  ""#),
+        ("event_type", r#""""#),
+        ("event_type", r#""  ""#),
+        ("url", r#""  ""#),
+    ] {
+        assert_no_dispatch(Scenario::InvalidField(field, raw), "rollback").await;
+    }
     assert_no_dispatch(Scenario::OverCapacity, "rollback").await;
 }

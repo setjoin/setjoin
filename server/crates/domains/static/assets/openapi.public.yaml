@@ -82,8 +82,6 @@ components:
                         - rbac.jit_activation
                         - mail.external_send
                         - mail.group_moderation
-                        - hr.leave
-                        - hr.expense
                         - guest.invite
                         - drive.export
                         - drive.share

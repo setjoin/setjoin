@@ -26,6 +26,31 @@ pub trait FedDb: Send + Sync {
         params: &'a [Param<'a>],
     ) -> BoxFut<'a, Result<Vec<Row>, String>>;
 
+    /// A higher ACK advances the send window, but only an individual ACK
+    /// settles a frame. Use the pinned identity even after redaction. Older
+    /// frames sent before V335 have only the retained row as evidence.
+    fn unsettled_operation<'a>(
+        &'a self,
+        peer: &'a str,
+        seq: i64,
+    ) -> BoxFut<'a, Result<Option<String>, String>> {
+        Box::pin(async move {
+            let rows = self
+                .query(
+                    "SELECT COALESCE(o.sent_operation, public.federation_outbox_operation(o))::text
+                   FROM public.federation_outbox o
+                  WHERE peer_domain=$1 AND peer_seq=$2 AND acked_at IS NULL",
+                    &[(&peer, Type::TEXT), (&seq, Type::INT8)],
+                )
+                .await?;
+            match rows.as_slice() {
+                [] => Ok(None),
+                [row] => row.try_get(0).map(Some).map_err(|e| e.to_string()),
+                _ => Err("federation: ambiguous outbox frame".into()),
+            }
+        })
+    }
+
     /// Only a worker adapter can settle an authenticated peer's sent frame.
     fn acknowledge<'a>(
         &'a self,

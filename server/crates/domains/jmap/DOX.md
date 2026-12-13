@@ -190,6 +190,7 @@ and `threadIds` filters and counts matches before paging. Cancel calls
 `jmap_email_submission_set` with the authenticated actor. Submission uses
 the worker for local recipient fan-out. Lock the submission under the
 authenticated actor, mailbox and operation before taking parent row locks.
+Reconcile every submitted key with exactly one creation ID or refusal type.
 Only a batch with at least one creation writes a `jmap/submission.set`
 receipt, once per transaction. All-rejected batches and cancellations
 write none. Reducers own state, journal and notifications. The executor

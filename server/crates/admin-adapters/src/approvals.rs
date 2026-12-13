@@ -838,6 +838,8 @@ async fn worker_decide_mail(
             .await?;
         let status =
             setjoin_approvals::validated_status(setjoin_approvals::result_text(&rows)?, decision)?;
+        // Group release returns applied only after a member copy survives
+        // delivery. A zero-delivery error must roll back the decision and hold.
         if status == "applied" {
             tx.record_effect(op, effect).await?;
         }
@@ -896,21 +898,7 @@ async fn worker_decide_guest_invite(
     }
     .await;
     match body {
-        Ok(prepared) => match tx.commit().await {
-            Ok(()) => setjoin_pg::CommandOutcome::Committed(prepared),
-            Err(e) => {
-                if let Some(code) = e.sqlstate.as_deref() {
-                    if setjoin_pg::commit_failure_observation(Some(code))
-                        == setjoin_contracts::command::CommitObservation::RolledBack
-                    {
-                        return setjoin_pg::CommandOutcome::RolledBack(
-                            setjoin_pg::Rejection::CommitRefused(code.to_owned()),
-                        );
-                    }
-                }
-                setjoin_pg::CommandOutcome::Unknown { operation: op }
-            }
-        },
+        Ok(prepared) => tx.commit_outcome(op, prepared).await,
         Err(e) => {
             let _ = tx.rollback().await;
             setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e))

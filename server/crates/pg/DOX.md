@@ -110,6 +110,9 @@ and installs the worker-only retention reducer `prune_rust_operation_receipts`
 (default 30 days via `rust_operation_receipts_retain_days`). It is RLS-exempt
 system metadata consisting of an opaque UUID, static family and command names
 and commit timestamp. Never add actor, mailbox, payload or resource data.
+A successful webhook settlement writes `webhook/dispatch` for the subscription
+and event key plus `webhook/dispatch_payload` for the same key, type and
+normalized body. Both use domain-separated opaque UUIDs.
 
 `foundation_receipt_*` in `tests/db_scope.rs` covers real JMAP submission
 commit and rollback, owner and ACL posture, in-flight lookup and PostgreSQL

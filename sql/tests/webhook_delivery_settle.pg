@@ -33,17 +33,16 @@ SELECT is(webhook_delivery_settle(:delivery,:'worker',true,false,201,'ok',1,'',:
           false,'another subscription cannot supply the receipt identity');
 SELECT is(webhook_delivery_settle(:delivery,:'worker',true,false,500,NULL,1,'',:'operation',false),
           false,'no successful settlement for a refusal');
-UPDATE webhook_deliveries SET request_body='{"changed":true}' WHERE id=:delivery;
-SELECT is(webhook_delivery_settle(:delivery,:'worker',true,false,201,'ok',1,'',:'operation',false),
-          false,'a changed body cannot be settled under a reused event key');
-UPDATE webhook_deliveries SET request_body='{"id":"event","data":{"test":1}}' WHERE id=:delivery;
+SELECT throws_ok(format('UPDATE webhook_deliveries SET request_body=%L WHERE id=%s',
+          '{"changed":true}',:delivery),'BZ301','webhook event key already has a different payload',
+          'the claimed body is immutable even though the dispatch identity is stable');
 SELECT is((SELECT count(*) FROM rust_operation_receipts WHERE family='webhook' AND command='dispatch'),
           :webhook_baseline::bigint,'claims and refusals do not record dispatch');
 
 CREATE FUNCTION pg_temp.suppress_dispatch_receipt() RETURNS trigger
 LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
 CREATE TRIGGER suppress_dispatch_receipt BEFORE INSERT ON rust_operation_receipts
- FOR EACH ROW WHEN (NEW.family='webhook') EXECUTE FUNCTION pg_temp.suppress_dispatch_receipt();
+ FOR EACH ROW WHEN (NEW.family='webhook' AND NEW.command='dispatch_payload') EXECUTE FUNCTION pg_temp.suppress_dispatch_receipt();
 SELECT throws_ok(format('SELECT webhook_delivery_settle(%s,%L,true,false,201,NULL,1,NULL,%L,false)',
           :delivery,:'worker',:'operation'), 'BZ301',NULL,'an ignored receipt insert fails the settlement');
 SELECT ok((SELECT status='pending' AND lease_owner=:'worker' AND completed_at IS NULL

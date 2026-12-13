@@ -13,6 +13,9 @@ snapshot > "$FX/prior"
 FAIL_AT=jwks refuse refresh-setjoind-env
 expect_prior
 refresh
+approval_key=$(grep -Ex 'APPROVAL_LINK_SECRET=[0-9a-f]{64}' "$C/setjoind-auth.env")
+[ "$(stat -c %a "$C/setjoind-auth.env")" = 600 ]
+if grep -Fq APPROVAL_LINK_SECRET "$C"/{config,setjoind,smtp,storage,federation,tls}.env; then exit 1; fi
 for kind in smtp submission; do
   grep -Fxq "FileDescriptorName=$kind" "$U/setjoin-$kind.socket"
   grep -Fxq "Wants=setjoin-$kind.socket" "$U/setjoind.service"
@@ -44,6 +47,7 @@ touch "$S/setjoin-submission.socket.active"
 snapshot > "$FX/prior"
 : > "$A"
 refresh
+grep -Fxq "$approval_key" "$C/setjoind-auth.env"
 first_http=$(grep -nFx 'stop setjoind.socket' "$A" | head -1 | cut -d: -f1)
 for kind in smtp submission; do
   test "$(grep -nFx "stop setjoin-$kind.socket" "$A" | head -1 | cut -d: -f1)" -lt "$first_http"

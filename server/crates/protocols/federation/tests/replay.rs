@@ -575,6 +575,8 @@ async fn immediate_revocation_survives_slow_initial_notification_connection() {
 async fn start_sender(
     worker: &str,
     peer: &str,
+    first_seq: i64,
+    stanza: &str,
 ) -> (
     tokio::io::DuplexStream,
     CancellationToken,
@@ -601,12 +603,12 @@ async fn start_sender(
         .unwrap()
         .unwrap();
     assert_eq!(first.kind, wire::KIND_MSG);
-    assert_eq!(first.stanza_id, "probe");
+    assert_eq!(first.stanza_id, stanza);
     assert_eq!(
         wire::MsgEnvelope::decode(first.payload.as_deref())
             .unwrap()
             .peer_seq,
-        1
+        first_seq
     );
     (client, ctx, run)
 }
@@ -624,7 +626,7 @@ async fn a_peer_ack_never_settles_changed_content_under_the_same_sequence() {
         "SELECT federation_enqueue('delta.test','probe','text/plain','{\"n\":1}')",
     )
     .await;
-    let (mut client, ctx, run) = start_sender(db.worker_dsn(), "delta.test").await;
+    let (mut client, ctx, run) = start_sender(db.worker_dsn(), "delta.test", 1, "probe").await;
     exec_all(&owner,"UPDATE federation_outbox SET payload='{\"n\":2}' WHERE peer_domain='delta.test' AND peer_seq=1").await;
     let ack = Frame::new(wire::KIND_ACK, "probe", Some(wire::encode_seq(1)));
     wire::write_frame(&mut client, &ack).await.unwrap();
@@ -673,7 +675,7 @@ async fn federation_ack_resolves_both_commit_cuts_without_replaying_a_frame() {
             .await
             .unwrap();
         let mut proxy = Proxy::start(db.worker_dsn(), "federation_ack(", cut).await;
-        let (mut client, ctx, run) = start_sender(&proxy.dsn, peer).await;
+        let (mut client, ctx, run) = start_sender(&proxy.dsn, peer, 1, "probe").await;
         let ack = Frame::new(wire::KIND_ACK, "probe", Some(wire::encode_seq(1)));
         wire::write_frame(&mut client, &ack).await.unwrap();
         proxy.assert_cut(cut).await;
@@ -759,5 +761,131 @@ async fn concurrent_acknowledgements_commit_one_receipt_and_never_cross_peers() 
     assert!(state.get::<_, bool>(0));
     assert_eq!(state.get::<_, i64>(1), 0);
     assert_eq!(outbox_receipts(&owner).await - before, 1);
+    exec_all(&owner, cleanup).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_first_acks_after_eviction_and_reconnect_each_deliver_once() {
+    use setjoin_federation::wire::{self, Frame};
+    let _serial = SERIAL.lock().await;
+    let db = setjoin_conformance::harness::Db::for_case("federation-late-acks").unwrap();
+    let owner = db.connect().await.unwrap();
+    let cleanup = include_str!("../oracle/cleanup.sql");
+    exec_all(&owner, cleanup).await;
+    let enabled: bool = owner
+        .query_one(
+            "SELECT enabled FROM feature_toggles WHERE key='feature.federation'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    exec_all(&owner, "
+        UPDATE feature_toggles SET enabled=true WHERE key='feature.federation';
+        INSERT INTO domains(id,name,is_local) VALUES(9346001,'origin.test',true);
+        INSERT INTO users(id,username,domain_id,email,display_name,password_hash)
+          VALUES(9346011,'sender',9346001,'sender@origin.test','Sender','x');
+        INSERT INTO federation_allowlist(peer_domain,peer_anchor,scope,enabled)
+          VALUES('late.test','fixture','dm',true);
+        SELECT chat_message_send(9346011,federation_dm_ensure(9346011,'bob@late.test'),'first');
+        SELECT chat_message_send(9346011,federation_dm_ensure(9346011,'bob@late.test'),'second');
+        SELECT federation_enqueue('late.test',n::text,'text/plain','{}') FROM generate_series(3,257) n;
+    ").await;
+    let initial: i64 = owner
+        .query_one(
+            "SELECT change_seq FROM chat_channels WHERE federated_peer_domain='late.test'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let before = outbox_receipts(&owner).await;
+    for (first, late) in [(1, 1), (258, 2)] {
+        if first == 258 {
+            exec_all(
+                &owner,
+                "SELECT federation_enqueue('late.test','resume','text/plain','{}')",
+            )
+            .await;
+        }
+        let stanza: String = owner.query_one(
+            "SELECT stanza_id FROM federation_outbox WHERE peer_domain='late.test' AND peer_seq=$1",
+            &[&first]).await.unwrap().get(0);
+        let (mut client, ctx, run) =
+            start_sender(db.worker_dsn(), "late.test", first, &stanza).await;
+        let ack = |seq| Frame::new(wire::KIND_ACK, "ack", Some(wire::encode_seq(seq)));
+        if first == 1 {
+            for seq in 2..=257 {
+                let frame =
+                    tokio::time::timeout(Duration::from_secs(5), wire::read_frame(&mut client))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(
+                    wire::MsgEnvelope::decode(frame.payload.as_deref())
+                        .unwrap()
+                        .peer_seq,
+                    seq
+                );
+                if seq >= 256 {
+                    wire::write_frame(&mut client, &ack(seq)).await.unwrap();
+                }
+            }
+        }
+        for seq in [late, late, 259] {
+            wire::write_frame(&mut client, &ack(seq)).await.unwrap();
+        }
+        let err = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("forged ack 259"), "{err}");
+        ctx.cancel();
+        let row = owner.query_one("
+            SELECT p.last_acked_seq, m.delivered_at IS NOT NULL, c.change_seq, m.seq
+              FROM federation_outbox o JOIN federation_peers p USING(peer_domain)
+              JOIN chat_messages m ON m.id::text=o.stanza_id JOIN chat_channels c ON c.id=m.channel_id
+              JOIN rust_operation_receipts r ON r.operation_id=federation_outbox_operation(o)
+             WHERE o.peer_domain='late.test' AND o.peer_seq=$1 AND o.acked_at IS NOT NULL
+               AND r.family='federation' AND r.command='outbox'", &[&late]).await.unwrap();
+        assert_eq!(row.get::<_, i64>(0), 257);
+        assert!(row.get::<_, bool>(1));
+        assert_eq!(row.get::<_, i64>(2), initial + late);
+        assert_eq!(row.get::<_, i64>(3), initial + late);
+        assert_eq!(outbox_receipts(&owner).await, before + 2 + late);
+    }
+    // The peer saw the original frame. A redaction during disconnect must
+    // not let an old ACK settle replacement bytes under the same sequence.
+    exec_all(
+        &owner,
+        r#"UPDATE federation_outbox SET payload='{"changed":true}'
+        WHERE peer_domain='late.test' AND peer_seq=3"#,
+    )
+    .await;
+    let (mut client, ctx, run) = start_sender(db.worker_dsn(), "late.test", 258, "resume").await;
+    let ack = Frame::new(wire::KIND_ACK, "ack", Some(wire::encode_seq(3)));
+    wire::write_frame(&mut client, &ack).await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("missing or changed outbox frame"),
+        "{error}"
+    );
+    ctx.cancel();
+    assert_eq!(outbox_receipts(&owner).await, before + 4);
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.federation'",
+            &[&enabled],
+        )
+        .await
+        .unwrap();
+    exec_all(&owner,"DELETE FROM chat_messages WHERE channel_id IN (SELECT id FROM chat_channels WHERE federated_peer_domain='late.test')").await;
     exec_all(&owner, cleanup).await;
 }

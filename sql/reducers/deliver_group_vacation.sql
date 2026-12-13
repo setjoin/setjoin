@@ -2,7 +2,11 @@
 -- Adds distribution group expansion and vacation auto-reply.
 
 -- audit: EXEMPT inbound mail delivery transport reducer; not an admin/governance control mutation
-CREATE OR REPLACE FUNCTION deliver(
+-- Only a held release needs member evidence. Carry the authorized group
+-- and each expected member through recursion, including nested groups.
+CREATE OR REPLACE FUNCTION public.deliver_internal(
+  p_held_group       BIGINT,
+  p_expected_member  BIGINT,
   p_raw_ref         TEXT,
   p_message_id      TEXT,
   p_from_addr       TEXT,
@@ -66,6 +70,8 @@ DECLARE
   v_muted_tag_id    BIGINT;
   v_is_first_time   BOOL := TRUE;
   v_group_id        BIGINT;
+  v_delivered_id    BIGINT;
+  v_member_copy     BIGINT;
 BEGIN
   -- 1. Resolve the target mailbox (alias → mailbox, or direct mailbox email)
   SELECT mb.* INTO v_mailbox
@@ -106,6 +112,12 @@ BEGIN
   -- 1a. Distribution group expansion (detected via satellite table, not type enum)
   SELECT id INTO v_group_id FROM distribution_groups WHERE mailbox_id = v_mailbox.id;
 
+  IF p_held_group IS NOT NULL AND
+     ((p_expected_member IS NULL AND v_group_id IS DISTINCT FROM p_held_group)
+      OR (p_expected_member IS NOT NULL AND v_mailbox.id IS DISTINCT FROM p_expected_member)) THEN
+    RAISE EXCEPTION 'held group delivery target changed' USING ERRCODE = 'BZ108';
+  END IF;
+
   IF v_group_id IS NOT NULL THEN
     FOR v_member IN
       SELECT m.mailbox_id AS id FROM expand_group(v_group_id) m ORDER BY m.mailbox_id
@@ -117,7 +129,8 @@ BEGIN
       -- disabled members, so the common residual failure here is over-quota.
       BEGIN
         -- Deliver individually to each member's primary email
-        PERFORM deliver(
+        v_member_copy := public.deliver_internal(
+          p_held_group, v_member.id,
           p_raw_ref, p_message_id, p_from_addr, p_from_name,
           (SELECT email FROM mailboxes WHERE id = v_member.id),
           p_to_addrs, p_cc_addrs, p_bcc_addrs, p_subject,
@@ -138,12 +151,17 @@ BEGIN
           p_source_message_id => p_source_message_id,
           p_source_received_at => p_source_received_at
         );
+        IF v_member_copy IS NOT NULL THEN
+          v_delivered_id := v_member_copy;
+        END IF;
       EXCEPTION WHEN OTHERS THEN
         RAISE WARNING 'distribution group % fan-out: delivery to member % skipped: %',
           v_group_id, v_member.id, SQLERRM;
       END;
     END LOOP;
-    RETURN NULL; -- group itself doesn't get a message row
+    -- Keep ordinary group delivery's NULL result. Only moderation consumes
+    -- a surviving leaf copy as evidence, never a group mailbox ID.
+    RETURN CASE WHEN p_held_group IS NOT NULL THEN v_delivered_id END;
   END IF;
 
   -- Canonical lock order: mailboxes FOR UPDATE before check_quota()/tags/messages/journal.
@@ -490,8 +508,68 @@ BEGIN
       VALUES (v_mailbox.id, v_message_id, v_received_at)
       ON CONFLICT (mailbox_id, message_id) DO NOTHING;
     END IF;
+  ELSIF p_held_group IS NOT NULL THEN
+    RETURN NULL; -- discarded by an inbound rule
   END IF;
 
   RETURN v_message_id;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Preserve the installed signature, defaults and scalar result for live delivery.
+-- audit: EXEMPT delegates to the inbound transport reducer
+CREATE OR REPLACE FUNCTION deliver(
+  p_raw_ref         TEXT,
+  p_message_id      TEXT,
+  p_from_addr       TEXT,
+  p_from_name       TEXT,
+  p_rcpt_addr       TEXT,
+  p_to_addrs        JSONB,
+  p_cc_addrs        JSONB,
+  p_bcc_addrs       JSONB,
+  p_subject         TEXT,
+  p_in_reply_to     TEXT,
+  p_references_hdr  TEXT,
+  p_body_text       TEXT,
+  p_body_html       TEXT,
+  p_size_bytes      BIGINT,
+  p_has_attachments BOOL,
+  p_sent_at         TIMESTAMPTZ,
+  p_spf_result      TEXT,
+  p_dkim_result     TEXT,
+  p_dmarc_result    TEXT,
+  p_spam_score      REAL,
+  p_spam_headers    JSONB,
+  p_vote_response   TEXT DEFAULT NULL,
+  p_crypto_type     TEXT DEFAULT NULL,
+  p_is_external       BOOL DEFAULT FALSE,
+  p_sender_display_name TEXT DEFAULT NULL,
+  p_is_name_spoof     BOOL DEFAULT FALSE,
+  p_depth           INT DEFAULT 0,
+  p_list_id         TEXT DEFAULT NULL,
+  p_smime_status        TEXT DEFAULT NULL,
+  p_smime_signer_email  TEXT DEFAULT NULL,
+  p_smime_signer_cn     TEXT DEFAULT NULL,
+  p_smime_issuer_cn     TEXT DEFAULT NULL,
+  p_is_encrypted        BOOLEAN DEFAULT FALSE, -- SP1: TRUE = encrypted-at-rest (raw_ref is ciphertext); null the body cols
+  -- Attachment-metadata source: the sender's own message (draft id + its
+  -- received_at) to copy message_attachments rows FROM, onto THIS delivered
+  -- copy's own (message_id, received_at) key. NULL for callers with no such
+  -- source (genuine external-inbound SMTP — no prior message_attachments rows
+  -- exist to copy from; vacation auto-reply / NDR / DSN system messages).
+  p_source_message_id   BIGINT DEFAULT NULL,
+  p_source_received_at  TIMESTAMPTZ DEFAULT NULL
+) RETURNS BIGINT AS $$
+BEGIN
+  RETURN public.deliver_internal(NULL, NULL,
+    p_raw_ref, p_message_id, p_from_addr, p_from_name,
+    p_rcpt_addr, p_to_addrs, p_cc_addrs, p_bcc_addrs,
+    p_subject, p_in_reply_to, p_references_hdr, p_body_text,
+    p_body_html, p_size_bytes, p_has_attachments, p_sent_at,
+    p_spf_result, p_dkim_result, p_dmarc_result, p_spam_score,
+    p_spam_headers, p_vote_response, p_crypto_type, p_is_external,
+    p_sender_display_name, p_is_name_spoof, p_depth, p_list_id,
+    p_smime_status, p_smime_signer_email, p_smime_signer_cn, p_smime_issuer_cn,
+    p_is_encrypted, p_source_message_id, p_source_received_at);
 END;
 $$ LANGUAGE plpgsql;

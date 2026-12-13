@@ -168,7 +168,9 @@ An uncertain COMMIT returns 503 without an operation ID.
 requires mailbox mutation authority and calls `caldav_create_calendar`.
 Success returns 201 and `Location`.
 Nested paths return 403. Scheduling POST and HEAD return 405. CalDAV writes
-leave the outbound mail queue unchanged.
+leave the outbound mail queue unchanged. DELETE requires exactly one reducer
+row confirming destruction of the requested event with no refusals. Missing
+or malformed evidence fails the transaction before commit.
 
 `CalDavRoute::new` warms the process-local timezone cache. Calendar ID and
 TZID jointly identify each definition. Only the request pool reads it under

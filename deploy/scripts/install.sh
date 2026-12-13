@@ -741,6 +741,11 @@ say "Secrets"
 gen_or_keep() { # gen_or_keep VAR generator-cmd
   local var="$1" gen="$2" existing
   existing="$(get_env "$var")"
+  # A refresh of an older install can have provisioned this key privately.
+  if [ "$var" = APPROVAL_LINK_SECRET ] && [ -z "$existing" ] && [ -f "${SETJOIND_AUTH_ENV:-}" ]; then
+    [ ! -L "$SETJOIND_AUTH_ENV" ] || die "unsafe private settings projection"
+    existing=$(config_env_value "$SETJOIND_AUTH_ENV" "$var")
+  fi
   if [ -n "$existing" ] && ! $FORCE; then
     printf -v "$var" '%s' "$existing"
     info "$var: kept existing"
@@ -758,6 +763,8 @@ gen_or_keep() { # gen_or_keep VAR generator-cmd
 }
 gen_or_keep DB_ENCRYPTION_KEY "openssl rand -hex 16"     # 32 hex = 16 bytes (standard profile)
 gen_or_keep JWT_SECRET        "openssl rand -hex 32"
+gen_or_keep APPROVAL_LINK_SECRET "openssl rand -hex 32"
+[[ "$APPROVAL_LINK_SECRET" =~ ^[0-9a-f]{64}$ && "$APPROVAL_LINK_SECRET" != "$JWT_SECRET" ]] || die "APPROVAL_LINK_SECRET must be an independent 32-byte lowercase hex key"
 gen_or_keep AUDIT_HMAC_KEY     "openssl rand -hex 32"
 gen_or_keep INTERNAL_API_KEY  "openssl rand -hex 32"
 # One-time setup token (owner decision A3): required by the setup calls on the
@@ -1494,6 +1501,7 @@ S3_BUCKET=mailblobs
 S3_SECURE=false
 
 JWT_SECRET=$JWT_SECRET
+APPROVAL_LINK_SECRET=$APPROVAL_LINK_SECRET
 AUDIT_HMAC_KEY=$AUDIT_HMAC_KEY
 BACKUP_SIGNING_KEY_FILE=$BACKUP_SIGNING_KEY_FILE
 JWT_ISSUER=mailserver

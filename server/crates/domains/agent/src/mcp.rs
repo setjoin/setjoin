@@ -490,8 +490,8 @@ fn parse_tool_call(
             folder: args.optional(&["folder"], typed)?,
             unread_only: args.optional(&["unreadOnly", "unread_only"], typed)?,
             has_attachment: args.optional(&["hasAttachment", "has_attachment"], typed)?,
-            after: args.optional(&["after"], typed)?,
-            before: args.optional(&["before"], typed)?,
+            after: args.optional(&["after"], date_time)?,
+            before: args.optional(&["before"], date_time)?,
             mailbox_id: args.optional(&["mailboxId", "mailbox_id"], integer)?,
             limit: args.optional(&["limit"], list_limit)?,
             offset: args.optional(&["offset"], offset)?,
@@ -505,8 +505,8 @@ fn parse_tool_call(
             calendar_id: args.optional(&["calendarId", "calendar_id"], integer)?,
             owner_email: args.optional(&["ownerEmail", "owner_email"], typed)?,
             mailbox_id: args.optional(&["mailboxId", "mailbox_id"], integer)?,
-            after: args.optional(&["after", "start"], typed)?,
-            before: args.optional(&["before", "end"], typed)?,
+            after: args.optional(&["after", "start"], date_time)?,
+            before: args.optional(&["before", "end"], date_time)?,
             query: args.optional(&["query", "q"], typed)?,
             limit: args.optional(&["limit"], list_limit)?,
             offset: args.optional(&["offset"], offset)?,
@@ -518,8 +518,8 @@ fn parse_tool_call(
             ToolCall::CalendarGet(event_id, owner_email, mailbox_id)
         }
         "calendar_freebusy" => {
-            let start = args.required(&["start"], typed)?;
-            let end = args.required(&["end"], typed)?;
+            let start = args.required(&["start"], date_time)?;
+            let end = args.required(&["end"], date_time)?;
             ToolCall::CalendarFreeBusy(AgentCalendarFreeBusyRequest {
                 start,
                 end,
@@ -600,8 +600,8 @@ fn parse_tool_call(
                 title: args.optional(&["title"], typed)?,
                 description: args.optional(&["description"], typed)?,
                 location: args.optional(&["location"], typed)?,
-                start: args.optional(&["start"], typed)?,
-                end: args.optional(&["end"], typed)?,
+                start: args.optional(&["start"], date_time)?,
+                end: args.optional(&["end"], date_time)?,
                 all_day: args.optional(&["allDay", "all_day", "isAllDay"], typed)?,
                 timezone: args.optional(&["timezone", "timeZone"], typed)?,
                 status: args.optional(&["status"], typed)?,
@@ -724,6 +724,10 @@ impl Arguments {
 
 fn typed<T: serde::de::DeserializeOwned>(value: Value) -> Option<T> {
     serde_json::from_value(value).ok()
+}
+
+fn date_time(value: Value) -> Option<String> {
+    typed::<String>(value).filter(|raw| setjoin_contracts::rfc3339::parse_strict(raw).is_some())
 }
 
 fn choice(value: Value, allowed: &[&str]) -> Option<String> {
@@ -1325,6 +1329,49 @@ mod tests {
     }
 
     #[test]
+    fn timestamps_are_checked_before_dispatch_including_aliases() {
+        let good = "2024-02-29T01:02:03.123+05:30";
+        for (tool, keys, base) in [
+            ("mail_search", &["after", "before"][..], json!({})),
+            (
+                "calendar_list",
+                &["after", "before", "start", "end"][..],
+                json!({}),
+            ),
+            (
+                "calendar_freebusy",
+                &["start", "end"][..],
+                json!({"start":good,"end":good}),
+            ),
+            (
+                "calendar_propose_mutate",
+                &["start", "end"][..],
+                json!({"action":"create"}),
+            ),
+        ] {
+            for key in keys {
+                let mut args = base.clone();
+                args[*key] = json!(good);
+                assert!(parse(tool, args.clone()).is_ok());
+                for bad in [
+                    "",
+                    "  ",
+                    "invalid",
+                    "2025-02-29T00:00:00Z",
+                    "2026-01-01T00:00:00",
+                    "2024-01-01T24:00:00Z",
+                ] {
+                    args[*key] = json!(bad);
+                    assert!(matches!(
+                        parse(tool, args.clone()),
+                        Err(AgentError::InvalidArgument(_))
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn malformed_arguments_never_default_or_drop_members() {
         for (name, args) in [
             ("mail_search", json!({"query":"one","q":"one"})),
@@ -1348,7 +1395,7 @@ mod tests {
             ),
             (
                 "calendar_freebusy",
-                json!({"start":"a","end":"b","calendarIds":[1,false]}),
+                json!({"start":"2024-01-01T00:00:00Z","end":"2024-01-02T00:00:00Z","calendarIds":[1,false]}),
             ),
             (
                 "mail_send",

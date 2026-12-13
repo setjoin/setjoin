@@ -48,7 +48,7 @@ PID 1 passes only the projections below to the service.
 | File | Contents |
 | --- | --- |
 | `setjoind.env` | HTTP settings, protocol knobs, worker selection, control socket, WORM, TLS cache, trace identity and feature switches |
-| `setjoind-auth.env` | Root-owned mode 0600 signing, auth, setup, worker, audit, encryption, metrics and backup settings |
+| `setjoind-auth.env` | Root-owned mode 0600 signing (including `APPROVAL_LINK_SECRET`), auth, setup, worker, audit, encryption, metrics and backup settings |
 | `federation.env` | Application, direct listener and worker connections, federation settings and configured LiveKit connection |
 | `storage.env` | S3 or MinIO endpoint and credentials independent of SMTP |
 | `smtp.env` | Mail policies, derived link-protection keys, TLS paths and credential tiers needed for SMTP |
@@ -186,7 +186,9 @@ restoration fails. Recovery compares the resulting files, service, socket
 activation and enablement with the receipt before retiring it.
 Use `upgrade.sh recover` to complete restoration and
 `upgrade.sh rollback` to undo a completed refresh of the same binary release.
-The source config remains operator-owned. For signed binary recovery use
+The source config remains operator-owned. If it lacks `APPROVAL_LINK_SECRET`,
+refresh reuses the private projection's signing key or generates one on first
+adoption. Reinstall preserves that key. For signed binary recovery use
 `status`, `evidence` and `activate-previous --reason TEXT`.
 
 ## Native SMTP deployment (#501 / #526)

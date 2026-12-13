@@ -92,6 +92,19 @@ def prepare(db, require):
     live = db.sql(LIVE + " ORDER BY 1,2", role=worker)
     require("report-测试.pdf" in retired and "before334-leave" in retired)
     require("before334-guest" in live and "not-json" in live and "approval_applied" in live)
+    # A V333 decision may omit consumer_type. Its request must still exist.
+    orphan = """channel='approval_decided' AND payload='{"request_id":9223372036854775807,"status":"approved"}'"""
+    db.sql("""
+        INSERT INTO public.notify_intents(channel,payload)
+        VALUES ('approval_decided','{"request_id":9223372036854775807,"status":"approved"}')
+    """, role=worker)
+    db.apply("V334 requires reconciliation of inconsistent approval intents")
+    require(db.ledger() == ledger)
+    require(db.sql("SELECT to_regclass('public.retired_approval_records') IS NULL") == "t")
+    require(db.sql(INVENTORY + " ORDER BY 1,2", role=worker) == retired)
+    require(db.sql(LIVE + " ORDER BY 1,2", role=worker) == live)
+    require(db.sql("SELECT count(*) FROM notify_intents WHERE " + orphan, role=worker) == "1")
+    db.sql("DELETE FROM notify_intents WHERE " + orphan, role=worker)
     return ledger, retired, live
 
 

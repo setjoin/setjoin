@@ -271,14 +271,7 @@ pub(super) async fn delete(
         return write_failed(&r, &c, id);
     };
     match crate::dav::destroy(tx, user, calendar, event_id, operation).await {
-        CommandOutcome::Committed(raw) => {
-            let result = serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
-            if result["destroyed"] == json!([event_id]) && result["notDestroyed"] == json!({}) {
-                reply(204, String::new(), None, c.scheme, id)
-            } else {
-                write_failed(&r, &c, id)
-            }
-        }
+        CommandOutcome::Committed(()) => reply(204, String::new(), None, c.scheme, id),
         CommandOutcome::Unknown { .. } => crate::http::unknown_outcome(c.scheme, &id),
         CommandOutcome::RolledBack(_) => write_failed(&r, &c, id),
     }

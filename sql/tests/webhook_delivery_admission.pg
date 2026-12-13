@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(27);
+SELECT plan(33);
 SELECT count(*) AS webhook_baseline FROM rust_operation_receipts
  WHERE family='webhook' AND command='dispatch' \gset
 
@@ -53,6 +53,11 @@ SELECT is((SELECT count(*)::integer FROM webhook_deliveries WHERE event_id LIKE 
   'settlement clears every owned lease');
 SELECT is(jsonb_array_length(webhook_delivery_claim(gen_random_uuid(),100,NULL)),0,
   'success rows are never reclaimed');
+DELETE FROM webhook_deliveries WHERE subscription_id=:subscription_id AND event_id='admission-1'
+RETURNING request_body AS original_body \gset
+SELECT throws_ok(format($sql$INSERT INTO webhook_deliveries(subscription_id,event_id,event_type,request_body,attempt,status)
+  VALUES(%s,'admission-1','user.deleted',%L::jsonb || '{"time":"new"}',0,'pending')$sql$,:subscription_id,:'original_body'),
+  'BZ301','webhook event key already has a different payload','other producers cannot change time after pruning');
 
 INSERT INTO webhook_deliveries(subscription_id,event_id,event_type,request_body,attempt,status)
 VALUES(:subscription_id,'inactive-head','user.deleted','{"specversion":"1.0","id":"inactive-head","type":"user.deleted"}',0,'pending');
@@ -68,7 +73,7 @@ SELECT is(jsonb_array_length(:'first_claim'::jsonb),1,'first worker atomically o
 SELECT is((:'first_claim'::jsonb->0->>'operation')::uuid,
           (SELECT public.webhook_delivery_operation(d) FROM webhook_deliveries d
             WHERE subscription_id=:subscription_id AND event_id='inactive-head'),
-          'claim identifies the exact body and subscription for later settlement');
+          'claim identifies the stable event and subscription for later settlement');
 SELECT ok((SELECT lease_expires_at-statement_timestamp()>interval '40 seconds'
              FROM webhook_deliveries WHERE event_id='inactive-head'),
   '45 second database lease exceeds the 30 second HTTP plus 5 second settlement bounds');
@@ -111,6 +116,27 @@ SELECT is((SELECT count(*) FROM rust_operation_receipts
             WHERE family='webhook' AND command='dispatch'),
           :webhook_baseline::bigint+10000,
           'inactive, crashed, refused and retryable attempts add no receipts');
+
+INSERT INTO webhook_deliveries(subscription_id,event_id,event_type,request_body,attempt,status)
+VALUES(:subscription_id,'mailwork','user.deleted','{"source":"urn:setjoin:mailwork","time":"old","data":{"n":1}}',0,'pending');
+SELECT webhook_delivery_claim(:'lease_worker_one',1,'mailwork') AS mailwork_claim \gset
+SELECT ok(webhook_delivery_complete((:'mailwork_claim'::jsonb->0->>'id')::bigint,:'lease_worker_one',true,false,204),
+          'the compatibility API commits both markers');
+SELECT ok(EXISTS (SELECT FROM webhook_deliveries d JOIN rust_operation_receipts r
+          ON r.operation_id=webhook_delivery_payload(d)
+          WHERE d.subscription_id=:subscription_id AND d.event_id='mailwork'
+            AND r.family='webhook' AND r.command='dispatch_payload'),'payload evidence is opaque and scoped');
+DELETE FROM webhook_deliveries WHERE subscription_id=:subscription_id AND event_id='mailwork';
+INSERT INTO webhook_deliveries(subscription_id,event_id,event_type,request_body,attempt,status)
+VALUES(:subscription_id,'mailwork','user.deleted','{"source":"urn:setjoin:mailwork","time":"new","data":{"n":1}}',0,'pending');
+SELECT is((SELECT count(*) FROM webhook_deliveries WHERE subscription_id=:subscription_id AND event_id='mailwork'),
+          0::bigint,'regenerating mailwork time after pruning does not enqueue a second delivery');
+SELECT throws_ok(format($sql$INSERT INTO webhook_deliveries(subscription_id,event_id,event_type,request_body,attempt,status)
+  VALUES(%s,'mailwork','user.deleted','{"source":"urn:setjoin:mailwork","time":"new","data":{"n":2}}',0,'pending')$sql$,:subscription_id),
+  'BZ301','webhook event key already has a different payload','changed data rejected after pruning');
+SELECT throws_ok(format($sql$INSERT INTO webhook_deliveries(subscription_id,event_id,event_type,request_body,attempt,status)
+  VALUES(%s,'mailwork','user.updated','{"source":"urn:setjoin:mailwork","time":"new","data":{"n":1}}',0,'pending')$sql$,:subscription_id),
+  'BZ301','webhook event key already has a different payload','changed type rejected after pruning');
 
 SELECT * FROM finish();
 ROLLBACK;
