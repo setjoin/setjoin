@@ -74,7 +74,7 @@ def assert_source_parity():
         332: (b"drive_file_put_version",),
     }
     counts = {321: 16, 322: 20, 323: 12, 324: 6, 327: 1, 328: 2, 329: 1,
-              330: 1, 331: 1, 332: 1, 333: 4, 334: 26, 335: 33}
+              330: 1, 331: 1, 332: 1, 333: 4, 334: 26, 335: 33, 336: 3}
     latest = {}
     for version in range(321, HEAD + 1):
         migration = MIGRATIONS[version].read_bytes()
@@ -689,7 +689,7 @@ class Rehearsal:
                 capture_output=True, text=True, timeout=30,
             ))
             revoked = True
-            self.apply("V320 preflight refused: row security is still active")
+            self.apply("native-RLS role posture incomplete: setjoin_worker")
             require([line.split("|")[0] for line in self.ledger()] == ["318", "319"])
             require(self.sql(LEGACY_USER_COLUMN) == "t")
         finally:

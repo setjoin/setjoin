@@ -393,9 +393,7 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- Source: sql/reducers/approval_request_cancel.sql
--- Personal withdrawal is requester-only. Identity transitions and mailbox
--- purges have dedicated cancellation procedures.
+-- Source: sql/reducers/approval_request_cancel.sql (approval_request_cancel)
 CREATE OR REPLACE FUNCTION approval_request_cancel(
   p_request_id bigint, p_actor bigint
 ) RETURNS text LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$

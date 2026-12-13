@@ -63,7 +63,9 @@ LIVE = """
 
 ARCHIVED = """
     SELECT record_kind, record_data FROM retired_approval_records
-      WHERE record_kind <> 'receipt' OR blob_sha256 = record_data->>'blob_sha256'
+      WHERE (record_kind <> 'receipt' OR blob_sha256 = record_data->>'blob_sha256')
+        AND record_kind NOT IN ('upgrade_intent', 'upgrade_event')
+        AND COALESCE(record_data->>'consumer_type', '') <> 'system_upgrade'
 """
 
 
