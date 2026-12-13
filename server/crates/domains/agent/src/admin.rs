@@ -123,14 +123,16 @@ fn map_failure(failure: StatementFailure) -> AgentError {
 }
 
 fn parse_json_rows<T: DeserializeOwned>(rows: &[Row]) -> Result<T, StatementFailure> {
-    let row = rows
-        .first()
-        .ok_or_else(|| invalid_result("missing reducer response row"))?;
+    use setjoin_contracts::json::{parse_json, Object};
+    let [row] = rows else {
+        return Err(invalid_result("expected one reducer response row"));
+    };
     let raw: String = row
         .try_get(0)
         .map_err(|_| invalid_result("invalid reducer text column"))?;
-    serde_json::from_str::<T>(&raw)
-        .map_err(|e| invalid_result(&format!("invalid reducer JSON payload: {e}")))
+    parse_json::<Object<T>>(raw.as_bytes())
+        .map(|Object(value)| value)
+        .map_err(|_| invalid_result("invalid reducer JSON payload"))
 }
 
 fn trim_opt(s: Option<&str>) -> Option<String> {

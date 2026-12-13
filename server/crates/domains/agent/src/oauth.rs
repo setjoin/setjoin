@@ -15,7 +15,6 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Value};
 use setjoin_authz::auth_authority::{AgentTokenMintRequest, AuthAuthority};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
-use setjoin_contracts::ids::OperationId;
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq;
 
@@ -53,16 +52,14 @@ pub struct OAuthError {
     pub status: u16,
     pub error: &'static str,
     pub description: String,
-    pub operation: Option<OperationId>,
 }
 
 impl OAuthError {
-    pub fn unknown_outcome(operation: OperationId) -> Self {
+    pub fn unknown_outcome() -> Self {
         Self {
             status: 503,
             error: "server_error",
             description: "operation outcome unknown".into(),
-            operation: Some(operation),
         }
     }
 
@@ -71,7 +68,6 @@ impl OAuthError {
             status: 400,
             error: "invalid_request",
             description: desc.into(),
-            operation: None,
         }
     }
 
@@ -80,7 +76,6 @@ impl OAuthError {
             status: 401,
             error: "invalid_client",
             description: desc.into(),
-            operation: None,
         }
     }
 
@@ -89,7 +84,6 @@ impl OAuthError {
             status: 403,
             error: "unauthorized_client",
             description: desc.into(),
-            operation: None,
         }
     }
 
@@ -98,7 +92,6 @@ impl OAuthError {
             status: 400,
             error: "invalid_grant",
             description: desc.into(),
-            operation: None,
         }
     }
 
@@ -107,7 +100,6 @@ impl OAuthError {
             status: 400,
             error: "invalid_scope",
             description: desc.into(),
-            operation: None,
         }
     }
 
@@ -116,7 +108,6 @@ impl OAuthError {
             status: 400,
             error: "unsupported_grant_type",
             description: desc.into(),
-            operation: None,
         }
     }
 
@@ -125,7 +116,6 @@ impl OAuthError {
             status,
             error: "access_denied",
             description: desc.into(),
-            operation: None,
         }
     }
 
@@ -134,7 +124,6 @@ impl OAuthError {
             status: 500,
             error: "server_error",
             description: desc.into(),
-            operation: None,
         }
     }
 
@@ -157,7 +146,9 @@ impl OAuthError {
             }
             AgentError::NotFound(msg) => Self::invalid_grant(msg),
             AgentError::StepUpRequired { .. } => Self::access_denied(403, "step-up required"),
-            AgentError::UnknownOutcome(operation) => Self::unknown_outcome(operation),
+            AgentError::UnknownOutcome(_) | AgentError::UnknownExecution(_) => {
+                Self::unknown_outcome()
+            }
             AgentError::Unavailable(_) => Self::server_error(crate::SERVICE_UNAVAILABLE_DETAIL),
         }
     }
@@ -941,7 +932,7 @@ mod tests {
             .expect_err("unknown commit is never success");
         let oauth = OAuthError::from_agent_error(error);
         assert_eq!(oauth.status, 503);
-        assert_eq!(oauth.operation, Some(operation));
+        assert_eq!(oauth, OAuthError::unknown_outcome());
         assert_eq!(oauth.error, "server_error");
         assert_eq!(oauth.description, "operation outcome unknown");
     }

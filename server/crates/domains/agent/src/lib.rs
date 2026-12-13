@@ -52,6 +52,8 @@ pub enum AgentError {
     NotFound(String),
     Conflict(String),
     UnknownOutcome(OperationId),
+    /// Only a confirmed execution may expose its durable operation ID.
+    UnknownExecution(OperationId),
     Unavailable(String),
 }
 
@@ -162,10 +164,11 @@ pub async fn is_feature_enabled(tx: &TxFactory) -> Result<bool, AgentError> {
         .run_public_read_contract(&sql::AGENT_FEATURE_ENABLED, &[])
         .await
         .map_err(AgentError::from_failure)?;
-    Ok(rows
-        .first()
-        .and_then(|r| r.try_get::<_, bool>(0).ok())
-        .unwrap_or(false))
+    let invalid = || AgentError::Unavailable("invalid agent feature flag".into());
+    let [row] = rows.as_slice() else {
+        return Err(invalid());
+    };
+    row.try_get(0).map_err(|_| invalid())
 }
 
 pub(crate) fn unwrap_user_outcome<T>(
@@ -179,14 +182,14 @@ pub(crate) fn unwrap_user_outcome<T>(
 }
 
 pub(crate) fn parse_reducer_json(rows: &[setjoin_pg::Row]) -> Result<Value, StatementFailure> {
-    rows.first()
-        .and_then(|r| r.try_get::<_, String>(0).ok())
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .ok_or_else(|| StatementFailure {
-            sqlstate: None,
-            hint: None,
-            message: "missing agent reducer JSON result".into(),
-        })
+    let invalid = || StatementFailure {
+        sqlstate: None,
+        hint: None,
+        message: "invalid agent reducer JSON result".into(),
+    };
+    let [row] = rows else { return Err(invalid()) };
+    let raw: String = row.try_get(0).map_err(|_| invalid())?;
+    setjoin_contracts::json::parse_json(raw.as_bytes()).map_err(|_| invalid())
 }
 
 pub fn parse_reducer_json_owned(rows: Vec<setjoin_pg::Row>) -> Result<Value, StatementFailure> {

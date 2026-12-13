@@ -529,6 +529,71 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
         .unwrap();
     assert_eq!(dom_policy.status(), 403);
 
+    let receipts_before_crud = crate::common::operation_receipts(&owner).await.unwrap();
+    for (method, path, body) in [
+        (
+            reqwest::Method::PUT,
+            "feature",
+            r#"{"enabled":true,"extra":1}"#,
+        ),
+        (
+            reqwest::Method::PUT,
+            "feature",
+            r#"{"enabled":false,"\u0065nabled":true}"#,
+        ),
+        (
+            reqwest::Method::PUT,
+            "policy",
+            r#"{"maxScopes":["mail:read"],"extra":1}"#,
+        ),
+        (
+            reqwest::Method::POST,
+            "clients",
+            r#"{"clientId":"test","clientName":"Test","redirectUris":["http://127.0.0.1:43210/test"],"allowedScopes":["mail:read"],"extra":1}"#,
+        ),
+        (
+            reqwest::Method::POST,
+            "clients/revoke",
+            r#"{"clientId":"test","extra":1}"#,
+        ),
+        (
+            reqwest::Method::POST,
+            "grants/00000000-0000-0000-0000-000000000001/revoke",
+            r#"{"extra":1}"#,
+        ),
+        (
+            reqwest::Method::POST,
+            "grants/00000000-0000-0000-0000-000000000001/revoke",
+            "[null]",
+        ),
+    ] {
+        let response = client
+            .request(method, format!("{base}/api/admin/agent/{path}"))
+            .bearer_auth(&org_admin_jwt)
+            .header("sec-fetch-site", "same-origin")
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{path} accepted {body}");
+        assert!(!response.headers().contains_key("x-operation-id"));
+    }
+    for path in [
+        "grants?userId=invalid",
+        "grants?limit=1&%6cimit=2",
+        "audit?offset=bad",
+        "audit?userId=1&userId=2",
+    ] {
+        let response = client
+            .get(format!("{base}/api/admin/agent/{path}"))
+            .bearer_auth(&org_admin_jwt)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{path}");
+    }
+
     // 3. Org admin enables feature.agent_access -> DTO conformance + policy & allowlist CRUD
     let feat_on_resp = client
         .put(format!("{base}/api/admin/agent/feature"))
@@ -540,6 +605,7 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
         .await
         .unwrap();
     assert_eq!(feat_on_resp.status(), 200);
+    assert!(!feat_on_resp.headers().contains_key("x-operation-id"));
     let feat_on: AdminAgentFeatureSetResponse = feat_on_resp.json().await.unwrap();
     assert!(feat_on.feature_enabled);
 
@@ -669,6 +735,11 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
     let ov: AdminAgentOverviewResponse = ov_resp.json().await.unwrap();
     assert!(ov.feature_enabled);
     assert!(ov.clients.iter().any(|c| c.client_id == "admin-gov-cli"));
+
+    assert_eq!(
+        crate::common::operation_receipts(&owner).await.unwrap(),
+        receipts_before_crud
+    );
 
     // 4. Mint Super Admin personal PAT + OAuth 2.1 agent_access JWT -> MUST be rejected on ALL /api/admin/agent/* routes!
     let (admin_sja, _admin_grant_id) = mint_personal_grant(
@@ -1066,6 +1137,16 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
         .await
         .unwrap();
     assert_eq!(super_export_denied.status(), 403);
+
+    let duplicate_format = client
+        .get(format!(
+            "{base}/api/admin/agent/audit/export?format=csv&format=json&reason=review"
+        ))
+        .bearer_auth(&ou_audit_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(duplicate_format.status(), 400);
 
     let export_missing_reason = client
         .get(format!("{base}/api/admin/agent/audit/export?format=csv"))

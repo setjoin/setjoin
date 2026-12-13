@@ -30,6 +30,7 @@ DECLARE
   v_result_summary JSONB := '{}'::JSONB;
   v_error_detail TEXT := NULL;
   v_imip_payload JSONB := NULL;
+  v_operation_id UUID;
   v_err_state TEXT;
   v_err_msg TEXT;
   v_err_hint TEXT;
@@ -1030,7 +1031,21 @@ BEGIN
          result_summary = v_result_summary,
          error_detail = v_error_detail
    WHERE id = v_act.id
-     AND user_id = p_user_id;
+     AND user_id = p_user_id
+     AND status = 'executing'
+   RETURNING * INTO STRICT v_act;
+
+  -- The winning claim holds the action lock through COMMIT. Keep this
+  -- outside the domain savepoint so a missing receipt aborts the effect.
+  -- Match the Rust confirm-approve envelope using PostgreSQL's canonical UUID.
+  IF v_final_status IN ('executed', 'awaiting_org_approval') THEN
+    INSERT INTO public.rust_operation_receipts (operation_id, family, command)
+    VALUES (
+      left(encode(sha256(convert_to('agent-op:confirm-approve:' || v_act.id::text, 'UTF8')), 'hex'), 32)::uuid,
+      'agent', 'pending_action.execute'
+    )
+    RETURNING operation_id INTO STRICT v_operation_id;
+  END IF;
 
   INSERT INTO public.agent_audit_log (
     user_id, agent_grant_id, client_id, surface, tool_or_action,

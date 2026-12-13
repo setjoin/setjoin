@@ -206,6 +206,7 @@ pub struct AdminAgentAuditResponse {
 
 /// Request to enable or disable feature.agent_access organization-wide.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminAgentFeatureSetRequest {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -266,6 +267,7 @@ pub struct AdminAgentGrantItem {
 
 /// Optional justification for admin emergency revocation of a user AgentGrant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminAgentGrantRevokeRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -334,6 +336,7 @@ pub struct AdminAgentOAuthClientResponse {
 
 /// Request to revoke an OAuth 2.1 client and optionally cascade-revoke its active grants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminAgentOAuthClientRevokeRequest {
     #[serde(rename = "clientId")]
     pub client_id: String,
@@ -360,6 +363,7 @@ pub struct AdminAgentOAuthClientRevokeResponse {
 
 /// Request to add or update an admin-allowlisted OAuth 2.1 client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminAgentOAuthClientUpsertRequest {
     #[serde(rename = "clientId")]
     pub client_id: String,
@@ -422,6 +426,7 @@ pub struct AdminAgentOverviewResponse {
 
 /// Request to update org-wide Agent Access scopes, CIMD policy, TTL caps, and retention.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminAgentPolicySetRequest {
     #[serde(rename = "maxScopes")]
     pub max_scopes: Vec<String>,

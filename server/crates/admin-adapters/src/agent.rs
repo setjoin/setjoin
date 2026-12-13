@@ -49,7 +49,7 @@ use setjoin_authz::{
     },
     token::KeySource,
 };
-use setjoin_contracts::ids::ActorId;
+use setjoin_contracts::ids::{ActorId, OperationId};
 use setjoin_http_wire::{input, problem::Problem, response};
 use setjoin_pg::{AppPool, WorkerPool};
 use std::collections::BTreeMap;
@@ -359,12 +359,14 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                                 setjoin_agent::actions::ConfirmExecution::ExecuteMailSendWorker {
                                     action_id: clean_id,
                                     submit_cap,
+                                    operation,
                                 },
                             ) => {
                                 worker_claim_and_execute_mail_send(
                                     &worker,
                                     &submit_cap,
                                     &clean_id,
+                                    operation,
                                     &client_ip,
                                 )
                                 .await
@@ -542,6 +544,7 @@ async fn worker_claim_and_execute_mail_send(
     worker: &WorkerPool,
     submit_cap: &setjoin_authz::principals::SubmitCapability,
     action_id: &str,
+    operation: OperationId,
     client_ip: &str,
 ) -> Result<setjoin_agent::actions::ConfirmDecisionOutcome, AgentError> {
     let mut wtx = worker
@@ -562,15 +565,15 @@ async fn worker_claim_and_execute_mail_send(
             return Err(AgentError::from_failure(failure));
         }
     };
-    let res = match setjoin_agent::parse_reducer_json_owned(rows) {
+    let mut execution = setjoin_agent::actions::ExecutionResult::default();
+    let res = match execution.decode(rows, action_id) {
         Ok(v) => v,
         Err(failure) => {
             let _ = wtx.rollback().await;
             return Err(AgentError::from_failure(failure));
         }
     };
-    wtx.commit().await.map_err(AgentError::from_failure)?;
-    setjoin_agent::actions::map_decide_reducer_result(&res)
+    execution.finish(wtx.commit_outcome(operation, res).await)
 }
 
 async fn handle_oauth_discovery(
@@ -1674,20 +1677,13 @@ fn raw_json_response(status: u16, json_body: String, proto: &'static str) -> Res
 }
 
 fn oauth_error_response(err: OAuthError, proto: &'static str) -> Response<Body> {
-    let operation = err.operation;
-    let err = if err.status >= 500 && operation.is_none() {
+    let err = if err.status >= 500 && err != OAuthError::unknown_outcome() {
         OAuthError::server_error(setjoin_agent::SERVICE_UNAVAILABLE_DETAIL)
     } else {
         err
     };
     let (status, body) = err.into_json();
-    let mut response = raw_json_response(status, body, proto);
-    if let Some(operation) = operation {
-        if let Ok(value) = HeaderValue::from_str(&setjoin_pg::operation_hex(operation)) {
-            response.headers_mut().insert("x-operation-id", value);
-        }
-    }
-    response
+    raw_json_response(status, body, proto)
 }
 
 fn sse_response(payload: String, proto: &'static str) -> Response<Body> {
@@ -1773,6 +1769,11 @@ impl AgentProblems<'_> {
             AgentError::Forbidden(msg) => self.error(403, "forbidden", &msg),
             AgentError::NotFound(msg) => self.error(404, "not_found", &msg),
             AgentError::Conflict(msg) => self.error(409, "conflict", &msg),
+            AgentError::UnknownExecution(operation) => response::unknown_effect(
+                &setjoin_pg::operation_hex(operation),
+                self.scheme,
+                self.request_id,
+            ),
             AgentError::UnknownOutcome(_) => {
                 response::unknown_outcome(self.scheme, self.request_id)
             }
@@ -1866,11 +1867,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_token_exchange_preserves_oauth_error_and_operation_header() {
-        let operation = setjoin_contracts::ids::OperationId([0x6e; 16]);
-        let response = oauth_error_response(OAuthError::unknown_outcome(operation), "https");
+    async fn unknown_token_exchange_preserves_oauth_error_without_operation_header() {
+        let response = oauth_error_response(OAuthError::unknown_outcome(), "https");
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(response.headers()["x-operation-id"], "6e".repeat(16));
+        assert!(!response.headers().contains_key("x-operation-id"));
         assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let error: Value = serde_json::from_slice(&body).unwrap();

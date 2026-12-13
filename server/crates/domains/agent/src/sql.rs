@@ -674,6 +674,25 @@ pub const PENDING_ACTION_GET: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+/// Admission needs only the immutable scope and current status. The reducer
+/// still performs the single-use claim and repeats the live grant checks.
+pub const PENDING_ACTION_DECISION_INPUT: SqlContract = SqlContract {
+    id: "agent.pending_action_decision_input",
+    domain: "agent",
+    sql: "SELECT agent_grant_id::text, required_scope, tool_name, target_mailbox_id, CASE WHEN status = 'pending' AND expires_at <= now() THEN 'expired' ELSE status END FROM public.agent_pending_actions WHERE user_id = $1 AND id = $2::text::uuid",
+    params: &[Type::INT8, Type::TEXT],
+    columns: &[
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::named("required_scope", Type::TEXT),
+        ColumnSpec::named("tool_name", Type::TEXT),
+        ColumnSpec::named("target_mailbox_id", Type::INT8),
+        ColumnSpec::unnamed(Type::TEXT),
+    ],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const PENDING_ACTION_REJECT: SqlContract = SqlContract {
     id: "agent.pending_action_reject",
     domain: "agent",
@@ -1003,6 +1022,7 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     DRIVE_WRITE_DRAFT,
     PENDING_ACTION_STAGE,
     PENDING_ACTION_GET,
+    PENDING_ACTION_DECISION_INPUT,
     PENDING_ACTION_REJECT,
     PENDING_ACTION_CLAIM_AND_EXECUTE,
     PENDING_ACTION_CLAIM_AND_EXECUTE_MAILBOX,
