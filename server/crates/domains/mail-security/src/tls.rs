@@ -74,7 +74,7 @@ pub fn go_marshal(value: &Value) -> String {
 
 // ---- outbound TLS policy ----
 
-/// `validateTLSPolicyRequest`: the 400 detail, or `None` when valid.
+/// Return the validation detail for a 400 response. Quote invalid modes as JSON strings.
 pub fn validate_policy(
     enforce: &Option<Vec<String>>,
     skip: &Option<Vec<String>>,
@@ -92,7 +92,7 @@ pub fn validate_policy(
     if mode != "enforce" && mode != "opportunistic" {
         return Some(format!(
             "global_mode must be 'enforce' or 'opportunistic', got {}",
-            setjoin_contracts::go_quote::quote(mode.as_bytes())
+            s(mode)
         ));
     }
     None

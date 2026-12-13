@@ -1,10 +1,7 @@
-//! Go's `internal/received`: the `Received:` chain of an RFC 822 header block as a delivery
-//! trace. Input is untrusted, so this is a port of exactly what `net/textproto`'s
-//! `ReadMIMEHeader`, `net/mail`'s `ParseDate` (RFC 5322 layouts, `time.Parse` quirks) and the
-//! five RE2 patterns do, not a general parser. `Local` is read as UTC (the frozen
-//! deployment's zone): a zone abbreviation the process does not know leaves the wall clock
-//! as UTC, a numeric zone shifts it.
-use regex::bytes::Regex;
+//! Inbound trace from the Received fields of a message header block.
+//! Header names are ASCII. Unfold only field values, leaving opaque body bytes
+//! alone. Numeric zones shift wall time to UTC. Named zones are treated as UTC.
+use regex::Regex;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -17,10 +14,10 @@ const MAX_LINE_LEN: usize = 4096;
 pub struct Identity(pub HashSet<String>);
 
 impl Identity {
-    /// Go's `serverIdentityHostnames`: `mailserver`, the host name and each internal domain.
+    /// Include the local mail server, configured host and each internal domain.
     pub fn from_config(hostname: &str, internal_domains: &str) -> Identity {
         let mut set = HashSet::from(["mailserver".to_owned()]);
-        let clean = |s: &str| go_trim_space(s.as_bytes()).to_lowercase();
+        let clean = |s: &str| s.trim().to_ascii_lowercase();
         for name in std::iter::once(hostname).chain(internal_domains.split(',')) {
             let name = clean(name);
             if !name.is_empty() {
@@ -30,63 +27,11 @@ impl Identity {
         Identity(set)
     }
     fn matches(&self, host: &str) -> bool {
-        !host.is_empty() && self.0.contains(&host.to_lowercase())
+        !host.is_empty() && self.0.contains(&host.to_ascii_lowercase())
     }
 }
 
-// ---- strings / unicode helpers ----
-
-fn is_go_space(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{85}' | '\u{a0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
-    )
-}
-
-/// `strings.TrimSpace` over bytes: invalid UTF-8 bytes are never space and are kept.
-fn go_trim_space(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(trim_space_bytes(bytes)).into_owned()
-}
-fn trim_space_bytes(bytes: &[u8]) -> &[u8] {
-    let mut start = 0;
-    while start < bytes.len() {
-        let width = utf8_width(&bytes[start..]);
-        match std::str::from_utf8(&bytes[start..start + width])
-            .ok()
-            .and_then(|s| s.chars().next())
-        {
-            Some(c) if is_go_space(c) => start += width,
-            _ => break,
-        }
-    }
-    let mut end = bytes.len();
-    while end > start {
-        let mut at = end - 1;
-        while at > start && end - at < 4 && (bytes[at] & 0xc0) == 0x80 {
-            at -= 1;
-        }
-        match std::str::from_utf8(&bytes[at..end])
-            .ok()
-            .and_then(|s| s.chars().next())
-        {
-            Some(c) if is_go_space(c) => end = at,
-            _ => break,
-        }
-    }
-    &bytes[start..end]
-}
-/// Width of the first rune (1 for an invalid byte), as `utf8.DecodeRune`.
-fn utf8_width(bytes: &[u8]) -> usize {
-    for n in 1..=bytes.len().min(4) {
-        if std::str::from_utf8(&bytes[..n]).is_ok() {
-            return n;
-        }
-    }
-    1
-}
-
-// ---- net/textproto ReadMIMEHeader ----
+// ---- RFC 5322 header fields ----
 
 fn valid_field_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c)
@@ -104,15 +49,13 @@ fn trim_ws(mut s: &[u8]) -> &[u8] {
     s
 }
 
-/// The values of every `Received` key, in order, as `ReadMIMEHeader` stores them. A reader
-/// error keeps what was read before it; with nothing read the trace is empty either way.
+/// Unfold Received fields in wire order. Keep fields preceding a malformed header.
 fn received_values(raw: &[u8]) -> Vec<Vec<u8>> {
     let raw = &raw[..raw.len().min(MAX_HEADER_BYTES)];
     if matches!(raw.first(), Some(b' ' | b'\t')) {
         return vec![];
     }
-    // `bufio.Reader.ReadLine`: split on LF, drop one CR before it; a final unterminated
-    // line counts, an empty tail is EOF.
+    // Handle LF and CRLF, including a final line without a terminator.
     let mut lines: Vec<&[u8]> = Vec::new();
     let mut rest = raw;
     while !rest.is_empty() {
@@ -138,7 +81,6 @@ fn received_values(raw: &[u8]) -> Vec<Vec<u8>> {
             kv.extend_from_slice(trim_ws(lines[i]));
             i += 1;
         }
-        // Go's loop also continues when the next line is whitespace only.
         let Some(colon) = kv.iter().position(|b| *b == b':') else {
             break;
         };
@@ -161,7 +103,7 @@ fn received_values(raw: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
-// ---- net/mail ParseDate over time.Parse ----
+// ---- Mail header dates ----
 
 #[derive(Clone, Copy, PartialEq)]
 enum Zone {
@@ -205,7 +147,7 @@ fn layouts() -> &'static Vec<Layout> {
 fn is_digit(s: &[u8], i: usize) -> bool {
     s.get(i).is_some_and(u8::is_ascii_digit)
 }
-/// `time.getnum`.
+/// Parse one or two digits, requiring two for fixed-width fields.
 fn getnum(s: &[u8], fixed: bool) -> Option<(i64, &[u8])> {
     if !is_digit(s, 0) {
         return None;
@@ -222,7 +164,7 @@ fn getnum(s: &[u8], fixed: bool) -> Option<(i64, &[u8])> {
         &s[2..],
     ))
 }
-/// `time.atoi`: optional sign, then digits only.
+/// Allow an optional sign followed by decimal digits.
 fn atoi(s: &[u8]) -> Option<i64> {
     let (neg, digits) = match s.first() {
         Some(b'-') => (true, &s[1..]),
@@ -235,7 +177,7 @@ fn atoi(s: &[u8]) -> Option<i64> {
     let n: i64 = std::str::from_utf8(digits).ok()?.parse().ok()?;
     Some(if neg { -n } else { n })
 }
-/// `time.skip` for a literal that is one run of non-space characters or one space.
+/// Match a literal prefix, treating runs of spaces as one.
 fn skip<'a>(mut value: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
     let mut prefix = prefix;
     while let Some(&p) = prefix.first() {
@@ -279,7 +221,7 @@ fn days_in(month: i64, year: i64) -> i64 {
         _ => 31,
     }
 }
-/// `time.parseSignedOffset`: the length consumed, 0 when it does not apply.
+/// Length of a signed offset in a zone abbreviation.
 fn signed_offset(value: &[u8]) -> usize {
     if !matches!(value.first(), Some(b'-' | b'+')) {
         return 0;
@@ -296,7 +238,7 @@ fn signed_offset(value: &[u8]) -> usize {
         _ => 0,
     }
 }
-/// `time.parseTimeZone`: the length of the zone name at the start of `value`.
+/// Length of the zone name at the start of the value.
 fn parse_time_zone(value: &[u8]) -> Option<usize> {
     if value.len() < 3 {
         return None;
@@ -411,7 +353,7 @@ fn parse_with(layout: &Layout, date: &[u8]) -> Option<Instant> {
             }
             let hr = getnum(&value[1..3], true)?.0;
             let mm = getnum(&value[3..5], true)?.0;
-            // Go's own range test uses `>` so a 24 hour or 60 minute offset is accepted.
+            // Mail date inputs include 24-hour and 60-minute offsets.
             if hr > 24 || mm > 60 {
                 return None;
             }
@@ -446,7 +388,7 @@ fn parse_with(layout: &Layout, date: &[u8]) -> Option<Instant> {
     Some((secs, nanos as u32))
 }
 
-/// `net/mail.ParseDate`.
+/// Read a Received date with an optional trailing comment.
 fn parse_date(text: &[u8]) -> Option<Instant> {
     let text = replace_crlf(text);
     if text.contains(&b'\r') {
@@ -476,7 +418,7 @@ fn parse_date(text: &[u8]) -> Option<Instant> {
             }
         }
     }
-    // skipCFWS: only an unterminated comment is an error.
+    // Reject an unterminated comment, including nested comments.
     p = &p[trim_sp(p)..];
     while p.first() == Some(&b'(') {
         p = &p[1..];
@@ -526,7 +468,7 @@ struct Hop {
     tls_active: bool,
     is_our_infra: bool,
     parse_ok: bool,
-    raw_line: Vec<u8>,
+    raw_line: String,
 }
 
 struct Patterns {
@@ -539,54 +481,60 @@ struct Patterns {
 fn patterns() -> &'static Patterns {
     static P: OnceLock<Patterns> = OnceLock::new();
     P.get_or_init(|| {
-        // RE2 `\s` is [\t\n\f\r ] and `\b` is the ASCII word boundary.
+        // Use ASCII whitespace, keyword case and word boundaries.
         let sp = r"[\t\n\f\r ]";
         let word = r"[A-Za-z0-9.\-_]";
         Patterns {
-            from: Regex::new(&format!(r"(?i)(?-u:\b)from{sp}+({word}{{1,253}})")).expect("re"),
-            by: Regex::new(&format!(r"(?i)(?-u:\b)by{sp}+({word}{{1,253}})")).expect("re"),
-            with: Regex::new(&format!(r"(?i)(?-u:\b)with{sp}+([A-Za-z0-9()/\-]{{1,40}})"))
+            from: Regex::new(&format!(r"(?i-u:\bfrom){sp}+({word}{{1,253}})")).expect("re"),
+            by: Regex::new(&format!(r"(?i-u:\bby){sp}+({word}{{1,253}})")).expect("re"),
+            with: Regex::new(&format!(r"(?i-u:\bwith){sp}+([A-Za-z0-9()/\-]{{1,40}})"))
                 .expect("re"),
             ip: Regex::new(r"\[([0-9a-fA-F:.]{3,45})\]").expect("re"),
             rdns: Regex::new(&format!(
-                r"(?i)from{sp}+{word}+{sp}+\(({word}{{1,253}}){sp}"
+                r"(?i-u:from){sp}+{word}+{sp}+\(({word}{{1,253}}){sp}"
             ))
             .expect("re"),
         }
     })
 }
-fn capture(re: &Regex, body: &[u8]) -> Option<String> {
-    re.captures(body)
-        .map(|c| String::from_utf8_lossy(&c[1]).into_owned())
+fn capture<'a>(re: &Regex, body: &'a str) -> Option<&'a str> {
+    let token = re.captures(body)?.get(1)?;
+    // A non-ASCII letter must not turn a Unicode name into a shorter
+    // ASCII host or a misleading TLS protocol hint.
+    if body[token.end()..]
+        .chars()
+        .next()
+        .is_some_and(|c| !c.is_ascii() && c.is_alphanumeric())
+    {
+        return None;
+    }
+    Some(token.as_str())
 }
 
-fn parse_line(index: usize, line: &[u8]) -> Hop {
-    let line = &line[..line.len().min(MAX_LINE_LEN)];
+fn parse_line(index: usize, line: &str) -> Hop {
+    let line = &line[..line.floor_char_boundary(MAX_LINE_LEN)];
     let p = patterns();
-    let (body, ts) = match line.iter().position(|b| *b == b';') {
-        Some(i) => (&line[..i], &line[i + 1..]),
-        None => (line, &line[line.len()..]),
-    };
+    let (body, ts) = line.split_once(';').unwrap_or((line, ""));
     let from_host = capture(&p.from, body)
-        .map(|s| s.to_lowercase())
+        .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     let by_host = capture(&p.by, body)
-        .map(|s| s.to_lowercase())
+        .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    let with_protocol = capture(&p.with, body).unwrap_or_default();
-    let upper = with_protocol.to_uppercase();
+    let with_protocol = capture(&p.with, body).unwrap_or_default().to_owned();
+    let upper = with_protocol.to_ascii_uppercase();
     let tls_active = upper.contains("ESMTPS") || upper.contains("TLS");
-    let ip = capture(&p.ip, body).unwrap_or_default();
+    let ip = capture(&p.ip, body).unwrap_or_default().to_owned();
     let rdns = capture(&p.rdns, body)
-        .map(|s| s.to_lowercase())
+        .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    let timestamp = parse_date(trim_space_bytes(ts));
+    let timestamp = parse_date(ts.trim().as_bytes());
     let parse_ok = !from_host.is_empty() || !by_host.is_empty();
     Hop {
         index,
         from_host,
         by_host,
-        with_protocol: go_trim_space(with_protocol.as_bytes()),
+        with_protocol,
         ip,
         rdns,
         timestamp,
@@ -594,19 +542,18 @@ fn parse_line(index: usize, line: &[u8]) -> Hop {
         tls_active,
         is_our_infra: false,
         parse_ok,
-        raw_line: line.to_vec(),
+        raw_line: line.to_owned(),
     }
 }
 
-/// `time.Duration` of `a - b`, saturating, in whole milliseconds (`Milliseconds()`).
+/// Clamp the difference to signed 64-bit nanoseconds, then truncate to milliseconds.
 fn delay_ms(a: Instant, b: Instant) -> i64 {
     let ns = i128::from(a.0 - b.0) * 1_000_000_000 + i128::from(a.1) - i128::from(b.1);
     let ns = ns.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
     ns / 1_000_000
 }
 
-/// RFC 3339 with trimmed fractional seconds; `None` outside years 0..=9999 (Go's
-/// `Time.MarshalJSON` error).
+/// UTC timestamp with trimmed fractional seconds and a four-digit year.
 fn time_json(t: Instant) -> Option<String> {
     let days = t.0.div_euclid(86_400);
     let rem = t.0.rem_euclid(86_400);
@@ -634,22 +581,6 @@ fn time_json(t: Instant) -> Option<String> {
     Some(out + "Z")
 }
 
-/// `encoding/json` string for bytes: an invalid byte becomes the `\ufffd` escape.
-fn json_bytes(bytes: &[u8]) -> String {
-    let mut out = String::from("\"");
-    let mut rest = bytes;
-    while !rest.is_empty() {
-        let n = utf8_width(rest);
-        match std::str::from_utf8(&rest[..n]) {
-            Ok(s) => out.push_str(&crate::s(s)[1..crate::s(s).len() - 1]),
-            Err(_) => out.push_str("\\ufffd"),
-        }
-        rest = &rest[n..];
-    }
-    out.push('"');
-    out
-}
-
 fn hop_json(h: &Hop, stamp: &Option<String>) -> String {
     let mut out = format!("{{\"index\":{}", h.index);
     for (key, value) in [
@@ -660,7 +591,7 @@ fn hop_json(h: &Hop, stamp: &Option<String>) -> String {
         ("rdns", &h.rdns),
     ] {
         if !value.is_empty() {
-            out += &format!(",\"{key}\":{}", json_bytes(value.as_bytes()));
+            out += &format!(",\"{key}\":{}", crate::s(value));
         }
     }
     out += &format!(
@@ -674,7 +605,7 @@ fn hop_json(h: &Hop, stamp: &Option<String>) -> String {
         h.parse_ok
     );
     if !h.raw_line.is_empty() {
-        out += &format!(",\"rawLine\":{}", json_bytes(&h.raw_line));
+        out += &format!(",\"rawLine\":{}", crate::s(&h.raw_line));
     }
     out + "}"
 }
@@ -687,8 +618,8 @@ pub fn empty_trace() -> String {
     )
 }
 
-/// A timestamp outside years 0..=9999 cannot be represented in RFC 3339.
-/// Return None so HTTP callers can render a complete empty trace.
+/// Unrenderable timestamps and malformed UTF-8 in a retained hop invalidate
+/// the trace. HTTP callers return a complete empty trace in either case.
 pub fn parse_trace(raw: &[u8], identity: &Identity) -> Option<String> {
     let mut values = received_values(raw);
     let mut truncated = false;
@@ -697,7 +628,10 @@ pub fn parse_trace(raw: &[u8], identity: &Identity) -> Option<String> {
         truncated = true;
     }
     let n = values.len();
-    let mut hops: Vec<Hop> = (0..n).map(|i| parse_line(i, &values[n - 1 - i])).collect();
+    let mut hops = Vec::with_capacity(n);
+    for (index, value) in values.iter().rev().enumerate() {
+        hops.push(parse_line(index, std::str::from_utf8(value).ok()?));
+    }
     for i in 1..n {
         if let (Some(a), Some(b)) = (hops[i].timestamp, hops[i - 1].timestamp) {
             hops[i].delay_ms = Some(delay_ms(a, b));

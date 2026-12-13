@@ -317,6 +317,13 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
         ("audit", "since") => "?since=2026-10-03T00:00:00Z",
         ("audit", "since-offset") => "?since=2026-10-03T12:00:00%2B02:00",
         ("audit", "since-fraction") => "?since=2026-10-03T10:00:00.5Z",
+        ("audit", "since-nanos") => "?since=2026-10-03T12:00:00.123456999%2B02:00",
+        ("audit", "since-next-micro") => "?since=2026-10-03T10:00:00.123457Z",
+        ("audit", "since-comma") => "?since=2026-10-03T10:00:00,5Z",
+        ("audit", "since-precision") => "?since=2026-10-03T10:00:00.1234567890Z",
+        ("audit", "since-empty") => "?since=",
+        ("audit", "since-day") => "?since=2026-02-30T10:00:00Z",
+        ("audit", "since-semicolon") => "?since=2026-10-03T10:00:00Z;ignored",
         ("audit", "zero-since") => "?since=0001-01-01T00:00:00Z",
         ("audit", "bad-since") => "?since=yesterday",
         ("audit", "url-hash") => "?url_hash=hash-a",
@@ -529,10 +536,14 @@ fn anti_put(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
 
 fn audit(case: &Case<'_>) -> Result<Reply, BoxError> {
     let indices: &[usize] = match case.label {
-        "bad-since" => return Ok(Reply::problem(400, "invalid since format, use RFC 3339")),
+        "since-semicolon" => return Ok(Reply::problem(400, "invalid query")),
+        "bad-since" | "since-comma" | "since-precision" | "since-day" | "since-empty" => {
+            return Ok(Reply::problem(400, "invalid since format, use RFC 3339"))
+        }
         "empty" | "no-match" => &[],
-        "since" | "since-offset" => &[0, 1, 2],
-        "since-fraction" | "limit" => &[0, 1],
+        // Click 2 is stored at 10:00:00.123456Z. The bound is inclusive.
+        "since" | "since-offset" | "since-nanos" => &[0, 1, 2],
+        "since-fraction" | "since-next-micro" | "limit" => &[0, 1],
         "url-hash" => &[0, 2],
         "url-hash-since" => &[0],
         "success" | "zero-since" | "bad-limit" | "zero-limit" | "negative-limit" | "big-limit"

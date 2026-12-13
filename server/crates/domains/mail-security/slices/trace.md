@@ -7,7 +7,11 @@
   before responding. A failed query, unrepresentable required database
   timestamp or row decoding error returns 500 with no partial data.
   List filters: `ILIKE %v%` for from/to/subject, `=` for event/status (`details->>'status'`),
-  `dateFrom/dateTo` only when `time.Parse(RFC3339)` accepts them (`go_rfc3339`); `limit` 1..200 else 50.
+  and a limit of 1 through 200 (default 50). List and CSV export apply
+  inclusive `dateFrom` and `dateTo` bounds using the [HTTP timestamp parser](../../../http-wire/DOX.md#input).
+  Supplied values must be complete RFC 3339 timestamps. Invalid bounds,
+  including empty values and comma fractions, return 400 before either
+  query. Truncate nanoseconds to PostgreSQL microseconds.
   `details` is compact JSON preserving strings. Omit it for SQL NULL and retain JSON null.
   `remoteHost` is absent for SQL NULL. CSV exports use a fixed header,
   formula-escaped cells, PostgreSQL jsonb text, UTC seconds, a 10,000-row
@@ -21,14 +25,25 @@
   the loopback `<jmap_base>/<mailbox>/<raw_ref>/<subject>.eml` with the request's Authorization and
   Cookie (1 MiB cap, any failure degrades to the empty inbound trace), deriving `<jmap_base>` from the
   gateway's configured HTTP listen address (`jmap_base_from_listen_addr`, falling back to
-  `http://127.0.0.1/jmap/download`, `#248`). `src/received.rs` ports
-  `textproto.ReadMIMEHeader`, `mail.ParseDate` over `time.Parse` (48 layouts, `Local` read as UTC),
-  and the header patterns, covered by `tests/received_vectors.json`.
-  Hostnames and internal domains come from gateway startup settings.
-  A header date outside years 0..9999 cannot be rendered as RFC 3339.
-  The public response then uses the valid empty inbound trace document.
-  This fallback applies to the downloaded header. Database read failures,
-  including direction, queue and delivery history reads, still return 500.
+  `http://127.0.0.1/jmap/download`, `#248`).
+- `src/received.rs` unfolds the newest 100 `Received` fields and reports
+  them from origin to destination. The first 4,096 bytes of each field
+  end on a UTF-8 boundary. Match ASCII hostnames and protocol names
+  case-insensitively. Unicode lookalikes remain visible in `rawLine`
+  without becoming host or protocol aliases. Only the contiguous final
+  run of configured receivers counts as local infrastructure.
+- Four-digit numeric zone offsets shift timestamps to UTC. Named zones
+  and the short `+00` zone leave wall time unchanged. Unreadable dates
+  leave the timestamp absent (JSON null). Clamp each signed delay to the
+  range of a 64-bit nanosecond count, truncate to milliseconds and sum
+  only positive delays. `tests/received_vectors.rs`
+  checks every field across 265 distinct messages, including folded headers,
+  clock skew and the line and hop limits.
+- Invalid UTF-8 in any retained field or a UTC timestamp outside years
+  0 through 9999 yields the complete empty inbound trace. Invalid octets
+  in an unrelated field or the message body do not invalidate a trace.
+  Database read failures, including direction, queue and delivery history
+  reads, still return 500.
 - `tests/mailsec_oracle/trace.rs` starts its download peer at `127.0.0.1:0`
   through `TraceConfig::with_jmap_base`. It checks the request path, forwarded
   headers and call count alongside the complete response and persisted rows.

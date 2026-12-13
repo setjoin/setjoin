@@ -108,20 +108,14 @@ pub async fn handle(
                 );
             };
             if let Err(error) = db::parse_prefix(&body.cidr) {
-                return simple(
-                    400,
-                    &format!(
-                        "invalid CIDR {}: {error}",
-                        setjoin_contracts::go_quote::quote(body.cidr.as_bytes())
-                    ),
-                );
+                return simple(400, error);
             }
             if body.action != "allow" && body.action != "block" {
                 return simple(
                     400,
                     &format!(
                         "action must be 'allow' or 'block', got {}",
-                        setjoin_contracts::go_quote::quote(body.action.as_bytes())
+                        crate::s(&body.action)
                     ),
                 );
             }

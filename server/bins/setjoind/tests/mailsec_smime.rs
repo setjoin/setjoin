@@ -32,6 +32,17 @@ case!(import_success_label_trim, "import", "success-label-trim");
 case!(import_blank_label, "import", "blank-label");
 case!(import_label_in_query, "import", "label-in-query");
 case!(import_label_first_wins, "import", "label-first-wins");
+case!(import_invalid_label_utf8, "import", "invalid-label-utf8");
+case!(
+    import_invalid_repeated_label_utf8,
+    "import",
+    "invalid-repeated-label-utf8"
+);
+case!(
+    import_invalid_query_label_utf8,
+    "import",
+    "invalid-query-label-utf8"
+);
 case!(import_label_html, "import", "label-html");
 case!(import_cn_last, "import", "cn-last");
 case!(import_no_cn, "import", "no-cn");

@@ -1,6 +1,4 @@
-//! Slice `trace` (#327): Go's `admin.TraceHandler` (`List`, `Export`, `Timeline`) and
-//! `user.TraceHandler` (`GET /messages/{emailId}/trace`), with the shared
-//! `internal/delivery` read contract.
+//! Admin trace list, export and timeline, plus the mailbox delivery trace (#327).
 //!
 //! `message_trace` and `outbound_queue` carry no tenant column: the admin routes sit behind
 //! the console gate the adapter checks (`requireMailPerm` for list and timeline,
@@ -13,7 +11,7 @@ use setjoin_authz::principals::{AdminPermissionProof, ReadCapability, TxFactory}
 use setjoin_pg::{Row, StatementFailure};
 use std::collections::HashMap;
 
-/// `httputil.ParseLimitOffset(r, 50, 200)`.
+/// Trace pages default to 50 rows and are capped at 200.
 pub fn page(limit: &str, offset: &str) -> (i64, i64) {
     let limit = match atoi(limit) {
         Some(n) if (1..=200).contains(&n) => n,
@@ -23,7 +21,7 @@ pub fn page(limit: &str, offset: &str) -> (i64, i64) {
     (limit, offset)
 }
 
-/// `strconv.Atoi`: `None` on any syntax or range error.
+/// Reject malformed or out-of-range decimal integers.
 fn atoi(text: &str) -> Option<i64> {
     let digits = text
         .strip_prefix('-')
@@ -35,68 +33,8 @@ fn atoi(text: &str) -> Option<i64> {
     text.strip_prefix('+').unwrap_or(text).parse().ok()
 }
 
-/// Go's `time.Parse(time.RFC3339, text)`: the instant as a PostgreSQL timestamptz literal
-/// (fraction cut to microseconds as pgx encodes), `None` when Go would refuse it.
-pub fn go_rfc3339(text: &str) -> Option<String> {
-    let b = text.as_bytes();
-    let digits = |from: usize, len: usize| -> Option<u32> {
-        let part = text.get(from..from + len)?;
-        part.bytes()
-            .all(|c| c.is_ascii_digit())
-            .then(|| part.parse().ok())?
-    };
-    if b.len() < 20
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || b[10] != b'T'
-        || b[13] != b':'
-        || b[16] != b':'
-    {
-        return None;
-    }
-    let (year, month, day) = (digits(0, 4)?, digits(5, 2)?, digits(8, 2)?);
-    let (hour, minute, second) = (digits(11, 2)?, digits(14, 2)?, digits(17, 2)?);
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => 28 + u32::from(leap),
-        _ => return None,
-    };
-    if day < 1 || day > days || hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
-    let mut at = 19;
-    let mut fraction = String::new();
-    if matches!(b[at], b'.' | b',') && b.get(at + 1).is_some_and(u8::is_ascii_digit) {
-        at += 1;
-        while b.get(at).is_some_and(u8::is_ascii_digit) {
-            fraction.push(b[at] as char);
-            at += 1;
-        }
-        fraction.truncate(6);
-    }
-    let zone = text.get(at..)?;
-    let valid = zone == "Z"
-        || (zone.len() == 6
-            && matches!(zone.as_bytes()[0], b'+' | b'-')
-            && zone.as_bytes()[3] == b':'
-            && zone[1..3].bytes().all(|c| c.is_ascii_digit())
-            && zone[4..6].bytes().all(|c| c.is_ascii_digit())
-            && zone[1..3].parse::<u32>().ok()? <= 23
-            && zone[4..6].parse::<u32>().ok()? <= 59);
-    if !valid {
-        return None;
-    }
-    let fraction = if fraction.is_empty() {
-        String::new()
-    } else {
-        format!(".{fraction}")
-    };
-    Some(format!("{}{fraction}{zone}", &text[..19]))
-}
-
-/// The seven query-string filters shared by list and export (decoded text).
+/// List and export share these filters. The HTTP adapter supplies validated
+/// UTC timestamps at PostgreSQL microsecond precision for any date bounds.
 #[derive(Default)]
 pub struct Filters {
     pub from: String,
@@ -104,8 +42,8 @@ pub struct Filters {
     pub subject: String,
     pub event: String,
     pub status: String,
-    pub date_from: String,
-    pub date_to: String,
+    pub date_from: Option<String>,
+    pub date_to: Option<String>,
 }
 
 struct BoundFilters {
@@ -114,8 +52,6 @@ struct BoundFilters {
     event: String,
     status: String,
     subject_pat: String,
-    date_from: Option<String>,
-    date_to: Option<String>,
 }
 
 fn bind_filters(f: &Filters) -> BoundFilters {
@@ -137,16 +73,10 @@ fn bind_filters(f: &Filters) -> BoundFilters {
         } else {
             format!("%{}%", f.subject)
         },
-        date_from: (!f.date_from.is_empty())
-            .then(|| go_rfc3339(&f.date_from))
-            .flatten(),
-        date_to: (!f.date_to.is_empty())
-            .then(|| go_rfc3339(&f.date_to))
-            .flatten(),
     }
 }
 
-/// `json.RawMessage` as `json.Marshal` writes it: whitespace outside strings removed.
+/// Compact the details JSON without changing whitespace inside strings.
 fn compact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let (mut in_string, mut escaped) = (false, false);
@@ -170,7 +100,7 @@ fn compact(text: &str) -> String {
     out
 }
 
-/// `GET /admin/trace`: `{records, total, limit, offset}`; any query error is Go's 500.
+/// GET /admin/trace returns a page of records. A query failure returns 500.
 pub async fn admin_list(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -189,8 +119,8 @@ pub async fn admin_list(
                 &b.event,
                 &b.status,
                 &b.subject_pat,
-                &b.date_from,
-                &b.date_to,
+                &filters.date_from,
+                &filters.date_to,
             ],
         )
         .await?
@@ -207,8 +137,8 @@ pub async fn admin_list(
                 &b.event,
                 &b.status,
                 &b.subject_pat,
-                &b.date_from,
-                &b.date_to,
+                &filters.date_from,
+                &filters.date_to,
                 &limit,
                 &offset,
             ],
@@ -253,8 +183,8 @@ pub async fn admin_list(
     )))
 }
 
-/// `GET /admin/trace/export`: Go's CSV (header row written as is, data cells
-/// formula-neutralised), capped at 10 000 rows.
+/// GET /admin/trace/export returns a fixed CSV header and up to 10,000 rows
+/// with formula-neutralised cells.
 pub async fn admin_export(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -271,8 +201,8 @@ pub async fn admin_export(
                 &b.event,
                 &b.status,
                 &b.subject_pat,
-                &b.date_from,
-                &b.date_to,
+                &filters.date_from,
+                &filters.date_to,
             ],
         )
         .await?;
@@ -671,8 +601,8 @@ pub struct Owned {
     pub subject: String,
 }
 
-/// `ResolveOwnedMessage`: the message only when it sits in one of the user's mailboxes
-/// (R1); `Ok(None)` is Go's IDOR-safe 404.
+/// Only read messages owned by one of the user's mailboxes (R1).
+/// Missing and inaccessible messages both return 404.
 pub async fn owned(
     factory: &TxFactory,
     cap: &ReadCapability,
@@ -822,23 +752,6 @@ mod tests {
         assert_eq!(page("201", "-3"), (50, 0));
         assert_eq!(page("+5", "9999999"), (5, 1_000_000));
         assert_eq!(page("0x10", "1e3"), (50, 0));
-    }
-
-    #[test]
-    fn go_rfc3339_follows_time_parse() {
-        assert_eq!(
-            go_rfc3339("2026-10-01T10:00:00Z").as_deref(),
-            Some("2026-10-01T10:00:00Z")
-        );
-        assert_eq!(
-            go_rfc3339("2026-10-01T10:00:00.123456789+02:00").as_deref(),
-            Some("2026-10-01T10:00:00.123456+02:00")
-        );
-        assert_eq!(go_rfc3339("2026-02-30T10:00:00Z"), None);
-        assert_eq!(go_rfc3339("2026-10-01 10:00:00Z"), None);
-        assert_eq!(go_rfc3339("2026-10-01T10:00:60Z"), None);
-        assert_eq!(go_rfc3339("2026-10-01T10:00:00"), None);
-        assert_eq!(go_rfc3339("2026-10-01T10:00:00+24:00"), None);
     }
 
     #[test]
