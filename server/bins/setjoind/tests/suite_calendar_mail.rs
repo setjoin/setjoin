@@ -1,6 +1,6 @@
 //! Consolidated integration test suite `suite_calendar_mail` (preserves exact submodule test coverage).
 
-mod calendar_mail_checks;
+mod calendar_mail_checks; // precheck: helper
 pub mod calendar_oracle;
 pub mod common;
 pub mod contacts_oracle;

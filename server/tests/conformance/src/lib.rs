@@ -12,6 +12,12 @@ pub mod ports;
 pub mod reducer;
 pub mod reducer_list;
 
+/// Preserve the lane's per-process profile path after clearing a child's
+/// environment. Never forward unrelated configuration into a boot test.
+pub fn coverage_env() -> Option<(&'static str, std::ffi::OsString)> {
+    std::env::var_os("LLVM_PROFILE_FILE").map(|path| ("LLVM_PROFILE_FILE", path))
+}
+
 /// Check actual host telemetry and the absence of obsolete forwarding counters.
 /// Route fixtures independently assert response bodies and fake transport hits.
 pub fn active_metrics(text: &str) -> bool {

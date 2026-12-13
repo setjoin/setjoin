@@ -5,8 +5,8 @@ pub mod common;
 #[allow(dead_code)]
 #[path = "common/fake_imap.rs"]
 pub mod fake_imap;
-pub mod jmap_checks;
-pub mod jmap_effects;
+pub mod jmap_checks; // precheck: cases
+pub mod jmap_effects; // precheck: cases
 pub mod jmap_mail;
 #[allow(dead_code)]
 #[path = "common/meet_peripherals.rs"]
@@ -237,7 +237,7 @@ mod w2_cov_workers;
 
 #[allow(dead_code)]
 #[path = "common/host_fixture.rs"]
-mod host_fixture;
+mod host_fixture; // precheck: helper
 
 #[path = "acme_deprecation.rs"]
 mod acme_deprecation;
@@ -266,7 +266,7 @@ mod rule_replay;
 #[path = "rule_rescue.rs"]
 mod rule_rescue;
 #[path = "rules_session.rs"]
-mod rules_session;
+mod rules_session; // precheck: helper
 #[path = "schema_refusal.rs"]
 mod schema_refusal;
 #[path = "socket_activation.rs"]

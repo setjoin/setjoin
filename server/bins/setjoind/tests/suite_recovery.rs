@@ -2,10 +2,10 @@
 
 pub mod common;
 
-mod f16_http;
-mod f16_storage;
-mod recovery_fixture;
-mod recovery_objects;
+mod f16_http; // precheck: helper
+mod f16_storage; // precheck: helper
+mod recovery_fixture; // precheck: helper
+mod recovery_objects; // precheck: helper
 
 #[path = "recovery_abort.rs"]
 mod recovery_abort;

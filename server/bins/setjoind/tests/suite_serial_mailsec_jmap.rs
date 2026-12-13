@@ -6,8 +6,8 @@ pub mod common;
 pub mod divfix;
 #[allow(dead_code)]
 pub mod exchange_oracle;
-pub mod jmap_checks;
-pub mod jmap_effects;
+pub mod jmap_checks; // precheck: cases
+pub mod jmap_effects; // precheck: cases
 #[allow(dead_code, unused_imports)]
 pub mod jmap_email_oracle;
 pub mod jmap_mail;

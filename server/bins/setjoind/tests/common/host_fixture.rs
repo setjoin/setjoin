@@ -25,6 +25,7 @@ pub struct OwnedChild {
 impl OwnedChild {
     pub fn spawn(cmd: &mut Command) -> Self {
         let child = cmd
+            .envs(setjoin_conformance::coverage_env())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

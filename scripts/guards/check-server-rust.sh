@@ -291,11 +291,19 @@ cargo_deny_retry() {
 
 check_tree() {
   local base="$ROOT/server" rc=0
+  local stages="${SERVER_RUST_STAGES-static,workspace,roots}"
+  if [[ "${LANE_JOB_TAG:-}" == roots && ( ",$stages," != *,static,* || ",$stages," != *,roots,* ) ]]; then
+    echo "✗ server-rust: roots job requires static and roots stages" >&2
+    return 1
+  fi
   if ! command -v "$CARGO" >/dev/null 2>&1; then
+    if [[ "${LANE_JOB_TAG:-}" == roots ]]; then
+      echo "✗ server-rust: roots job requires cargo" >&2
+      return 1
+    fi
     echo "SERVER-RUST-SKIP (reason=cargo-not-found cargo=$CARGO) — Rust server tests NOT run"
     return 0
   fi
-  local stages="${SERVER_RUST_STAGES-static,workspace,roots}"
   if [[ ! "$stages" =~ ^(static|workspace|roots)(,(static|workspace|roots))*$ ]]; then
     echo "✗ server-rust: invalid SERVER_RUST_STAGES: $stages" >&2
     return 1
@@ -430,6 +438,17 @@ self_test() {
 
   if out="$(SERVER_RUST_STAGES=bogus bash "${BASH_SOURCE[0]}" 2>&1)" || [[ "$out" != *"invalid SERVER_RUST_STAGES"* ]]; then
     echo "✗ self-test: an unknown test stage was not rejected" >&2
+    ok=0
+  fi
+  local incomplete
+  for incomplete in static roots workspace; do
+    if out="$(LANE_JOB_TAG=roots SERVER_RUST_CARGO="$tmp/no-such-cargo" SERVER_RUST_STAGES="$incomplete" bash "${BASH_SOURCE[0]}" 2>&1)" || [[ "$out" != *"roots job requires"* ]]; then
+      echo "✗ self-test: incomplete roots job ($incomplete) was not rejected" >&2
+      ok=0
+    fi
+  done
+  if out="$(LANE_JOB_TAG=roots SERVER_RUST_CARGO="$tmp/no-such-cargo" SERVER_RUST_STAGES=static,roots bash "${BASH_SOURCE[0]}" 2>&1)"; then
+    echo "✗ self-test: roots job certified a missing toolchain" >&2
     ok=0
   fi
   out="$(SERVER_RUST_CARGO="$tmp/no-such-cargo" bash "${BASH_SOURCE[0]}" 2>&1)" || {

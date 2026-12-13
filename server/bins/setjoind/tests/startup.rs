@@ -90,6 +90,7 @@ async fn executable_serves_compiled_routes_with_both_selector_forms() {
 fn executable_prints_version_without_configuration() {
     let output = Command::new(env!("CARGO_BIN_EXE_setjoind"))
         .env_clear()
+        .envs(setjoin_conformance::coverage_env())
         .arg("--version")
         .output()
         .unwrap();
@@ -438,6 +439,7 @@ fn activation_rejects_missing_listener_and_multiple_descriptors() {
     for count in ["1", "2"] {
         let output = Command::new("bash")
             .env_clear()
+            .envs(setjoin_conformance::coverage_env())
             .env("LISTEN_FDS", count)
             .arg("-c")
             .arg("export LISTEN_PID=$$; exec -a gofree-t13-gateway \"$1\" --subsystems=http")

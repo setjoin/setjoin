@@ -58,7 +58,7 @@ mod push_delivery;
 mod rp_secrets;
 #[allow(dead_code)]
 #[path = "saml_oracle/harness.rs"]
-mod saml;
+mod saml; // precheck: helper
 #[path = "saml_faults.rs"]
 mod saml_faults;
 #[path = "saml_interop.rs"]

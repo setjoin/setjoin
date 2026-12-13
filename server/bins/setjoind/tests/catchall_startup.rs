@@ -42,6 +42,7 @@ fn start(
     command.arg("--subsystems=http");
     command
         .env_clear()
+        .envs(setjoin_conformance::coverage_env())
         .env("GATEWAY_LISTEN", address.to_string())
         .env("AUTHSERVER_URL", format!("http://{auth}"))
         .envs((!valid_proxies).then_some(("GATEWAY_TRUSTED_PROXIES", "127.0.0.1/33")))

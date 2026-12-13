@@ -85,8 +85,12 @@ when no `server/` file other than `*.md` changed. Otherwise `scripts/ci/precheck
 (rule in its docstring, fixtures in `selftest`, which runs first in the job): every `tests/*.rs` target of each changed
 package and of its normal/build reverse dependents when there are at most 5 of them; for `setjoind` and
 `setjoin-auth` only targets whose test file changed or names a changed test helper or fixture, or whose name matches a
-changed path (soft caps 30 and 20: over the cap, only changed or referencing test files run);
-nothing for `server/Cargo.toml`, `Cargo.lock` or `rust-toolchain*` changes. It runs them through
+changed path. The precheck follows direct and indirect uses of shared helpers. In consolidated suites, it
+treats private modules as test groups and public modules as helpers by default. For exceptions, put
+`// precheck: cases` or `// precheck: helper` after the module declaration. The archive build verifies
+the groups against the unfiltered nextest list. Above the caps of 30 and 20, only changed or referencing
+test files run. The job selects nothing for changes to
+`server/Cargo.toml`, `Cargo.lock` or `rust-toolchain*`. It runs selected tests through
 `scripts/ci/server-rust-parallel-lane.sh` with `SERVER_RUST_STAGES=workspace` and `SERVER_RUST_NEXTEST_SELECT` on the lane
 Postgres (`REQUIRE_DB=1`, skip markers, ignored and zero tests red), restoring the `lane` cargo cache
 without saving. The integration test step is capped at 30 minutes (job 45; an auth-domain selection of ~2000 tests needs ~5 min build + ~16 min tests + teardown); hitting the cap is red. The merge queue runs every workspace test, documentation tests, the standalone benchmark
@@ -116,7 +120,10 @@ coverage digests against the source SHA, run and attempt. Rerun all jobs togethe
 because partial reruns mix attempts. The aggregate checks Rust changed-line coverage
 only after verifying those exports. Merge groups enforce 90% overall and 95% on
 critical paths. Nightly and manual full lanes report the same measures. Missing
-coverage fails every full run.
+coverage fails every full run. A changed production file with functions needs
+at least one mapped line after the shard results are combined. Empty file records
+and gap-only segments leave the file unattributed. A mapped line with zero
+hits counts as a missed line.
 
 GitHub retains the archive for one day, debug output for seven days, and the list,
 roots, shard and pgTAP artifacts for 14 days. The combined `lane-results-<sha>`

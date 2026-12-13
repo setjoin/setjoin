@@ -23,7 +23,7 @@ mod oracle;
 mod push_oracle;
 #[allow(dead_code)]
 #[path = "saml_oracle/harness.rs"]
-mod saml;
+mod saml; // precheck: helper
 #[path = "saml_oracle.rs"]
 mod saml_oracle;
 #[path = "webauthn_oracle.rs"]

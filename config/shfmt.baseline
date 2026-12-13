@@ -130,6 +130,4 @@ scripts/ci/verify-webmail-productivity.sh
 scripts/ci/worktree-gate.sh
 scripts/ci/xinchuang-smoke-test.sh
 server/bins/updater/tests/installer.sh
-server/crates/boot/tests/oracle/build-recorder.sh
-server/crates/boot/tests/oracle/record.sh
 server/crates/domains/platform/src/deploy/assets/failover.sh

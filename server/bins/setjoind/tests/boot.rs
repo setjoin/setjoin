@@ -36,6 +36,7 @@ async fn unbaselined_database_refuses_boot_before_listening() {
         tokio::process::Command::new(env!("CARGO_BIN_EXE_setjoind"))
             .arg("--subsystems=http")
             .env_clear()
+            .envs(setjoin_conformance::coverage_env())
             .env("DB_DSN", &dsn)
             .env("GATEWAY_LISTEN", "127.0.0.1:0")
             .kill_on_drop(true)
@@ -79,6 +80,7 @@ async fn wave19_gateway_refuses_privileged_and_drifted_rls_and_boots_cleanly_on_
             let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_setjoind"));
             cmd.arg("--subsystems=http");
             cmd.env_clear()
+                .envs(setjoin_conformance::coverage_env())
                 .env("DB_DSN", &db_dsn)
                 .env("DB_DIRECT_DSN", &db_dsn)
                 .env("GATEWAY_LISTEN", "127.0.0.1:0")
@@ -271,6 +273,7 @@ async fn wave19_gateway_refuses_privileged_and_drifted_rls_and_boots_cleanly_on_
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_setjoind"))
         .arg("--subsystems=http")
         .env_clear()
+        .envs(setjoin_conformance::coverage_env())
         .env("DB_DSN", &app_dsn)
         .env("DB_DIRECT_DSN", &app_dsn)
         .env("DB_WORKER_DSN", &worker_dsn)

@@ -18,7 +18,6 @@ path = "src/main.rs"
 [features]
 # Narrow the compiled route set in listener tests without loading external routes.
 route-tests = []
-# Test-only: restores the frozen-Go S/MIME listener defects (SETJOIN_MAILSEC_MUTANT).
 
 [dependencies]
 base64 = "=0.22.1"

@@ -12,6 +12,7 @@ fn version_flags_succeed_with_setjoind_prefix() {
     for flag in ["--version", "-V"] {
         let out = Command::new(common::setjoind_bin())
             .env_clear()
+            .envs(setjoin_conformance::coverage_env())
             .arg(flag)
             .output()
             .expect("run setjoind --version");
@@ -55,7 +56,9 @@ fn invalid_duplicate_and_conflicting_flags_fail_closed_with_exit_2() {
 
     for (args, env_val, needle) in cases {
         let mut cmd = Command::new(common::setjoind_bin());
-        cmd.env_clear().args(*args);
+        cmd.env_clear()
+            .envs(setjoin_conformance::coverage_env())
+            .args(*args);
         if let Some(val) = env_val {
             cmd.env("SETJOIND_SUBSYSTEMS", val);
         }
@@ -85,6 +88,7 @@ fn non_unicode_executable_name_does_not_affect_command_selection() {
     let out = Command::new(common::setjoind_bin())
         .arg0(OsStr::from_bytes(b"\xff"))
         .env_clear()
+        .envs(setjoin_conformance::coverage_env())
         .arg("--version")
         .output()
         .unwrap();
@@ -100,6 +104,7 @@ fn unknown_options_cannot_replace_the_compiled_router() {
     for flag in ["--routes=external.json", "--proxy-all"] {
         let out = Command::new(common::setjoind_bin())
             .env_clear()
+            .envs(setjoin_conformance::coverage_env())
             .args(["--subsystems=http", flag])
             .output()
             .expect("spawn setjoind");

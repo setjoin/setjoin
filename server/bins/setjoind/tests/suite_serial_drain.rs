@@ -2,7 +2,7 @@
 
 #[allow(dead_code)]
 pub mod common;
-mod delivered;
+mod delivered; // precheck: helper
 #[allow(dead_code)]
 #[path = "drive_workers_oracle/fake_s3.rs"]
 pub mod fake_s3;

@@ -233,7 +233,9 @@ jobs:
           LLVM_PROFILE_FILE="$RUNNER_TEMP/build-profiles/%p-%m.profraw" \
             bash scripts/ci/lane-container.sh bash -c 'set -euo pipefail; cd server
               cargo nextest archive --workspace --locked --archive-file "$LANE_BUILD/lane-tests.tar.zst"
-              cargo nextest list --workspace --locked --message-format json >"$LANE_ARTIFACT_DIR/lane-list.json"'
+              cargo nextest list --workspace --locked --message-format json >"$LANE_ARTIFACT_DIR/lane-list.json"
+              cd ..
+              python3 scripts/ci/precheck-integration.py verify-list "$LANE_ARTIFACT_DIR/lane-list.json"'
           ls -la "$LANE_BUILD/lane-tests.tar.zst"
           python3 scripts/ci/lane-shard-plan.py --validate \
             --lane-list lane-artifacts/lane-list.json --shards "${{ needs.plan.outputs.shard_count }}"

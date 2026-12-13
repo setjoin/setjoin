@@ -7,6 +7,7 @@
                                               OUTDIR/integration-filter.txt (nextest `-E` expression for
                                               SERVER_RUST_NEXTEST_FILTER; empty = run all selected binaries),
                                               and OUTDIR/integration-plan.md (what was selected and why)
+  precheck-integration.py verify-list FILE    verify the selectable groups against an unfiltered nextest list
   precheck-integration.py selftest            fixture checks of the selection rule (no cargo, no git)
 
 Rule (owner decision 2026-11-16):
@@ -22,7 +23,8 @@ Rule (owner decision 2026-11-16):
     `tests/suite_*.rs` binaries (direct and explicit Rust module paths) and whole standalone
     targets, running only the units
       exact       whose own tests/<name>.rs changed (or whose suite_*.rs root changed),
-      referenced  whose tests/<name>.rs names a changed tests/<dir>/ (for fixtures/testdata:
+      referenced  whose module uses a changed helper directly or indirectly, or whose
+                  tests/<name>.rs names a changed tests/<dir>/ (for fixtures/testdata:
                   the changed file's basename),
       matched     whose name holds a token of a changed path (or of a changed dependency crate) as
                   whole `_` words, e.g. src/chat_compliance.rs -> chat_compliance_cases;
@@ -70,7 +72,8 @@ CONTAINERS = {"fixtures", "testdata"}
 SUFFIXES = ("_lifetime",)
 NAME = re.compile(r"^[A-Za-z0-9_-]+$")
 SUITE_MOD = re.compile(
-    r'^[ \t]*(?:#\[path\s*=\s*"([\w./-]+\.rs)"\]\s*)?(pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;',
+    r'^[ \t]*(?:#\[path\s*=\s*"([\w./-]+\.rs)"\]\s*)?(pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;'
+    r"(?:[ \t]*//[ \t]*precheck:[ \t]*(helper|cases)\b)?",
     re.MULTILINE,
 )
 
@@ -133,18 +136,16 @@ def load(meta, root):
 
 def expand_units(pkg_dir, tests, read):
     """Expand consolidated `suite_*` targets into (target, mod_stem, src_path) units;
-    standalone targets become (target, None, src_path). Also returns {suite_target: submodule_count}."""
+    standalone targets become (target, None, src_path). By default, public
+    suite modules are shared helpers and private modules own test groups."""
     units = []
     suite_weights = {}
+    helpers = {}
     for target, src in sorted(tests.items()):
         if target.startswith("suite_"):
             subs = []
-            for rel, visibility, module in SUITE_MOD.findall(read(src)):
-                # Public helper modules and shared #[path] imports outside this
-                # package do not own selectable cases in the suite.
-                if visibility and (not rel or "/" in rel):
-                    continue
-                if rel.startswith(("/", "common/")) or ".." in rel.split("/"):
+            for rel, visibility, module, annotation in SUITE_MOD.findall(read(src)):
+                if rel.startswith("/") or ".." in rel.split("/") or module == "common":
                     continue
                 if not rel:
                     rel = f"{module}.rs"
@@ -152,14 +153,43 @@ def expand_units(pkg_dir, tests, read):
                         read(f"{pkg_dir}/tests/{rel}")
                     except FileNotFoundError:
                         rel = f"{module}/mod.rs"
-                subs.append((rel, module))
+                # Most public imports share fixtures and private imports own cases.
+                # An explicit marker overrides that default without changing visibility.
+                runnable = annotation == "cases" or (not visibility and not annotation)
+                if visibility or not runnable:
+                    helpers[target, module] = f"{pkg_dir}/tests/{rel}"
+                if runnable:
+                    subs.append((rel, module))
             if subs:
                 suite_weights[target] = len(subs)
                 for rel_file, mod_stem in subs:
                     units.append((target, mod_stem, f"{pkg_dir}/tests/{rel_file}"))
                 continue
         units.append((target, None, src))
-    return units, suite_weights
+    return units, suite_weights, helpers
+
+
+def helper_consumers(changed, helpers, units, read):
+    """Follow suite-local module aliases through shared helpers to runnable tests."""
+    selected = set()
+    for target in {t for (t, _), src in helpers.items() if src in changed}:
+        sources = {m: src for (t, m), src in helpers.items() if t == target}
+        affected = {m for m, src in sources.items() if src in changed}
+        # Each iteration adds at least one new alias or stops, even with cycles.
+        while True:
+            pattern = re.compile(r"\b(?:" + "|".join(sorted(affected)) + r")\b")
+            more = {
+                m
+                for m, src in sources.items()
+                if m not in affected and pattern.search(read(src))
+            }
+            if not more:
+                break
+            affected.update(more)
+        selected.update(
+            (t, m) for t, m, src in units if t == target and pattern.search(read(src))
+        )
+    return selected
 
 
 def unit_weight(picked, suite_weights):
@@ -220,7 +250,7 @@ def select(changed, pkgs, read, heavy=None, max_total_units=None):
         tests = pkgs[n]["tests"]
         if not tests:
             continue
-        units, suite_weights = expand_units(pkgs[n]["dir"], tests, read)
+        units, suite_weights, helpers = expand_units(pkgs[n]["dir"], tests, read)
         pkg_weights[n] = suite_weights
         cap = heavy.get(n)
         if cap is None:
@@ -229,13 +259,17 @@ def select(changed, pkgs, read, heavy=None, max_total_units=None):
         by_name = {}
         for t, m, _ in units:
             by_name.setdefault(m or t, []).append((t, m))
-        exact, referenced, tok = set(), set(), set(chosen[n])
+        exact, tok = set(), set(chosen[n])
+        referenced = helper_consumers(set(owned.get(n, [])), helpers, units, read)
         for f in owned.get(n, []):
             rel = f[len(pkgs[n]["dir"]) + 1 :].split("/")
             if rel[0] != "tests" or len(rel) < 2:
                 tok |= tokens(rel)
                 continue
-            exact.update((t, m) for t, m, src in units if src == f)
+            owners = {(t, m) for t, m, src in units if src == f}
+            exact.update(owners)
+            if owners or f in helpers.values():
+                continue
             stem = os.path.splitext(rel[1])[0]
             if len(rel) == 2 and rel[1].endswith(".rs"):
                 if stem in suite_weights:
@@ -341,8 +375,53 @@ def format_unit(unit):
     return f"{t}::{m}" if m is not None else t
 
 
+def workspace_packages():
+    meta = json.loads(
+        subprocess.run(
+            [
+                "cargo",
+                "metadata",
+                "--locked",
+                "--no-deps",
+                "--format-version",
+                "1",
+                "--manifest-path",
+                "server/Cargo.toml",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+    )
+    return load(meta, os.getcwd())
+
+
+def read_source(src):
+    with open(src, encoding="utf-8", errors="replace") as fh:
+        return fh.read()
+
+
+def catalog_issues(pkgs, read, compiled):
+    """A selectable group must own real cases, and no compiled group may disappear."""
+    for name in HEAVY:
+        pkg = pkgs[name]
+        units, weights, _ = expand_units(pkg["dir"], pkg["tests"], read)
+        for target in pkg["tests"]:
+            key = f"{name}::{target}"
+            cases = compiled.get(key, {}).get("testcases", {})
+            if not cases:
+                yield f"{key}: missing or empty test binary"
+            elif target in weights:
+                declared = {m for t, m, _ in units if t == target}
+                actual = {test.split("::", 1)[0] for test in cases}
+                if declared != actual:
+                    yield (
+                        f"{key}: empty groups {sorted(declared - actual)}, "
+                        f"unselected groups {sorted(actual - declared)}"
+                    )
+
+
 def plan(outdir, base):
-    root = os.getcwd()
     changed = subprocess.run(
         ["git", "diff", "--name-only", f"{base}...HEAD"],
         check=True,
@@ -354,31 +433,7 @@ def plan(outdir, base):
     if note:
         notes.append(note)
     else:
-        meta = json.loads(
-            subprocess.run(
-                [
-                    "cargo",
-                    "metadata",
-                    "--locked",
-                    "--no-deps",
-                    "--format-version",
-                    "1",
-                    "--manifest-path",
-                    "server/Cargo.toml",
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            ).stdout
-        )
-
-        def read(src):
-            with open(
-                os.path.join(root, src), encoding="utf-8", errors="replace"
-            ) as fh:
-                return fh.read()
-
-        sel, notes = select(changed, load(meta, root), read)
+        sel, notes = select(changed, workspace_packages(), read_source)
     os.makedirs(outdir, exist_ok=True)
     with open(os.path.join(outdir, "integration-select.txt"), "w") as fh:
         fh.write(cargo_args(sel) + "\n" if sel else "")
@@ -459,10 +514,14 @@ def selftest():
             "pub mod common;\n"
             '#[path = "assets/dispatch.rs"]\nmod static_assets;\n'
             "mod public_auth;\n"
+            "mod f16_http; // precheck: helper\n"
+            '#[path = "support/wire.rs"]\npub mod server_wire;\n'
+            '#[path = "common/checks.rs"]\npub mod validated; // precheck: cases\n'
             '#[path = "identity_self_service.rs"]\nmod identity_self_service;\n'
         ),
         gw_dir + "suite_misc.rs": (
             "pub mod common;\n"
+            "mod f16_http; // precheck: helper\n"
             '#[path = "fixture_user.rs"]\nmod fixture_user;\n'
             '#[path = "startup.rs"]\nmod startup;\n'
         ),
@@ -473,7 +532,10 @@ def selftest():
         + "assets/dispatch.rs": 'use crate::common;\nconst D: &str = "tests/static_helpers/cases.rs";\n',
         gw_dir + "identity_self_service.rs": "use crate::common;\n",
         gw_dir + "fixture_user.rs": 'include_str!("fixtures/request.json");\n',
-        gw_dir + "startup.rs": "use crate::common;\n",
+        gw_dir + "startup.rs": "use crate::{common, f16_http};\n",
+        gw_dir + "f16_http.rs": "pub fn setup() {}\n",
+        gw_dir + "support/wire.rs": "use crate::f16_http;\n",
+        gw_dir + "common/checks.rs": "use crate::server_wire;\n",
         auth_dir
         + "suite_auth_catalog.rs": '#[path = "guest_invite.rs"]\nmod guest_invite;\n',
         auth_dir + "suite_misc.rs": '#[path = "startup.rs"]\nmod startup;\n',
@@ -565,6 +627,24 @@ def selftest():
             None,
         ),
         (
+            "shared-helper-direct-and-indirect",
+            [gw + "tests/f16_http.rs"],
+            {"setjoind": [("suite_misc", "startup"), ("suite_static", "validated")]},
+            None,
+        ),
+        (
+            "helper-with-path-alias",
+            [gw + "tests/support/wire.rs"],
+            {"setjoind": [("suite_static", "validated")]},
+            None,
+        ),
+        (
+            "runnable-under-common",
+            [gw + "tests/common/checks.rs"],
+            {"setjoind": [("suite_static", "validated")]},
+            None,
+        ),
+        (
             "exact-submod-file",
             [gw + "tests/startup.rs"],
             {"setjoind": [("suite_misc", "startup")]},
@@ -620,6 +700,18 @@ def selftest():
         ),
     ]
     fails = 0
+    compiled = {
+        "setjoind::suite_chat": {
+            "testcases": {"chat_compliance_cases::ok": {}, "unexpected::case": {}}
+        },
+    }
+    issues = list(catalog_issues(pkgs, read, compiled))
+    if not any(
+        "['compliance_cases']" in issue and "['unexpected']" in issue
+        for issue in issues
+    ) or not any("setjoind::suite_misc: missing" in issue for issue in issues):
+        print(f"FAIL compiled test groups: {issues}")
+        fails += 1
     for name, changed, want, note in cases:
         kw = {}
         if name in ("shared-helper-cap", "whole-suite-weight-cap"):
@@ -694,10 +786,18 @@ def selftest():
 if __name__ == "__main__":
     if sys.argv[1:2] == ["selftest"]:
         sys.exit(selftest())
+    if sys.argv[1:2] == ["verify-list"] and len(sys.argv) == 3:
+        with open(sys.argv[2], encoding="utf-8") as stream:
+            suites = json.load(stream)["rust-suites"]
+        issues = list(catalog_issues(workspace_packages(), read_source, suites))
+        for issue in issues:
+            print(issue, file=sys.stderr)
+        sys.exit(int(bool(issues)))
     if sys.argv[1:2] == ["plan"] and len(sys.argv) in (3, 4):
         plan(sys.argv[2], sys.argv[3] if len(sys.argv) == 4 else "origin/main")
         sys.exit(0)
     print(
-        "usage: precheck-integration.py plan OUTDIR [BASE] | selftest", file=sys.stderr
+        "usage: precheck-integration.py plan OUTDIR [BASE] | verify-list FILE | selftest",
+        file=sys.stderr,
     )
     sys.exit(2)
