@@ -18,7 +18,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Canonical external worker name (`RUST_WORKERS_ON` & `worker_launch_inventory.golden`).
+/// Worker name used by `RUST_WORKERS_ON`.
 pub const NAME: &str = "blob-cleanup";
 /// Accepted Wave 2.4 alias in `RUST_WORKERS_ON`.
 pub const ALIAS: &str = "blob-gc";
@@ -76,7 +76,7 @@ pub fn env_mode() -> Result<Option<GcMode>, String> {
     }
 }
 
-/// Go's `blob.IsInlineMessage`: inline RFC 5322 text, never an object key.
+/// Identify inline RFC 5322 text before looking up an object key.
 pub fn is_inline_message(raw_ref: &str) -> bool {
     raw_ref.contains(['\r', '\n'])
 }

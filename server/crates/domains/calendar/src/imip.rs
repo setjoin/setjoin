@@ -10,7 +10,7 @@ use jiff::{civil::DateTime as CivilDateTime, Timestamp};
 use setjoin_calendar_format as ics;
 use std::fmt::Write as _;
 
-/// One serialized iMIP message (Go `buildInviteMIME` / `buildCounterMIME`).
+/// One serialized iMIP message.
 pub struct Imip {
     pub message_id: String,
     pub from: String,
@@ -18,7 +18,7 @@ pub struct Imip {
     pub mime: String,
 }
 
-/// The methods that may send iMIP (Go's four egress call sites).
+/// The methods that may send iMIP in a request.
 pub const METHODS: &[&str] = &[
     "CalendarEvent/counter",
     "CalendarEvent/sendUpdate",
@@ -26,14 +26,13 @@ pub const METHODS: &[&str] = &[
     "CalendarEvent/setOccurrence",
 ];
 
-/// Rust-only bounds (Go has none); a message over them is dropped and logged
-/// (seam-security-fixes.json SEAM-3, SEAM-4).
+/// Drop and log excess iMIP messages after the per-request limit.
 pub const MAX_MESSAGES_PER_REQUEST: usize = 100;
 pub const MAX_MIME_BYTES: usize = 10 * 1024 * 1024;
 const MAX_RECIPIENTS: usize = 500;
 const MAX_ADDRESS_BYTES: usize = 320;
 
-/// Go's head, exactly these lines in this order (caldav/imip.go:55-61).
+/// Emit the MIME headers in this order.
 const HEADERS: [&str; 7] = [
     "From",
     "To",

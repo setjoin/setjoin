@@ -1,7 +1,5 @@
-//! Native HTTP threat admission (#349a, #349b): frozen Go `shared/threat`
-//! Middleware for credential, factor-management, MFA completion, guest-invite,
-//! webpush and OIDC OP routes. Security divergences:
-//! tests/conformance/identity-threat/divergences.json.
+//! HTTP threat admission for credentials, factor management, MFA completion,
+//! guest invites, web push and OIDC provider routes (#349a, #349b).
 use super::*;
 #[cfg(test)]
 use setjoin_pg::Type;

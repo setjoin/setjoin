@@ -1,6 +1,6 @@
 //! Calendar messages stay bound to the verified actor and request credential.
 pub use crate::ports::Invitation as Imip;
-/// The methods that may send iMIP (Go's four egress call sites).
+/// The methods that may send iMIP in a request.
 pub const METHODS: &[&str] = &[
     "CalendarEvent/counter",
     "CalendarEvent/sendUpdate",
@@ -8,8 +8,7 @@ pub const METHODS: &[&str] = &[
     "CalendarEvent/setOccurrence",
 ];
 
-/// Rust-only bounds (Go has none); a message over them is dropped and logged
-/// (seam-security-fixes.json SEAM-3, SEAM-4).
+/// Drop and log excess iMIP messages after the per-request limit.
 pub const MAX_MESSAGES_PER_REQUEST: usize = 100;
 #[cfg(test)]
 thread_local! {

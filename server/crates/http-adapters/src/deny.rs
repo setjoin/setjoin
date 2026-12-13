@@ -1,7 +1,6 @@
 //! Native answers for `setjoin_authz::admit` refusals (#354, #359 Part A).
-//! Adapters call [`admit`] and return [`answer`] on refusal; zero Go forwarding
-//! remains. Surfaces that must keep strict 401/503 fail-closed behavior (#365
-//! AuthAdmin, CalDAV, CardDAV) use [`native_or_unauthorized`].
+//! Adapters return a native response on refusal. Surfaces requiring a strict
+//! 401 or 503 response use [`native_or_unauthorized`] (#365).
 use crate::routes::RequestContext;
 use crate::Body;
 use hyper::{HeaderMap, Request, Response};
@@ -56,21 +55,18 @@ pub fn unauthorized(headers: &HeaderMap, c: &RequestContext) -> Response<Body> {
     response
 }
 
-/// Native HTTP answer for every `Refusal` class (total — zero Go forwarding).
+/// Native HTTP answer for every `Refusal` class.
 pub fn native(refusal: Refusal, headers: &HeaderMap, c: &RequestContext) -> Response<Body> {
     match refusal {
         Refusal::NoCredential | Refusal::InvalidToken => unauthorized(headers, c),
-        // Approved divergences (tests/conformance/authz-deny/divergences.json): Go's REST chain
-        // accepts these signed tokens; every first-party mint sets iat and uid>0.
+        // A first-party token requires an issue time and a served subject.
         Refusal::MissingIssuedAt | Refusal::UnservedSubject => unauthorized(headers, c),
         // Owner-approved divergence (2026-11-25, non-dav-alternative-credential-401):
         // non-DAV REST routes challenge Basic/Negotiate with RequireAuth 401.
         Refusal::AlternativeCredential => unauthorized(headers, c),
         // Fail-closed if ever constructed (ordinary `admit` admits positive `act` and mailbox-less members).
         Refusal::Impersonation | Refusal::NoPrimaryMailbox => unauthorized(headers, c),
-        // Go guestgate.Middleware returns 404 plain text for disallowed guest routes.
         Refusal::Guest => crate::http_gate::not_found(headers, &c.identity),
-        // Go httputil.WriteProblem 403 about:blank for suspended mailboxes.
         Refusal::MailboxBlocked => {
             crate::http_gate::problem(headers, &c.identity, 403, "mailbox access is suspended")
         }
@@ -82,7 +78,6 @@ pub fn native(refusal: Refusal, headers: &HeaderMap, c: &RequestContext) -> Resp
             &c.identity,
             "Session has been revoked. Sign in again.",
         ),
-        // Approved divergence: Go has no such read; fail closed with guestgate's 503.
         Refusal::Unavailable => {
             crate::http_gate::problem(headers, &c.identity, 503, "service unavailable")
         }
