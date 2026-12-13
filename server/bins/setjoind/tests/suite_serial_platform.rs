@@ -10,7 +10,7 @@ pub mod fake_microsoft;
 #[allow(dead_code)]
 pub mod migration_runner_oracle;
 #[allow(dead_code, unused_imports)]
-pub mod platform_oracle; // precheck: cases
+pub mod platform_oracle;
 #[allow(dead_code)]
 pub mod platform_webhooks_oracle;
 
