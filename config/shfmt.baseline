@@ -108,9 +108,7 @@ scripts/ci/smoke-rust-loong-container.sh
 scripts/guards/test-check-server-release-build.sh
 scripts/dev/test-scim.sh
 scripts/test.sh
-scripts/deploy/transactional-continuity-rewind.sh
 scripts/deploy/transactional-updater-rehearsal.sh
-scripts/deploy/transactional-upgrade-rehearsal.sh
 scripts/deploy/unified-deployment-d2.sh
 scripts/deploy/unified-deployment-d3.sh
 scripts/deploy/unified-deployment-d4-auth-observer.sh

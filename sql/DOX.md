@@ -18,11 +18,10 @@ Authentication, threat processing and mail share one schema, one migration chain
   a post-cutover non-`v3:` row fails verification; a mutable row prefix cannot
   select the weaker algorithm.
 
-### Transactional updater and client continuity authority (V178–V182)
+### Upgrade and application recovery
 
-- V178 owns signed catalog/readiness, challenge/elevation, intent state and event
-  authority, approval/claim/progress/cancel/complete/recover, and all five rollout
-  flags seeded OFF.
+- V178 established the original catalog, approval, intent and event authority.
+  V311 retired its five rollout flags. Never re-enable client intake.
 - V179 adds a durable `upgrade_control_state.timeline_id`, authoritative
   application recovery sets and isolated restore proofs, plus exact nullable
   recovery UUID/digest binding on intents. A recovery record must match the
@@ -31,20 +30,19 @@ Authentication, threat processing and mail share one schema, one migration chain
   feature toggles, HMAC). `upgrade_recovery_context_read` returns only aggregate
   counts and opaque IDs; it never returns content, addresses, configuration,
   credentials, DSNs, or object keys.
-- V180 adds the dedicated continuity key catalog, signed client-witness replay
-  ledger, and exact recovery-receipt context. Witness/receipt functions are
-  worker-owned because FORCE-RLS control state is not visible to the schema
-  owner; they remain account/installation/timeline/state/boot scoped.
-- V181 adds FORCE-RLS recovery incidents, sessions/items, quarantine artifacts,
-  provenance/lineage ledger, and the `system.recovery` permission. Reducers own
-  incident authority, exact-range upload state, expiry/cleanup, quarantine,
-  user/admin fork consent, dedup/tamper classification, and one-transaction
-  recovered-copy ingestion with audit/state/notify. Upload admission requires
-  request eligibility to equal the signed receipt claim and is serialized per
-  installation across fixed cumulative reservations: device 8 sessions/16 GiB,
-  mailbox 16/32 GiB, incident 256/256 GiB, installation 4096/1 TiB. Terminal
-  sessions retain their reservation while staged chunks await exact cleanup.
-  Blob refcounts remain trigger-owned.
+- V333 retires the client ledger, witnesses, staged uploads, incidents and
+  receipt verification added in V180–V181. Historical migrations remain
+  immutable. Apply V333 and later migrations in a caller-owned transaction
+  (`psql --single-transaction` for each file). The first lock rejects bare
+  autocommit. Check the exact predecessor, function identities, dependency
+  graph, privileges, holds, leases and terminal disposition before any drop.
+- On installed systems, complete the [retirement checklist](../docs/guides/UPGRADE_RECOVERY.md#before-crossing-v333)
+  and record owner-approved retention first. Preserve accepted mail, ordinary
+  attachments and operator restore evidence. Unresolved holds, staging data,
+  missing or inconsistent references and unclassified dependencies block
+  retirement. Reconcile object bytes outside SQL. Only reference-aware GC
+  may reclaim them. Unsynchronized hypervisor DB VM snapshot rollback is unsupported.
+  Use `mailctl backup` and coordinated PostgreSQL WAL/PITR.
 - V182 repairs `trg_message_tags_counters` so tag total, unread, and byte counters
   change atomically on every membership add/remove, then backfills existing rows.
   Mailbox quota recovery sums each live message once; it must never sum tag
@@ -52,10 +50,9 @@ Authentication, threat processing and mail share one schema, one migration chain
 - `transactional_upgrade_control.pg` is the exact state/authority/replay/timeline/
   recovery contract. Reducers remain the sole business authority; API and updater
   code may not recreate these decisions.
-- `mail_recovery_continuity.pg` now carries 58 assertions, including a real
-  `SET LOCAL ROLE setjoin_app` continuity-witness write and denial proofs for all
-  eight V180/V181 FORCE-RLS tables. Guest exclusion must use
-  `is_guest_account()`; raw `guest_accounts` reads are forbidden.
+- [Retirement assertions](tests/V333__retire_client_ingest.pg) check the active
+  catalog. Also run [blob GC](tests/blob_mark_and_sweep_gc.pg), the direct CLI
+  predecessor and rollback cases, and the [restore rehearsal](../docs/guides/RESTORE_REHEARSAL.md).
 
 ---
 

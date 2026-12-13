@@ -156,40 +156,16 @@ sync timestamps, and phase checkpoints are durable below:
 test-results/deployment-readiness/${RUN_PREFIX}/
 ```
 
-### Transactional updater and client-assisted continuity (A/B only)
+### Application recovery
 
-U5–U8 use the same exact-prefix Ubuntu controller but need only stacks A and B.
-The dedicated wrapper preserves the already-proven provisioning, updater,
-status, and cleanup behavior and adds resumable continuity checkpoints:
+Unsynchronized hypervisor DB VM snapshot rollback is unsupported. Record
+the evidence from an [isolated restore](RESTORE_REHEARSAL.md). Verify
+`mailctl backup` separately from a PostgreSQL WAL/PITR rehearsal, and
+coordinate the object and configuration cutoff. Keep any platform snapshot
+attestation separate. Historical client rewind exercises do not qualify
+a build for recovery or hardware approval.
 
-```bash
-RUN_PREFIX="$RUN_PREFIX" TEST_SUBNET="$TEST_SUBNET" \
-  bash scripts/deploy/transactional-upgrade-rehearsal.sh provision
-RUN_PREFIX="$RUN_PREFIX" TEST_SUBNET="$TEST_SUBNET" \
-  bash scripts/deploy/transactional-upgrade-rehearsal.sh updater
-RUN_PREFIX="$RUN_PREFIX" TEST_SUBNET="$TEST_SUBNET" REWIND_ATTEMPT=attempt-1 \
-  bash scripts/deploy/transactional-upgrade-rehearsal.sh rewind
-RUN_PREFIX="$RUN_PREFIX" FORCE=1 \
-  bash scripts/deploy/transactional-upgrade-rehearsal.sh deterministic
-RUN_PREFIX="$RUN_PREFIX" TEST_SUBNET="$TEST_SUBNET" \
-  bash scripts/deploy/transactional-upgrade-rehearsal.sh cleanup
-```
-
-Use `resume-provision` only for the guarded installer retry. If rewind fails,
-preserve the successful A/B and updater state and retry with a new lowercase
-`REWIND_ATTEMPT`; use that same attempt for `status` and `cleanup`. Portable
-rewind and both simulator rows are now CLOSED. `full` is the terminal U8 command
-after the remaining physical-device and operator rows close; until then it fails
-at `hardware-gate` and every client-recovery feature remains OFF. See
-[Client-assisted mail recovery](CLIENT_ASSISTED_MAIL_RECOVERY.md).
-
-The portable snapshot covers PostgreSQL, protected config, object index/data,
-updater journal, release links, and continuity state at one coherent boundary.
-It preserves xattrs, ACLs, and numeric ownership. Nested Podman/Egress storage
-is archived separately and its exact image identity is verified after restore;
-it is reconstructible sidecar state, not business authority. Ubuntu 24.04 also
-needs the split `clamdscan` package and a loopback clamd socket; the rehearsal
-configures both rather than relying on a developer host.
+### Directory and authentication evidence
 
 `d4 verify-window` must not pass until the database itself proves seven
 completed directory batches with no nonterminal batch and at least 24 hours

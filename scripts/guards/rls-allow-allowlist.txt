@@ -101,8 +101,7 @@ chat_polls	COVERED	rls_allow_backfill.pg	chat_poll_create: an owner creates a po
 chat_poll_options	COVERED	rls_allow_backfill.pg	both poll options are readable back by the creator GUC	SAME chat_poll_create() call — both option rows INSERTed as setjoin_app, read back.
 chat_poll_votes	COVERED	rls_allow_backfill.pg	chat_poll_vote: a member votes under setjoin_app (chat_poll_votes ALLOW)	chat_poll_vote() INSERTs as setjoin_app under the voter's own GUC, row read back.
 
-# ── Transactional continuity + Drive ACL governance proofs. ───────────────
-continuity_client_witnesses	COVERED	mail_recovery_continuity.pg	setjoin_app records and reads its own continuity witness under FORCE RLS	The authenticated mailbox GUC calls the witness reducer as setjoin_app and reads the resulting row back through the FORCE-RLS policy.
+# ── Drive ACL governance proofs. ───────────────
 drive_access_request_policies	COVERED	drive_access_governance.pg	drive.manage app role updates the request policy under FORCE RLS	A drive.manage principal updates the bounded request policy through the reducer as setjoin_app and reads the exact row back.
 
 # ── PENDING — required (FORCE'd + reducer writer + write-capable policy),

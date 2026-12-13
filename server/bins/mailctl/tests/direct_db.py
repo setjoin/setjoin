@@ -21,6 +21,7 @@ from db_snapshot import diff, snapshot
 from direct_cases import cases
 from direct_checks import SCHEMA_LATEST, verify
 from push_service import Service
+from schema_preimage import exercise_upgrades
 
 HERE = Path(__file__).resolve().parent
 
@@ -63,31 +64,10 @@ def assert_worker_shims(rows):
     ], rows
 
 
-def prepare_schema(case, v314_preimage):
+def prepare_schema(case):
     ledger = "public.schema_migrations"
-    where = f"WHERE version = {SCHEMA_LATEST}" if case["schema"] == "behind" else ""
-    saved = sql(f"SELECT json_agg(t ORDER BY version) FROM {ledger} t {where}")
-    assert saved, f"missing schema migration fixture rows: {where}"
     setup = []
     restore = []
-    if case["schema"] == "behind" and SCHEMA_LATEST == 318:
-        # A V317 preimage still has this column, including on a retry after rollback.
-        setup.append(
-            "ALTER TABLE public.users ADD COLUMN webauthn_credentials jsonb NOT NULL DEFAULT '[]'"
-        )
-        restore.append(
-            "ALTER TABLE public.users DROP COLUMN IF EXISTS webauthn_credentials RESTRICT"
-        )
-    if v314_preimage:
-        # An installed V313 has both worker-owned tombstones before V314 is applied.
-        for signature in OFFICE_SHIMS:
-            setup.append(f"""CREATE FUNCTION {signature} RETURNS jsonb LANGUAGE plpgsql
-                SECURITY DEFINER SET search_path=pg_catalog,public AS $$
-                BEGIN RAISE EXCEPTION 'retired' USING ERRCODE='BZ324'; END; $$""")
-            setup.append(
-                f"SELECT public.apply_worker_ownership('{signature}'::regprocedure)"
-            )
-            restore.append(f"DROP FUNCTION IF EXISTS {signature}")
     if case.get("schema_fault"):
         setup.extend(
             [
@@ -103,11 +83,15 @@ def prepare_schema(case, v314_preimage):
                 "DROP FUNCTION gofree_mctl3_schema_fail()",
             ]
         )
-    setup.append(f"DELETE FROM {ledger} {where}")
-    saved = saved.replace("'", "''")
-    restore.append(f"""INSERT INTO {ledger}
-        SELECT * FROM json_populate_recordset(NULL::{ledger}, '{saved}')
-        ON CONFLICT (version) DO UPDATE SET applied_at = EXCLUDED.applied_at""")
+    if case["schema"] == "empty":
+        saved = sql(f"SELECT json_agg(t ORDER BY version) FROM {ledger} t")
+        assert saved, "missing schema migration fixture rows"
+        setup.append(f"DELETE FROM {ledger}")
+        saved = saved.replace("'", "''")
+        restore.append(f"""INSERT INTO {ledger}
+            SELECT * FROM json_populate_recordset(NULL::{ledger}, '{saved}')""")
+    if not setup:
+        return None
     sql("BEGIN; " + "; ".join(setup) + "; COMMIT")
     return "BEGIN; " + "; ".join(restore) + "; COMMIT"
 
@@ -199,14 +183,10 @@ def fixture(case):
             + endpoint
             + "'::text)),('assist.model','\"fixture-model\"'),('assist.api_key','\"synthetic-secret\"') ON CONFLICT(key) DO UPDATE SET value=excluded.value"
         )
-    v314_preimage = case.get("schema") == "behind" and SCHEMA_LATEST == 314
     restore_schema = None
     try:
         if case.get("schema"):
-            restore_schema = prepare_schema(case, v314_preimage)
-        if v314_preimage:
-            old_shims = office_shims()
-            assert_worker_shims(old_shims)
+            restore_schema = prepare_schema(case)
         with contextlib.ExitStack() as stack:
             service = (
                 stack.enter_context(Service(case)) if case.get("service") else None
@@ -251,14 +231,6 @@ def fixture(case):
                     "INSERT INTO push_devices(id,user_id,push_provider,push_token_enc) VALUES (9900308,9900201,'apns',pgp_sym_encrypt('fixture-device-apns2','mctl3-fixture-encryption'))"
                 )
             yield
-            if v314_preimage:
-                expected = (
-                    [] if case["name"] in ("schema-apply", "schema-yes") else old_shims
-                )
-                actual = office_shims()
-                assert actual == expected, (
-                    f"{case['name']}: expected Office shims {expected}, got {actual}"
-                )
     finally:
         # Finish restoring the disposable DB before delivering another stop signal.
         pending = signal.pthread_sigmask(
@@ -663,7 +635,8 @@ if __name__ == "__main__":
 
         selected = cases()
         assert len(selected) == len({c["name"] for c in selected}) == 121
-        for case in selected:
+
+        def exercise(case):
             try:
                 with fixture(case):
                     result = run(a.binary, case)
@@ -671,3 +644,11 @@ if __name__ == "__main__":
             except Exception as error:
                 raise AssertionError(f"direct database case {case['name']}") from error
             print("PASS " + case["name"], flush=True)
+
+        pending = []
+        for case in selected:
+            if case.get("schema") == "behind":
+                pending.append(case)
+            else:
+                exercise(case)
+        exercise_upgrades(DSN, pending, exercise)

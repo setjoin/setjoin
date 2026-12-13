@@ -1037,13 +1037,6 @@
         }
       ]
     },
-    "continuity_client_witnesses": {
-      "owner": "foundation",
-      "security_class": "mailbox_scoped",
-      "rls_posture": "enforced",
-      "rls_scope_column": "mailbox_id",
-      "read_contracts": []
-    },
     "crash_events": {
       "owner": "platform",
       "security_class": "system_only",
@@ -2335,54 +2328,6 @@
       "security_class": "mailbox_scoped",
       "rls_posture": "enforced",
       "rls_scope_column": "draft_session_id -> mail_draft_collaboration.mailbox_id",
-      "read_contracts": []
-    },
-    "mail_recovery_incident_accounts": {
-      "owner": "blobs",
-      "security_class": "mailbox_scoped",
-      "rls_posture": "enforced",
-      "rls_scope_column": "mailbox_id",
-      "read_contracts": []
-    },
-    "mail_recovery_incidents": {
-      "owner": "blobs",
-      "security_class": "org_global",
-      "rls_posture": "enforced",
-      "read_contracts": []
-    },
-    "mail_recovery_ledger": {
-      "owner": "blobs",
-      "security_class": "mailbox_scoped",
-      "rls_posture": "enforced",
-      "rls_scope_column": "mailbox_id",
-      "read_contracts": []
-    },
-    "mail_recovery_quarantine_artifacts": {
-      "owner": "blobs",
-      "security_class": "mailbox_scoped",
-      "rls_posture": "enforced",
-      "rls_scope_column": "mailbox_id",
-      "read_contracts": []
-    },
-    "mail_recovery_upload_chunks": {
-      "owner": "blobs",
-      "security_class": "mailbox_scoped",
-      "rls_posture": "enforced",
-      "rls_scope_column": "session_id -> mail_recovery_upload_sessions.mailbox_id",
-      "read_contracts": []
-    },
-    "mail_recovery_upload_items": {
-      "owner": "blobs",
-      "security_class": "mailbox_scoped",
-      "rls_posture": "enforced",
-      "rls_scope_column": "session_id -> mail_recovery_upload_sessions.mailbox_id",
-      "read_contracts": []
-    },
-    "mail_recovery_upload_sessions": {
-      "owner": "blobs",
-      "security_class": "mailbox_scoped",
-      "rls_posture": "enforced",
-      "rls_scope_column": "mailbox_id",
       "read_contracts": []
     },
     "mail_thread_comment_mentions": {

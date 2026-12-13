@@ -36,7 +36,7 @@ CREATE TABLE public.messages (
     id bigint PRIMARY KEY,
     raw_ref text NOT NULL
 );
-CREATE TABLE public.mail_recovery_quarantine_artifacts (
+CREATE TABLE public.example_archived_parts (
     id uuid PRIMARY KEY,
     status text NOT NULL,
     blob_inventory jsonb NOT NULL
@@ -53,7 +53,7 @@ CREATE TABLE public.blob_gc_state (
             {"table": "message_attachments", "column": "blob_sha256"},
             {"table": "messages", "column": "raw_ref"},
             {
-                "table": "mail_recovery_quarantine_artifacts",
+                "table": "example_archived_parts",
                 "column": "blob_inventory",
             },
         ],
@@ -85,9 +85,9 @@ BEGIN
            AND length(m.raw_ref) = 64
            AND m.raw_ref ~ '^[0-9a-f]{64}$'
     ) OR EXISTS (
-        SELECT 1 FROM public.mail_recovery_quarantine_artifacts mrqa
-        CROSS JOIN LATERAL jsonb_array_elements(mrqa.blob_inventory) elem
-         WHERE mrqa.status NOT IN ('rejected', 'tampered')
+        SELECT 1 FROM public.example_archived_parts parts
+        CROSS JOIN LATERAL jsonb_array_elements(parts.blob_inventory) elem
+         WHERE parts.status NOT IN ('rejected', 'tampered')
            AND (elem->>'sha256' = p_sha256 OR elem->>'objectRef' = p_sha256)
     );
 END;
@@ -103,15 +103,15 @@ LANGUAGE sql STABLE SECURITY DEFINER AS $$
          WHERE length(m.raw_ref) = 64 AND m.raw_ref ~ '^[0-9a-f]{64}$'
         UNION
         SELECT elem->>'sha256'
-          FROM public.mail_recovery_quarantine_artifacts mrqa
-          CROSS JOIN LATERAL jsonb_array_elements(mrqa.blob_inventory) elem
-         WHERE mrqa.status NOT IN ('rejected', 'tampered')
+          FROM public.example_archived_parts parts
+          CROSS JOIN LATERAL jsonb_array_elements(parts.blob_inventory) elem
+         WHERE parts.status NOT IN ('rejected', 'tampered')
            AND elem->>'sha256' IS NOT NULL
         UNION
         SELECT elem->>'objectRef'
-          FROM public.mail_recovery_quarantine_artifacts mrqa
-          CROSS JOIN LATERAL jsonb_array_elements(mrqa.blob_inventory) elem
-         WHERE mrqa.status NOT IN ('rejected', 'tampered')
+          FROM public.example_archived_parts parts
+          CROSS JOIN LATERAL jsonb_array_elements(parts.blob_inventory) elem
+         WHERE parts.status NOT IN ('rejected', 'tampered')
            AND elem->>'objectRef' IS NOT NULL
     )
     SELECT b.sha256, b.minio_ref, 0::bigint FROM live_shas l JOIN public.blobs b ON b.sha256 = l.sha256;
@@ -142,7 +142,26 @@ def main() -> int:
         REPO_ROOT / "sql" / "reducers" / "blob_gc.sql",
     )
     assert not errors, f"pristine repo failed: {errors}"
-    assert stats["live_roots"] >= 14, f"expected >= 14 live_roots, got {stats}"
+    expected_roots = {
+        "message_attachments.blob_sha256",
+        "hr_expense_receipts.blob_sha256",
+        "chat_link_previews.image_blob_sha256",
+        "users.avatar_sha256",
+        "contacts.avatar_sha256",
+        "messages.raw_ref",
+        "outbound_queue.raw_ref",
+        "outbound_queue_hot.raw_ref",
+        "journal_queue.raw_ref",
+        "held_inbound_messages.raw_ref",
+        "ediscovery_searches.export_ref",
+    }
+    manifest_path = REPO_ROOT / "config" / "blob-reference-manifest.json"
+    actual_roots = {
+        f"{entry['table']}.{entry['column']}"
+        for entry in json.loads(manifest_path.read_text(encoding="utf-8"))["live_roots"]
+    }
+    assert expected_roots <= actual_roots, f"lost live roots {expected_roots - actual_roots}"
+    assert stats["live_roots"] == len(actual_roots), stats
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -250,9 +269,9 @@ BEGIN
     ) */
     -- OR EXISTS (SELECT 1 FROM public.messages m WHERE m.raw_ref = p_sha256)
     OR EXISTS (
-        SELECT 1 FROM public.mail_recovery_quarantine_artifacts mrqa
-        CROSS JOIN LATERAL jsonb_array_elements(mrqa.blob_inventory) elem
-         WHERE mrqa.status NOT IN ('rejected', 'tampered')
+        SELECT 1 FROM public.example_archived_parts parts
+        CROSS JOIN LATERAL jsonb_array_elements(parts.blob_inventory) elem
+         WHERE parts.status NOT IN ('rejected', 'tampered')
            AND (elem->>'sha256' = p_sha256 OR elem->>'objectRef' = p_sha256)
     );
 END;
@@ -301,7 +320,7 @@ $$;
         _assert_fails_with(
             errs,
             "SQL_CATALOG_DRIFT",
-            "mail_recovery_quarantine_artifacts.blob_inventory",
+            "example_archived_parts.blob_inventory",
             "mutant-sql-drift-jsonb-no-digest-check",
         )
 

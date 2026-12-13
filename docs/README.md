@@ -6,7 +6,8 @@
 |----------|---------------|
 | [Deployment Guide](guides/HA_OVERVIEW.md) | High-availability deployment architecture and setup |
 | [Unified deployment-readiness rehearsal](guides/UNIFIED_DEPLOYMENT_READINESS.md) | Reusable three-stack Guest, Identity, Federation, Native-RLS, DR, browser, and cleanup verification; the July 2026 run is complete |
-| [Client-assisted mail recovery](guides/CLIENT_ASSISTED_MAIL_RECOVERY.md) | Consent, incident, quarantine, portable-rewind, simulator, and remaining physical-device gates |
+| [Application recovery](guides/UPGRADE_RECOVERY.md) | Incident handling, the V333 upgrade checks and PostgreSQL WAL/PITR |
+| [Isolated restore rehearsal](guides/RESTORE_REHEARSAL.md) | Backup verification, separate-cluster restore and snapshot evidence |
 | [DNSSEC + DANE Setup](guides/DNSSEC_DANE_SETUP.md) | DNSSEC signing and DANE TLSA record configuration |
 | [M365 Migration](guides/M365_MIGRATION.md) | Microsoft 365 → SetJoin migration guide |
 | [Upgrade Guide](guides/UPGRADE.md) | Server upgrade runbook |
@@ -38,7 +39,7 @@
 | [Audit: Architecture](audit/architecture-review.md) | Deferred architecture items |
 | [Audit: Bugs](audit/bug-audit.md) | Consolidated bug audit |
 | [Audit: Benchmarks](audit/benchmarks.md) | Performance baselines |
-| [Transactional continuity U5–U8 evidence](verification/2026-08-02-transactional-continuity-u5-u8.md) | Deterministic, security, Ubuntu rewind, simulator, cleanup, and remaining release-gate evidence |
+| [Historical U5–U8 evidence](verification/2026-08-02-transactional-continuity-u5-u8.md) | Retired client rewind experiment and its open hardware holds |
 
 ## Decisions
 
