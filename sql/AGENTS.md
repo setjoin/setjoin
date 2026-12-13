@@ -11,6 +11,7 @@ Owns reducer authority, schema/forward migrations, partitions, RLS and pgTAP. Re
 - [Live RLS coverage](DOX.md#live-rls-coverage) — ordered DDL, denial and legitimate writer tests.
 - [Authentication and threat reducers](DOX.md#authentication-and-threat-reducers) — lockout, recovery, device and sign-in authority, worker grants, and pgTAP coverage.
 - [Drive version checkouts](DOX.md#drive-version-checkouts) — serialize saves with checkout changes and replay conflicts by actor, source ref and base.
+- [Approval governance](DOX.md#approval-governance) — policy commands, delegation, request revisions, protected workflows, retention and expiry.
 - [Upgrade and application recovery](DOX.md#upgrade-and-application-recovery) — preserve operator backup proof and V333 migration checks.
 - [Guest invitation expiry](DOX.md#guest-invitation-expiry) — bound lifetimes and preserve pending invitations on error.
 - [Policy replay and protection](DOX.md#policy-replay-and-protection) — read-only personal previews, live protection exclusions, scope conversion, worker-only org previews, submission eligibility and scoped sender checks.

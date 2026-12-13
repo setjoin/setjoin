@@ -1,6 +1,6 @@
 -- mailserver/sql/reducers/drive_export_approval_decide.sql
--- drive.export consumer decide wrapper (the hr_approval_decide shape, escalated
--- to the drive_folder_member_grant posture — AUTOPLAN batch-2 #1, BLOCKER):
+-- drive.export applies the reviewed export under the same elevated authority
+-- as drive_folder_member_grant.
 -- SECURITY DEFINER, owned by setjoin_worker (BYPASSRLS) via the V115-genre DO
 -- block footer below. The approver is virtually never a space member, so an
 -- INVOKER-rights run would fail: drive_export_grants' INSERT is fine (minted_by
@@ -29,7 +29,12 @@ BEGIN
   v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment);
 
   SELECT requester_user_id, payload INTO v_req
-    FROM approval_requests WHERE id = p_request_id;
+    FROM public.approval_requests
+   WHERE id = p_request_id AND consumer_type = 'drive.export'
+     AND status = v_status AND decided_by_user_id = p_actor;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'approval request does not match drive.export' USING ERRCODE = 'BZ108';
+  END IF;
 
   IF v_status = 'approved' THEN
     INSERT INTO drive_export_grants
@@ -43,7 +48,12 @@ BEGIN
             p_actor,
             now() + ((v_req.payload->>'ttl_minutes')::int || ' minutes')::interval);  -- G2
 
-    UPDATE approval_requests SET status = 'applied' WHERE id = p_request_id;
+    UPDATE public.approval_requests ar SET status = 'applied'
+     WHERE ar.id = p_request_id AND ar.consumer_type = 'drive.export'
+       AND ar.status = 'approved' AND ar.decided_by_user_id = p_actor;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'approval was not applied' USING ERRCODE = 'BZ108';
+    END IF;
     PERFORM drive_access_audit(p_actor, (v_req.payload->>'space_id')::bigint, 'export.approve',
                                'version', (v_req.payload->>'version_id')::bigint,
                                NULL, jsonb_build_object('request_id', p_request_id,

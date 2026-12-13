@@ -94,8 +94,12 @@ fn typed_feature_registry_covers_all_metadata_and_variants() {
         lookup, metadata, registry_digest_payload, Sidecar, SwitchCategory,
         COMPILED_REGISTRY_DIGEST, DEFINITIONS, SWITCHES,
     };
-    assert_eq!(SWITCHES.len(), 99);
-    assert_eq!(DEFINITIONS.len(), 99);
+    assert_eq!(SWITCHES.len(), 97);
+    assert_eq!(DEFINITIONS.len(), 97);
+    for retired in ["approval.hr_expense", "approval.hr_leave"] {
+        assert_eq!(lookup(retired), None);
+        assert!(metadata(retired).is_none());
+    }
     assert_eq!(SwitchCategory::Protocol.as_str(), "protocol");
     assert_eq!(SwitchCategory::Workload.as_str(), "workload");
     assert_eq!(SwitchCategory::SecurityPolicy.as_str(), "security_policy");
@@ -190,7 +194,7 @@ async fn admin_switches_list_and_update_cover_registry() -> Result<(), common::B
         let srv = tokio::spawn(gateway.serve(listener));
         let token = platform_oracle::admin_token(a.user);
 
-        // GET /api/admin/switches covers switch_descriptions (all 99 keys), features::switches, and platform::SwitchesList.
+        // GET /api/admin/switches covers switch_descriptions (all 97 keys), features::switches, and platform::SwitchesList.
         let req = Request::builder()
             .method("GET")
             .uri("/api/admin/switches")

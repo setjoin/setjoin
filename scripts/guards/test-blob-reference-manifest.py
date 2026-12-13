@@ -144,7 +144,7 @@ def main() -> int:
     assert not errors, f"pristine repo failed: {errors}"
     expected_roots = {
         "message_attachments.blob_sha256",
-        "hr_expense_receipts.blob_sha256",
+        "retired_approval_records.blob_sha256",
         "chat_link_previews.image_blob_sha256",
         "users.avatar_sha256",
         "contacts.avatar_sha256",

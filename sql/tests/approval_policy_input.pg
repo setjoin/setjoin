@@ -1,0 +1,65 @@
+-- F10 uses the resolved consumer's grammar. Decode duplicate keys at the
+-- wire before casting to jsonb, which cannot preserve duplicate keys.
+BEGIN;
+SELECT plan(35);
+SELECT mk_account('approval-input-manager') AS mb \gset
+SELECT user_id AS actor FROM mailboxes WHERE id = :mb \gset
+INSERT INTO admin_role_groups(name, permissions)
+VALUES ('policy-input-manager', ARRAY['approvals.manage']) RETURNING id AS grp \gset
+INSERT INTO admin_role_assignments(user_id, role_group_id, granted_by) VALUES (:actor, :grp, :actor);
+
+SELECT set_config('app.current_user_id', :actor::text, true);
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('SELECT rust_approval_policy_create(%s,%L::jsonb,NULL)', :actor,
+       '{"consumerType":"mail.external_send","name":"validation","conditions":{},"approverSpec":{"kind":"manager"}}'::jsonb
+          || invalid.patch), 'BZ040', NULL, 'reject ' || invalid.reason)
+  FROM (VALUES
+    ('blank name', '{"name":"   "}'::jsonb),
+    ('null flag', '{"enabled":null}'::jsonb),
+    ('string flag', '{"requiresApproval":"true"}'::jsonb),
+    ('unknown field', '{"actor":1}'::jsonb),
+    ('assigned priority', '{"priority":90}'::jsonb),
+    ('array conditions', '{"conditions":[]}'::jsonb),
+    ('foreign condition', '{"conditions":{"space_id":1}}'::jsonb),
+    ('typed condition', '{"conditions":{"external":1}}'::jsonb),
+    ('null domain', '{"conditions":{"recipient_domain":null}}'::jsonb),
+    ('empty spec', '{"approverSpec":{}}'::jsonb),
+    ('root skip', '{"approverSpec":{"kind":"skip"}}'::jsonb),
+    ('unknown spec key', '{"approverSpec":{"kind":"default_admin","extra":"x"}}'::jsonb),
+    ('stale named id', '{"approverSpec":{"kind":"manager","user_id":1}}'::jsonb),
+    ('missing id', '{"approverSpec":{"kind":"role_group"}}'::jsonb),
+    ('overflowing id', '{"approverSpec":{"kind":"named","user_id":9223372036854775808}}'::jsonb),
+    ('fractional id', '{"approverSpec":{"kind":"named","user_id":1.5}}'::jsonb),
+    ('null fallback', '{"approverSpec":{"kind":"manager","fallback":null}}'::jsonb),
+    ('invalid fallback', '{"approverSpec":{"kind":"manager","fallback":[{"kind":"named","user_id":1,"extra":true}]}}'::jsonb),
+    ('foreign condition for guest', '{"consumerType":"guest.invite","conditions":{"host_domain_id":"3"}}'::jsonb),
+    ('unknown Drive action', '{"consumerType":"drive.export","conditions":{"action":"share"}}'::jsonb),
+    ('Drive skip', '{"consumerType":"drive.share","approverSpec":{"kind":"manager","fallback":[{"kind":"skip"}]}}'::jsonb),
+    ('JIT condition', '{"consumerType":"rbac.jit_activation","conditions":{"role_group_id":1}}'::jsonb),
+    ('group condition', '{"consumerType":"mail.group_moderation","conditions":{"group_id":1}}'::jsonb),
+    ('identity', '{"consumerType":"identity.transition"}'::jsonb),
+    ('purge', '{"consumerType":"mailbox.purge"}'::jsonb),
+    ('upgrade', '{"consumerType":"system_upgrade"}'::jsonb),
+    ('dedicated access', '{"consumerType":"drive.access"}'::jsonb)
+  ) invalid(reason, patch);
+RESET ROLE;
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE action = 'approval_policy_create' AND user_id = :actor),
+          0::bigint, 'invalid policy produces no success audit');
+SELECT is((SELECT sum(generation) FROM approval_policy_generations),
+          0::numeric, 'invalid policy consumes no generation');
+
+SET LOCAL ROLE setjoin_app;
+SELECT ok(rust_approval_policy_create(:actor, jsonb_build_object(
+            'name', 'valid policy', 'consumerType', consumer, 'conditions', cond, 'approverSpec', spec), '') > 0,
+          'accept ' || consumer || ' settings')
+  FROM (VALUES
+    ('mail.external_send', '{"external":true,"recipient_domain":"example.test"}'::jsonb, '{"kind":"manager","fallback":[{"kind":"named","user_id":3},{"kind":"default_admin"},{"kind":"skip"}]}'::jsonb),
+    ('guest.invite', '{"host_domain_id":1,"invited_domain":"example.test"}'::jsonb, '{"kind":"named","user_id":1}'::jsonb),
+    ('drive.share', '{"classification":"gxp","space_id":2}'::jsonb, '{"kind":"role_group","role_group_id":1}'::jsonb),
+    ('drive.export', '{"classification":"secure","space_id":2,"action":"download"}'::jsonb, '{"kind":"manager","fallback":[]}'::jsonb),
+    ('mail.group_moderation', '{}'::jsonb, '{"kind":"default_admin"}'::jsonb),
+    ('rbac.jit_activation', '{}'::jsonb, '{"kind":"manager"}'::jsonb)
+  ) valid(consumer, cond, spec);
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

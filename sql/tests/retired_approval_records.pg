@@ -1,0 +1,59 @@
+-- Active governance has no HR paths. Only the retention worker can read the
+-- frozen snapshots. A receipt remains a live root for mark-and-sweep GC.
+BEGIN;
+SELECT plan(20);
+SELECT has_table('public', 'retired_approval_records', 'retired approval record archive installed');
+SELECT hasnt_table('public', 'hr_expense_receipts', 'retired receipt table is gone');
+SELECT hasnt_sequence('public', 'hr_expense_receipts_id_seq', 'retired receipt serial is gone');
+SELECT ok(to_regprocedure('public.hr_request_create(bigint,text,jsonb)') IS NULL
+      AND to_regprocedure('public.hr_approval_decide(bigint,bigint,text,text)') IS NULL
+      AND to_regprocedure('public.trg_hr_receipt_ref_inc()') IS NULL
+      AND to_regprocedure('public.trg_hr_receipt_ref_dec()') IS NULL, 'old HR commands and triggers are gone');
+SELECT is((SELECT count(*) FROM feature_toggles WHERE key IN ('approval.hr_leave','approval.hr_expense')), 0::bigint,
+          'retired feature switches are absent');
+SELECT is((SELECT count(*) FROM system_config WHERE key IN ('approval.hr_long_leave_days','approval.hr_expense_tier_cents')), 0::bigint,
+          'retired settings are absent');
+SELECT ok((SELECT relrowsecurity AND relforcerowsecurity FROM pg_class
+            WHERE oid = 'public.retired_approval_records'::regclass), 'retired approval records force RLS');
+SELECT ok((SELECT relrowsecurity AND relforcerowsecurity FROM pg_class
+            WHERE oid = 'public.approval_policy_generations'::regclass), 'approval policy generations force RLS');
+SELECT is((SELECT count(*) FROM public.approval_policy_generations), 6::bigint,
+          'each managed consumer has a generation row');
+INSERT INTO public.blobs(sha256,minio_ref,size_bytes)
+VALUES (repeat('f3',32),'retired-approval-fixture',87);
+WITH fixture AS (
+  SELECT jsonb_build_object('id',-334,'approval_request_id',-11,'blob_sha256',repeat('f3',32),
+                            'line_index',1,'filename','receipt.pdf') AS row_data
+)
+INSERT INTO public.retired_approval_records(record_kind,source_key,record_data,record_digest,blob_sha256)
+SELECT 'receipt','-334',row_data,sha256(convert_to(row_data::text,'UTF8')),repeat('f3',32) FROM fixture;
+SELECT throws_ok($$UPDATE public.retired_approval_records SET record_digest = decode(repeat('00',32),'hex')
+                    WHERE record_kind = 'receipt' AND source_key = '-334'$$, '23514', NULL,
+                 'stored record digest must match its contents');
+
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok('SELECT * FROM public.retired_approval_records', '42501', NULL,
+                 'setjoin_app cannot read retired approval records');
+SELECT throws_ok('DELETE FROM public.retired_approval_records', '42501', NULL,
+                 'setjoin_app cannot delete retired approval records');
+SELECT throws_ok('SELECT * FROM public.approval_policy_generations', '42501', NULL,
+                 'setjoin_app cannot read approval policy generations');
+SELECT throws_ok('UPDATE public.approval_policy_generations SET generation=generation+1', '42501', NULL,
+                 'setjoin_app cannot change approval policy generations');
+SELECT throws_ok('DELETE FROM public.approval_policies WHERE false', '42501', NULL,
+                 'setjoin_app must use policy commands');
+RESET ROLE;
+SET LOCAL ROLE setjoin_worker;
+SELECT is((SELECT record_data->>'filename' FROM public.retired_approval_records
+            WHERE record_kind='receipt' AND source_key='-334'), 'receipt.pdf',
+          'worker can read the retained receipt');
+SELECT throws_ok('DELETE FROM public.retired_approval_records', '42501', NULL,
+                 'worker cannot remove archive entries');
+SELECT throws_ok('UPDATE public.retired_approval_records SET record_data=record_data', '42501', NULL,
+                 'worker cannot change snapshots');
+SELECT throws_ok('TRUNCATE public.retired_approval_records', '42501', NULL,
+                 'worker cannot truncate the archive');
+SELECT ok(public.blob_has_live_reference(repeat('f3',32)), 'retained receipt is still a GC root');
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

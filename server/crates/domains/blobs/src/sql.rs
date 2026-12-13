@@ -11,19 +11,7 @@ pub const BLOB_OWNED: SqlContract = SqlContract {
          OR EXISTS (SELECT 1 FROM contacts c \
          JOIN addressbooks ab ON ab.id=c.addressbook_id \
          JOIN mailboxes mb ON mb.id=ab.mailbox_id \
-         WHERE c.avatar_sha256=$1 AND mb.user_id=$2 AND blob_uploaded_by($2,$1)) \
-         OR EXISTS (SELECT 1 FROM hr_expense_receipts her \
-         JOIN approval_requests ar ON ar.id=her.approval_request_id \
-         WHERE her.blob_sha256=$1 AND (ar.requester_user_id=$2 \
-         OR (ar.approver_kind='user' AND ar.approver_ref=$2) \
-         OR (ar.approver_kind='role_group' AND EXISTS(SELECT 1 FROM admin_role_assignments ara \
-             WHERE ara.role_group_id=ar.approver_ref AND ara.user_id=$2 \
-             AND (ara.expires_at IS NULL OR ara.expires_at>now()) \
-             AND admin_assignment_active(ara.eligible,ara.activated_until))) \
-         OR EXISTS(SELECT 1 FROM admin_role_assignments sa \
-             WHERE sa.role_group_id=1 AND sa.user_id=$2 \
-             AND (sa.expires_at IS NULL OR sa.expires_at>now()) \
-             AND admin_assignment_active(sa.eligible,sa.activated_until))))",
+         WHERE c.avatar_sha256=$1 AND mb.user_id=$2 AND blob_uploaded_by($2,$1))",
     params: &[Type::TEXT, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::BOOL)],
     scope: SqlScope::WorkerBypass,

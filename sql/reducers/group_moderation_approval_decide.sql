@@ -21,21 +21,25 @@ DECLARE
 BEGIN
   v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment);
 
+  -- Consume the hold exactly once. A missing or duplicate hold cannot be
+  -- reported as a successful release. Delivery failure restores the hold.
+  DELETE FROM public.held_inbound_messages h
+   WHERE h.approval_request_id = p_request_id
+     AND EXISTS (SELECT 1 FROM public.approval_requests r
+                  WHERE r.id = h.approval_request_id AND r.consumer_type = 'mail.group_moderation'
+                    AND r.status = v_status AND r.decided_by_user_id = p_actor)
+  RETURNING h.deliver_params INTO v_p;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'held group message not found' USING ERRCODE = 'BZ108';
+  END IF;
   IF v_status = 'approved' THEN
-    -- Only the consumer wrapper reads the held row; it holds every deliver() arg verbatim.
-    SELECT deliver_params INTO v_p
-      FROM held_inbound_messages WHERE approval_request_id = p_request_id;
-
-    IF v_p IS NOT NULL THEN
-      -- Replay the original delivery. The group expands to members here, exactly as the
-      -- live inbound path would have, reusing the stored verdict (spf/dkim/dmarc/spam/smime).
-      -- deliver_json unpacks the stored jsonb by the same parameter names the live Go
-      -- path uses, so the key->position mapping lives in exactly one place.
-      PERFORM deliver_json(v_p);
+    PERFORM public.deliver_json(v_p);
+    UPDATE public.approval_requests ar SET status = 'applied'
+     WHERE ar.id = p_request_id AND ar.consumer_type = 'mail.group_moderation'
+       AND ar.status = 'approved' AND ar.decided_by_user_id = p_actor;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'approval was not applied' USING ERRCODE = 'BZ108';
     END IF;
-
-    DELETE FROM held_inbound_messages WHERE approval_request_id = p_request_id;
-    UPDATE approval_requests SET status = 'applied' WHERE id = p_request_id;
 
     PERFORM audit_write(
       p_actor, 'approval_applied', 'approval_request', p_request_id,
@@ -44,13 +48,6 @@ BEGIN
     );
 
     RETURN 'applied';
-  END IF;
-
-  IF v_status = 'denied' THEN
-    -- The post is rejected: drop the held row so the message never reaches members.
-    -- ponytail: NDR-to-sender on deny skipped; the held envelope is retained nowhere
-    --           after the drop. Add a bounce here if product wants the sender notified.
-    DELETE FROM held_inbound_messages WHERE approval_request_id = p_request_id;
   END IF;
 
   RETURN v_status;

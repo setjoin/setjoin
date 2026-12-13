@@ -1,7 +1,7 @@
 -- pgTAP: signed catalog/readiness plus the database-authoritative upgrade
 -- intent, fresh-MFA, approval, claim, progress, cancellation, and audit rail.
 BEGIN;
-SELECT plan(81);
+SELECT plan(83);
 
 SELECT has_table('public','upgrade_recovery_sets',
   'application recovery-set evidence has an authoritative table');
@@ -76,12 +76,19 @@ INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES
 SELECT set_config('app.current_user_id',(SELECT value FROM tuc WHERE key='actor'),true);
 SELECT (SELECT policy_generation FROM upgrade_control_state WHERE singleton) AS app_trigger_gen \gset
 SET LOCAL ROLE setjoin_app;
+SELECT throws_ok($$UPDATE approval_policies SET name=name
+ WHERE consumer_type='system_upgrade' AND priority=100$$, '42501', NULL,
+ 'the app cannot edit a protected policy outside its reducer');
+RESET ROLE;
+SELECT is((SELECT policy_generation FROM upgrade_control_state WHERE singleton),
+  :'app_trigger_gen'::bigint, 'denied policy writes leave the upgrade generation unchanged');
+SET LOCAL ROLE setjoin_worker;
 UPDATE approval_policies SET name=name
  WHERE consumer_type='system_upgrade' AND priority=100;
 RESET ROLE;
 SELECT is((SELECT policy_generation FROM upgrade_control_state WHERE singleton),
   :'app_trigger_gen'::bigint+1,
-  'app-role approval writes advance the FORCE-RLS upgrade policy generation through the narrow trigger');
+  'worker approval writes advance the FORCE-RLS upgrade policy generation through the narrow trigger');
 
 SELECT ok(upgrade_actor_authorized((SELECT value::bigint FROM tuc WHERE key='actor')),
   'a live unscoped system.upgrade assignment is authorized');

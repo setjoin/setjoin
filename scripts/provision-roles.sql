@@ -707,3 +707,23 @@ BEGIN
     END LOOP;
   END;
 END $$;
+
+-- V334. Repeat after both the fresh loader and package repair pass. Keep
+-- policies command-only for the application and archived records read-only
+-- for the worker. Do nothing on databases still running an earlier version.
+DO $governance$
+BEGIN
+  IF to_regclass('public.retired_approval_records') IS NOT NULL THEN
+    REVOKE ALL ON public.retired_approval_records FROM PUBLIC, setjoin_app, setjoin_worker;
+    GRANT SELECT ON public.retired_approval_records TO setjoin_worker;
+  END IF;
+  IF to_regclass('public.approval_policy_generations') IS NOT NULL THEN
+    REVOKE ALL ON public.approval_policy_generations FROM PUBLIC, setjoin_app, setjoin_worker;
+    GRANT SELECT, UPDATE(generation) ON public.approval_policy_generations TO setjoin_worker;
+    REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.approval_policies FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.trg_approval_request_revision() FROM PUBLIC, setjoin_app;
+    REVOKE ALL ON FUNCTION public.approval_expire_due() FROM PUBLIC, setjoin_app;
+    GRANT EXECUTE ON FUNCTION public.approval_expire_due() TO setjoin_worker;
+  END IF;
+END;
+$governance$;

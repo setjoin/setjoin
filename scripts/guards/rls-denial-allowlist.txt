@@ -76,7 +76,6 @@ held_inbound_messages	PENDING	-	-	reducer-level behavior tested (approval_expire
 sharing_defaults	PENDING	-	-	reducer-level behavior tested (sharing_default_set.pg, etc.); no SET ROLE two-tenant denial test.
 booking_pages	PENDING	-	-	reducer-level owner-CRUD behavior tested (booking_pages.pg); no SET ROLE two-tenant denial test (self-service booking pages, feature #6, V113).
 booking_requests	PENDING	-	-	reducer-level state-machine behavior tested (booking_pages.pg); public unauth surface has no per-tenant caller identity to deny by — reducer-level slug/token checks are the trust boundary, not RLS (see booking.PublicHandler doc comment); no SET ROLE two-tenant denial test.
-hr_expense_receipts	PENDING	-	-	reducer-level behavior tested (hr_request_create.pg); no SET ROLE two-tenant denial test (HR leave/expense approval templates, V110).
 drive_file_branches	COVERED	rls_drive_versioning.pg	branches invisible to non-member	V115: non-member SELECT 0-count + viewer INSERT %row-level security% under SET LOCAL ROLE setjoin_app.
 drive_file_locks	COVERED	rls_drive_versioning.pg	locks invisible to non-member	V115: non-member SELECT 0-count + non-holder DELETE no-op under setjoin_app.
 drive_version_labels	COVERED	rls_drive_versioning.pg	labels invisible to non-member	V115: non-member SELECT 0-count under setjoin_app.
@@ -349,6 +348,8 @@ agent_oauth_refresh_tokens	COVERED	agent_oauth21.pg	agent_oauth_refresh_tokens: 
 agent_pending_actions	COVERED	agent_pending_actions.pg	agent_pending_actions: Bob''s row is invisible to Alice under setjoin_app	V309 (#724): user_scoped ENABLE+FORCE RLS on app.current_user_id; SET LOCAL ROLE setjoin_app proves cross-tenant SELECT/UPDATE/INSERT denied and empty GUC / divergent mailbox_id GUC return 0 rows.
 
 switch_sidecar_observations	COVERED	admin_switch_readiness.pg	application role cannot read switch sidecar observations	V312 worker-only observations used by the admin readiness reducer.
+retired_approval_records	COVERED	retired_approval_records.pg	setjoin_app cannot read retired approval records	V334 retention archive. FORCE RLS and no application grants. Only the worker has read access.
+approval_policy_generations	COVERED	retired_approval_records.pg	setjoin_app cannot read approval policy generations	V334 policy serialization lives behind the worker-owned command. Direct application access fails.
 
 # V114 Drive. The app creator and an unrelated account use the installed grants.
 drive_spaces	COVERED	rls_drive_flows.pg	outsider cannot read the private space	drive_space_create establishes the user as owner.

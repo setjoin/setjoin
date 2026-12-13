@@ -555,12 +555,15 @@ Records which directory members each caller's primary mailbox has been DISCLOSED
 |----------|------|---------|----------------|----------------------|
 | `set_vacation` | set_vacation.sql | Upsert the mailbox's Automatic-Replies (OOO) config: enabled, subject, internal body (`body_text`/`body_html`), external body (`body_external`/`body_external_html`), schedule (`start_date`/`end_date`), and `external_audience` ∈ all/contacts/none. `p_mailbox_id`-scoped (R2/R3). BZ046 invalid audience, BZ047 start>end. vacation_settings is **not** a synced JMAP object → **no state bump**. | `p_mailbox_id, p_enabled, p_subject, p_body_text, p_body_html, p_body_external, p_body_external_html, p_start_date DEFAULT NULL, p_end_date DEFAULT NULL, p_external_audience DEFAULT 'all'` | none — not JMAP-stateful |
 | `get_vacation` | set_vacation.sql | Read the OOO config for the owning mailbox (`mailbox_id = p_mailbox_id`, R1). STABLE, returns the `vacation_settings` row. | `p_mailbox_id BIGINT` | none — read-only |
-| `set_approval_delegation` | set_approval_delegation.sql | Upsert (delete-then-insert) or clear the caller's out-of-office **approval** entrust (QoL #23). `p_user_id`-scoped (R2/R3 by propagation; `approval_delegations` has no RLS on purpose — see the V105 header). NULL delegate clears. BZ119 on invalid window / self / cross-domain delegate. Not JMAP-stateful → no state bump. | `p_user_id, p_delegate_user_id, p_starts_at DEFAULT NULL, p_ends_at DEFAULT NULL` | none — not JMAP-stateful |
+| `set_approval_delegation` | set_approval_delegation.sql | Set or clear the caller's out-of-office approval delegate. V286 FORCE RLS applies. The worker-owned command binds the caller, locks the user and validates the window and same-domain delegate. | `p_user_id, p_delegate_user_id, p_starts_at DEFAULT NULL, p_ends_at DEFAULT NULL` | user delegation revision, core audit, `approval_delegation_changed` |
 | `get_approval_delegation` | get_approval_delegation.sql | Read the caller's approval entrust (`delegator_user_id = p_user_id`, R1). STABLE, returns the `approval_delegations` row (or none). | `p_user_id BIGINT` | none — read-only |
 | `approval_active_delegate` | approval_active_delegate.sql | Resolve who an approval should route to: the caller's active delegate if an in-window `approval_delegations` row exists, else the caller. STABLE; single-hop. Called by `approval_resolve_approver` before the approver is snapshotted. | `p_user_id BIGINT` | none — read-only |
-| `hr_request_create` | hr_request_create.sql | HR consumer create wrapper (4th/5th approval-engine consumers — `hr.leave`\|`hr.expense`). Validates the form (BZ124 field errors, BZ126 missing receipt blob), builds the policy-match context (`long_leave`/`over_tier`), then routes through the shared engine seam (`approval_match_policies` → `approval_resolve_approver` → `approval_request_create`). Inserts `hr_expense_receipts` rows for expense line items carrying a `receipt_sha256` (tracked as a live root by Mark-and-Sweep GC). Returns NULL (no row) when no policy matched or a skip policy won. | `p_requester BIGINT, p_kind TEXT, p_form JSONB` | `approval_created`/`approval_skipped` audit (via `approval_request_create`/inline); no `jmap_*_state` bump (approvals are poll-based) |
-| `approval_request_cancel` | approval_request_cancel.sql | Engine-level (all 5 consumers, never per-consumer) requester withdrawal of a pending request — closes the spec §10.1 "Cancel while pending" gap. Consumer-agnostic: never reads `payload`/`consumer_type` (D1). Atomic pending-guard mirrors `approval_decide`. BZ125 on not-found/not-requester/not-pending (deliberately indistinguishable — no ownership oracle). | `p_request_id BIGINT, p_actor BIGINT` | `approval_cancelled` audit; `approval_decided` NOTIFY; no `jmap_*_state` bump |
-| `hr_approval_decide` | hr_approval_decide.sql | HR consumer decide wrapper (`hr.leave`\|`hr.expense` — identical apply). Shape mirrors `rbac_approval_decide` minus the window-open: on `approval_decide`'s `'approved'`, marks the request `'applied'` + audit. v1 apply is record-keeping only (no HRIS/balance write). | `p_request_id BIGINT, p_actor BIGINT, p_decision TEXT, p_comment TEXT` | `approval_applied` audit; no `jmap_*_state` bump |
+| `approval_personal_consumer` | approval_personal_consumer.sql | Identify personal decision consumers for capabilities, cancellation and expiry. | consumer type | read-only |
+| `approval_resolve_approver` | approval_resolve_approver.sql | Resolve an approver spec and substitute one active delegate for a user. | requester, approver spec | read-only |
+| `approval_request_create` | approval_request_create.sql | Store a caller-scoped request with a resolved approver. Moderation may have an external requester. | consumer, requester, subject, payload, policy, approver kind and reference, TTL, optional domain | revision 1, core audit, `approval_created` |
+| `approval_decide` | approval_decide.sql | Consumer wrappers lock and decide an unexpired pending request. Separate the requester from the reviewer and require the assigned user or active role group. | request, actor, decision, comment | revision, core audit, `approval_decided` |
+| `approval_request_cancel` | approval_request_cancel.sql | Withdraw the requester's pending personal request. System upgrades enter through their dedicated worker-owned command. | request, actor | revision, core audit, `approval_decided` |
+| `approval_expire_due` | approval_expire_due.sql | Worker sweeps at most 100 due personal requests, skipping locked rows and applying consumer cleanup. | none | revision, core audit, `approval_decided` |
 
 ### Admin Display Helpers
 
@@ -653,7 +656,7 @@ truth, loaded by `reload-reducers.sh`'s fixed-point iteration — no per-reducer
 | `drive_space_set_classification` | drive_space_set_classification.sql | Upgrade-only classification/retention/worm_mode change (BZ140 role gate; BZ142 no-downgrade via the V114 trigger) | p_user_id, p_space_id, p_classification, p_retention_days, p_worm_mode | `drive_notify_change` |
 | `drive_space_set_policy` | drive_space_set_policy.sql | Manager-only policy knobs (export_policy, upload limits, audit_reads, share mode) | p_user_id, p_space_id, p_policy | `drive_notify_change` |
 | `drive_space_set_quota` | drive_space_set_quota.sql | `drive.manage` admin-only quota_bytes change | p_user_id, p_space_id, p_quota_bytes | `drive_notify_change` |
-| `drive_member_grant` | drive_member_grant.sql | Manager-only membership grant/role-change; R4 stub raises BZ141 on an approval-routed share (P5 replaces) | p_user_id, p_space_id, p_target_user_id, p_role | `drive_notify_change` |
+| `drive_member_grant` | drive_member_grant.sql | Manager-only membership grant or role change. Approval-routed shares create a pending request for `drive_share_approval_decide`. | p_user_id, p_space_id, p_target_user_id, p_role | `drive_notify_change` |
 | `drive_member_revoke` | drive_member_revoke.sql | Manager-only revoke, or self-revoke (leave) | p_user_id, p_space_id, p_target_user_id | `drive_notify_change` |
 | `drive_node_create` | drive_node_create.sql | Create folder/file node (editor+); BZ147 duplicate live name, BZ143 cross-space parent | p_user_id, p_space_id, p_parent_id, p_kind, p_name | `drive_notify_change` |
 | `drive_node_rename` | drive_node_rename.sql | Rename in place (BZ147 duplicate) | p_user_id, p_node_id, p_new_name | `drive_notify_change` |
@@ -841,12 +844,45 @@ grep -rn 'CREATE OR REPLACE FUNCTION' sql/reducers/ --include='*.sql' | wc -l
 - `docs/ref/RULES.md` — Rule engine condition grammar and action catalog
 - `docs/ref/CRASH_RECOVERY.md` — Startup recovery procedure
 
-## Rust Approvals parity (#269)
+## Approval governance
 
-| Reducer | Contract |
-| --- | --- |
-| `rust_approval_policy_create(p_actor BIGINT, p_body JSONB) → BIGINT` | Global policy data transaction: live manage grant in each statement; consumer maximum priority plus insert. Frozen Go's best-effort audit remains a separate transaction in the HTTP adapter. `rust_approval_policy_create.pg` and F10 HTTP recordings cover app/owner denial and committed effects. |
-| `rust_approval_policy_update` / `rust_approval_policy_delete` / `rust_approval_policy_reorder` | F10 Rust parity data transactions, same-statement live approvals.manage fence; post-commit audit follows frozen Go separately. |
+The four SQL commands return one bigint. Supply the verified actor, the
+connection-derived IP as text (empty when unavailable) and a user transaction
+with the matching `app.current_user_id`. Decode the result before commit.
+See [SQL lifecycle and permissions](../DOX.md#approval-governance).
+
+| Command | Result |
+|---|---|
+| `rust_approval_policy_create(actor bigint, body jsonb, ip text)` | The positive policy ID, appended at maximum priority plus one. |
+| `rust_approval_policy_update(actor bigint, id bigint, body jsonb, ip text)` | 1 for a valid nonempty patch, 0 for a missing or excluded target. |
+| `rust_approval_policy_delete(actor bigint, id bigint, ip text)` | 1 for deletion, 0 for a missing or excluded target. A referenced policy raises 23503. |
+| `rust_approval_policy_reorder(actor bigint, body jsonb, ip text)` | 1 for an exact, nonempty permutation of the consumer's IDs, including disabled policies. |
+
+`approval_policy_mutate` is the worker-owned mutation authority. It uses
+`approval_policy_manager` to recheck the enabled actor's current global
+`approvals.manage` grant. Denial raises 42501, invalid input BZ040 and priority
+conflicts 23505. Reordering stages disjoint negative priorities and requires
+both updates to affect every ID. A valid unchanged patch or identical order
+still advances the consumer generation and produces one audit and one
+notification. Audit and notification errors propagate to the caller.
+
+`approval_policy_valid` checks the complete merged policy. Create requires
+`consumerType`, a nonblank `name`, `conditions` and `approverSpec`. The booleans
+`enabled` and `requiresApproval` default to false. A patch cannot change the
+consumer, ID or priority. Reject duplicate keys before JSONB conversion.
+Reorder accepts only `consumerType` and `orderedIds`. IDs are positive bigints.
+
+| Consumer | Optional condition keys |
+|---|---|
+| `mail.external_send` | `external` boolean and `recipient_domain` |
+| `guest.invite` | `host_domain_id` and `invited_domain` |
+| `drive.share`, `drive.export` | `classification` (regular, secure, gxp), `space_id`, and export-only `action` (download, print) |
+| `rbac.jit_activation`, `mail.group_moderation` | Empty object only. The role and group retain their own assignment rules. |
+
+The approver kind is `default_admin`, `named` with `user_id`, `role_group` with
+`role_group_id`, or `manager`. Only a manager can have a fallback array.
+Fallback entries may specify a named user or default admin. Non-Drive manager
+fallbacks can also specify `skip`. A top-level skip is invalid.
 
 ### Rust Drive core transaction wrappers (#274)
 

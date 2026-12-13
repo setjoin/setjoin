@@ -1,4 +1,4 @@
-// Re-export the canonical typed Admin surface switch registry (V311, ARCH-041)
+// Re-export the canonical typed Admin surface switch registry (V334, ARCH-041)
 // from `setjoin-schema` so `setjoin-platform`, `setjoin-boot`, and `setjoin-updater`
 // share a single cycle-free source of truth.
 #[allow(unused_imports)]

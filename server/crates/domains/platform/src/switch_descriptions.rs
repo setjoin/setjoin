@@ -5,8 +5,6 @@ pub(super) fn description(key: &str) -> Option<&'static str> {
             "Require approval before delivering messages to moderated groups."
         }
         "approval.guest_invite" => "Send guest invitations through the approval workflow.",
-        "approval.hr_expense" => "Route expense requests to designated approvers.",
-        "approval.hr_leave" => "Route leave requests to designated approvers.",
         "approval.mail_external" => "Route eligible external mail through an approval workflow.",
         "approval.rbac" => "Require approval for eligible changes to administrative roles.",
         "chat.chain_notary" => "Record verification evidence for the Chat audit chain.",

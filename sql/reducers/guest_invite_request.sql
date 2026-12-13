@@ -97,7 +97,8 @@ BEGIN
   v_status := approval_decide(p_request_id,p_actor,p_decision,p_comment);
   SELECT ar.consumer_type,ar.payload,ar.requester_user_id
     INTO v_consumer,v_payload,requester_user_id
-    FROM approval_requests ar WHERE ar.id=p_request_id;
+    FROM public.approval_requests ar WHERE ar.id = p_request_id
+     AND ar.status = v_status AND ar.decided_by_user_id = p_actor;
   IF v_consumer IS DISTINCT FROM 'guest.invite' THEN
     RAISE EXCEPTION 'approval is not a guest invite request'
       USING ERRCODE='BZ108', HINT='{"type":"conflict"}';
@@ -135,7 +136,12 @@ BEGIN
     p_invited_by=>requester_user_id);
   guest_user_id := (v_provision->>'user_id')::bigint;
 
-  UPDATE approval_requests SET status='applied' WHERE id=p_request_id;
+  UPDATE public.approval_requests ar SET status = 'applied'
+   WHERE ar.id = p_request_id AND ar.consumer_type = 'guest.invite'
+     AND ar.status = 'approved' AND ar.decided_by_user_id = p_actor;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'approval was not applied' USING ERRCODE = 'BZ108';
+  END IF;
   PERFORM audit_write(p_actor,'approval_applied','approval_request',p_request_id,NULL,
     jsonb_build_object('consumer_type','guest.invite','requester',requester_user_id,
                        'guest_user_id',guest_user_id,'invited_email',invited_email),

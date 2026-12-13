@@ -1,0 +1,149 @@
+-- Exercise global grants through the actual restricted role. Direct writes
+-- cannot bypass the reducer's validation, generation or audit.
+BEGIN;
+SELECT plan(53);
+SELECT ok((SELECT relrowsecurity AND relforcerowsecurity FROM pg_class
+            WHERE oid = 'public.approval_policy_generations'::regclass),
+          'generation storage is protected by FORCE RLS');
+SELECT ok(NOT has_table_privilege('setjoin_app','public.approval_policy_generations',
+           'SELECT,INSERT,UPDATE,DELETE,TRUNCATE') AND NOT has_any_column_privilege(
+           'setjoin_app','public.approval_policy_generations','SELECT,INSERT,UPDATE'),
+          'generation storage is private');
+SELECT ok(has_table_privilege('setjoin_worker','public.approval_policy_generations','SELECT')
+          AND has_column_privilege('setjoin_worker','public.approval_policy_generations','generation','UPDATE')
+          AND NOT has_column_privilege('setjoin_worker','public.approval_policy_generations','consumer_type','UPDATE')
+          AND NOT has_table_privilege('setjoin_worker','public.approval_policy_generations','INSERT,DELETE,TRUNCATE'),
+          'worker can lock an existing consumer and increment only the generation');
+SELECT ok(NOT has_function_privilege('setjoin_app','public.approval_expire_due()','EXECUTE')
+          AND has_function_privilege('setjoin_worker','public.approval_expire_due()','EXECUTE'),
+          'only the worker role can invoke expiry among runtime roles');
+SELECT ok(NOT has_function_privilege('setjoin_app','public.trg_approval_request_revision()','EXECUTE'),
+          'app cannot call the revision trigger function');
+SELECT mk_account('policy-restricted') AS mb \gset
+SELECT user_id AS actor, domain_id AS domain FROM mailboxes WHERE id = :mb \gset
+INSERT INTO admin_role_groups(name, permissions) VALUES ('policy-edit', ARRAY['approvals.manage'])
+RETURNING id AS grp \gset
+INSERT INTO admin_role_groups(name, permissions) VALUES ('policy-read', ARRAY['approvals.view'])
+RETURNING id AS viewer \gset
+INSERT INTO admin_role_assignments(user_id, role_group_id, granted_by) VALUES (:actor, :viewer, :actor);
+INSERT INTO approval_policies(consumer_type,name,priority,conditions,approver_spec)
+VALUES ('guest.invite','first',7,'{}','{"kind":"manager"}') RETURNING id AS first \gset
+INSERT INTO approval_policies(consumer_type,name,priority,conditions,approver_spec,enabled)
+VALUES ('guest.invite','second',10,'{}','{"kind":"manager"}',false) RETURNING id AS second \gset
+INSERT INTO approval_policies(consumer_type,name,priority,conditions,approver_spec)
+VALUES ('drive.export','foreign',7,'{}','{"kind":"manager"}') RETURNING id AS foreign_id \gset
+SELECT id AS protected FROM approval_policies WHERE consumer_type = 'identity.transition' ORDER BY id LIMIT 1 \gset
+SELECT format('SELECT rust_approval_policy_update(%s,%s,%L,NULL)', :actor, :first, '{"enabled":false}') AS update_sql \gset
+SELECT set_config('app.current_user_id', :actor::text, true);
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(:'update_sql', '42501', NULL, 'view-only grant cannot mutate');
+RESET ROLE;
+INSERT INTO admin_role_assignments(user_id, role_group_id, granted_by, domain_override)
+VALUES (:actor, :grp, :actor, :domain);
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(:'update_sql', '42501', NULL, 'domain manage plus global view is not global manage');
+RESET ROLE;
+UPDATE admin_role_assignments SET domain_override = NULL, scope_type = 'ou', scope_id = 88
+ WHERE user_id = :actor AND role_group_id = :grp;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(:'update_sql', '42501', NULL, 'OU-constrained manager cannot mutate');
+RESET ROLE;
+UPDATE admin_role_assignments SET scope_type = 'set' WHERE user_id = :actor AND role_group_id = :grp;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(:'update_sql', '42501', NULL, 'set-constrained manager cannot mutate');
+RESET ROLE;
+UPDATE admin_role_assignments SET scope_type = NULL, scope_id = NULL, expires_at = now()
+ WHERE user_id = :actor AND role_group_id = :grp;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(:'update_sql', '42501', NULL, 'expired grant cannot mutate');
+RESET ROLE;
+UPDATE admin_role_assignments SET expires_at = NULL, eligible = true
+ WHERE user_id = :actor AND role_group_id = :grp;
+UPDATE feature_toggles SET enabled = true WHERE key = 'rbac.jit';
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(:'update_sql', '42501', NULL, 'dormant JIT grant cannot mutate');
+RESET ROLE;
+UPDATE admin_role_assignments SET eligible = false WHERE user_id = :actor AND role_group_id = :grp;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('UPDATE approval_policies SET priority = 20 WHERE id = %s', :first),
+                 '42501', NULL, 'cannot write policy directly as manager');
+SELECT throws_ok($$UPDATE approval_policy_generations SET generation = generation + 1$$,
+                 '42501', NULL, 'cannot write generation directly as manager');
+SELECT throws_ok('SELECT generation FROM approval_policy_generations', '42501', NULL,
+                 'app sessions cannot read private policy generations directly');
+SELECT ok((SELECT relrowsecurity AND relforcerowsecurity FROM pg_class
+           WHERE oid = 'public.approval_policy_generations'::regclass), 'generation storage enforces FORCE RLS');
+SELECT ok(NOT has_table_privilege('setjoin_app','approval_policies','INSERT,UPDATE,DELETE,TRUNCATE'),
+          'policy writes require the typed command');
+SELECT is(rust_approval_policy_update(:actor, :protected, '{"enabled":true}', ''), 0::bigint,
+          'identity policy cannot be edited through F10');
+SELECT is(rust_approval_policy_delete(:actor, :protected, ''), 0::bigint,
+          'identity policy cannot be deleted through F10');
+SELECT throws_ok(format('SELECT rust_approval_policy_reorder(%s,%L,NULL)', :actor,
+          jsonb_build_object('consumerType','identity.transition','orderedIds',jsonb_build_array(:protected))),
+          'BZ040', NULL, 'identity policy cannot be reordered through F10');
+SELECT throws_ok(format('SELECT rust_approval_policy_reorder(%s,%L,NULL)', :actor,
+          jsonb_build_object('consumerType','guest.invite','orderedIds',invalid.ids)),
+          'BZ040', NULL, 'reorder rejects ' || invalid.reason)
+FROM (VALUES
+ ('null', 'null'::jsonb),
+ ('empty list', '[]'::jsonb),
+ ('duplicate', jsonb_build_array(:first,:first)),
+ ('missing disabled row', jsonb_build_array(:first)),
+ ('extra row', jsonb_build_array(:first,:second,:foreign_id)),
+ ('wrong consumer', jsonb_build_array(:first,:foreign_id)),
+ ('stale id', jsonb_build_array(:first,9223372036854775807)),
+ ('zero id', jsonb_build_array(:first,0)),
+ ('negative id', jsonb_build_array(:first,-1)),
+ ('fraction', jsonb_build_array(:first,1.5)),
+ ('overflow', jsonb_build_array(:first,9223372036854775808)),
+ ('string id', jsonb_build_array(:first,:second::text)),
+ ('null element', jsonb_build_array(:first,NULL))
+) invalid(reason, ids);
+SELECT throws_ok(format('SELECT rust_approval_policy_update(%s,%s,%L,NULL)', :actor, :first, patch),
+                 'BZ040', NULL, 'update rejects ' || patch)
+FROM unnest(ARRAY['{}','{"id":123}','{"consumerType":"drive.share"}','{"priority":1}',
+                  '{"name":null}','{"enabled":null}','{"conditions":{"external":true}}',
+                  '{"approverSpec":{"kind":"manager","fallback":[null]}}','{"unknown":0}']) patch;
+RESET ROLE;
+INSERT INTO approval_requests(consumer_type, requester_user_id, subject, payload, policy_id, approver_kind, approver_ref, expires_at)
+VALUES ('guest.invite', :actor, 'referenced', '{}', :first, 'user', :actor, now() + interval '1 hour');
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('SELECT rust_approval_policy_delete(%s,%s,NULL)', :actor, :first),
+                 '23503', NULL, 'referenced policy deletion reports a specific FK conflict');
+RESET ROLE;
+SELECT is((SELECT generation FROM approval_policy_generations WHERE consumer_type = 'guest.invite'),
+          0::bigint, 'malformed input and denials never move generation');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE target_type = 'approval_policy' AND user_id = :actor),
+          0::bigint, 'malformed input and denials never record success');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel = 'approval_policy_changed'),
+          0::bigint, 'malformed input and denials never enqueue notifications');
+SELECT is((SELECT array_agg(priority ORDER BY priority) FROM approval_policies WHERE consumer_type = 'guest.invite'),
+          ARRAY[7,10], 'malformed permutations leave both rows intact');
+UPDATE users SET enabled = false WHERE id = :actor;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(:'update_sql', '42501', NULL, 'disabled global manager cannot mutate');
+RESET ROLE;
+UPDATE users SET enabled = true WHERE id = :actor;
+SELECT format('SELECT rust_approval_policy_create(%s,%L,NULL)', :actor,
+  '{"consumerType":"drive.export","name":"append","conditions":{},"approverSpec":{"kind":"manager"}}') AS create_sql \gset
+UPDATE approval_policies SET priority = 2147483647 WHERE id = :foreign_id;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(:'create_sql', '23505', NULL, 'exhausted priority range is a conflict');
+RESET ROLE;
+UPDATE approval_policies SET priority = -1 WHERE id = :foreign_id;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(:'create_sql', '23505', NULL, 'malformed historical priority cannot be appended to');
+SELECT throws_ok(format('SELECT rust_approval_policy_reorder(%s,%L,NULL)', :actor,
+          jsonb_build_object('consumerType','drive.export','orderedIds',jsonb_build_array(:foreign_id))),
+          '23505', NULL, 'malformed historical priority cannot be staged');
+SELECT is(rust_approval_policy_delete(:actor, :foreign_id, ''), 1::bigint, 'delete the last policy in a consumer');
+RESET ROLE;
+SELECT is((SELECT generation FROM approval_policy_generations WHERE consumer_type = 'drive.export'),
+          1::bigint, 'generation survives deletion of the final policy');
+DELETE FROM admin_role_assignments WHERE user_id = :actor AND role_group_id = :grp;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(:'update_sql', '42501', NULL, 'revocation takes effect on the next command');
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;
