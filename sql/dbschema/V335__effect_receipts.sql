@@ -4,8 +4,7 @@ LOCK TABLE public.schema_migrations IN SHARE ROW EXCLUSIVE MODE;
 
 DO $preflight$
 BEGIN
-    IF NOT EXISTS (SELECT FROM public.schema_migrations WHERE version = 334)
-       OR (SELECT max(version) FROM public.schema_migrations) NOT IN (334, 335) THEN
+    IF (SELECT max(version) FROM public.schema_migrations) IS DISTINCT FROM 334 THEN
         RAISE EXCEPTION 'V335 requires the V334 schema';
     END IF;
     IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname=current_user AND
