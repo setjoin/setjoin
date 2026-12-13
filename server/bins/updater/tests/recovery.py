@@ -90,18 +90,27 @@ with tempfile.TemporaryDirectory(prefix="gofree-rel3-recovery-") as tmp:
         )
 
     if CASE == "arguments":
-        cases = [
+        # Syntax errors use the CLI usage exit. A well-formed command
+        # whose reason violates policy is an operational error.
+        for args in [
             [],
             ["unknown"],
             ["status", "extra"],
             ["status", "--bad"],
             ["evidence", "--reason"],
-            ["evidence", "--reason", "short"],
             ["activate-previous"],
             ["activate-previous", "--reason", "   "],
             ["activate-previous", "--reason", "operator rollback", "--force=invalid"],
-        ]
-        observed = {"exit_codes": [run(*args, input="").returncode for args in cases]}
+        ]:
+            response = run(*args, input="")
+            assert response.returncode == 2, (args, response.returncode)
+            assert "usage: setjoin-recovery" in response.stderr, args
+        short = run("evidence", "--reason", "short", input="")
+        assert short.returncode == 1, short.returncode
+        assert "recovery reason must be 8..1024 trimmed bytes" in short.stderr
+        assert not any((root / "evidence").glob("*.json"))
+        print("REL3 recovery argument checks passed")
+        sys.exit(0)
     elif CASE in ("activation", "stale-pid", "changed-pid"):
         import shutil
 

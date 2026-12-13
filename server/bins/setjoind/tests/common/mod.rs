@@ -43,14 +43,19 @@ pub async fn with_read_fixture<T>(
     change: Option<(&str, &str)>,
     request: impl Future<Output = T>,
 ) -> Result<T, BoxError> {
-    if let Some((setup, _)) = change {
-        owner.batch_execute(setup).await?;
+    use futures_util::FutureExt;
+    use std::panic::{resume_unwind, AssertUnwindSafe};
+
+    let Some((setup, restore)) = change else {
+        return Ok(request.await);
+    };
+    owner.batch_execute(setup).await?;
+    let result = AssertUnwindSafe(request).catch_unwind().await;
+    owner.batch_execute(restore).await?;
+    match result {
+        Ok(response) => Ok(response),
+        Err(panic) => resume_unwind(panic),
     }
-    let result = request.await;
-    if let Some((_, restore)) = change {
-        owner.batch_execute(restore).await?;
-    }
-    Ok(result)
 }
 
 /// Frozen pre-V322 fixtures never compose a reply. Assert both new fields

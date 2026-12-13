@@ -406,8 +406,8 @@ async fn handle(
     }
     let route = shared.routes.match_edge(req.method(), req.uri().path());
     let auth_path = is_auth_path(req.uri().path());
-    // Direct authserver recordings retain its per-route CSRF ordering/headers.
-    // Gateway traffic, including both auth upstreams, has mailserver's outer CSRF.
+    // The direct Auth listener checks CSRF per route. The gateway applies
+    // its outer CSRF policy before dispatching a request to Auth.
     let auth_listener = shared.routes.auth_only();
     let auth_target = route.map_or(auth_path, |r| r.target == Target::RustAuth);
     // Inspect the original URI before any mount stripping or SPA redirect.
@@ -415,17 +415,22 @@ async fn handle(
         !auth_listener && setjoin_boot::AuthPath::blocked_on_gateway(req.uri().path(), auth_target);
     let request_context = |identity| RequestContext { identity };
     let matched = shared.routes.adapter(&req, route);
-    // Go's net/http request-line unescape runs before CSRF and edge rate limiting.
+    // Reject malformed paths before CSRF and edge rate limiting.
     if route.is_some_and(|r| r.target == Target::LocalRust) && matched.is_some() {
         if let Some(response) = rtc::bad_escape_check(&req) {
             return response;
         }
     }
-    // Validate the whole target before a missing or ill-formed value can be
-    // mistaken for a default. Auth owns its protocol-specific query denials.
+    // Always validate paths. Auth and the matched OAuth preview decode
+    // their own queries so malformed parameters use the protocol error.
+    let agent_preview = matched.is_some()
+        && matches!(*req.method(), Method::GET | Method::HEAD)
+        && req.uri().path() == "/api/v1/agent/oauth/authorize";
     let valid_text = setjoin_http_wire::query::valid_url_text;
     if !valid_text(req.uri().path())
-        || (!auth_target && req.uri().query().is_some_and(|query| !valid_text(query)))
+        || (!auth_target
+            && !agent_preview
+            && req.uri().query().is_some_and(|query| !valid_text(query)))
     {
         let id = setjoin_http_wire::response::request_id(
             req.headers().get("x-request-id"),

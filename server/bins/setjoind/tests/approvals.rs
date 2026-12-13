@@ -568,3 +568,24 @@ async fn hr_submission_rejects_identity_fields() -> Result<(), common::BoxError>
     let _serial = SERIAL.lock().await;
     common::approval_submit::run("claimed-identity").await
 }
+
+#[test]
+fn notification_checks_reject_swapped_or_missing_actions() {
+    use common::approval_notify::check_notification;
+    let approve = "https://mail.test/approvals/email/approved";
+    let deny = "https://mail.test/approvals/email/denied";
+    let message = |links: &str| {
+        format!("<h2>Approval Request</h2><p>Leave &lt;notify&gt;</p>{links}<p>This approval request expires Sun, 01 Nov 2099 12:00:00 UTC.</p>")
+    };
+    let buttons = |yes: &str, no: &str| {
+        message(&format!(
+            r#"<a href="{yes}">Approve</a> <a href="{no}">Deny</a>"#
+        ))
+    };
+    assert!(check_notification(&buttons(approve, deny), approve, deny).is_ok());
+    assert!(check_notification(&buttons(deny, approve), approve, deny).is_err());
+    let plain = message(&format!("Approve {approve} Deny {deny}"));
+    assert!(check_notification(&plain, approve, deny).is_err());
+    let extra = buttons(approve, deny) + r#"<a href="/other">Approve</a>"#;
+    assert!(check_notification(&extra, approve, deny).is_err());
+}

@@ -408,14 +408,18 @@ async fn agent_oauth21_end_to_end() {
     let auth_fields = format!(
         "client_id=test-mcp-cli&redirect_uri=http://127.0.0.1:4199/callback&response_type=code&resource={resource}&code_challenge={PKCE_CHALLENGE}&code_challenge_method=S256"
     );
-    assert_invalid_oauth(
-        client
-            .get(format!(
-                "{authorize}?{auth_fields}&%63lient_id=private-marker"
-            ))
-            .bearer_auth(&human_jwt),
-    )
-    .await;
+    for suffix in [
+        "%63lient_id=private-marker",
+        "state=private-marker%FF",
+        "state=private-marker%GG",
+    ] {
+        assert_invalid_oauth(
+            client
+                .get(format!("{authorize}?{auth_fields}&{suffix}"))
+                .bearer_auth(&human_jwt),
+        )
+        .await;
+    }
     // All these form parameters follow a complete authorization command.
     // Only the subsequent valid request may consume the proof.
     for suffix in [

@@ -336,3 +336,34 @@ fault!(
     "no-notify"
 );
 fault!(update_double_bump_fault, "update", "success", "double-bump");
+
+#[tokio::test]
+async fn read_fixture_restores_schema_when_request_panics() -> Result<(), crate::common::BoxError> {
+    use futures_util::FutureExt;
+    use std::panic::AssertUnwindSafe;
+    let Some(db) = setjoin_conformance::harness::Db::for_case("read-fixture") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let result = AssertUnwindSafe(crate::common::with_read_fixture(
+        &owner,
+        Some((
+            "CREATE TEMP TABLE scoped_read_fixture (v integer)",
+            "DROP TABLE pg_temp.scoped_read_fixture",
+        )),
+        async { panic!("request stopped") },
+    ))
+    .catch_unwind()
+    .await;
+    let failure = result.expect_err("request panic must propagate");
+    assert_eq!(failure.downcast_ref::<&str>(), Some(&"request stopped"));
+    let gone: bool = owner
+        .query_one(
+            "SELECT to_regclass('pg_temp.scoped_read_fixture') IS NULL",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert!(gone, "the request left the temporary schema altered");
+    Ok(())
+}

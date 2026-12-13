@@ -173,22 +173,16 @@ def run(root, install, env, binary, pg, sql, rid, stack, notifications):
             messages,
         )
     ]
-    assert len(notices) == 1 and notices[0]["state"] == "rolled_back", messages
-    assert str(notices[0]["intent_id"]) == result["intentId"]
-    assert str(notices[0]["generation"]) == result["stateGeneration"]
-    notices[0]["intent_id"] = "<intent>"
-    effects = {
-        "notifications": notices,
-        "audit_action": "upgrade_intent_recovery_reconciled",
-        "audit_count": 1,
-    }
-    effects_name = "recovery-" + case + "-effects.json"
-    assert (
-        effects
-        == json.loads((Path(__file__).with_name("goldens") / effects_name).read_text())[
-            "observed"
-        ]
-    ), effects
+    # Both fixtures reconcile at generation 11. The retry must
+    # neither emit a second notification nor advance the committed generation.
+    assert result["stateGeneration"] == "11", result["stateGeneration"]
+    assert notices == [
+        {
+            "intent_id": int(result["intentId"]),
+            "state": "rolled_back",
+            "generation": int(result["stateGeneration"]),
+        }
+    ], notices
     name = "recovery-" + case + ".json"
     expected = json.loads((Path(__file__).with_name("goldens") / name).read_text())[
         "observed"

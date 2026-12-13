@@ -61,11 +61,11 @@ pub async fn run_case(kind: &str) -> Result<(), BoxError> {
         if kind != "off" {
             let direct = format!(
                 "{}{}application_name=fixture-appr1-approval-listener",
-                db.dsn,
-                if db.dsn.contains('?') { "&" } else { "?" }
+                db.direct,
+                if db.direct.contains('?') { "&" } else { "?" }
             );
             let worker = setjoin_approvals::notify::ApprovalNotify::new(
-                db.dsn.clone(),
+                db.worker.clone().ok_or("approval delivery requires DB_WORKER_DSN")?,
                 b"approval-example-domain".to_vec(),
                 "https://mail.test".into(),
             );
@@ -133,14 +133,7 @@ pub async fn run_case(kind: &str) -> Result<(), BoxError> {
             };
             let text=format!("You have an approval request pending action.\n\nRequest: Leave <notify>\n\nApprove: {}\n\nDeny: {}\n\nThis link expires at Sun, 01 Nov 2099 12:00:00 UTC.",link("approve"),link("deny"));
             let html = message["body_html"].as_str().ok_or("missing HTML")?;
-            if html.matches("https://mail.test/approvals/email/").count() != 2
-                || !html.contains("Leave &lt;notify&gt;")
-                || !html.contains(&link("approve"))
-                || !html.contains(&link("deny"))
-                || !html.contains("Sun, 01 Nov 2099 12:00:00 UTC")
-            {
-                return Err("approval message contents".into());
-            }
+            check_notification(html, &link("approve"), &link("deny"))?;
             let mut wanted = json!({"id":object,"raw_ref":raw_ref,"mailbox_id":b.mailbox,"folder_id":b.inbox,"thread_id":message_id,"message_id":message_id,
               "sent_at":window.timestamp(&message["sent_at"]).await?,"received_at":window.timestamp(&message["received_at"]).await?,
               "from_addr":"noreply@fixture-appr1-notify.test","from_name":"SetJoin Approvals","to_addrs":[{"email":"approver@fixture-appr1-notify.test","name":""}],
@@ -236,4 +229,27 @@ pub async fn run_case(kind: &str) -> Result<(), BoxError> {
 async fn state(c: &tokio_postgres::Client, mailbox: i64) -> Result<Value, BoxError> {
     let r=c.query_one("SELECT jsonb_build_object('email',jmap_email_state,'tag',jmap_tag_state,'thread',jmap_thread_state,'mailbox',jmap_mailbox_state,'journal',(SELECT jsonb_agg(jsonb_build_object('datatype',datatype,'state_seq',state_seq,'op',op) ORDER BY datatype,state_seq) FROM jmap_changes_journal WHERE mailbox_id=$1),'tags',(SELECT jsonb_agg(jsonb_build_object('name',name,'total',total_count,'unread',unread_count) ORDER BY name) FROM tags WHERE mailbox_id=$1))::text FROM mailboxes WHERE id=$1",&[&mailbox]).await?;
     Ok(serde_json::from_str(&r.get::<_, String>(0))?)
+}
+
+pub fn check_notification(html: &str, approve: &str, deny: &str) -> Result<(), BoxError> {
+    if html.matches("https://mail.test/approvals/email/").count() != 2
+        || !html.contains("Leave &lt;notify&gt;")
+        || !html.contains("Sun, 01 Nov 2099 12:00:00 UTC")
+    {
+        return Err("approval message contents".into());
+    }
+    let document = scraper::Html::parse_document(html);
+    let selector = scraper::Selector::parse("a").map_err(|_| "invalid link selector")?;
+    let mut links = document.select(&selector);
+    for (label, url) in [("Approve", approve), ("Deny", deny)] {
+        let link = links.next().ok_or("missing approval action")?;
+        if link.text().collect::<String>().trim() != label || link.value().attr("href") != Some(url)
+        {
+            return Err("approval action has the wrong label or destination".into());
+        }
+    }
+    if links.next().is_some() {
+        return Err("extra approval action".into());
+    }
+    Ok(())
 }
