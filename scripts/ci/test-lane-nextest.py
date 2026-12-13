@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run in the roots lane image, with the job's disposable template and pinned nextest."""
 
+import json
 import os
 import re
 import shutil
@@ -36,6 +37,8 @@ class NativeLane(unittest.TestCase):
                 ("NEXTEST_", "SERVER_RUST_", "LANE_DB_POOL", "LANE_SHARD_")
             )
         }
+        # The nested invocation is a workspace shard, even in the roots job.
+        self.env.pop("LANE_JOB_TAG", None)
         self.env.update(CARGO_TARGET_DIR=str(self.root / "target"))
 
     def test_db_wrapper_preserves_child_status_and_cleans_failed_clones(self):
@@ -238,10 +241,12 @@ class NativeLane(unittest.TestCase):
             log.write_text(output)
             report = folder / "junit.xml"
             root = ET.parse(report).getroot()
-            seen.extend(
+            assigned = [
                 (case.get("classname"), case.get("name"))
                 for case in root.iter("testcase")
-            )
+            ]
+            seen.extend(assigned)
+            coverage = folder / "rust-coverage.json"
             self.run_command(
                 sys.executable,
                 CI / "export-rust-shard-coverage.py",
@@ -257,8 +262,18 @@ class NativeLane(unittest.TestCase):
                 profiles,
                 "--clean",
                 "--output",
-                folder / "rust-coverage.json",
+                coverage,
             )
+            if ("lane-smoke::wire", "nested::negative") in assigned:
+                # Only the launched executable runs main. Its parent can still
+                # report a passing test and a valid profile if child data is lost.
+                child = [
+                    file["summary"]["lines"]["covered"]
+                    for unit in json.loads(coverage.read_text())["data"]
+                    for file in unit["files"]
+                    if Path(file["filename"]) == crate / "src/main.rs"
+                ]
+                self.assertTrue(any(child), "missing executed child coverage")
             # Remove one result and repair the XML totals, keeping a well-formed
             # passing report. Membership alone must turn the verifier red.
             suite = root.find("testsuite")

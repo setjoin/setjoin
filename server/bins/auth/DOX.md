@@ -33,7 +33,8 @@ Login accepts one complete UTF-8 JSON object. Require `email` and `password`,
 match option names exactly, and reject duplicates, unknown fields, invalid
 types and trailing bytes. A supplied `uid` returns 400. Refresh accepts only
 `refresh_token`, with the same decoder for request admission and rotation.
-A supplied `email` returns 400 and leaves the refresh family intact.
+Supplying `email`, `user_id` or a duplicate `refresh_token` returns 400 and
+leaves the refresh family intact.
 OIDC browser, callback and token requests reject duplicate decoded parameter
 names and malformed percent-encoded UTF-8. Preserve OAuth error, cache and
 challenge headers.
