@@ -405,7 +405,18 @@ impl Scenario<'_>{
             access = common::sign_es256_fixture(&claims.to_string());
         }
         if id.starts_with("refresh-") {
-            payload = json!({"refresh_token":v["refresh_token"],"user_id":s.b.user}).to_string();
+            let token = &v["refresh_token"];
+            if id == "refresh-success" {
+                // Both rejected requests must preserve the session for the valid rotation below.
+                for malformed in [
+                    json!({"refresh_token":token,"user_id":s.b.user}).to_string(),
+                    format!(r#"{{"refresh_token":{token},"refresh_token":{token}}}"#),
+                ] {
+                    self.send("POST", "/auth/refresh", malformed, &[], reply::Expected::InvalidJson)
+                        .await?;
+                }
+            }
+            payload = json!({"refresh_token":token}).to_string();
         }
         self.presented=Some(access.clone());
         if id.starts_with("reset-") {
