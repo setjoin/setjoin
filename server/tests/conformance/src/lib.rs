@@ -33,10 +33,7 @@ pub fn active_metrics(text: &str) -> bool {
         values.next().is_none().then_some(value)
     };
     !text.contains("proxied_to_go")
-        && matches!(
-            metric("setjoin_gateway_jmap_continuity_signer_missing", "gauge"),
-            Some(0 | 1)
-        )
+        && !text.contains("setjoin_gateway_jmap_continuity_signer_missing")
         && metric("setjoin_worm_arm_dead_letters", "gauge").is_some()
         && metric("setjoin_blob_gc_shadow_runs_total", "counter").is_some()
 }

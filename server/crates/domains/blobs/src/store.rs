@@ -1,5 +1,5 @@
-//! Cleanup of expired and terminal client-assisted recovery uploads.
-use std::{future::Future, pin::Pin, sync::Arc};
+//! Shared S3 object storage for blobs, mail and retention workers.
+use std::{future::Future, pin::Pin};
 
 /// Current S3 Object Lock retention metadata returned by `GetObjectRetention`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,95 +200,7 @@ pub type Body = http_body_util::combinators::BoxBody<bytes::Bytes, BoxError>;
 
 pub const DEFAULT_S3_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExpiredChunk {
-    pub session_id: String,
-    pub item_id: String,
-    pub start_offset: i64,
-    pub object_key: String,
-}
-
-/// Expire and select an ordered batch of terminal uploads on the worker credential.
-/// Acknowledge only after the corresponding delete completed.
-pub trait RecoveryCleanupStore: Send + Sync {
-    fn expire_uploads(&self) -> BoxFuture<'_, Result<(), String>>;
-    fn select_expired_chunks(&self) -> BoxFuture<'_, Result<Vec<ExpiredChunk>, String>>;
-    /// Validate the current claim and terminal chunk, consume the deletion
-    /// while the claim is held, and acknowledge that exact chunk only on success.
-    fn finish_chunk<'a>(&'a self, cleanup: ChunkCleanup<'a>) -> BoxFuture<'a, Result<(), String>>;
-}
-
-/// One exact quarantine key. Unlike canonical GC, temporary recovery chunks
-/// use the quarantine store's idempotent remove operation.
-pub struct ChunkCleanup<'a> {
-    chunk: &'a ExpiredChunk,
-    store: &'a dyn ObjectStore,
-    cancel: &'a tokio_util::sync::CancellationToken,
-}
-
-impl<'a> ChunkCleanup<'a> {
-    pub fn chunk(&self) -> &'a ExpiredChunk {
-        self.chunk
-    }
-
-    pub async fn remove(self) -> Result<(), String> {
-        if self.cancel.is_cancelled() {
-            return Err("recovery cleanup cancelled".into());
-        }
-        tokio::time::timeout(
-            crate::gc::DEFAULT_S3_DELETE_TIMEOUT,
-            self.store
-                .remove_with_timeout(&self.chunk.object_key, DEFAULT_S3_HTTP_TIMEOUT),
-        )
-        .await
-        .map_err(|_| "recovery chunk delete timed out")?
-    }
-}
-
-/// Canonical worker name for recovery chunk cleanup (`RUST_WORKERS_ON` & `worker_schedules`).
-pub const NAME: &str = "mail-recovery-cleanup";
-/// Schedule timeout ceiling (seconds) registered in `worker_schedules` (<= 600s).
-pub const SCHEDULE_TIMEOUT_SECS: i32 = 300;
-
-/// Execute one bounded recovery upload cleanup tick over injected [`RecoveryCleanupStore`]
-/// and [`ObjectStore`]:
-/// 1. Expire uploads before selecting eligible chunks;
-/// 2. Select up to 256 expired/aborted/rejected/deduplicated/quarantined chunks;
-/// 3. Delete each chunk from object storage and acknowledge in PostgreSQL.
-pub async fn run_supervised_tick<DB: RecoveryCleanupStore, S: ObjectStore>(
-    db: &DB,
-    store: Arc<S>,
-    cancel: tokio_util::sync::CancellationToken,
-) -> Result<(), String> {
-    if cancel.is_cancelled() {
-        return Ok(());
-    }
-    db.expire_uploads().await?;
-    if cancel.is_cancelled() {
-        return Ok(());
-    }
-    let items = db.select_expired_chunks().await?;
-    let mut deferred = 0;
-    for chunk in items {
-        if cancel.is_cancelled() {
-            break;
-        }
-        let cleanup = ChunkCleanup {
-            chunk: &chunk,
-            store: &*store,
-            cancel: &cancel,
-        };
-        if db.finish_chunk(cleanup).await.is_err() {
-            deferred += 1;
-        }
-    }
-    if deferred > 0 {
-        return Err(format!("recovery chunk cleanup deferred {deferred} chunks"));
-    }
-    Ok(())
-}
-
-/// S3 quarantine store; bucket location is discovered just as in Go's MinIO client.
+/// S3 object store with automatic bucket region discovery.
 pub struct S3Store {
     bucket: Box<s3::Bucket>,
     endpoint: String,
@@ -412,40 +324,6 @@ impl S3Store {
         self.request_timeout = Some(timeout);
         self
     }
-    /// Stream `key` from S3 and compute its SHA-256 hex digest and byte length
-    /// without buffering the object body, aborting immediately if it exceeds `max_bytes`.
-    pub async fn digest_object(&self, key: &str, max_bytes: u64) -> Result<(u64, String), String> {
-        use futures_util::StreamExt;
-        use sha2::{Digest, Sha256};
-        if key.is_empty() {
-            return Err("recovery object unavailable".into());
-        }
-        let bucket = self.bucket().await?;
-        let mut response = bucket
-            .get_object_stream(key)
-            .await
-            .map_err(|error| error.to_string())?;
-        if response.status_code != 200 {
-            return Err(format!("S3 get returned HTTP {}", response.status_code));
-        }
-        let mut total = 0u64;
-        let mut hasher = Sha256::new();
-        while let Some(chunk) = response.bytes.next().await {
-            let chunk = chunk.map_err(|error| error.to_string())?;
-            total = total
-                .checked_add(chunk.len() as u64)
-                .filter(|n| *n <= max_bytes)
-                .ok_or_else(|| "recovery object exceeds limit".to_owned())?;
-            hasher.update(&chunk);
-        }
-        let digest = hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
-        Ok((total, digest))
-    }
-
     /// Frozen outbound GetObject + ReadAll. A missing object's XML Message is
     /// retained in the queue error, rather than replaced by an HTTP status.
     pub async fn smtp_raw(&self, key: &str) -> Result<Vec<u8>, String> {

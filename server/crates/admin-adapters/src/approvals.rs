@@ -648,12 +648,12 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                     return match outcome {
                         setjoin_pg::CommandOutcome::Committed(prepared) => {
                             if prepared.status.as_deref() == Some("applied") {
-                                let store = crate::recovery_worker::S3Store::from_env().ok();
+                                let store = crate::blob_store::S3Store::from_env().ok();
                                 let _ = crate::guest_mail::send(
                                     &worker_exec,
                                     store
                                         .as_ref()
-                                        .map(|s| s as &dyn crate::recovery_worker::ObjectStore),
+                                        .map(|s| s as &dyn crate::blob_store::ObjectStore),
                                     &prepared,
                                     &token,
                                 )

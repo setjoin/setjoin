@@ -278,7 +278,7 @@ pub(crate) struct Selection {
 
 pub(crate) async fn response(
     database: WorkerPool,
-    store: Option<std::sync::Arc<crate::recovery_worker::S3Store>>,
+    store: Option<std::sync::Arc<crate::blob_store::S3Store>>,
     selection: Selection,
     c: &RequestContext,
     id: String,
@@ -346,7 +346,7 @@ pub(crate) async fn response(
 async fn archive(
     write: tokio::io::DuplexStream,
     mut snapshot: Snapshot,
-    store: Option<std::sync::Arc<crate::recovery_worker::S3Store>>,
+    store: Option<std::sync::Arc<crate::blob_store::S3Store>>,
     selection: Selection,
 ) -> Result<(), String> {
     let Selection {

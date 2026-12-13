@@ -400,7 +400,7 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
         let adapter = PlatformTermsRoute::new(exec, Arc::new(common::recovery_keys()), "mailserver".into())
-                .with_store(Arc::new(setjoin_worker_adapters::recovery_worker::S3Store::new(&format!("http://{s3}"), "mailblobs", "test-access", "test-secret")?))
+                .with_store(Arc::new(setjoin_worker_adapters::blob_store::S3Store::new(&format!("http://{s3}"), "mailblobs", "test-access", "test-secret")?))
                 .with_resolver(zone.as_ref().map(|dns|setjoin_platform::dns::Resolver::Server(dns.address)).unwrap_or(setjoin_platform::dns::Resolver::System))
                 .with_worker(setjoin_pg::WorkerPool::from_dsn_with(&db.dsn, 4, setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient }).map_err(|e| e.0)?);
 

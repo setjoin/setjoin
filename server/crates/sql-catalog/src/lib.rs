@@ -17,7 +17,7 @@ pub enum SqlScope {
     MailboxReadOnly,
     /// Mailbox-scoped `BEGIN READ WRITE` audited-read transaction strictly
     /// admitted under [`ReadCapability`] on `setjoin_app` (e.g., `jmap_email_get`
-    /// + `mailbox_audit_log`, `continuity_recovery_receipt_context`).
+    /// + `mailbox_audit_log`).
     /// Statically verified by `scripts/guards/check-rust-sql-contracts.py` to forbid
     /// general mutations.
     MailboxAuditedRead,

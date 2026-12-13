@@ -1,13 +1,13 @@
 # Blobs: receipts, protected audits and WORM retry qualification
 
-See the [Blobs contract](DOX.md) for the storage and recovery routes.
+See the [Blobs contract](DOX.md) for the blob and attachment routes.
 
 ## Foundation receipts and protected audits
 
 The shared [executor contract](../../pg/DOX.md#rust-operation-receipts-257265)
 owns V276's `rust_operation_receipts`, `ReceiptCommand` static family/command
-labels, `run_receipted_command` and `lookup_command`. Every F16 mutator uses its
-existing reducer name as command and `F16` as family. Record only successful
+labels and receipt lookup. Blob accounting uses `blob_upload_account` as
+the command and `F16` as the family. Record only successful
 transaction attempts, including reducer no-ops; a new attempt has a new operation
 ID. Failed decoding, receipt insertion or command execution rolls back together.
 Unknown retains the original ID for authenticated lookup; never replay it.
@@ -21,10 +21,8 @@ The gateway's request and worker executors bind `DB_ENCRYPTION_KEY` and
 The scoped executor attaches trusted configuration to the verified transaction
 context and installs only those transaction-local settings. Request-controlled
 SET/set_config stays refused; pool reuse cannot carry another transaction's key.
-Recovery cleanup's `WorkerDatabase` also receives the trusted keys: its expiration
-reducer writes a protected core audit before the separate batch-selection and
-S3 phases. The [recovery worker test](../../../bins/setjoind/tests/recovery_worker.rs)
-checks the protected V3 checksum as well as the cleanup result.
+The [GC tests](../../../bins/setjoind/tests/blob_mark_and_sweep_gc.rs)
+check the worker's V3 audit writes when Object Lock refuses deletion.
 
 Use `setjoind` target `suite_blobs` for `attachment_transfer::`,
 `blob_download::` and `blob_read_conditions::`. Run them on the

@@ -1,15 +1,12 @@
 //! One family registration shared by the executable and black-box HTTP tests.
 use crate::{
     attachment::{AttachmentCommands, AttachmentRoute},
+    blob_store::S3Store,
     blobs::{BlobCommands, BlobRoute},
-    recovery::{RecoveryCommands, RecoveryRoute},
-    recovery_begin::{BeginRoute, ReceiptKeys},
-    recovery_finalize::{ClamAV, FinalizeRoute, MalwareScanner},
-    recovery_worker::S3Store,
     Body, BoxFuture, Intercept, RequestContext,
 };
 use hyper::{HeaderMap, Request, Response};
-use setjoin_authz::{session_denylist::SessionDenylist, token::KeySource};
+use setjoin_authz::token::KeySource;
 use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::Arc;
 
@@ -35,10 +32,7 @@ pub struct F16Config<K: KeySource> {
     pub tx_factory: setjoin_authz::principals::TxFactory,
     pub keys: Arc<K>,
     pub issuer: String,
-    pub denylist: Option<Arc<SessionDenylist>>,
     pub store: Arc<S3Store>,
-    pub continuity: Option<Arc<ReceiptKeys>>,
-    pub scanner: Option<Arc<dyn MalwareScanner>>,
     pub attachment_secret: Vec<u8>,
     pub attachment_previous_secret: Option<Vec<u8>>,
 }
@@ -49,7 +43,6 @@ impl<K: KeySource> F16Config<K> {
         tx_factory: setjoin_authz::principals::TxFactory,
         keys: Arc<K>,
         issuer: String,
-        denylist: Option<Arc<SessionDenylist>>,
     ) -> Result<Option<Self>, String> {
         let env = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
         if env("S3_ENDPOINT")
@@ -59,15 +52,6 @@ impl<K: KeySource> F16Config<K> {
             return Ok(None);
         }
         let store = Arc::new(S3Store::from_env()?);
-        let continuity = match ReceiptKeys::from_env() {
-            Ok(keys) => keys.map(Arc::new),
-            Err(error) => {
-                eprintln!("continuity unavailable: {error}; recovery stays with Go");
-                None
-            }
-        };
-        let scanner =
-            env("CLAMAV_ADDR").map(|addr| Arc::new(ClamAV::new(addr)) as Arc<dyn MalwareScanner>);
         let (secret, previous_secret) = attachment_secrets_from_env();
         Ok(Some(Self {
             exec,
@@ -75,10 +59,7 @@ impl<K: KeySource> F16Config<K> {
             tx_factory,
             keys,
             issuer,
-            denylist,
             store,
-            continuity,
-            scanner,
             attachment_secret: secret,
             attachment_previous_secret: previous_secret,
         }))
@@ -86,25 +67,10 @@ impl<K: KeySource> F16Config<K> {
 }
 pub struct F16Route<K: KeySource + 'static> {
     blobs: BlobRoute<Arc<K>>,
-    recovery: RecoveryRoute<Arc<K>>,
-    begin: BeginRoute<Arc<K>>,
-    finalize: FinalizeRoute<Arc<K>>,
     attachment: Option<AttachmentRoute>,
 }
 impl<K: KeySource + 'static> F16Route<K> {
     pub fn new(c: F16Config<K>) -> Self {
-        let recovery = Arc::new(RecoveryCommands {
-            exec: c.exec.clone(),
-            worker_exec: c.worker_exec.clone(),
-            keys: c.keys.clone(),
-            issuer: c.issuer.clone(),
-            denylist: c.denylist,
-            control_plane_ready: c.continuity.is_some(),
-            store: Some(c.store.clone()),
-            tx_factory: c.tx_factory.clone(),
-        });
-        let begin = BeginRoute(recovery.clone(), c.continuity);
-        let finalize = FinalizeRoute(recovery.clone(), c.scanner);
         let blobs = BlobRoute(Arc::new(BlobCommands {
             exec: c.exec.clone(),
             worker_exec: c.worker_exec.clone(),
@@ -123,20 +89,11 @@ impl<K: KeySource + 'static> F16Route<K> {
                 store: c.store,
             }))
         });
-        Self {
-            blobs,
-            recovery: RecoveryRoute(recovery),
-            begin,
-            finalize,
-            attachment,
-        }
+        Self { blobs, attachment }
     }
     fn adapter(&self, r: &Request<Body>) -> Option<&dyn Intercept> {
-        let adapters: [Option<&dyn Intercept>; 5] = [
+        let adapters: [Option<&dyn Intercept>; 2] = [
             Some(&self.blobs),
-            Some(&self.recovery),
-            Some(&self.begin),
-            Some(&self.finalize),
             self.attachment.as_ref().map(|r| r as &dyn Intercept),
         ];
         adapters.into_iter().flatten().find(|a| a.matches(r))
@@ -150,7 +107,7 @@ impl<K: KeySource + 'static> Intercept for F16Route<K> {
         self.adapter(r).is_some()
     }
     fn admits_member(&self, h: HeaderMap, s: &'static str) -> BoxFuture<bool> {
-        self.recovery.admits_member(h, s)
+        self.blobs.admits_member(h, s)
     }
     fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
         match self.adapter(&r) {

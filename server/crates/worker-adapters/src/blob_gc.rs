@@ -5,7 +5,7 @@
 //! `WorkerPool` and `WorkerTx`.
 
 use crate::blob_retention::{WORK_KIND_PROMOTE_RECOVER, WORK_KIND_PROMOTE_VERIFY};
-use crate::recovery_worker::{BlobDeleteOutcome, ObjectStore, S3Store};
+use crate::blob_store::{BlobDeleteOutcome, ObjectStore, S3Store};
 use setjoin_blobs::gc::{
     BlobGcConfigRow, BlobGcRunner, BlobGcStore, Deletion, MarkResult, PurgeBatch,
 };
@@ -602,9 +602,7 @@ impl BlobGcStore for GatewayBlobGcStore {
                         AND NOT EXISTS (SELECT 1 FROM public.outbound_queue WHERE raw_ref = $1) \
                         AND NOT EXISTS (SELECT 1 FROM public.outbound_queue_hot WHERE raw_ref = $1) \
                         AND NOT EXISTS (SELECT 1 FROM public.journal_queue WHERE raw_ref = $1) \
-                        AND NOT EXISTS (SELECT 1 FROM public.held_inbound_messages WHERE raw_ref = $1) \
-                        AND NOT EXISTS (SELECT 1 FROM public.mail_recovery_quarantine_artifacts \
-                             WHERE raw_ref = $1 AND status NOT IN ('rejected', 'tampered'))",
+                        AND NOT EXISTS (SELECT 1 FROM public.held_inbound_messages WHERE raw_ref = $1)",
                     &[(&raw_ref, Type::TEXT)],
                 ).await
             }.map_err(sf_msg)?;

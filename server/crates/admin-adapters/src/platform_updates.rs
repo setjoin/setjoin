@@ -48,7 +48,6 @@ pub struct PlatformUpdatesRoute<K: KeySource + 'static> {
     pub worker: Option<WorkerPool>,
     pub keys: Arc<K>,
     pub issuer: String,
-    recovery: Option<crate::platform_recovery_admin::RecoveryAdmin>,
     airgap: Option<Arc<setjoin_platform::airgap::Store>>,
     deploy: Option<Arc<setjoin_platform::deploy::Wizard>>,
     tx_factory: setjoin_authz::principals::TxFactory,
@@ -62,7 +61,6 @@ impl<K: KeySource + 'static> PlatformUpdatesRoute<K> {
             worker: None,
             keys,
             issuer,
-            recovery: None,
             airgap: None,
             deploy: None,
             tx_factory,
@@ -92,34 +90,10 @@ impl<K: KeySource + 'static> PlatformUpdatesRoute<K> {
         self.airgap = store;
         self
     }
-    pub async fn with_recovery(
-        mut self,
-        worker: WorkerPool,
-        ready: bool,
-        direct: Option<String>,
-    ) -> Self {
-        self.recovery =
-            Some(crate::platform_recovery_admin::RecoveryAdmin::new(worker, ready, direct).await);
-        self
-    }
-    pub async fn with_recovery_hub(
-        mut self,
-        worker: WorkerPool,
-        ready: bool,
-        hub: setjoin_pg::ListenHub,
-    ) -> Self {
-        self.recovery = Some(
-            crate::platform_recovery_admin::RecoveryAdmin::new_with_hub(worker, ready, hub).await,
-        );
-        self
-    }
 }
 
 impl<K: KeySource + 'static> Intercept for PlatformUpdatesRoute<K> {
     fn shutdown(&self) {
-        if let Some(service) = &self.recovery {
-            service.shutdown();
-        }
         if let Some(wizard) = &self.deploy {
             wizard.shutdown();
         }
@@ -144,7 +118,6 @@ impl<K: KeySource + 'static> Intercept for PlatformUpdatesRoute<K> {
     fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
         let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
         let worker = self.worker.clone();
-        let recovery = self.recovery.clone();
         let airgap = self.airgap.clone();
         let deploy = self.deploy.clone();
         let factory = self.tx_factory.clone();
@@ -178,9 +151,6 @@ impl<K: KeySource + 'static> Intercept for PlatformUpdatesRoute<K> {
                 ctx,
                 &factory,
                 &port,
-                recovery
-                    .as_ref()
-                    .map(|x| x as &dyn crate::platform_recovery_admin::RecoveryAdminStore),
                 airgap,
                 deploy,
                 &adm.user,

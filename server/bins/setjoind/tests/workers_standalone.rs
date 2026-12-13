@@ -152,10 +152,27 @@ fn no_database_public_http_ignores_unused_pool_size() {
 }
 
 #[test]
+fn retired_mail_cleanup_fails_closed_on_each_start() {
+    for _ in 0..2 {
+        let mut cmd = Command::new(common::setjoind_bin());
+        cmd.env_clear()
+            .arg("--subsystems=workers")
+            .env("RUST_WORKERS_ON", "mail-recovery-cleanup");
+        let mut proc = common::OwnedChild::spawn(&mut cmd);
+        assert!(!proc
+            .wait_exit(Duration::from_secs(5))
+            .expect("retired worker boot refusal")
+            .success());
+        assert!(proc
+            .read_stderr()
+            .contains("RUST_WORKERS_ON contains an unknown worker"));
+    }
+}
+
+#[test]
 fn requested_maintenance_requires_worker_pool() {
     for task in [
         "chat-unfurl-reap",
-        "mail-recovery-cleanup",
         "cron:prune-rust-operation-receipts",
         "cron:prune-greylist",
     ] {

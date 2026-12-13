@@ -19,8 +19,6 @@ pub enum Seed {
     RecallSent,
     Identities,
     Transfer,
-    RecoveryS3,
-    RecoveryRaw,
     SessionAdmin,
     SessionConfigured,
     SessionNative,
@@ -152,7 +150,6 @@ const DELETED: &str = "POST /jmap Email/deletedQuery";
 const BUNDLES: &str = "POST /jmap Email/bundles";
 const NUDGES: &str = "POST /jmap Email/nudges";
 const DISMISS: &str = "POST /jmap Email/nudgeDismiss";
-const RECEIPT: &str = "POST /jmap Email/recoveryReceipt";
 const GET: &str = "POST /jmap Email/get";
 const QUERY: &str = "POST /jmap Email/query";
 
@@ -221,10 +218,6 @@ pub fn spec(case: &str) -> Spec {
         "identity-set-invalid"=>Spec::new("POST /jmap Identity/set","identity-set-invalid",|f|identity("Identity/set",&format!(r#"{{"accountId":"{}","update":{{"i{}":{{"name":"No"}},"abad":{{"name":"No"}}}}}}"#,f.a.mailbox,f.a.user))).seed(Seed::Identities),
         "mailbox-set-database-fault"=>Spec::new("POST /jmap Mailbox/set","mailbox-set-database-fault",|f|jmap("Mailbox/set",&format!(r#"{{"accountId":"{}","create":{{"x":{{"name":"Fault"}}}}}}"#,f.a.mailbox))),
         "mailbox-get-database-fault"=>Spec::new("POST /jmap Mailbox/get","mailbox-get-database-fault",|f|jmap("Mailbox/get",&format!(r#"{{"accountId":"{}"}}"#,f.a.mailbox))),
-        "jmap-recovery-raw-s3"=>Spec::new("GET /jmap/recovery-raw/{accountId}/{messageId}","jmap-recovery-raw-s3", |_| String::new()).http("GET",|f|format!("/jmap/recovery-raw/{}/{}",f.a.mailbox,f.a.inbox_only),200).seed(Seed::RecoveryS3),
-        "jmap-recovery-raw-cross-tenant"=>Spec::new("GET /jmap/recovery-raw/{accountId}/{messageId}","jmap-recovery-raw-cross-tenant", |_| String::new()).http("GET",|f|format!("/jmap/recovery-raw/{}/{}",f.f.as_ref().unwrap().mailbox,f.f.as_ref().unwrap().inbox_only),403).foreign().seed(Seed::RecoveryRaw),
-        "jmap-recovery-raw-invalid"=>Spec::new("GET /jmap/recovery-raw/{accountId}/{messageId}","jmap-recovery-raw-invalid", |_| String::new()).http("GET",|_|"/jmap/recovery-raw/invalid/invalid".into(),403).seed(Seed::RecoveryRaw),
-        "jmap-recovery-raw-missing"=>Spec::new("GET /jmap/recovery-raw/{accountId}/{messageId}","jmap-recovery-raw-missing", |_| String::new()).http("GET",|f|format!("/jmap/recovery-raw/{}/{}",f.a.mailbox,f.f.as_ref().unwrap().inbox_only),404).foreign().seed(Seed::RecoveryRaw),
         "jmap-attachment-token-cross-tenant"=>Spec::new("POST /mail/attachment-transfer-token","jmap-attachment-token-cross-tenant", |f|format!(r#"{{"accountId":"{}","sha256":"{FOREIGN_BLOB}"}}"#,f.f.as_ref().unwrap().mailbox)).http("POST", |_| "/api/mail/attachment-transfer-token".into(),404).foreign().seed(Seed::Transfer),
         "jmap-attachment-token-invalid"=>invalid_transfer("jmap-attachment-token-invalid", |f|format!(r#"{{"accountId":"{}","sha256":"invalid","userId":123}}"#,f.a.mailbox)),
         // Keep raw wire spelling. A decoder taking the last value would issue a token.
@@ -250,7 +243,6 @@ pub fn spec(case: &str) -> Spec {
         "jmap-download-invalid"=>Spec::new("GET /jmap/download/{accountId}/{blobId}/{name}","jmap-download-invalid", |_| String::new()).http("GET",|_| "/jmap/download/invalid/missing/proof.txt".into(),404),
         "jmap-download-delegated"=>Spec::new("GET /jmap/download/{accountId}/{blobId}/{name}","jmap-download-delegated", |_| String::new()).http("GET",|f|format!("/jmap/download/{}/{FOREIGN_BLOB}/proof.txt",f.f.as_ref().unwrap().mailbox),200).foreign().seed(Seed::DelegatedBlob),
         "jmap-download-filename"=>Spec::new("GET /jmap/download/{accountId}/{blobId}/{name}","jmap-download-filename", |_| String::new()).http("GET",|f|format!("/jmap/download/{}/{OWN_BLOB}/%22p%5Cro%01of%22.txt?type=application%2Foctet-stream",f.a.mailbox),200).seed(Seed::Blobs),
-        "jmap-recovery-raw"=>Spec::new("GET /jmap/recovery-raw/{accountId}/{messageId}","jmap-recovery-raw", |_| String::new()).http("GET",|f|format!("/jmap/recovery-raw/{}/{}",f.a.mailbox,f.a.inbox_only),200).seed(Seed::RecoveryRaw).repeat(),
         "jmap-session-admin"=>Spec::new("GET /.well-known/jmap","jmap-session-admin", |_| String::new()).http("GET", |_| "/.well-known/jmap".into(),200).seed(Seed::SessionAdmin),
         "jmap-upload-cross-tenant" => Spec::new("POST /jmap/upload/{accountId}","jmap-upload-cross-tenant", |_| "JMAP2 uploaded body\n".into()).http("POST",|f|format!("/jmap/upload/{}",f.f.as_ref().unwrap().mailbox),403).foreign(),
         "jmap-upload-invalid" => Spec::new("POST /jmap/upload/{accountId}","jmap-upload-invalid", |_| "JMAP2 uploaded body\n".into()).http("POST",|_| "/jmap/upload/invalid".into(),400),
@@ -855,17 +847,6 @@ pub fn spec(case: &str) -> Spec {
         "email-nudge-dismiss-empty-thread" => Spec::new(DISMISS, "email-nudge-dismiss-empty-thread", |fx| {
             jmap("Email/nudgeDismiss", &format!(r#"{{"accountId":"{}","threadId":""}}"#, fx.a.mailbox))
         }),
-        "email-recovery-receipt-disabled" => Spec::new(RECEIPT, "email-recovery-receipt-disabled", |fx| {
-            jmap("Email/recoveryReceipt", &format!(r#"{{"accountId":"{}","ids":["{}"]}}"#, fx.a.mailbox, fx.a.two_labels))
-        }),
-        "email-recovery-receipt-cross-tenant" => Spec::new(RECEIPT, "email-recovery-receipt-cross-tenant", |fx| {
-            let f = fx.f.as_ref().expect("foreign");
-            jmap("Email/recoveryReceipt", &format!(r#"{{"accountId":"{}","ids":["{}"]}}"#, f.mailbox, f.two_labels))
-        })
-        .foreign(),
-        "email-recovery-receipt-invalid" => Spec::new(RECEIPT, "email-recovery-receipt-invalid", |fx| {
-            jmap("Email/recoveryReceipt", &format!(r#"{{"accountId":"{}","ids":[]}}"#, fx.a.mailbox))
-        }),
         other => panic!("unknown mail case {other}"),
     }
 }
@@ -964,28 +945,12 @@ pub async fn seed(c: &Client, fx: &mut Fx, seed: Seed) -> Result<(), BoxError> {
             }
             Ok(())
         }
-        Seed::RecoveryS3 => Ok(()),
         Seed::Transfer => {
             let id = register_native(c, fx).await?;
             seed_blobs(c, fx).await?;
             c.query_typed("UPDATE user_devices SET offline_opt_in=true,offline_approval='approved',automatic_network_pref='any',attachment_prefetch_pref='always',background_sync_enabled=true WHERE id=$1 AND user_id=$2",&[(&id,Type::INT8),(&fx.a.user,Type::INT8)]).await?;
             let rows=c.query_typed("INSERT INTO offline_policies(name,scope_type,scope_id,enabled,max_offline_days,require_approval,automatic_network_max,attachment_prefetch_max,background_sync_allowed) VALUES('JMAP2 transfer policy','user',$1,true,30,true,'any','always',true) RETURNING id",&[(&fx.a.user,Type::INT8)]).await?;
             fx.extra.insert("offline-policy", rows[0].get(0));
-            Ok(())
-        }
-        Seed::RecoveryRaw => {
-            c.query_typed(
-                "UPDATE messages SET raw_ref=$3 WHERE mailbox_id=$1 AND id=$2",
-                &[
-                    (&fx.a.mailbox, Type::INT8),
-                    (&fx.a.inbox_only, Type::INT8),
-                    (
-                        &"From: oracle@example.test\r\nSubject: Recovery\r\n\r\nJMAP2 raw body\r\n",
-                        Type::TEXT,
-                    ),
-                ],
-            )
-            .await?;
             Ok(())
         }
         Seed::SessionAdmin => {

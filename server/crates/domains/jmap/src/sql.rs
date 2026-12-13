@@ -385,28 +385,6 @@ pub const HTTP_BLOB_DOWNLOAD_ALLOWED: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const HTTP_BLOB_RECOVERY_CONTEXT: SqlContract = SqlContract {
-    id: "jmap.http_blob_recovery_context",
-    domain: "jmap",
-    sql: "SELECT continuity_recovery_receipt_context($1,ARRAY[$2],$3::text::uuid)::text",
-    params: &[Type::INT8, Type::INT8, Type::TEXT],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::MailboxAuditedRead,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
-pub const HTTP_BLOB_RECOVERY_RECEIPT_CONTEXTS: SqlContract = SqlContract {
-    id: "jmap.http_blob_recovery_receipt_contexts",
-    domain: "jmap",
-    sql: "SELECT continuity_recovery_receipt_context($1,$2,$3::text::uuid)::text",
-    params: &[Type::INT8, Type::INT8_ARRAY, Type::TEXT],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::MailboxAuditedRead,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const HTTP_BLOB_TRANSFER_DEVICE: SqlContract = SqlContract {
     id: "jmap.http_blob_transfer_device",
     domain: "jmap",
@@ -1075,28 +1053,6 @@ pub const SUBMISSION_HAS_ATTACHMENTS: SqlContract = SqlContract {
     params: &[Type::INT8, Type::INT8_ARRAY],
     columns: &[ColumnSpec::unnamed(Type::BOOL)],
     scope: SqlScope::MailboxReadOnly,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
-pub const FAMILY_CONTINUITY_CONTEXT_ISSUE: SqlContract = SqlContract {
-    id: "jmap.family.continuity_context_issue",
-    domain: "jmap",
-    sql: "SELECT continuity_context_issue($1,$4::text::uuid)::text WHERE $2::bigint>0 AND $3::text<>''",
-    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::MailboxAuditedRead,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
-pub const FAMILY_CONTINUITY_CLIENT_WITNESS_RECORD: SqlContract = SqlContract {
-    id: "jmap.family.continuity_client_witness_record",
-    domain: "jmap",
-    sql: "SELECT continuity_client_witness_record($1,$4,$5::text::uuid,$6,$7,$8::text::timestamptz,$9::text::uuid)::text WHERE $2::bigint>0 AND $3::text<>''",
-    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::MailboxAuditedRead,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
 };
@@ -2655,10 +2611,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     HTTP_BLOB_ACCOUNT_UPLOAD,
     HTTP_BLOB_METADATA,
     HTTP_BLOB_DOWNLOAD_ALLOWED,
-    HTTP_BLOB_RECOVERY_CONTEXT,
-    HTTP_BLOB_RECOVERY_RECEIPT_CONTEXTS,
-    FAMILY_CONTINUITY_CONTEXT_ISSUE,
-    FAMILY_CONTINUITY_CLIENT_WITNESS_RECORD,
     HTTP_BLOB_TRANSFER_DEVICE,
     HTTP_BLOB_TRANSFER_POLICY,
     IDENTITY_PRIMARY,
@@ -2856,14 +2808,6 @@ pub(crate) const FAMILY_CONTRACTS: &[(&str, &SqlContract)] = &[
     ("FAMILY_DIRECTORY_TREE", &FAMILY_DIRECTORY_TREE),
     ("FAMILY_DIRECTORY_MEMBERS", &FAMILY_DIRECTORY_MEMBERS),
     ("FAMILY_DIRECTORY_SEARCH", &FAMILY_DIRECTORY_SEARCH),
-    (
-        "FAMILY_CONTINUITY_CONTEXT_ISSUE",
-        &FAMILY_CONTINUITY_CONTEXT_ISSUE,
-    ),
-    (
-        "FAMILY_CONTINUITY_CLIENT_WITNESS_RECORD",
-        &FAMILY_CONTINUITY_CLIENT_WITNESS_RECORD,
-    ),
     ("FAMILY_MAIL_DRAFT_GET", &FAMILY_MAIL_DRAFT_GET),
     (
         "FAMILY_MAIL_DRAFT_SESSION_OPEN",

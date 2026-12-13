@@ -1,4 +1,4 @@
-//! HTTP lifecycle and state checks shared by the two F16 suites.
+//! HTTP lifecycle and state checks for the F16 blob suite.
 use crate::common::BoxError;
 use serde_json::{json, Value};
 use setjoin_conformance::{

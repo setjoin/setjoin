@@ -1,6 +1,6 @@
 //! The only database and identity seam family handlers get (#369-#377).
 //!
-//! [`Cx`], [`Scope`] and [`ContinuitySigner`] keep their fields private to
+//! [`Cx`] and [`Scope`] keep their fields private to
 //! this module tree, and family files are not inside it. Scoped SQL is one
 //! reducer call in an [`Sql`] that only `read_sql!`/`write_sql!` (and
 //! `set_sql!`'s `SetSql`) make from a source literal, checked again by
@@ -155,36 +155,6 @@ pub(crate) const WORKER_METHODS: &[&str] = &[
     "TaskListMember/set",
 ];
 
-/// Go's `continuity.Service` signer (`CONTINUITY_SIGNING_KEY_FILE`/`_ID`).
-pub struct ContinuitySigner {
-    key_id: String,
-    key: ring::signature::Ed25519KeyPair,
-}
-
-impl ContinuitySigner {
-    pub fn new(key_id: String, key: ring::signature::Ed25519KeyPair) -> Self {
-        Self { key_id, key }
-    }
-
-    pub fn key_id(&self) -> &str {
-        &self.key_id
-    }
-
-    pub(crate) fn sign(&self, message: &[u8]) -> Vec<u8> {
-        self.key.sign(message).as_ref().to_vec()
-    }
-
-    pub fn verify(&self, message: &[u8], signature: &[u8]) -> bool {
-        use ring::signature::KeyPair;
-        ring::signature::UnparsedPublicKey::new(
-            &ring::signature::ED25519,
-            self.key.public_key().as_ref(),
-        )
-        .verify(message, signature)
-        .is_ok()
-    }
-}
-
 /// Everything a handler may use; built only from the verified request.
 pub(crate) struct Cx<'a> {
     tx_factory: setjoin_authz::principals::TxFactory,
@@ -252,15 +222,6 @@ impl<'a> Cx<'a> {
     /// Go `user.Email`: the verified token claim ("" when absent, Go's zero value).
     pub(crate) fn email(&self) -> &'a str {
         self.email
-    }
-
-    /// Go `h.continuity` (signer and boot epoch); `None` when the key did not load.
-    pub(crate) fn continuity(&self) -> Option<(&'a ContinuitySigner, &'a str)> {
-        let services = self.services?;
-        Some((
-            services.continuity_signer.as_deref()?,
-            services.continuity_boot.as_deref()?,
-        ))
     }
 
     /// Only Calendar constructs MIME. The method and actor are checked by send_imip.
@@ -408,9 +369,7 @@ mod tests {
     /// Narrow, exact exceptions for the core files, valid anywhere in the file (re-exports and types).
     const MOD_EXCEPTIONS: &[&str] = &[
         "pub(crate) use crate::http::get::parse_id;",
-        "pub use seam::ContinuitySigner;",
         "pub(crate) use seam::Cx;",
-        "crate::http::JmapServices",
         "crate::http::reply::compact_json",
         "crate::http::ws_request::metadata",
     ];

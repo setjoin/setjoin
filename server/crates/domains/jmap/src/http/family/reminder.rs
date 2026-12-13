@@ -2,7 +2,7 @@
 
 use super::args::{self, Kind};
 use super::seam::{read, read_sql, resolve, write, write_sql, Type};
-use super::{always, Answer, Cx, Gate, Method, MethodError, Reply};
+use super::{Answer, Cx, Gate, Method, MethodError, Reply};
 
 const CAPABILITY: &str = "urn:setjoin:params:jmap:reminders";
 
@@ -15,7 +15,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: false,
         state: false,
-        ready: always,
         run: get,
     },
     Method {
@@ -26,7 +25,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: true,
         state: false,
-        ready: always,
         run: dismiss,
     },
     Method {
@@ -37,7 +35,6 @@ pub(super) const METHODS: &[Method] = &[
         account: true,
         mutator: true,
         state: false,
-        ready: always,
         run: snooze,
     },
 ];

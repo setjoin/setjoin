@@ -14,17 +14,17 @@ use futures_util::FutureExt;
 use http_body_util::BodyExt;
 use hyper::{Method, Request, Response};
 use serde_json::{json, Value};
+use setjoin_admin_adapters::offline::OfflineRoute;
+use setjoin_admin_adapters::platform_updates::PlatformUpdatesRoute;
+use setjoin_admin_adapters::rules::RulesRoute;
 use setjoin_authz::jwks::Jwks;
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_http_adapters::calendar::CalendarRoute;
 use setjoin_http_adapters::drive::DriveRoute;
 use setjoin_http_adapters::jmap::transfer::Signer as AttachmentSigner;
 use setjoin_http_adapters::jmap::{JmapCommands, JmapRoute, JmapServices};
-use setjoin_admin_adapters::offline::OfflineRoute;
-use setjoin_admin_adapters::platform_updates::PlatformUpdatesRoute;
-use setjoin_worker_adapters::recovery_worker::S3Store;
-use setjoin_admin_adapters::rules::RulesRoute;
 use setjoin_http_adapters::{ClientIdentity, Intercept, RequestContext};
+use setjoin_worker_adapters::blob_store::S3Store;
 use sha2::{Digest, Sha256};
 
 use common::BoxError;
@@ -778,7 +778,6 @@ async fn mailboxless_access_is_denied_by_the_owning_handler() -> Result<(), BoxE
         )?);
         let mut services = JmapServices::new(worker.clone(), "mail.test".into(), 10 << 20);
         services.store = Some(store.clone());
-        services.continuity_boot = Some("00000000-0000-0000-0000-000000000001".into());
         services.attachment_signer = Some(Arc::new(
             AttachmentSigner::from_master(SECRET).expect("attachment signer"),
         ));
@@ -880,17 +879,13 @@ async fn mailboxless_access_is_denied_by_the_owning_handler() -> Result<(), BoxE
         assert_eq!(status, 403, "non-delegated upload: {}", String::from_utf8_lossy(&bytes));
         assert!(String::from_utf8_lossy(&bytes).contains("accountNotFound"));
 
-        // 5. GET /jmap/recovery-raw/{accountId}/{messageId} -> 403 forbidden
-        let (status, _, bytes) = invoke(
-            &jmap,
-            "GET",
-            &format!("/jmap/recovery-raw/{}/{}", stranger.mailbox, stranger.inbox_only),
-            Some(&bearer),
-            "",
-        )
-        .await;
-        assert_eq!(status, 403, "recovery-raw: {}", String::from_utf8_lossy(&bytes));
-        assert!(String::from_utf8_lossy(&bytes).contains("recovery account access denied"));
+        // 5. ARCH-042 §2. A valid bearer cannot activate raw MIME intake.
+        let retired = Request::get(format!(
+            "/jmap/recovery-raw/{}/{}", stranger.mailbox, stranger.inbox_only
+        ))
+        .header("authorization", &bearer)
+        .body(common::full(""))?;
+        assert!(!jmap.matches(&retired));
 
         // 6. /api/messages/{id}/{recall,focus,unsubscribe,download,attachments.zip} -> 404 (not 500)
         for (method, path, body) in [

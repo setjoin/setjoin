@@ -1,5 +1,5 @@
 //! Token-bearing guest delivery. Credentials live only in memory and MIME storage.
-use crate::recovery_worker::ObjectStore;
+use crate::blob_store::ObjectStore;
 use setjoin_guests::Prepared;
 use setjoin_pg::WorkerPool;
 

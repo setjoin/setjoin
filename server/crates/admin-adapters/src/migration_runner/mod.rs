@@ -3,7 +3,7 @@
 //! IMAP connector (`imap.rs`), `importMailItem` and the source factories. Every
 //! write to `migration_jobs` is one `migration_orchestrate` reducer call; the
 //! runner uses the worker credential (`DB_WORKER_DSN`). See the crate DOX.
-use crate::recovery_worker::ObjectStore;
+use crate::blob_store::ObjectStore;
 use serde_json::{json, Value};
 use setjoin_mailboxes::migration as codec;
 use setjoin_pg::{Param, Row, StatementFailure, Type, WorkerPool, WorkerSessionLock};

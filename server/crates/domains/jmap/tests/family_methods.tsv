@@ -36,8 +36,6 @@ ContactGroup/expand	true	false	false
 ContactGroup/get	true	false	false
 ContactGroup/query	true	false	false
 ContactGroup/set	true	true	false
-Continuity/get	true	true	false
-Continuity/present	true	true	false
 EmailTemplate/delete	true	true	false
 EmailTemplate/list	true	false	false
 EmailTemplate/set	true	true	false

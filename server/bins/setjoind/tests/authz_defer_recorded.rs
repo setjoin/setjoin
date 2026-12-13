@@ -206,7 +206,7 @@ const FAMILIES: &[(&str, &str, &str)] = &[
     ("F13", "GET", "/api/meet"),
     ("F14", "GET", "/api/drive/nodes"),
     ("F15", "GET", "/api/admin/office"),
-    ("F16", "GET", "/api/recovery/incidents"),
+    ("F16", "GET", "/api/blobs/abc"),
     ("F17", "GET", "/api/booking/pages"),
     ("F18", "POST", "/jmap"),
     ("F19", "GET", "/api/settings/imap"),

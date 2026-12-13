@@ -31,7 +31,7 @@ use setjoin_workqueue::{
 };
 use tokio::task::JoinSet;
 
-use crate::recovery_worker::ObjectStore;
+use crate::blob_store::ObjectStore;
 use crate::supervisor::TaskCtx;
 
 /// Maximum concurrent in-flight `"search.extract"` leases per cluster.

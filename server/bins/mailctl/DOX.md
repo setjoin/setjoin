@@ -170,6 +170,11 @@ publication contracts. Validate the UUIDv4 header-only import key.
 
 ## Database backups and restore (#355)
 
+Unsynchronized rollback of a hypervisor database VM snapshot is unsupported.
+Use `mailctl backup` and `mailctl restore`, or use PostgreSQL WAL/PITR with
+coordinated blobs, configuration and keys. Verify the result on an isolated
+target. See the [evidence definitions](../../crates/backup/DOX.md#application-recovery).
+
 `backup-db` preserves owner-first DSN precedence, refuses argv secrets,
 separates URL/keyword conninfo passwords and sets only the child's PGPASSWORD.
 It validates a complete custom-format dump, uploads canonical and archival copies

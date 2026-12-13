@@ -1,5 +1,5 @@
 //! Bounded, cancellation-aware responses for MBOX and chat evidence archives.
-use crate::{recovery_worker::S3Store, Body, RequestContext};
+use crate::{blob_store::S3Store, Body, RequestContext};
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::Response;
