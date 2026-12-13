@@ -14,7 +14,7 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
   - `crates/` (foundations `authz`, `contracts`, `http-wire`, `db`, `pg`, `pg-mint`, `schema`, `sql-catalog`, `config-secret`, `boot`, `threat`, `tls`, `push`, `backup`, `workqueue`, `search`, `edge-contract`, `release-format`, `mime`, `spam`, `certificates`, `calendar-format`; `domains/*`; `protocols/*`).
   - [Schema](crates/schema/DOX.md) embeds the canonical migration catalog for mailctl and setjoind.
   - [Blobs](crates/domains/blobs/DOX.md) owns HTTP, S3, recovery and GC. [Meet](crates/domains/meet/DOX.md) owns HTTP, RTC, LiveKit and reconciliation. The host binds verified identities, worker credentials and supervision.
-  - [Conformance](tests/conformance/DOX.md) and `tests/sql-contracts` — HTTP and database assertions and the disposable PostgreSQL verifier (`DOX.md#conformance-harness-contract`).
+  - [Conformance](tests/conformance/DOX.md) and `tests/sql-contracts` — live protocol assertions, shared fixtures and PostgreSQL verification (`DOX.md#conformance-harness-contract`).
 - `fuzz/` — standalone libFuzzer parser harness (excluded from main workspace); see [fuzz/README.md](fuzz/README.md).
 - `tools/bench-mark-read/` — standalone benchmark package; see [benchmark details](DOX.md#benchmark-details).
 - Full per-crate/per-binary ownership catalog and companion `DOX.md` links: [DOX.md](DOX.md#workspace-layout-and-crate-ownership).
@@ -43,13 +43,11 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
 ## Verification
 
 - For [Mail Security](crates/domains/mail-security/DOX.md), [Platform](crates/domains/platform/DOX.md) and [Calendar](crates/domains/calendar/DOX.md), run `cargo test --locked -p setjoin-mail-security -p setjoin-platform -p setjoin-calendar --test domain_seams` in `server/`. Verify `suite_serial_mailsec_jmap`, `suite_serial_platform`, `suite_calendar_mail`, `suite_serial_drain`, DAV and startup cases against isolated databases.
-- `python3 scripts/ci/report-gofree-oracle-coverage.py` measures per-handler coverage for golden replays (`-C instrument-coverage`, `llvm-tools`, DB-backed, no skip).
+- Exercise [live response and state assertions](tests/conformance/DOX.md) across allowed and denied principals. Preserve independent input fixtures and test expected peer calls, notifications and rollback. Run [Rust changed coverage](../scripts/ci/report-rust-changed-coverage.py) with the lane artifacts.
 - The `setjoind` `RouteTable` uses [Edge registrations](crates/edge-contract/DOX.md) for listener and mount selection, nested routing, middleware and `405 Allow`. CI compiles the same registration table. Verify `route_ownership`, `unmatched_recorded` and `subtree_dispatch` in `setjoind` `suite_misc`, plus `scripts/guards/check-edge-contract-{drift,ratchet}.sh`.
 - The boot crate owns [host configuration](crates/boot/DOX.md#host-configuration), [private auth path checks](crates/boot/DOX.md#private-auth-paths) and the [notification-intent drain](crates/boot/DOX.md#notification-intent-drain) shared by standalone auth, gateway and unified hosts. The `setjoind` `suite_static_misc` checks public auth dispatch and reload. `suite_serial_drain` checks the host-specific schedules and worker transaction lifecycle.
 - In `setjoind`, `suite_misc` covers native dispatch, split auth, inherited listeners, direct LISTEN and shutdown. `auth_process` runs the dedicated auth listener, reloads and startup refusals.
 - `bash scripts/guards/check-server-rust.sh` — `cargo test --locked` across workspace and `bench-mark-read` (`SERVER_RUST_NEXTEST=1` for nextest; [DOX.md](DOX.md#parallel-full-lane-550)).
-- Oracle adequacy gate and coverage: [DOX.md](DOX.md#oracle-adequacy).
-- Historical Go-deletion rehearsal (#141, retired `#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md)): [DOX.md](DOX.md#go-deletion-rehearsal-141); `scripts/dev/test-samlacs-mutants.py` stays in CI `roots` (`REQUIRE_DB=1`).
 - `setjoin-pg` DB tests (`crates/pg/tests/db_scope.rs`) require `TEST_DB_DSN`/`DB_DSN`, `DB_APP_DSN` (`setjoin_app`), and `DB_WORKER_DSN` (`setjoin_worker`, Release N+1 `#547`); absent → `SETJOIN-PG-DB-SKIP`, `REQUIRE_DB=1` → FAIL.
 - Runtime cron, blob GC and recovery use supervisor schedule leases and the dedicated worker pool.
 - `crates/pg/tests/workers.rs` and `bins/setjoind/tests/workers.rs` cover cron/interval scheduling, locks, cancellation, and denylist oracle.

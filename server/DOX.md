@@ -97,7 +97,8 @@ unmirrored toggles. Current `jmap_db` retains the unconfigured-key forwarding ca
 
 ## Shared format vectors
 
-The shared Go recorder and Rust loader are documented in [shared-vectors/README.md](tests/conformance/shared-vectors/README.md). The committed vectors are test-only parity inputs; family implementations are added on demand.
+Use the [live inputs](tests/conformance/DOX.md#live-inputs) for signed and
+encoded protocol data. Each family checks its own decoded values and errors.
 
 ## Verification detail
 
@@ -131,54 +132,15 @@ Ticket #257 shares one-statement scoped execution and receipt lookup in `setjoin
   `bash scripts/ci/verify-server-rust-image.sh` runs `check-server-rust.sh` (+ `--self-test`) inside it — executed on amd64 (PASS, 2026-10-29);
   **arm64 NOT_RUN**.
 
-## Oracle adequacy
+## Native contract checks
 
-- `python3 scripts/guards/check-gofree-oracle-adequacy.py --execute --coverage` checks
-  each ON route's success, cross-tenant and invalid-input recordings, plus
-  mutator row effects and repeat, then executes exact replay and route/family
-  mutant tests and reports instrumented Rust handler coverage for ON and
-  staged OFF routes with recordings. The Rust lane
-  runs this when a DB is supplied; without one it reports an explicit skip.
-  Rust `llvm-tools` and disposable owner/app DSNs are required for evidence.
-  Family effect mutants are required only for effects in that family's ON-route
-  goldens (#266 ruling): `no-notify` uses recorded notifications, `no-audit`
-  uses recorded audit rows, and `double-bump` uses recorded state snapshots
-  (including unchanged state). Zero observations print a not-applicable receipt
-  with corpus counts. Cross-tenant cases still require `no-tenant-filter`;
-  every declared mutant executes and must emit its rejection receipt.
-- V311 permanently enabled the sender-control center and recovery receipts. The
-  catalogue keeps the frozen recordings for behavior still reachable under these
-  settings. Its explicit `native_contract` cases require a `RUST-CONTRACT`
-  receipt from the named Rust test and contribute a handler coverage profile.
-  The two retired sender write endpoints return 409 for well-formed requests.
-  Their archived refusal and row snapshots cover that response. Rust also
-  exercises foreign input, malformed input and repeats against both tenants.
-  The native suite can bind an endpoint directly to its contract
-  test. `PUT /admin/offline/enabled` uses this binding to measure its HTTP 410
-  retirement response and require the test receipt in the same lane.
-- Coverage builds each distinct test binary once, then measures entries
-  `LANE_COVERAGE_JOBS` (default: CPU count) at a time. A route whose replays
-  sit in several test binaries is measured over all of them: each replay runs in
-  its own binary and the profiles merge into one report. Every launch goes through
-  the `CARGO_TARGET_<triple>_RUNNER` (per-replay DB clone). `handler_sources`
-  must name files that hold executable handler code: a re-export stub or a
-  data-only file maps to no lines and fails the entry, so point at the file with
-  the code. Progress prints every `LANE_COVERAGE_HEARTBEAT` s (default 300);
-  one replay is killed after `LANE_COVERAGE_REPLAY_TIMEOUT` s (default 900) and
-  fails its entry; every replay must write a profile. Each replay's profile is kept
-  per replay and merged once per entry. Entries run side by side only when the
-  per-replay clone runner is set (default: CPU count then, else 1; more without
-  it is an error). Entries whose test binaries share a nextest serial group
-  (fixed ports, docker, /tmp names; read from `server-rust-lane-groups.py`'s TOML output)
-  never overlap; an entry spanning binaries holds every group, the rest stay parallel.
-- `--preflight-only` (also the first step of `check-server-rust.sh` and of every
-  gate run) checks statically, in seconds, that each handler source exists and
-  defines a function and that every replay/mutant selector names a real package and
-  test target; a route spread over several test binaries is listed and measured as
-  a union. `--only replays,coverage --entries 'GET /health,POST /auth/login'`
-  re-runs a subset and is never a lane result; the workflow inputs
-  `adequacy_only`/`adequacy_entries` (env `LANE_ADEQUACY_ONLY`/`_ENTRIES`) set it
-  and skip the workspace tests. Default runs are unchanged.
+The Rust workspace exercises real listeners and reducers against disposable
+databases. Test driver names based on historical ticket identifiers may still
+appear in JUnit output. Expected status, headers, payloads, persisted rows
+and external effects come from the test scenario and the independent seed.
+Run [changed coverage](../scripts/ci/report-rust-changed-coverage.py) over
+the instrumented shard output. The [fixture guide](tests/conformance/DOX.md)
+describes the checks required when adding or changing a route.
 
 ## Gateway test coverage
 
@@ -351,34 +313,18 @@ through a registered callback and a second scheduler connection.
 
 For PostgreSQL-backed integrations, see [live response and state assertions](tests/conformance/DOX.md#live-response-and-state-assertions-760).
 
-  - `tests/conformance` (`setjoin-conformance`) — DB-backed parity oracles
-    (ARCH-026). `mark_read` pins today's `$seen` behaviour of
-    `jmap_email_set_update` behind the `SetSeen` trait; `tests/` runs it per
-    implementation (`mark_read_reducer.rs`, `mark_read_rust.rs`) plus a
-    negative self-test. `email_list` (#216) pins `jmap_email_query` for the
-    inbox-list shape behind `ListEmails` (`email_list_reducer.rs`,
-    `email_list_rust.rs`; 13 cases with literal expected pages). The library links `tokio-postgres` directly (not
-    `setjoin-pg`, so the oracle stays independent of the command it judges);
-    `setjoin-jmap`/`setjoin-pg` are dev-dependencies for `tests/` only.
-    `golden` creates immutable recordings, normalizes declared scalar fields,
-    and reports JSON Pointer differences; accepted divergences bind a reviewed
-    route, case, field, explicit reviewed status and exact before/after values.
-    `route-catalog.json` binds ON inventory entries and multiplexed commands to
-    recorded cases, replay selectors, handler sources and mutant self-tests.
-    For recording and replaying the JMAP pilot, including row effects,
-    notification capture, Go coverage builds, cross-tenant observation and
-    family mutant fixtures, read [jmap/README.md](tests/conformance/jmap/README.md).
-    Shared Go format vectors and their loader: [shared-vectors](tests/conformance/shared-vectors/README.md).
-    Statements are `query_typed` (unnamed) or simple. Fixtures are committed
-    in throwaway domains and removed by each case (append-only
-    `mailbox_audit_log` rows first, triggers suspended for that one statement
-    via `SET LOCAL session_replication_role`). Test-only; never linked into a
-    gateway.
+The `setjoin-conformance` test library provides `db_gate`, `fixture`, `harness`,
+`ports`, `dns_fake` and `ldap_fake`. It runs the same independent command checks
+against the reducer and the Rust implementation. `SetSeen` covers changes
+to `$seen`, including a negative control. `ListEmails` checks the inbox-list
+shape of `jmap_email_query` against literal expected pages. The Rust JMAP
+command links only into the integration tests. Run `cargo test --locked
+-p setjoin-conformance` from this workspace with the database roles above.
+See the [JMAP suites](tests/conformance/jmap/README.md) for the HTTP hosts.
 
-Declared oracle `handler_sources` lists contain nonempty code-path strings;
-the static guard rejects malformed entries before Cargo runs. Executable replay
-selectors and their recordings belong in `cases`, including supplemental cases
-on OFF routes. Coverage validates that every named source has executable mapping.
+Use unnamed typed or simple statements. Commit disposable fixtures and remove
+them per case. Suspend triggers only for exact append-only audit row cleanup
+inside its transaction. The fixture crate never ships in the gateway.
 
 ## Retired pilot and schema-simulation workspaces (#757)
 

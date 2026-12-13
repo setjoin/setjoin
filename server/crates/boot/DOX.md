@@ -56,7 +56,8 @@ keys and timestamps are normalized; the secret fixture is restored per case.
 ## Host configuration
 
 `HostConfig` owns the compiled defaults, optional `SETJOIN_CONFIG` YAML,
-ordered environment overrides and subsystem validation. Gateway exposes the
+ordered environment overrides and subsystem validation. Use nested YAML maps for
+settings. Literal dotted keys cannot override a nested setting. Gateway exposes the
 same type as `configuration::Settings`. Only explicit settings and their
 documented aliases flow into the startup environment. The host installs
 these before creating the async runtime. Gateway reload validates a fresh
