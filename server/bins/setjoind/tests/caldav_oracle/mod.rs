@@ -113,6 +113,12 @@ impl Driver<'_> {
     }
 }
 
+#[tokio::test]
+async fn malformed_destroy_evidence_rolls_back_delete_state_and_notifications(
+) -> Result<(), BoxError> {
+    run("delete", "success", Some("malformed-destroy")).await
+}
+
 pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let Some(mut db) = Db::for_case("cal4-http") else {
@@ -208,7 +214,9 @@ pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Resul
         if fault == Some("partial-catalog") {
             crate::dav_checks::read_fault(&owner, &mut db, &mut restore, "vt_timezone", "standard", "standard").await?;
         }
-        if fault == Some("read-delta") {
+        if fault == Some("malformed-destroy") {
+            s.wanted = 500;
+        } else if fault == Some("read-delta") {
             crate::dav_checks::incomplete_sync(&owner, false, &mut restore).await?;
             s.wanted = 500;
         } else if matches!(fault, Some("read-busy" | "read-busy-interval")) {
@@ -338,6 +346,14 @@ pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Resul
             driver.exchange(&request, route, "success", None).await?;
         }
         let reply = driver.exchange(&request, route, label, fault).await?;
+        if fault == Some("malformed-destroy") {
+            let reached: bool = owner.query_one(
+                "SELECT is_called FROM caldav_destroy_witness", &[]
+            ).await?.try_get(0)?;
+            if !reached {
+                return Err("destruction fault did not reach a real deletion".into());
+            }
+        }
         if cut.is_none() && fault != Some("reject-item") && reply.status != s.wanted {
             return Err("DAV case status mismatch".into());
         }
@@ -471,6 +487,33 @@ async fn install_fault(
             .get(0);
         c.batch_execute(sql).await?;
         restore.push(definition);
+    }
+    if fault == Some("malformed-destroy") {
+        // Leave the real DELETE, state bump and notification in place. The
+        // sequence is a nontransactional witness that survives the rollback.
+        let original: String = c.query_one(
+            "SELECT pg_get_functiondef('jmap_calendar_event_set_destroy(bigint,bigint[])'::regprocedure)",
+            &[],
+        ).await?.try_get(0)?;
+        let (body, _) = original
+            .rsplit_once("RETURN jsonb_build_object(")
+            .ok_or("missing calendar destruction result")?;
+        let injected = format!(
+            r#"
+            CREATE SEQUENCE caldav_destroy_witness;
+            GRANT USAGE ON SEQUENCE caldav_destroy_witness TO setjoin_app;
+            {body}
+            IF v_destroyed = '[9942690]'::jsonb AND v_notDestroyed = jsonb_build_object()
+               AND NOT EXISTS (SELECT FROM calendar_events WHERE id=9942690 AND calendar_id={CAL}) THEN
+                PERFORM nextval('public.caldav_destroy_witness');
+            END IF;
+            RETURN jsonb_build_object('destroyed', v_destroyed, 'notDestroyed', NULL);
+            END;
+            $function$;"#
+        );
+        c.batch_execute(&injected).await?;
+        restore.push("DROP SEQUENCE caldav_destroy_witness".into());
+        restore.push(original);
     }
     if fault == Some("reject-item") {
         c.batch_execute("CREATE FUNCTION caldav_test_reject() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RAISE EXCEPTION 'event unavailable'; END $f$; CREATE TRIGGER caldav_test_reject BEFORE INSERT OR UPDATE OR DELETE ON calendar_events FOR EACH ROW EXECUTE FUNCTION caldav_test_reject()").await?;

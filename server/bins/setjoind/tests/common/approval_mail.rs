@@ -345,8 +345,15 @@ pub async fn moderation() -> Result<(), BoxError> {
                         owner.execute("INSERT INTO distribution_group_members(group_id,mailbox_id) VALUES($1,$2)",
                             &[&group,&mailbox]).await?;
                     }
+                    let api = decide(address, reviewer.user, id, "approve").await?;
+                    assert_eq!(api.status, 503);
+                    let problem = api.json()?;
+                    assert_eq!(problem["code"], "BZ333");
+                    assert_eq!(problem["retryable"], true);
+                    assert_eq!(problem["detail"], "group delivery failed");
+                    assert!(!api.headers.contains_key("x-operation-id"));
                     let rejected = click(address, approve, "POST").await?;
-                    assert_eq!(rejected.status, 500);
+                    assert_eq!(rejected.status, 503);
                     assert!(std::str::from_utf8(&rejected.bytes)?.contains("Please try again"));
                     assert!(!rejected.headers.contains_key("x-operation-id"));
                     assert_state(&owner,id,"pending").await?;

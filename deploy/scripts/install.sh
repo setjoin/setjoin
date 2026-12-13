@@ -740,7 +740,14 @@ fi
 say "Secrets"
 gen_or_keep() { # gen_or_keep VAR generator-cmd
   local var="$1" gen="$2" existing
-  existing="$(get_env "$var")"
+  if [ "$var" = APPROVAL_LINK_SECRET ]; then
+    # Only canonical hex is rendered, so a quoted key can be kept verbatim
+    # after parsing its EnvironmentFile value.
+    existing=""
+    env_file_try existing "$CONFIG_ENV" "$var" || [ "$?" = 1 ] || die "invalid approval link setting"
+  else
+    existing="$(get_env "$var")"
+  fi
   # A refresh of an older install can have provisioned this key privately.
   if [ "$var" = APPROVAL_LINK_SECRET ] && [ -z "$existing" ] && [ -f "${SETJOIND_AUTH_ENV:-}" ]; then
     [ ! -L "$SETJOIND_AUTH_ENV" ] || die "unsafe private settings projection"
@@ -764,7 +771,13 @@ gen_or_keep() { # gen_or_keep VAR generator-cmd
 gen_or_keep DB_ENCRYPTION_KEY "openssl rand -hex 16"     # 32 hex = 16 bytes (standard profile)
 gen_or_keep JWT_SECRET        "openssl rand -hex 32"
 gen_or_keep APPROVAL_LINK_SECRET "openssl rand -hex 32"
-[[ "$APPROVAL_LINK_SECRET" =~ ^[0-9a-f]{64}$ && "$APPROVAL_LINK_SECRET" != "$JWT_SECRET" ]] || die "APPROVAL_LINK_SECRET must be an independent 32-byte lowercase hex key"
+# Keep the original quoting in config.env, but compare the bytes that
+# env-copy will actually project into the runtime environment.
+jwt_for_validation="$JWT_SECRET"
+if [ "$JWT_SECRET" = "$(get_env JWT_SECRET)" ]; then
+  env_file_try jwt_for_validation "$CONFIG_ENV" JWT_SECRET || die "invalid JWT setting"
+fi
+validate_approval_link_secret "$APPROVAL_LINK_SECRET" "$jwt_for_validation" || die "APPROVAL_LINK_SECRET must be an independent 32-byte lowercase hex key"
 gen_or_keep AUDIT_HMAC_KEY     "openssl rand -hex 32"
 gen_or_keep INTERNAL_API_KEY  "openssl rand -hex 32"
 # One-time setup token (owner decision A3): required by the setup calls on the

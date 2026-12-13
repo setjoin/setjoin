@@ -188,7 +188,11 @@ Use `upgrade.sh recover` to complete restoration and
 `upgrade.sh rollback` to undo a completed refresh of the same binary release.
 The source config remains operator-owned. If it lacks `APPROVAL_LINK_SECRET`,
 refresh reuses the private projection's signing key or generates one on first
-adoption. Reinstall preserves that key. For signed binary recovery use
+adoption. Reinstall preserves that key. Install and refresh apply the
+[boot rules](../server/crates/boot/DOX.md#host-configuration) before publication.
+The key must contain 64 lowercase hex digits, decode to a nonzero value and
+differ from both the case-insensitive JWT hex and the raw JWT secret bytes.
+For signed binary recovery use
 `status`, `evidence` and `activate-previous --reason TEXT`.
 
 ## Native SMTP deployment (#501 / #526)

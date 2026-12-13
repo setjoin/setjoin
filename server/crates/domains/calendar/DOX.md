@@ -170,7 +170,9 @@ Success returns 201 and `Location`.
 Nested paths return 403. Scheduling POST and HEAD return 405. CalDAV writes
 leave the outbound mail queue unchanged. DELETE requires exactly one reducer
 row confirming destruction of the requested event with no refusals. Missing
-or malformed evidence fails the transaction before commit.
+or malformed evidence fails the interactive transaction before commit. The
+[destruction test](../../../bins/setjoind/tests/caldav_oracle/mod.rs) corrupts
+the result after deletion and verifies event, state and notification rollback.
 
 `CalDavRoute::new` warms the process-local timezone cache. Calendar ID and
 TZID jointly identify each definition. Only the request pool reads it under

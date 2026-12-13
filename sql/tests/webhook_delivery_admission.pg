@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(33);
+SELECT plan(39);
 SELECT count(*) AS webhook_baseline FROM rust_operation_receipts
  WHERE family='webhook' AND command='dispatch' \gset
 
@@ -121,12 +121,13 @@ INSERT INTO webhook_deliveries(subscription_id,event_id,event_type,request_body,
 VALUES(:subscription_id,'mailwork','user.deleted','{"source":"urn:setjoin:mailwork","time":"old","data":{"n":1}}',0,'pending');
 SELECT webhook_delivery_claim(:'lease_worker_one',1,'mailwork') AS mailwork_claim \gset
 SELECT ok(webhook_delivery_complete((:'mailwork_claim'::jsonb->0->>'id')::bigint,:'lease_worker_one',true,false,204),
-          'the compatibility API commits both markers');
+          'the compatibility API commits the dispatch receipt');
 SELECT ok(EXISTS (SELECT FROM webhook_deliveries d JOIN rust_operation_receipts r
-          ON r.operation_id=webhook_delivery_payload(d)
+          ON r.operation_id=webhook_delivery_operation(d) AND r.payload_digest=webhook_delivery_payload(d)
           WHERE d.subscription_id=:subscription_id AND d.event_id='mailwork'
-            AND r.family='webhook' AND r.command='dispatch_payload'),'payload evidence is opaque and scoped');
-DELETE FROM webhook_deliveries WHERE subscription_id=:subscription_id AND event_id='mailwork';
+            AND r.family='webhook' AND r.command='dispatch'),'the same row binds dispatch to the normalized payload');
+DELETE FROM webhook_deliveries AS d WHERE subscription_id=:subscription_id AND event_id='mailwork'
+RETURNING webhook_delivery_operation(d) AS op, webhook_delivery_payload(d) AS digest \gset
 INSERT INTO webhook_deliveries(subscription_id,event_id,event_type,request_body,attempt,status)
 VALUES(:subscription_id,'mailwork','user.deleted','{"source":"urn:setjoin:mailwork","time":"new","data":{"n":1}}',0,'pending');
 SELECT is((SELECT count(*) FROM webhook_deliveries WHERE subscription_id=:subscription_id AND event_id='mailwork'),
@@ -138,5 +139,29 @@ SELECT throws_ok(format($sql$INSERT INTO webhook_deliveries(subscription_id,even
   VALUES(%s,'mailwork','user.updated','{"source":"urn:setjoin:mailwork","time":"new","data":{"n":1}}',0,'pending')$sql$,:subscription_id),
   'BZ301','webhook event key already has a different payload','changed type rejected after pruning');
 
+-- An incomplete receipt is never proof of an identical replay.
+UPDATE rust_operation_receipts SET payload_digest=NULL WHERE operation_id=:'op';
+SELECT throws_ok(format($sql$INSERT INTO webhook_deliveries(subscription_id,event_id,event_type,request_body,attempt,status)
+  VALUES(%s,'mailwork','user.deleted','{"source":"urn:setjoin:mailwork","time":"new","data":{"n":1}}',0,'pending')$sql$,:subscription_id),
+  'BZ301','webhook event key already has a different payload','a missing digest fails closed');
+
+-- Age just this receipt past every finite retention window. Even a single
+-- victim must free the key and its digest together, allowing re-settlement.
+UPDATE rust_operation_receipts SET payload_digest=:'digest', committed_at='-infinity' WHERE operation_id=:'op';
+SET LOCAL ROLE setjoin_worker;
+SELECT is(prune_rust_operation_receipts(1),1::bigint,'one expired receipt is pruned');
+RESET ROLE;
+SELECT is((SELECT count(*) FROM rust_operation_receipts
+            WHERE operation_id IN (:'op',:'digest') OR payload_digest=:'digest'),
+          0::bigint,'no dispatch or orphaned payload evidence survives the one-row sweep');
+INSERT INTO webhook_deliveries(subscription_id,event_id,event_type,request_body,attempt,status)
+VALUES(:subscription_id,'mailwork','user.deleted','{"source":"urn:setjoin:mailwork","time":"new","data":{"n":1}}',0,'pending');
+SELECT webhook_delivery_claim(:'lease_worker_two',1,'mailwork') AS replay_claim \gset
+SELECT is(:'replay_claim'::jsonb->0->>'operation',:'op','expired dispatch key can be claimed again');
+SELECT ok(webhook_delivery_complete((:'replay_claim'::jsonb->0->>'id')::bigint,:'lease_worker_two',true,false,204),
+          'the accepted replay can settle without a payload key collision');
+SELECT is((SELECT payload_digest FROM rust_operation_receipts WHERE operation_id=:'op'
+              AND family='webhook' AND command='dispatch'), :'digest'::uuid,
+          're-settlement restores the original normalized digest');
 SELECT * FROM finish();
 ROLLBACK;

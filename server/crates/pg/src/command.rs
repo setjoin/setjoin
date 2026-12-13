@@ -51,7 +51,5 @@ impl MailEffect {
     }
 }
 
-/// Worker-only evidence for a single accepted webhook dispatch. The second
-/// opaque key binds the original envelope after the delivery log is pruned.
+/// The dispatch receipt retains its envelope digest through log pruning.
 pub const WEBHOOK_DISPATCH: (&str, &str) = ("webhook", "dispatch");
-pub const WEBHOOK_DISPATCH_PAYLOAD: (&str, &str) = ("webhook", "dispatch_payload");

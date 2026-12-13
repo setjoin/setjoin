@@ -19,16 +19,18 @@ A malformed row fails the selection. Legacy dispatch reserves the subscription
 and event once. Durable admission rechecks the active URL, body, operation and
 live lease immediately before HTTP. A retained `webhook/dispatch` receipt
 blocks repeat delivery for the same subscription and event ID even after log
-pruning. The companion `webhook/dispatch_payload` UUID binds the type and
-normalized body. A conflicting enqueue aborts the entire fan-out. A mail-work
+pruning. Its `payload_digest` UUID binds the type and normalized body.
+A missing digest rejects replay. All producers recheck a concurrent winner
+before returning. Matching duplicates produce no lease or fan-out count.
+A conflicting enqueue aborts the entire fan-out. A mail-work
 retry may regenerate only the envelope time and keeps the original stored body.
 
 After an uncertain 2xx settlement commit, lock the exact delivery and attempt
-in a fresh transaction and read both markers in a new statement. Confirm the
-matching terminal response with both markers or repeat only local settlement
+in a fresh transaction and read the receipt in a new statement. Confirm the
+matching terminal response and digest or repeat only local settlement
 under the original live lease with no receipt. Inconclusive evidence fails
 closed. [Dispatch tests](../../bins/setjoind/tests/webhook_dispatch.rs) cover
-both commit cuts, replay and malformed selections.
+both commit cuts, concurrent publication and legacy admission, replay and malformed selections.
 
 ## Maintenance and verification
 

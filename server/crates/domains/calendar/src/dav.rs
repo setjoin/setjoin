@@ -357,24 +357,20 @@ pub async fn destroy(
         &format!("destroy:{calendar}:{event}"),
     );
     tx_factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &crate::sql::DAV_DESTROY,
-            &[&uid, &calendar, &event],
-            |rows| {
-                let [row] = rows.as_slice() else {
-                    return Err(invalid());
-                };
-                let raw: &str = row.try_get(0).map_err(|_| invalid())?;
-                let result: Value = serde_json::from_str(raw).map_err(|_| invalid())?;
-                if result["destroyed"] != json!([event]) || result["notDestroyed"] != json!({}) {
-                    return Err(invalid());
-                }
-                Ok(())
-            },
-        )
+        .run_user_write(user, &env, deadline(), async |tx| {
+            let rows = tx
+                .query_contract(&crate::sql::DAV_DESTROY, &[&uid, &calendar, &event])
+                .await?;
+            let [row] = rows.as_slice() else {
+                return Err(invalid());
+            };
+            let raw: &str = row.try_get(0).map_err(|_| invalid())?;
+            let result: Value = serde_json::from_str(raw).map_err(|_| invalid())?;
+            if result["destroyed"] != json!([event]) || result["notDestroyed"] != json!({}) {
+                return Err(invalid());
+            }
+            Ok(())
+        })
         .await
 }
 

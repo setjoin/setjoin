@@ -309,7 +309,7 @@ stage_refresh() {
     render_setjoind_auth_env "$next/config/setjoind-auth.env" "$CONFIG_ENV" "$DB_CRED_FILE"
     # Adopt older installations without editing the operator's source. The
     # private projection is already included in refresh receipts and rollback.
-    local private="$next/config/setjoind-auth.env" key
+    local private="$next/config/setjoind-auth.env" key jwt=""
     key=$(config_env_value "$private" APPROVAL_LINK_SECRET)
     if [ -z "$key" ]; then
         [ ! -L "$SETJOIND_AUTH_ENV" ] || die 'unsafe private settings projection'
@@ -317,7 +317,8 @@ stage_refresh() {
         [ -n "$key" ] || key=$(openssl rand -hex 32)
         printf 'APPROVAL_LINK_SECRET=%s\n' "$key" >> "$private"
     fi
-    [[ "$key" =~ ^[0-9a-f]{64}$ && "$key" != "$(config_env_value "$private" JWT_SECRET)" ]] ||
+    env_file_try jwt "$private" JWT_SECRET || [ "$?" = 1 ] || die 'invalid JWT setting'
+    validate_approval_link_secret "$key" "$jwt" ||
         die 'invalid approval link signing key'
     render_tls_front_env "$next/config/tls.env" "$CONFIG_ENV"
     render_federation_env "$next/config/federation.env" "$CONFIG_ENV" "$DB_CRED_FILE"

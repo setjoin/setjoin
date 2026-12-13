@@ -1,6 +1,6 @@
 -- Preserve the installed eight-argument worker API. New workers also bind
 -- the stable subscription/event operation observed at claim time. Both
--- paths settle the immutable envelope and companion marker under the lease.
+-- paths settle the immutable envelope and its receipt under the lease.
 CREATE OR REPLACE FUNCTION public.webhook_delivery_complete(
   p_delivery_id bigint,
   p_worker_id uuid,

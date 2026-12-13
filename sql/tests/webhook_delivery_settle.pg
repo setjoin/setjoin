@@ -42,7 +42,7 @@ SELECT is((SELECT count(*) FROM rust_operation_receipts WHERE family='webhook' A
 CREATE FUNCTION pg_temp.suppress_dispatch_receipt() RETURNS trigger
 LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
 CREATE TRIGGER suppress_dispatch_receipt BEFORE INSERT ON rust_operation_receipts
- FOR EACH ROW WHEN (NEW.family='webhook' AND NEW.command='dispatch_payload') EXECUTE FUNCTION pg_temp.suppress_dispatch_receipt();
+ FOR EACH ROW WHEN (NEW.family='webhook' AND NEW.command='dispatch') EXECUTE FUNCTION pg_temp.suppress_dispatch_receipt();
 SELECT throws_ok(format('SELECT webhook_delivery_settle(%s,%L,true,false,201,NULL,1,NULL,%L,false)',
           :delivery,:'worker',:'operation'), 'BZ301',NULL,'an ignored receipt insert fails the settlement');
 SELECT ok((SELECT status='pending' AND lease_owner=:'worker' AND completed_at IS NULL
@@ -62,7 +62,9 @@ SELECT ok((SELECT status='success' AND response_code=201 AND error_message='' AN
 SELECT ok((SELECT status='success' AND response_code=302 AND error_message IS NULL AND lease_owner IS NULL
             FROM webhook_deliveries WHERE id=:other_delivery),'redirect retains its existing terminal log status');
 SELECT ok(EXISTS(SELECT 1 FROM rust_operation_receipts WHERE family='webhook' AND command='dispatch'
-          AND operation_id=:'operation'), 'the receipt proves the exact accepted delivery');
+          AND operation_id=:'operation'
+          AND payload_digest=(SELECT webhook_delivery_payload(d) FROM webhook_deliveries d WHERE id=:delivery)),
+          'the receipt proves the exact accepted delivery and envelope');
 SELECT is((SELECT count(*) FROM rust_operation_receipts WHERE family='webhook' AND command='dispatch'),
           :webhook_baseline::bigint+1,'no positive acceptance receipt for a redirect or a duplicate');
 SELECT * FROM finish();

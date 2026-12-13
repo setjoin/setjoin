@@ -5,7 +5,7 @@
 --              PERSISTED verdict verbatim (NO S/MIME / DMARC / spam re-verify — the
 --              verdict columns are read straight out of deliver_params). The held row is
 --              dropped only after at least one member receives the message. Otherwise
---              BZ109 rolls back the decision and the approval remains retryable.
+--              BZ333 rolls back the decision and the approval remains retryable.
 --   denied   → drop the held row (the post never reaches the members).
 -- SECURITY INVOKER (no privilege elevation). Returns the final lifecycle status
 -- ('applied' | 'denied'). Errors propagate from approval_decide (BZ106 SoD /
@@ -36,7 +36,8 @@ BEGIN
   END IF;
   IF v_status = 'approved' THEN
     IF v_group IS NULL OR public.deliver_json_internal(v_p, v_group) IS NULL THEN
-      RAISE EXCEPTION 'no group member received the held message' USING ERRCODE = 'BZ109';
+      RAISE EXCEPTION 'no group member received the held message'
+        USING ERRCODE = 'BZ333', HINT = '{"type":"group_delivery_failed"}';
     END IF;
     UPDATE public.approval_requests ar SET status = 'applied'
      WHERE ar.id = p_request_id AND ar.consumer_type = 'mail.group_moderation'

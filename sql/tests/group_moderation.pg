@@ -115,14 +115,14 @@ SELECT group_moderation_hold(9610,'retry@outside.test','mod-retry','{}',
     deliver_params || '{"p_rcpt_addr":"openmod@modgrp.test","p_message_id":"<retry>","p_raw_ref":"mod-retry"}')
   AS retry FROM held_inbound_messages WHERE group_id=9600 \gset
 SELECT throws_ok(format('SELECT group_moderation_approval_decide(%s,96001,''approve'',NULL)', :retry),
-    'BZ109','no group member received the held message','empty group cannot be released');
+    'BZ333','no group member received the held message','empty group cannot be released');
 SELECT ok(EXISTS (SELECT FROM held_inbound_messages h JOIN approval_requests r ON r.id=h.approval_request_id
     WHERE r.id=:retry AND r.status='pending' AND r.revision=1),'empty group preserves pending hold');
 INSERT INTO distribution_group_members(group_id,mailbox_id) VALUES(9610,9602);
 SELECT quota_bytes AS previous_quota FROM mailboxes WHERE id=9602 \gset
 UPDATE mailboxes SET quota_bytes=used_bytes+1 WHERE id=9602;
 SELECT throws_ok(format('SELECT group_moderation_approval_decide(%s,96001,''approve'',NULL)', :retry),
-    'BZ109','no group member received the held message','no successful delivery refuses release');
+    'BZ333','no group member received the held message','no successful delivery refuses release');
 SELECT ok(EXISTS (SELECT FROM held_inbound_messages h JOIN approval_requests r ON r.id=h.approval_request_id
     WHERE r.id=:retry AND r.status='pending' AND r.revision=1),'failed delivery restores hold and revision');
 INSERT INTO distribution_group_members(group_id,mailbox_id) VALUES(9610,9603);

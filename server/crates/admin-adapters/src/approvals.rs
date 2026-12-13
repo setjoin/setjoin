@@ -124,6 +124,12 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                             )
                         }
                         CommandOutcome::RolledBack(e) => match rejection_code(&e) {
+                            Some("BZ333") => setjoin_http_wire::response::plain_response(
+                                "Group delivery failed. The message is still held. Please try again.\n".into(),
+                                hyper::StatusCode::SERVICE_UNAVAILABLE,
+                                c.identity.proto,
+                                &id,
+                            ),
                             Some("BZ106" | "BZ107" | "BZ108") => {
                                 html(200, crate::approval_pages::INACTIVE.into(), &c, id)
                             }
@@ -502,6 +508,19 @@ fn rejection(
         setjoin_pg::Rejection::Statement(e) | setjoin_pg::Rejection::Body(e) => Some(e),
         _ => None,
     };
+    if failure.and_then(|f| f.sqlstate.as_deref()) == Some("BZ333") {
+        return setjoin_http_wire::response::render_problem(
+            &crate::problem::Problem::new(503, "group delivery failed")
+                .kind("https://setjoin.com/problems/reducer/bz333")
+                .instance(path.strip_prefix("/api").unwrap_or(path))
+                .code("BZ333")
+                .remediation("Check group membership and member delivery limits, then retry the pending approval.")
+                .retryable(true),
+            Some("en"),
+            ctx.identity.proto,
+            &id,
+        );
+    }
     if failure.and_then(|f| f.sqlstate.as_deref()) == Some("BZ008") {
         let instance = path.strip_prefix("/api").unwrap_or(path);
         return setjoin_http_wire::response::render_problem(

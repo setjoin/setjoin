@@ -9,6 +9,20 @@ SMTP_SUBMISSION_ADDR=:9587
 UPDATER_DSN=must-not-reach
 JWT_PRIVATE_KEY=must-not-reach
 EOF
+# A bad signing key must fail staging before any projection is published.
+cp -p "$C/config.env" "$FX/original-source"
+reject_key() {
+  cp -p "$FX/original-source" "$C/config.env"
+  printf 'APPROVAL_LINK_SECRET=%s\nJWT_SECRET=%s\n' "$1" "$2" >>"$C/config.env"
+  snapshot > "$FX/prior"
+  refuse refresh-setjoind-env
+  grep -Fq 'invalid approval link signing key' "$FX/out"
+  expect_prior
+}
+reject_key "$(printf '%064d' 0)" independent-jwt
+reject_key "$(printf 'ab%.0s' {1..32})" "$(printf 'AB%.0s' {1..32})"
+reject_key "$(printf '41%.0s' {1..32})" "$(printf 'A%.0s' {1..32})"
+cp -p "$FX/original-source" "$C/config.env"
 snapshot > "$FX/prior"
 FAIL_AT=jwks refuse refresh-setjoind-env
 expect_prior

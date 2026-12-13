@@ -9,8 +9,9 @@ use hyper::Response;
 use setjoin_config_secret::CryptoProfile;
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_pg::WorkerPool;
+use setjoin_platform::webhook::{DeliveryTarget, WebhookStore};
 use setjoin_platform::webhook_secret::SecretCodec;
-use setjoin_worker_adapters::webhook::{pool_timeouts, CloudEvent, Dispatcher};
+use setjoin_worker_adapters::webhook::{pool_timeouts, webhook_store, CloudEvent, Dispatcher};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -791,6 +792,185 @@ async fn malformed_late_subscription_blocks_partial_dispatch() -> Result<(), Box
             "DELETE FROM webhook_subscriptions WHERE id IN ($1,$2)",
             &[&first, &second],
         )
+        .await?;
+    Ok(())
+}
+
+// Keep the winning delivery invisible to the competing INSERT's BEFORE
+// trigger. Release it only once the contender waits on this transaction.
+async fn after_unique_key_wait<T>(
+    observer: &tokio_postgres::Client,
+    winner: tokio_postgres::Transaction<'_>,
+    contender: impl std::future::Future<Output = T>,
+) -> Result<T, BoxError> {
+    use tokio::time::{sleep, timeout, Duration};
+    let pid: i32 = winner
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await?
+        .get(0);
+    let blocked = async {
+        let sql = "SELECT EXISTS (SELECT FROM pg_stat_activity
+                   WHERE datname=current_database() AND wait_event_type='Lock'
+                     AND wait_event='transactionid' AND $1=ANY(pg_blocking_pids(pid)))";
+        loop {
+            if observer
+                .query_one(sql, &[&pid])
+                .await?
+                .try_get::<_, bool>(0)?
+            {
+                return Ok::<_, BoxError>(());
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::pin!(contender);
+    tokio::select! {
+        _ = &mut contender => return Err("producer did not wait for the competing insert".into()),
+        result = timeout(Duration::from_secs(6), blocked) => result??,
+    }
+    winner.commit().await?;
+    Ok(timeout(Duration::from_secs(6), contender).await?)
+}
+
+#[tokio::test]
+async fn publication_rechecks_a_concurrent_winner_before_committing_fanout() -> Result<(), BoxError>
+{
+    let _serial = SERIAL.lock().await;
+    let db = Db::for_case("webhook-publication-race").ok_or("database required")?;
+    let owner = db.connect().await?;
+    let mut producer = db.connect().await?;
+    let (worker, connection) =
+        tokio_postgres::connect(db.worker_dsn(), tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    let first = subscribe(&owner, "https://first.example/hook", "organization", None).await?;
+    let second = subscribe(&owner, "https://second.example/hook", "organization", None).await?;
+    assert!(first < second);
+    for (event, conflict) in [("publication-equal", false), ("publication-conflict", true)] {
+        let publication = owner.query_one(
+            "INSERT INTO webhook_publications(event_id,event_type,source,audience,subject_user_id,
+                 payload,state,lease_owner,lease_expires_at,attempt_count)
+             VALUES($1,'user.updated','mailserver/test','user',779,'{\"n\":1}','leased',
+                    gen_random_uuid(),clock_timestamp()+interval '1 minute',1)
+             RETURNING id,lease_owner::text", &[&event]).await?;
+        let id: i64 = publication.get(0);
+        let lease: String = publication.get(1);
+        // The lower subscription ID is visited first. A later conflict must
+        // also remove that earlier insert, leaving the publication leased.
+        let winner = producer.transaction().await?;
+        let original: String = winner.query_one(
+            "INSERT INTO webhook_deliveries(subscription_id,event_id,event_type,request_body,attempt,status)
+             SELECT $1,event_id,event_type,jsonb_build_object(
+                 'specversion','1.0','id',event_id,'source',source,'type',event_type,'time',created_at,
+                 'data',CASE WHEN $3 THEN '{\"n\":2}'::jsonb ELSE payload END),0,'pending'
+             FROM webhook_publications WHERE id=$2 RETURNING request_body::text",
+            &[&second, &id, &conflict]).await?.get(0);
+        let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&id, &lease];
+        let fanout = worker.query_one(
+            "SELECT webhook_publication_fanout($1,$2::text::uuid)",
+            params,
+        );
+        let result = after_unique_key_wait(&owner, winner, fanout).await?;
+        if conflict {
+            let failure = result.unwrap_err();
+            let error = failure
+                .as_db_error()
+                .ok_or("missing fan-out database error")?;
+            assert_eq!(error.code().code(), "BZ301");
+            assert_eq!(
+                error.message(),
+                "webhook event key already has a different payload"
+            );
+        } else {
+            assert_eq!(
+                result?.get::<_, i32>(0),
+                1,
+                "only the first subscription was new"
+            );
+        }
+        let state = owner.query_one(
+            "SELECT (SELECT count(*) FROM webhook_deliveries WHERE event_id=$1 AND subscription_id=$2),
+                    (SELECT request_body::text FROM webhook_deliveries WHERE event_id=$1 AND subscription_id=$3
+                      AND status='pending' AND attempt=0 AND lease_owner IS NULL),
+                    state FROM webhook_publications WHERE id=$4 AND event_id=$1",
+            &[&event, &first, &second, &id]).await?;
+        assert_eq!(state.get::<_, i64>(0), i64::from(!conflict));
+        assert_eq!(state.get::<_, String>(1), original);
+        assert_eq!(state.get::<_, &str>(2), "leased");
+        owner
+            .execute(
+                "DELETE FROM webhook_publications WHERE id=$1 AND event_id=$2",
+                &[&id, &event],
+            )
+            .await?;
+    }
+    owner
+        .execute(
+            "DELETE FROM webhook_subscriptions WHERE id IN ($1,$2)",
+            &[&first, &second],
+        )
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_admission_rechecks_a_concurrent_winner_without_taking_its_lease(
+) -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    let db = Db::for_case("webhook-legacy-race").ok_or("database required")?;
+    let owner = db.connect().await?;
+    let mut producer = db.connect().await?;
+    let url = "https://legacy.example/hook";
+    let sub = subscribe(&owner, url, "organization", None).await?;
+    let store = webhook_store(
+        WorkerPool::from_dsn_with(db.worker_dsn(), 1, pool_timeouts())?,
+        codec(),
+    );
+    for (event, value) in [
+        ("legacy-equal", serde_json::json!(1)),
+        ("legacy-conflict", serde_json::json!(2)),
+        // JSONB compares these numbers equal, but their signed bytes differ.
+        ("legacy-scale", serde_json::json!(1.0)),
+    ] {
+        let conflict = event != "legacy-equal";
+        let original = serde_json::json!({"id":event,"type":"user.updated","data":{"n":1}});
+        let mut incoming = original.clone();
+        incoming["data"]["n"] = value;
+        let body = incoming.to_string();
+        let winner = producer.transaction().await?;
+        winner.execute(
+            "INSERT INTO webhook_deliveries(subscription_id,event_id,event_type,request_body,attempt,status)
+             VALUES($1,$2,'user.updated',$3::text::jsonb,0,'pending')",
+            &[&sub, &event, &original.to_string()]).await?;
+        let target = DeliveryTarget {
+            subscription: sub,
+            url,
+            event_id: event,
+            event_type: "user.updated",
+            body: &body,
+            user: None,
+            mailbox: None,
+        };
+        let result =
+            after_unique_key_wait(&owner, winner, store.admit_delivery(target, None)).await?;
+        match result {
+            Ok(None) => assert!(!conflict, "conflict was silently ignored"),
+            Err(message) => {
+                assert!(conflict, "matching reservation failed: {message}");
+                assert_eq!(message, "webhook event key already has a different payload");
+            }
+            Ok(Some(_)) => return Err("duplicate legacy POST was authorized".into()),
+        }
+        owner
+            .query_one(
+                "SELECT 1 FROM webhook_deliveries WHERE subscription_id=$1 AND event_id=$2
+                AND request_body::text=($3::text::jsonb)::text AND attempt=0 AND status='pending'
+                AND lease_owner IS NULL AND lease_expires_at IS NULL",
+                &[&sub, &event, &original.to_string()],
+            )
+            .await?;
+    }
+    owner
+        .execute("DELETE FROM webhook_subscriptions WHERE id=$1", &[&sub])
         .await?;
     Ok(())
 }

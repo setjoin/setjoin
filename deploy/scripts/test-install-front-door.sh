@@ -47,7 +47,7 @@ done
   die() { fail "$@"; }
   source <(sed -n '/^get_env_from() {/,/^get_env() /p; /^gen_or_keep() {/,/^}$/p' "$INSTALL")
   render_keys() {
-    source <(sed -n '/^gen_or_keep JWT_SECRET /p; /^gen_or_keep APPROVAL_LINK_SECRET /p; /^\[\[ "\$APPROVAL_LINK_SECRET"/p' "$INSTALL")
+    source <(sed -n '/^gen_or_keep JWT_SECRET /,/^validate_approval_link_secret /p' "$INSTALL")
     [[ "$APPROVAL_LINK_SECRET" =~ ^[0-9a-f]{64}$ && "$APPROVAL_LINK_SECRET" != "$JWT_SECRET" ]] || fail "approval key generation"
     printf 'JWT_SECRET=%s\nAPPROVAL_LINK_SECRET=%s\n' "$JWT_SECRET" "$APPROVAL_LINK_SECRET" >"$CONFIG_ENV"
   }
@@ -57,6 +57,9 @@ done
   unset APPROVAL_LINK_SECRET
   render_keys
   [ "$APPROVAL_LINK_SECRET" = "$first" ] || fail "rerun rotated approval key"
+  printf 'JWT_SECRET="%s"\nAPPROVAL_LINK_SECRET="%s"\n' "$JWT_SECRET" "$first" >"$CONFIG_ENV"
+  render_keys
+  [ "$APPROVAL_LINK_SECRET" = "$first" ] || fail "rerun rotated quoted approval key"
   printf 'JWT_SECRET=%s\n' "$JWT_SECRET" >"$CONFIG_ENV"
   unset APPROVAL_LINK_SECRET
   render_keys

@@ -1462,9 +1462,10 @@ the generator-owned registry projection; the flag remains OFF. Proof:
 `webhook_delivery_claim`/`webhook_delivery_complete` additionally lease only
 fixed-executor capacity, recheck active/retry/max-attempt policy, and fence every
 settlement by lease owner. V335 binds the immutable envelope to a stable
-subscription and event ID. A successful 2xx writes opaque dispatch and
-payload markers together. The insert guard suppresses matching retries
-after log pruning and rejects conflicts. Only `urn:setjoin:mailwork` may
+subscription and event ID. A 2xx writes a single dispatch receipt with
+an opaque payload digest. A missing or different digest rejects replay.
+Concurrent producers recheck the winning row under the unique key lock.
+Only new deliveries count toward fan-out. A conflict aborts the whole fan-out. Only `urn:setjoin:mailwork` may
 regenerate the top-level time. Circuit-open outcomes persist a future retry.
 The third bounded group uses worker-only `smtp_inbound_deliver` and
 `smtp_submission_send` wrappers plus `webhook_mail_committed_publish`. The helper
@@ -1969,8 +1970,9 @@ from golden business-effect comparisons. See the [executor contract](../server/c
 
 V335 pins the selected federation frame UUID in `federation_outbox.sent_operation`.
 A late first ACK must still match the current row before settlement. Webhook
-delivery writes separate opaque dispatch and payload UUIDs together so pruning
-the delivery log preserves replay and conflict checks during receipt retention.
+delivery stores the normalized envelope digest in the nullable UUID column
+`payload_digest` on the dispatch receipt. Pruning a delivery log preserves replay
+checks. V284 retention removes the dispatch key and digest in one row.
 
 ## Approval governance
 
@@ -2012,7 +2014,7 @@ call and skips locked rows. The consumer's apply or cleanup, request status,
 audit and notification commit together. Moderation binds the held group to
 the resolved mailbox and requires a surviving member copy, including nested
 expansion. An empty or entirely failed fan-out rolls back the decision and
-restores the hold. External send release runs the
+restores the hold with retryable `BZ333`. External send release runs the
 original submission through `send`, including current DLP enforcement. A
 DLP rejection rolls back the decision. No override is available, which
 leaves the override acceptance criterion open for #779 and #801.
@@ -2721,7 +2723,7 @@ login/session logging remains Go's best-effort tail. Proof: `rust_identity_rp.pg
 The RP link wrappers retain the existing one-use elevation/authorized-link
 reducers. Finalization also owns strict mapping and normalized grants in the
 same transaction, including original identity_link NOTIFY and link events.
-Opaque receipts support uncertain commit inspection without publishing secrets.
+RP mint and link transactions do not issue operation receipts.
 `rust_identity_rp.pg` verifies successful consumption and failed-mapping rollback.
 
 Startup RP client-secret lazy resealing (`rust_identity_rp_reseal`) was retired in `#758`;
@@ -2746,9 +2748,8 @@ Verification: `tests/rust_migration_apply_aux_object.pg`; full provider contract
 ## Rust SAML link begin (#341)
 
 `rust_identity_saml_link_begin` calls the existing worker-owned
-`identity_auth_link_elevation_begin` for kind `saml` and commits its opaque
-receipt in that transaction. The verified session supplies the user; the
-cookie/JTI/hash must match the same live owned session. No flow cookie or
+`identity_auth_link_elevation_begin` for kind `saml`. The verified session
+supplies the user. The cookie/JTI/hash must match the same live owned session. No flow cookie or
 AuthnRequest is published after an unknown COMMIT.
 
 ## SAML ACS (#546)
@@ -2763,7 +2764,9 @@ Go never references it. `rust_identity_saml_consume` (SECURITY DEFINER, worker-o
 `ON CONFLICT DO NOTHING` in one call and returns `consumed`, `replayed`, `invalid` or
 `unknown_registration`; rows live until the assertion's NotOnOrAfter plus skew and the
 call purges up to 100 expired rows. `rust_identity_saml_link_finish` is the SAML
-counterpart of `rust_identity_rp_link_finish` (kind `saml`, receipt `saml-link-finish`).
+counterpart of `rust_identity_rp_link_finish`. It consumes the session-bound
+elevation and commits the link, mappings, grants and notifications together.
+Neither SAML link step writes an operation receipt.
 A link-purpose assertion is verified at the ACS but never mints: `rust_identity_saml_link_hold`
 stores its subject/groups in `saml_link_completions` (same worker-only RLS, 2 minutes, one row per
 link flow) and `rust_identity_saml_link_take` releases it once, for that flow only, to the

@@ -731,6 +731,15 @@ config_env_value() {
     -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/"
 }
 
+# Mirror HostConfig's approval link root checks. Compare JWT bytes in hex
+# so embedded zeroes in a decoded approval key never enter a shell variable.
+validate_approval_link_secret() {
+  local LC_ALL=C key="$1" jwt="$2" jwt_hex
+  [[ "$key" =~ ^[0-9a-f]{64}$ && ! "$key" =~ ^0+$ && "$key" != "${jwt,,}" ]] || return 1
+  jwt_hex=$(printf '%s' "$jwt" | od -An -v -tx1 | tr -d '[:space:]') || return 1
+  [[ "$key" != "$jwt_hex" ]]
+}
+
 # link_protect_key SECRET VERSION — Go linkprotect.tokenKeyN, byte for byte:
 # hex(HMAC-SHA256(secret, "link-protect-v<VERSION>: link-protect token hmac key")).
 link_protect_key() {

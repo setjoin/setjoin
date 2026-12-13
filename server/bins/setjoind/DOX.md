@@ -285,8 +285,9 @@ process's one `Dispatcher`.
 In `suite_serial_drain`, exercise mail, migration, IMAP authentication and
 health-alert producers. [Worker tests](tests/webhook_workers_recorded.rs)
 check the delivery rows, retries and signatures against the local receiver.
-Use `webhook_dispatch` and `webhook_workers_startup` in `suite_misc` for
-the host wiring.
+In `suite_misc`, `webhook_dispatch` observes concurrent inserts on independent
+connections and checks exact fan-out rollback and legacy admission.
+`webhook_workers_startup` checks the host wiring.
 
 ## Meet host adapters (#410, #683)
 

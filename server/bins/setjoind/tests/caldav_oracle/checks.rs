@@ -58,7 +58,10 @@ impl Call<'_> {
             changes.blocked(self.a.user, "calendar");
             return forbidden(reply, path);
         }
-        if self.fault == Some("missing-etag") {
+        if self.fault == Some("malformed-destroy") && reply.headers.contains_key("x-operation-id") {
+            return Err("rolled-back DELETE exposed an operation handle".into());
+        }
+        if matches!(self.fault, Some("missing-etag" | "malformed-destroy")) {
             return reply.json(
                 REQUEST_ID,
                 500,

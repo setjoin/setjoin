@@ -11,7 +11,7 @@ ALTER FUNCTION public.webhook_delivery_operation(public.webhook_deliveries) OWNE
 REVOKE ALL ON FUNCTION public.webhook_delivery_operation(public.webhook_deliveries) FROM PUBLIC, setjoin_app;
 GRANT EXECUTE ON FUNCTION public.webhook_delivery_operation(public.webhook_deliveries) TO setjoin_worker;
 
--- The companion marker binds the key to the type and normalized envelope.
+-- The opaque digest binds the key to the type and normalized envelope.
 -- Only mail-work recreates the top-level timestamp on an outbox retry.
 CREATE OR REPLACE FUNCTION public.webhook_delivery_payload(p_row public.webhook_deliveries)
 RETURNS uuid LANGUAGE sql STABLE STRICT SECURITY INVOKER
@@ -33,24 +33,28 @@ GRANT EXECUTE ON FUNCTION public.webhook_delivery_payload(public.webhook_deliver
 CREATE OR REPLACE FUNCTION public.webhook_delivery_guard()
 RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 SET search_path = pg_catalog, public AS $$
+DECLARE v_digest uuid;
 BEGIN
   IF TG_OP = 'UPDATE' THEN
-    IF (NEW.subscription_id, NEW.event_id, NEW.event_type, NEW.request_body)
-       IS NOT DISTINCT FROM (OLD.subscription_id, OLD.event_id, OLD.event_type, OLD.request_body) THEN
+    -- JSONB equality ignores numeric scale. The digest and signed body
+    -- preserve it, so compare the stored JSON text on contested updates.
+    IF (NEW.subscription_id, NEW.event_id, NEW.event_type, NEW.request_body::text)
+       IS NOT DISTINCT FROM (OLD.subscription_id, OLD.event_id, OLD.event_type, OLD.request_body::text) THEN
       RETURN NEW;
     END IF;
-  ELSIF EXISTS (SELECT FROM public.rust_operation_receipts
-                 WHERE operation_id=public.webhook_delivery_operation(NEW)
-                   AND family='webhook' AND command='dispatch') THEN
-    IF EXISTS (SELECT FROM public.rust_operation_receipts
-                WHERE operation_id=public.webhook_delivery_payload(NEW)
-                  AND family='webhook' AND command='dispatch_payload') THEN
-      RETURN NULL;
+  ELSE
+    SELECT payload_digest INTO v_digest FROM public.rust_operation_receipts
+     WHERE operation_id=public.webhook_delivery_operation(NEW)
+       AND family='webhook' AND command='dispatch';
+    IF FOUND THEN
+      IF v_digest IS NOT NULL AND v_digest = public.webhook_delivery_payload(NEW) THEN
+        RETURN NULL;
+      END IF;
+    ELSIF NOT EXISTS (SELECT FROM public.webhook_deliveries d
+                       WHERE d.subscription_id=NEW.subscription_id AND d.event_id=NEW.event_id
+                         AND public.webhook_delivery_payload(d) <> public.webhook_delivery_payload(NEW)) THEN
+      RETURN NEW;
     END IF;
-  ELSIF NOT EXISTS (SELECT FROM public.webhook_deliveries d
-                     WHERE d.subscription_id=NEW.subscription_id AND d.event_id=NEW.event_id
-                       AND public.webhook_delivery_payload(d) <> public.webhook_delivery_payload(NEW)) THEN
-    RETURN NEW;
   END IF;
   RAISE EXCEPTION 'webhook event key already has a different payload'
     USING ERRCODE='BZ301', HINT='{"type":"invalidArguments"}';

@@ -435,6 +435,8 @@ END $$;
 
 -- Rust commit receipts are system metadata, owned by the DDL credential even
 -- on a fresh cluster where V276 ran before roles existed. No user data / RLS.
+-- Table-level SELECT/INSERT also cover the optional V335 payload_digest UUID
+-- and remain valid when provisioning the preceding schema.
 -- The blanket table GRANT above re-widens UPDATE/DELETE whenever this script
 -- runs after V276/V284, so the V284 narrowing is restated here (idempotent; #473).
 DO $$ BEGIN

@@ -17,6 +17,11 @@ BEGIN
 END;
 $preflight$;
 
+-- One retention unit for the dispatch key and the normalized envelope.
+ALTER TABLE public.rust_operation_receipts ADD COLUMN IF NOT EXISTS payload_digest uuid;
+COMMENT ON TABLE public.rust_operation_receipts IS
+    'RLS exempt: Rust-owned opaque operation commit metadata including optional SHA-256 digest truncated to UUID. No user data or payload.';
+
 -- Retain the opaque identity of the transmitted frame across cache eviction
 -- and reconnect. A later payload rewrite cannot be acknowledged in its place.
 ALTER TABLE public.federation_outbox ADD COLUMN sent_operation uuid;
@@ -2733,7 +2738,8 @@ BEGIN
   END IF;
   IF v_status = 'approved' THEN
     IF v_group IS NULL OR public.deliver_json_internal(v_p, v_group) IS NULL THEN
-      RAISE EXCEPTION 'no group member received the held message' USING ERRCODE = 'BZ109';
+      RAISE EXCEPTION 'no group member received the held message'
+        USING ERRCODE = 'BZ333', HINT = '{"type":"group_delivery_failed"}';
     END IF;
     UPDATE public.approval_requests ar SET status = 'applied'
      WHERE ar.id = p_request_id AND ar.consumer_type = 'mail.group_moderation'
@@ -2769,7 +2775,7 @@ ALTER FUNCTION public.webhook_delivery_operation(public.webhook_deliveries) OWNE
 REVOKE ALL ON FUNCTION public.webhook_delivery_operation(public.webhook_deliveries) FROM PUBLIC, setjoin_app;
 GRANT EXECUTE ON FUNCTION public.webhook_delivery_operation(public.webhook_deliveries) TO setjoin_worker;
 
--- The companion marker binds the key to the type and normalized envelope.
+-- The opaque digest binds the key to the type and normalized envelope.
 -- Only mail-work recreates the top-level timestamp on an outbox retry.
 CREATE OR REPLACE FUNCTION public.webhook_delivery_payload(p_row public.webhook_deliveries)
 RETURNS uuid LANGUAGE sql STABLE STRICT SECURITY INVOKER
@@ -2791,24 +2797,28 @@ GRANT EXECUTE ON FUNCTION public.webhook_delivery_payload(public.webhook_deliver
 CREATE OR REPLACE FUNCTION public.webhook_delivery_guard()
 RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER
 SET search_path = pg_catalog, public AS $$
+DECLARE v_digest uuid;
 BEGIN
   IF TG_OP = 'UPDATE' THEN
-    IF (NEW.subscription_id, NEW.event_id, NEW.event_type, NEW.request_body)
-       IS NOT DISTINCT FROM (OLD.subscription_id, OLD.event_id, OLD.event_type, OLD.request_body) THEN
+    -- JSONB equality ignores numeric scale. The digest and signed body
+    -- preserve it, so compare the stored JSON text on contested updates.
+    IF (NEW.subscription_id, NEW.event_id, NEW.event_type, NEW.request_body::text)
+       IS NOT DISTINCT FROM (OLD.subscription_id, OLD.event_id, OLD.event_type, OLD.request_body::text) THEN
       RETURN NEW;
     END IF;
-  ELSIF EXISTS (SELECT FROM public.rust_operation_receipts
-                 WHERE operation_id=public.webhook_delivery_operation(NEW)
-                   AND family='webhook' AND command='dispatch') THEN
-    IF EXISTS (SELECT FROM public.rust_operation_receipts
-                WHERE operation_id=public.webhook_delivery_payload(NEW)
-                  AND family='webhook' AND command='dispatch_payload') THEN
-      RETURN NULL;
+  ELSE
+    SELECT payload_digest INTO v_digest FROM public.rust_operation_receipts
+     WHERE operation_id=public.webhook_delivery_operation(NEW)
+       AND family='webhook' AND command='dispatch';
+    IF FOUND THEN
+      IF v_digest IS NOT NULL AND v_digest = public.webhook_delivery_payload(NEW) THEN
+        RETURN NULL;
+      END IF;
+    ELSIF NOT EXISTS (SELECT FROM public.webhook_deliveries d
+                       WHERE d.subscription_id=NEW.subscription_id AND d.event_id=NEW.event_id
+                         AND public.webhook_delivery_payload(d) <> public.webhook_delivery_payload(NEW)) THEN
+      RETURN NEW;
     END IF;
-  ELSIF NOT EXISTS (SELECT FROM public.webhook_deliveries d
-                     WHERE d.subscription_id=NEW.subscription_id AND d.event_id=NEW.event_id
-                       AND public.webhook_delivery_payload(d) <> public.webhook_delivery_payload(NEW)) THEN
-    RETURN NEW;
   END IF;
   RAISE EXCEPTION 'webhook event key already has a different payload'
     USING ERRCODE='BZ301', HINT='{"type":"invalidArguments"}';
@@ -2845,7 +2855,6 @@ DECLARE
   v_event_id text;
   v_status text;
   v_payload uuid;
-  v_written integer;
 BEGIN
   SELECT d.attempt,s.retry_enabled,s.max_retries,d.event_id,public.webhook_delivery_payload(d)
     INTO v_attempt,v_retry_enabled,v_max_retries,v_event_id,v_payload
@@ -2885,11 +2894,9 @@ BEGIN
   IF NOT FOUND THEN RETURN false; END IF;
 
   IF p_succeeded AND p_response_code BETWEEN 200 AND 299 THEN
-    INSERT INTO public.rust_operation_receipts(operation_id, family, command)
-    VALUES (p_operation, 'webhook', 'dispatch'),
-           (v_payload, 'webhook', 'dispatch_payload');
-    GET DIAGNOSTICS v_written = ROW_COUNT;
-    IF v_written <> 2 THEN
+    INSERT INTO public.rust_operation_receipts(operation_id, family, command, payload_digest)
+    VALUES (p_operation, 'webhook', 'dispatch', v_payload);
+    IF NOT FOUND THEN
       RAISE EXCEPTION 'Missing webhook dispatch receipt'
         USING ERRCODE='BZ301', HINT='{"type":"invalidArguments"}';
     END IF;
@@ -2904,7 +2911,7 @@ GRANT EXECUTE ON FUNCTION public.webhook_delivery_settle(bigint,uuid,boolean,boo
 -- Source: sql/reducers/webhook_delivery_complete.sql
 -- Preserve the installed eight-argument worker API. New workers also bind
 -- the stable subscription/event operation observed at claim time. Both
--- paths settle the immutable envelope and companion marker under the lease.
+-- paths settle the immutable envelope and its receipt under the lease.
 CREATE OR REPLACE FUNCTION public.webhook_delivery_complete(
   p_delivery_id bigint,
   p_worker_id uuid,
@@ -2929,6 +2936,57 @@ ALTER FUNCTION public.webhook_delivery_complete(bigint,uuid,boolean,boolean,inte
 REVOKE ALL ON FUNCTION public.webhook_delivery_complete(bigint,uuid,boolean,boolean,integer,text,integer,text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.webhook_delivery_complete(bigint,uuid,boolean,boolean,integer,text,integer,text) FROM setjoin_app;
 GRANT EXECUTE ON FUNCTION public.webhook_delivery_complete(bigint,uuid,boolean,boolean,integer,text,integer,text) TO setjoin_worker;
+
+-- Source: sql/reducers/webhook_publication_fanout.sql
+CREATE OR REPLACE FUNCTION webhook_publication_fanout(
+  p_publication_id bigint,
+  p_worker_id uuid
+) RETURNS integer LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path=pg_catalog,public AS $$
+DECLARE v_count integer;
+BEGIN
+  WITH fact AS (
+    SELECT * FROM webhook_publications
+     WHERE id=p_publication_id AND state='leased' AND lease_owner=p_worker_id
+       AND lease_expires_at>=statement_timestamp()
+     FOR UPDATE
+  ), deliveries AS (
+    INSERT INTO webhook_deliveries AS d(
+      subscription_id,event_id,event_type,request_body,attempt,status)
+    SELECT s.id,f.event_id,f.event_type,
+      jsonb_build_object(
+        'specversion','1.0','id',f.event_id,'source',f.source,
+        'type',f.event_type,'time',f.created_at,'data',f.payload
+      ),0,'pending'
+      FROM fact f
+      JOIN webhook_subscriptions s
+        ON s.is_active
+       AND s.event_types @> jsonb_build_array(f.event_type)
+       AND (s.scope='organization'
+            OR (s.scope='self' AND s.user_id=f.subject_user_id))
+     ORDER BY s.id
+    -- A concurrent insert can be invisible to the initial guard. Recheck
+    -- the winning row under the unique key lock before counting admissions.
+    ON CONFLICT (subscription_id,event_id) DO UPDATE
+      SET request_body = CASE WHEN public.webhook_delivery_payload(d) = public.webhook_delivery_payload(EXCLUDED)
+                              THEN d.request_body ELSE EXCLUDED.request_body END,
+          event_type = CASE WHEN public.webhook_delivery_payload(d) = public.webhook_delivery_payload(EXCLUDED)
+                            THEN d.event_type ELSE EXCLUDED.event_type END
+    RETURNING (d.xmax = 0) AS inserted
+  ) SELECT (count(*) FILTER (WHERE inserted))::integer INTO v_count FROM deliveries;
+
+  IF NOT EXISTS (SELECT 1 FROM webhook_publications
+                  WHERE id=p_publication_id AND state='leased'
+                    AND lease_owner=p_worker_id) THEN
+    RAISE EXCEPTION 'webhook publication lease lost' USING ERRCODE='BZ301';
+  END IF;
+  RETURN v_count;
+END $$;
+
+ALTER FUNCTION webhook_publication_fanout(bigint,uuid) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION webhook_publication_fanout(bigint,uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION webhook_publication_fanout(bigint,uuid) FROM setjoin_app;
+GRANT EXECUTE ON FUNCTION webhook_publication_fanout(bigint,uuid) TO setjoin_worker;
 
 -- Source: sql/reducers/webhook_delivery_claim.sql
 CREATE OR REPLACE FUNCTION public.webhook_delivery_claim(

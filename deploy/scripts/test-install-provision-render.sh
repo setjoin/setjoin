@@ -55,6 +55,39 @@ trap 'rm -rf "$tmp"' EXIT
 bash -n "$INSTALL"
 bash -n "$UPGRADE"
 
+# Run the actual installer validation against equivalent key representations.
+(
+  source "$ROOT/deploy/scripts/lib-livekit.sh"
+  CONFIG_ENV="$tmp/approval-config.env"
+  source <(sed -n '/^get_env_from() {/,/^get_env() /p' "$INSTALL")
+  sed -n '/^jwt_for_validation=/,/^validate_approval_link_secret /p' "$INSTALL" >"$tmp/approval-validation"
+  die() { return 1; }
+  check_key() {
+    local APPROVAL_LINK_SECRET="$1" JWT_SECRET="$2"
+    source "$tmp/approval-validation"
+  }
+  key=$(printf 'ab%.0s' {1..32})
+  check_key "$key" 'independent-jwt'
+  # On re-install the raw value retained by gen_or_keep can be quoted.
+  for jwt in "${key^^}" "$(printf 'A%.0s' {1..32})"; do
+    printf 'JWT_SECRET="%s"\n' "$jwt" >"$CONFIG_ENV"
+    check_key "$(printf 'cd%.0s' {1..32})" "$(get_env JWT_SECRET)"
+    equivalent="$key"
+    if [ "${#jwt}" = 32 ]; then equivalent=$(printf '41%.0s' {1..32}); fi
+    if check_key "$equivalent" "$(get_env JWT_SECRET)"; then
+      echo 'install provision render: quoted equivalent JWT accepted' >&2
+      exit 1
+    fi
+  done
+  if check_key "$(printf '%064d' 0)" 'independent-jwt' ||
+     check_key "$key" "${key^^}" ||
+     check_key "$(printf '41%.0s' {1..32})" "$(printf 'A%.0s' {1..32})" ||
+     check_key "${key^^}" 'independent-jwt'; then
+    echo 'install provision render: invalid approval key accepted' >&2
+    exit 1
+  fi
+)
+
 # Fresh Meet-off installs do not stage a sidecar under the installation
 # root. Generating the backup key must leave the caller's umask intact.
 (

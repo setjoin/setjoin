@@ -15,7 +15,8 @@ retired mail ingestion paths stay unregistered on the admin adapter.
 [Approval governance](../domains/approvals/DOX.md) owns the personal queue,
 policy inputs, active grants and signed email contract. Keep policy audit
 and generation changes in the same reducer. Only an uncertain applied mail
-release carries an operation lookup ID. Suppress signed paths on errors.
+release carries an operation lookup ID. A rolled-back group delivery failure
+returns retryable HTTP 503 (`BZ333`) without a lookup ID. Suppress signed paths on errors.
 
 ## MAM routes
 

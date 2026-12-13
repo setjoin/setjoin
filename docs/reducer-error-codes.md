@@ -895,6 +895,14 @@ Allocated to the Meet guest lobby (ER5 s02 named follow-up, occ_bcdf321b15332f10
 | **BZ331** | `invalidArguments` | Invalid agent grant scope/TTL/name, malformed OAuth/CIMD/admin policy argument, pending action limit/payload validation failure | `agent_grant_create.sql`, `agent_grant_widen.sql`, `agent_oauth_authorize_issue.sql`, `agent_oauth_cimd_cache_upsert.sql`, `agent_oauth_code_exchange.sql`, `agent_oauth_refresh_rotate.sql`, `agent_pending_action_stage.sql`, `agent_pending_action_claim_and_execute.sql`, `agent_admin_audit_query.sql`, `agent_admin_grants_list.sql`, `agent_admin_oauth_client_revoke.sql`, `agent_admin_oauth_client_upsert.sql`, `agent_admin_policy_set.sql` | `user_id`, `field`, `type` |
 | **BZ332** | `notFound` | Agent grant, OAuth client, pending action, or execution target not found or already revoked/deleted | `agent_grant_widen.sql`, `agent_grant_revoke.sql`, `agent_pending_action_claim_and_execute.sql`, `agent_admin_grant_revoke.sql`, `agent_admin_oauth_client_revoke.sql` | `grant_id`, `user_id`, `type` |
 
+### BZ333 (Group moderation delivery) {#BZ333}
+
+**BZ333** (`group_delivery_failed`, transient) is raised by
+`group_moderation_approval_decide.sql` when no member receives the held
+message. The decision rolls back and the request stays pending. The approval
+endpoint returns HTTP 503 with `retryable: true`. Retry after restoring group
+membership or resolving delivery failures.
+
 ## Conventions
 
 1. **All new reducers** MUST use `RAISE EXCEPTION ... USING ERRCODE = 'BZ0XX', HINT = '...'`
@@ -904,7 +912,7 @@ Allocated to the Meet guest lobby (ER5 s02 named follow-up, occ_bcdf321b15332f10
 
 ## Future Error Codes
 
-Allocations currently extend through **BZ332**; never trust a prose “next free” value.
+Allocations currently extend through **BZ333**. Always check the registry before choosing a code.
 Verify reducer usage and the Rust classifier before allocating (BZ261–BZ263 are Feature Registry Authority; BZ252–BZ260 are Drive node ACL and normalized directory-group authority; BZ242–BZ251 are the Transactional Updater control plane; BZ228–BZ241 are Identity Model Modernization and its registry hardening; BZ227 is Identity Model Modernization I0 federation-pair completeness; BZ224–BZ226 are Guest Accounts G2; BZ209–BZ213 are now registered — Pillar C2 Task 2's
 room lifecycle reducers (BZ209/BZ210/BZ211, see the BZ209 section above) and Task 3's outbound room arm
 (BZ212/BZ213, see the BZ212 section above); BZ207/BZ208

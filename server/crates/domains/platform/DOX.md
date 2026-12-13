@@ -185,7 +185,7 @@ scheme and destination checks (#240).
   gateway supplies SQL, sealed-secret decoding and the outbound HTTP client.
 - Legacy and durable delivery perform HTTP outside database locks. Under a
   live lease, `webhook_delivery_settle` records a `webhook/dispatch` receipt
-  and its opaque `webhook/dispatch_payload` companion atomically with a 2xx success. An unfollowed 302 ends delivery successfully
+  with its opaque digest in one row on a 2xx success. An unfollowed 302 ends delivery successfully
   without a receipt. Refusals and failures never prove acceptance. The
   [worker tests](../../../bins/setjoind/tests/webhook_workers_recorded.rs)
   check each response and the total number of receipts per tick.

@@ -102,6 +102,11 @@ impl WebhookTxHandle for GatewayWebhookTx {
 
 struct GatewayWebhookStore(WorkerPool, Option<SecretCodec>);
 
+/// Bind the worker credential to the same storage interface used by dispatch.
+pub fn webhook_store(pool: WorkerPool, codec: Option<SecretCodec>) -> impl WebhookStore {
+    GatewayWebhookStore(pool, codec)
+}
+
 impl GatewayWebhookStore {
     async fn query_ro(&self, sql: &str, params: Vec<Arg>) -> Result<Vec<setjoin_pg::Row>, String> {
         let mut tx = self
@@ -196,24 +201,22 @@ async fn resolve_settlement(
     let live: bool = row.try_get(1).map_err(|e| e.to_string())?;
     let payload: String = row.try_get(2).map_err(|e| e.to_string())?;
     let (family, dispatch) = setjoin_pg::WEBHOOK_DISPATCH;
-    let (_, companion) = setjoin_pg::WEBHOOK_DISPATCH_PAYLOAD;
     let receipts = tx
         .query(
             "SELECT 1 FROM public.rust_operation_receipts
-              WHERE family=$3 AND ((operation_id=$1::text::uuid AND command=$4)
-                 OR (operation_id=$2::text::uuid AND command=$5))",
+              WHERE operation_id=$1::text::uuid AND payload_digest=$2::text::uuid
+                AND family=$3 AND command=$4",
             &[
                 (&lease.operation, Type::TEXT),
                 (&payload, Type::TEXT),
                 (&family, Type::TEXT),
                 (&dispatch, Type::TEXT),
-                (&companion, Type::TEXT),
             ],
         )
         .await
         .map_err(|e| e.message)?;
     match (complete, live, receipts.len()) {
-        (true, false, 2) => Ok(true),
+        (true, false, 1) => Ok(true),
         (false, true, 0) => settle(tx, lease, outcome).await,
         _ => Err("webhook settlement is inconclusive".into()),
     }
@@ -285,10 +288,11 @@ impl WebhookStore for GatewayWebhookStore {
                  SELECT s.id,$2,$3,$4::text::jsonb,0,'pending'
                    FROM webhook_subscriptions s WHERE is_active AND scope='organization'
                     AND event_types @> $1::text::jsonb ORDER BY s.id
-                 ON CONFLICT(subscription_id,event_id) DO UPDATE
-                   SET request_body=CASE WHEN public.webhook_delivery_payload(d)=public.webhook_delivery_payload(EXCLUDED)
-                                         THEN d.request_body ELSE EXCLUDED.request_body END,
-                       event_type=EXCLUDED.event_type",
+                 ON CONFLICT (subscription_id,event_id) DO UPDATE
+                   SET request_body = CASE WHEN public.webhook_delivery_payload(d) = public.webhook_delivery_payload(EXCLUDED)
+                                           THEN d.request_body ELSE EXCLUDED.request_body END,
+                       event_type = CASE WHEN public.webhook_delivery_payload(d) = public.webhook_delivery_payload(EXCLUDED)
+                                         THEN d.event_type ELSE EXCLUDED.event_type END",
                 vec![Arg::Text(types_json.to_owned()),Arg::Text(event_id.to_owned()),
                      Arg::Text(event_type.to_owned()),Arg::Text(body.to_owned())],
             ).await?;
@@ -391,12 +395,19 @@ impl WebhookStore for GatewayWebhookStore {
                   WHERE s.id=$1 AND s.is_active AND s.url=$2 AND s.event_types @> jsonb_build_array($4::text)
                     AND (s.scope='organization' OR (s.scope='self' AND s.user_id=$6))
                     AND ($7::bigint IS NULL OR EXISTS (SELECT 1 FROM mailboxes WHERE id=$7 AND user_id=$6))
-                 ON CONFLICT (subscription_id,event_id) DO NOTHING
-                 RETURNING d.id,d.lease_owner::text,public.webhook_delivery_operation(d)::text",
+                 ON CONFLICT (subscription_id,event_id) DO UPDATE
+                   SET request_body = CASE WHEN public.webhook_delivery_payload(d) = public.webhook_delivery_payload(EXCLUDED)
+                                           THEN d.request_body ELSE EXCLUDED.request_body END,
+                       event_type = CASE WHEN public.webhook_delivery_payload(d) = public.webhook_delivery_payload(EXCLUDED)
+                                         THEN d.event_type ELSE EXCLUDED.event_type END
+                 RETURNING d.id,d.lease_owner::text,public.webhook_delivery_operation(d)::text,
+                           (d.xmax = 0) AS inserted",
                 params,
             ).await?;
             match rows.as_slice() {
                 [] => Ok(None),
+                // A matching winner keeps its own lease, which may be NULL.
+                [row] if !row.try_get::<_, bool>(3).map_err(|e| e.to_string())? => Ok(None),
                 [row] => Ok(Some(DeliveryLease {
                     id: row.try_get(0).map_err(|e| e.to_string())?,
                     owner: row.try_get(1).map_err(|e| e.to_string())?,
@@ -530,7 +541,7 @@ pub struct Dispatcher(DispatcherRunner);
 impl Dispatcher {
     pub fn new(pool: WorkerPool, codec: Option<SecretCodec>) -> Self {
         Self(DispatcherRunner::with_client(
-            Arc::new(GatewayWebhookStore(pool, codec)),
+            Arc::new(webhook_store(pool, codec)),
             setjoin_authz::ssrf::safe_http_client(DELIVERY_TIMEOUT),
             true,
         ))
@@ -547,7 +558,7 @@ impl Dispatcher {
             .build()
             .expect("webhook client");
         Self(DispatcherRunner::with_client(
-            Arc::new(GatewayWebhookStore(pool, codec)),
+            Arc::new(webhook_store(pool, codec)),
             client,
             false,
         ))
