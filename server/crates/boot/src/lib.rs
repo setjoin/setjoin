@@ -136,24 +136,22 @@ pub async fn run_for_subsystems(
         Some(worker_dsn.as_deref().unwrap_or(&dsn)),
         raw_owner_dsn.as_deref(),
     );
-    let rows = db
-        .run_public_read_pipelined(
-            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-            &[],
-        )
-        .await;
-    let actual = match rows {
-        Ok(rows) => rows[0].get::<_, i32>(0),
-        Err(error) if error.sqlstate.as_deref() == Some("42P01") => 0,
-        Err(_) => {
-            return Err(refuse(
-                1,
-                "schema-version probe failed — cannot verify the database schema",
-            ))
-        }
+    const PROBE_ERROR: &str = "schema-version probe failed — cannot verify the database schema";
+    let versions = match db
+        .run_public_read_pipelined("SELECT version FROM schema_migrations ORDER BY version", &[])
+        .await
+    {
+        Ok(rows) => rows.iter().map(|row| row.try_get::<_, i32>(0))
+            .collect::<Result<Vec<_>, _>>().map_err(|_| refuse(1, PROBE_ERROR))?,
+        Err(error) if error.sqlstate.as_deref() == Some("42P01") => Vec::new(),
+        Err(_) => return Err(refuse(1, PROBE_ERROR)),
     };
     let expected = setjoin_schema::MIGRATIONS.last().map_or(0, |m| m.0);
+    let actual = versions.last().copied().unwrap_or_default();
     verify_schema_version(actual, expected, strict_schema)?;
+    if strict_schema && setjoin_schema::compare_ledger(&versions).is_err() {
+        return Err(refuse(1, "incomplete or invalid schema ledger — refusing to start"));
+    }
     log("INFO", "database schema version verified");
     let store = if subsystems.workers || subsystems.http {
         Some(
@@ -418,7 +416,7 @@ async fn report(db: &WorkerPool, result: &str) {
 async fn assert_rls(db: &AppPool, dsn_roles: DsnRoleSummary) -> Result<BootPosture, String> {
     let report =
         inspect_rls_posture_app_pool(db, PostureContext::RuntimeApp, Some(dsn_roles)).await?;
-    let errors = report.fail_closed_errors(false);
+    let errors = report.fail_closed_errors();
     if !errors.is_empty() {
         for err in &errors {
             log("ERROR", &format!("native-RLS boot check: {err}"));

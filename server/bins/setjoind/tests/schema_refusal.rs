@@ -29,6 +29,8 @@ async fn schema_mismatch_behind_and_ahead_refuses_before_bind() {
     let behind_schema = format!("schema_behind_{}", std::process::id());
     let ahead_schema = format!("schema_ahead_{}", std::process::id());
 
+    let damaged_schema = format!("schema_damaged_{}", std::process::id());
+
     client
         .batch_execute(&format!(
             "DROP SCHEMA IF EXISTS {behind_schema} CASCADE;
@@ -42,7 +44,12 @@ async fn schema_mismatch_behind_and_ahead_refuses_before_bind() {
              CREATE TABLE {ahead_schema}.schema_migrations (version INT);
              INSERT INTO {ahead_schema}.schema_migrations VALUES (999999);
              GRANT USAGE ON SCHEMA {ahead_schema} TO setjoin_app;
-             GRANT SELECT ON {ahead_schema}.schema_migrations TO setjoin_app;"
+             GRANT SELECT ON {ahead_schema}.schema_migrations TO setjoin_app;
+             CREATE SCHEMA {damaged_schema};
+             CREATE TABLE {damaged_schema}.schema_migrations AS
+                 SELECT version FROM public.schema_migrations WHERE version <> 178;
+             GRANT USAGE ON SCHEMA {damaged_schema} TO setjoin_app;
+             GRANT SELECT ON {damaged_schema}.schema_migrations TO setjoin_app;"
         ))
         .await
         .expect("create temporary mismatch schemas");
@@ -51,6 +58,7 @@ async fn schema_mismatch_behind_and_ahead_refuses_before_bind() {
         for (label, schema, expected_needle) in [
             ("behind", behind_schema.as_str(), "behind"),
             ("ahead", ahead_schema.as_str(), "ahead"),
+            ("missing interior migration", damaged_schema.as_str(), "incomplete or invalid schema ledger"),
         ] {
             let tmp = tempfile::tempdir().expect("tempdir");
             let cfg_path = common::temp_config_file(tmp.path());
@@ -102,7 +110,8 @@ async fn schema_mismatch_behind_and_ahead_refuses_before_bind() {
     let _ = client
         .batch_execute(&format!(
             "DROP SCHEMA IF EXISTS {behind_schema} CASCADE;
-             DROP SCHEMA IF EXISTS {ahead_schema} CASCADE;"
+             DROP SCHEMA IF EXISTS {ahead_schema} CASCADE;
+             DROP SCHEMA IF EXISTS {damaged_schema} CASCADE;"
         ))
         .await;
 

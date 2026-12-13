@@ -2,8 +2,21 @@
 //! by mailctl and setjoind.
 #![forbid(unsafe_code)]
 pub mod feature_registry;
+mod ledger;
+pub use ledger::{compare_ledger, LedgerError, SchemaState};
+
+/// Product build shared by the server, CLI and package verifier.
+pub const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
 include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
 include!(concat!(env!("OUT_DIR"), "/provision_roles.rs"));
+
+/// SQL for execution inside a migration transaction. Hash the original bytes
+/// in [`MIGRATIONS`] for package verification and provenance.
+pub fn migration_body(version: i32) -> Option<&'static str> {
+    let index = EXECUTION_RANGES.binary_search_by_key(&version, |m| m.0).ok()?;
+    let (_, start, end) = EXECUTION_RANGES[index];
+    (start < end).then(|| MIGRATIONS[index].2.get(start..end)).flatten()
+}
 
 /// Return `(cluster_global_pass, db_local_pass)` split from the canonical
 /// `scripts/provision-roles.sql` embedded at build time.
@@ -55,7 +68,6 @@ mod tests {
             "setjoin_owner",
             "setjoin_app",
             "setjoin_worker",
-            "setjoin_updater",
         ] {
             assert!(
                 cluster.contains(&format!("CREATE ROLE {role}")),

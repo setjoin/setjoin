@@ -1,5 +1,8 @@
 use std::{fs, io, path::Path};
 
+#[path = "migration.rs"]
+pub(crate) mod migration;
+
 pub(crate) fn migration_source(root: &Path) -> io::Result<String> {
     let dir = root.canonicalize()?.join("sql/dbschema");
     println!("cargo:rerun-if-changed={}", dir.display());
@@ -33,13 +36,30 @@ pub(crate) fn migration_source(root: &Path) -> io::Result<String> {
     }
     migrations.sort_by_key(|m| m.0);
     let mut source = "pub const MIGRATIONS: &[(i32, &str, &str)] = &[\n".to_owned();
+    let mut ranges = Vec::new();
     for (version, name, path) in migrations {
+        if version <= 0 || ranges.last().is_some_and(|&(v, _, _)| v == version) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                format!("duplicate or invalid migration version: {name}")));
+        }
+        // V001 is a psql bootstrap script. It can never be selected for DDL.
+        let (start, end) = if version == 1 {
+            (0, 0)
+        } else {
+            let sql = fs::read_to_string(&path)?;
+            migration::execution_range(&sql).map_err(|reason|
+                io::Error::new(io::ErrorKind::InvalidData, format!("{name}: {reason}")))?
+        };
+        ranges.push((version, start, end));
         source.push_str(&format!(
             "({version}, {name:?}, include_str!({:?})),\n",
             path
         ));
     }
     source.push_str("];\n");
+    source.push_str(&format!(
+        "const EXECUTION_RANGES: &[(i32, usize, usize)] = &{ranges:?};\n"
+    ));
     Ok(source)
 }
 
@@ -47,7 +67,11 @@ pub(crate) fn migration_source(root: &Path) -> io::Result<String> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::{env, path::PathBuf};
 
+    // Shared targets can be reused by checkouts whose SQL files predate
+    // the previous build. Its generated include paths belong to that checkout.
+    println!("cargo:rerun-if-env-changed=PWD");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=migration.rs");
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?).join("../../..");
     let out = PathBuf::from(env::var("OUT_DIR")?);
     fs::write(out.join("migrations.rs"), migration_source(&root)?)?;

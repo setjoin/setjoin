@@ -160,7 +160,7 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
         // 3. Re-own public-schema user objects in the disposable DB to setjoin_owner
         //    (never touching bootstrap pg_catalog / extension objects) and temporarily
         //    enable LOGIN on setjoin_owner to exercise the exact non-superuser
-        //    updater `apply_migrations` owner-safe pass (zero 42501!).
+        //    locked migration owner-safe pass (zero 42501!).
         super_client
             .batch_execute(
                 "DO $$
@@ -326,7 +326,7 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
                 "{label}: expected {indirect_tbl} in owns_forced_rls_tables via WITH INHERIT FALSE membership: {:?}",
                 rep.owns_forced_rls_tables
             );
-            let errs = rep.fail_closed_errors(false);
+            let errs = rep.fail_closed_errors();
             assert!(
                 errs.iter()
                     .any(|e| e.contains("missing ENABLE or FORCE ROW LEVEL SECURITY")),
