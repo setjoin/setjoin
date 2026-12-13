@@ -1,4 +1,39 @@
 // Rules, template and retroactive-apply HTTP cases.
+case!(strict_shape_update, "admin-update", "positional");
+case!(strict_shape_apply, "retro-apply", "positional");
+case!(
+    strict_shape_visibility,
+    "template-visibility-set",
+    "positional"
+);
+case!(strict_shape_replay, "admin-test", "positional");
+case!(strict_shape_delete, "personal-delete", "positional");
+case!(strict_shape_delete_control, "admin-delete", "control-byte");
+case!(strict_shape_actions, "personal-update", "positional-action");
+case!(strict_shape_leaf, "admin-update", "positional-leaf");
+case!(strict_shape_nested, "personal-update", "positional-child");
+case!(
+    strict_shape_parameters,
+    "template-update",
+    "positional-parameter"
+);
+case!(strict_delete_duplicate, "admin-delete", "duplicate-key");
+case!(strict_delete_object, "admin-delete", "empty-body");
+case!(strict_delete_utf8, "personal-delete", "invalid-utf8");
+case!(strict_delete_surrogate, "template-delete", "bad-escape");
+case!(strict_delete_suffix, "personal-delete", "second-value");
+case!(strict_delete_syntax, "admin-delete", "broken-array");
+case!(strict_apply_duplicate, "retro-apply", "duplicate-key");
+case!(
+    strict_update_duplicate_parameter,
+    "personal-update",
+    "duplicate-key"
+);
+case!(
+    strict_duplicate_binding,
+    "admin-create",
+    "from-template-duplicate-key"
+);
 case!(personal_list_foreign, "personal-list", "foreign");
 case!(personal_list_invalid, "personal-list", "invalid");
 case!(personal_list_program, "personal-list", "program");

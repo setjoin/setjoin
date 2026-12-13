@@ -20,7 +20,7 @@ for operator database access. Server-family dependencies belong in the server.
 REST requests use `/api` except for explicit absolute route prefixes.
 Bearer precedence is `MAILCTL_TOKEN`, `MAILCTL_API_KEY`, config token, then
 config API key. Requests do not accept credentials in argv. The client retains
-bounded RFC 7807 problem details for command-specific exit codes. Responses
+bounded RFC 9457 problem details for command-specific exit codes. Responses
 that require JSON must contain a single valid UTF-8 document with unique object
 keys. Ordinary JSON uses serde_json and keeps wide integer IDs exact. Unicode,
 `<`, `>` and `&` print literally in ordinary JSON. Human output uses unquoted
@@ -49,6 +49,31 @@ slots. Edit it and the runtime flag declarations directly. `flags_b.json`
 defines 96 local flag sets. Keep flag type, help, exit code and stream behavior
 covered for each command. `ca_schema.rs` owns offline CA validation and
 `ca_errors.json` supplies the operator diagnostics.
+
+## User commands
+
+`user create` maps `--display` to `displayName`. Read the password from
+`--password-file` (a regular 0600 file) or `--password-stdin`. The
+`user password` command uses the corresponding `--new-password-file` and
+`--new-password-stdin` options.
+
+`src/users.rs` resolves the email supplied to `user delete`, `user password` and
+`user quota` using the caller's scoped `GET /api/admin/users` directory.
+Directory access and the requested operation each require their own grants.
+The search includes display names and partial matches, so the CLI checks every
+page for exactly one complete email match ignoring ASCII case. Missing,
+ambiguous and invalid IDs stop the command before a write.
+
+`user bulk-create` reads [UTF-8 CSV records](../../crates/contracts/DOX.md#csv-records).
+The first column is `email`. Include `password` and optionally `display_name`,
+`is_local_admin` or `quota_bytes`. The matching camelCase column names
+`displayName`, `isLocalAdmin` and `quotaBytes` are also accepted. The CLI
+sends one user creation request per valid row. Positive quota bytes require
+a separate PUT to the quota endpoint using the new user ID. A failed quota
+update leaves that account in place. Correct its quota with `user quota set`.
+The summary counts the created account and reports its failed quota update
+separately. Row failures go to stderr. The CLI continues with subsequent rows
+and exits unsuccessfully if any row failed.
 
 ## Process tests
 

@@ -3,10 +3,284 @@
 import base64
 import json
 
-from cli_contract import api, check, pretty
+from cli_contract import admin, api, check, pretty
+
+
+def check_bulk(binary, observe):
+    def run(csv, *replies):
+        return observe(
+            binary,
+            {
+                "args": ["user", "bulk-create", "$HOME/users.csv"],
+                "binary_files": {"users.csv": base64.b64encode(csv).decode()},
+                "responses": replies,
+            },
+        )
+
+    creation = admin(
+        "POST",
+        "users",
+        {
+            "displayName": "Ada, A.",
+            "email": "ada@example.test",
+            "isLocalAdmin": False,
+            "password": "fixture",
+        },
+    )
+    quota = admin("PUT", "users/9007199254740993/quota", {"quotaBytes": 107374182400})
+    created = {"status": 201, "body": '{"id":9007199254740993}'}
+    check(
+        run(
+            "\ufeffemail,password,display_name,is_local_admin,quota_bytes\r\n"
+            'ada@example.test,"a,b","Zoë ""Z""\r\nA.",,\r\n'.encode(),
+            created,
+        ),
+        calls=[
+            admin(
+                "POST",
+                "users",
+                {
+                    "displayName": 'Zoë "Z"\nA.',
+                    "email": "ada@example.test",
+                    "password": "a,b",
+                },
+            )
+        ],
+        out="  CREATED ada@example.test\nDone: 1 created, 0 failed\n",
+    )
+    for headers in (
+        b"email,display_name,password,is_local_admin,quota_bytes",
+        b"email,displayName,password,isLocalAdmin,quotaBytes",
+    ):
+        csv = headers + b'\r\nada@example.test,"Ada, A.",fixture,false,107374182400\r\n'
+        check(
+            run(csv, created, {"status": 204, "body": ""}),
+            calls=[creation, quota],
+            out="  CREATED ada@example.test\nDone: 1 created, 0 failed\n",
+        )
+        check(
+            run(csv, created, {"status": 403, "body": '{"detail":"outside scope"}'}),
+            calls=[creation, quota],
+            out="Done: 1 created, 0 failed to create, 1 failed to set quota\n",
+            err="  FAIL ada@example.test: user created, quota update failed: HTTP 403: outside scope\n"
+            "Error: bulk-create: 1/1 failed\n",
+            code=1,
+        )
+        check(
+            run(csv, {"status": 201, "body": '{"id":0}'}),
+            calls=[creation],
+            out="Done: 0 created, 1 failed\n",
+            err="  FAIL ada@example.test: invalid user ID in creation response\n"
+            "Error: bulk-create: 1/1 failed\n",
+            code=1,
+        )
+        check(
+            run(csv, {"status": 409, "body": '{"detail":"already exists"}'}),
+            calls=[creation],
+            out="Done: 0 created, 1 failed\n",
+            err="  FAIL ada@example.test: HTTP 409: already exists\n"
+            "Error: bulk-create: 1/1 failed\n",
+            code=1,
+        )
+    check(
+        run(
+            b"email,password,quota_bytes\nfirst@example.test,one,1024\n"
+            b"short@example.test\nlast@example.test,two,2048\n",
+            created,
+            {"status": 403, "body": '{"detail":"outside scope"}'},
+            {"status": 201, "body": '{"id":43}'},
+            {"status": 204, "body": ""},
+        ),
+        calls=[
+            admin("POST", "users", {"email": "first@example.test", "password": "one"}),
+            admin("PUT", "users/9007199254740993/quota", {"quotaBytes": 1024}),
+            admin("POST", "users", {"email": "last@example.test", "password": "two"}),
+            admin("PUT", "users/43/quota", {"quotaBytes": 2048}),
+        ],
+        out="  CREATED last@example.test\n"
+        "Done: 2 created, 1 failed to create, 1 failed to set quota\n",
+        err="  FAIL first@example.test: user created, quota update failed: HTTP 403: outside scope\n"
+        "  FAIL row 3: invalid CSV record\nError: bulk-create: 2/3 failed\n",
+        code=1,
+    )
+    check(
+        run(
+            b"email,password\nfirst@example.test,one\n"
+            b"invalid@example.test,broken\xe2\x82\nshort@example.test\n"
+            b'quote@example.test,bare"quote\n'
+            b"last@example.test,two\n",
+            created,
+            {"status": 201, "body": '{"id":43}'},
+        ),
+        calls=[
+            admin("POST", "users", {"email": "first@example.test", "password": "one"}),
+            admin("POST", "users", {"email": "last@example.test", "password": "two"}),
+        ],
+        out="  CREATED first@example.test\n  CREATED last@example.test\n"
+        "Done: 2 created, 3 failed\n",
+        err="  FAIL row 3: invalid CSV record\n  FAIL row 4: invalid CSV record\n"
+        "  FAIL row 5: invalid CSV record\nError: bulk-create: 3/5 failed\n",
+        code=1,
+    )
+    for header, reason in (
+        (b"email,password,display_name,displayName", "duplicate column displayName"),
+        (b"email,quotaBytes,quota_bytes,password", "duplicate column quotaBytes"),
+        (
+            b"email,password,is_local_admin,isLocalAdmin",
+            "duplicate column isLocalAdmin",
+        ),
+        (b"email,password,password", "duplicate column password"),
+        (b"email,password,Email", "unsupported column"),
+        (b"email,password,departmentId", "unsupported column"),
+        (b"email,display_name", "missing required column password"),
+        (b"email,password,broken\xff", "invalid header"),
+    ):
+        check(run(header + b"\n"), code=1, err=f"Error: parse CSV: {reason}\n")
+    check(
+        run(
+            b"email,password,is_local_admin,quota_bytes\n"
+            b"admin@example.test,fixture,1,\n"
+            b"unknown@example.test,private,yes,\n"
+            b"negative@example.test,private,false,-1\n"
+            b"overflow@example.test,private,false,9223372036854775808\n",
+            created,
+        ),
+        calls=[
+            admin(
+                "POST",
+                "users",
+                {
+                    "email": "admin@example.test",
+                    "isLocalAdmin": True,
+                    "password": "fixture",
+                },
+            )
+        ],
+        out="  CREATED admin@example.test\nDone: 1 created, 3 failed\n",
+        err="  FAIL unknown@example.test: invalid isLocalAdmin\n"
+        "  FAIL negative@example.test: invalid quotaBytes\n"
+        "  FAIL overflow@example.test: invalid quotaBytes\n"
+        "Error: bulk-create: 3/4 failed\n",
+        code=1,
+    )
+
+
+def check_user_lookup(binary, observe):
+    email = "Ada+scope@example.test"
+    query = "users?q=Ada%2Bscope%40example.test&limit=100&offset="
+    first = admin("GET", query + "0")
+    next_page = admin("GET", query + "100")
+    matches = [
+        {"id": i, "email": f"other{i}@example.test", "displayName": email}
+        for i in range(200, 100, -1)
+    ]
+    user = {"id": 47, "email": "ada+scope@example.test"}
+
+    def lookup(*pages):
+        return observe(
+            binary,
+            {
+                "args": ["user", "quota", "set", email, "2048"],
+                "responses": [
+                    *({"body": json.dumps(page)} for page in pages),
+                    {"status": 204, "body": ""},
+                ],
+            },
+        )
+
+    check(
+        lookup(matches, [user]),
+        calls=[first, next_page, admin("PUT", "users/47/quota", {"quotaBytes": 2048})],
+        out=f"Quota set for {email}: 2048 bytes.\n",
+    )
+    check(
+        lookup(matches[:-1] + [{"id": 101, "email": email}], [user]),
+        calls=[first, next_page],
+        code=1,
+        err=f'Error: multiple users found with email "{email}"\n',
+    )
+    for invalid in (None, -3, 0, "47"):
+        check(
+            lookup([{"id": invalid, "email": email}]),
+            calls=[first],
+            code=1,
+            err="Error: invalid user ID in search response\n",
+        )
+    for invalid in ({"users": [user]}, [{"id": 1}, user]):
+        check(
+            lookup(invalid),
+            calls=[first],
+            code=1,
+            err="Error: invalid user search response\n",
+        )
+    for args, write, out in (
+        (["delete", "--yes", email], admin("DELETE", "users/47"), ""),
+        (
+            ["password", "--json", email, "--new-password-stdin"],
+            admin("PUT", "users/47/password", {"password": "fixture"}),
+            pretty({"email": email, "status": "ok"}),
+        ),
+    ):
+        case = {"args": ["user", *args], "stdin": "fixture\n"}
+        case["responses"] = [
+            {"body": json.dumps([matches[0], user])},
+            {"status": 204, "body": ""},
+        ]
+        check(observe(binary, case), calls=[first, write], out=out)
+        case["responses"] = [{"body": json.dumps([matches[0]])}]
+        check(
+            observe(binary, case),
+            calls=[first],
+            code=1,
+            err=f'Error: no user found with email "{email}"\n',
+        )
+        case["responses"] = [{"status": 403, "body": '{"detail":"outside scope"}'}]
+        check(
+            observe(binary, case),
+            calls=[first],
+            code=1,
+            err="Error: HTTP 403: outside scope\n",
+        )
+        case["responses"] = [
+            {"body": json.dumps([user])},
+            {"status": 409, "body": '{"detail":"operation refused"}'},
+        ]
+        check(
+            observe(binary, case),
+            calls=[first, write],
+            code=1,
+            err="Error: HTTP 409: operation refused\n",
+        )
 
 
 def check_wire(binary, observe):
+    check(
+        observe(
+            binary,
+            {
+                "args": [
+                    "user",
+                    "create",
+                    "--email",
+                    "ada@example.test",
+                    "--password-stdin",
+                ],
+                "stdin": "fixture\n",
+                "responses": [{"status": 201, "body": "{}"}],
+            },
+        ),
+        calls=[
+            admin(
+                "POST",
+                "users",
+                {"displayName": "", "email": "ada@example.test", "password": "fixture"},
+            )
+        ],
+        code=1,
+        err="Error: invalid user ID in creation response\n",
+    )
+    check_bulk(binary, observe)
+    check_user_lookup(binary, observe)
     get = api("GET", "/api/admin/health")
     for bad in (
         b'{"ok":true} {}',
@@ -91,7 +365,7 @@ def check_wire(binary, observe):
         )
         check(
             got,
-            calls=[api("GET", "/api/admin/users")],
+            calls=[admin("GET", "users?q=ada%40example.test&limit=100&offset=0")],
             code=1,
             err=f'Error: invalid bytes "{raw}": {reason}\n',
         )

@@ -78,6 +78,13 @@ OPTIONS = {
 }
 
 
+def verify_user_help(text):
+    for option in ("password", "new-password"):
+        assert f"(--{option}-file <f> | --{option}-stdin)" in text
+        assert f"--{option} " not in text
+    assert "email,password[,display_name][,is_local_admin][,quota_bytes]" in text
+
+
 def verify_root(got):
     text = (DOCS / "help.txt").read_text()
     assert text.startswith("mailctl — Mailserver CLI\n\nCommands:\n")
@@ -89,12 +96,15 @@ def verify_root(got):
         "--yes",
     ]
     assert "--yes, -y" in flags and "exit 0" in flags
+    verify_user_help(commands)
     check(got, out=text)
 
 
 def verify_usage(command, got):
     usage = USAGE[command]
     assert usage.split()[0] == command
+    if command == "user":
+        verify_user_help(usage)
     for action in ACTIONS.get(command, "").split():
         assert re.search(rf"\b{action}\b", usage), (command, action)
     check(

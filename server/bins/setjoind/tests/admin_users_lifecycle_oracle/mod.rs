@@ -125,7 +125,7 @@ fn refusal(action: &str, label: &str, path: &str, again: bool) -> Option<Value> 
         ("create","repeat") if again=>check::problem(409,path,EXISTS),
         (_,"missing-column")=>bad("missing required CSV column: password"),
         (_,"missing-email")=>bad("missing required CSV column: email"),
-        (_,"empty-file")=>bad("unable to read CSV headers"),
+        (_,"empty-file"|"invalid-utf8-header")=>bad("unable to read CSV headers"),
         (_,"no-file"|"value-file")=>bad("file required"),
         (_,"not-multipart"|"no-boundary"|"truncated-form")=>bad("invalid multipart form"),
         (_,"no-fields"|"empty-name")=>bad("no fields to update"),
@@ -191,6 +191,7 @@ fn imported(label: &str, again: bool, domain: &str, other: &str) -> (Vec<&'stati
             ]),
         ),
         "bare-quote" => (vec!["q2"], json!([failure(2, String::new(), CSV)])),
+        "invalid-utf8-row" => (vec!["u1", "u3"], json!([failure(3, String::new(), CSV)])),
         "common-row" => (vec![], json!([failure(2, addr("c1"), COMMON)])),
         "scoped" => (vec!["s1"], json!([failure(3, mail("s2", other), SCOPED)])),
         "crlf" => (vec!["r1", "r2"], Value::Null),
@@ -580,6 +581,8 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
                            "email,password,display_name,is_local_admin,quota_bytes\nadmin6-i1@{a_domain},{PASSWORD},Imported One,true,1048576\n  admin6-i2@{a_domain}  ,  {PASSWORD}  ,,no,0\nadmin6-i3@{a_domain},weak,Weak,,\nadmin6-peer@{a_domain},{PASSWORD},Dup,,\nadmin6-i4@nowhere.example,{PASSWORD},,,\n,{PASSWORD},,,\nnot-an-address,{PASSWORD},,,\npostmaster@{a_domain},{PASSWORD},,,\n"
                        ),
                        "headers-only" => "Email , Password\n".to_string(),
+                       "invalid-utf8-header" => format!("email,password,display_name!INVALID!\nadmin6-u1@{a_domain},{PASSWORD},Name\n"),
+                       "invalid-utf8-row" => format!("email,password,display_name\nadmin6-u1@{a_domain},{PASSWORD},\nadmin6-u2@{a_domain},{PASSWORD},\"Valid prefix\n!INVALID!\"\nadmin6-u3@{a_domain},{PASSWORD},\n"),
                        "malformed" => format!("email,password\nadmin6-m1@{a_domain},{PASSWORD},extra\nadmin6-m2@{a_domain},\"unterminated\nadmin6-m3@{a_domain},{PASSWORD}\nadmin6-m4@{a_domain},{PASSWORD}\n"),
                        "bare-quote" => format!("email,password\nadmin6-q1@{a_domain},Pa\"ss1!word\nadmin6-q2@{a_domain},{PASSWORD}\n"),
                        "missing-column" => "email,name\nadmin6-x@host-a.test,X\n".to_string(),
@@ -606,6 +609,12 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
         let send = |content_type: &'static str, body: String| {
             let uri = format!("/api{path}");
             let token = admin_token(caller);
+            let body = if label.starts_with("invalid-utf8-") {
+                let (before, after) = body.split_once("!INVALID!").expect("malformed CSV fixture");
+                [before.as_bytes(), b"\xe2\x82", after.as_bytes()].concat()
+            } else {
+                body.into_bytes()
+            };
             async move {
                 let request = Request::builder()
                     .method(method)

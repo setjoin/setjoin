@@ -98,6 +98,8 @@ impl Call<'_> {
             ("template-get"|"template-resolve"|"template-update","missing")|("template-resolve","disabled")|("admin-create","from-template-missing"|"from-template-disabled")=>missing("template not found"),
             ("template-visibility-set","missing"|"unknown-user")=>Problem(500,"internal-error","database error"),
             ("admin-test","missing")=>malformed,
+            (_,"positional"|"control-byte"|"positional-action"|"positional-leaf"|"positional-child"|"positional-parameter")=>malformed,
+            (_,"duplicate-key"|"from-template-duplicate-key"|"bad-escape"|"invalid-utf8"|"second-value"|"broken-array")=>malformed,
             ("personal-list"|"admin-list"|"template-list"|"template-personal-list","invalid")=>return None,
             (_,"invalid"|"bad-type"|"trailing"|"duplicate"|"raw-surrogate"|"string-surrogate"|"huge-priority"|"bad-run-on"|"sort-overflow")=>malformed,
             (_,"empty-body"|"folded") if self.action.ends_with("-create")=>malformed,

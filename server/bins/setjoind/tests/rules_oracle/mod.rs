@@ -223,6 +223,11 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
             common::recovery_token(a.user)
         };
         let send = |method: &str, path: String, body: String, auth: &str| {
+            let bytes = if label == "invalid-utf8" {
+                b"{\"ignored\":\"\xe2\x82\"}".to_vec()
+            } else {
+                body.into_bytes()
+            };
             let request = Request::builder()
                 .method(method)
                 .uri(format!("/api{path}"))
@@ -231,7 +236,7 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
                 .header("origin", "http://mail.test")
                 .header("x-request-id", REQUEST_ID)
                 .header("authorization", format!("Bearer {auth}"))
-                .body(common::full(body));
+                .body(common::full(bytes));
             async move { Ok::<_, BoxError>(Reply::read(common::send(address, request?).await).await) }
         };
         let mut commands = Vec::new();

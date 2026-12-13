@@ -120,6 +120,8 @@ case!(import_success, "import", "success");
 case!(import_headers_only, "import", "headers-only");
 case!(import_malformed, "import", "malformed");
 case!(import_bare_quote, "import", "bare-quote");
+case!(import_invalid_utf8_row, "import", "invalid-utf8-row");
+case!(import_invalid_utf8_header, "import", "invalid-utf8-header");
 case!(import_missing_column, "import", "missing-column");
 case!(import_missing_email, "import", "missing-email");
 case!(import_empty_file, "import", "empty-file");

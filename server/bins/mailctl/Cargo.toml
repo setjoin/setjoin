@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 setjoin-backup = { path = "../../crates/backup" }
+setjoin-contracts = { path = "../../crates/contracts" }
 setjoin-schema = { path = "../../crates/schema" }
 setjoin-push = { path = "../../crates/push" }
 x509-parser = "=0.18.1"

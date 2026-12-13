@@ -13,6 +13,7 @@ mod identity_source_doc;
 mod models;
 mod offline;
 mod part_b;
+mod users;
 mod wire_b;
 use client::{display_value, json_text, Api};
 use serde_json::Value;
@@ -249,11 +250,11 @@ fn execute(
             return Err("--email is required".into());
         }
         let secret = flags::secret(&fs, "password", "initial password")?;
-        let v = api.call("POST", "/admin/users", Some(serde_json::json!({"email":email,"display_name":fs.get("display"),"password":secret})), true)?;
+        let (id, v) = users::create(api, email, &secret, Some(fs.get("display")), None)?;
         if options.json {
             options.output(&v);
         } else {
-            println!("User {email} created (id {}).", display_value(&v["id"]));
+            println!("User {email} created (id {id}).");
         }
         return Ok(());
     }
@@ -264,12 +265,8 @@ fn execute(
     if cmd == "user" && action == "delete" {
         let email = args.first().ok_or("email required")?;
         options.confirm(&format!("Delete user {email}"))?;
-        api.call(
-            "DELETE",
-            &format!("/admin/users?email={email}"),
-            None,
-            false,
-        )?;
+        let id = users::resolve_id(api, email)?;
+        api.call("DELETE", &format!("/admin/users/{id}"), None, false)?;
         return Ok(());
     }
     if cmd == "user" && action == "password" {
@@ -285,10 +282,11 @@ fn execute(
         if secret.is_empty() {
             return Err("a new password is required: pass --new-password-file (0600) or --new-password-stdin".into());
         }
+        let id = users::resolve_id(api, email)?;
         api.call(
             "PUT",
-            &format!("/admin/users/{email}/password"),
-            Some(serde_json::json!({"new_password":secret})),
+            &format!("/admin/users/{id}/password"),
+            Some(serde_json::json!({"password": secret})),
             false,
         )?;
         if options.json {
@@ -303,18 +301,9 @@ fn execute(
             return Err("usage: mailctl user quota get <email> | set <email> <bytes>".into());
         }
         let email = &args[1];
-        if email.is_empty() {
-            return Err("email is required".into());
-        }
-        let users = api.call("GET", "/admin/users", None, true)?;
-        let user = users
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|u| u["email"].as_str() == Some(email))
-            .ok_or_else(|| format!("no user found with email {email:?}"))?;
-        let path = format!("/admin/users/{}/quota", user["id"].as_i64().unwrap_or(0));
+        let id = users::resolve_id(api, email)?;
         if args[0] == "get" {
+            let path = format!("/admin/users/{id}/quota");
             options.output(&api.call("GET", &path, None, true)?);
             return Ok(());
         }
@@ -326,12 +315,7 @@ fn execute(
             if n <= 0 {
                 return Err("quota bytes must be positive; the server ignores non-positive values (a quota cannot be zeroed this way)".into());
             }
-            api.call(
-                "PUT",
-                &path,
-                Some(serde_json::json!({"quotaBytes":n})),
-                false,
-            )?;
+            users::set_quota(api, id, n)?;
             if options.json {
                 options.output(&serde_json::json!({"email":email,"quotaBytes":n}));
             } else {
@@ -347,56 +331,7 @@ fn execute(
             .ok_or("usage: mailctl user bulk-create <file.csv>")?;
         let data = std::fs::read(path)
             .map_err(|e| format!("read {path}: open {path}: {}", flags::io_error(&e)))?;
-        let mut reader = csv::ReaderBuilder::new().from_reader(data.as_slice());
-        let headers = reader
-            .headers()
-            .map_err(|e| format!("parse CSV: read header: {e}"))?
-            .clone();
-        if headers.is_empty() {
-            return Err("parse CSV: read header: EOF".into());
-        }
-        if headers.get(0) != Some("email") {
-            return Err(format!(
-                "parse CSV: first column must be 'email', got {:?}",
-                headers.get(0).unwrap_or("")
-            ));
-        }
-        let mut created = 0;
-        let mut failed = 0;
-        for row in reader.records() {
-            let Ok(row) = row else {
-                break;
-            };
-            let user: serde_json::Map<String, Value> = headers
-                .iter()
-                .zip(row.iter())
-                .map(|(k, v)| (k.to_owned(), Value::String(v.to_owned())))
-                .collect();
-            let email = user
-                .get("email")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            match api.call("POST", "/admin/users", Some(Value::Object(user)), true) {
-                Ok(_) => {
-                    created += 1;
-                    if !options.quiet {
-                        println!("  CREATED {email}");
-                    }
-                }
-                Err(e) => {
-                    failed += 1;
-                    eprintln!("  FAIL {email}: {e}");
-                }
-            }
-        }
-        if !options.quiet {
-            println!("Done: {created} created, {failed} failed");
-        }
-        if failed > 0 {
-            return Err(format!("bulk-create: {failed}/{} failed", created + failed));
-        }
-        return Ok(());
+        return users::bulk_create(api, &data, options.quiet);
     }
     if cmd == "webhook" && action == "list" {
         options.list(&api.call("GET", "/admin/webhooks", None, true)?);
