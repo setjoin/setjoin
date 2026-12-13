@@ -74,7 +74,7 @@ def assert_source_parity():
         332: (b"drive_file_put_version",),
     }
     counts = {321: 16, 322: 20, 323: 12, 324: 6, 327: 1, 328: 2, 329: 1,
-              330: 1, 331: 1, 332: 1, 333: 4, 334: 26, 335: 21}
+              330: 1, 331: 1, 332: 1, 333: 4, 334: 26, 335: 29}
     latest = {}
     for version in range(321, HEAD + 1):
         migration = MIGRATIONS[version].read_bytes()
