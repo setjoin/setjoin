@@ -100,19 +100,6 @@ pub(super) fn sorted(rows: &mut Value) -> Result<(), BoxError> {
     Ok(())
 }
 
-pub(super) async fn receipt(
-    w: &admin::Window<'_>,
-    command: &str,
-    committed: bool,
-) -> Result<(), BoxError> {
-    let expected = i64::from(committed);
-    let count:i64=w.db.query_one("SELECT count(*) FROM rust_operation_receipts WHERE family='F02' AND command=$1 AND committed_at>=$2::text::timestamptz",&[&command,&w.started]).await?.get(0);
-    if count != expected {
-        return Err(format!("expected {expected} {command} receipts, got {count}").into());
-    }
-    Ok(())
-}
-
 pub(super) async fn audits(
     window: &admin::Window<'_>,
     source: &str,

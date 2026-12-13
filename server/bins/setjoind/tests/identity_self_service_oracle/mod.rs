@@ -438,7 +438,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         return Ok(());
     };
     let c = db.connect().await?;
-    let prior_receipts=c.query("SELECT operation_id::text FROM rust_operation_receipts WHERE family='F21' AND command LIKE 'self-service.%'",&[]).await?.iter().map(|r|r.get::<_,String>(0)).collect::<Vec<_>>();
+
     let privilege_fault = matches!(
         action,
         "app-create"
@@ -1248,15 +1248,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         let mut last_secret = None;
         for round in 0..=usize::from(label == "repeat") {
             let again = round == 1;
-            let prior: Vec<String> = c
-                .query(
-                    "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F21'",
-                    &[],
-                )
-                .await?
-                .into_iter()
-                .map(|r| r.get(0))
-                .collect();
+            let prior = crate::common::operation_receipts(&c).await?;
             let window = admin::Window::open(&db, &c).await?;
             let mut before = snapshot(&c, &a, &b, action).await?;
             let org_before = if action == "org" {
@@ -1436,57 +1428,16 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
                     return Err("wrong COMMIT boundary cut".into());
                 }
 
-                let operation = reply
-                    .headers
-                    .get("x-operation-id")
-                    .ok_or("unknown outcome omitted operation ID")?
-                    .to_str()?;
-                reply.with_headers(
-                    503,
-                    &check::problem(503, "", "operation outcome unknown"),
-                    &[("x-operation-id", operation)],
-                )?;
-                if operation.len() != 32 || !operation.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err("invalid operation ID".into());
-                }
-                let committed = cut == common::commit::CommitCut::AfterCommit;
-                let receipt_sql="SELECT EXISTS(SELECT 1 FROM rust_operation_receipts WHERE operation_id=substr(encode(digest($1::text || ':' || $2::text,'sha256'),'hex'),1,32)::uuid AND family='F21' AND command=$3)";
-                let command = if action == "cert-delete" {
-                    "self-service.cert.delete"
-                } else {
-                    "self-service.app.create"
-                };
-                let actor = a.user.to_string();
-                let foreign = b.user.to_string();
-                let owned: bool = c
-                    .query_one(receipt_sql, &[&operation, &actor, &command])
-                    .await?
-                    .get(0);
-                let other: bool = c
-                    .query_one(receipt_sql, &[&operation, &foreign, &command])
-                    .await?
-                    .get(0);
-                if owned != committed || other {
-                    return Err(
-                        "commit receipt is absent, non-atomic or visible under another actor".into(),
-                    );
-                }
-
-                committed
+                assert!(!reply.headers.contains_key("x-operation-id"));
+                reply.problem(&check::problem(503, "", "operation outcome unknown"))?;
+                cut == common::commit::CommitCut::AfterCommit
             } else if let Some((status, detail)) = denied {
                 reply.problem(&check::problem(status, "", detail))?;
                 false
             } else {
                 true
             };
-            // An acknowledged zero-row DELETE or revoke still commits its operation receipt.
-            state::check_receipt(
-                &c,
-                &prior,
-                action,
-                committed || (status == 404 && matches!(action, "hook-delete" | "app-revoke")),
-            )
-            .await?;
+            assert_eq!(crate::common::operation_receipts(&c).await?, prior);
             if committed {
                 let mut case = state::Case {
                     c: &c,
@@ -1599,7 +1550,6 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         ))
         .await?;
     }
-    c.execute("DELETE FROM rust_operation_receipts WHERE family='F21' AND command LIKE 'self-service.%' AND operation_id::text<>ALL($1::text[])",&[&prior_receipts]).await?;
     if action == "receipt" {
         c.execute("DELETE FROM outbound_queue o WHERE EXISTS(SELECT 1 FROM messages m WHERE m.mailbox_id=ANY($1) AND o.message_id LIKE '<mdn-'||m.id::text||'-%@mailserver>')",&[&vec![a.mailbox,b.mailbox]]).await?;
         c.execute("DELETE FROM read_receipts r USING messages m WHERE m.id=r.message_id AND m.received_at=r.received_at AND m.mailbox_id=ANY($1)",&[&vec![a.mailbox,b.mailbox]]).await?;

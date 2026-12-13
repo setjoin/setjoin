@@ -531,6 +531,25 @@ async fn execute(
                     if outcome != expected {
                         return Err("receipt lookup disagrees with COMMIT barrier".into());
                     }
+                    let other = fx.f.as_ref().ok_or("foreign test account")?;
+                    let foreign = factory
+                        .mint_capability_primary_mailbox(
+                            setjoin_contracts::ids::ActorId::new(other.user)
+                                .map_err(|_| "actor")?,
+                            "",
+                            "127.0.0.1",
+                        )
+                        .await
+                        .map_err(|_| "mint foreign mailbox failed")?;
+                    let foreign_cap = foreign.require_submit().map_err(|_| "foreign submit cap")?;
+                    let foreign_lookup = factory
+                        .lookup_submission(
+                            &foreign_cap,
+                            setjoin_contracts::ids::OperationId(operation),
+                        )
+                        .await
+                        .map_err(|_| "foreign lookup failed")?;
+                    assert_eq!(foreign_lookup, setjoin_pg::OperationLookup::Absent);
                     Some((cut, hex.to_owned()))
                 } else {
                     None

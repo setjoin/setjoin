@@ -40,7 +40,6 @@ impl Case<'_> {
         } else {
             permission.to_owned()
         };
-        effects.receipt = Some("console.denied");
         effects.audit = Some(json!({
             "user_id": null, "ip": null, "action": "console.denied", "target_type": "console", "target_id": null,
             "before_state":{"actor":"x@test","target":path,"missingPermission":required},
@@ -202,7 +201,6 @@ pub fn verify_http(
 pub struct Effects {
     pub rows: Value,
     pub audit: Option<Value>,
-    pub receipt: Option<&'static str>,
     pub notifications: Vec<Value>,
 }
 
@@ -211,7 +209,6 @@ impl Effects {
         Self {
             rows: before.clone(),
             audit: None,
-            receipt: None,
             notifications: Vec::new(),
         }
     }
@@ -281,23 +278,10 @@ impl Effects {
             }
             _ => return Err("unexpected admin audit count".into()),
         }
-        let receipts = owner
-            .query(
-                "SELECT command, to_jsonb(committed_at)::text FROM rust_operation_receipts
-             WHERE family='F06' AND operation_id::text<>ALL($1)",
-                &[&window.receipts],
-            )
-            .await?;
-        match (self.receipt, receipts.as_slice()) {
-            (None, []) => {}
-            (Some(expected), [receipt]) => {
-                if expected != receipt.get::<_, &str>(0) {
-                    return Err("unexpected receipt command".into());
-                }
-                generated(&interval, &serde_json::from_str(receipt.get(1))?)?;
-            }
-            _ => return Err("unexpected operation receipt count".into()),
-        }
+        assert_eq!(
+            crate::common::operation_receipts(owner).await?,
+            window.receipts
+        );
         check::same("committed state", &self.rows, after)?;
         Ok(())
     }
@@ -310,23 +294,11 @@ pub async fn time(owner: &Client) -> Result<jiff::Timestamp, BoxError> {
     Ok(r.get::<_, &str>(0).parse()?)
 }
 
-pub async fn receipt_ids(owner: &Client) -> Result<Vec<String>, BoxError> {
-    Ok(owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F06'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get(0))
-        .collect())
-}
-
 /// Separate observations for each call, including first and repeated attempts.
 pub struct Window {
     mailbox: i64,
     pub audit_id: i64,
-    pub receipts: Vec<String>,
+    receipts: Vec<String>,
     channels: Vec<(String, setjoin_conformance::harness::Listener)>,
 }
 
@@ -341,7 +313,7 @@ impl Window {
             .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
             .await?
             .get(0);
-        let receipts = receipt_ids(owner).await?;
+        let receipts = crate::common::operation_receipts(owner).await?;
         let mut channels = Vec::new();
         for name in [
             "admin:alert".to_owned(),

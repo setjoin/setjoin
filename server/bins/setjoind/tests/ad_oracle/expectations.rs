@@ -274,12 +274,6 @@ pub(super) async fn effects(
         }
         w.verify(&[], &[])?;
     }
-    directory::receipt(
-        w,
-        "ad_config_set",
-        route == "config" && (s.expect == 204 || case == "put-srv-failure"),
-    )
-    .await?;
     if expected["config"].take() != actual["config"].take() {
         return Err("AD configuration mismatch".into());
     }

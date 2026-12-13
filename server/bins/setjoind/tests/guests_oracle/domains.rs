@@ -45,15 +45,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F11'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
+    let receipts = crate::common::operation_receipts(&owner).await?;
     if action == "remove" {
         owner.execute("INSERT INTO guest_invite_domains(domain,host_domain_id,added_by,added_by_email) VALUES($1,$2,$3,$4)",&[&domain,&a.domain,&a.user,&email]).await?;
     }
@@ -214,7 +206,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         .execute("DELETE FROM admin_audit_log WHERE id>$1", &[&last])
         .await?;
     owner.batch_execute("COMMIT").await?;
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F11' AND operation_id::text<>ALL($1)",&[&receipts]).await?;
+    assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
     owner.execute("UPDATE admin_role_assignments SET expires_at=now()-interval '1 hour' WHERE role_group_id=$1",&[&role]).await?;
     owner
         .execute(

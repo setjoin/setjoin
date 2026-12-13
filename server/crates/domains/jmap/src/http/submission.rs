@@ -215,6 +215,7 @@ pub(crate) async fn response_call(
     request: SubmissionRequest,
     operation: [u8; 16],
     digest: [u8; 32],
+    unknown_submissions: &mut Vec<setjoin_contracts::ids::OperationId>,
 ) -> (&'static str, String) {
     use super::reply;
     let method = request.args.method();
@@ -301,10 +302,13 @@ pub(crate) async fn response_call(
                 }
                 Err(CreateFailure::Unknown(operation)) => {
                     let detail = match operation {
-                        Some(op) => format!(
-                            "commit outcome unknown; look up operation {}",
-                            setjoin_pg::operation_hex(op)
-                        ),
+                        Some(op) => {
+                            unknown_submissions.push(op);
+                            format!(
+                                "commit outcome unknown; look up operation {}",
+                                setjoin_pg::operation_hex(op)
+                            )
+                        }
                         None => "commit outcome unknown".to_owned(),
                     };
                     return ("error", reply::jmap_error_json("serverFail", 500, &detail));

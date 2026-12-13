@@ -137,15 +137,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family IN('F10','F11')",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
+    let receipts = crate::common::operation_receipts(&owner).await?;
     let prior_config = owner
         .query(
             "SELECT key,value::text FROM system_config WHERE key=ANY($1)",
@@ -543,7 +535,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         )
         .await?;
     owner.batch_execute("COMMIT").await?;
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family IN('F10','F11') AND operation_id::text<>ALL($1)",&[&receipts]).await?;
+    assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
     if kind == "allowlist" {
         owner
             .execute(

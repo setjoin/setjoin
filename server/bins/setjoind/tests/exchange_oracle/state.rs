@@ -50,19 +50,7 @@ pub async fn state(c: &Client, fx: &Fx) -> Result<Value, BoxError> {
             .collect::<Result<Vec<_>, _>>()?;
         out[name] = Value::Array(rows);
     }
-    let operations = c
-        .query(
-            "SELECT to_jsonb(r)::text FROM rust_operation_receipts r \
-         WHERE family='F05' ORDER BY committed_at,operation_id",
-            &[],
-        )
-        .await?;
-    out["operations"] = Value::Array(
-        operations
-            .into_iter()
-            .map(|row| serde_json::from_str(&row.get::<_, String>(0)))
-            .collect::<Result<Vec<_>, _>>()?,
-    );
+    out["operations"] = json!(crate::common::operation_receipts(c).await?);
     Ok(out)
 }
 
@@ -180,43 +168,6 @@ impl Watch {
 }
 
 impl Effects {
-    /// The command receipt is distinct from a signed artifact or deletion receipt.
-    /// Stored artifact replies and the audited reducer's no-op create path
-    /// both leave the first receipt unchanged.
-    pub fn command(&mut self, action: &str, kind: &str, status: u16) -> Result<(), BoxError> {
-        let name = match (action, kind) {
-            (_, "denied") => "console.denied",
-            ("create-project", "reason-required") => "exchange.reason_missing",
-            _ if status >= 400 => return Ok(()),
-            ("registry" | "projects" | "runs" | "audit", _)
-            | ("create-project" | "create-run" | "bundle" | "publish", "repeat") => return Ok(()),
-            ("create-project", _) => "exchange.project.create",
-            ("create-run", _) => "exchange.run.create",
-            ("transition", _) => "exchange.run.transition",
-            ("attestation", _) => "exchange.attestation.create",
-            ("decision", _) => "exchange.decision.set",
-            ("resolve", _) => "exchange.claim.resolve",
-            ("delete", _) => "exchange.delete.request",
-            ("bundle", _) => "exchange.artifact.commit",
-            ("publish", _) => "exchange.publication.create",
-            _ => return Err(format!("unknown Exchange command {action}").into()),
-        };
-        let index = self.expected["operations"]
-            .as_array()
-            .ok_or("missing command list")?
-            .len();
-        let row = &self.actual["operations"][index];
-        let id = row["operation_id"]
-            .as_str()
-            .ok_or("missing command receipt")?;
-        if id == "00000000-0000-0000-0000-000000000000" {
-            return Err("empty command id".into());
-        }
-        let expected = json!({"operation_id":id,"family":"F05","command":name,
-            "committed_at":self.time.check(&row["committed_at"])?});
-        self.add("operations", &expected)
-    }
-
     pub fn audit_write(
         &mut self,
         actor: i64,

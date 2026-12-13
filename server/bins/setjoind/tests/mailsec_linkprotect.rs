@@ -3,9 +3,7 @@ use crate::{
     common,
     mailsec_oracle::{
         self,
-        checks::{
-            generated, new_id, receipt_ids, rows, time, verify_http, Effects, Window, REQUEST_ID,
-        },
+        checks::{generated, new_id, rows, time, verify_http, Effects, Window, REQUEST_ID},
     },
 };
 use common::BoxError;
@@ -264,7 +262,7 @@ async fn run(label: &str) -> Result<(), BoxError> {
     let owner = db.connect().await?;
     let a = fixture::account(&owner, "mailsec1-actor").await?;
     let b = fixture::account(&owner, "mailsec1-other").await?;
-    let receipts_before = receipt_ids(&owner).await?;
+    let receipts_before = crate::common::operation_receipts(&owner).await?;
     let strict_before: Option<bool> = owner
         .query_opt(
             "SELECT enabled FROM feature_toggles WHERE key='feature.link_protect_strict_mode'",
@@ -455,7 +453,6 @@ async fn run(label: &str) -> Result<(), BoxError> {
                     .as_array_mut()
                     .ok_or("missing audit history")?
                     .push(audit);
-                effects.receipt = Some("link_protect.click");
             }
             effects
                 .verify(&owner, &after, interval, watch, None)
@@ -498,8 +495,10 @@ async fn run(label: &str) -> Result<(), BoxError> {
     if let (true, Some(previous)) = (label == "strict-on", strict_before) {
         owner.execute("UPDATE feature_toggles SET enabled=$1 WHERE key='feature.link_protect_strict_mode'", &[&previous]).await?;
     }
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F06' AND command='link_protect.click'
-                   AND operation_id::text<>ALL($1)",&[&receipts_before]).await?;
+    assert_eq!(
+        crate::common::operation_receipts(&owner).await?,
+        receipts_before
+    );
     for account in [&a, &b] {
         common::remove_blob_account(&owner, account).await?;
     }

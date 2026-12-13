@@ -306,15 +306,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F01'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
+    let receipts = crate::common::operation_receipts(&owner).await?;
 
     let result = async {
         let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
@@ -613,7 +605,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
             &[&policy],
         )
         .await?;
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F01' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
+    assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
     owner
         .execute(
             "DELETE FROM admin_role_assignments WHERE scope_type='set' AND scope_id=ANY($1)",

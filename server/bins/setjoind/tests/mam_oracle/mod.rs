@@ -297,15 +297,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F07'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
+    let receipts = crate::common::operation_receipts(&owner).await?;
     let schema = format!("mam_failure_{}", fx.a.user);
     let mut trigger: Option<&str> = None;
     let mut private = false;
@@ -466,24 +458,9 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
                 if outcome != cut {
                     return Err("unexpected COMMIT cut".into());
                 }
-                let op = reply
-                    .headers
-                    .get("x-operation-id")
-                    .ok_or("operation ID")?
-                    .to_str()?;
-                if op.len() != 32 || !op.bytes().all(|c| c.is_ascii_hexdigit()) {
-                    return Err("invalid operation ID".into());
-                }
-                reply.with_headers(
-                    503,
-                    &expected::failure(action, label, 503),
-                    &[("x-operation-id", op)],
-                )?;
-                let committed:bool=owner.query_one("SELECT EXISTS(SELECT 1 FROM rust_operation_receipts WHERE family='F07' AND operation_id=$1::text::uuid)",&[&op]).await?.get(0);
-                if committed != (cut == commit_wire::CommitCut::AfterCommit) {
-                    return Err("missing or unexpected receipt".into());
-                }
-                committed
+                assert!(!reply.headers.contains_key("x-operation-id"));
+                reply.problem(&expected::failure(action, label, 503))?;
+                cut == commit_wire::CommitCut::AfterCommit
             } else if status != 200 {
                 reply.problem(&expected::failure(action, label, status))?;
                 if status == 403 {
@@ -519,7 +496,8 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
                     if status == 200 && cut.is_none() {
                         let version = i64::from(action == "global");
                         let device =
-                            if matches!(action, "lock" | "unlock" | "device-set" | "device-delete") {
+                            if matches!(action, "lock" | "unlock" | "device-set" | "device-delete")
+                            {
                                 984001
                             } else {
                                 0
@@ -576,9 +554,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
             .await?;
     }
-    owner
-        .execute("DELETE FROM rust_operation_receipts WHERE family='F07' AND operation_id::text<>ALL($1)", &[&receipts])
-        .await?;
+    assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
     fx.remove(&owner).await?;
     owner
         .batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;"))

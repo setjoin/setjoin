@@ -1,6 +1,6 @@
 //! Exercise identity upgrades and bounded diagnostic jobs via HTTP.
 //!
-//! Parallel safety: cases share the fixed `admin9-*` sources, the F01 receipts, the
+//! Parallel safety: cases share the fixed `admin9-*` sources, the operation receipts, the
 //! identity feature toggles and the admin audit window, so each holds `SERIAL`.
 use crate::admin_cases as admin;
 use crate::common::{self, BoxError};
@@ -847,15 +847,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F01'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
+    let receipts = crate::common::operation_receipts(&owner).await?;
 
     let result = async {
         // Per-case database setup.
@@ -1168,7 +1160,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
     .await;
     // Cleanup runs on every path and touches only this case's rows.
     clean(&owner).await?;
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F01' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
+    assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
     for account in [a, b, t].into_iter() {
         common::remove_blob_account(&owner, account).await?;
     }

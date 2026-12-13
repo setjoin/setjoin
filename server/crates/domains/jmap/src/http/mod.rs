@@ -171,8 +171,27 @@ impl JmapRoute {
 }
 
 pub(super) enum BatchOutcome {
-    Response(Vec<ws_request::Call>),
+    Response(BatchResponse),
     ServerFail,
+}
+
+pub(super) struct BatchResponse {
+    calls: Vec<ws_request::Call>,
+    unknown_submissions: Vec<OperationId>,
+}
+
+impl BatchResponse {
+    fn http(&self, session: &str, scheme: &str, request_id: String) -> Response<Body> {
+        let body = reply::http_batch_response(session, &self.calls);
+        let mut response = reply::response(body, scheme, request_id);
+        // Independent uncertain commits can only be identified per method.
+        if let [operation] = self.unknown_submissions.as_slice() {
+            if let Ok(value) = setjoin_pg::operation_hex(*operation).parse() {
+                response.headers_mut().insert("x-operation-id", value);
+            }
+        }
+        response
+    }
 }
 
 /// A request-level refusal has no method responses. Both transports use
@@ -441,11 +460,11 @@ impl JmapCommands {
                 ctx.identity.proto,
                 request_id,
             ),
-            BatchOutcome::Response(responses) => {
-                let body =
-                    reply::http_batch_response(&authorized.session_state().encode(), &responses);
-                reply::response(body, ctx.identity.proto, request_id)
-            }
+            BatchOutcome::Response(batch) => batch.http(
+                &authorized.session_state().encode(),
+                ctx.identity.proto,
+                request_id,
+            ),
         }
     }
 
@@ -489,6 +508,7 @@ impl JmapCommands {
         // Method errors are individual results. References can depend on a
         // previous result and must still resolve in execution order.
         let mut responses: Vec<ws_request::Call> = Vec::with_capacity(calls.len());
+        let mut unknown_submissions = Vec::new();
         for (idx, call) in calls.iter().enumerate() {
             let (name, args) = match ws_request::references(call.args.get(), &responses) {
                 Err((kind, detail)) => {
@@ -529,6 +549,7 @@ impl JmapCommands {
                             &resolved_args,
                             &call.id,
                             operations[idx],
+                            &mut unknown_submissions,
                         )
                         .await
                     }
@@ -541,7 +562,10 @@ impl JmapCommands {
                 id: call.id.clone(),
             });
         }
-        BatchOutcome::Response(responses)
+        BatchOutcome::Response(BatchResponse {
+            calls: responses,
+            unknown_submissions,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -553,6 +577,7 @@ impl JmapCommands {
         raw_args: &str,
         client_id: &str,
         operation: [u8; 16],
+        unknown_submissions: &mut Vec<OperationId>,
     ) -> (String, String) {
         let identity = authorized.context();
         let user_id = identity.user_id();
@@ -802,6 +827,7 @@ impl JmapCommands {
                     request,
                     operation,
                     digest_bytes,
+                    unknown_submissions,
                 )
                 .await;
                 return (m.into(), json);
@@ -1561,6 +1587,38 @@ pub(super) async fn push_tokens(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_uncertain_submission_sets_the_http_header() -> Result<(), serde_json::Error> {
+        let echo = ws_request::Call {
+            name: "Core/echo".into(),
+            args: RawValue::from_string(
+                r#"{"detail":"commit outcome unknown; look up operation ffffffffffffffffffffffffffffffff"}"#.into(),
+            )?,
+            id: "echo".into(),
+        };
+        let mut batch = BatchResponse {
+            calls: vec![echo],
+            unknown_submissions: Vec::new(),
+        };
+        let header = |batch: &BatchResponse| {
+            batch
+                .http("state", "https", "request".into())
+                .headers()
+                .get_all("x-operation-id")
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert!(header(&batch).is_empty());
+        batch.unknown_submissions.push(OperationId([0xab; 16]));
+        assert_eq!(header(&batch), ["abababababababababababababababab"]);
+        for byte in [1, 2] {
+            batch.unknown_submissions.push(OperationId([byte; 16]));
+            assert!(header(&batch).is_empty());
+        }
+        Ok(())
+    }
 
     #[test]
     fn each_family_method_reaches_its_registered_handler() {

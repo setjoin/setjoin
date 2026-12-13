@@ -43,7 +43,7 @@ pub(super) async fn serve(
         .await;
         match outcome {
             setjoin_pg::CommandOutcome::Committed(v) => v["versionId"].as_i64().unwrap_or(0),
-            setjoin_pg::CommandOutcome::Unknown { operation } => return unknown(operation, &c, id),
+            setjoin_pg::CommandOutcome::Unknown { .. } => return unknown(&c, id),
             outcome => return super::b::command_response(outcome, 200, path, &c, id),
         }
     } else {

@@ -8,7 +8,6 @@ use tokio_postgres::Client;
 
 pub struct Reply {
     pub body: Value,
-    operation: Option<String>,
 }
 
 pub async fn reply(
@@ -34,47 +33,16 @@ pub async fn reply(
     if status == 429 {
         extra.push(("retry-after", "1"));
     }
-    let operation = if unknown {
-        let op = headers
-            .get("x-operation-id")
-            .ok_or("missing operation id")?
-            .to_str()?;
-        if op.len() != 32 || !op.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("malformed operation id".into());
-        }
-        extra.push(("x-operation-id", op));
-        Some(op.to_owned())
-    } else {
-        None
-    };
+    if unknown {
+        assert!(!headers.contains_key("x-operation-id"));
+    }
     check::api_headers(&headers, id, &extra)?;
     let body = if status == 204 {
         Value::Null
     } else {
         serde_json::from_slice(&bytes)?
     };
-    Ok(Reply { body, operation })
-}
-
-pub async fn receipt(
-    c: &Client,
-    reply: &Reply,
-    command: &str,
-    committed: bool,
-) -> Result<(), BoxError> {
-    let op = reply.operation.as_deref().ok_or("missing operation ID")?;
-    let rows = c
-        .query(
-            "SELECT family,command FROM rust_operation_receipts WHERE operation_id=$1::text::uuid",
-            &[&op],
-        )
-        .await?;
-    assert_eq!(rows.len(), usize::from(committed));
-    if committed {
-        assert_eq!(rows[0].get::<_, String>(0), "F13");
-        assert_eq!(rows[0].get::<_, String>(1), command);
-    }
-    Ok(())
+    Ok(Reply { body })
 }
 
 pub fn api_path(path: &str) -> Result<&str, BoxError> {
@@ -359,10 +327,7 @@ pub async fn empty_webhook(resp: Response<Incoming>, request_id: &str) -> Result
     check::reply(status, &headers, &bytes, 200, None)?;
     check::api_headers(&headers, request_id, &[])?;
     assert!(bytes.is_empty());
-    Ok(Reply {
-        body: Value::Null,
-        operation: None,
-    })
+    Ok(Reply { body: Value::Null })
 }
 
 #[test]

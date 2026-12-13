@@ -88,13 +88,9 @@ pub async fn send(
     if !stored {
         return false;
     }
-    let Some(operation) = setjoin_http_wire::response::random_operation() else {
-        return false;
-    };
     let Ok(mut tx) = worker.begin_read_write().await else {
         return false;
     };
-    let op_hex = setjoin_pg::operation_hex(setjoin_contracts::ids::OperationId(operation));
     let res: Result<(), setjoin_pg::StatementFailure> = async {
         let rows = tx
             .query_contract(
@@ -109,16 +105,6 @@ pub async fn send(
                 message: "enqueue returned unexpected rows".into(),
             });
         }
-        tx.execute(
-            "INSERT INTO public.rust_operation_receipts(operation_id, family, command) \
-             VALUES ($1::text::uuid, $2, $3)",
-            &[
-                (&op_hex, setjoin_pg::Type::TEXT),
-                (&"F11", setjoin_pg::Type::TEXT),
-                (&"guest_invite_enqueue", setjoin_pg::Type::TEXT),
-            ],
-        )
-        .await?;
         Ok(())
     }
     .await;

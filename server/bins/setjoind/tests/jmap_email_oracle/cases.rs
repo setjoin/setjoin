@@ -512,7 +512,7 @@ pub fn spec(case: &str) -> Spec {
         }).seed(Seed::Scheduled),
         "submission-set" => Spec::new("POST /jmap EmailSubmission/set", "submission-set", |fx| {
             submission("EmailSubmission/set", &format!(r#"{{"accountId":"{}","create":{{"s":{{"emailId":"{}","sendAt":"2099-01-02T03:04:05Z"}}}}}}"#,fx.a.mailbox,fx.a.inbox_only))
-        }),
+        }).foreign(),
         "submission-cancel-repeat" => Spec::new("POST /jmap EmailSubmission/cancel", "submission-cancel-repeat", |fx| {
             submission("EmailSubmission/cancel", &format!(r#"{{"accountId":"{}","emailId":"{}"}}"#,fx.a.mailbox,fx.a.inbox_only))
         }).seed(Seed::Scheduled).repeat(),

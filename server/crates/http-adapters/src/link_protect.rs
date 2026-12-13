@@ -70,7 +70,6 @@ impl LinkProtectStore for GatewayLinkProtectStore<'_> {
         all_errors: bool,
         strict: bool,
         client_ip: &'a str,
-        operation: [u8; 16],
     ) -> RefBoxFuture<'a, setjoin_mail_security::dlp::Click> {
         use setjoin_mail_security::dlp::{parse_click_verdict, Click};
         Box::pin(async move {
@@ -80,7 +79,6 @@ impl LinkProtectStore for GatewayLinkProtectStore<'_> {
             let Ok(mut tx) = self.0.begin_read_write().await else {
                 return Click::Failed;
             };
-            let op_hex = setjoin_pg::operation_hex(setjoin_contracts::ids::OperationId(operation));
             let body: Result<String, setjoin_pg::StatementFailure> = async {
                 let rows = tx
                     .query_contract(
@@ -97,26 +95,16 @@ impl LinkProtectStore for GatewayLinkProtectStore<'_> {
                         ],
                     )
                     .await?;
-                let text: String =
-                    rows.first()
-                        .and_then(|r| r.try_get(0).ok())
-                        .ok_or_else(|| setjoin_pg::StatementFailure {
-                            sqlstate: None,
-                            hint: None,
-                            message: "invalid link protect verdict".into(),
-                        })?;
-                let verdict = parse_click_verdict(&text)?;
-                tx.execute(
-                    "INSERT INTO public.rust_operation_receipts(operation_id, family, command) \
-                     VALUES ($1::text::uuid, $2, $3)",
-                    &[
-                        (&op_hex, setjoin_pg::Type::TEXT),
-                        (&setjoin_mail_security::FAMILY, setjoin_pg::Type::TEXT),
-                        (&"link_protect.click", setjoin_pg::Type::TEXT),
-                    ],
-                )
-                .await?;
-                Ok(verdict)
+                let invalid = || setjoin_pg::StatementFailure {
+                    sqlstate: None,
+                    hint: None,
+                    message: "invalid link protect verdict".into(),
+                };
+                let [row] = rows.as_slice() else {
+                    return Err(invalid());
+                };
+                let text: &str = row.try_get(0).map_err(|_| invalid())?;
+                parse_click_verdict(text)
             }
             .await;
             match body {

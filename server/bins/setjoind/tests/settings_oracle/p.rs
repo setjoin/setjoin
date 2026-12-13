@@ -184,7 +184,7 @@ pub(super) fn expected(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, 
                 let committed = unique(&case.after["users"], |u| u["id"] == case.actor.user)?;
                 user["display_name"] = json!(name);
                 user["updated_at"] = case.generated(&committed["updated_at"])?;
-                changes.committed("profile.update", Reply::Json(json!({"display_name":name})))
+                Reply::Json(json!({"display_name":name}))
             }
         },
         _ => return Err("unknown profile action".into()),

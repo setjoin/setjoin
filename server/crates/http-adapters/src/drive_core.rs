@@ -859,7 +859,7 @@ fn result(
                 .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
             r
         }
-        setjoin_pg::CommandOutcome::Unknown { operation } => unknown(operation, c, id),
+        setjoin_pg::CommandOutcome::Unknown { .. } => unknown(c, id),
         setjoin_pg::CommandOutcome::RolledBack(ref e) => rejected(e, Some(path), c, id),
     }
 }

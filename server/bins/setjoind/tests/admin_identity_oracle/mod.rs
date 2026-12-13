@@ -383,15 +383,7 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F01'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
+    let receipts = crate::common::operation_receipts(&owner).await?;
     let result = async {
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?
             .with_audit_keys("22".repeat(32), String::new());
@@ -708,7 +700,7 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
     .await;
     // Cleanup runs on every path and touches only this case's rows.
     owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;")).await?;
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F01' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
+    assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
     let all = vec![t.user, a.user, b.user];
     let boxes = vec![a.mailbox, b.mailbox, t.mailbox];
     owner

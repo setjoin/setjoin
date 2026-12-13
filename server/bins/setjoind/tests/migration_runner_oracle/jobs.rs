@@ -71,7 +71,6 @@ pub async fn apply(
     let new = outcome.creates_job();
     let actual = check::row_mut(&mut e.actual["jobs"], "id", &json!(id))?.clone();
     let mut want = if new {
-        e.receipt("migration.job.start")?;
         let previous = e.expected["jobs"]
             .as_array()
             .ok_or("no jobs")?

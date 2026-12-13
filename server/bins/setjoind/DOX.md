@@ -510,7 +510,7 @@ The host supplies the explicit worker pool, public hostname, upload bounds
 and S3 client. Discovery may write a native-device heartbeat. Upload streams
 to a bounded spool, stages the object, commits `blob_upload_account` once,
 then promotes and removes the temporary object. An unknown commit retains
-staged bytes and returns the operation ID. Downloads check metadata, actor
+staged bytes and returns 503 without an operation ID. Downloads check metadata, actor
 or delegate access, object size and untrusted-content headers.
 
 Identity and EmailSubmission methods use `urn:ietf:params:jmap:submission`.

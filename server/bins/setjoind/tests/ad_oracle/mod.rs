@@ -326,15 +326,7 @@ async fn run_inner(route: &str, case: &str, worker: bool) -> Result<(), BoxError
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F02'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
+    let receipts = crate::common::operation_receipts(&owner).await?;
     let result = async {
         let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4)
             .map_err(|e| e.0)?
@@ -457,6 +449,7 @@ async fn run_inner(route: &str, case: &str, worker: bool) -> Result<(), BoxError
         Ok::<_, BoxError>(())
     }
     .await;
+    assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
     // Cleanup touches only this case's rows.
     cleanup(
         &owner,
@@ -464,7 +457,6 @@ async fn run_inner(route: &str, case: &str, worker: bool) -> Result<(), BoxError
         &seeded,
         log_after,
         audit_start,
-        &receipts,
         role,
         &saved_config,
         &baseline,
@@ -479,7 +471,6 @@ async fn cleanup(
     d: &Seeded,
     log_after: i64,
     audit_start: i64,
-    receipts: &[String],
     role: i64,
     saved_config: &[tokio_postgres::Row],
     baseline: &(String, String),
@@ -533,7 +524,6 @@ async fn cleanup(
             &[],
         )
         .await?;
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F02' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
     owner
         .execute(
             "DELETE FROM system_config WHERE starts_with(key,'ad_sync_')",

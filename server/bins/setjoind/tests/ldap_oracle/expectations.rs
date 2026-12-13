@@ -393,7 +393,6 @@ impl Case<'_> {
                 expected["inbox"] = json!([{"object_key":"uuid-b1","state":"pending"}]);
             }
         }
-        directory::receipt(w, "ldap_config_set", committed).await?;
         if expected["config"].take() != actual["config"].take() {
             return Err("LDAP configuration mismatch".into());
         }

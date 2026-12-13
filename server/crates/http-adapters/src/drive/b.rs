@@ -266,7 +266,7 @@ pub(super) fn command_response(
                 .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
             r
         }
-        setjoin_pg::CommandOutcome::Unknown { operation } => unknown(operation, c, id),
+        setjoin_pg::CommandOutcome::Unknown { .. } => unknown(c, id),
         setjoin_pg::CommandOutcome::RolledBack(e) => {
             let f = match e {
                 setjoin_pg::Rejection::Statement(e) | setjoin_pg::Rejection::Body(e) => e,

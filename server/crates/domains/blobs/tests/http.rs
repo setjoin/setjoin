@@ -9,7 +9,7 @@ use setjoin_blobs::store::RetentionError;
 use setjoin_blobs::{
     http::blobs::{serve_blob, upload_blob_with_config, BlobHttpStore, BlobUploadStore},
     retention::{Config as WormConfig, WORK_KIND_WORM_ARM},
-    store::{BoxFuture, ObjectStore, S3Store},
+    store::{BoxError, BoxFuture, ObjectStore, S3Store},
 };
 use setjoin_pg::Rejection;
 use setjoin_pg::{CommandOutcome, StatementFailure};
@@ -357,7 +357,7 @@ async fn a_missing_digest_is_rejected_without_staging_or_accounting() {
 }
 
 #[tokio::test]
-async fn uncertain_upload_commit_retains_staging_for_reconciliation() {
+async fn uncertain_upload_commit_retains_staging_for_reconciliation() -> Result<(), BoxError> {
     let bytes = b"unconfirmed commit";
     let digest = sha256_hex(bytes);
     let db = MockBlobDb {
@@ -378,10 +378,9 @@ async fn uncertain_upload_commit_retains_staging_for_reconciliation() {
         .unwrap();
     let response = upload_blob_with_config(req, "https", &db, &store, WormConfig::Off).await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        response.headers()["x-operation-id"],
-        "07070707070707070707070707070707"
-    );
+    assert!(!response.headers().contains_key("x-operation-id"));
+    let body = response.into_body().collect().await?.to_bytes();
+    assert_eq!(body.as_ref(), b"upload outcome unknown\n");
     let objects = store.objects.lock().unwrap();
     assert_eq!(objects.len(), 1);
     assert!(objects
@@ -391,4 +390,5 @@ async fn uncertain_upload_commit_retains_staging_for_reconciliation() {
         .starts_with("tmp/blob-upload/"));
     assert_eq!(objects.values().next().unwrap(), bytes);
     assert!(store.removed.lock().unwrap().is_empty());
+    Ok(())
 }

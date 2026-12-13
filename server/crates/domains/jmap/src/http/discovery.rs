@@ -165,16 +165,13 @@ impl JmapCommands {
                 setjoin_pg::CommandOutcome::Committed(device) => {
                     crate::session::device_caps(tx, &read_cap, device).await
                 }
-                setjoin_pg::CommandOutcome::Unknown { operation } => {
+                setjoin_pg::CommandOutcome::Unknown { .. } => {
                     let mut response = reply::response(
                         "native device registration outcome unknown\n".into(),
                         ctx.identity.proto,
                         id,
                     );
                     *response.status_mut() = hyper::StatusCode::SERVICE_UNAVAILABLE;
-                    if let Ok(val) = setjoin_pg::operation_hex(operation).parse() {
-                        response.headers_mut().insert("x-operation-id", val);
-                    }
                     return response;
                 }
                 _ => crate::session::effective_caps(tx, &read_cap).await,

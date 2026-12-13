@@ -563,11 +563,7 @@ impl Runner<'_> {
             None
         };
         let state = wire::session(self.owner, self.fx.a.user, self.fx.a.mailbox).await?;
-        let receipts_before = if self.case.name == "contact-card-set-repeat" {
-            Some(contact_set_receipts(self.owner).await?)
-        } else {
-            None
-        };
+        let receipts_before = crate::common::operation_receipts(self.owner).await?;
         let watch = scope
             .watch(
                 self.db,
@@ -592,11 +588,10 @@ impl Runner<'_> {
             check::api_headers(&headers, REQUEST_ID, &[])?;
             text
         };
-        if let Some(before) = receipts_before {
-            if contact_set_receipts(self.owner).await? != before + 1 {
-                return Err("missing-book contact creation must commit exactly one rejected batch per request".into());
-            }
-        }
+        assert_eq!(
+            crate::common::operation_receipts(self.owner).await?,
+            receipts_before
+        );
         let mut effects = watch.finish(scope, self.owner).await?;
         let request: Value = serde_json::from_str(body)?;
         let actual: Value = serde_json::from_str(&text)?;
@@ -656,13 +651,6 @@ impl Runner<'_> {
         Ok((text, quiet))
     }
 }
-async fn contact_set_receipts(owner: &Client) -> Result<i64, BoxError> {
-    Ok(owner.query_one(
-        "SELECT count(*) FROM rust_operation_receipts WHERE family='jmap' AND command='contact_card.set'",
-        &[],
-    ).await?.try_get(0)?)
-}
-
 async fn cleanup(
     owner: &Client,
     fx: &Fx,

@@ -454,7 +454,6 @@ fn replace(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
             .cloned(),
     );
     effects.rows["policies"] = json!(saved);
-    effects.receipt = Some("dlp.patterns.put");
     Ok(Reply::empty(200))
 }
 
@@ -530,7 +529,6 @@ fn anti_put(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
     }
     updated.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
     effects.rows["config"] = Value::Array(updated);
-    effects.receipt = Some("antiphish.put");
     Ok(Reply::empty(204))
 }
 

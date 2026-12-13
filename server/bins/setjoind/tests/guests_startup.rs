@@ -39,15 +39,7 @@ async fn bundled_guests_are_native_and_invalid_http_settings_are_refused() -> Re
             &[&vec!["feature.guest_accounts", "approval.guest_invite"]],
         )
         .await?;
-    let receipt_ids = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F11'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
+    let receipts = crate::common::operation_receipts(&owner).await?;
     let last: i64 = owner
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
@@ -233,23 +225,7 @@ async fn bundled_guests_are_native_and_invalid_http_settings_are_refused() -> Re
         .await?;
     owner.execute("DELETE FROM admin_audit_log WHERE id>$1 AND action='console.denied' AND notes LIKE '/admin/guest%'",&[&last]).await?;
     owner.batch_execute("COMMIT").await?;
-    for row in owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F11'",
-            &[],
-        )
-        .await?
-    {
-        let id: String = row.get(0);
-        if !receipt_ids.contains(&id) {
-            owner
-                .execute(
-                    "DELETE FROM rust_operation_receipts WHERE operation_id=$1::text::uuid",
-                    &[&id],
-                )
-                .await?;
-        }
-    }
+    assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
     for row in flags {
         owner
             .execute(

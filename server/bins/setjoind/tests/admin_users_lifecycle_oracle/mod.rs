@@ -1,7 +1,7 @@
 //! Local users, import results, account events and scoped lifecycle operations.
 //!
 //! Parallel safety: every case shares the global webhook-outbox and mailbox-lifecycle
-//! toggles, the common-password list, the admin audit window and the F01 receipts,
+//! toggles, the common-password list, the admin audit window and the operation receipts,
 //! so each case holds `SERIAL` for its whole run (taken in `run`, not re-entrant).
 use crate::admin_cases as admin;
 use crate::common::{self, BoxError};
@@ -396,15 +396,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F01'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
+    let receipts = crate::common::operation_receipts(&owner).await?;
 
     let result = async {
         let exec_dsn = db.app.clone().unwrap_or_else(|| db.dsn.clone());
@@ -870,7 +862,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
             &[&publications_start],
         )
         .await?;
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F01' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
+    assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
     owner.execute("UPDATE admin_role_assignments SET expires_at=now()-interval '1 hour' WHERE role_group_id=$1", &[&ROLE]).await?;
     owner
         .execute(

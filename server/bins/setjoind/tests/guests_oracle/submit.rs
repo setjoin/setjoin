@@ -32,15 +32,7 @@ pub async fn run(kind: &str) -> Result<(), BoxError> {
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F11'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
+    let receipts = crate::common::operation_receipts(&owner).await?;
     if kind == "off" {
         owner
             .execute(
@@ -209,7 +201,7 @@ pub async fn run(kind: &str) -> Result<(), BoxError> {
         )
         .await?;
     owner.batch_execute("COMMIT").await?;
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F11' AND operation_id::text<>ALL($1)",&[&receipts]).await?;
+    assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
     for row in flags {
         owner
             .execute(

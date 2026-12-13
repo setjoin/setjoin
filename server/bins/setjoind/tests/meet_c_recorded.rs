@@ -1043,22 +1043,16 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                 Some("en")
             };
             let start = clock(&c).await?;
+            let receipts = crate::common::operation_receipts(&c).await?;
             let reply = reply(send(&plan, bytes.clone()).await, status, "meet4-native", lang, case.starts_with("commit_")).await?;
             let window = Window { start, end: clock(&c).await? };
             if case.starts_with("commit_") {
                 let cut = tokio::time::timeout(std::time::Duration::from_secs(5), commit_wire.take().ok_or("COMMIT proxy")?).await???;
                 let changed = case == "commit_after";
                 assert_eq!(cut == common::commit::CommitCut::AfterCommit, changed);
-                let command = match route {
-                    "lease" => "meeting_local_capture_lease_acquire",
-                    "heartbeat" => "meeting_local_capture_lease_heartbeat",
-                    "lstop" => "meeting_local_capture_lease_stop",
-                    "register" => "meeting_local_capture_register",
-                    _ => unreachable!(),
-                };
-                receipt(&c, &reply, command, changed).await?;
                 ledger("Reaped meet4 COMMIT-loss proxy")?;
             }
+            assert_eq!(crate::common::operation_receipts(&c).await?, receipts);
             let after = snapshot_c(&c, &a, &b).await?;
             let pushes = events(&mut listeners, &c).await?;
             let audit = audit_rows(&c, cursor, &a, &b).await?;

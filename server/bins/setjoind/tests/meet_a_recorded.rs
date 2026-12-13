@@ -748,6 +748,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                 Some("en")
             };
             let start = clock(&c).await?;
+            let receipts = crate::common::operation_receipts(&c).await?;
             let response = send(&plan).await;
             let mut reply = if route == "webhook" && status == 200 {
                 empty_webhook(response, "meet2-native").await?
@@ -762,8 +763,8 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                 let cut = tokio::time::timeout(std::time::Duration::from_secs(5), commit_wire.take().ok_or("COMMIT proxy")?).await???;
                 let changed = case == "commit_after";
                 assert_eq!(cut == common::commit::CommitCut::AfterCommit, changed);
-                receipt(&c, &reply, "meeting_kick", changed).await?;
             }
+            assert_eq!(crate::common::operation_receipts(&c).await?, receipts);
             let after = snapshot_a(&c, &a, &b).await?;
             let pushes = events(&mut listeners, &c).await?;
             let audit = audit_rows(&c, cursor, &a, &b).await?;

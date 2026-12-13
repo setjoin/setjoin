@@ -295,9 +295,6 @@ impl VersionRequest<'_> {
                 },
             ));
         }
-        if self.case.starts_with("commit_") {
-            extras.push(("x-operation-id", reply.headers["x-operation-id"].to_str()?));
-        }
         Ok(check::api_headers(&reply.headers, REQUEST_ID, &extras)?)
     }
     fn content(&self, e: &mut Effects<'_>, reply: &Reply, calls: &[Value]) -> Result<(), BoxError> {

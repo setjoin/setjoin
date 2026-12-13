@@ -381,8 +381,8 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
 use super::live::{inserted_id, unique, Case, Changes, Reply};
 use setjoin_conformance::check;
 
-fn saved(changes: &mut Changes, command: &'static str) -> Reply {
-    changes.committed(command, Reply::Json(json!({"status":"saved"})))
+fn saved() -> Reply {
+    Reply::Json(json!({"status":"saved"}))
 }
 
 pub(super) fn notifications(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxError> {
@@ -466,7 +466,7 @@ pub(super) fn notifications(case: &Case<'_>, changes: &mut Changes) -> Result<Re
     } else {
         *check::row_mut(rows, "id", &json!(id))? = row;
     }
-    Ok(saved(changes, "notification.put"))
+    Ok(saved())
 }
 
 pub(super) fn vip(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxError> {
@@ -517,7 +517,7 @@ pub(super) fn vip(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxEr
         }
         _ => return Err("unknown VIP update".into()),
     }
-    Ok(saved(changes, "vip.put"))
+    Ok(saved())
 }
 
 pub(super) fn vacation(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxError> {
@@ -601,7 +601,7 @@ pub(super) fn vacation(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, 
         row["created_at"] = old["created_at"].clone();
         *old = row;
     }
-    Ok(saved(changes, "vacation.put"))
+    Ok(saved())
 }
 
 pub(super) fn delegation(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxError> {
@@ -646,7 +646,19 @@ pub(super) fn delegation(case: &Case<'_>, changes: &mut Changes) -> Result<Reply
     } else {
         None
     };
+    let audit_state = |v: &Value| {
+        json!({
+            "delegate_user_id": v["delegate_user_id"],
+            "starts_at": v["starts_at"],
+            "ends_at": v["ends_at"],
+        })
+    };
     let rows = before.as_array_mut().ok_or("delegation rows")?;
+    let prior = rows
+        .iter()
+        .find(|d| d["delegator_user_id"] == actor)
+        .map(audit_state);
+    let current = replacement.as_ref().map(audit_state);
     if label != "foreign" {
         let old = rows
             .iter()
@@ -655,7 +667,28 @@ pub(super) fn delegation(case: &Case<'_>, changes: &mut Changes) -> Result<Reply
         rows.remove(old);
     }
     rows.extend(replacement);
-    Ok(saved(changes, "delegation.put"))
+    let user = check::row_mut(&mut changes.rows["users"], "id", &json!(actor))?;
+    let revision = user["approval_delegation_revision"]
+        .as_i64()
+        .ok_or("missing delegation revision")?
+        + 1;
+    user["approval_delegation_revision"] = json!(revision);
+    let action = if current.is_some() {
+        "approval_delegation_set"
+    } else {
+        "approval_delegation_clear"
+    };
+    changes.audit = Some(json!({
+        "user_id":actor,"ip":null,"action":action,"target_type":"approval_delegation",
+        "target_id":actor,"before_state":prior,"after_state":current,"notes":null,
+    }));
+    changes.event = Some((
+        "approval_delegation_changed".into(),
+        json!({
+            "user_id":actor,"revision":revision,"active":current.is_some(),
+        }),
+    ));
+    Ok(saved())
 }
 
 pub(super) fn sync(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxError> {
@@ -727,14 +760,11 @@ pub(super) fn sync(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxE
     ));
     if label == "refresh-error" {
         // The write and notification are already committed before the refresh.
-        return Ok(changes.committed("sync.put", Reply::Problem(500, "database error")));
+        return Ok(Reply::Problem(500, "database error"));
     }
     let caps = json!({"apps":{"mail":true,"calendar":true,"contacts":true,"tasks":true,
         "drive":true,"chat":true,"meet":false,"approvals":false},
         "features":{"device_lockdown":false,"external_labels":true,"guest_accounts":false,"guest_invite":false},
         "offline":offline});
-    Ok(changes.committed(
-        "sync.put",
-        Reply::Json(json!({"effectiveCapabilities":caps})),
-    ))
+    Ok(Reply::Json(json!({"effectiveCapabilities":caps})))
 }

@@ -33,37 +33,6 @@ fn put(data: &mut Value, key: &str, item: Value) -> Result<(), BoxError> {
     Ok(())
 }
 
-pub(super) async fn check_receipt(
-    c: &Client,
-    prior: &[String],
-    action: &str,
-    changed: bool,
-) -> Result<(), BoxError> {
-    let name = match action {
-        "app-create" => Some("app.create"),
-        "app-revoke" => Some("app.revoke"),
-        "hook-create" => Some("webhook.create"),
-        "hook-delete" => Some("webhook.delete"),
-        "cert-upload" => Some("cert.store"),
-        "cert-default" => Some("cert.default"),
-        "cert-delete" => Some("cert.delete"),
-        "recipient-upload" => Some("recipient.store"),
-        "recipient-delete" => Some("recipient.delete"),
-        "receipt" => Some("read-receipt"),
-        "migration-start" => Some("migration.start"),
-        "migration-delete" => Some("migration.delete"),
-        _ => None,
-    };
-    let wanted: Vec<_> = name
-        .filter(|_| changed)
-        .map(|kind| format!("self-service.{kind}"))
-        .into_iter()
-        .collect();
-    let actual:Vec<_>=c.query("SELECT command FROM rust_operation_receipts WHERE family='F21' AND operation_id::text<>ALL($1::text[]) ORDER BY command",&[&prior]).await?.into_iter().map(|r|r.get::<_,String>(0)).collect();
-    check::same("identity command receipts", &json!(wanted), &json!(actual))?;
-    Ok(())
-}
-
 pub(super) struct Case<'a> {
     pub c: &'a Client,
     pub a: &'a fixture::Account,

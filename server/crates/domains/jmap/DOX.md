@@ -214,7 +214,11 @@ audit and pushes commit in the reducer transaction.
 
 The [submission tests](../../../bins/setjoind/tests/jmap_submission.rs)
 interrupt the worker before COMMIT and after its acknowledgement. Both
-responses report an unknown outcome. `TxFactory::lookup_submission`
+responses report an unknown outcome. Each uncertain submission with at
+least one accepted creation includes its operation ID in the method error
+on both transports. HTTP sets `X-Operation-ID` only when exactly one such
+call exists in the batch. Cancel, undo and recall omit the header.
+`TxFactory::lookup_submission`
 requires fresh submit authority. Check the scoped marker alongside all
 observed rows to distinguish an absent operation from a single commit.
 

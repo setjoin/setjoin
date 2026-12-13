@@ -386,11 +386,6 @@ pub fn expect_extra_bump(case: &Case<'_>, effects: &mut Effects) -> Result<Reply
 fn resolve(case: &Case<'_>, effects: &mut Effects, bumps: i64) -> Result<Reply, BoxError> {
     let admin = case.action.starts_with("admin-");
     let release = case.action.ends_with("-release");
-    effects.receipt = Some(if release {
-        "quarantine.release"
-    } else {
-        "quarantine.reject"
-    });
     if matches!(
         case.label,
         "missing" | "already" | "rejected-again" | "foreign" | "scoped"

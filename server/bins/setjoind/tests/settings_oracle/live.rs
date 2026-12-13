@@ -103,7 +103,6 @@ impl Case<'_> {
 
 pub(super) struct Changes {
     pub(super) rows: Value,
-    pub(super) receipt: Option<&'static str>,
     pub(super) audit: Option<Value>,
     pub(super) event: Option<(String, Value)>,
 }
@@ -112,14 +111,9 @@ impl Changes {
     fn new(rows: Value) -> Self {
         Self {
             rows,
-            receipt: None,
             audit: None,
             event: None,
         }
-    }
-    pub(super) fn committed(&mut self, command: &'static str, reply: Reply) -> Reply {
-        self.receipt = Some(command);
-        reply
     }
 }
 
@@ -248,15 +242,14 @@ impl Watermark {
         let row = owner
             .query_one(
                 "SELECT (SELECT COALESCE(max(id),0) FROM admin_audit_log),
-        (SELECT COALESCE(max(id),0) FROM notify_intents),
-        ARRAY(SELECT operation_id::text FROM rust_operation_receipts WHERE family='F19')",
+        (SELECT COALESCE(max(id),0) FROM notify_intents)",
                 &[],
             )
             .await?;
         Ok(Self {
             audit: row.get(0),
             intent: row.get(1),
-            receipts: row.get(2),
+            receipts: crate::common::operation_receipts(owner).await?,
         })
     }
 
@@ -266,21 +259,10 @@ impl Watermark {
         case: &Case<'_>,
         expected: &Changes,
     ) -> Result<(), BoxError> {
-        let receipts = owner
-            .query(
-                "SELECT command, to_jsonb(committed_at)::text FROM rust_operation_receipts
-            WHERE family='F19' AND operation_id::text<>ALL($1)",
-                &[&self.receipts],
-            )
-            .await?;
-        match (expected.receipt, receipts.as_slice()) {
-            (None, []) => {}
-            (Some(command), [row]) if row.get::<_, String>(0) == command => {
-                case.generated(&serde_json::from_str(&row.get::<_, String>(1))?)?;
-            }
-            _ => return Err("unexpected committed operation".into()),
-        }
-
+        assert_eq!(
+            crate::common::operation_receipts(owner).await?,
+            self.receipts
+        );
         let audits = owner
             .query(
                 "SELECT to_jsonb(a)::text FROM admin_audit_log a WHERE id>$1 ORDER BY id",
@@ -311,10 +293,6 @@ impl Watermark {
         Ok(())
     }
     async fn cleanup(&self, owner: &Client) -> Result<(), BoxError> {
-        owner.execute(
-          "DELETE FROM rust_operation_receipts WHERE family='F19' AND operation_id::text<>ALL($1)",
-          &[&self.receipts]
-        ).await?;
         owner
             .execute("DELETE FROM notify_intents WHERE id>$1", &[&self.intent])
             .await?;
@@ -407,6 +385,7 @@ async fn observe(
             for channel in [
                 "admin:alert".to_owned(),
                 "session_revoke".to_owned(),
+                "approval_delegation_changed".to_owned(),
                 format!("tag:{}", actor.mailbox),
                 format!("tag:{}", other.mailbox),
             ] {

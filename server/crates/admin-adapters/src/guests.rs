@@ -181,9 +181,7 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                     setjoin_pg::CommandOutcome::RolledBack(e) => {
                         rejection(&e, r.uri().path(), &c, id)
                     }
-                    setjoin_pg::CommandOutcome::Unknown { operation } => {
-                        unknown(operation, r.uri().path(), &c, id)
-                    }
+                    setjoin_pg::CommandOutcome::Unknown { .. } => unknown(r.uri().path(), &c, id),
                 };
             }
             let admin_proof = if r.uri().path().starts_with("/api/admin/") {
@@ -377,9 +375,7 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                     setjoin_pg::CommandOutcome::RolledBack(e) => {
                         rejection(&e, r.uri().path(), &c, id)
                     }
-                    setjoin_pg::CommandOutcome::Unknown { operation } => {
-                        unknown(operation, r.uri().path(), &c, id)
-                    }
+                    setjoin_pg::CommandOutcome::Unknown { .. } => unknown(r.uri().path(), &c, id),
                 };
             }
             if r.method() == hyper::Method::DELETE {
@@ -465,8 +461,8 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                         setjoin_pg::CommandOutcome::RolledBack(e) => {
                             rejection(&e, r.uri().path(), &c, id)
                         }
-                        setjoin_pg::CommandOutcome::Unknown { operation } => {
-                            unknown(operation, r.uri().path(), &c, id)
+                        setjoin_pg::CommandOutcome::Unknown { .. } => {
+                            unknown(r.uri().path(), &c, id)
                         }
                     };
                 }
@@ -499,8 +495,8 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                         setjoin_pg::CommandOutcome::RolledBack(e) => {
                             rejection(&e, r.uri().path(), &c, id)
                         }
-                        setjoin_pg::CommandOutcome::Unknown { operation } => {
-                            unknown(operation, r.uri().path(), &c, id)
+                        setjoin_pg::CommandOutcome::Unknown { .. } => {
+                            unknown(r.uri().path(), &c, id)
                         }
                     };
                 }
@@ -552,9 +548,7 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                     setjoin_pg::CommandOutcome::RolledBack(e) => {
                         rejection(&e, r.uri().path(), &c, id)
                     }
-                    setjoin_pg::CommandOutcome::Unknown { operation } => {
-                        unknown(operation, r.uri().path(), &c, id)
-                    }
+                    setjoin_pg::CommandOutcome::Unknown { .. } => unknown(r.uri().path(), &c, id),
                 };
             }
             if r.method() == hyper::Method::PUT {
@@ -604,8 +598,8 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                         setjoin_pg::CommandOutcome::RolledBack(e) => {
                             rejection(&e, r.uri().path(), &c, id)
                         }
-                        setjoin_pg::CommandOutcome::Unknown { operation } => {
-                            unknown(operation, r.uri().path(), &c, id)
+                        setjoin_pg::CommandOutcome::Unknown { .. } => {
+                            unknown(r.uri().path(), &c, id)
                         }
                     };
                 }
@@ -661,8 +655,8 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                         setjoin_pg::CommandOutcome::RolledBack(e) => {
                             rejection(&e, r.uri().path(), &c, id)
                         }
-                        setjoin_pg::CommandOutcome::Unknown { operation } => {
-                            unknown(operation, r.uri().path(), &c, id)
+                        setjoin_pg::CommandOutcome::Unknown { .. } => {
+                            unknown(r.uri().path(), &c, id)
                         }
                     };
                 }
@@ -749,8 +743,8 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                         setjoin_pg::CommandOutcome::RolledBack(e) => {
                             rejection(&e, r.uri().path(), &c, id)
                         }
-                        setjoin_pg::CommandOutcome::Unknown { operation } => {
-                            unknown(operation, r.uri().path(), &c, id)
+                        setjoin_pg::CommandOutcome::Unknown { .. } => {
+                            unknown(r.uri().path(), &c, id)
                         }
                     };
                 }
@@ -896,9 +890,7 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                     setjoin_pg::CommandOutcome::RolledBack(error) => {
                         rejection(&error, r.uri().path(), &c, id)
                     }
-                    setjoin_pg::CommandOutcome::Unknown { operation } => {
-                        unknown(operation, r.uri().path(), &c, id)
-                    }
+                    setjoin_pg::CommandOutcome::Unknown { .. } => unknown(r.uri().path(), &c, id),
                 };
             }
             if matches!(*r.method(), hyper::Method::GET | hyper::Method::HEAD)
@@ -943,9 +935,7 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                     setjoin_pg::CommandOutcome::RolledBack(e) => {
                         rejection(&e, r.uri().path(), &c, id)
                     }
-                    setjoin_pg::CommandOutcome::Unknown { operation } => {
-                        unknown(operation, r.uri().path(), &c, id)
-                    }
+                    setjoin_pg::CommandOutcome::Unknown { .. } => unknown(r.uri().path(), &c, id),
                 };
             }
             if matches!(*r.method(), hyper::Method::GET | hyper::Method::HEAD) {
@@ -1075,17 +1065,8 @@ pub(crate) fn rejection(
         _ => problem(500, "database error", path, c, id, None),
     }
 }
-fn unknown(
-    operation: setjoin_contracts::ids::OperationId,
-    path: &str,
-    c: &RequestContext,
-    id: String,
-) -> Response<Body> {
-    let mut response = problem(503, "commit outcome unknown", path, c, id, None);
-    if let Ok(v) = hyper::header::HeaderValue::from_str(&crate::jmap::reply::hex(&operation.0)) {
-        response.headers_mut().insert("x-operation-id", v);
-    }
-    response
+fn unknown(path: &str, c: &RequestContext, id: String) -> Response<Body> {
+    problem(503, "commit outcome unknown", path, c, id, None)
 }
 
 fn empty(status: u16, c: &RequestContext, id: String) -> Response<Body> {

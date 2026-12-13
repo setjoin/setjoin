@@ -364,6 +364,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                 Some("en")
             };
             let from = clock(&c).await?;
+            let receipts = crate::common::operation_receipts(&c).await?;
             let reply = reply(send(body.clone()).await, status, "meet1-native", language, case.starts_with("commit_")).await?;
             let until = clock(&c).await?;
             let mut changed = status < 300;
@@ -371,8 +372,8 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                 changed = case == "commit_after";
                 let cut = tokio::time::timeout(std::time::Duration::from_secs(5), commit_wire.take().ok_or("COMMIT proxy")?).await???;
                 assert_eq!(cut == common::commit::CommitCut::AfterCommit, changed);
-                receipt(&c, &reply, "meeting_lock", changed).await?;
             }
+            assert_eq!(crate::common::operation_receipts(&c).await?, receipts);
             let after = snapshot(&c, &a, &b).await?;
             let audit = audit_rows(&c, audit_start, &a, &b).await?;
             let notices = events(&mut listeners, &c).await?;

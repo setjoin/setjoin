@@ -336,15 +336,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F01'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
+    let receipts = crate::common::operation_receipts(&owner).await?;
     // Policy and toggle state the case needs, restored in cleanup.
     if label.starts_with("sod") {
         owner
@@ -761,7 +753,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
             &[],
         )
         .await?;
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F01' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
+    assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
     cleanup_leftovers(&owner).await?;
     for account in [&a, &b, &t] {
         common::remove_blob_account(&owner, account).await?;

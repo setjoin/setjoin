@@ -354,7 +354,7 @@ pub(super) fn imap(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxE
     } else {
         *check::row_mut(&mut changes.rows["imap"], "user_id", &json!(id))? = imap;
     }
-    Ok(changes.committed("imap.put", Reply::TextOk))
+    Ok(Reply::TextOk)
 }
 
 pub(super) fn view(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxError> {
@@ -409,7 +409,7 @@ pub(super) fn view(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxE
     let actor = check::row_mut(&mut changes.rows["users"], "id", &json!(case.actor.user))?;
     actor["view_prefs"] = doc;
     actor["view_is_sql_null"] = json!(false);
-    Ok(changes.committed("view.put", Reply::TextOk))
+    Ok(Reply::TextOk)
 }
 
 pub(super) fn undo(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxError> {
@@ -439,7 +439,6 @@ pub(super) fn undo(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxE
         }
         actor["view_prefs"]["undoSendDelay"] = json!(value);
         actor["view_is_sql_null"] = json!(false);
-        changes.receipt = Some("undo.put");
         value
     };
     Ok(Reply::Json(json!({"undoSendDelay":delay})))
@@ -481,7 +480,7 @@ pub(super) fn newsletters(case: &Case<'_>, changes: &mut Changes) -> Result<Repl
             .extend(patch.as_object().unwrap().clone()),
     }
     actor["view_is_sql_null"] = json!(false);
-    Ok(changes.committed("newsletter.put", Reply::TextOk))
+    Ok(Reply::TextOk)
 }
 
 pub(super) fn signatures(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxError> {
@@ -532,7 +531,7 @@ pub(super) fn signatures(case: &Case<'_>, changes: &mut Changes) -> Result<Reply
             } else {
                 Reply::Problem(404, "signature not found")
             };
-            Ok(changes.committed("signature.delete", reply))
+            Ok(reply)
         }
         "signature-put" => put_signature(case, changes),
         _ => Err("unknown signature action".into()),
@@ -617,5 +616,5 @@ fn put_signature(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxErr
     } else {
         *check::row_mut(before, "id", &json!(sig_id))? = wanted;
     }
-    Ok(changes.committed("signature.put", Reply::TextOk))
+    Ok(Reply::TextOk)
 }

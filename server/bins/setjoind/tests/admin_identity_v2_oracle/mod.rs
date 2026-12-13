@@ -414,15 +414,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F01'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
+    let receipts = crate::common::operation_receipts(&owner).await?;
     let db_fault = action == "mappings" && label == "db-error";
     if db_fault {
         owner
@@ -838,18 +830,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
             first_tag = Some(tag);
         }
         checked_get(uri(&query), headers_in, "", first_tag).await?;
-        let commands:Vec<_>=owner.query("SELECT command FROM rust_operation_receipts WHERE family='F01' AND operation_id::text<>ALL($1::text[])",&[&receipts]).await?.into_iter().map(|r|r.get::<_,String>(0)).collect();
-        let audited = label == "denied"
-            || label == "scoped" && matches!(action, "export" | "events" | "job" | "results");
-        if commands
-            != if audited {
-                vec!["console.denied"]
-            } else {
-                vec![]
-            }
-        {
-            return Err("unexpected GET receipts".into());
-        }
+        assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
         if !config.drain(&owner).await?.is_empty() || before != snapshot().await? {
             return Err("identity GET changed durable state or published a configuration event".into());
         }
@@ -875,7 +856,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
     }
     // Cleanup runs on every path and touches only this case's rows.
     clean(&owner).await?;
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F01' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
+    assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
     owner.execute("UPDATE admin_role_assignments SET expires_at=now()-interval '1 hour' WHERE role_group_id=$1", &[&PERM]).await?;
     owner
         .execute(

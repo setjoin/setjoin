@@ -138,12 +138,8 @@ impl JmapCommands {
                     fail(500, "serverFail", "upload failed")
                 };
             }
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut r = fail(503, "serverUnavailable", "upload outcome unknown");
-                if let Ok(val) = setjoin_pg::operation_hex(operation).parse() {
-                    r.headers_mut().insert("x-operation-id", val);
-                }
-                return r;
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                return fail(503, "serverUnavailable", "upload outcome unknown");
             }
         };
         if store.promote(&temp, &hash).await.is_err() {

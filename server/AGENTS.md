@@ -35,8 +35,8 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
 - Reducers own business authority until switched; database rules R1–R4; never `SET ROLE` on a shared pool.
 - Driver (owner decision): `tokio-postgres` + `SetjoinPool` (`deadpool`) with unnamed/simple
   statements, because `DB_DSN` is a PgBouncer transaction pool (`deadpool-postgres` retired `#758`).
-- An unknown commit outcome never reports success; it returns the operation ID
-  for lookup.
+- An unknown commit outcome never reports success. Ordinary errors omit operation
+  IDs. Follow the scoped lookup contract for [JMAP submissions](crates/domains/jmap/DOX.md#identity-and-submission-317-328-356).
 - Commit dependency lockfiles; all guards use `--locked`. Keep `target/` untracked.
   Runtime dependency constraints: [DOX.md](DOX.md#runtime-dependency-constraints).
 - Session encryption/audit GUC requirements: [DOX.md](DOX.md#session-guc-requirements).
