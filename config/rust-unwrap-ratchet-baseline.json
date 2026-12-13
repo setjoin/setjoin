@@ -593,7 +593,7 @@
     },
     "server/crates/http-adapters/src/chat.rs": {
       "unwrap": 0,
-      "expect": 4,
+      "expect": 3,
       "panic": 0
     },
     "server/crates/http-adapters/src/chat_b.rs": {
@@ -603,7 +603,7 @@
     },
     "server/crates/http-adapters/src/chat_channels.rs": {
       "unwrap": 0,
-      "expect": 6,
+      "expect": 5,
       "panic": 0
     },
     "server/crates/http-adapters/src/chat_compliance.rs": {
