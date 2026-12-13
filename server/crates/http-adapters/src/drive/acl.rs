@@ -216,7 +216,7 @@ impl Ctx<'_> {
                 Reply::Raw => self.raw(text.unwrap_or_default()),
                 Reply::NoContent => self.no_content(),
             },
-            CommandOutcome::Unknown { operation } => unknown(operation, self.c, self.id.clone()),
+            CommandOutcome::Unknown { .. } => unknown(self.c, self.id.clone()),
             CommandOutcome::RolledBack(e) => match e {
                 setjoin_pg::Rejection::Statement(f) | setjoin_pg::Rejection::Body(f) => {
                     self.failure(&f)

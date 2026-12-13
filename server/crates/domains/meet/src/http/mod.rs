@@ -593,22 +593,14 @@ fn void(
 ) -> Response<Body> {
     match result {
         setjoin_pg::CommandOutcome::Committed(()) => empty_reply(204, scheme, id),
-        setjoin_pg::CommandOutcome::Unknown { operation, .. } => {
-            let mut response = problem(
-                503,
-                "meet command outcome unknown",
-                path,
-                scheme,
-                id,
-                language,
-            );
-            if let Ok(value) =
-                setjoin_pg::operation_hex(operation).parse::<hyper::header::HeaderValue>()
-            {
-                response.headers_mut().insert("x-operation-id", value);
-            }
-            response
-        }
+        setjoin_pg::CommandOutcome::Unknown { .. } => problem(
+            503,
+            "meet command outcome unknown",
+            path,
+            scheme,
+            id,
+            language,
+        ),
         setjoin_pg::CommandOutcome::RolledBack(error) => match &error {
             setjoin_pg::Rejection::Body(e) | setjoin_pg::Rejection::Statement(e) => {
                 failure(e, path, scheme, id, language)
@@ -693,22 +685,14 @@ fn committed<T>(
 ) -> Result<T, Response<Body>> {
     match outcome {
         setjoin_pg::CommandOutcome::Committed(v) => Ok(v),
-        setjoin_pg::CommandOutcome::Unknown { operation, .. } => {
-            let mut response = problem(
-                503,
-                "meet command outcome unknown",
-                path,
-                scheme,
-                id,
-                language,
-            );
-            if let Ok(value) =
-                setjoin_pg::operation_hex(operation).parse::<hyper::header::HeaderValue>()
-            {
-                response.headers_mut().insert("x-operation-id", value);
-            }
-            Err(response)
-        }
+        setjoin_pg::CommandOutcome::Unknown { .. } => Err(problem(
+            503,
+            "meet command outcome unknown",
+            path,
+            scheme,
+            id,
+            language,
+        )),
         setjoin_pg::CommandOutcome::RolledBack(error) => Err(match &error {
             setjoin_pg::Rejection::Body(e) | setjoin_pg::Rejection::Statement(e) => {
                 failure(e, path, scheme, id, language)

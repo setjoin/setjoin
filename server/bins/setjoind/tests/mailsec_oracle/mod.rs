@@ -1,6 +1,6 @@
 //! Mail administration over a loopback HTTP host and disposable PostgreSQL.
 //! Each attempt observes both accounts, all slice rows, durable audit and
-//! operation receipts, and tenant-specific and global notifications.
+//! absence of operation receipts, and tenant-specific and global notifications.
 pub(super) mod checks;
 use checks::{Case, Effects, Window, REQUEST_ID};
 use futures_util::FutureExt;
@@ -253,7 +253,7 @@ async fn run_inner(
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts = checks::receipt_ids(&owner).await?;
+    let receipts = crate::common::operation_receipts(&owner).await?;
     // Exercise the actual write with a trigger on the isolated clone. Keep
     // deployed reducers and access-control predicates intact.
     let schema = format!("mailsec_observe_{}", a.user);
@@ -540,7 +540,7 @@ async fn run_inner(
     if slice == "threat" {
         threat::teardown(&owner, &seed).await?;
     }
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F06' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
+    assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
     if admin {
         owner
             .execute(

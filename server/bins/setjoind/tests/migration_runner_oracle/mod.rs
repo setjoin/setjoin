@@ -106,15 +106,7 @@ async fn run_inner(action: &str, label: &str, is_provider: bool) -> Result<(), B
         provider.seed(&owner, &fx, action, label).await?;
     }
     let audit_start = state::audit_start(&owner).await?;
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F05'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
+    let receipts = crate::common::operation_receipts(&owner).await?;
     let old_policy: String = owner
         .query_one("SELECT level FROM audit_policy WHERE id=1", &[])
         .await?
@@ -147,9 +139,7 @@ async fn run_inner(action: &str, label: &str, is_provider: bool) -> Result<(), B
             )
             .await?;
     }
-    owner
-        .execute("DELETE FROM rust_operation_receipts WHERE family='F05' AND operation_id::text<>ALL($1)", &[&receipts])
-        .await?;
+    assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
     fx.remove(&owner).await?;
     owner
         .batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;"))
@@ -381,7 +371,6 @@ impl Scenario<'_> {
         match outcome {
             Outcome::Denied => {
                 changes.denial(self.fx, self.label, &path);
-                changes.receipt("console.denied")?;
             }
             Outcome::Callback(code, _) if outcome.consumes_consent(self.label) => {
                 changes.consent(self.fx, code, self.label != "success")?;

@@ -1033,6 +1033,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                 Some("en")
             };
             let start = clock(&c).await?;
+            let receipts = crate::common::operation_receipts(&c).await?;
             let reply = reply(send(&plan).await, status, "meet3-native", lang, case.starts_with("commit_")).await?;
             let window = Window {
                 start,
@@ -1042,16 +1043,9 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                 let cut = tokio::time::timeout(std::time::Duration::from_secs(5), commit_wire.take().ok_or("COMMIT proxy")?).await???;
                 let changed = case == "commit_after";
                 assert_eq!(cut == common::commit::CommitCut::AfterCommit, changed);
-                let command = match route {
-                    "rec_start" => "meeting_recording_start",
-                    "rec_stop" => "meeting_recording_stop",
-                    "cap_start" | "cap_stop" => "meeting_captions_set",
-                    "prepare" => "meeting_presentation_prepare",
-                    _ => unreachable!(),
-                };
-                receipt(&c, &reply, command, changed).await?;
                 ledger("Reaped meet3 COMMIT-loss proxy")?;
             }
+            assert_eq!(crate::common::operation_receipts(&c).await?, receipts);
             let after = snapshot_b(&c, &a, &b).await?;
             let pushes = events(&mut listeners, &c).await?;
             let audit = audit_rows(&c, cursor, &a, &b).await?;

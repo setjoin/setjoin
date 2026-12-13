@@ -579,7 +579,6 @@ pub fn expect(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError>
             if matches!(case.label, "bad-id" | "overflow-id") {
                 return Ok(Reply::problem(400, "invalid id"));
             }
-            effects.receipt = Some("smime.anchor.delete");
             if case.repeat
                 || matches!(
                     case.label,
@@ -684,7 +683,6 @@ fn import(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
             "fingerprint":cert.fingerprint,"domain_id":domain,"not_before":time(cert.not_before)?,
             "not_after":time(cert.not_after)?,"created_by":case.a.user,"created_at":case.generated(&stored["created_at"])?}));
     }
-    effects.receipt = Some("smime.anchor.import");
     effects.notify("smime_trust_changed", json!("1"));
     Ok(Reply::json(
         200,

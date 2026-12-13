@@ -226,15 +226,7 @@ async fn bundled_admin_identity_users_is_native_and_invalid_http_settings_are_re
     };
     let owner = db.connect().await?;
     let a = fixture::account(&owner, "admin1-executable").await?;
-    let receipt_ids = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F01'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
+    let receipts = crate::common::operation_receipts(&owner).await?;
     let last: i64 = owner
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
@@ -387,23 +379,7 @@ async fn bundled_admin_identity_users_is_native_and_invalid_http_settings_are_re
         .await?;
     owner.execute("DELETE FROM admin_audit_log WHERE id>$1 AND action='console.denied' AND (notes LIKE '/admin/users%' OR notes LIKE '/admin/roles%' OR notes LIKE '/admin/permissions%' OR notes LIKE '/admin/scope-sets%' OR notes LIKE '/admin/access-reviews%')", &[&last]).await?;
     owner.batch_execute("COMMIT").await?;
-    for row in owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F01'",
-            &[],
-        )
-        .await?
-    {
-        let id: String = row.get(0);
-        if !receipt_ids.contains(&id) {
-            owner
-                .execute(
-                    "DELETE FROM rust_operation_receipts WHERE operation_id=$1::text::uuid",
-                    &[&id],
-                )
-                .await?;
-        }
-    }
+    assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
     common::remove_blob_account(&owner, &a).await?;
     result
 }

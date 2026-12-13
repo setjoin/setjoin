@@ -104,7 +104,19 @@ impl Step<'_> {
                 ids
             });
         let wanted = wire::answer(self.session, None, json!([[name, value, "0"]]), created);
-        reply.json(200, &wanted)
+        if let Some((_, operation)) = unknown {
+            reply.framed(200, "application/json", &[("x-operation-id", operation)])?;
+            assert_eq!(reply.headers.get_all("x-operation-id").iter().count(), 1);
+            setjoin_conformance::check::same(
+                "response",
+                &wanted,
+                &serde_json::from_slice(reply.bytes)?,
+            )?;
+            Ok(())
+        } else {
+            assert!(!reply.headers.contains_key("x-operation-id"));
+            reply.json(200, &wanted)
+        }
     }
 
     fn mailbox(&self, e: &Effects) -> Result<Value> {

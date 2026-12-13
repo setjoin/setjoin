@@ -395,7 +395,7 @@ async fn case_inner(c: Ctx<'_>) -> Result<(), BoxError> {
             Ok::<_, BoxError>(common::send(c.address, request.body(common::full(body))?).await)
         }
     };
-    let mut prior = receipts(c.owner).await?;
+    let prior = crate::common::operation_receipts(c.owner).await?;
     let state = || snapshot(c.owner, c.codec, c.action == "mappings-put", true);
     for index in 0..=usize::from(p.repeat) {
         let again = index == 1;
@@ -414,7 +414,6 @@ async fn case_inner(c: Ctx<'_>) -> Result<(), BoxError> {
         let after = state().await?;
         let mut notes = vec![];
         let mut audits = vec![];
-        let mut commands = vec![];
         if let Some(problem) = refusal(&c, &p, again) {
             if problem["detail"] == "Forbidden" {
                 let perm = if c.action == "cancel" {
@@ -432,56 +431,26 @@ async fn case_inner(c: Ctx<'_>) -> Result<(), BoxError> {
                     perm.to_owned()
                 };
                 audits.push(admin::denied(&p.path, &perm));
-                commands.push("console.denied")
             }
             if c.label == "reason-required" {
                 audits.push(json!({"user_id":c.admin,"action":"sensitive_action.reason_missing","ip":"127.0.0.1","target_type":"","target_id":null,"before_state":null,"after_state":null,"notes":"identity.write"}));
-                commands.push("reason_missing")
             }
             response.problem(&problem)?;
-            if matches!(
-                c.label,
-                "unknown-role"
-                    | "role-perm-missing"
-                    | "role-no-manage"
-                    | "oidc-missing"
-                    | "saml-missing"
-                    | "invalid-type"
-            ) {
-                commands.push("idv2.group_mappings.put")
-            }
-            if c.action == "decision" && matches!(c.label, "foreign" | "missing" | "no-user") {
-                commands.push("idv2.conflict.decide")
-            }
-            if c.action == "cancel" && matches!(c.label, "missing" | "other-actor" | "kind-denied")
-            {
-                commands.push("identity_job_cancel")
-            }
         } else {
             match c.action {
                 "plan" => preview(&p, c.label, &response)?,
                 "cancel" => {
                     cancel(c.label, &mut expected, &response)?;
-                    commands.push("identity_job_cancel")
                 }
                 "decision" => {
                     decide(&c, &mut expected, &response, again)?;
-                    commands.push("idv2.conflict.decide")
                 }
                 "mappings-put" => {
                     response.empty(204)?;
                     mappings(&c, &p, &mut expected, &after, &window, &mut notes).await?;
-                    commands.push("idv2.group_mappings.put")
                 }
                 _ => {
                     source(&c, &p, again, &mut expected, &mut notes, &response).await?;
-                    if !notes.is_empty() || again {
-                        commands.push(match c.action {
-                            "secret-set" | "secret-rotate" => "identity_source_secret_set",
-                            "create" | "put" => "identity_source_config_apply",
-                            _ => "identity_source_lifecycle",
-                        })
-                    }
                 }
             }
         }
@@ -494,18 +463,7 @@ async fn case_inner(c: Ctx<'_>) -> Result<(), BoxError> {
             .map(|s| serde_json::from_str(s))
             .collect::<Result<_, _>>()?;
         check::same("config_changed", &json!(notes), &json!(notified))?;
-        let receipts = receipts(c.owner).await?;
-        let mut observed: Vec<_> = receipts
-            .iter()
-            .filter(|(id, _)| !prior.contains_key(*id))
-            .map(|(_, command)| command.as_str())
-            .collect();
-        observed.sort();
-        commands.sort();
-        if observed != commands {
-            return Err(format!("expected receipt commands {commands:?}, got {observed:?}").into());
-        }
-        prior = receipts;
+        assert_eq!(crate::common::operation_receipts(c.owner).await?, prior);
     }
     let metrics = common::send(
         c.address,
@@ -518,19 +476,6 @@ async fn case_inner(c: Ctx<'_>) -> Result<(), BoxError> {
         return Err("invalid host metrics".into());
     }
     Ok(())
-}
-pub async fn receipts(
-    db: &tokio_postgres::Client,
-) -> Result<std::collections::BTreeMap<String, String>, BoxError> {
-    Ok(db
-        .query(
-            "SELECT operation_id::text,command FROM rust_operation_receipts WHERE family='F01'",
-            &[],
-        )
-        .await?
-        .into_iter()
-        .map(|r| (r.get(0), r.get(1)))
-        .collect())
 }
 fn refusal(c: &Ctx<'_>, p: &Plan, again: bool) -> Option<Value> {
     let (a, l) = (c.action, c.label);

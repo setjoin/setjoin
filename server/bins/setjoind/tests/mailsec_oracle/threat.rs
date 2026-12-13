@@ -807,7 +807,6 @@ fn create(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
             "cidr":input["cidr"], "action_value":input["action"],"description":input["description"]
         }),
     ));
-    effects.receipt = Some("threat.ip_rule.create");
     Ok(Reply::json(201, json!({"id":id})))
 }
 
@@ -833,8 +832,6 @@ fn delete(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
             &format!("ip_rule {id} not found"),
         ));
     }
-    // The audited reducer rolls a no-op back before receipt creation.
-    effects.receipt = Some("threat.ip_rule.delete");
     let target = unique(&case.before["ip_rules"], "id", &json!(id))?;
     effects.audit = Some(rule_audit(
         case,

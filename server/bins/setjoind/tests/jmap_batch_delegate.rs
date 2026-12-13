@@ -587,12 +587,7 @@ wave1_case!(http_multicall_batch_result_ref_and_created_ids, |e| {
         ]
     })
     .to_string();
-    let before_receipts: i64 = e
-        .owner
-        .query_one("SELECT count(*) FROM rust_operation_receipts", &[])
-        .await
-        .unwrap()
-        .get(0);
+    let before_receipts = common::operation_receipts(&e.owner).await.unwrap();
     let before_audits = e.audit_rows(e.a.mailbox).await;
     let (status, body, hit) = e.post(&token, &batch).await;
     assert_eq!((status, hit), (200, false));
@@ -623,16 +618,9 @@ wave1_case!(http_multicall_batch_result_ref_and_created_ids, |e| {
     assert_eq!(resps[5][0], "Core/echo");
     assert!(e.is_read(e.a.inbox_only).await);
 
-    let after_receipts: i64 = e
-        .owner
-        .query_one("SELECT count(*) FROM rust_operation_receipts", &[])
-        .await
-        .unwrap()
-        .get(0);
     assert_eq!(
-        after_receipts,
-        before_receipts + 1,
-        "Mailbox/set writes 1 rust_operation_receipts row: before={before_receipts}, after={after_receipts}"
+        common::operation_receipts(&e.owner).await.unwrap(),
+        before_receipts
     );
     assert_eq!(
         e.audit_rows(e.a.mailbox).await,

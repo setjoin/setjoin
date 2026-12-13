@@ -31,7 +31,6 @@ pub trait LinkProtectStore: Send + Sync {
         all_errors: bool,
         strict: bool,
         client_ip: &'a str,
-        operation: [u8; 16],
     ) -> RefBoxFuture<'a, Click>;
 }
 
@@ -596,7 +595,6 @@ pub async fn handle_request(
             all_errors,
             strict,
             &ip,
-            operation,
         )
         .await;
     let verdict = match decided {

@@ -72,7 +72,6 @@ impl LinkProtectStore for MockLinkStore {
         _all_errors: bool,
         strict: bool,
         _client_ip: &'a str,
-        _operation: [u8; 16],
     ) -> BoxFuture<'a, setjoin_mail_security::dlp::Click> {
         let out = match &self.verdict {
             Ok(v) => {

@@ -269,7 +269,6 @@ pub fn expect(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError>
         "retry" | "bounce" if label == "bad-id" => Ok(error(400, "invalid queue id")),
         "bounce" if label == "delivered" => Ok(error(500, "database error")),
         "retry" => {
-            effects.receipt = Some("queue.retry");
             let key = match label {
                 "already" | "bounced" | "sending" | "missing" => {
                     return Ok(error(404, "item not found or not retriable"))
@@ -287,7 +286,6 @@ pub fn expect(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError>
             Ok(Reply::empty(204))
         }
         "bounce" => {
-            effects.receipt = Some("queue.bounce");
             let key = match label {
                 "missing" => return Ok(error(404, "item not found")),
                 "deferred" => "q2",

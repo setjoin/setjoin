@@ -49,38 +49,11 @@ fn op() -> [u8; 16] {
     out
 }
 
-fn op_hex(op: [u8; 16]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(32);
-    for b in op {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
 fn ensure_eq<T: PartialEq + std::fmt::Debug>(got: T, want: T, msg: &str) -> Result<(), BoxError> {
     if got != want {
         return Err(format!("{msg}: expected {want:?}, got {got:?}").into());
     }
     Ok(())
-}
-
-async fn count_receipts(
-    owner: &tokio_postgres::Client,
-    command: &str,
-    ops: &[String],
-) -> Result<i64, BoxError> {
-    if ops.is_empty() {
-        return Ok(0);
-    }
-    Ok(owner
-        .query_one(
-            "SELECT count(*) FROM public.rust_operation_receipts \
-             WHERE family = 'F09' AND command = $1 AND operation_id = ANY($2::text[]::uuid[])",
-            &[&command, &ops],
-        )
-        .await?
-        .get(0))
 }
 
 #[tokio::test]
@@ -93,7 +66,7 @@ async fn concurrent_personal_creates_cannot_exceed_the_rule_cap() -> Result<(), 
     let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 8)?
         .with_audit_keys("22".repeat(32), String::new());
     let cap = setjoin_rules::PERSONAL_RULE_CAP;
-    let mut all_ops = Vec::new();
+    let receipts = crate::common::operation_receipts(&owner).await?;
     let result = async {
         let auth = actor(&exec, a.user, serde_json::json!({})).await?;
         let tx = Arc::new(common::tx_factory(&exec, None));
@@ -107,39 +80,31 @@ async fn concurrent_personal_creates_cannot_exceed_the_rule_cap() -> Result<(), 
                 let (tx, mutate) = (tx.clone(), mutate.clone());
                 let op_id = op();
                 tokio::spawn(async move {
-                    let outcome = setjoin_rules::personal_create(
-                        &tx,
-                        &mutate,
-                        &rule(&format!("cap-{i}")),
-                        op_id,
-                    )
-                    .await;
-                    (op_hex(op_id), outcome)
+                    setjoin_rules::personal_create(&tx, &mutate, &rule(&format!("cap-{i}")), op_id)
+                        .await
                 })
             })
             .collect();
-        let mut committed_ops = Vec::new();
-        let mut capped_ops = Vec::new();
+        let mut committed = 0usize;
+        let mut capped = 0usize;
         let mut other = 0usize;
         for t in tasks {
-            let (hex, outcome) = t.await?;
-            all_ops.push(hex.clone());
-            match outcome {
-                setjoin_pg::CommandOutcome::Committed(_) => committed_ops.push(hex),
+            match t.await? {
+                setjoin_pg::CommandOutcome::Committed(_) => committed += 1,
                 setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(
                     setjoin_rules::CappedError::CapReached,
-                )) => capped_ops.push(hex),
+                )) => capped += 1,
                 _ => other += 1,
             }
         }
         ensure_eq(other, 0, "unexpected non-cap failure on personal_create")?;
         ensure_eq(
-            committed_ops.len(),
+            committed,
             cap.try_into()?,
             "personal_create should commit exactly 100 operations",
         )?;
         ensure_eq(
-            capped_ops.len(),
+            capped,
             30,
             "personal_create should reject exactly 30 excess operations with CapReached",
         )?;
@@ -151,16 +116,7 @@ async fn concurrent_personal_creates_cannot_exceed_the_rule_cap() -> Result<(), 
             .await?
             .get(0);
         ensure_eq(n, cap, "personal rule cap exceeded or under-filled")?;
-        ensure_eq(
-            count_receipts(&owner, "personal.create", &committed_ops).await?,
-            cap,
-            "expected one operation receipt per committed personal_create",
-        )?;
-        ensure_eq(
-            count_receipts(&owner, "personal.create", &capped_ops).await?,
-            0,
-            "cap-rejected personal_create must roll back without an operation receipt",
-        )?;
+        assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
         Ok::<_, BoxError>(())
     }
     .await;
@@ -170,15 +126,6 @@ async fn concurrent_personal_creates_cannot_exceed_the_rule_cap() -> Result<(), 
             &[&format!("mailbox:{}:0:Rule", a.mailbox)],
         )
         .await?;
-    if !all_ops.is_empty() {
-        owner
-            .execute(
-                "DELETE FROM public.rust_operation_receipts \
-                 WHERE family = 'F09' AND command = 'personal.create' AND operation_id = ANY($1::text[]::uuid[])",
-                &[&all_ops],
-            )
-            .await?;
-    }
     owner
         .execute("DELETE FROM rules WHERE mailbox_id=$1", &[&a.mailbox])
         .await?;
@@ -195,7 +142,7 @@ async fn concurrent_sweeps_cannot_exceed_the_active_sweep_cap() -> Result<(), Bo
     let a = fixture::account(&owner, "secfix3-sweep").await?;
     let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 8)?
         .with_audit_keys("22".repeat(32), String::new());
-    let mut all_ops = Vec::new();
+    let receipts = crate::common::operation_receipts(&owner).await?;
     let result = async {
         let auth = actor(&exec, a.user, serde_json::json!({})).await?;
         let tx = Arc::new(common::tx_factory(&exec, None));
@@ -212,59 +159,38 @@ async fn concurrent_sweeps_cannot_exceed_the_active_sweep_cap() -> Result<(), Bo
                 let (tx, mutate) = (tx.clone(), mutate.clone());
                 let op_id = op();
                 tokio::spawn(async move {
-                    let outcome = setjoin_rules::apply(&tx, &mutate, id, "90d", op_id).await;
-                    (op_hex(op_id), outcome)
+                    setjoin_rules::apply(&tx, &mutate, id, "90d", op_id).await
                 })
             })
             .collect();
-        let mut committed_ops = Vec::new();
-        let mut capped_ops = Vec::new();
+        let mut committed = 0usize;
+        let mut capped = 0usize;
         let mut other = 0usize;
         for t in tasks {
-            let (hex, outcome) = t.await?;
-            all_ops.push(hex.clone());
-            match outcome {
-                setjoin_pg::CommandOutcome::Committed(_) => committed_ops.push(hex),
+            match t.await? {
+                setjoin_pg::CommandOutcome::Committed(_) => committed += 1,
                 setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(
                     setjoin_rules::CappedError::CapReached,
-                )) => capped_ops.push(hex),
+                )) => capped += 1,
                 _ => other += 1,
             }
         }
         ensure_eq(other, 0, "unexpected non-cap failure on apply")?;
         ensure_eq(
-            committed_ops.len(),
+            committed,
             3,
             "apply should commit exactly 3 sweep operations",
         )?;
         ensure_eq(
-            capped_ops.len(),
+            capped,
             5,
             "apply should reject exactly 5 excess operations with CapReached",
         )?;
         let n: i64 = owner.query_one("SELECT count(*) FROM public.rules_retro_sweeps WHERE mailbox_id=$1 AND status IN('pending','processing')", &[&a.mailbox]).await?.get(0);
         ensure_eq(n, 3, "active sweep cap exceeded")?;
-        ensure_eq(
-            count_receipts(&owner, "personal.apply", &committed_ops).await?,
-            3,
-            "expected one operation receipt per committed personal.apply",
-        )?;
-        ensure_eq(
-            count_receipts(&owner, "personal.apply", &capped_ops).await?,
-            0,
-            "cap-rejected personal.apply must roll back without an operation receipt",
-        )?;
+        assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
         Ok::<_, BoxError>(())
     }.await;
-    if !all_ops.is_empty() {
-        owner
-            .execute(
-                "DELETE FROM public.rust_operation_receipts \
-                 WHERE family = 'F09' AND command = 'personal.apply' AND operation_id = ANY($1::text[]::uuid[])",
-                &[&all_ops],
-            )
-            .await?;
-    }
     owner
         .execute(
             "DELETE FROM public.work_items WHERE kind='rules.retro_chunk' AND payload->>'sweep_id' IN
@@ -288,7 +214,7 @@ async fn enqueued_sweeps_count_toward_active_sweep_cap() -> Result<(), BoxError>
     let a = fixture::account(&owner, "secfix3-enqueued-sweep").await?;
     let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 8)?
         .with_audit_keys("22".repeat(32), String::new());
-    let mut all_ops = Vec::new();
+    let receipts = crate::common::operation_receipts(&owner).await?;
     let result = async {
         let auth = actor(&exec, a.user, serde_json::json!({})).await?;
         let tx = common::tx_factory(&exec, None);
@@ -317,15 +243,13 @@ async fn enqueued_sweeps_count_toward_active_sweep_cap() -> Result<(), BoxError>
             )
             .await?
             .get(0);
-        let mut committed_ops = Vec::new();
+        let mut committed = 0usize;
         let mut handles = Vec::new();
         for id in ids[1..3].iter().copied() {
             let op_id = op();
-            let hex = op_hex(op_id);
-            all_ops.push(hex.clone());
             match setjoin_rules::apply(&tx, &mutate, id, "90d", op_id).await {
                 setjoin_pg::CommandOutcome::Committed(handle) => {
-                    committed_ops.push(hex);
+                    committed += 1;
                     handles.push(handle);
                 }
                 other => return Err(format!("expected commit for rule {id}: {other:?}").into()),
@@ -347,20 +271,16 @@ async fn enqueued_sweeps_count_toward_active_sweep_cap() -> Result<(), BoxError>
         }
         for (id, expected) in [(ids[0], &legacy), (ids[1], &handles[0])] {
             let op_id = op();
-            let hex = op_hex(op_id);
-            all_ops.push(hex.clone());
             match setjoin_rules::apply(&tx, &mutate, id, "1y", op_id).await {
                 setjoin_pg::CommandOutcome::Committed(handle) => {
                     ensure_eq(&handle, expected, "duplicate at cap must preserve the handle")?;
-                    committed_ops.push(hex);
+                    committed += 1;
                 }
                 other => return Err(format!("expected a deduplicated commit for rule {id}: {other:?}").into()),
             }
         }
 
         let rejected_op_id = op();
-        let rejected_hex = op_hex(rejected_op_id);
-        all_ops.push(rejected_hex.clone());
         match setjoin_rules::apply(&tx, &mutate, ids[3], "90d", rejected_op_id).await {
             setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(
                 setjoin_rules::CappedError::CapReached,
@@ -383,29 +303,12 @@ async fn enqueued_sweeps_count_toward_active_sweep_cap() -> Result<(), BoxError>
             )
             .await?
             .get(0);
+        ensure_eq(committed, 4, "expected two applied and two deduplicated operations")?;
         ensure_eq(total, 2, "expected only two new sweeps alongside the legacy handle")?;
-        ensure_eq(
-            count_receipts(&owner, "personal.apply", &committed_ops).await?,
-            4,
-            "expected one receipt per committed apply request",
-        )?;
-        ensure_eq(
-            count_receipts(&owner, "personal.apply", &[rejected_hex]).await?,
-            0,
-            "cap-rejected 4th sweep must roll back with 0 receipts",
-        )?;
+        assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
         Ok::<_, BoxError>(())
     }
     .await;
-    if !all_ops.is_empty() {
-        owner
-            .execute(
-                "DELETE FROM public.rust_operation_receipts \
-                 WHERE family = 'F09' AND command = 'personal.apply' AND operation_id = ANY($1::text[]::uuid[])",
-                &[&all_ops],
-            )
-            .await?;
-    }
     owner
         .execute(
             "DELETE FROM public.work_items WHERE kind='rules.retro_chunk' AND payload->>'sweep_id' IN

@@ -552,6 +552,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
         for attempt in 0..if case == "repeat" { 2 } else { 1 } {
             let before = snapshot(&c, &a, &b).await?;
             let start = clock(&c).await?;
+            let receipts = crate::common::operation_receipts(&c).await?;
             let response = common::send(
                 addr,
                 Request::builder()
@@ -656,22 +657,10 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                 let cut = tokio::time::timeout(std::time::Duration::from_secs(5), task).await???;
                 let committed = case == "commit-after";
                 assert_eq!(cut == common::commit::CommitCut::AfterCommit, committed);
-                let operation = headers
-                    .get("x-operation-id")
-                    .ok_or("missing operation id")?
-                    .to_str()?;
-                assert!(operation.len() == 32 && operation.bytes().all(|b| b.is_ascii_hexdigit()));
-                extra.push(("x-operation-id", operation));
-                let receipt: bool = c
-                    .query_one(
-                        "SELECT EXISTS(SELECT 1 FROM rust_operation_receipts WHERE operation_id=$1::text::uuid AND family='F14' AND command='sharing_default_set')",
-                        &[&operation],
-                    )
-                    .await?
-                    .get(0);
-                assert_eq!(receipt, committed, "receipt did not resolve commit");
-                ledger("Reaped sharing COMMIT-loss proxy and verified the receipt")?;
+                assert!(!headers.contains_key("x-operation-id"));
+                ledger("Reaped sharing COMMIT-loss proxy")?;
             }
+            assert_eq!(crate::common::operation_receipts(&c).await?, receipts);
             check::api_headers(&headers, "drive1-sharing", &extra)?;
             if media.is_none() {
                 assert!(bytes.is_empty());

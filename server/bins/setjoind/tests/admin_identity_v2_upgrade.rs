@@ -451,15 +451,7 @@ async fn authority_lookup_failure_fails_closed_without_forwarding() -> Result<()
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts: Vec<String> = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F01'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get(0))
-        .collect();
+    let receipts = crate::common::operation_receipts(&owner).await?;
 
     let exec_dsn = db.app.as_deref().unwrap_or(&db.dsn);
     let (proxied_dsn, db_proxy) = cut_authority_proxy(exec_dsn).await?;
@@ -535,12 +527,7 @@ async fn authority_lookup_failure_fails_closed_without_forwarding() -> Result<()
     .await;
 
     db_proxy.abort();
-    let _ = owner
-        .execute(
-            "DELETE FROM rust_operation_receipts WHERE family='F01' AND operation_id::text<>ALL($1)",
-            &[&receipts],
-        )
-        .await;
+    assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
     let _ = owner
         .execute(
             "DELETE FROM admin_role_assignments WHERE user_id=$1",

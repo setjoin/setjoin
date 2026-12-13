@@ -163,7 +163,7 @@ pub async fn execute(
         super::BatchOutcome::ServerFail => {
             request_error_status(id, "serverFail", 500, "internal error")
         }
-        super::BatchOutcome::Response(responses) => response(&session, &responses, id),
+        super::BatchOutcome::Response(batch) => response(&session, &batch.calls, id),
     }
 }
 

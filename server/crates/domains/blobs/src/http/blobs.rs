@@ -348,12 +348,8 @@ pub async fn upload_blob_with_config(
                 reply(500, "upload failed\n")
             };
         }
-        CommandOutcome::Unknown { operation } => {
-            let mut response = reply(503, "upload outcome unknown\n");
-            if let Ok(value) = setjoin_pg::operation_hex(operation).parse::<HeaderValue>() {
-                response.headers_mut().insert("x-operation-id", value);
-            }
-            return response;
+        CommandOutcome::Unknown { .. } => {
+            return reply(503, "upload outcome unknown\n");
         }
     };
 

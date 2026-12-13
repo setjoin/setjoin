@@ -191,9 +191,7 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                         setjoin_pg::CommandOutcome::RolledBack(ref e) => {
                             rejected(e, Some(&path), &c, id)
                         }
-                        setjoin_pg::CommandOutcome::Unknown { operation } => {
-                            unknown(operation, &c, id)
-                        }
+                        setjoin_pg::CommandOutcome::Unknown { .. } => unknown(&c, id),
                     };
                 }
                 if crate::routes::path_score("/api/admin/sharing/defaults", r.uri().path())
@@ -263,9 +261,7 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                             setjoin_pg::CommandOutcome::RolledBack(ref e) => {
                                 rejected(e, Some(path), &c, id)
                             }
-                            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                                unknown(operation, &c, id)
-                            }
+                            setjoin_pg::CommandOutcome::Unknown { .. } => unknown(&c, id),
                         };
                     }
                     return match setjoin_drive::list_defaults(&factory, &proof).await {
@@ -310,9 +306,7 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                             crate::jmap::reply::response(v.to_string() + "\n", c.identity.proto, id)
                         }
                         setjoin_pg::CommandOutcome::RolledBack(ref e) => rejected(e, None, &c, id),
-                        setjoin_pg::CommandOutcome::Unknown { operation } => {
-                            unknown(operation, &c, id)
-                        }
+                        setjoin_pg::CommandOutcome::Unknown { .. } => unknown(&c, id),
                     };
                 }
                 if r.method() == hyper::Method::DELETE {
@@ -348,9 +342,7 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                     return match outcome {
                         setjoin_pg::CommandOutcome::Committed(_) => empty(204, &c, id),
                         setjoin_pg::CommandOutcome::RolledBack(ref e) => rejected(e, None, &c, id),
-                        setjoin_pg::CommandOutcome::Unknown { operation } => {
-                            unknown(operation, &c, id)
-                        }
+                        setjoin_pg::CommandOutcome::Unknown { .. } => unknown(&c, id),
                     };
                 }
                 if r.method() == hyper::Method::POST {
@@ -408,9 +400,7 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                     {
                         setjoin_pg::CommandOutcome::Committed(_) => empty(201, &c, id),
                         setjoin_pg::CommandOutcome::RolledBack(ref e) => rejected(e, None, &c, id),
-                        setjoin_pg::CommandOutcome::Unknown { operation } => {
-                            unknown(operation, &c, id)
-                        }
+                        setjoin_pg::CommandOutcome::Unknown { .. } => unknown(&c, id),
                     };
                 }
                 match sharing_overview(&factory, &worker, &user_principal).await {
@@ -768,16 +758,8 @@ fn rejected(
     }
     r
 }
-fn unknown(
-    operation: setjoin_contracts::ids::OperationId,
-    c: &RequestContext,
-    id: String,
-) -> Response<Body> {
-    let hex = setjoin_pg::command::operation_hex(operation);
-    let mut r = problem(503, "commit outcome unknown", None, c, id);
-    r.headers_mut()
-        .insert("x-operation-id", hex.parse().expect("operation hex"));
-    r
+fn unknown(c: &RequestContext, id: String) -> Response<Body> {
+    problem(503, "commit outcome unknown", None, c, id)
 }
 
 fn decode_body(bytes: &[u8], known: &[(&str, bool)]) -> Result<Value, ()> {

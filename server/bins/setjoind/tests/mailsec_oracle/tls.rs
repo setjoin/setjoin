@@ -625,7 +625,6 @@ fn policy_write(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxErro
             )?;
         }
     }
-    effects.receipt = Some("tls.policy.put");
     effects.notify(
         "config_changed",
         json!({"key":"outbound_tls_policy","enabled":true}),
@@ -673,7 +672,6 @@ fn config_write(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxErro
         json!({"description":"TLS configuration","keys":names}),
         &names.join(","),
     ));
-    effects.receipt = Some("tls.config.put");
     Ok(Reply::empty(204))
 }
 
@@ -751,6 +749,5 @@ fn import(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
     let paths =
         json!({"certPath":dir.join("custom.cert.pem"),"keyPath":dir.join("custom.key.pem")});
     effects.audit = Some(audit(case, "tls_cert_import", paths.clone(), ""));
-    effects.receipt = Some("tls.cert.import");
     Ok(Reply::json(200, paths))
 }

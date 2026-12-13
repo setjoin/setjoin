@@ -613,9 +613,6 @@ impl Core<'_> {
                 },
             ));
         }
-        if self.case.starts_with("commit-") {
-            extra.push(("x-operation-id", headers["x-operation-id"].to_str()?));
-        }
         if *status == 429 {
             extra.push(("retry-after", "60"));
         }

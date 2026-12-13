@@ -926,7 +926,7 @@ async fn case_inner(c: &Ctx<'_>, domain: &str, users: &mut Vec<i64>) -> Result<(
     let initial = admin::Window::open(c.db, owner).await?;
     let began = super::read::now();
     let pre = snapshot(owner, users).await?;
-    let mut prior = super::write::receipts(owner).await?;
+    let prior = crate::common::operation_receipts(owner).await?;
     let mut tag = None;
     if plan.path.contains("<cursor>") {
         let base = plan.path.split('?').next().unwrap().to_owned();
@@ -1002,7 +1002,7 @@ async fn case_inner(c: &Ctx<'_>, domain: &str, users: &mut Vec<i64>) -> Result<(
         &pre,
         &snapshot(owner, users).await?,
     )?;
-    if prior != super::write::receipts(owner).await? {
+    if prior != crate::common::operation_receipts(owner).await? {
         return Err("preliminary GET added a receipt".into());
     }
     // Per-case database setup.
@@ -1036,7 +1036,6 @@ async fn case_inner(c: &Ctx<'_>, domain: &str, users: &mut Vec<i64>) -> Result<(
         .await?;
         let win = win.collect().await?;
         let mut notes = vec![];
-        let mut commands = vec![];
         if let Some(problem) = refusal(c.action, c.label, &plan.path, again) {
             let mut audits = vec![];
             if problem["detail"] == "Forbidden" {
@@ -1054,21 +1053,13 @@ async fn case_inner(c: &Ctx<'_>, domain: &str, users: &mut Vec<i64>) -> Result<(
                     perm.to_owned()
                 };
                 audits.push(admin::denied(plan.path.split('?').next().unwrap(), &perm));
-                commands.push("console.denied")
             }
             if c.label == "reason-required" {
                 audits.push(json!({"user_id":c.admin,"action":"sensitive_action.reason_missing","ip":"127.0.0.1","target_type":"","target_id":null,"before_state":null,"after_state":null,"notes":"identity.write"}));
-                commands.push("reason_missing")
-            }
-            if plan.method != "GET" && problem["status"] == 404 {
-                commands.push(command(c.action))
             }
             win.verify(&audits, &[])?;
             response.problem(&problem)?;
         } else {
-            if plan.method != "GET" {
-                commands.push(command(c.action))
-            }
             if matches!(c.label, "etag-match" | "etag-star") {
                 response.with_headers(
                     304,
@@ -1109,18 +1100,7 @@ async fn case_inner(c: &Ctx<'_>, domain: &str, users: &mut Vec<i64>) -> Result<(
         }
 
         check::same("transition notifications", &json!(notes), &json!(notify))?;
-        let receipts = super::write::receipts(owner).await?;
-        let mut observed: Vec<_> = receipts
-            .iter()
-            .filter(|(id, _)| !prior.contains_key(*id))
-            .map(|(_, command)| command.as_str())
-            .collect();
-        observed.sort();
-        commands.sort();
-        if observed != commands {
-            return Err(format!("expected receipt commands {commands:?}, got {observed:?}").into());
-        }
-        prior = receipts;
+        assert_eq!(crate::common::operation_receipts(owner).await?, prior);
     }
     let metrics = common::send(
         c.address,
@@ -1261,21 +1241,4 @@ fn refusal(action: &str, label: &str, path: &str, again: bool) -> Option<Value> 
         _ => return None,
     };
     Some(check::problem(status, "", detail))
-}
-
-fn command(a: &str) -> &'static str {
-    match a {
-        "t-preview" => "idv2.transition.preview",
-        "t-issue" => "identity_transition_challenge_issue",
-        "t-complete" => "identity_transition_challenge_complete",
-        "t-request" => "identity_transition_request",
-        "t-approve" => "identity_transition_approve",
-        "t-deny" => "identity_transition_deny",
-        "t-execute" => "identity_transition_execute",
-        "t-cancel" => "identity_transition_cancel",
-        "t-retry" => "identity_transition_retry",
-        "t-rollback-preview" => "identity_transition_rollback_preview",
-        "t-rollback" => "identity_transition_rollback",
-        _ => panic!("unknown transition command {a}"),
-    }
 }

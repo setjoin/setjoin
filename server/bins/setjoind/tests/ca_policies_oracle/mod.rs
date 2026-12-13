@@ -280,15 +280,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
         )
         .await?
         .get(0);
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F03'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
+    let receipts = crate::common::operation_receipts(&owner).await?;
 
     let result = async {
         let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4)
@@ -515,7 +507,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
         Ok::<_, BoxError>(())
     }
     .await;
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F03' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
+    assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
     owner
         .execute("DELETE FROM conditional_access_policies", &[])
         .await?;

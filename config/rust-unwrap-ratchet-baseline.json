@@ -153,22 +153,17 @@
     },
     "server/crates/admin-adapters/src/admin_access_reviews.rs": {
       "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/crates/admin-adapters/src/admin_identity.rs": {
-      "unwrap": 0,
       "expect": 1,
       "panic": 0
     },
     "server/crates/admin-adapters/src/admin_identity/roles.rs": {
       "unwrap": 0,
-      "expect": 2,
+      "expect": 1,
       "panic": 0
     },
     "server/crates/admin-adapters/src/admin_identity_v2.rs": {
       "unwrap": 0,
-      "expect": 10,
+      "expect": 9,
       "panic": 0
     },
     "server/crates/admin-adapters/src/admin_identity_v2/transitions.rs": {
@@ -183,27 +178,17 @@
     },
     "server/crates/admin-adapters/src/admin_org_policies.rs": {
       "unwrap": 0,
-      "expect": 3,
-      "panic": 0
-    },
-    "server/crates/admin-adapters/src/admin_scope_sets.rs": {
-      "unwrap": 0,
       "expect": 2,
       "panic": 0
     },
-    "server/crates/admin-adapters/src/admin_sod.rs": {
+    "server/crates/admin-adapters/src/admin_scope_sets.rs": {
       "unwrap": 0,
       "expect": 1,
       "panic": 0
     },
     "server/crates/admin-adapters/src/admin_users_lifecycle.rs": {
       "unwrap": 0,
-      "expect": 3,
-      "panic": 0
-    },
-    "server/crates/admin-adapters/src/approvals.rs": {
-      "unwrap": 0,
-      "expect": 16,
+      "expect": 2,
       "panic": 0
     },
     "server/crates/admin-adapters/src/conditional_access.rs": {
@@ -218,7 +203,7 @@
     },
     "server/crates/admin-adapters/src/directory_sync.rs": {
       "unwrap": 0,
-      "expect": 3,
+      "expect": 2,
       "panic": 0
     },
     "server/crates/admin-adapters/src/mailbox_io.rs": {
@@ -364,11 +349,6 @@
     "server/crates/contracts/src/go_quote.rs": {
       "unwrap": 0,
       "expect": 1,
-      "panic": 0
-    },
-    "server/crates/domains/approvals/src/email.rs": {
-      "unwrap": 0,
-      "expect": 2,
       "panic": 0
     },
     "server/crates/domains/devices/src/lib.rs": {
@@ -638,7 +618,7 @@
     },
     "server/crates/http-adapters/src/compliance.rs": {
       "unwrap": 0,
-      "expect": 4,
+      "expect": 3,
       "panic": 0
     },
     "server/crates/http-adapters/src/configuration/runtime.rs": {
@@ -648,7 +628,7 @@
     },
     "server/crates/http-adapters/src/drive.rs": {
       "unwrap": 0,
-      "expect": 4,
+      "expect": 3,
       "panic": 0
     },
     "server/crates/http-adapters/src/drive/acl.rs": {

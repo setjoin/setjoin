@@ -29,19 +29,7 @@ async fn snapshot(c: &Client, fx: &Fx) -> Result<Value, BoxError> {
         let rows=c.query(sql,&[ids]).await?.iter().map(|row|serde_json::from_str(&row.get::<_,String>(0))).collect::<Result<Vec<Value>,_>>()?;
         state[name]=Value::Array(rows);
     }
-    let receipts = c
-        .query(
-            "SELECT to_jsonb(r)::text FROM rust_operation_receipts r \
-         WHERE family='F05' ORDER BY committed_at,operation_id",
-            &[],
-        )
-        .await?;
-    state["receipts"] = Value::Array(
-        receipts
-            .into_iter()
-            .map(|row| serde_json::from_str(&row.get::<_, String>(0)))
-            .collect::<Result<Vec<_>, _>>()?,
-    );
+    state["receipts"] = json!(crate::common::operation_receipts(c).await?);
     let keys = plan::KEYS.map(String::from).to_vec();
     let rows = c
         .query(
@@ -145,23 +133,6 @@ impl Changes {
             .ok_or_else(|| format!("missing new {name} row").into())
     }
 
-    pub fn receipt(&mut self, command: &str) -> Result<(), BoxError> {
-        let receipt = self.next("receipts")?;
-        if receipt["operation_id"]
-            .as_str()
-            .is_none_or(|id| id.len() != 36 || id == "00000000-0000-0000-0000-000000000000")
-        {
-            return Err("missing migration receipt id".into());
-        }
-        self.add(
-            "receipts",
-            json!({
-                "operation_id":receipt["operation_id"],"family":"F05","command":command,
-                "committed_at":self.timestamp(&receipt["committed_at"])?,
-            }),
-        )
-    }
-
     pub fn denial(&mut self, fx: &Fx, label: &str, path: &str) {
         let permission = if label.ends_with("foreign") {
             format!(
@@ -190,9 +161,7 @@ impl Changes {
             "actor_user_id",
             &json!(fx.a.user),
         )?["consumed_at"] = time;
-        self.receipt("migration.m365.consume")?;
         if code == 302 {
-            self.receipt("migration.m365.complete")?;
             use setjoin_mailboxes::migration::{unseal, Unsealed};
             let key = "m365.app";
             let open = |v: &Value| match unseal(&v["value"].to_string(), &plan::root()) {

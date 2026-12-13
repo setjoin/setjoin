@@ -2200,6 +2200,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                 }
             }
             let start = clock(&c).await?;
+            let receipts = crate::common::operation_receipts(&c).await?;
             let request = capture(addr, method, &target, &credential, &wire, &headers);
             let escalation = checkout_branch.filter(|_| case == "branch_checkout");
             let response = if let Some(branch) = escalation {
@@ -2215,22 +2216,10 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
                 let cut = tokio::time::timeout(std::time::Duration::from_secs(5), task).await???;
                 let committed = case == "commit_after";
                 assert_eq!(cut == common::commit::CommitCut::AfterCommit, committed);
-                let operation = response
-                    .headers
-                    .get("x-operation-id")
-                    .ok_or("missing operation id")?
-                    .to_str()?;
-                assert!(operation.len() == 32 && operation.bytes().all(|b| b.is_ascii_hexdigit()));
-                let present: bool = c
-                    .query_one(
-                        "SELECT EXISTS(SELECT 1 FROM rust_operation_receipts WHERE operation_id=$1::text::uuid AND family='F14' AND command='drive_branch_create')",
-                        &[&operation],
-                    )
-                    .await?
-                    .get(0);
-                assert_eq!(present, committed);
-                ledger("Reaped Drive branch COMMIT proxy, verified receipt")?;
+                assert!(!response.headers.contains_key("x-operation-id"));
+                ledger("Reaped Drive branch COMMIT proxy")?;
             }
+            assert_eq!(crate::common::operation_receipts(&c).await?, receipts);
             if case == "success" {
                 assert_eq!(response.status, status_success);
             }

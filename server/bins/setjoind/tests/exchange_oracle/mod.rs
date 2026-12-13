@@ -27,16 +27,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
     let fx = Fx::build(&c, action, kind).await?;
     let p = plan(action, kind, &fx);
     let audit_start = state::audit_start(&c).await?;
-    let receipts: Vec<String> = c
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F05'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get(0))
-        .collect();
-
+    let receipts = crate::common::operation_receipts(&c).await?;
     let result = async {
         let storage = if matches!(action, "bundle" | "publish") {
             let store = fake_s3::DriveS3::start().await;
@@ -146,7 +137,6 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
                     } else {
                         commands::apply(&c, &fx, &registry, &mut effects, action, k).await?
                     };
-                effects.command(action, k, status)?;
                 if p.method == "HEAD" {
                     let get = plan::Plan {
                         method: "GET",
@@ -183,11 +173,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         result
     }
     .await;
-    c.execute(
-        "DELETE FROM rust_operation_receipts WHERE family='F05' AND operation_id::text<>ALL($1)",
-        &[&receipts],
-    )
-    .await?;
+    assert_eq!(crate::common::operation_receipts(&c).await?, receipts);
     fx.remove(&c).await?;
     c.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;")).await?;
     result

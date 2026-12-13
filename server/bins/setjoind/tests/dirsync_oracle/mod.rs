@@ -253,15 +253,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F02'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
+    let receipts = crate::common::operation_receipts(&owner).await?;
 
     let result = async {
         let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4)
@@ -547,7 +539,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
     .await;
     // Cleanup runs on every path and touches only this case's rows.
     owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;")).await?;
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F02' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
+    assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
     if action == "config" || ldap {
         owner
             .execute(

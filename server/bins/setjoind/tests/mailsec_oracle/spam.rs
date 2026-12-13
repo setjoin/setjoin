@@ -603,7 +603,6 @@ pub fn expect(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError>
                 "enable" => true,
                 _ => false,
             };
-            effects.receipt = Some("external_sender.set");
             row_mut(&mut effects.rows["users"], "id", &uid)?["warning"] = json!(enabled);
             Ok(Reply::json(200, json!({"status":"ok"})))
         }
@@ -664,13 +663,12 @@ fn moderate(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
     if case.label == "missing" && case.action == "disable" {
         return Ok(Reply::at(500, &case.req.path, "database error"));
     }
-    let (command, state) = match case.action {
-        "reset" => ("spam.model.reset", "reset"),
-        "disable" => ("spam.model.disable", "disabled"),
-        "enable" => ("spam.model.enable", "enabled"),
+    let state = match case.action {
+        "reset" => "reset",
+        "disable" => "disabled",
+        "enable" => "enabled",
         _ => return Err("unknown moderation operation".into()),
     };
-    effects.receipt = Some(command);
     if case.label == "unreachable" {
         return Ok(Reply::at(
             403,
@@ -725,13 +723,11 @@ fn trusted(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
         .as_array_mut()
         .ok_or("missing trusted senders")?;
     if case.action == "trusted-remove" {
-        effects.receipt = Some("trusted_senders.remove");
         if !matches!(case.label, "missing" | "foreign") {
             table.retain(|r| r["user_id"] != user || r["sender"] != "first@ok.test");
         }
         return Ok(Reply::empty(204));
     }
-    effects.receipt = Some("trusted_senders.add");
     let sender = match case.label {
         "normalized" => "new@ok.test",
         "duplicate" => "first@ok.test",
@@ -818,7 +814,6 @@ fn lists(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
         (&["w@ok.test", "z@ok.test"], &["q@bad.test"])
     };
     let result = json!({"generation":"2","safe":safe,"blocked":blocked,"operationId":ONE,"replayed":case.repeat});
-    effects.receipt = Some("senders.replace.generation");
     if !case.repeat {
         let user = case.a.user;
         let time = sender_state(case, effects, 2)?;
@@ -929,7 +924,6 @@ fn control(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
     result["operationId"] = json!(op);
     result["action"] = json!(action);
     result["replayed"] = json!(case.repeat);
-    effects.receipt = Some("sender_control.action");
     let reply = Reply::json(200, result.clone()).header("etag", tag);
     if case.repeat {
         return Ok(reply);

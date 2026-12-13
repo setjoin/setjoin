@@ -969,14 +969,12 @@ fn single(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxError> {
                 "tf"
             };
             revoke_tokens(case, changes, &[key])?;
-            return Ok(
-                changes.committed("session.revoke", Reply::Json(json!({"status":"revoked"})))
-            );
+            return Ok(Reply::Json(json!({"status":"revoked"})));
         }
         _ => return Err("unknown single revoke".into()),
     };
     let Some(scope) = scope else {
-        return Ok(changes.committed("session.revoke", Reply::Problem(404, "not found")));
+        return Ok(Reply::Problem(404, "not found"));
     };
     match scope {
         Scope::One(id) => remove_session(case, changes, id)?,
@@ -986,7 +984,7 @@ fn single(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxError> {
         _ => return Err("unknown revoke scope".into()),
     }
     assert_revocation(case, changes, scope)?;
-    Ok(changes.committed("session.revoke", Reply::Json(json!({"status":"revoked"}))))
+    Ok(Reply::Json(json!({"status":"revoked"})))
 }
 
 pub(super) fn commands(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, BoxError> {
@@ -1012,10 +1010,7 @@ pub(super) fn commands(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, 
     }
     if case.action == "sessions-revoke-all" {
         assert_revocation(case, changes, Scope::All)?;
-        return Ok(changes.committed(
-            "sessions.revoke_all",
-            Reply::Json(json!({"status":"revoked-all"})),
-        ));
+        return Ok(Reply::Json(json!({"status":"revoked-all"})));
     }
     let user = case.actor.user;
     let row = check::row_mut(&mut changes.rows["users"], "id", &json!(user))?;
@@ -1033,5 +1028,5 @@ pub(super) fn commands(case: &Case<'_>, changes: &mut Changes) -> Result<Reply, 
         json!({"kind":"secure_account","user_id":user,"actor":user,
                             "reason":"user_self_report","at":at}),
     ));
-    Ok(changes.committed("account.secure", Reply::Json(json!({"status":"secured"}))))
+    Ok(Reply::Json(json!({"status":"secured"})))
 }

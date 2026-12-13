@@ -1,7 +1,7 @@
 //! Live role activation, scope and approval contracts.
 //!
 //! Parallel safety: every case shares the global `rbac.jit` toggle, the
-//! `jit.default_*` configuration rows, the admin audit window and the F01 receipts,
+//! `jit.default_*` configuration rows, the admin audit window and the operation receipts,
 //! so each case holds `SERIAL` for its whole run (taken in `run`, not re-entrant).
 use crate::admin_cases as admin;
 use crate::common::{self, BoxError};
@@ -290,15 +290,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
         .query_one("SELECT COALESCE(max(id),0) FROM approval_requests", &[])
         .await?
         .get(0);
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F01'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
+    let receipts = crate::common::operation_receipts(&owner).await?;
 
     let result = async {
         let patient = std::time::Duration::from_secs(30);
@@ -604,7 +596,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
         )
         .await
         .ok();
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F01' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
+    assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
     let ids: Vec<i64> = ROLES.to_vec();
     owner.execute("UPDATE admin_role_assignments SET expires_at=now()-interval '1 hour' WHERE role_group_id=ANY($1)", &[&ids]).await?;
     owner
