@@ -26,6 +26,64 @@ pub fn reply(
     response
 }
 
+pub(super) const SYNC_TOKEN: &str = "https://setjoin.invalid/ns/sync/";
+
+/// CalDAV and CardDAV use the same collection reducer. A resync demand
+/// carries no usable token. Never let a client advance past a broken row.
+pub(super) fn sync_response(
+    raw: &str,
+    href: impl Fn(&str) -> String,
+    multistatus: fn(Vec<super::caldav::xml::Element>, Option<&str>) -> String,
+) -> Result<Option<String>, setjoin_pg::StatementFailure> {
+    use super::caldav::xml;
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Changes {
+        resync: bool,
+        new_token: String,
+        changed: Vec<Changed>,
+        removed: Vec<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Changed {
+        uid: String,
+        etag: String,
+    }
+    let changes: Changes = serde_json::from_str(raw).map_err(|_| crate::invalid())?;
+    if changes.resync {
+        return Ok(None);
+    }
+    let seq = changes
+        .new_token
+        .parse::<i64>()
+        .map_err(|_| crate::invalid())?;
+    if seq < 0 {
+        return Err(crate::invalid());
+    }
+    let mut responses = Vec::with_capacity(changes.changed.len() + changes.removed.len());
+    for row in changes.changed {
+        responses.push(xml::response(
+            &href(&row.uid),
+            vec![xml::text("getetag", format!("\"{}\"", row.etag))],
+            vec![],
+            false,
+        ));
+    }
+    for uid in changes.removed {
+        responses.push(xml::node(
+            "response",
+            vec![
+                xml::text("href", href(&uid)),
+                xml::text("status", "HTTP/1.1 404 Not Found"),
+            ],
+        ));
+    }
+    Ok(Some(multistatus(
+        responses,
+        Some(&format!("{SYNC_TOKEN}{seq}")),
+    )))
+}
+
 pub(super) struct Mount(pub(super) &'static str);
 
 impl Mount {

@@ -14,12 +14,16 @@ use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_authz::Authorized;
 use setjoin_http_wire::input::read_body;
 use setjoin_http_wire::response::request_id;
-use setjoin_pg::Type;
+use setjoin_pg::StatementFailure;
 
 const MOUNT: Mount = Mount("/caldav");
 
 pub fn matches(raw_path: &str) -> bool {
     MOUNT.matches(raw_path)
+}
+
+fn read_failed(r: &Request<Body>, c: &RequestContext<'_>, id: String) -> Response<Body> {
+    crate::http::problem_reply(500, "request failed", r.uri().path(), Some("en"), c, &id)
 }
 
 pub async fn handle(
@@ -59,22 +63,24 @@ pub async fn handle(
         if parts.len() != 2 {
             return reply(404, String::new(), None, c.scheme, id);
         }
-        let event = dav::event(
+        let event = match dav::event(
             tx,
             user_principal,
             parts[0].parse().unwrap_or(0),
             parts[1].strip_suffix(".ics").unwrap_or(&parts[1]),
         )
         .await
-        .ok()
-        .flatten();
-        let Some(event) = event.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        else {
-            return reply(404, String::new(), None, c.scheme, id);
+        {
+            Ok(Some(event)) => event,
+            Ok(None) => return reply(404, String::new(), None, c.scheme, id),
+            Err(_) => return read_failed(&r, &c, id),
+        };
+        let Ok(data) = render_event(tx, user_principal, &event).await else {
+            return read_failed(&r, &c, id);
         };
         let mut response = reply(
             200,
-            render_event(tx, user_principal, &event).await,
+            data,
             Some("text/calendar; charset=utf-8"),
             c.scheme,
             id,
@@ -129,78 +135,10 @@ pub async fn handle(
         };
         let parsed = xml::parse(&bytes).ok().filter(|p| p.name == "propfind");
         let req = xml::requested(parsed.as_ref());
-        let (path, parts) = MOUNT.path(&r);
-        let user = auth.context().user_id();
-        let mut responses = vec![];
-        if parts.is_empty() {
-            responses.push(xml::properties("/", req.as_deref(), |name| {
-                Some(Some(match name {
-                    "resourcetype" => xml::node(name, vec![xml::text("collection", "")]),
-                    "displayname" => xml::text(name, "Calendars"),
-                    "calendar-home-set" => xml::node(name, vec![xml::text("href", "/")]).cal(),
-                    "principal-URL" | "current-user-principal" | "calendar-user-address-set" => {
-                        let e =
-                            xml::node(name, vec![xml::text("href", format!("/principals/{user}"))]);
-                        if xml::is_cal(name) {
-                            e.cal()
-                        } else {
-                            e
-                        }
-                    }
-                    _ => return None,
-                }))
-            }));
-            if r.headers().get("depth").and_then(|h| h.to_str().ok()) != Some("0") {
-                for cal in dav::calendars(tx, user_principal).await.unwrap_or_default() {
-                    responses.push(
-                        calendar_props(
-                            tx,
-                            timezones,
-                            user_principal,
-                            &format!("/{}/", cal.id),
-                            req.as_deref(),
-                            &cal,
-                        )
-                        .await,
-                    );
-                }
-            }
-        } else if parts.len() == 1 {
-            if let Ok(Some(cal)) =
-                dav::calendar(tx, user_principal, parts[0].parse().unwrap_or(0)).await
-            {
-                responses.push(
-                    calendar_props(tx, timezones, user_principal, &path, req.as_deref(), &cal)
-                        .await,
-                );
-                if r.headers().get("depth").and_then(|h| h.to_str().ok()) != Some("0") {
-                    for event in dav::events(tx, user_principal, cal.id, "", "", Some(500))
-                        .await
-                        .unwrap_or_default()
-                    {
-                        if let Ok(event) = serde_json::from_str::<serde_json::Value>(&event) {
-                            let href = format!("/{}/{}.ics", cal.id, ical::text(&event, "uid"));
-                            responses.push(
-                                event_props(tx, user_principal, &href, req.as_deref(), &event)
-                                    .await,
-                            );
-                        }
-                    }
-                }
-            }
-        } else if let Ok(Some(event)) = dav::event(
-            tx,
-            user_principal,
-            parts[0].parse().unwrap_or(0),
-            parts[1].strip_suffix(".ics").unwrap_or(&parts[1]),
-        )
-        .await
-        {
-            if let Ok(event) = serde_json::from_str::<serde_json::Value>(&event) {
-                responses
-                    .push(event_props(tx, user_principal, &path, req.as_deref(), &event).await);
-            }
-        }
+        let Ok(responses) = propfind(tx, user_principal, timezones, &r, req.as_deref()).await
+        else {
+            return read_failed(&r, &c, id);
+        };
         return reply(
             207,
             xml::multistatus(responses, None),
@@ -216,6 +154,64 @@ pub async fn handle(
     reply(405, String::new(), None, c.scheme, id)
 }
 
+async fn propfind(
+    tx: &TxFactory,
+    user_principal: &UserPrincipal,
+    timezones: &timezone::TimezoneCache,
+    request: &Request<Body>,
+    req: Option<&[&str]>,
+) -> Result<Vec<xml::Element>, StatementFailure> {
+    let (path, parts) = MOUNT.path(request);
+    let depth = request.headers().get("depth").and_then(|h| h.to_str().ok()) != Some("0");
+    let mut responses = vec![];
+    if parts.is_empty() {
+        let user = user_principal.user().get();
+        responses.push(xml::properties("/", req, |name| {
+            Some(Some(match name {
+                "resourcetype" => xml::node(name, vec![xml::text("collection", "")]),
+                "displayname" => xml::text(name, "Calendars"),
+                "calendar-home-set" => xml::node(name, vec![xml::text("href", "/")]).cal(),
+                "principal-URL" | "current-user-principal" | "calendar-user-address-set" => {
+                    let e = xml::node(name, vec![xml::text("href", format!("/principals/{user}"))]);
+                    if xml::is_cal(name) {
+                        e.cal()
+                    } else {
+                        e
+                    }
+                }
+                _ => return None,
+            }))
+        }));
+        if depth {
+            for cal in dav::calendars(tx, user_principal).await? {
+                let href = format!("/{}/", cal.id);
+                responses
+                    .push(calendar_props(tx, timezones, user_principal, &href, req, &cal).await?);
+            }
+        }
+    } else if parts.len() == 1 {
+        if let Some(cal) = dav::calendar(tx, user_principal, parts[0].parse().unwrap_or(0)).await? {
+            responses.push(calendar_props(tx, timezones, user_principal, &path, req, &cal).await?);
+            if depth {
+                for event in dav::events(tx, user_principal, cal.id, "", "", Some(500)).await? {
+                    let href = format!("/{}/{}.ics", cal.id, ical::text(&event, "uid"));
+                    responses.push(event_props(tx, user_principal, &href, req, &event).await?);
+                }
+            }
+        }
+    } else if let Some(event) = dav::event(
+        tx,
+        user_principal,
+        parts[0].parse().unwrap_or(0),
+        parts[1].strip_suffix(".ics").unwrap_or(&parts[1]),
+    )
+    .await?
+    {
+        responses.push(event_props(tx, user_principal, &path, req, &event).await?);
+    }
+    Ok(responses)
+}
+
 async fn calendar_props(
     tx: &TxFactory,
     timezones: &timezone::TimezoneCache,
@@ -223,13 +219,13 @@ async fn calendar_props(
     href: &str,
     req: Option<&[&str]>,
     cal: &dav::Calendar,
-) -> xml::Element {
+) -> Result<xml::Element, StatementFailure> {
     let timezone = if req.is_some_and(|r| r.contains(&"calendar-timezone")) {
-        timezones.lookup(tx, user, cal.id, &cal.timezone).await
+        timezones.lookup(tx, user, cal.id, &cal.timezone).await?
     } else {
         None
     };
-    xml::properties(href, req, |name| {
+    Ok(xml::properties(href, req, |name| {
         Some(Some(match name {
             "resourcetype" => xml::node(
                 name,
@@ -251,7 +247,7 @@ async fn calendar_props(
             },
             _ => return None,
         }))
-    })
+    }))
 }
 
 pub fn stored_timezone(tzid: &str, standard: &str) -> String {
@@ -261,55 +257,42 @@ pub fn stored_timezone(tzid: &str, standard: &str) -> String {
 async fn event_attendees(
     tx: &TxFactory,
     user: &UserPrincipal,
-    event_id: i64,
-) -> Vec<ical::Attendee> {
-    if event_id <= 0 {
-        return Vec::new();
-    }
+    event: &serde_json::Value,
+) -> Result<Vec<ical::Attendee>, StatementFailure> {
+    let event_id = event["id"].as_i64().ok_or_else(crate::invalid)?;
     let uid = user.user().get();
-    tx.run_user_read_pipelined(
-        user,
-        sql::DAV_EVENT_ATTENDEES.sql,
-        &[(&event_id, Type::INT8), (&uid, Type::INT8)],
-    )
-    .await
-    .unwrap_or_default()
-    .into_iter()
-    .map(|row| ical::Attendee {
-        email: row.get(0),
-        name: row.get(1),
-        role: row.get(2),
-        status: row.get(3),
-        rsvp: row.get(4),
-    })
-    .collect()
+    tx.run_user_read_contract(user, &sql::DAV_EVENT_ATTENDEES, &[&event_id, &uid])
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(ical::Attendee {
+                email: row.try_get(0).map_err(|_| crate::invalid())?,
+                name: row.try_get(1).map_err(|_| crate::invalid())?,
+                role: row.try_get(2).map_err(|_| crate::invalid())?,
+                status: row.try_get(3).map_err(|_| crate::invalid())?,
+                rsvp: row.try_get(4).map_err(|_| crate::invalid())?,
+            })
+        })
+        .collect()
 }
 
-async fn render_event(tx: &TxFactory, user: &UserPrincipal, event: &serde_json::Value) -> String {
-    let attendees = event_attendees(tx, user, event["id"].as_i64().unwrap_or(0)).await;
-    let raw_overrides = if matches!(ical::text(event, "component_type"), "" | "VEVENT")
+async fn render_event(
+    tx: &TxFactory,
+    user: &UserPrincipal,
+    event: &serde_json::Value,
+) -> Result<String, StatementFailure> {
+    let attendees = event_attendees(tx, user, event).await?;
+    let mut overrides = vec![];
+    if matches!(ical::text(event, "component_type"), "" | "VEVENT")
         && !ical::text(event, "rrule").is_empty()
     {
-        dav::overrides(
-            tx,
-            user,
-            event["calendar_id"].as_i64().unwrap_or(0),
-            ical::text(event, "uid"),
-        )
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|s| serde_json::from_str(&s).ok())
-        .collect::<Vec<serde_json::Value>>()
-    } else {
-        vec![]
-    };
-    let mut overrides = Vec::with_capacity(raw_overrides.len());
-    for ov in raw_overrides {
-        let ov_att = event_attendees(tx, user, ov["id"].as_i64().unwrap_or(0)).await;
-        overrides.push((ov, ov_att));
+        let calendar = event["calendar_id"].as_i64().ok_or_else(crate::invalid)?;
+        for ov in dav::overrides(tx, user, calendar, ical::text(event, "uid")).await? {
+            let ov_att = event_attendees(tx, user, &ov.event).await?;
+            overrides.push((ov.event, ov_att));
+        }
     }
-    ical::render(event, &attendees, &overrides)
+    Ok(ical::render(event, &attendees, &overrides))
 }
 
 async fn event_props(
@@ -318,13 +301,13 @@ async fn event_props(
     href: &str,
     req: Option<&[&str]>,
     event: &serde_json::Value,
-) -> xml::Element {
+) -> Result<xml::Element, StatementFailure> {
     let data = if req.is_some_and(|r| r.contains(&"calendar-data")) {
-        render_event(tx, user, event).await
+        render_event(tx, user, event).await?
     } else {
         String::new()
     };
-    xml::properties(href, req, |name| {
+    Ok(xml::properties(href, req, |name| {
         Some(Some(match name {
             "resourcetype" => xml::text(name, ""),
             "displayname" => {
@@ -347,5 +330,5 @@ async fn event_props(
             "calendar-data" => xml::property(name, &data),
             _ => return None,
         }))
-    })
+    }))
 }

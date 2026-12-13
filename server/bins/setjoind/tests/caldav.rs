@@ -6,6 +6,21 @@ mod dav_checks;
 mod dav_live;
 
 #[tokio::test]
+async fn incomplete_sync_returns_no_token() -> Result<(), common::BoxError> {
+    caldav_oracle::run("sync", "success", Some("read-delta")).await
+}
+
+#[tokio::test]
+async fn create_rolls_back_without_a_stored_etag() -> Result<(), common::BoxError> {
+    caldav_oracle::run("put", "success", Some("missing-etag")).await
+}
+
+#[tokio::test]
+async fn update_rolls_back_without_a_stored_etag() -> Result<(), common::BoxError> {
+    caldav_oracle::run("put", "update", Some("missing-etag")).await
+}
+
+#[tokio::test]
 async fn options_success() -> Result<(), common::BoxError> {
     caldav_oracle::run("options", "success", None).await
 }
@@ -64,6 +79,142 @@ async fn get_recurring() -> Result<(), common::BoxError> {
 async fn get_fold() -> Result<(), common::BoxError> {
     caldav_oracle::run("get", "fold", None).await
 }
+
+macro_rules! read_failure {
+    ($name:ident, $route:literal, $label:literal, $fault:literal) => {
+        #[tokio::test]
+        async fn $name() -> Result<(), common::BoxError> {
+            caldav_oracle::run($route, $label, Some($fault)).await
+        }
+    };
+}
+
+read_failure!(
+    multiget_rejects_a_late_event_error,
+    "multiget",
+    "success",
+    "read-late"
+);
+read_failure!(
+    query_rejects_a_late_event_error,
+    "query",
+    "success",
+    "read-late"
+);
+read_failure!(
+    propfind_rejects_a_late_event_error,
+    "propfind",
+    "members",
+    "read-late"
+);
+read_failure!(
+    query_rejects_an_unloaded_event,
+    "query",
+    "success",
+    "read-unloaded"
+);
+read_failure!(
+    multiget_rejects_unloaded_attendees,
+    "multiget",
+    "success",
+    "read-attendees"
+);
+read_failure!(
+    propfind_rejects_unloaded_attendees,
+    "propfind",
+    "members",
+    "read-attendees"
+);
+read_failure!(
+    query_rejects_an_unloaded_title,
+    "query",
+    "success",
+    "read-title"
+);
+read_failure!(
+    get_rejects_a_broken_recurrence_id,
+    "get",
+    "recurring",
+    "read-recurrence"
+);
+read_failure!(
+    put_rejects_a_broken_recurrence_id_before_mutating,
+    "put",
+    "recurring",
+    "read-recurrence"
+);
+read_failure!(
+    get_rejects_unloaded_overrides,
+    "get",
+    "recurring",
+    "read-overrides"
+);
+read_failure!(
+    get_rejects_a_failed_event_lookup,
+    "get",
+    "success",
+    "read-event"
+);
+read_failure!(
+    put_rejects_a_failed_event_lookup,
+    "put",
+    "update",
+    "read-event"
+);
+read_failure!(
+    delete_rejects_a_failed_event_lookup,
+    "delete",
+    "success",
+    "read-event"
+);
+read_failure!(
+    propfind_rejects_a_failed_event_lookup,
+    "propfind",
+    "event",
+    "read-event"
+);
+read_failure!(
+    home_rejects_a_failed_calendar_list,
+    "propfind",
+    "success",
+    "read-calendar"
+);
+read_failure!(
+    query_rejects_a_failed_calendar_lookup,
+    "query",
+    "success",
+    "read-calendar"
+);
+read_failure!(
+    sync_rejects_a_failed_calendar_lookup,
+    "sync",
+    "success",
+    "read-calendar"
+);
+read_failure!(
+    freebusy_rejects_a_broken_interval_after_a_valid_one,
+    "freebusy",
+    "success",
+    "read-busy-interval"
+);
+read_failure!(
+    freebusy_rejects_failed_intervals,
+    "freebusy",
+    "success",
+    "read-busy"
+);
+read_failure!(
+    freebusy_rejects_a_failed_calendar_lookup,
+    "freebusy",
+    "success",
+    "read-calendar"
+);
+read_failure!(
+    propfind_rejects_a_failed_timezone_lookup,
+    "propfind",
+    "timezone-owned",
+    "read-timezone"
+);
 
 #[tokio::test]
 async fn report_query_success() -> Result<(), common::BoxError> {
@@ -348,6 +499,11 @@ async fn hardening_mkcalendar_limit_invalid_input() -> Result<(), common::BoxErr
 #[tokio::test]
 async fn calendar_entitlement_denied() -> Result<(), common::BoxError> {
     caldav_oracle::run("entitlement", "denied", None).await
+}
+
+#[tokio::test]
+async fn timezone_cache_discards_an_incomplete_refresh() -> Result<(), common::BoxError> {
+    caldav_oracle::run("propfind", "timezone-cache", Some("partial-catalog")).await
 }
 
 #[tokio::test]

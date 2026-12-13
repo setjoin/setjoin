@@ -62,6 +62,9 @@ impl Call<'_> {
                 path.strip_prefix("/carddav").ok_or("missing DAV mount")?,
             );
         }
+        if matches!(self.fault, Some("missing-etag" | "read-delta")) {
+            return empty(reply, 500, &[]);
+        }
         if self.route == "entitlement" {
             changes.blocked(self.a.user, "contacts");
             return forbidden(reply, path);
@@ -87,7 +90,17 @@ impl Call<'_> {
             }
             return Ok(());
         }
-        if self.label == "db-fault" {
+        if matches!(
+            self.label,
+            "db-fault"
+                | "bad-json"
+                | "bad-resource"
+                | "unloaded"
+                | "late-read"
+                | "book-fault"
+                | "directory-fault"
+                | "missing-revision"
+        ) {
             return empty(reply, 500, &[]);
         }
         if matches!(self.label, "unaccounted" | "bad-accounting") {
@@ -122,23 +135,15 @@ impl Call<'_> {
             ("unsupported", "head") => empty_head(reply, 405),
             ("unsupported", _) => empty(reply, 405, &[]),
             ("gal-put" | "gal-delete", _) => read_only(reply),
-            ("get", "cross-tenant" | "invalid-input" | "bad-json")
+            ("get", "cross-tenant" | "invalid-input")
             | ("gal-get" | "gal-propfind", "cross-tenant" | "invalid-input")
             | ("gal-get", "disabled" | "hidden" | "guest")
             | ("gal-get" | "gal-propfind" | "gal-query" | "gal-multiget" | "gal-sync", "gal-off")
             | ("query" | "sync" | "put" | "put-update" | "delete", "cross-tenant")
-            | ("delete", "invalid-input" | "bad-path" | "repeat" | "bad-json") => {
-                empty(reply, 404, &[])
-            }
+            | ("delete", "invalid-input" | "bad-path" | "repeat") => empty(reply, 404, &[]),
             ("put", "bad-path") => empty(reply, 409, &[]),
             ("put" | "put-update" | "delete", "if-none" | "if-match" | "if-match-missing") => {
                 empty(reply, 412, &[])
-            }
-            ("put-update", "bad-json") => {
-                // An unreadable existing contact cannot be overwritten. A
-                // duplicate create is rejected by the reducer, preserving it.
-                changes.commands.push("carddav-put-create");
-                empty(reply, 400, &[])
             }
             (
                 "query" | "multiget" | "gal-query" | "gal-multiget" | "put" | "put-update",

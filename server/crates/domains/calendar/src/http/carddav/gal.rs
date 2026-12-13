@@ -85,11 +85,10 @@ async fn rows(
     id: Option<i64>,
     text: &str,
     limit: Option<i64>,
-) -> Vec<Value> {
-    match gal {
-        Some(port) => port.search_users(user, id, text, limit).await,
-        None => Vec::new(),
-    }
+) -> Result<Vec<Value>, setjoin_pg::StatementFailure> {
+    gal.ok_or_else(crate::invalid)?
+        .search_users(user, id, text, limit)
+        .await
 }
 async fn record(tx: &TxFactory, user: &UserPrincipal, rows: &[Value]) {
     let ids = rows
@@ -136,7 +135,9 @@ pub(super) async fn get(
     let Some(member) = member(&parts[1]) else {
         return reply(404, String::new(), None, c.scheme, id);
     };
-    let rows = rows(gal, user, Some(member), "", None).await;
+    let Ok(rows) = rows(gal, user, Some(member), "", None).await else {
+        return reply(500, String::new(), None, c.scheme, id);
+    };
     let Some(row) = rows.first() else {
         return reply(404, String::new(), None, c.scheme, id);
     };
@@ -182,7 +183,9 @@ pub(super) async fn propfind(
             "Company directory (read-only)",
         ));
         if depth {
-            let rows = rows(gal, user, None, "", None).await;
+            let Ok(rows) = rows(gal, user, None, "", None).await else {
+                return reply(500, String::new(), None, c.scheme, id);
+            };
             record(tx, user, &rows).await;
             for row in rows {
                 responses.push(props(
@@ -196,7 +199,9 @@ pub(super) async fn propfind(
         let Some(member) = member(&parts[1]) else {
             return reply(404, String::new(), None, c.scheme, id);
         };
-        let rows = rows(gal, user, Some(member), "", None).await;
+        let Ok(rows) = rows(gal, user, Some(member), "", None).await else {
+            return reply(500, String::new(), None, c.scheme, id);
+        };
         let Some(row) = rows.first() else {
             return reply(404, String::new(), None, c.scheme, id);
         };
@@ -268,8 +273,14 @@ pub(super) async fn report(
         let Some(operation) = random_operation() else {
             return reply(503, String::new(), None, c.scheme, id);
         };
-        let raw = match carddav::gal_sync(tx, user, micros, count, operation).await {
-            CommandOutcome::Committed(raw) => raw,
+        let changes = match carddav::gal_sync(tx, user, micros, count, operation).await {
+            CommandOutcome::Committed(carddav::GalSync::Missing) => {
+                return reply(404, String::new(), None, c.scheme, id)
+            }
+            CommandOutcome::Committed(carddav::GalSync::Resync) => {
+                return report::invalid_token(c, id)
+            }
+            CommandOutcome::Committed(carddav::GalSync::Changes(changes)) => changes,
             CommandOutcome::Unknown { operation } => {
                 return crate::http::unknown_outcome(
                     &setjoin_pg::operation_hex(operation),
@@ -279,41 +290,29 @@ pub(super) async fn report(
             }
             CommandOutcome::RolledBack(_) => return reply(500, String::new(), None, c.scheme, id),
         };
-        if raw.is_empty() {
-            return reply(404, String::new(), None, c.scheme, id);
-        }
-        let Ok(changes) = serde_json::from_str::<Value>(&raw) else {
-            return reply(500, String::new(), None, c.scheme, id);
-        };
-        if changes["resync"] == true {
-            return report::invalid_token(c, id);
-        }
         let mut responses = vec![];
-        for row in changes["changed"].as_array().into_iter().flatten() {
+        for row in changes.changed {
             responses.push(caldav_xml::response(
-                &format!("/carddav/gal/u{}.vcf", row["id"].as_i64().unwrap_or(0)),
-                vec![xml::text("getetag", format!("\"{}\"", string(row, "etag")))],
+                &format!("/carddav/gal/u{}.vcf", row.id),
+                vec![xml::text("getetag", format!("\"{}\"", row.etag))],
                 vec![],
                 false,
             ));
         }
-        for row in changes["removed"].as_array().into_iter().flatten() {
+        for row in changes.removed {
             responses.push(xml::node(
                 "response",
                 vec![
-                    xml::text(
-                        "href",
-                        format!("/carddav/gal/u{}.vcf", row["id"].as_i64().unwrap_or(0)),
-                    ),
+                    xml::text("href", format!("/carddav/gal/u{}.vcf", row.id)),
                     xml::text("status", "HTTP/1.1 404 Not Found"),
                 ],
             ));
         }
         let token = format!(
             "{}gal/{}-{}",
-            report::TOKEN,
-            changes["newMicros"].as_i64().unwrap_or(0),
-            changes["newCount"].as_i64().unwrap_or(0)
+            super::super::dav_wire::SYNC_TOKEN,
+            changes.new_micros,
+            changes.new_count
         );
         return reply(
             207,
@@ -323,13 +322,10 @@ pub(super) async fn report(
             id,
         );
     }
-    if carddav::primary_mailbox(tx, user)
-        .await
-        .ok()
-        .flatten()
-        .is_none()
-    {
-        return reply(404, String::new(), None, c.scheme, id);
+    match carddav::primary_mailbox(tx, user).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return reply(404, String::new(), None, c.scheme, id),
+        Err(_) => return reply(500, String::new(), None, c.scheme, id),
     }
     let req = xml::requested(Some(&root));
     let mut selected = vec![];
@@ -338,8 +334,11 @@ pub(super) async fn report(
             let value = href.text.trim().trim_matches('/');
             let value = value.strip_prefix("carddav/").unwrap_or(value);
             let value = value.strip_prefix("gal/").unwrap_or(value);
-            if let Some(id) = member(value) {
-                selected.extend(rows(gal, user, Some(id), "", None).await);
+            if let Some(member_id) = member(value) {
+                let Ok(batch) = rows(gal, user, Some(member_id), "", None).await else {
+                    return reply(500, String::new(), None, c.scheme, id);
+                };
+                selected.extend(batch);
             }
         }
     } else {
@@ -356,7 +355,10 @@ pub(super) async fn report(
                     .find(|n| n.name == "text-match" && n.ns == xml::CARD)
             })
             .map_or("", |n| n.text.as_str());
-        selected = rows(gal, user, None, text, Some(1000)).await;
+        let Ok(batch) = rows(gal, user, None, text, Some(1000)).await else {
+            return reply(500, String::new(), None, c.scheme, id);
+        };
+        selected = batch;
     }
     record(tx, user, &selected).await;
     let responses = selected

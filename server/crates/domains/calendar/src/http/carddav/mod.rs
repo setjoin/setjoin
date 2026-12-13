@@ -23,7 +23,7 @@ pub trait CardDavGalPort: Send + Sync {
         id: Option<i64>,
         text: &'a str,
         limit: Option<i64>,
-    ) -> BoxFuture<'a, Vec<serde_json::Value>>;
+    ) -> BoxFuture<'a, Result<Vec<serde_json::Value>, setjoin_pg::StatementFailure>>;
 }
 
 const MOUNT: Mount = Mount("/carddav");
@@ -107,15 +107,22 @@ pub async fn handle(
             return reply(404, String::new(), None, c.scheme, id);
         }
         let uid = parts[1].strip_suffix(".vcf").unwrap_or(&parts[1]);
-        let contact = carddav::get_contact(tx, user_principal, parts[0].parse().unwrap_or(0), uid)
-            .await
-            .ok()
-            .flatten();
-        let Some((data, etag)) =
-            contact.and_then(|c| contacts_vcard::render(&c.row).map(|data| (data, c.etag)))
-        else {
-            return reply(404, String::new(), None, c.scheme, id);
+        let contact = match carddav::get_contact(
+            tx,
+            user_principal,
+            parts[0].parse().unwrap_or(0),
+            uid,
+        )
+        .await
+        {
+            Ok(Some(contact)) => contact,
+            Ok(None) => return reply(404, String::new(), None, c.scheme, id),
+            Err(_) => return reply(500, String::new(), None, c.scheme, id),
         };
+        let Some(data) = contacts_vcard::render(&contact.row) else {
+            return reply(500, String::new(), None, c.scheme, id);
+        };
+        let etag = contact.etag;
         let mut response = reply(200, data, Some("text/vcard; charset=utf-8"), c.scheme, id);
         if let Ok(etag) = format!("\"{etag}\"").parse() {
             response.headers_mut().insert("etag", etag);
@@ -197,7 +204,10 @@ pub async fn handle(
                 }))
             }));
             if r.headers().get("depth").and_then(|h| h.to_str().ok()) != Some("0") {
-                for book in carddav::books(tx, user_principal).await.unwrap_or_default() {
+                let Ok(books) = carddav::books(tx, user_principal).await else {
+                    return reply(500, String::new(), None, c.scheme, id);
+                };
+                for book in books {
                     responses.push(book_props(
                         &format!("/carddav/{}/", book.id),
                         req.as_deref(),
@@ -205,10 +215,10 @@ pub async fn handle(
                         &book.description,
                     ));
                 }
-                if flag(tx, "feature.gal_carddav", false)
-                    .await
-                    .unwrap_or(false)
-                {
+                let Ok(enabled) = flag(tx, "feature.gal_carddav", false).await else {
+                    return reply(500, String::new(), None, c.scheme, id);
+                };
+                if enabled {
                     responses.push(book_props(
                         "/carddav/gal/",
                         req.as_deref(),
@@ -218,9 +228,11 @@ pub async fn handle(
                 }
             }
         } else if parts.len() == 1 {
-            if let Ok(Some(book)) =
-                carddav::book(tx, user_principal, parts[0].parse().unwrap_or(0)).await
-            {
+            let Ok(book) = carddav::book(tx, user_principal, parts[0].parse().unwrap_or(0)).await
+            else {
+                return reply(500, String::new(), None, c.scheme, id);
+            };
+            if let Some(book) = book {
                 responses.push(book_props(
                     &format!("/carddav/{}/", book.id),
                     req.as_deref(),
@@ -228,34 +240,38 @@ pub async fn handle(
                     &book.description,
                 ));
                 if r.headers().get("depth").and_then(|h| h.to_str().ok()) != Some("0") {
-                    let contacts = carddav::list_contacts(tx, user_principal, book.id)
-                        .await
-                        .unwrap_or_default();
-                    let rendered = contacts
-                        .iter()
-                        .map(|c| contacts_vcard::render(&c.row))
-                        .collect::<Option<Vec<_>>>();
-                    if let Some(rendered) = rendered {
-                        for (contact, data) in contacts.iter().zip(rendered) {
-                            responses.push(contact_props(
-                                &format!("/carddav/{}/{}.vcf", book.id, contact.row.uid),
-                                req.as_deref(),
-                                contact,
-                                &data,
-                            ));
-                        }
+                    let Ok(contacts) = carddav::list_contacts(tx, user_principal, book.id).await
+                    else {
+                        return reply(500, String::new(), None, c.scheme, id);
+                    };
+                    for contact in contacts {
+                        let Some(data) = contacts_vcard::render(&contact.row) else {
+                            return reply(500, String::new(), None, c.scheme, id);
+                        };
+                        responses.push(contact_props(
+                            &format!("/carddav/{}/{}.vcf", book.id, contact.row.uid),
+                            req.as_deref(),
+                            &contact,
+                            &data,
+                        ));
                     }
                 }
             }
-        } else if let Ok(Some(contact)) = carddav::get_contact(
-            tx,
-            user_principal,
-            parts[0].parse().unwrap_or(0),
-            parts[1].strip_suffix(".vcf").unwrap_or(&parts[1]),
-        )
-        .await
-        {
-            if let Some(data) = contacts_vcard::render(&contact.row) {
+        } else {
+            let Ok(contact) = carddav::get_contact(
+                tx,
+                user_principal,
+                parts[0].parse().unwrap_or(0),
+                parts[1].strip_suffix(".vcf").unwrap_or(&parts[1]),
+            )
+            .await
+            else {
+                return reply(500, String::new(), None, c.scheme, id);
+            };
+            if let Some(contact) = contact {
+                let Some(data) = contacts_vcard::render(&contact.row) else {
+                    return reply(500, String::new(), None, c.scheme, id);
+                };
                 responses.push(contact_props(
                     &format!("/carddav{path}"),
                     req.as_deref(),

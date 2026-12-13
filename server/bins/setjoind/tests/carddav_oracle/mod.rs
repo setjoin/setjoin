@@ -120,7 +120,7 @@ impl Driver<'_> {
 
 pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Result<(), BoxError> {
     let _lock = SERIAL.lock().await;
-    let Some(db) = Db::for_case("cal5-http") else {
+    let Some(mut db) = Db::for_case("cal5-http") else {
         return Ok(());
     };
     let owner = std::sync::Arc::new(db.connect().await?);
@@ -169,10 +169,21 @@ pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Resul
                 addresses='[{"type":"home","street":"One; Street","city":"Paris","code":"75001"}]',
                 urls='[{"type":"work","url":"https://example.test"}]' WHERE id=2"#).await?;
         }
-        if label == "bad-json" {
-            owner
-                .batch_execute("UPDATE contacts SET emails='[1]'::jsonb WHERE id=2")
-                .await?;
+        if matches!(route, "query" | "multiget" | "propfind")
+            && matches!(label, "bad-json" | "unloaded" | "late-read")
+        {
+            owner.execute(
+                "INSERT INTO contacts(id,addressbook_id,vcard_uid,display_name,etag)
+                 VALUES(4,$1,'cal5-later','Z later contact','later')",
+                &[&BOOK],
+            ).await?;
+        }
+        if matches!(label, "bad-json" | "bad-resource") {
+            let contact = if matches!(route, "query" | "multiget") || (route == "propfind" && label == "bad-json") { 4_i64 } else { 2 };
+            owner.execute(
+                "UPDATE contacts SET emails='[1]'::jsonb WHERE id=$1 AND addressbook_id=$2",
+                &[&contact, &BOOK],
+            ).await?;
         }
         if label == "photo" || label == "full-profile" {
             // Seed admission under the actual uploader. Directory photos
@@ -288,6 +299,24 @@ pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Resul
         }
         restore.extend(faults::install(&owner, route, label).await?);
         restore.extend(install_fault(&owner, fault).await?);
+        let fault_column = match label {
+            "unloaded" => Some(("contacts", "display_name", "NULLIF(display_name,'Z later contact')")),
+            "late-read" => Some(("contacts", "etag", "CASE WHEN id=4 THEN (1/(id-4))::text ELSE etag END")),
+            "book-fault" => Some(("addressbooks", "name", "(1/(id-id))::text")),
+            "directory-fault" if route == "gal-get" => Some(("users", "updated_at", "to_timestamp(1/(id-id))")),
+            "directory-fault" => Some(("users", "updated_at", "CASE WHEN first_name='Alice' THEN to_timestamp(1/(id-id)) ELSE updated_at END")),
+            "missing-revision" => Some(("users", "updated_at", "CASE WHEN first_name='Alice' THEN NULL ELSE updated_at END")),
+            _ => None,
+        };
+        if let Some((table, column, expression)) = fault_column {
+            crate::dav_checks::read_fault(&owner, &mut db, &mut restore, table, column, expression).await?;
+        }
+        if fault == Some("read-delta") {
+            crate::dav_checks::incomplete_sync(&owner, route == "gal-sync", &mut restore).await?;
+        }
+        if fault == Some("missing-etag") {
+            crate::dav_checks::missing_etag(&owner, "contacts", &mut restore).await?;
+        }
         let app = db.app.as_deref().unwrap_or(&db.dsn);
         let cut = match fault {
             Some("commit-before") => Some(common::commit::CommitCut::BeforeCommit),
@@ -349,7 +378,7 @@ pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Resul
             drop(executable);
             return result;
         }
-        let spec = spec::spec(
+        let mut spec = spec::spec(
             route,
             label,
             a.user,
@@ -359,6 +388,9 @@ pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Resul
                 b.user
             },
         );
+        if matches!(fault, Some("missing-etag" | "read-delta")) {
+            spec.wanted = 500;
+        }
         let request = RequestData::new(spec.method, &spec.path, &spec.body, &spec.headers)?;
         if spec.repeat {
             driver.exchange(&request, route, "success", None).await?;

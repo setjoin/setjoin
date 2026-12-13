@@ -1,12 +1,11 @@
 //! CalDAV REPORT handlers: sync-collection, free-busy-query, calendar-multiget,
 //! and calendar-query with recursive nested comp-filter time-range extraction (#302).
 use super::super::{Body, RequestContext};
-use super::{read_body, reply, xml, MOUNT};
+use super::{read_body, read_failed, reply, xml, MOUNT};
 use hyper::{Request, Response};
-use serde_json::Value;
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_contracts::ids::MailboxId;
-use setjoin_http_wire::problem::Problem;
+use setjoin_pg::StatementFailure;
 use std::collections::HashSet;
 
 fn instant(value: &str) -> String {
@@ -38,18 +37,6 @@ fn invalid_token(c: &RequestContext<'_>, id: String) -> Response<Body> {
         c.scheme,
         id,
     )
-}
-
-fn failure(r: &Request<Body>, c: &RequestContext<'_>, id: String) -> Response<Body> {
-    let body = Problem::new(500, "request failed")
-        .instance(r.uri().path())
-        .body();
-    let mut response = reply(500, body, Some("application/problem+json"), c.scheme, id);
-    response.headers_mut().insert(
-        "content-language",
-        hyper::header::HeaderValue::from_static("en"),
-    );
-    response
 }
 
 /// Recursively extract the first `<C:time-range>` inside nested `<C:comp-filter>`
@@ -107,7 +94,6 @@ pub(super) async fn handle(
     c: &RequestContext<'_>,
     id: String,
 ) -> Response<Body> {
-    let mailbox = auth.context().mailbox_id();
     let client_ip = c.client_ip.to_string();
     let bytes = match read_body(r, 1 << 20).await {
         Ok(b) => b,
@@ -147,12 +133,10 @@ pub(super) async fn handle(
         if parts.first().is_none_or(|s| s.parse::<i64>().is_err()) {
             return reply(404, String::new(), None, c.scheme, id);
         }
-        let Some(cal) = crate::dav::calendar(tx, user, calendar)
-            .await
-            .ok()
-            .flatten()
-        else {
-            return reply(404, String::new(), None, c.scheme, id);
+        let cal = match crate::dav::calendar(tx, user, calendar).await {
+            Ok(Some(cal)) => cal,
+            Ok(None) => return reply(404, String::new(), None, c.scheme, id),
+            Err(_) => return read_failed(r, c, id),
         };
         let token = root
             .children
@@ -169,241 +153,54 @@ pub(super) async fn handle(
             .mint_mailbox_from_authorized(auth, cal_mb_id, &client_ip)
             .await
         else {
-            return failure(r, c, id);
+            return read_failed(r, c, id);
         };
         let Ok(cal_cap) = mb_principal.require_manage_calendar() else {
             return reply(404, String::new(), None, c.scheme, id);
         };
-        let changes = match crate::dav::sync(tx, &cal_cap, cal.id, &since).await {
-            Ok(Some(raw)) => serde_json::from_str::<Value>(&raw).ok(),
+        let raw = match crate::dav::sync(tx, &cal_cap, cal.id, &since).await {
+            Ok(Some(raw)) => raw,
             Ok(None) => return reply(404, String::new(), None, c.scheme, id),
-            Err(_) => return failure(r, c, id),
+            Err(_) => return read_failed(r, c, id),
         };
-        let Some(changes) = changes else {
-            return failure(r, c, id);
+        let response = match super::super::dav_wire::sync_response(
+            &raw,
+            |uid| format!("/{calendar}/{uid}.ics"),
+            xml::multistatus,
+        ) {
+            Ok(Some(delta)) => delta,
+            Ok(None) => return invalid_token(c, id),
+            Err(_) => return read_failed(r, c, id),
         };
-        if changes["resync"] == true {
-            return invalid_token(c, id);
-        }
-        let mut responses = vec![];
-        if let Some(changed) = changes["changed"].as_array() {
-            for ch in changed {
-                let href = format!("/{calendar}/{}.ics", ch["uid"].as_str().unwrap_or(""));
-                responses.push(xml::response(
-                    &href,
-                    vec![xml::text(
-                        "getetag",
-                        format!("\"{}\"", ch["etag"].as_str().unwrap_or("")),
-                    )],
-                    vec![],
-                    false,
-                ));
-            }
-        }
-        if let Some(removed) = changes["removed"].as_array() {
-            for uid in removed {
-                responses.push(xml::node(
-                    "response",
-                    vec![
-                        xml::text(
-                            "href",
-                            format!("/{calendar}/{}.ics", uid.as_str().unwrap_or("")),
-                        ),
-                        xml::text("status", "HTTP/1.1 404 Not Found"),
-                    ],
-                ));
-            }
-        }
-        let seq = changes["newToken"]
-            .as_str()
-            .unwrap_or("")
-            .parse::<i64>()
-            .unwrap_or(0);
-        let token = format!("https://setjoin.invalid/ns/sync/{seq}");
         return reply(
             207,
-            xml::multistatus(responses, Some(&token)),
+            response,
             Some("application/xml; charset=utf-8"),
             c.scheme,
             id,
         );
     }
-    if freebusy {
-        let mut responses = vec![];
-        let range = root
-            .children
-            .iter()
-            .find(|n| n.name == "time-range" && n.ns == xml::CAL);
-        if let Some(range) = range {
-            let start = instant(range.attr("start"));
-            let end = instant(range.attr("end"));
-            if !start.is_empty() && !end.is_empty() {
-                if let Some(cal) = crate::dav::calendar(tx, user, calendar)
-                    .await
-                    .ok()
-                    .flatten()
-                {
-                    let uid = user.user().get();
-                    let raw = if let Ok(mb_id) = MailboxId::new(mailbox) {
-                        if let Ok(mb_principal) = tx
-                            .mint_mailbox_from_authorized(auth, mb_id, &client_ip)
-                            .await
-                        {
-                            if let Ok(read_cap) = mb_principal.require_read() {
-                                tx.run_mailbox_read_pipelined(
-                                    &read_cap,
-                                    crate::sql::DAV_FREE_BUSY.sql,
-                                    &[
-                                        (&mailbox, setjoin_pg::Type::INT8),
-                                        (&calendar, setjoin_pg::Type::INT8),
-                                        (&uid, setjoin_pg::Type::INT8),
-                                        (&start, setjoin_pg::Type::TEXT),
-                                        (&end, setjoin_pg::Type::TEXT),
-                                    ],
-                                )
-                                .await
-                                .ok()
-                                .and_then(|rows| {
-                                    rows.first().and_then(|r| r.try_get::<_, String>(0).ok())
-                                })
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(results) = raw
-                        .as_deref()
-                        .and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok())
-                    {
-                        let want_owner = cal.mailbox.to_string();
-                        let owner_email = tx
-                            .run_user_read_pipelined(
-                                user,
-                                crate::sql::DAV_OWNER_EMAIL.sql,
-                                &[
-                                    (&cal.mailbox, setjoin_pg::Type::INT8),
-                                    (&uid, setjoin_pg::Type::INT8),
-                                ],
-                            )
-                            .await
-                            .ok()
-                            .and_then(|rows| {
-                                rows.first().and_then(|r| r.try_get::<_, String>(0).ok())
-                            })
-                            .unwrap_or_default();
-                        if !owner_email.is_empty() {
-                            for entry in results {
-                                // Fail-closed echo verification: only emit the requested owner mailbox.
-                                if entry["userId"].as_str() != Some(want_owner.as_str()) {
-                                    continue;
-                                }
-                                let intervals = entry["intervals"]
-                                    .as_array()
-                                    .map(Vec::as_slice)
-                                    .unwrap_or(&[]);
-                                let ical = super::ical::vfreebusy(intervals);
-                                responses.push(xml::response(
-                                    &format!("mailto:{owner_email}"),
-                                    vec![xml::property("calendar-data", ical)],
-                                    vec![],
-                                    false,
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        return reply(
-            207,
-            xml::multistatus(responses, None),
-            Some("application/xml; charset=utf-8"),
-            c.scheme,
-            id,
-        );
-    }
-    let req = xml::requested(Some(&root));
-    if multiget {
-        if calendar > 0
-            && crate::dav::calendar(tx, user, calendar)
-                .await
-                .ok()
-                .flatten()
-                .is_none()
-        {
-            return reply(404, String::new(), None, c.scheme, id);
-        }
-        let mut seen = HashSet::new();
-        let mut responses = vec![];
-        for href in root.children.iter().filter(|n| n.name == "href") {
-            let Some((href_cal, uid)) = parse_event_href(&href.text) else {
-                continue;
-            };
-            if calendar > 0 && href_cal != calendar {
-                continue;
-            }
-            if !seen.insert((href_cal, uid.clone())) {
-                continue;
-            }
-            if let Ok(Some(raw)) = crate::dav::event(tx, user, href_cal, &uid).await {
-                if let Ok(event) = serde_json::from_str::<Value>(&raw) {
-                    let item_href = format!("/{href_cal}/{uid}.ics");
-                    responses.push(
-                        super::event_props(tx, user, &item_href, req.as_deref(), &event).await,
-                    );
-                }
-            }
-        }
-        return reply(
-            207,
-            xml::multistatus(responses, None),
-            Some("application/xml; charset=utf-8"),
-            c.scheme,
-            id,
-        );
-    }
-    let mut range = None;
-    let mut comp_types = Vec::new();
-    if let Some(filter) = root.child("filter") {
-        extract_query_filters(filter, &mut range, &mut comp_types);
-    }
-    let after = range.map_or_else(String::new, |r| instant(r.attr("start")));
-    let before = range.map_or_else(String::new, |r| instant(r.attr("end")));
-    let calendars = if calendar > 0 {
-        match crate::dav::calendar(tx, user, calendar)
-            .await
-            .ok()
-            .flatten()
-        {
-            Some(cal) => vec![cal],
-            None => return reply(404, String::new(), None, c.scheme, id),
-        }
+    let responses = if freebusy {
+        free_busy(tx, auth, user, &client_ip, calendar, &root).await
     } else {
-        crate::dav::calendars(tx, user).await.unwrap_or_default()
-    };
-    let mut responses = vec![];
-    for cal in calendars {
-        for event in crate::dav::events(tx, user, cal.id, &after, &before, None)
-            .await
-            .unwrap_or_default()
-        {
-            if let Ok(event) = serde_json::from_str::<Value>(&event) {
-                if !comp_types.is_empty() {
-                    let kind = super::ical::text(&event, "component_type");
-                    let kind = if kind.is_empty() { "VEVENT" } else { kind };
-                    if !comp_types.iter().any(|wanted| wanted == kind) {
-                        continue;
-                    }
-                }
-                let href = format!("/{}/{}.ics", cal.id, super::ical::text(&event, "uid"));
-                responses.push(super::event_props(tx, user, &href, req.as_deref(), &event).await);
+        let target = if calendar > 0 {
+            match crate::dav::calendar(tx, user, calendar).await {
+                Ok(Some(cal)) => Some(cal),
+                Ok(None) => return reply(404, String::new(), None, c.scheme, id),
+                Err(_) => return read_failed(r, c, id),
             }
+        } else {
+            None
+        };
+        if multiget {
+            multiget_events(tx, user, calendar, &root).await
+        } else {
+            query_events(tx, user, target, &root).await
         }
-    }
+    };
+    let Ok(responses) = responses else {
+        return read_failed(r, c, id);
+    };
     reply(
         207,
         xml::multistatus(responses, None),
@@ -411,6 +208,163 @@ pub(super) async fn handle(
         c.scheme,
         id,
     )
+}
+
+async fn free_busy(
+    tx: &TxFactory,
+    auth: &setjoin_authz::Authorized,
+    user: &UserPrincipal,
+    client_ip: &str,
+    calendar: i64,
+    root: &xml::Input,
+) -> Result<Vec<xml::Element>, StatementFailure> {
+    let Some(range) = root
+        .children
+        .iter()
+        .find(|n| n.name == "time-range" && n.ns == xml::CAL)
+    else {
+        return Ok(vec![]);
+    };
+    let start = instant(range.attr("start"));
+    let end = instant(range.attr("end"));
+    if start.is_empty() || end.is_empty() {
+        return Ok(vec![]);
+    }
+    let Some(cal) = crate::dav::calendar(tx, user, calendar).await? else {
+        return Ok(vec![]);
+    };
+    let mailbox = auth.context().mailbox_id();
+    let Ok(mb_id) = MailboxId::new(mailbox) else {
+        return Ok(vec![]);
+    };
+    let principal = match tx
+        .mint_mailbox_from_authorized(auth, mb_id, client_ip)
+        .await
+    {
+        Ok(principal) => principal,
+        Err(setjoin_authz::principals::PrincipalError::Unavailable(_)) => {
+            return Err(crate::invalid())
+        }
+        Err(_) => return Ok(vec![]),
+    };
+    let Ok(read) = principal.require_read() else {
+        return Ok(vec![]);
+    };
+    let uid = user.user().get();
+    let rows = tx
+        .run_mailbox_read_pipelined(
+            &read,
+            crate::sql::DAV_FREE_BUSY.sql,
+            &[
+                (&mailbox, setjoin_pg::Type::INT8),
+                (&calendar, setjoin_pg::Type::INT8),
+                (&uid, setjoin_pg::Type::INT8),
+                (&start, setjoin_pg::Type::TEXT),
+                (&end, setjoin_pg::Type::TEXT),
+            ],
+        )
+        .await?;
+    let Some(row) = rows.first() else {
+        return Ok(vec![]);
+    };
+    let raw: &str = row.try_get(0).map_err(|_| crate::invalid())?;
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Availability {
+        user_id: String,
+        intervals: Vec<super::ical::BusyInterval>,
+    }
+    let results: Vec<Availability> = serde_json::from_str(raw).map_err(|_| crate::invalid())?;
+    let owners = tx
+        .run_user_read_contract(user, &crate::sql::DAV_OWNER_EMAIL, &[&cal.mailbox, &uid])
+        .await?;
+    let Some(owner) = owners.first() else {
+        return Ok(vec![]);
+    };
+    let email: &str = owner.try_get(0).map_err(|_| crate::invalid())?;
+    if email.is_empty() {
+        return Ok(vec![]);
+    }
+    let want_owner = cal.mailbox.to_string();
+    let mut responses = vec![];
+    for entry in results {
+        // Only disclose the requested owner's availability.
+        if entry.user_id != want_owner {
+            continue;
+        }
+        responses.push(xml::response(
+            &format!("mailto:{email}"),
+            vec![xml::property(
+                "calendar-data",
+                super::ical::vfreebusy(&entry.intervals),
+            )],
+            vec![],
+            false,
+        ));
+    }
+    Ok(responses)
+}
+
+async fn multiget_events(
+    tx: &TxFactory,
+    user: &UserPrincipal,
+    calendar: i64,
+    root: &xml::Input,
+) -> Result<Vec<xml::Element>, StatementFailure> {
+    let req = xml::requested(Some(root));
+    let mut seen = HashSet::new();
+    let mut responses = vec![];
+    for href in root.children.iter().filter(|n| n.name == "href") {
+        let Some((href_cal, uid)) = parse_event_href(&href.text) else {
+            continue;
+        };
+        if calendar > 0 && href_cal != calendar {
+            continue;
+        }
+        if !seen.insert((href_cal, uid.clone())) {
+            continue;
+        }
+        if let Some(event) = crate::dav::event(tx, user, href_cal, &uid).await? {
+            let item_href = format!("/{href_cal}/{uid}.ics");
+            responses.push(super::event_props(tx, user, &item_href, req.as_deref(), &event).await?);
+        }
+    }
+    Ok(responses)
+}
+
+async fn query_events(
+    tx: &TxFactory,
+    user: &UserPrincipal,
+    target: Option<crate::dav::Calendar>,
+    root: &xml::Input,
+) -> Result<Vec<xml::Element>, StatementFailure> {
+    let req = xml::requested(Some(root));
+    let mut range = None;
+    let mut comp_types = Vec::new();
+    if let Some(filter) = root.child("filter") {
+        extract_query_filters(filter, &mut range, &mut comp_types);
+    }
+    let after = range.map_or_else(String::new, |r| instant(r.attr("start")));
+    let before = range.map_or_else(String::new, |r| instant(r.attr("end")));
+    let calendars = match target {
+        Some(cal) => vec![cal],
+        None => crate::dav::calendars(tx, user).await?,
+    };
+    let mut responses = vec![];
+    for cal in calendars {
+        for event in crate::dav::events(tx, user, cal.id, &after, &before, None).await? {
+            if !comp_types.is_empty() {
+                let kind = super::ical::text(&event, "component_type");
+                let kind = if kind.is_empty() { "VEVENT" } else { kind };
+                if !comp_types.iter().any(|wanted| wanted == kind) {
+                    continue;
+                }
+            }
+            let href = format!("/{}/{}.ics", cal.id, super::ical::text(&event, "uid"));
+            responses.push(super::event_props(tx, user, &href, req.as_deref(), &event).await?);
+        }
+    }
+    Ok(responses)
 }
 
 #[cfg(test)]
