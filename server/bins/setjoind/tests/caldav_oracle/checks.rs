@@ -55,9 +55,7 @@ impl Call<'_> {
             );
         }
         if self.route == "entitlement" {
-            if self.fault != Some("no-audit") {
-                changes.blocked(self.a.user, "calendar");
-            }
+            changes.blocked(self.a.user, "calendar");
             return forbidden(reply, path);
         }
         if self.fault == Some("reject-item") {
