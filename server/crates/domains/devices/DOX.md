@@ -76,8 +76,7 @@ preserving both 64-bit integers and high-precision decimal values.
 and user HTTP contracts. All JSON paths mount under `/api`, including
 `/api/offline/size-estimate` and `/api/offline/wipe-ack`. Policy routes require live `mail.offline_policy`; the
 pending queue requires `mam.read`. Raw JSONB reads preserve PostgreSQL's bytes
-without an Encoder newline. All 36 F07 routes now default ON after their complete corpora pass.
-Recorder/replay lives in `tests/offline.rs` and `tests/offline_oracle/` in the gateway.
+without an encoder newline. The gateway serves the device routes directly.
 
 Writes call `rust_offline_command` to invoke the canonical offline reducers: user
 `/api/offline/wipe-ack` preserves the caller's `app.current_user_id` GUC under
@@ -98,15 +97,16 @@ which subscribes to PostgreSQL `LISTEN device_policy` via the shared `ListenHub`
 committed `device_policy` JSON changes and malformed payloads cleanly until shutdown (#222).
 `RUST_WORKERS_ON=mdm-notify` remains an accepted worker name.
 
-`tests/mdm_notify_recorded.rs` launches `setjoind` with `DB_DIRECT_DSN`, publishes
-valid and malformed `device_policy` notifications, and verifies subscription activation,
-per-event logs, unchanged rows/audit, zero outbound requests, and clean SIGTERM drain.
+In `setjoind` target `suite_misc`, [mdm_notify_recorded](../../../bins/setjoind/tests/mdm_notify_recorded.rs)
+launches the host with `DB_DIRECT_DSN`, publishes valid and malformed
+`device_policy` notifications and checks subscription activation, event logs,
+unchanged rows and audit, zero outbound requests and clean SIGTERM drain.
 
-Offline qualification compares 144 immutable HTTP/effect observations, 15 route
-status mutants, real audit/notify/owner/extra-state mutants and eight before/after
-COMMIT cuts. The detailed branch map is
-[`COVERAGE.md`](../../../tests/conformance/offline/COVERAGE.md). The gateway
-uses the shared HTTP framing contract.
+In `suite_calendar_mail`, [offline](../../../bins/setjoind/tests/offline.rs)
+checks policy reads and writes, previews, device administration, size
+estimates and wipe acknowledgments. Compare complete responses, owned and
+unrelated rows, audit and notifications after each call. Check both sides
+of COMMIT for create, wipe and acknowledgment.
 
 Offline mail is installed. The retired admin enable endpoint returns 410 on writes.
 Policy writes and previews use the same MDM ceilings and device preferences.

@@ -1,20 +1,21 @@
 # Directory connectors closing audit (#338)
 
-The frozen authserver has **one reachable connector-bearing route**,
-`PUT /auth/password`, already ON in slice A (#337). Slice B has **zero additional
-registrations, workers or outbound effects**. This closes both connector slices;
-it does not close the other F21 sub-families. Audited source: `96de477ad` (the
-#337 integration), including all non-test authserver callers and registrations.
-The existing Go recordings retain their own original source provenance.
+`PUT /auth/password` is the Auth connector call site. See the [current
+write-back contract](DOX.md#directory-connector-census-337-338) for
+`AD_SYNC_ENABLED` and the post-commit LDAPS path.
 
-## Reachability and library disposition
+## Historical reachability at `96de477ad`
+
+This audit covers the original #337 integration, including all non-test
+authserver callers and registrations. The following table describes that
+revision.
 
 Paths below are relative to the repository root. Library tests can construct an
 AD instance; production startup cannot. A factory registration is not an instance.
 
 | Frozen surface | Production caller and disposition |
 | --- | --- |
-| `connector.NewManager`, `Register`, `Create` | `authserver/cmd/authserverd/main.go:822–826` registers AD and local factories, but calls `Create` only for local. No other non-test authserver caller creates a connector. Preserve this topology. |
+| `connector.NewManager`, `Register`, `Create` | `authserver/cmd/authserverd/main.go:822–826` registers AD and local factories, but calls `Create` only for local. No other non-test authserver caller creates a connector. |
 | `ConnectorManager.CachedGet` | `authserver/internal/handlers/auth.go:1245` reads only `ad`, after the password transaction commits and 204 is written. That cache entry is always empty. The default handler constructor also supplies an empty manager (`auth.go:312–318`). |
 | AD `Factory`, `connect`, `HealthCheck` | `authserver/internal/connector/ad/ad.go`: factory registered, never invoked. LDAPS, TLS configuration and service bind have no reachable request or worker seam. No speculative Rust dialer or health endpoint. |
 | AD `VerifyPassword` | Same file: empty-credential guard and user bind have no production caller. Password login uses its own credential store, not this connector. |
@@ -31,55 +32,21 @@ are separately owned (#277–#284, #369–#381, #400/#412); they do not warm thi
 process's manager. Inbound LDAP is #342. OIDC RP endpoint SSRF is federation
 (#339), not a dormant connector endpoint to invent here.
 
-## Closing criteria and parity limits
+## Current behavior and verification
 
-- **HTTP floor and mutants:** the sole registration is auth `PUT /auth/password`,
-  `F21/connectors-a`, `ON/rust-auth`. The frozen-Go `password-connector-success`,
-  `password-connector-cross-tenant`, `password-connector-invalid-input` and
-  `password-connector-repeat` recordings replay through the front door with Go
-  upstreams unset and zero Go hops. Full credential/history, revocation, audit,
-  notify and mailbox effects remain compared. `password_status_mutant` rejects
-  the route status change; `password_connector_no_notify_mutant` rejects an
-  actual missing notification. Existing family audit/tenant/state mutants remain.
-- **Security applicability:** cross-tenant credentials are refused; foreign body
-  identity cannot choose the password target. Connector endpoint SSRF is N/A:
-  no endpoint accepts a connector address and no AD instance performs I/O.
-  The signed-email versus uid mismatch in `auth.go:1149/1199` is a known security
-  defect mirrored by the existing reducer, reserved for a dedicated security
-  ticket. This audit introduces neither a demonstration nor a fix.
-- **Token continuity:** existing key-custody and session-swap oracles cover
-  Go-to-Rust and Rust-to-Go acceptance with the same encrypted signing keys and
-  session anchors. No connector mint, rotation or logout is added.
-- **Writes:** no slice-B query or reducer is needed. The existing sealed Session
-  proof and `rust_identity_password_write` retain the entire local password,
-  history and revocation transaction plus explicit COMMIT/Unknown handling.
-  `session_faults password_publish_commit_` covers both lost-COMMIT outcomes.
-- **Default ON:** there are no `connectors-b` entries to enable. The one slice-A
-  entry is already ON. The ticket's return-to-Go switch criterion is superseded
-  by the owner's 2026-11-04 instruction; completed shapes have no new rollback
-  proxy or flag-OFF test.
+Change the password for the verified session user. The
+`rust_identity_password_write` transaction covers the credential, history
+and revocations. Check success, invalid input, cross-tenant attempts and
+repeats against both accounts. Verify the audit, notifications, mailbox
+state and the effects of losing the COMMIT acknowledgment. Directory
+write-back runs after the local transaction and cannot select its target
+from request identity fields.
 
-No new behavior needs a red-green implementation slice: #337 already ran that
-cycle for the only reachable route. This ticket audits the remaining library
-surface and reruns its existing external-behavior qualification. Creating
-additional endpoints or tests against dormant private methods would assert
-behavior the frozen process never exposes.
-
-## Verification
-
-Use the assigned disposable database and strict environment from the task;
-run DB targets serially (`REQUIRE_DB=1`, `--test-threads=1`).
+Use the [login fixture](../../../tests/conformance/identity-login/README.md)
+and a disposable database. From `server/` run the affected groups.
 
 ```sh
-cd server
-cargo test --locked -p setjoin-auth --test suite_auth_catalog --test suite_serial_auth_2 --test suite_misc -- oracle:: session_faults:: http_recorded:: csrf:: handoff:: --test-threads=1
-cargo test --locked -p setjoin-authz --test signing_keys --test legacy_jwt -- --test-threads=1
+cargo test --locked -p setjoin-auth --test suite_auth_catalog -- oracle::password_connector_
+cargo test --locked -p setjoin-auth --test suite_serial_auth_2 -- session_faults::password_publish_commit_
+cargo test --locked -p setjoin-authz --test suite_misc -- signing_keys:: legacy_jwt::
 ```
-
-For live reverse token verification, export the current Rust ES256 and SM2
-test tokens and use the recording-only `TestVerifyIDLoginRust` Go overlay in the
-CI image, as documented in the [oracle README](../../../tests/conformance/identity-login/README.md).
-Reseed the immutable signing key after the concurrent key-retirement test and
-before Go verification. Never regenerate a golden from Rust. Run all four
-required guards from the repository root; default adequacy only, without its
-`--execute` or `--coverage` modes. No full Rust workspace lane is required here.

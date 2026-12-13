@@ -3,31 +3,28 @@
 `push::authenticate` (#318) is the separate WS/SSE out-of-band first-party access-token
 seam. It returns a sealed `PushIdentity`, checks access type/scope/iat and the
 live guest satellite, and does not add HTTP CSRF or mailbox-lifecycle gates to
-Go's push handshake. `push::revoked` reads only that identity's durable all/JTI/
+the push handshake. `push::revoked` reads only that identity’s durable all/JTI/
 family revocations. The transport resolves its primary mailbox separately and
-enforces the outer guest program gate. Live socket goldens cover this boundary.
+enforces the outer guest program gate. Live socket tests cover this boundary.
 `authenticate_detailed` distinguishes invalid credentials, inactive guests and
-unavailable guest lookup for Go's outer problem responses. `command_authorization`
+unavailable guest lookup for the HTTP response. `command_authorization`
 resolves the verified user's primary mailbox, pre-batch state and live admin roles
 for the same command executor used by HTTP. Guest presence uses user scope and
-requires no primary mailbox. HTTP security shapes still requiring #420 retain
-whole-request forwarding before any work.
+requires no primary mailbox.
 
-`authorize` retains the caller's Go feature-toggle requirement. New
-`authorize_request` is for inventory-gated routes that have no Go feature
-flag, including `/blobs/{sha256}`. Both run the same
-configured signature, current guest/session, primary-mailbox and lifecycle checks; both
-resolve active governed roles for signed admins. Only the feature-toggle
-requirement differs. An unresolved check still requires forwarding the
-untouched request to Go, and the sealed context remains the only source of
-actor and mailbox IDs.
+`authorize` also requires the caller's feature flag. `authorize_request`
+covers routes without one, including `/blobs/{sha256}`. Both check the
+configured signature, guest and session state, primary mailbox and
+lifecycle. Both resolve active governed roles for signed admins. Use only
+the sealed context for actor and mailbox IDs. A failed check grants no
+authority.
 
-The staged blob HTTP download tests exercise the unflagged path. Existing
+Blob download tests exercise the unflagged path. Existing
 authorization and JMAP tests protect the flagged path. Neither function
 supplies permission for a target resource; family queries retain their own
 authenticated ownership predicates.
 
-`authorize_attachment` verifies only the dedicated Go HS256 attachment kid,
+`authorize_attachment` verifies only the dedicated HS256 attachment kid,
 with HKDF-SHA256 domain separation and current/retiring gateway secrets. It
 returns a sealed identity plus signed binding after the same guest, revocation,
 primary-mailbox and lifecycle checks. It cannot authorize ordinary routes.
@@ -75,15 +72,15 @@ fails the whole JWKS document on an off-curve key, while Rust skips only that ke
 
 Shared `authorize` chain: ES256/JWKS or configured legacy keys,
 guest belt, denylist and primary-mailbox/
-lifecycle checks. `None` requires forwarding the untouched request to Go.
+lifecycle checks. `None` grants no authority.
 Sealed `AuthContext` takes user from the verified token, mailbox from that
 user's primary lookup; `Authorized` exposes the verified token's issue time,
 JTI and family for the worker denylist. `roles()` reads active, unexpired
-governed role-group IDs per request for signed admins (Go's predicate);
-read failure/timeout defers (bound `precheck_timeout()`: 1 s, or
-`SETJOIN_AUTHZ_PRECHECK_TIMEOUT_MS` 1..=60000; the DB-backed conformance harness
-sets 15 s so a starved host cannot forward an oracle request, #421). Signed scope/admin/permissions are claims,
-never live grants. Mailbox is the mailstore isolation unit; domains are not
+governed role-group IDs per request for signed admins. A read failure or
+timeout prevents authorization. `precheck_timeout()` defaults to 1 s and
+accepts `SETJOIN_AUTHZ_PRECHECK_TIMEOUT_MS` from 1 through 60000.
+Signed scope, administrator and permission claims are distinct from live
+grants. Mailbox is the mailstore isolation unit. Domains are not
 tenants. Per-target domain/OU/set guards remain with each family. JMAP
 state keeps its DB round trip. `AuthContext::auth_time()` is the signed `auth_time`
 claim (Go's `SessionAuthTime`, #292), `None` when unsigned. `Authorized::device_id()` is the signed
@@ -91,12 +88,11 @@ claim (Go's `SessionAuthTime`, #292), `None` when unsigned. `Authorized::device_
 
 ## Stored password formats (#342)
 
-`password::verify` dispatches frozen Go's stored bcrypt and `$sm3$` formats.
+`password::verify` dispatches stored bcrypt and `$sm3$` formats.
 Bcrypt uses the maintained bcrypt crate; SM3 uses RustCrypto `pbkdf2`/`sm3`
 and `subtle` comparison. Empty/invalid salt, digest and zero rounds fail closed.
-The helper has no protocol, database or threat-policy authority. LDAP's recorded
-socket corpus exercises it with real stored Go hashes. Protocol admission still
-requires the shared interceptor from #420.
+The helper has no protocol, database or threat-policy authority. LDAP
+socket tests exercise stored hashes and the shared admission interceptor.
 
 `standard_upgrade` reproduces the default standard-profile legacy-hash upgrade:
 bcrypt cost 10, Go's `$2a$` version, and the 72-byte generation limit. It runs
@@ -188,11 +184,11 @@ synthetic fixture keys, never production material.
 
 `clientip` (#331) is the gateway's trusted-proxy resolver moved verbatim into
 this foundation. `crates/http-adapters::forwarded` re-exports it, preserving its API and
-rightmost-hop semantics/tests. setjoin-auth uses the same parser, with Go's
-TRUSTED_PROXY_IP exact socket-peer trust for auth-event/sign-in IPs; request
-headers cannot supply a peer. Its cookie forwarding trust remains Go's separate
-AUTH_TRUST_PROXY / AUTH_TRUSTED_PROXY_CIDRS and the loopback rule. Delegated
-requests replace X-Forwarded-For with the resolved address.
+rightmost-hop semantics. Auth uses the same parser. `TRUSTED_PROXY_IP`
+checks the exact socket peer for auth-event and sign-in IPs. Request
+headers cannot supply a peer. Cookie forwarding uses `AUTH_TRUST_PROXY`,
+`AUTH_TRUSTED_PROXY_CIDRS` and the loopback rule. Delegated requests
+replace `X-Forwarded-For` with the resolved address.
 
 ## Authserver first-party verification (#333)
 
@@ -266,7 +262,7 @@ DAV and Drive routes consume the cache (`#355a` Basic app-passwords, `#355b`
 Kerberos/SPNEGO via `kerberos::GssapiVerifier` dynamic `libgssapi` MIT krb5 FFI,
 `gss_acquire_cred_from` with `FILE:` keytab store, `desired_mechs = {SPNEGO, KRB5}`,
 `actual_mech == KRB5`, `Proof::kerberos`, fail-closed guest & TOTP refusal).
-`chain_worker` replays actual frozen Chain admission through durable
+`chain_worker` exercises the live chain through durable
 notifications, missing config, connection termination/reconnect and read failure.
 Password writes (#332) use a 72-byte maximum, bcrypt 2a at cost 10 for standard
 profiles and PBKDF2-HMAC-SM3 with 100,000 rounds, a 16-byte salt and a 32-byte key
@@ -288,24 +284,26 @@ equivalent default-port IPv6 origins match. `bins/auth/tests/csrf.rs` checks acc
 ## Runtime gates (#405)
 
 The gateway installs the central [runtime chain](../../bins/setjoind/runtime-access.DOX.md)
-before concrete authenticated adapters. `gates` no longer defers these toggle shapes.
-`runtime::Proof` seals configured-key member access claims; malformed nested device/risk/cnf
-claims fail verification. Terminal guest admission is the #406 hook alongside runtime gates; unported protocol
-admission retains #420 ownership.
+before concrete authenticated adapters. `runtime::Proof` seals configured-key
+member access claims. Malformed nested device, risk or cnf claims fail
+verification. The same pipeline enforces guest admission.
 
-`device::DeviceResolver` uses the request credential and existing device reducers: encrypted
-EK01 or best-effort legacy migration, SHA-256 body binding, RustCrypto HMAC verification,
-fresh timestamp, deployment-wide nonce consumption, then verified-user attribution. Preserve
-Go's inner URI after `/api` stripping and its consumed nonce on a foreign-device refusal.
-`dpop` uses ring ES256, RFC7638 thumbprints and a bounded 300 s replay cache. Runtime mirrors
-Go's non-`ath` verifier. No cryptographic primitive is handwritten.
+`device::DeviceResolver` checks ownership for a verified user before
+consuming a nonce. Verification binds the timestamp, request URI and body
+hash to the device HMAC. Runtime requests use the external URI. Public
+[telemetry](../domains/static/DOX.md#device-telemetry-417) signs the inner
+URI after stripping `/api` and grants only device attribution. Runtime DPoP
+requires the access token hash, verifies ES256 and the JWK thumbprint,
+and uses a bounded 300 s replay cache.
 
 `geoip::CountryDb` validates a MaxMind MMDB and optional SHA-256 pin. Default download-cache
 files require the pin; operator files may omit it. This reader never downloads or replaces
-operator files; bootstrap/threat-interceptor lifecycle remains #420. Invalid/unavailable files
-leave country resolution unarmed, as Go's open failure does. Frozen-Go-validated fixture and
-WebCrypto DPoP proof live in [the corpus](../../tests/conformance/authzgates/README.md).
-Tests: `runtime_gates`, `device_credential`; gateway HTTP corpus covers live gates/effects.
+operator files. Invalid or unavailable files leave country resolution
+unarmed. Use the [country fixture](../../tests/conformance/authzgates/us.mmdb)
+and [policy evaluation cases](../../tests/conformance/authzgates/evaluation-cases.json).
+Check `setjoin-authz` target `suite_misc` groups `runtime_gates`,
+`device_credential` and `policy_gate_db` and the
+[gateway checks](../../bins/setjoind/runtime-access.DOX.md).
 
 Runtime attachment proofs (#405) reuse the dedicated `token::attachment` verifier and
 retain its signed device/JTI/family claims. `Proof::attachment` grants no endpoint
@@ -331,8 +329,8 @@ front-door belt runs before route budgets; an installed shared admission hook
 replaces the old JWT-bearing-request deferral rule.
 
 `AuthContext::has_permission` (#406) resolves current active governed grants for
-signed admins; non-admin signed permissions retain frozen Go's claim behavior.
-Full-spec routes use it instead of deferring every admin or domain-scoped token.
+signed admins. Other principals retain signed permissions. The full
+OpenAPI routes check these permissions before serving the document.
 Per-target family policy remains outside this helper.
 
 `authorize_console_request` and `admit_console` check the same
@@ -381,8 +379,8 @@ for FORCE-RLS `mailbox_delegates`, with no pooled role change or cached grant.
 F16 narrow attachments and JMAP HTTP account admission share this gate. Their
 object reads still constrain rows to the authenticated actor or the freshly
 admitted exact delegated mailbox. An unrelated account selector does not remove
-Go's own-attachments fallback. No write, audit, state bump or notification occurs.
-The F16 HTTP oracle records all grant levels, cross-user/selector denial,
+the own-attachments fallback. No write, audit, state bump or notification occurs.
+The attachment HTTP tests check all grant levels, cross-user/selector denial,
 revocation between reads, range and 304, using the app request credential.
 
 ## Device-only HTTP authority (#417)
@@ -392,17 +390,17 @@ public telemetry: the body claim becomes a `VerifiedDevice` only after body hash
 freshness, HMAC and the committed nonce claim succeed. No JWT or X-Device-ID is
 required for this seam. Its private constructor prevents ingest from trusting a
 raw body ID. It grants only device attribution, never a user/session grant.
-`resolve` retains the additional verified-user attribution check for runtime
-policy; its existing foreign-device nonce consumption is unchanged.
+`resolve` and `resolve_for_user` also check the device owner. A foreign
+device refusal leaves the nonce unused.
 
 ## Owner-approved security fixes (SECFIX3, #509, 2026-11-05)
 
-`dpop::verify` now takes the access token and requires `ath` (#499; the replay cache keeps entries for the full proof window and refuses new proofs when full rather than evicting; the frozen WebCrypto vector
-without it is refused). The policy engine clears `loaded` on invalidation so a failed reload fails
-closed, classifies legacy `step_up` as enforcing, and sends a geo-tier read error down the checked
-failure path (`store::resolve_geo` returns a Result). The device resolver checks ownership before
-the single-use nonce is consumed. `PushIdentity::act()` carries impersonation provenance. Mutants:
-`scripts/dev/test-secfix3-mutants.py`.
+`dpop::verify` requires `ath` (#499). The replay cache keeps entries for
+the full proof window and refuses new proofs when full. Invalidation
+clears `loaded` so failed policy reloads fail closed. Legacy `step_up` is
+enforcing. Geo-tier read failures propagate through `store::resolve_geo`.
+`PushIdentity::act()` carries impersonation provenance. Check the
+[Auth regressions](../../bins/auth/tests/secfix3.rs) in `suite_misc`.
 
 ## Mailserver identity without a mailbox (#494)
 
@@ -410,31 +408,28 @@ the single-use nonce is consumed. `PushIdentity::act()` carries impersonation pr
 security admission, guest exclusion, durable revocations and live admin roles.
 Its sole additional case is an existing non-guest user with zero owned mailboxes:
 it supplies user-only scope (mailbox id 0) for the exact native migration
-registrations. Start retains Go400 without a mailbox; status/history/control,
+registrations. Start returns 400 without a mailbox. Status, history, control,
 upload and connection tests require user authority only. A suspended/detached or
 non-primary owned mailbox cannot use this case. Other authorization APIs are
 unchanged.
-The F21 route's no-mailbox oracle and native revoked/no-mailbox denial protect it.
+Check migration requests with missing mailboxes and revoked credentials.
 
 ## Refusal classes for native admission (#354)
 
 `admit` (with `Scope` Member, User, Drive or DriveUser) returns `Authorized` or a
-`Refusal`, one frozen-Go outcome class each. `credential` picks the bearer Go's
-`jwtAuthMethod` reads: the first Authorization value, case-sensitively, where a
-non-empty `Bearer ` value is final (no cookie fallback, even when it is not UTF-8);
-otherwise the first valid `access_token` cookie (`token::presented_cookie`).
-Evaluation order follows Go: credential, then token validation (`verify_detailed`,
-one signature check for Member/Drive; User and DriveUser verify twice, a follow-up;
-the refusal class named by the first rule tripped), then live
-reads. Only `InvalidToken` is remapped to `AlternativeCredential`, and only when the
-first Authorization value is `Basic ` or `Negotiate `. Under #359 Part A, `admit`
-handles every frozen-Go outcome natively without Go forwarding: positive `act`
-impersonation tokens are admitted with `AuthContext::actor_id` provenance (non-positive
-or non-integer `act` is rejected as `InvalidToken` before guest return; attachment tokens
-still reject `act`), non-guest members without a primary mailbox (`mailbox_id == 0`) and
-suspended mailboxes (`AuthContext::mailbox_blocked() == true`) are admitted like Go
-`RequireAuth` (`authorize_attachment`/`admit_attachment` still require `mailbox > 0` and
-`!mailbox_blocked`), `Guest` is answered natively with 404 by `deny::native` (`401` on
+`Refusal`. `credential` reads the first Authorization value case-sensitively.
+A nonempty `Bearer ` value is final, including invalid UTF-8.
+Otherwise it checks the first valid `access_token` cookie (`token::presented_cookie`).
+Check the credential, then the token (`verify_detailed`), then live state.
+Only `InvalidToken` is remapped to `AlternativeCredential`, and only when the
+first Authorization value is `Basic ` or `Negotiate `. Positive `act`
+impersonation tokens carry `AuthContext::actor_id` provenance. Reject
+non-positive or non-integer `act` as `InvalidToken` before guest return.
+Attachment tokens still reject `act`. Member admission allows non-guest
+users without a primary mailbox (`mailbox_id == 0`) and suspended mailboxes
+(`AuthContext::mailbox_blocked() == true`).
+`authorize_attachment` and `admit_attachment` still require `mailbox > 0`
+and `!mailbox_blocked`. `deny::native` returns 404 for `Guest` (401 on
 `deny::native_or_unauthorized`), and non-DAV `AlternativeCredential` is answered 401
 (owner-approved divergence `non-dav-alternative-credential-401`). A
 verify timeout is `Unavailable` (503); an unknown kid, including inside the JWKS

@@ -88,7 +88,7 @@ Before maintenance, a failed step fails its intent. After maintenance attempt
 the complete prior unified generation using the same restart and probe
 contract. If restoration cannot be verified, record `recovery_required`.
 
-## Verification and recordings
+## Verification
 
 From `server` run `cargo test --locked -p setjoin-release-format -p setjoin-release -- --test-threads=1`
 and `cargo test --locked -p setjoin-updater --bin setjoin-updater -- --test-threads=1`.
@@ -175,13 +175,13 @@ installer stages `server/setjoind`, `server/mailctl`, the captions bot, the
 interim updater and the webmail build. See the
 [deployment contract](../../../deploy/DOX.md#rust-operator-cli-and-backup-transfer-355).
 
-## Security divergences from frozen Go
+## Security checks
 
-Owner-approved security fixes (2026-11-05, tickets #506, #505, #507) live in
-[SECURITY.md](SECURITY.md): managed adoption authenticity, recovery tty guard,
-recovery wrapper path, ownership checks, `sslmode`, debug-only verify flags and the
-raise-only `--minimum-threshold`. `scripts/dev/test-updater-secfix-mutants.py` restores
-each gap and requires its test to fail.
+The [updater security contract](SECURITY.md) covers managed adoption,
+the recovery TTY and wrapper path, ownership, `sslmode`, debug-only
+verification flags and the raise-only `--minimum-threshold` (#506,
+#505, #507). Check the [hardening tests](tests/hardening.rs) in
+`suite_misc` with both debug and release builds.
 
 ## Mirror-agnostic fetching and manifest anti-replay (#147)
 

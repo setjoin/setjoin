@@ -20,15 +20,13 @@ a formula-bearing note containing a comma.
 
 ## Shared text and command helpers
 
-`han` is the Go 1.26.6 / Unicode 15 Han property table recorded for F12's
-public search oracle. F04 eDiscovery and F12 member search share this pure data
-helper; its ranges moved verbatim from gateway `chat_b/han.rs`. No family edge.
+F04 eDiscovery and F12 member search share the Unicode 15 Han property
+table in `han`. Its ranges came from the Go 1.26.6 toolchain.
 
-`go_quote::quote` preserves frozen Go `strconv.Quote` diagnostics, including
-per-byte invalid UTF-8 escapes, ASCII short/hex escapes and Unicode 15.0
-printability. Its range data is recorded from the pinned Go 1.26.6 toolchain;
-it never follows the Rust host's Unicode version. F04 export HTTP records cover
-controls, nonprintable BMP/supplementary runes and malformed UTF-8 query bytes.
+`go_quote::quote` retains the diagnostic quoting rules for individual
+bytes, ASCII escapes and Unicode 15 printability. These fixed diagnostic
+tables are separate from [HTTP JSON decoding](../http-wire/DOX.md).
+Invalid UTF-8 in JSON requests fails decoding.
 
 `ResourceScope::User(actor)` (#188) represents mailbox-less authenticated user
 transactions. Actor and scope are checked by the existing command lifecycle;

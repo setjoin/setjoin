@@ -2,27 +2,23 @@
 
 The OP is a separate RS256 token universe from Setjoin's first-party sessions.
 Its issuer is startup-bound `https://HOSTNAME`; discovery ignores request Host
-and identity fields. The two public metadata documents deliberately retain Go's
-separate projections. The existing first-party PostgreSQL signing keys and
-session formats are unchanged.
+and identity fields. The two public metadata documents use separate
+projections. First-party signing keys and session formats are unchanged.
 
-`OIDC_PROVIDER_ENABLED` / `oidc_provider.enabled` preserves Go's optional mount,
-not a transfer rollback. Disabled OP routes return the Go mux response. The
-private/public files default to `/opt/setjoin/oidc_key.pem` and `oidc_pub.pem`;
-paths must be nonempty and distinct. Existing PKCS#8 RSA material is reused,
-private permissions become0600, and SPKI public output becomes0644. Missing
-private material is generated with the maintained RustCrypto RSA generator,
-exclusive creation and2048 bits. ring performs RS256 for its supported key profile;
-existing Go keys outside that profile use unmodified OpenSSL. RustCrypto never signs. The kid is base64url SHA-256(SPKI), identical to Go.
-These files are distinct from first-party `signing_keys` in PostgreSQL.
+`OIDC_PROVIDER_ENABLED` or `oidc_provider.enabled` controls the optional
+mount. The private and public files default to `/opt/setjoin/oidc_key.pem`
+and `oidc_pub.pem`. Paths must be nonempty and distinct. Reuse valid
+PKCS#8 RSA material. Private permissions become 0600 and SPKI output
+becomes 0644. Generate missing private material exclusively at 2048 bits.
+The kid is base64url SHA-256 of the SPKI. These files are distinct from
+first-party `signing_keys` in PostgreSQL.
 
-HTTP transport and startup configuration live in `bins/auth`; the profile and
-key codec live in `src/oidc`. No dependency on another family crate is added.
-The public boundary is `bins/auth/tests/oidc_oracle.rs`, through the real Rust
-front door; replay has both Go upstreams unset and checks zero Go hops. Synthetic
-key material and immutable Go recordings live in `tests/conformance/identity-oidc`.
-All 28 OP route/command suites are qualified and ON. Public gateway namespace
-closures are local; RP#340 and SAML#341 retain their named ownership.
+HTTP transport and startup configuration live in `bins/auth`. The profile
+and key codec live in `src/oidc`. Run `suite_auth_catalog` group
+`oidc_oracle` in `setjoin-auth` with the [provider fixtures](../../../tests/conformance/identity-oidc/README.md).
+Check both listeners with two accounts, signed token claims, registered
+clients, stored credentials, attempts, audit and notifications after each
+step. `suite_misc` covers startup, key continuity and COMMIT faults.
 
 Discovery serves the canonical document for GET, HEAD, and POST without
 unsupported implicit/jwt-bearer/device capabilities (#306). RFC8414 metadata
@@ -32,10 +28,9 @@ only the configured exact origins plus `https://HOSTNAME`, GET/HEAD/POST and the
 six Go headers; credentials are never exposed. `OIDC_PROVIDER_ALLOWED_ORIGINS`
 reads `oidc_provider.allowed_origins` and keeps the HTTPS/loopback config gate.
 
-Authorization creates an unbound ten-minute request with one INSERT, matching
-Go's complete transaction. A registered public client's metadata authorizes only
-its redirect/scopes, never a user. The HTTP threat tail independently writes an
-anonymous attempt;302 is a failure in frozen Go, even for a valid login handoff.
+Authorization inserts a ten-minute unbound request. A registered public
+client’s metadata authorizes only its redirect and scopes. The HTTP threat
+tail writes its anonymous attempt independently.
 No OP session, mailbox state, device registration or audit is invented here.
 
 Completion takes only a sealed first-party session, including Go's revocation
@@ -61,29 +56,25 @@ interactive handoff (`login_required` / `consent_required`) and persists
 (#306). Refresh rotation locks the hash-derived owned anchor and preserves
 `auth_time`, `acr`, and `amr` (V302) across rotated tokens (#306).
 
-Fresh access INSERT and refresh-hash attachment are separate acknowledged user
-transactions because Go uses two independent autocommits. A failed attachment
-must leave the access row; it is not repaired into an atomic fresh grant. Tokens
-publish only after every required write commits. RS256 JWTs retain Go's five-
-minute access/ID profiles, approved-scope claims and at_hash/c_hash links; refresh
-secrets remain hex32 with SHA-256 text hashes and a separate30-day lifetime.
-The immutable corpus validates both signatures and all row/claim links before
-normalizing randomness or clock fields. OP token responses retain Go's missing
-cache-control headers; this security contract defect is recorded for follow-up.
+Fresh access insertion and refresh-hash attachment commit separately.
+A failed attachment leaves the access row. Publish tokens only after all
+required writes commit. Verify the RS256 access and ID token signatures,
+approved scope, expiry and `at_hash` and `c_hash` links. Refresh secrets
+are stored as SHA-256 hashes. Apply the family deadline below.
 
 Refresh rotation locks the hash-derived owned anchor and creates/attaches/revokes
 in `rust_identity_oidc_rotate`; all effects share one acknowledged transaction.
-Scope narrowing without offline_access follows Go's separate access-only mint
-and leaves the predecessor active. Stored refresh anchors retain no auth context,
-so the new ID token has the Go aal1/pwd fallback and absent auth_time/nonce.
+Narrowing scope without `offline_access` uses the separate access-only mint
+and leaves the predecessor active. V302 preserves authentication context
+when rotating refresh credentials.
 
 Userinfo and introspection verify the configured RS256 key, issuer and expiry,
 then consult the durable revocation record under the credential-derived user.
 Revocation scopes its guarded UPDATE by verified credential user and authenticated
 client; unknown/foreign tokens return idempotent success. Logout validates the
 ID hint (expired hints remain usable), client/azp and registered logout redirect
-policy, then revokes the owned client anchors. Go's caller-client introspection
-projection is preserved. Every response/effect is compared to the frozen corpus.
+policy, then revokes the owned client anchors. Introspection checks the
+calling client against the issued credential.
 
 Operation lookup re-verifies a current first-party access session, enabled user,
 credential fence and durable revocations before taking the original user/operation
@@ -97,23 +88,16 @@ request invokes an RSA private-key operation in that crate. OP signatures use ri
 no RSA decryption exists. This does not expose the chosen-input timing
 oracle of RUSTSEC-2023-0071. The existing advisory rationale is updated to cover
 this additional consumer; request-driven RSA signing/decryption needs a new review.
-New tokens use RS256 and new codes use ring AEAD. Go's unauthenticated CFB token
-fallback is gone (see Security fixes below); the `aes`/`cfb-mode` crates are
-optional and compiled only into `oracle-mutants` test builds.
-
-Go accepted valid existing RSA 1024 and exponent 3 keys and signed them through
-OpenSSL. Since #523 startup refuses them (see Security fixes); the OpenSSL
-`Legacy` signer remains only for keys ring's parser rejects for other reasons.
-New keys are RSA2048/e65537 and use ring. `legacy-key-goldens.json` remains as the
-fixture of the refused profiles. No RustCrypto signing/decryption is enabled.
+Use RS256 for new tokens and ring AEAD for codes. Reject CFB tokens.
+Startup refuses keys below 2048 bits or exponents below 65537. The
+OpenSSL compatibility signer supports other valid keys that ring cannot
+load. New RSA2048/e65537 keys use ring. `legacy-rsa1024.pem` and
+`legacy-rsa-e3.pem` exercise the refused profiles.
 
 ## Security fixes (#523, owner-approved 2026-11-05)
 
-Divergences from frozen Go, each with a secure-behaviour test in
-`bins/auth/tests/oidc_secfix7.rs` (or `oidc_config.rs`), a bug-restoring mutant
-(`mutants.rs`, feature `oracle-mutants`, env `SETJOIN_SECFIX7_MUTANT`, runner
-`scripts/dev/test-secfix7-mutants.py`) and re-baselined goldens (`identity-oidc/divergences.json`
-pins each Go capture by sha256 and names the authored `security/` expectation):
+Check `setjoin-auth` target `suite_misc` groups [oidc_secfix7](../../../bins/auth/tests/oidc_secfix7.rs)
+and [oidc_config](../../../bins/auth/tests/oidc_config.rs).
 
 - Opaque/JWT access tokens are bound to the stored row: subject must equal the
   row's `user_id`, the row must be unrevoked and `expires_at>now()`. CFB tokens are rejected.
@@ -122,12 +106,12 @@ pins each Go capture by sha256 and names the authored `security/` expectation):
 - `/oauth/token` responses (errors too) carry `Cache-Control: no-store`, `Pragma: no-cache`.
 - Startup fails closed (operator rotate message, nothing written) for RSA keys under
   2048 bits or e<65537.
-- `/auth/oidc/op/complete`: GET renders a consent page (no state change, `no-store`,
-  frame-denied) holding an HMAC token (HKDF-separated from the code key; bound to the
-  user, session family/jti and request id); the bind is a POST with the token plus the
-  Origin/Referer check. The gateway inventory keeps the single Go `GET` registration;
-  the POST is served by the same handler. `/authorize/callback` requires a session whose
-  user is the request's bound user, otherwise 401/400 and no code is minted.
+- `GET /auth/oidc/op/complete` renders a no-store, frame-denied consent
+  page without changing state. Its HMAC token uses a key separated from
+  the code key and binds user, session family or JTI, and request ID.
+  POST verifies the token and Origin or Referer before binding. The
+  `/authorize/callback` session must match the bound user. Otherwise
+  return 401 or 400 without minting a code.
 - Refresh tokens form families (V279 `refresh_family`, `refresh_family_expires_at`):
   reuse of a rotated/revoked token revokes the whole family
   (`rust_identity_oidc_reuse`) and rotation can never extend past a 90-day absolute
@@ -142,13 +126,7 @@ caller repeats that user as its transaction scope: `rust_identity_oidc_refresh_a
 grant), `rust_identity_oidc_token_owner(id)` (UserInfo, introspection) and
 `rust_identity_oidc_revoke_target(hash,id,client)` (revocation). The revocation pre-lookup of an active
 refresh token by hash only found the row the revoke statement matches by that hash anyway, so it is gone.
-Tests: `bins/auth/tests/oidc_secfix10.rs` (proves the reducer call: with EXECUTE revoked from the app role
-the flow fails), `sql/tests/rust_identity_oidc_lookup.pg`. Mutants
-(`SETJOIN_SECFIX10_MUTANT`: `oidc-direct-refresh-anchor|token-owner|revoke-target`):
-`scripts/dev/test-secfix10-mutants.py`. Existing OIDC goldens are unchanged.
-
-FORCE RLS on the table is STAGED, not live: `sql/staged/oidc_tokens_force_rls.sql` (+ `.pg`).
-The default install runs frozen `authserverd` as `setjoin_app` (NOBYPASSRLS, not the owner; fresh installs are
-already flipped), and its OP token store uses the request pool without ever setting `app.current_user_id`, so
-the policy would break Go's token INSERT, refresh/revoke/introspect lookups and token GC. Follow-up for the
-Go-deletion ticket (DELETE): apply it as a migration once authserverd is gone (see the staged header).
+Check `suite_misc` group [oidc_secfix10](../../../bins/auth/tests/oidc_secfix10.rs)
+and `sql/tests/rust_identity_oidc_lookup.pg`. A denied reducer call must
+fail the flow. [V288](../../../../sql/dbschema/V288__wave18c_root_auth_force_rls.sql)
+enables and forces row-level security on `oidc_tokens`.

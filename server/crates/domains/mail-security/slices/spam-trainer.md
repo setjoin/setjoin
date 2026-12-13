@@ -40,8 +40,9 @@ or requeue the batch. A save does not emit audit or notifications.
 `sample_count` counts trained messages. A batch of 100 followed by one more
 message therefore advances the counter by 101 (#320).
 
-`bins/setjoind/tests/spam_trainer_recorded.rs` runs all 27 cases against
-a disposable database and a local S3 peer, including five concurrent writes,
+Use `setjoind` target `suite_serial_drain` group
+[spam_trainer_recorded](../../../../bins/setjoind/tests/spam_trainer_recorded.rs)
+with a disposable database and local S3 peer. Check competing writes,
 exact model bytes, statistics and signed object requests.
 
 `RUST_WORKERS_ON=spam-trainer` starts the 30-second task with the workers

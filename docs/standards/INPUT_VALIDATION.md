@@ -102,7 +102,7 @@ Some limits come from server config, not hardcoded:
 | Zero validation on form fields | At minimum: `maxlength` + `required` on critical fields |
 | Hardcoded limits without documented source | Document every limit with its RFC/DB/config source |
 | `catch { }` on validation | Show `formErrors` inline per field |
-| Client-only validation | Go server validates at boundary via `WriteValidationErrors` |
+| Client-only validation | Validate at the [Rust HTTP boundary](../../server/crates/http-wire/DOX.md#input) and return [Problem Details](API_ERROR_SHAPE.md) for application JSON errors |
 
 ## Audit Commands
 

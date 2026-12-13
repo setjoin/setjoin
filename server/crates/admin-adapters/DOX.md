@@ -1,14 +1,27 @@
-# Admin identity (F01, #277)
+# Administration HTTP adapters
 
-`setjoin-admin-identity` depends only on foundation crates. The gateway adapter
-`crates/admin-adapters/src/admin_identity.rs` binds typed requests to the domain.
-Accept one bounded object with exact field names. Reject duplicate keys,
-unknown properties on closed requests and nulls in required values. Later F01
-slices add their own modules to this crate; no other family crate is a dependency.
+The unified host registers [Edge routes](../edge-contract/src/route_catalog.rs).
+This crate binds HTTP requests to domain operations. Use the verified actor
+and live grants. Keep transactions, scope checks and audit effects in the
+[admin identity domain](../domains/admin-identity/DOX.md) and its reducers.
 
-## Slice map (all 116 F01 inventory entries, exactly one slice each)
+## Agent requests
 
-Guard: `inventory_guard::admin_identity_slice_ownership_is_exhaustive_and_disjoint`.
+The [Agent adapter](src/agent.rs) accepts one bounded body up to 1 MiB.
+Use the [Agent request and error contracts](../domains/agent/DOX.md) for
+REST commands, OAuth parameters and MCP tools. Check duplicate decoded
+names, repeated filters and malformed escapes before dispatch. Consent
+accepts each parameter once across its camelCase and snake_case spellings.
+
+REST uses Problem Details. Preserve `required_factors` for step-up and
+`X-Operation-ID` on an uncertain commit. OAuth errors retain their own
+envelope, including malformed queries on the matched `GET` or `HEAD`
+`/api/v1/agent/oauth/authorize` preview. MCP uses JSON-RPC and reports
+an uncertain operation as `operation_id` in the tool error.
+
+## Identity routes
+
+The paths below are relative to the `/api` mount.
 
 | Slice | Routes | State |
 | --- | --- | --- |
@@ -21,217 +34,134 @@ Guard: `inventory_guard::admin_identity_slice_ownership_is_exhaustive_and_disjoi
 | `idv2-transitions` (#370) | 14: `/admin/identity/v2/transitions*` (list, read, report, preview, step-up challenge and complete, request, approve, deny, execute, cancel, rollback preview, rollback, effect retry) | ON |
 | `idv2-upgrade` (#371) | 12: `GET /admin/identity/v2/upgrade/{status,shadow,retirement-check}`, `POST .../upgrade/{preflight,backfill,canary,rollback}`, `GET .../v2/doctor`, `POST .../v2/diagnostics`, `GET\|DELETE .../v2/diagnostics/{id}`, `GET .../diagnostics/{id}/download` | ON |
 | `org-policies` (#372) | 16: departments (6), email-address policies (9), `GET /admin/distribution-groups` | ON |
-| `rest` | none: every F01 route is claimed by a slice above (the guard keeps the name so a new unclaimed route fails loudly) | OFF |
+| `idv2-sources` (#369) | Sources, jobs, conflicts, people, inventory, events and group mappings | ON |
 
-## Authority
+## Authority and responses
 
-Permissions and domain scope are resolved live per request from governed
-`admin_role_assignments` for signed admin tokens; non-admin tokens keep signed
-claims, as Go's chain does. Reads need any of `users.read|identity.write|
-access.policy_read|access.policy_write`; the four writes need `users.create`;
-sessions accept those four (domain-scoped admins allowed for users in their
-domain; out-of-scope targets answer 404, #155) or global-only `audit.read`
-(a domain-scoped principal holding only `audit.read` is still refused with
-audited 403 `console.denied`). Denials write Go's audit row and answer Go's bare problem document. For `users`/`roles`, `idv2-sources`/`idv2-transitions` and `idv2-upgrade` (#194), a failed `authority` read fails closed (`Authority::lookup_failed`, 403 `Forbidden`, #484); unmirrored gates or a missing token in sibling F01 slices still forward to Go.
-Domain scope 0 is global; a scoped admin's predicate sits in the same statement.
+Resolve permissions and domain scope from current governed assignments for
+signed administrators. Other tokens keep their signed claims. A failed
+authority lookup fails closed. Permission denials write `console.denied`.
+Use the [shared problems](src/problems.rs) for refusals. Report an unknown
+command outcome with 503 and `X-Operation-ID`.
 
-## Writes (receipt family `F01`)
+Read a single bounded object with exact field names. Reject duplicate keys,
+unknown properties on closed requests and nulls in required fields. Finish
+[all query rows](../pg/DOX.md#complete-query-results-760) and decode required
+columns before sending a successful page. Return 500 for a failed query,
+missing flags row or invalid column, including failures after earlier rows.
+An unassigned department or a missing primary mailbox can be valid.
 
-Quota `UPDATE`, alias `INSERT` and alias `DELETE` are each Go's whole transaction
-(one statement, no audit, no state bump, no notify), so each is one Rust statement
-with the foundation receipt; ownership and domain scope repeat inside it (R3). The
-alias insert resolves the primary mailbox first (Go's order: 400, 404, address
-validation, insert) and the statement re-checks it. `PUT .../app-access/{app}`
-calls the existing `set_app_entitlement` reducer (audit inside) behind the scoped
-existence predicate Go runs in its transaction. No new reducer or SQL exists.
-Unknown commit outcomes answer 503 with `X-Operation-ID`.
+User reads require `users.read`, `identity.write`, `access.policy_read` or
+`access.policy_write`. Session reads also accept global `audit.read`.
+Escape LIKE wildcards in the user search. A missing or out-of-scope mailbox
+returns 404 on quota lookup. Alias, quota and app-access changes require
+`users.create`. Repeat ownership and domain predicates in each statement.
+Resolve the primary mailbox before inserting an alias. App access calls
+`set_app_entitlement` and maps BZ033 to 404 and BZ226 to 409.
 
-## Go behaviors preserved on purpose
-
-Response shapes come from three Go helpers: `WriteProblem` (with `instance`, `Content-Language: en`),
-`WriteProblemStatus` (bare problem, empty `instance`) and `reducererr.WriteClassified`.
-A row that fails to scan is skipped in lists. `GET .../quota` answers 404 when
-the primary mailbox is missing/out of scope and 500 on database errors (#155);
-`GET /admin/users?q=` escapes LIKE wildcards (`%`, `_`, `\`) with `ESCAPE '\'` (#155).
-App-access Set maps only BZ033 (404) and BZ226 (409); other reducer errors are Go's 500.
-Users list flag failures degrade to a page without `manageable`/`mailboxId`.
-
-## Divergences
-
-None golden-visible: `tests/conformance/admin-identity/divergences.json` is empty.
-A lost commit acknowledgement answers 503 with `X-Operation-ID` (foundation receipt rule);
-Go has no such answer. Go reads JSON bodies capped at 1 MiB (alias, quota; Rust matches)
-and the app-access body uncapped (Rust is uncapped too).
-
-## Oracle
-
-Cases and mutants: [CASES.md](../../../tests/conformance/admin-identity/CASES.md).
+[User tests](../../bins/setjoind/tests/admin_identity.rs) run in `suite_admin`.
+Check the full page, error response and stored state after each request.
 
 ## Slice `roles` (#278)
 
-`src/roles.rs` (database) and the gateway's `admin_identity/roles.rs` (HTTP). Every
-route needs `roles.manage` (Go's `requireRolesManage`; denials write `console.denied`
-and answer Go's bare 403). The seven writes then pass Go's `RequireReason`: when
-`roles` is in `audit_policy.reason_required_areas` a missing `X-Audit-Reason` writes
-the durable `sensitive_action.reason_missing` row and answers a bare 400.
+Role routes require `roles.manage`. If `roles` is a required reason area,
+a missing `X-Audit-Reason` records `sensitive_action.reason_missing` and
+returns 400. Domain-scoped administrators see roles in their own domain.
+Effective permissions use current assignments. When no console is reachable,
+`consoles` is null.
 
-Reads are `SELECT`s under the verified actor; a domain-scoped admin only sees roles
-whose `domain_scope` equals theirs (`$1 <= 0` is global). Timestamps are Postgres
-`::TEXT`, as Go renders them. Effective permissions replay `permissions.Resolve`
-(union in row order, narrowest scope) and `ConsolesForPerms`; no console renders `null`.
+`GET /admin/roles/{id}` includes all members. Each member has a required
+`grantedBy` field. A manual grant carries the administrator ID. An SSO
+assignment carries JSON `null` (V021). Never omit that member or invent
+an ID. [Role tests](../../bins/setjoind/tests/admin_identity_roles.rs)
+exercise both cases and incomplete reads.
 
-Writes follow the statement-or-reducer rule. Go's role create/update/delete/assign/remove
-are multi-statement transactions plus a separate best-effort audit, so each calls a new
-reducer mirroring Go (`rust_admin_role_create|update|delete|assign|remove`, see
-`sql/DOX.md`); the reducer commits data and audit together, answers
-`{status,detail,id}` and every non-success status rolls back (no receipt). Body decoding
-and Go's pure validation (names, permission catalog, Rule A grant-only-what-you-hold,
-Rule B scope confinement, scope-type shape) run at the edge in Go's order; where Go
-evaluates them after a lock or scope check the edge passes the result to the reducer
-(`p_problem_*`), which returns it at that point. 等保三级 SoD (`dengbao.sod_mode`) is
-read inside the transaction; the permission-class map is passed as a parameter from
-`roles.rs` (`PERM_CLASSES`, equal to Go's `PermClasses`). BZ064/BZ065/BZ066 from
-`admin_protection_check` map to Go's classified problems and then write Go's autonomous
-`admin_protection.denied` audit. Bulk enqueue is Go's single `INSERT INTO bulk_role_jobs`
-(one statement, ownership from the verified actor); the bulk worker (Go) is unchanged.
-Go list shape quirks kept: rows that fail to scan are skipped; the member list drops rows
-whose `granted_by` is NULL; `consoles` is `null` when no console is reachable.
-
-### Divergences and parity notes
-
-- Go commits the role/assignment data and then writes the audit in a second autocommit
-  (a failed audit is ignored). The reducers write both in one transaction. Identical rows
-  on success; a failing audit write now fails the request. Follow-up (filed by the
-  orchestrator): decide whether to keep the atomic form and retire the Go ordering.
-- Bulk enqueue performs no domain-scope check (Go leaves it to the worker's
-  `out_of_scope` blocking), so the `foreign` bulk golden is a 202 with a queued job.
-- Go resolves SoD mode from its in-memory toggle cache; Rust reads `feature_toggles`
-  live (equal after Go's reload).
+Role and membership reducers commit the change and audit together. Check
+grantor permissions, scope, role protection and separation of duties. A
+protection refusal rolls back and records `admin_protection.denied`
+separately. Bulk enqueue uses the verified actor. A 202 acknowledges
+the queued job. The worker can still report `out_of_scope` for a target.
 
 ## Slice `scope-sets` (#279)
 
-`scope_sets.rs` plus the gateway adapter `crates/admin-adapters/src/admin_scope_sets.rs` (its own
-`Intercept`; the users adapter is untouched). Seven routes, ON by default: list, get (with
-per-type member labels), create, update, delete, add member, remove member. Gate:
-live `scope_sets.manage` (Go's `requireScopeSetsManage`, audited bare 403) and, for writes,
-Go's `RequireReason` (area `scope_sets`, durable `sensitive_action.reason_missing` row, bare
-400 `reason_required`). Go applies no tenant filter to sets (org-level config), so neither
-does Rust; only member-add checks the actor's reach (`admin_scope_within`, `admin_can_reach`).
+List, get and membership routes require live `scope_sets.manage`.
+For writes check the `scope_sets` reason policy. List and detail queries
+and each reducer derive the domain restriction from current grants.
+An inaccessible set returns 404. Check member reach when adding a member.
 
-Each write is one reducer (`rust_admin_scope_set_*`, [SQL DOX](../../../../sql/DOX.md#rust-admin-scope-set-transactions-279)):
-mutation and audit commit together, refusals are statuses that roll the command back, 23505
+Each write uses a [scope set reducer](../../../sql/DOX.md#rust-admin-scope-set-transactions-279).
+Mutation and audit commit together, refusals are statuses that roll the command back, 23505
 is the 409 duplicate, P0001 (in use) is a 409 with the grant count. Unknown commit outcomes
 answer 503 with `X-Operation-ID`. Validate the path ID, the complete JSON document and
 required fields in order. Duplicate names and source diagnostics use JSON
 quoting, including escaped quotes, backslashes and control characters.
 
-[Scope-set integration tests](../../../bins/setjoind/tests/admin_scope_sets.rs)
+[Scope-set integration tests](../../bins/setjoind/tests/admin_scope_sets.rs)
 verify memberships, domain reach, duplicate and in-use conflicts, before and
 after state, audit reasons and notifications on each call.
 
-
 ## Slice `access-reviews` (#280)
 
-`access_reviews.rs` plus the gateway adapter `crates/admin-adapters/src/admin_access_reviews.rs` (own
-`Intercept`). Six routes, ON by default: list, get, start, decide one item, decide many,
-close. Gate: live `roles.manage` (Go's `requireRolesManage`, audited bare 403); the actor's
-live domain scope is Go's `DomainScopeFromContext` and goes to every reducer and read
-(`$1 <= 0 OR c.domain_scope = $1`). Reads repeat Go's SQL with a deterministic `i.id` tiebreaker; `GET .../access-reviews/{id}` computes real `reviewed`/`total` counts and renders NULL `userEmail`/`roleName` (deleted user/role) as `""` instead of 500 (#174).
+List, get, start, decide, bulk decide and close require `roles.manage`.
+Bind the live domain restriction to reads and reducer calls. Order tied
+items by ID. Detail returns reviewed and total counts. Missing names for
+deleted users or roles render as empty strings.
 
-Writes call Go's own `access_review_{start,decide,decide_bulk,close}` reducers with the same
-arguments (identical effects by construction, so no Rust-only reducer and no bypass
-follow-up); the receipt joins the transaction. Reducer exceptions (`BZ060` 404, `BZ061`/
-`BZ065`/`BZ066`/`BZ069` 403, `BZ062`/`BZ063`/`BZ064` 409) are projected as Go's
-`WriteClassified` (reducer message as detail, class remediation, `code`, `retryable:false`);
-anything else is Go's 500 `database error`. Bulk answers the reducer's jsonb text verbatim
-(no trailing newline); a JSON `null` in `itemIds` is Go's zero value. Edge order follows Go
-(path ids, then body; 64 KiB body cap, 1 MiB for bulk).
-
-Oracle: `tests/admin_access_reviews.rs`, goldens `goldens/access-reviews-*`, cases in
-[CASES.md](../../../tests/conformance/admin-identity/CASES.md). Family faults are tests only
-(`*_no_audit_fault`, `*_reach_bypass_fault`).
+Validate path IDs before reading the body. Commands use the
+`access_review_{start,decide,decide_bulk,close}` reducers with the receipt
+in the same transaction. Map BZ060 to 404, BZ061, BZ065, BZ066 and BZ069
+to 403, and BZ062, BZ063 and BZ064 to 409. Verify the item state, membership
+and audit in [access review tests](../../bins/setjoind/tests/admin_access_reviews.rs).
 
 ## Slice `sod` (#281)
 
-`sod.rs` plus the gateway adapter `crates/admin-adapters/src/admin_sod.rs` (its own `Intercept`).
-Five routes, ON by default, **no new reducer and no new SQL**: Go calls the existing
-`admin_role_activate` / `admin_role_deactivate` straight from the handler, so Rust calls the
-same reducers inside one receipted command (identical effects by construction); the policy
-PUT is Go's single `INSERT .. ON CONFLICT` (no audit, bump or notify) and stays one Rust
-statement that leaves the approval columns alone. The self-service routes (`GET /admin/me/roles`,
-activate, deactivate) need only a verified token and always act as the token's user (R2/R3);
-`GET /admin/me/roles` filters `ara.user_id` by that user (R1). The two policy routes need live
-`roles.manage` (audited bare 403) and, like Go, have no tenant filter (a domain-scoped
-`roles.manage` holder reads and writes any role's policy; goldens `*-foreign`).
-Check the role ID, parse one object up to 4096 bytes, validate positive
-minutes and then call the database.
-Reducer errors BZ104/BZ105 answer Go's classified 400; any other failure is `database error`.
-`activatedUntil` is rendered in UTC with Go's trimmed fractions; `tokenRefreshRequired` only
-when the signed token is not an admin token.
-Parity notes: a duration above int32 is Go's 500 before any SQL (pgx int4 range); a missing role in PUT is
-the FK 500; GET for a missing role returns the global defaults; approval-gated activation
-(`approval.rbac` plus `require_approval`) runs under the caller's scoped user tx (`app.current_user_id`), commits the parked `rbac.jit_activation` approval request created by `admin_role_activate`, and answers `202 Accepted` with `{"status":"pending_approval","pendingApproval":true}` (#175).
-Oracle: `tests/admin_sod.rs` (71 cases, per-file `SERIAL` mutex because cases share the `rbac.jit`
-toggle, `jit.default_*` rows and the audit window), goldens `goldens/sod-*`, fixed role ids
-940001-940010. Labels avoid the substrings `mutant` and `fault` (record runs skip by name).
-Cases in [CASES.md](../../../tests/conformance/admin-identity/CASES.md).
+The three self-service routes operate on the verified user's assignments.
+`admin_role_activate` and `admin_role_deactivate` run in receipted commands.
+A pending approval commits the `rbac.jit_activation` request and returns
+202. The activation-policy routes require `roles.manage` and enforce the
+stored role's domain. The PUT preserves the approval columns.
 
+Check the role ID, parse one object up to 4096 bytes and validate positive
+minutes before the database call. BZ104 and BZ105 return 400.
+[Activation tests](../../bins/setjoind/tests/admin_sod.rs) exercise the
+policy, approval and activation outcomes.
 
 ## Slice `idv2-sources` (#369, all 26 ON)
 
-26 routes: identity v2 sources (13), jobs (3), conflicts (3), people (2), `GET /admin/identity/inventory`,
-`GET /admin/identity/v2/inventory/export`, events, group mappings (2). Inventory slice `idv2-sources`;
-guard `inventory_guard::admin_identity_slice_ownership_is_exhaustive_and_disjoint` pins the count (26).
-**ON (19):** reads `GET .../v2/sources`, `people`, `people/{id}`, `conflicts`, `conflicts/{id}`, `events`,
-`GET /admin/identity/group-mappings`, `GET /admin/identity/inventory`, `GET .../v2/inventory/export`,
-`GET .../v2/jobs/{id}` and `/results`, `GET .../v2/sources/{key}` and `/export`; writes `POST .../sources/{key}/{pause,resume,retire,activate}`,
-`POST .../jobs/{id}/cancel`, `POST .../conflicts/{id}/decision`, `POST .../sources` (create), `PUT .../sources/{key}`, `POST .../sources/plan`,
-`PUT .../sources/{key}/secrets/{name}`, `POST .../secrets/{name}/rotate`, `POST .../sources/{key}/dry-run`.
-`PUT /admin/identity/group-mappings/{type}/{id}` runs the whole transaction (roles.manage, authority fence, per-label Rule A and scope arm in sorted label order,
-SAML update returning 404 on unknown idp (#180) or OIDC jsonb `||` merge preserving >2^53 integers without float64 loss (#180), and mint-authority refresh replacing legacy V244 `authorized_by: null` entries with `p_actor` on save) as `rust_admin_group_mappings_put` (pgTAP: `sql/tests/rust_admin_group_mappings_put.pg`). Body decode, bounds and `{status,detail}` verdicts stay in `idv2_writes.rs`.
+[Identity source and job operations](../domains/admin-identity/DOX.md#identity-sources-and-jobs-369)
+cover source configuration, lifecycle, conflicts, jobs, inventory and group
+mappings. Reads require `users.read`, with global `audit.read` for events.
+Validate query encoding before filtering. Reject unknown or repeated options,
+invalid UTF-8 and folded cursor fields. Bind the cursor to actor, scope and
+filters. A cursor expires after 15 minutes (410). Validate positive person
+IDs and [nonzero UUIDs](../contracts/DOX.md#uuid-identifiers-760) for conflicts.
 
-`idv2.rs` (database/parsing) plus gateway adapter `admin_identity_v2.rs` (own `Intercept`, reads run on a
-worker executor built from `DB_WORKER_DSN`, as Go's `workerPool`). Gates: live `users.read` (events:
-`audit.read`, global-only so scoped admins get the audited detail-bearing 403); denial is Go's
-audited bare 403. List options follow `parseIdentityListOptions` exactly (unknown/repeated names,
-sort, limit 1..500, filter bounds, state enum, source key, `url.Query` dropping `;` pairs). Cursors are
-Go's base64url JSON bound to actor, scope and filters (sha256 binding), 15 minute TTL (410), decoded with
-folded keys and no unknown fields. Items are `map[string]any` renderings (sorted keys, RFC 3339 trimmed
-fractions, jsonb compacted); person and conflict detail are the database jsonb text verbatim. Every
-success carries `ETag` (sha256 of the body, no trailing newline); a matching `If-None-Match` is a bare 304.
-A non-UTF-8 query value is read as Go reads it (#412): names, `source`, `state`, `sort`, `limit` and `cursor` can never match, so they take their usual 400; only `filter` passes the checks and PostgreSQL then refuses the parameter, which the list answers as its 500 "query failed" (a NUL stands for the bytes). Detail ids: person `ParseInt` and `> 0`,
-conflict `uuid.Parse` (hyphenated, 32 hex, braced or `urn:uuid:`) and not nil.
-Oracle: `tests/admin_identity_v2.rs` (+ `admin_identity_v2_oracle`), goldens `goldens/idv2-*`, fixed
-`admin7-*` sources, candidate ids `95000000-...`, role 950001. Cases in CASES.md.
+`PUT /admin/identity/group-mappings/{type}/{id}` calls
+`rust_admin_group_mappings_put` to check the actor and scope, refresh grant
+authority and update the provider atomically. Unknown SAML providers return
+404. The OIDC JSONB merge preserves integers above 2^53. See the
+[reducer tests](../../../sql/tests/rust_admin_group_mappings_put.pg).
 
-Second half (`idv2_ops.rs` reads, `idv2_writes.rs` writes). Gates follow Go's layers: the audited route guard (`RequirePermAudited`,
-`RequireAnyPermAudited` over the Auth console set, `RequireAnyPermissionSetAudited` for jobs: `audit.export | system.upgrade&identity.write`),
-then the handler's `requireUnscopedIdentityAdmin` (every permission in `Authority::global_any`, i.e. unscoped assignments only, then
-scope) or `requireAnyUnscopedIdentityAdmin` (scope, then any). `Authority.global` mirrors `claims.GlobalPermissions` (assignments with no
-domain and no `scope_type`; empty for non-admin tokens). Writes run on the worker executor as one receipted statement with the actor
-from the verified context (`$2`): lifecycle is Go's single `identity_source_lifecycle` call; job cancel and conflict decision fold Go's
-read-then-mutate (kind permission, owner, candidate reach) into the same statement (404/403 verdict before the reducer). Reducer
-refusals BZ228..BZ240 are classified like `reducererr.WriteClassified` (full problem with `code`, `remediation` from the HINT).
-Bodies: strict, 64 KiB (`413 identity request body exceeds 65536 bytes`), unknown fields and wrong types 400, `null` is the zero value;
-ETag of a lifecycle/decision answer is the generation (`If-None-Match` 304 is evaluated ONLY on `GET`/`HEAD`, never turning successful write responses into body-less 304s, #180); `Retry-After: 2` on a
-non-terminal job; bodies over 2 KiB are chunked (net/http's buffer). Source detail opens `config_envelope` with `setjoin-config-secret`
-(`SourceSecrets`: process env keyring plus `identity.deployment_id`); an undecryptable document is Go's 500. Goldens `idv2-<action>-<label>`
-(+ `-row-effects` for writes: before/after of sources, events, operations, candidates, decisions, links, jobs). Family mutant `no-notify`
-replaces `app_notify` with a no-op for one pause case (`family_oracle_rejects_no_notify`).
+For a job, require `audit.export` or both `system.upgrade` and
+`identity.write`. Check kind, ownership and reach inside the worker
+statement. Lifecycle commands use `identity_source_lifecycle`. On a
+nonterminal job send `Retry-After: 2`. Apply `If-None-Match` only to GET
+and HEAD. Successful writes keep their body.
 
-Source documents (`idv2_source.rs`): `validate` is Go's `validateIdentitySourceDocument` and returns the canonical document
-(`Valid`) or Go's 400 text (`Refuse`, including `encoding/json`'s `cannot unmarshal <kind> into Go ...` wording; the first decode error in document order wins; invalid JSON / lone surrogates refuse with 400 and out-of-`f64`-range numbers preserve raw tokens). A dry-run of an AD/LDAP source with every secret configured is served here (#400):
-`decode_runtime` is Go's `DecodeIdentitySourceRuntime` (also used by the directory-sync catalog runtime) and the gateway's `SourceProbe`
-(`SourceSecrets::with_probe`, implemented by `directory_sync::DirectoryProbe` over `setjoin_directory_sync::catalog::probe`) is Go's
-`sourceProbe`: `runtime_configuration_invalid` (transport `failed`), `credential_rejected` (bind code 49, transport `reachable`),
-`directory_probe_failed` (`failed`), or success (`reachable`, then the `validate` lifecycle). Without a probe wired the request fails closed with 503.
-Cases `probe-*` (`write2.rs::start_probe_directory`, a fake directory on a random loopback port) are recorded against frozen Go.
-Apply and secret writes seal `{"document":<canonical>,"secrets":{..}}` with `setjoin-config-secret` (`encrypt`, key `identity_source.<key>`),
-read-modify-write guarded by `expectedGeneration` inside the reducer (`identity_source_config_apply`, `identity_source_secret_set`); the
-oracle decrypts every `config_envelope` in its before/after snapshot, so a Rust seal is compared with Go's plaintext. Go quirks kept:
-a second `POST /sources` for an existing key is an update (needs `If-Match`), so an identical repeat is 409 (BZ240); `PUT`, secret and
-dry-run repeats are 412 (the first call bumps the generation); `POST /sources/{key}/dry-run` validates path `sourceKey` before DB lookup (#180); the binary secret routes accept `X-Audit-Reason` directly when `X-Identity-Reason` is omitted and require exact equality when `X-Identity-Reason` is also supplied (#180); spec-field and capability validation uses `BTreeMap` for deterministic sorted error order (#180). Plan is read-only, so it is a
-non-mutator route in the inventory.
+Seal `document` and `secrets` together under `identity_source.<key>`.
+Check the expected generation in `identity_source_config_apply` and
+`identity_source_secret_set`. An unreadable document returns 500.
+A dry run checks the source key before lookup. With configured secrets,
+probe AD or LDAP through `directory_sync::DirectoryProbe`. Distinguish
+`runtime_configuration_invalid`, `credential_rejected`,
+`directory_probe_failed` and successful validation. A missing probe
+returns 503. Secret writes accept `X-Audit-Reason` on its own. When
+`X-Identity-Reason` is present the reasons must match.
+
+Run the separate [admin_identity_v2 target](../../bins/setjoind/tests/admin_identity_v2.rs)
+against a disposable database. Check response fields, committed source and
+job rows, audit events, receipts, notifications and the loopback directory.
+
 ## Slice `user-lifecycle` (#282)
 
 `lifecycle.rs` handles data access and validation. The HTTP adapter in
@@ -282,67 +212,41 @@ account requests return 404 if the scope lookup fails.
 
 ## Slice `idv2-transitions` (#370, all 14 ON)
 
-`idv2.rs` (list), `idv2_transitions.rs` (reads, commands, step-up bindings) and the gateway submodule
-`admin_identity_v2/transitions.rs` behind the same `AdminIdentityV2Route` gates: reads need live `users.read`, the report
-`audit.export` (global-only: LIVE then UNSCOPED refusals as the inventory export), every write `identity.write`, and all writes except
-the two step-up routes pass Go's `RequireReason`. No new SQL: Go calls one existing `identity_transition_*` reducer per route
-after an `admin_can_reach` check, so each Rust command is one receipted statement on the worker credential whose verdict column answers 404
-`identity transition not found` (`identity user not found` for preview) before the reducer runs; the actor is the token's user (`$2`).
-Handlers keep Go's order (path id, strict 64 KiB body, reason, preview-digest or generation `If-Match` fence, idempotency key, reach), answer
-bare problems or reducer jsonb text verbatim with ETag = generation (digest for preview and step-up) and classify reducer errors BZ228..BZ241.
-Statuses: request, execute, rollback and retry 202, the rest 200. `approvalRequestId` is a `*string` (digits, no leading zero).
-Step-up complete is the only token-dependent route: `setjoin_authz::Authorized` now exposes `acr`/`amr` next to `jti`/`iat`, and
-`idv2_transitions::step_up_bindings` ports `VerifyFreshAAL2` (aal2, five minutes, 30 s skew, at most 16 distinct amr, `mfa` plus two of
-pwd/otp/hwk/swk) and the two SHA-256 bindings; a token Rust cannot verify (float `iat`, HS256) still goes to Go. The oracle checks the stored
-digests against the formula, so Go and Rust are compared with the same independent implementation. Fixtures drive the real reducers
-(preview, step-up, request, approve, execute, effect claim and fail, rollback preview); ids, digests and sequence numbers become
-placeholders (`trans.rs::volatile`). Cases: `tests/conformance/admin-identity/CASES.md`.
+[Transition commands](../domains/admin-identity/DOX.md#identity-transitions-370)
+require `identity.write`. Reads need `users.read` and the report needs
+global `audit.export`. Check the reason policy for writes except the two
+step-up routes. Validate the path, bounded 64 KiB object, reason, digest or
+generation fence, idempotency key and reach. Bind the verified actor in
+each receipted worker statement. Preview checks person reach.
 
-Conditional-access runtime (#187): preview, execute and rebind preview keep `feature.cae_runtime`
-ON through the real gateway runtime chain and request credential. The oracle no longer creates
-or selects a private toggle view; its frozen Go recordings remain unchanged. Go quirks kept: approve/deny with a stale digest answer 403 (BZ236
-precedes BZ235), a repeated cancel is 409, a repeated request is 409, a preview of a missing user is the reducer's 409 (reach
-is true for a global admin). Post-Go fixes (#185): the transition report computes its strong ETag over the canonical payload excluding volatile `generatedAt` so `If-None-Match` returns 304 for unchanged state, and rejects the nil UUID with 400 consistently with read.
+Step-up binds a fresh AAL2 session and two verified factors to the actor,
+transition, challenge and preview. Use a positive decimal string without
+leading zeroes for `approvalRequestId`. Request, execution, rollback and
+retry return 202. The report rejects the nil UUID and hashes its stable
+projection without `generatedAt` so unchanged reports can return 304.
 
 ## Slice `idv2-upgrade` (#371, all 12 ON)
 
-`src/idv2_upgrade.rs` (database) and the gateway's `admin_identity_v2_upgrade.rs` (HTTP). Every route is one
-existing reducer on the worker executor (Go's `workerPool`): `identity_upgrade_status|preflight|backfill_start|
-shadow|canary|rollback|retirement_check`, `identity_doctor`, `identity_job_create` (diagnostics),
-`identity_job_read`, `identity_diagnostic_download|delete`. No new reducer or SQL. Writes (backfill start,
-canary, rollback, diagnostic create/delete and download, which audits) carry the foundation receipt
-(`F01`); ownership is the verified actor (`$2`) and every reducer re-checks it (R1-R4).
+[Upgrade and diagnostics](../domains/admin-identity/DOX.md#upgrades-and-diagnostics-371)
+use worker reducers. Check `system.upgrade` then `identity.write` for upgrades,
+`identity.write` for doctor, and global `audit.export` for diagnostics.
+Apply the identity reason policy to canary and rollback and the audit policy
+to creating and deleting diagnostics. The preflight checks schema and runtime
+readiness. Doctor and shadow check key availability. Download checks the job
+before the auditing reducer and sends `Digest`, `X-Setjoin-Manifest-Version`
+and `Content-Disposition`. Deleting a missing or foreign job returns 204.
 
-Gates in Go's order: the audited `RequirePermAudited` chain (upgrade routes: `system.upgrade` then
-`identity.write`; doctor: `identity.write`; diagnostics: `audit.export`, a global-only scope so a
-domain-scoped principal gets the audited scope denial), `RequireReason` (canary, rollback: area `identity`;
-diagnostic create/delete: area `audit`, notes name the permission), then the handler's own decode (strict,
-64 KiB), `requireUnscopedIdentityAdmin` and reducer. `Runtime` (expected schema = newest migration of
-`setjoin-schema`, DSN readiness as Go's `DB_*_DSN` defaulting to `DB_DSN`, authserver URL default non-empty,
-secret keyring decryptable) feeds the preflight/doctor reducers like Go's `IdentityRuntimeReadiness`.
-
-Go quirks kept: `If-Match` is optional on canary and compares the raw `expectedGeneration` text; the
-shadow key check (and the doctor key check) run in the handler after the gates; diagnostic download reads the
-job first (404/500/410/409) then calls the auditing reducer, and answers 404 for an unclassified failure; a
-diagnostic delete of a missing or foreign job is a 204; bodies over 2 KiB are chunked; the zip answer sets
-`Digest`, `X-Setjoin-Manifest-Version` and `Content-Disposition`.
-
-Oracle: `tests/admin_identity_v2_upgrade.rs` (185 cases, `SERIAL`), goldens `idv2u-<action>-<label>.json`.
-The preflight `sha256` is masked in the golden (it covers the schema version, which moves past the recording), so
-`digest_is_current` recomputes it in the database from the raw wire report (minus `sha256`, `generatedAt`) and fails a
-stale or foreign digest; `preflight_digest_check_rejects_a_stale_digest` proves it rejects a flipped digit and an edited report.
-Not recorded: a canary enable that succeeds (needs observed login-shadow evidence per user); the enable
-refusals (non-authentication source, shadow gate) are.
+[Upgrade tests](../../bins/setjoind/tests/admin_identity_v2_upgrade.rs)
+verify the current database facts and recompute the preflight digest,
+excluding `sha256` and `generatedAt`. They reject altered reports.
 
 ## Slice `org-policies` (#372, all 16 ON)
 
-`src/org_policies.rs` (database) and the gateway's `admin_org_policies.rs` (HTTP, own `Intercept`). Gates are
-Go's per-route middleware, live: `requireMailPerm` (domains.read|queue.read|reports.read|mail.pipeline|
-mail.security) for department list/tree and policy list/preview/match-count/apply-status, `users.create` for
-department writes, `identity.write` for policy writes, `scope_sets.manage` for the picker. A failed gate writes
-the `console.denied` audit and answers the bare 403. Go audits none of these writes and applies no
-required-reason policy, so there is no audit row. The actor's own domain scope (0 = global) is passed to the
-reducers as Go's `grantDomainFromContext`.
+The department and policy read routes check mail permissions. Department
+writes require `users.create`. Policy writes require global `identity.write`.
+The distribution group picker requires `scope_sets.manage`. Pass the actor's
+domain restriction to the reducers. Return 500 for incomplete department,
+tree or policy results.
 
 Writes carry the foundation receipt (`F01`). Department create/update/delete/assign-user call
 `rust_admin_department_*` in one transaction each (`{status,detail[,id]}`, any non-success refusal
@@ -354,8 +258,7 @@ transaction so swapping two enabled policies succeeds with 204 instead of collid
 `eap_priority_unique_idx` (and maps unlisted priority collisions to 409); `POST .../preview` validates
 positive IDs (400) and maps `BZ076` to 422 / `BZ075` to 409 / `22*` to 400; `POST .../match-count`
 validates `condDomainIds` and `condMailboxType` (400) and maps `22*` to 400. Policy
-create/update/delete/apply are single statements under the receipt. Reviewed post-parity fixes (#184)
-are pinned in `tests/conformance/admin-identity/divergences.json`.
+create, update, delete and apply are single statements under the receipt.
 
 Policy create, update and match count accept typed filter arrays. Explicit
 JSON null lists and null elements fail with 400. On create and match count,
@@ -369,17 +272,13 @@ reach returns 204. A `duplicateResolution` other than `numeric_suffix`
 (including `""`) fails the CHECK with 500. Preview of an unknown policy
 returns `null`. Apply enqueues a job. `createdAt` is `created_at::text`.
 
-Divergence (reviewed): `GET /admin/departments/tree` renders deterministically in `(sort_order, name, id)`
-order with cycle-safe recursive parent-child linking so siblings are never randomized and deep
-descendants are never lost (#184).
-
-Oracle: `tests/admin_org_policies.rs` (`SERIAL`), goldens `org-policies-<action>-<label>.json`; helpers outside
-the repo in the job notes. Fixture ids are fixed (departments 94000x, policies 95000x, jobs 96000x, groups 97000x).
+`GET /admin/departments/tree` orders siblings by `(sort_order, name, id)`
+and links descendants with cycle protection. [Organization policy tests](../../bins/setjoind/tests/admin_org_policies.rs)
+exercise the HTTP routes and compare the entire tree, saved policy and job rows.
 
 ## Security fixes: domain-scoped admin boundaries (#510)
 
-Owner-approved security fixes 2026-11-05, divergences from frozen Go (ARCH-029 exception),
-recorded in `tests/conformance/admin-identity/divergences.json`. A domain-scoped admin
+A domain-scoped admin
 reads and changes only objects of its own domain; org-wide objects need an org-wide grant
 (`Authority::global_any`, SQL `admin_org_wide_grant`); a target's domain always comes
 from the stored row; the scope sits in the mutating statement's own WHERE (R3).
@@ -398,10 +297,15 @@ from the stored row; the scope sits in the mutating statement's own WHERE (R3).
   `admin_can_reach_perm`. Email-address policy writes (create/update/delete/reorder/apply) need
   an org-wide `identity.write` grant (`org_policies::org_wide`, 403 + console.denied).
 
-Tests: `bins/setjoind/tests/secfix4.rs` (refused foreign / allowed own / allowed global),
-re-baselined goldens under `tests/conformance/admin-identity/security/`. Mutants:
-`scripts/dev/test-secfix4-mutants.py` (feature `oracle-mutants`, env `SETJOIN_SECFIX3_MUTANT`,
-reducer mutants reload a bug-restored reducer into the disposable DB).
+Verify refused foreign, allowed local and allowed global actions in
+[secfix4](../../bins/setjoind/tests/secfix4.rs) in `suite_misc`.
+
+## Conditional access
+
+The [console routes](../domains/conditional-access/DOX.md#console-reports-and-risk-314-760)
+use organization-wide policy grants for named locations and authentication
+strengths. Check `suite_admin::ca_remaining` for list, write and export fields,
+including the retained strength after a custom DELETE.
 
 ## Group mapping replacement (#760)
 

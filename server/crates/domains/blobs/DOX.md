@@ -171,7 +171,7 @@ fields are bound to the request window, actor or related rows.
 
 The storage peer verifies signed object requests, staged bytes, promotions,
 cleanup and retention. Transfer cases check validator precedence, parts,
-stream interruption, cached reads and grant revocation. Recovery cases
+stream interruption, cached reads and grant revocation. [Recovery incident tests](ORACLE.md) check user visibility. Other recovery cases
 check idempotency, reservations, artifact ownership and scanner frames.
 Use `suite_serial_drain` and the `suite_misc` GC, startup and dispatch
 cases for worker and router coverage.

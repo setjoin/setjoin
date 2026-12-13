@@ -17,15 +17,14 @@ key custody.
 `rp::Http` is an embedding boundary for external discovery/JWKS/token HTTPS I/O,
 with no database or identity authority. Production `SafeHttp` has a ten-second
 request bound, no ambient proxy or redirects, a post-DNS public-address resolver,
-and a literal-IP check using the shared SSRF policy. The recorder/replay pins
-only its synthetic HTTPS IdP and trusts its synthetic CA through this boundary;
-requests cannot choose that transport. Discovery is eager and JWKS lazy, as Go.
+and a literal-IP check using the shared SSRF policy. The [RP fixture](../../../tests/conformance/identity-rp/README.md)
+pins its own synthetic HTTPS IdP and CA. Requests cannot choose that
+transport. Discovery is eager and JWKS loading is lazy.
 
-The login adapter retains Go's 16-byte padded-base64 state/nonce, 32-byte PKCE
-verifier, four ordered HttpOnly/SameSite=Lax cookies (Strict in Go; #548), 10-minute TTL and absent
-cookie Path. Redirect query ordering and HTML bytes remain significant. No login
-session or key is created at this stage. Detailed immutable observations and
-recording inputs: [RP corpus](../../../tests/conformance/identity-rp/README.md).
+Login uses 16-byte padded-base64 state and nonce, a 32-byte PKCE verifier
+and four ordered HttpOnly, SameSite=Lax cookies with a ten-minute lifetime
+and no explicit Path. Verify the redirect query and HTML before returning
+from the synthetic IdP. This stage creates no login session or key.
 
 Callback verification uses `rp.rs`'s asymmetric public-key JWS verifier,
 with Go issuer/audience/azp, exp/iat, lazy JWKS and at_hash semantics. The
@@ -65,18 +64,15 @@ The process startup migration runs `reseal` even with RP disabled. It locks the 
 provider-row snapshot on DB_DSN through shared EK01 validation/sealing, then
 calls one snapshot-checked apply reducer and waits for COMMIT. Any type/key
 failure aborts all changes; main logs it and continues with healthy sealed
-providers, as frozen Go main.go:693 does. Plaintext/corrupt providers stay
-unavailable. AES/SM4, empty-secret and idempotence observations
-are frozen in `secret-go.json`; library embeddings provision their own startup
-boundary and load already-sealed rows. No active signing key changes at swap.
+providers. Plaintext and corrupt providers stay unavailable. Library
+embeddings provision their own startup boundary and load sealed rows.
+No active signing key changes at swap.
 
-`catalog.py` qualifies exact auth registrations and the mixed gateway subtree
-from the immutable Go wire inputs, retaining wire_method/wire_path. Its eight
-suites replay body/header/cookie bytes and effect companions, with actual HTTP
-status mutants. The bundled inventory is used unchanged in native replay;
-recording alone selects frozen Go. CA/device prerequisites remain with the
-existing #405/#420 owners before effects; SAML/shared identity-link list/delete
-remain #341. The GET-link gateway alias keeps frozen POST-only 405.
+Run `setjoin-auth` target `suite_serial_auth_3`. `rp_oracle` checks the
+Auth and gateway aliases, redirects and provider traffic. Check both
+accounts, links, provenance, audit, notifications and receipts. `rp_swap`
+covers continuity and `suite_misc` group `rp_secrets` checks startup
+sealing. GET on the POST-only link alias returns 405.
 
 Uncertain profile/mint/link COMMITs publish neither success nor a credential.
 The actor-hashed opaque receipt can be inspected only under a fresh verified
@@ -87,8 +83,8 @@ commit. `rp_faults` cuts the actual PG wire before/after every publishing comman
 
 ## Owner-approved security fixes (SECFIX8, #530, 2026-11-06)
 
-Divergences from frozen Go, each pinned by `bins/auth/tests/rp_secfix8.rs` and a
-restored-bug mutant (`scripts/dev/test-secfix8-mutants.py`, env `SETJOIN_SECFIX8_MUTANT`):
+Run `suite_serial_auth_3` group [rp_secfix8](../../../bins/auth/tests/rp_secfix8.rs)
+for these cases.
 
 - The first IdP group grant records provider provenance (`rust_identity_rp_map`
   inserts the membership and the provenance in two statements; Go's single CTE could
@@ -106,14 +102,11 @@ restored-bug mutant (`scripts/dev/test-secfix8-mutants.py`, env `SETJOIN_SECFIX8
   with nothing left is refused.
 - An empty or missing nonce never matches (cookie or claim).
 
-Goldens re-baselined under `tests/conformance/identity-rp/security/` with entries in
-its `divergences.json`: groups-first (provenance) and normalized (flow clears), plus
-their qualified companions.
-
 ## Wave 5B fixes (#315, #331, 2026-11-29)
 
-- `rp::Mapping` deserializes with Go-folded case-insensitive keys (matching
-  `saml.rs::GoConfig`, #315).
+- Stored `rp::Mapping` configuration accepts mixed-case keys via
+  `saml.rs::GoConfig` (#315). [HTTP mapping replacement](../../admin-adapters/DOX.md#group-mapping-replacement-760)
+  requires the exact field names.
 - `GET/HEAD /auth/oidc/providers` lists enabled OIDC providers (`no-store`);
   `GET /auth/oidc/login` without `?provider=` defaults to the sole configured
   provider when exactly one exists (#331).
@@ -134,10 +127,7 @@ their qualified companions.
 - Link completion is same-site: `Lax` flow cookies on `POST /auth/oidc/link`, a held assertion
   (`LinkFlow::hold`, `oidc_link_completions`, V282) and `GET /auth/oidc/link/complete`
   (`AuthorizedLink::take_held`). Owner of the pattern: [ACS.md](ACS.md).
-- Login flow cookies are `SameSite=Lax` (#548, owner-approved functional fix 2026-11-09). Go set
-  `oidc_state/nonce/provider/verifier` Strict, which a browser withholds on the IdP's cross-site
-  redirect, so cross-site IdP login never worked. State, nonce and PKCE still bind the callback.
-  The callback's four flow-cookie clears are Lax too, for consistency (browsers store a cookie of any
-  SameSite value on a top-level navigation response). The session `access_token` stays Strict and is
-  stored on that response. Test `rp_oidclax`; mutants `oidc-login-cookies-strict`, `oidc-clear-cookies-strict`
-  (`SETJOIN_OIDCLAX_MUTANT`, `scripts/dev/test-oidclax-mutants.py`).
+- Login flow cookies use `SameSite=Lax` (#548) for cross-site IdP
+  redirects. State, nonce and PKCE bind the callback. Flow-cookie clears
+  also use Lax. The session `access_token` stays Strict. Check `rp_oidclax`
+  and `rp_secfix13` in `suite_serial_auth_3`.

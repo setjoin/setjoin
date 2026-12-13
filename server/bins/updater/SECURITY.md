@@ -1,10 +1,12 @@
-# Updater security divergences from frozen Go
+# Updater security contract
 
-Owner-approved security fix 2026-11-05 (#506, #505, #507). Each behavioural fix has
-a test and an `oracle-mutants` feature branch that restores the gap;
-`scripts/dev/test-updater-secfix-mutants.py` requires every mutant to be rejected, the
-ordinary build green and the `--release` binary to reject the test-only verify flags.
-Never enable the feature in a shipped build.
+For the owner-approved fixes of 2026-11-05 (#506, #505, #507), run
+`setjoin-updater` target [suite_misc](tests/suite_misc.rs) on disposable
+Linux. Check `adoption`, `hardening`, `manifests` and `recovery`.
+Run `hardening::verify_test_flags_exist_only_in_non_release_builds`
+with and without `--release`. The release binary must reject test-only
+verification flags. See the [installer checks](DOX.md#verification)
+for the isolated database and systemd fixtures.
 
 ## What managed adoption guarantees (#506, #507)
 

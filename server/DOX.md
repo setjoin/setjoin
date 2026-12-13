@@ -2,9 +2,9 @@
 
 The [setjoind host](bins/setjoind/DOX.md) runs HTTP, auth, protocol listeners and supervised workers. PL/pgSQL reducers remain the business authority. [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md) records Go deletion and [ARCH-037](../docs/adr/ARCH-037-setjoind-modular-monolith-topology.md) describes the runtime topology.
 
-Historical qualification log: the paragraphs below describe the workspace at
-each ticket's adoption point. Current layout, binary names, and verification
-contracts live in [AGENTS.md](AGENTS.md).
+Use the [workspace guide](AGENTS.md) and [ownership index](#workspace-layout-and-crate-ownership)
+for current contracts. The [historical qualification](#historical-qualification)
+section records the workspace at each ticket's adoption point.
 
 ## Rate limits and threat
 
@@ -16,10 +16,10 @@ including explicit routes without a limiter that shadow limited subtrees.
 The literal `/api/` mount preserves escaped segment boundaries. Root pin checks
 use decoded paths so `/s%65tup/status` shares the `/setup/status` bucket.
 Unpinned bare paths reach an API redirect or the SPA.
-Additional buckets mirror Go's booking read (60/min), guest meeting read
+Additional buckets cover booking read (60/min), guest meeting read
 (120/min) and write (20/15 min per IP plus decoded meeting slug), setup
 (60/min), recovery upload (2400/min), telemetry (30/min), and link protection
-(60/min). Their `*_RATE_LIMIT` environment overrides use Go's names.
+(60/min). Their `*_RATE_LIMIT` environment overrides retain the same names.
 When `SCIM_ENABLED` is true, SCIM registrations use the separate
 `SCIM_RATE_LIMIT` bucket (120/min by default). Disabled SCIM requests reach
 the root mux. The gateway starts its buckets cold and does not write
@@ -28,23 +28,19 @@ the root mux. The gateway starts its buckets cold and does not write
 Global CSRF checks precede the core budget. Guest containment runs before the
 route budget, followed by required session checks. A spent bucket returns 429.
 See [terminal admission](bins/setjoind/DOX.md#terminal-shared-admission-406).
-The Rust auth authority owns login threat checks. The gateway test
-`proxy::qualified_auth_process_owns_threat_admission` checks delegated feed-block,
-IP-block and allow outcomes against [recorded responses](bins/setjoind/tests/golden/THREAT_RECORDING.md).
+The auth authority owns login threat checks. In `setjoind` target `suite_misc`,
+[proxy::qualified_auth_process_owns_threat_admission](bins/setjoind/tests/proxy.rs)
+checks delegated feed-block, IP-block and allow outcomes.
 
 ## Database verification prerequisites
 
-- `setjoin-pg` DB tests (`crates/pg/tests/db_scope.rs`) need a schema from
-  `scripts/load-test-schema.sh`, owner DSN in `TEST_DB_DSN`/`DB_DSN` and the
-  `setjoin_app` credential in `DB_APP_DSN`; absent → `SETJOIN-PG-DB-SKIP
-  (reason=no-dsn)` per test, `REQUIRE_DB=1` → FAIL. Rust has no runtime skip,
-  so a skipped DB test still counts as `ok`: a skip line is never a pass.
-  CI's guard step sets all three plus `REQUIRE_DB=1`.
-- Conformance cases need `TEST_DB_DSN`/`DB_DSN` (owner: fixtures and
-  observation; LISTEN uses `DB_DIRECT_DSN` when set; the command under test
-  runs as `setjoin_app` via `DB_APP_DSN` when set) on the same schema;
-  absent → `CONFORMANCE-SKIP (reason=no-db …)`
-  per case plus a per-root count from the guard, `REQUIRE_DB` → FAIL.
+Use the [isolated PostgreSQL 17 setup](../docs/guides/TASK_EXECUTION_AND_CLEANUP.md)
+with `REQUIRE_DB=1`. On the disposable fixture, use `TEST_DB_DSN` or
+`DB_DSN` for fixture ownership and observation, `DB_APP_DSN` for
+`setjoin_app`, `DB_DIRECT_DSN` for LISTEN and `DB_WORKER_DSN` for the
+separate `setjoin_worker` role. Keep every connection on the same
+fixture database. A skip marker fails the lane even if libtest says `ok`.
+These test variables do not change the [runtime credentials](AGENTS.md).
 
 ## Historical qualification
 
@@ -88,12 +84,12 @@ unmirrored toggles. Current `jmap_db` retains the unconfigured-key forwarding ca
 
 ## Benchmark details
 
-- `tools/bench-mark-read/` (`bench-mark-read`, #217) — Rust-vs-Go mark-read
-  comparison harness: std-only load driver (frozen request sequence, keep-alive
-  HTTP/1.1, per-process CPU/RSS from `/proc`) plus its frozen fixture
-  (`fixture.sql`). Own package and `Cargo.lock`, excluded from the workspace;
-  evidence tooling, never runtime authority. Results:
-  `retired-docs:verification/2026-10-29-rp07-rust-vs-go-mark-read.md`.
+[bench-mark-read](tools/bench-mark-read/) is a standalone package with its
+own lockfile outside the Rust workspace. Its std-only HTTP/1.1 driver uses
+keep-alive, a fixed request sequence and [fixture](tools/bench-mark-read/fixture.sql).
+It reads process CPU and RSS from `/proc`. The Rust guard tests this package
+separately. Historical comparison results are recorded under
+`retired-docs:verification/2026-10-29-rp07-rust-vs-go-mark-read.md`.
 
 ## Shared format vectors
 
@@ -106,24 +102,17 @@ encoded protocol data. Each family checks its own decoded values and errors.
   identity versus spoofed fields, same-token role revocation, assignment expiry,
   JIT activation/expiry, and the signed non-admin resolution gate.
 
-- `repeat_read_emits_no_state_change` (was an ignored reducer FINDING) runs
-  against both the reducer and Rust: owner decision 2026-10-29, no-op means
-  no effect; #219 fixed the reducer.
-- RP07 review-fix pass adds: `setjoin-pg` `tests/bounds.rs` (black-hole
-  DB, locked table, a dropped read never pooled), gateway `tests/stalled_db.rs`
-  (no DB) and proxy cases (504 header bound, one shared core budget with
-  Go's 429), REAL Go response goldens (`bins/setjoind/tests/golden/go-*.json`,
-  captured from mailserverd; unit tests compare bytes, DB cases re-target
-  them), DB cases for the reducer per-item error, the operation lookup and a
-  blocked security-admission read. The guard counts every `<NAME>-SKIP (reason=` marker
-  (`DB-SKIP` line) and fails under `REQUIRE_DB=1` on any skip.
-The [setjoind host](bins/setjoind/DOX.md) serves compiled HTTP registrations. A missing remote identity authority fails delegated requests with 503. Unclaimed routes use the root mux.
-
-The conformance `golden` module (#253) writes new recordings without overwriting, applies declared scalar normalization, and compares all observed fields. Divergences require an explicit reviewed status, a nonempty reviewer and reason, plus an exact route, case, JSON Pointer and before/after value; invalid records fail even when they name another case.
-
-The JMAP pilot uses that module at the gateway HTTP boundary with a fresh per-case fixture in the assigned database. Go recordings capture response, audit, notifications, selected snapshots and complete row effects over the declared mailbox-scoped tables; replay runs through the native host. Go coverage builds select both main and handler packages so Go 1.26.6 emits profiles. [jmap/README.md](tests/conformance/jmap/README.md) documents the recorder, substitutions and reviewer reference.
-
-The server Rust guard (#253) rejects libtest ignored cases as well as failing tests and required-database skip markers; its self-test exercises each condition.
+- [Database bounds](crates/pg/tests/bounds.rs) and [stalled reads](bins/setjoind/tests/stalled_db.rs)
+  exercise timeouts and connection disposal. The [query result contract](crates/pg/DOX.md#complete-query-results-760)
+  rejects successful prefixes after late row errors or refused commits.
+- [JMAP cases](tests/conformance/jmap/README.md) use fresh principals and
+  fixtures. Verify request and method errors, exact mailbox effects, audits,
+  notifications and operation receipts, including repeated mark-read.
+- The [host](bins/setjoind/DOX.md) serves compiled HTTP registrations.
+  An unavailable remote identity authority yields 503 on delegated requests.
+  The root mux handles unclaimed routes.
+- The Rust guard rejects ignored cases, failed tests and required database
+  skips. Run its [self-test](#rust-guard-self-test) after changing the guard.
 
 Ticket #257 shares one-statement scoped execution and receipt lookup in `setjoin-pg`; JMAP mark-read uses both. Family statements or reducers supply their own atomic audit and notification effects, and lookups constrain their receipts to current authority. A transaction advisory lock tied to mailbox, actor and operation is acquired with the scope GUC; a lookup waits for it and uses a fresh READ COMMITTED snapshot, so an unresolved transaction cannot appear absent. A lookup failure remains unknown. Callers must generate unique operation IDs and must not blindly replay an unknown command.
 
@@ -152,97 +141,54 @@ process exit. `tests/startup.rs` checks an in-flight response through the
 executable and verifies connections queued on an activated listener across a
 restart.
 
-- `setjoind` proxy tests need no DB or network: 7 unit tests on the
-  forwarded-header rules and black-box tests (`tests/proxy.rs`) through a
-  local fake upstream (plain HTTP, identity-header spoofing, trusted peer,
-  16 MiB streamed body, SSE, status codes, WebSocket tunnel, upstream down,
-  route-table seam). The mark-read route adds 15 unit tests (request shape,
-  token rules, JWKS cache, CSRF, limiter, Go-encoded reply) and 6 DB cases
-  (`tests/jmap_db.rs`, conformance gate; native service with flags OFF/ON, non-`$seen`
-  patches, rejected/revoked tokens, mailbox scope, native runtime gates; serial,
-  they restore the toggle rows they flip). The inbox list (#216) adds 7
-  unit tests (request shape, limit/position rules, Go-encoded reply) and 3
-  DB cases (native lists independent of pilot flags, byte-equality with the reducer through
-  Go's encoding across pages/filters/empty/stale positions, deferred encrypted mail).
-- `tests/approvals.rs` (F10) runs under libtest's default parallelism: a
-  per-file `SERIAL` guard (#362) covers every case that observes global
-  state (audit-log id window, approval NOTIFY channels, F10 receipt set
-  difference, global policy priorities, fault triggers); the read-only list
-  cases stay parallel. New F10 cases that touch those must take the guard.
-  `tests/chat_recorded.rs` (F12) takes the same guard in every case: each
-  snapshots the audit-log id window and removes shared denial audits.
-  `tests/guests.rs` (F11) too: cases install shared `system_config` keys and
-  a fixed-priority guest policy, and snapshot global audit/NOTIFY windows.
-  `bins/mailctl/tests/backup.rs` serializes its two oracles: both take the
-  host-wide backup flock, which outlasts the preflight's 30 s deadline.
-- `tests/http_lifecycle.rs` exercises shutdown at the HTTP boundary: the
-  listener closes, active requests finish, and shutdown waits for them. The
-  gateway signals connections to stop keepalives and bounds draining at 30 s,
-  matching Go's shutdown deadline. This is a behavioral test, not a recorded
-  Go lifecycle oracle; Go's shutdown is inline in the full server process.
-  HTTP shutdown is mandatory in each process. Packaging owns socket activation.
+- [Proxy tests](bins/setjoind/tests/proxy.rs) exercise forwarded headers,
+  identity spoofing, streaming bodies, SSE, WebSockets and unavailable
+  peers through a local listener. [JMAP database tests](bins/setjoind/tests/jmap_db.rs)
+  cover native command dispatch, mailbox scope, admission, revocation,
+  paging and filters. The two retired pilot flags have no effect.
+- Keep isolation around shared fixtures. [Approvals](bins/setjoind/tests/approvals.rs),
+  [Chat](bins/setjoind/tests/suite_chat.rs) and [Guests](bins/setjoind/tests/guests.rs)
+  observe global audit windows, settings or notification channels.
+  [Backup tests](bins/mailctl/tests/backup.rs) share a host-wide lock.
+- [HTTP lifecycle tests](bins/setjoind/tests/http_lifecycle.rs) verify that
+  shutdown closes the listener, lets active responses finish and limits
+  the drain to 30 seconds. Packaging owns socket activation.
 
 ## Session GUC requirements
 
-- Scoped transactions support Go's configured encryption and protected audit
+- Scoped transactions support configured encryption and protected audit
   keys through the [named foundation allowlist](crates/pg/DOX.md#protected-audit-gucs).
   Values are trusted deployment configuration bound to the verified transaction
   context, never request claims; SET/set_config in command SQL remains refused.
 
 ## Manual evidence and image qualification
 
-- Evidence kinds: two-client convergence, browser checks, the Rust-vs-Go
-  benchmark and recovery runs are **manual real-stack checks** (scratchpad
-  kits), not automated lanes; `scripts/verify-all.sh browser` is NOT_RUN on
-  the dev host.
-- Historical toolchain-image qualification is in [DOX.md](DOX.md).
+Two-client convergence, browser journeys, mark-read load tests and recovery
+rehearsals each need their own environment and evidence. See the
+[verification commands](../docs/guides/VERIFICATION_COMMANDS.md).
 
 ## Runtime dependency constraints
 
 - New dependencies land with a committed `Cargo.lock`; every guard run uses
-  `--locked`. Do not commit `target/`. The current JMAP pilot has no external
-  runtime dependencies and reaches the driver through `setjoin-pg`; the gateway
-  pins its external HTTP, ES256/JWKS and JSON dependencies exactly, and reaches
-  PostgreSQL only through `setjoin-pg`/`setjoin-jmap`.
-  `contracts`/`db` stay driver-free. Future families may add dependencies
-  subject to the licence, source and family-isolation checks above.
+  `--locked`. Do not commit `target/`. Keep `contracts` and `db` driver-free.
+  Use the [PostgreSQL foundation](crates/pg/DOX.md) and the
+  [family dependency guards](#family-dependency-guards).
 
-## Worker oracle
+## Worker verification
 
-`mailserver/cmd/mailserverd/worker_oracle_test.go` invokes Go's frozen
-`loadActiveSessionRevocations` and `threat.SessionDenylist.Refresh` with two
-seeded users and fake live sessions. The committed
-`bins/setjoind/tests/golden/go-session-refresh.json` records revocation
-decisions, session closures and unchanged database state. Rust replays it via
-`session_refresh_replays_the_frozen_go_worker_oracle`; its listener and
-failure tests use the assigned disposable DB.
-The Rust protocol-session registry independently retains revocations until
-expiry, including Go's 31-day fallback for old notifications without expiry;
-removing a row from a later denylist snapshot does not resurrect a session.
+With the database runtime configured, the host refreshes its local session
+denylist and protocol-session registry. A later snapshot without a revoked
+session cannot reactivate it. Old notifications without expiry use the
+31-day fallback. Check active and expired revocations and unchanged database
+rows in [workers::session_refresh_closes_only_active_revocations](bins/setjoind/tests/workers.rs)
+in `suite_misc`.
 
-Run the two Go oracle tests in the Go toolchain container from
-`mailserver/cmd/mailserverd`: `go test security_runtime.go worker_launch.go
-worker_oracle_test.go -run '^TestWorkerOracle'`; `DB_DSN` and `REQUIRE_DB=1`
-must name a disposable full-schema DB. To record a new file, set
-`GOFREE_RECORD_WORKER` to its previously nonexistent absolute path and run
-only `TestWorkerOracleSessionDenylistOneTick`; recording uses exclusive create.
-After the Go retirement and #762, the Rust gateway refreshes its process-local
-cache and live session registry whenever the database runtime is configured.
-The old `RUST_WORKERS_ON=session-denylist-refresh` entry is accepted for existing
-deployments. The recorded-Go fixture remains the parity reference.
-
-The certificate-monitor oracle in `mailserver/internal/tlsutil/cert_monitor_oracle_test.go`
-records frozen Go's `health_history` rows for no certificate, expiry thresholds,
-DNS-name fallback and the earliest chain certificate to
-`bins/setjoind/tests/golden/go-cert-monitor.json`. `cert_monitor_matches_frozen_go_health_rows`
-replays the one-tick effects against a disposable database. Set
-`GOFREE_RECORD_CERT_MONITOR` to a nonexistent path for exclusive-create recording;
-ordinary Go runs replay the committed golden. The monitor starts immediately and
-checks every 24 hours. Its certificate source must reflect the certificates actually
-served by TLS (including the selected chain and the first usable configured SNI):
-the HTTPS integration in #413 supplies this source.
-see the [gateway HTTPS contract](bins/setjoind/DOX.md#https-runtime-413).
-Shutdown cancels and drains an in-flight health insert; if cancellation
+The process-local certificate monitor runs at startup and every 24 hours.
+Use the [certificate tests](bins/setjoind/tests/cert_monitor.rs) for expiry
+thresholds, the earliest chain certificate and cancellation of an in-flight
+health insert. [TLS listener tests](bins/setjoind/tests/tls_front.rs) in
+`suite_serial_tls` check the chain actually served after the
+[HTTPS swap](bins/setjoind/DOX.md#https-runtime-413). If cancellation
 or connection draining fails, a sent write may have an unknown outcome.
 
 The Go TLS session-ticket DB rotation worker (`tls-ticket-keys`) and Go session-ticket
@@ -251,11 +197,6 @@ wire-interchange bridge (`crates/tls/src/{state,tickets}.rs`, `crates/tls/tests/
 resumption is now handled natively in-process by `rustls`'s standard `Ticketer` inside
 `setjoin-tls`; a legacy `RUST_WORKERS_ON=tls-ticket-keys` entry is tolerated with a
 deprecation log until stripped by `upgrade.sh refresh-gateway-env`.
-
-Per #261's orchestrator clarification, `cert-monitor` is process-local. #413 wires the
-HTTPS swap; HTTP shutdown has no worker switch, and Rust's `http_lifecycle.rs` observes
-listener closure, completion of active requests, and the 30-second drain limit over HTTP
-sockets.
 
 ### Cron handover: per-task locks
 
@@ -271,43 +212,26 @@ tests for competing claimants, restart and bounded shutdown.
 
 ### Cron catalog (#407)
 
-`crates/worker-adapters/src/cron_catalog.rs` holds all 31 frozen Go statements (`AllTasks()`
-order) copied verbatim, with the `system_config` COALESCE arguments and the inline
-`prune-bulk-role-jobs` DELETE, executed by the supervisor on their designated credential, plus the Rust-only retention task
-`prune-rust-operation-receipts` (#473, `@every 1h`, 30 s timeout, `Credential::Worker`,
-running `prune_rust_operation_receipts(5000)` in bounded per-batch transactions up to
-20 batches / 20 s soft budget with `SET LOCAL statement_timeout` bounded to
-`1..=10_000` ms). When `RUST_WORKERS_ON` enables any `cron:*` task and does not
-explicitly list `prune-rust-operation-receipts`, the gateway auto-registers it with
-a durable schedule lease. Schedules and timeouts are `workers::task_spec`
-(`go_task_spec` renders Go's spelling). Credential per task: worker DSN, except
-`refresh-antiphish-contact-graph` and `create-monthly-partitions` on `DB_OWNER_DSN`
-(claimed only by nodes configured with the owner credential).
-`RUST_WORKERS_ON=cron:<task>` accepts every Go task name and `prune-rust-operation-receipts`. Tests: `cron_catalog`
-(parses Go's `tasks.go`: 31 Go tasks + 1 Rust-only task; names, statements, schedules,
-timeouts; startup guard; credential split; multi-batch receipt drain and
-auto-registration lock-contention skip) and `cron_catalog_recorded` (29 seed-plus-one-tick goldens in
-`tests/conformance/cron/goldens/`: rows, `admin_audit_log` rows and NOTIFY events,
-including the archived disabled-task cases). Re-record: delete a
-golden, `GOFREE_RECORD_CRON=<task|all> GOFREE_GO_SOURCE=<sha>` (needs docker, the
-module cache mount and the overlay `tests/conformance/cron/cron_tick_test.go.txt`).
+The [cron catalog](crates/worker-adapters/src/cron_catalog.rs) binds each
+statement to its credential. [Task specifications](crates/worker-adapters/src/workers.rs)
+define schedules and timeouts. Only `create-monthly-partitions` requires the
+schema owner. `refresh-antiphish-contact-graph` uses the worker credential.
+Keep owner credentials out of request and worker units.
 
-Scheduler shutdown cancels callbacks immediately, matching Go's parent-context
-cancellation, and joins them before releasing the singleton. The regression
-`shutdown_cancels_pending_work_before_releasing_the_singleton` observes this
-through a registered callback and a second scheduler connection.
+Receipt pruning uses `prune_rust_operation_receipts(5000)` with a maximum
+of 20 batches, a 20-second soft budget and a per-batch statement timeout
+of at most 10 seconds. Check scheduling, permissions and contention in
+[cron_catalog](bins/setjoind/tests/cron_catalog.rs) in `suite_misc`.
+The standalone [cron_catalog_recorded target](bins/setjoind/tests/cron_catalog_recorded.rs)
+exercises a deferred poll and a due callback against PostgreSQL. It verifies
+the committed domain rows, audit and notifications for the seeded case.
 
 ## Conformance and JMAP DB tests
 
-- Conformance cases need `TEST_DB_DSN`/`DB_DSN` (owner: fixtures and
-  observation; LISTEN uses `DB_DIRECT_DSN` when set; the command under test
-  runs as `setjoin_app` via `DB_APP_DSN` when set) on the same schema;
-  absent → `CONFORMANCE-SKIP (reason=no-db …)`
-  per case plus a per-root count from the guard, `REQUIRE_DB` → FAIL.
-- `setjoin-jmap` DB tests (`bins/setjoind/tests/set_seen_db.rs`: audit
-  row, audit failure rolls back, foreign-mailbox refusal) use the
-  conformance gate and fixtures; they run serially within the file (one adds
-  a trigger to the partitioned audit table).
+Use the [database roles](#database-verification-prerequisites) above.
+The [set_seen_db tests](bins/setjoind/tests/set_seen_db.rs) in `setjoind`
+target `suite_misc` check audit effects, rollback on audit failure and
+foreign-mailbox refusal. Isolate the trigger on the partitioned audit table.
 
 ## Conformance harness contract
 
@@ -352,7 +276,7 @@ the actual `setjoind.service` and named sockets. See the [installer contract](..
 
 `.github/workflows/server-rust-lane.yml` runs the lane on GitHub-hosted runners (no self-hosted
 label) on the merge queue's `merge_group` commit (one run per queue entry) and `workflow_dispatch`: always the
-FULL lane including oracle coverage, except a queue entry that left the queue while waiting (`mode=gone`, see below).
+full lane including native LLVM coverage, except a queue entry that left the queue while waiting (`mode=gone`, see below).
 Merge-queue batching (`queue` job, `scripts/ci/lane-job-gate.py queue-role`; default OFF, enabled by repo variable
 `LANE_QUEUE_BATCHING=1` on a ruleset with `grouping_strategy` HEADGREEN): the batch head runs the full lane on its commit,
 which contains every earlier entry; an entry with a later queued entry (a queue branch whose commit descends from its
@@ -399,41 +323,45 @@ timeout 360 on that ruleset, then cancel the in-progress merge_group runs whose 
 (`gh run list -w server-rust-lane.yml -e merge_group -s in_progress`, then `gh run cancel <id>`) before requeueing.
 A push to `main` runs CACHE REFRESH ONLY
 (`plan` output `mode=cache`: `build` saves the instrumented cargo cache; no test,
-coverage, replay or guard job; step summary "cache refresh only, no tests"; not a test pass, the queue already tested it).
+coverage or guard job; step summary "cache refresh only, no tests"; not a test pass, the queue already tested it).
 A nightly `schedule` (`30 2 * * *`, main) runs the full lane plus coverage as the backstop (`mode=full`) and skips
 cleanly (`mode=skip`) when main has no commit in the last 26 hours. The rules live in `scripts/ci/lane-job-gate.py` (tests: `python3 scripts/ci/test-lane-job-gate.py`, run by `aggregate` and `pre-ci.sh`). `aggregate` accepts `cache` only on push and
 `full`/`skip` only on schedule, and is red on `merge_group`/`workflow_dispatch` unless `mode=full`. Pull
 requests run only `pr-precheck.yml` (gate job `aggregate` over `light`: `scripts/ci/quick-check.sh`, changed-package
 clippy/`--lib` tests and cheap guards, and `integration`: the `tests/*.rs` targets `scripts/ci/precheck-integration.py`
 selects, run by `server-rust-parallel-lane.sh` with `SERVER_RUST_STAGES=workspace` and `SERVER_RUST_NEXTEST_SELECT`,
-30-minute cap, see `.github/CI-RUNNERS.md`); the ruleset requires `aggregate` on both, so the full lane gates every merge. The concurrency group falls back to `github.ref` (unique per queue entry). `workflow_dispatch` takes `shards` (default 8), `jobs` (4) and the
-debug inputs `filter`/`adequacy_only`/`adequacy_entries`, which run one `debug` job and are never a
-lane result. Jobs: `queue` (merge-queue batching decision, head or gone; prints head on every run unless batching is on); `plan` (mode, shard list; debug or full); `build` (one instrumented `cargo nextest archive` of every
-workspace test binary plus the expected test list `nextest list`, saved under `shared-key: lane-coverage`); `roots` (static guards,
-cargo-deny, doc tests, bench-mark-read: `SERVER_RUST_STAGES=static,roots`);
-`shard 1..N` (route-aligned `scripts/ci/lane-shard-plan.py` filter file of the archive, capturing lock-free per-case sparse `.profdata`
-in `scripts/nextest-db-wrapper.sh` under `cases/<eid>/` and verifying JUnit replays/mutants plus batched `llvm-profdata merge` + `llvm-cov export` coverage in one pass);
-`aggregate`, the required check. Each job is its own VM with its own
-Postgres, so host state cannot collide across shards; inside a shard the serial groups stay.
-`aggregate` runs `scripts/ci/merge-lane-shards.py`: red unless every job wrote `lane-complete.txt`
-`rc=0`, every non-ignored test of the build's list ran exactly once and passed, no log prints a
-`*-SKIP (reason=` marker, and the shards together verified every replay, mutant, and coverage entry
-of the manifest (`python3 scripts/ci/test-merge-lane-shards.py`).
-Evidence is the `lane-results-<sha>` artifact (30 days); there is no serial or compare mode on
-hosted runners (`LANE_MODE=serial` and `scripts/ci/compare-lane-runs.py` stay for a dev host).
+30-minute cap, see [CI runners](../.github/CI-RUNNERS.md)). The required
+`aggregate` job covers both workflows. The concurrency group falls back to
+`github.ref` for each queue entry.
 
-`scripts/guards/check-server-rust.sh` is unchanged by default; hosted CI selects with
-`SERVER_RUST_STAGES` (static, workspace, roots, adequacy), `SERVER_RUST_NEXTEST_ARCHIVE`/`_EXTRACT_TO`/
-`_PARTITION`/`_FILTER_FILE`, `LANE_ADEQUACY_SHARD=K/N`, `LANE_ADEQUACY_BINARIES`, `LANE_COVERAGE_MAP`/
-`_PROF_DIR`/`_SHARD_ENTRIES` (single-pass profile capture + `llvm-cov export` verification), `LANE_COVERAGE=0` (no
-coverage) and `LANE_ADEQUACY_COVERAGE_ONLY=1`. `CARGO_BIN_EXE_*` and `CARGO_MANIFEST_DIR` are
-compiled in, so every job uses the same absolute `CARGO_TARGET_DIR` (`$HOME/lane-build/target`) and
-checkout path, and the archive is extracted to `$HOME/lane-build`. Replays and mutants run
-`LANE_ADEQUACY_JOBS` (default `LANE_JOBS`, else 5) at a time when the per-replay clone runner is set
-(1 without it; more is an error); each distinct test target is built once first (`--no-run`, outside
-`LANE_REPLAY_TIMEOUT`) unless prebuilt; replays whose binaries share a serial group never overlap.
-The summary and `--keep-going` failures are in manifest order, named
-`<entry> :: <package>::<target>::<test>`.
+Manual dispatch accepts `shards` (1–12, default 8), `jobs` (default 4)
+and `filter`. A nonempty nextest filter requests one diagnostic job.
+Only a full dispatch can supply a passing full-lane result.
+
+1. The build creates an instrumented `cargo nextest archive` and an unfiltered
+   test list. [Shard planning](../scripts/ci/lane-shard-plan.py) assigns
+   each binary and test selector to one shard. CI checks the
+   [suite declarations](tests/conformance/DOX.md#suite-declarations-and-child-processes)
+   against the compiled groups. The same guide covers child-process profiles.
+2. `roots` uses `SERVER_RUST_STAGES=static,roots` for static checks, dependency
+   policy, doctests, `bench-mark-read` and the [archive smoke test](../scripts/ci/test-lane-nextest.py).
+   Separate jobs run pgTAP and the structural guards.
+3. Each shard runs `SERVER_RUST_STAGES=workspace` with the shared archive
+   and its generated nextest filter. Keep the checkout and target paths
+   consistent across jobs for compiled binary and manifest paths. The
+   wrappers isolate databases and gather per-test LLVM profiles. Each shard
+   exports JUnit, run identity, completion status and native coverage.
+4. [Aggregation](../scripts/ci/merge-lane-shards.py) requires the planned
+   tests exactly once in their assigned shards with matching run identity,
+   successful libtest and JUnit results and profile evidence. Missing tests,
+   unexpected skips, retries and failed jobs fail the gate. The
+   [changed-line report](../scripts/ci/report-rust-changed-coverage.py)
+   combines shard exports. Merge groups enforce 90% on standard paths and
+   95% on critical paths. The `lane-results-<sha>` artifact lasts 30 days.
+
+See [native Rust evidence](../.github/CI-RUNNERS.md#native-rust-evidence)
+for the hosted contract and [verification commands](../docs/guides/VERIFICATION_COMMANDS.md)
+for local checks.
 
 Images: `.github/workflows/ci-images.yml` (only workflow with `packages: write`, job-scoped; runs on
 same-repo pull requests, pushes to `main` and dispatch for `.github/ci/**` changes, never on fork pull
@@ -445,10 +373,9 @@ those digests (and refuses `PLACEHOLDER` lines). The GHCR packages must be publi
 requests get a read-only token and no secrets (the lane needs none); caches are saved only from
 `main`. Locally: `bash scripts/ci/pre-ci.sh` checks the workflow `run:` blocks.
 
-- **Database per test, not per binary.** nextest runs each test in its own process; roughly 100
-  gateway binaries serialise through an in-process `static SERIAL` mutex over shared database
-  state and others seed once per process, so one shared database per binary would break
-  them. `scripts/nextest-db-wrapper.sh` (nextest wrapper script, experimental
+- **Database isolation.** Each nextest process needs an isolated fixture.
+  Shared audit windows, triggers, configuration and seed state can otherwise
+  affect unrelated cases. `scripts/nextest-db-wrapper.sh` (experimental
   `wrapper-scripts`) re-points every inherited DSN env var (`TEST_DB_DSN`, `DB_DSN`, `DB_DIRECT_DSN`,
   `DB_APP_DSN`, `DB_WORKER_DSN`, ...) from the base database to an isolated database for each test.
   In parallel non-quick runs (`LANE_DB_POOL=1`, default), `scripts/ci/server-rust-parallel-lane.sh`
@@ -466,25 +393,15 @@ requests get a read-only token and no secrets (the lane needs none); caches are 
   `scripts/load-test-schema.sh` (`ALLOW_CONNECTIONS false`); roles are cluster-wide and provisioned
   once with it. The lane sweeps leaked `<prefix><24 hex>` clones and `<prefix>slot_<N>` slots at
   startup and exit; it never touches other databases.
-- **Serial groups.** nextest cannot isolate host state, so `scripts/ci/server-rust-lane-groups.py`
-  scans every test target (following `mod` files and the python/shell helpers a test names) for the
-  host resources it uses: fixed TCP/UDP ports, fixed `/tmp` file names, fixed docker container names
-  (`docker-name:<prefix>`; a name built from the pid, clock or a counter is unique per nextest process, so
-  docker users alone no longer share one group, which cut `host-00` from 65 binaries to the 6 that share
-  the pebble ports and moved the `127.0.0.1:80` binders into their own group; a name must carry a pid or clock in the very expression passed to `--name`/`-t`, a counter alone
-  does not count; anything else, and every fixed name, joins the shared `docker-unverified`; fixed host
-  paths (`test-results/gofree-*`, `target/gofree-*`, `CARGO_TARGET_TMPDIR` names, `go build -o` outputs)
-  are resources too, which leaves `host-00` at 43 binaries), `/dev/shm` and pebble. Binaries that
-  share a resource form a connected component, generated at run time as a test group
-  (`--tool-config-file`) with `max-threads = 1` across all its binaries; unrelated binaries run in
-  parallel. `--list` shows the groups. Never weaken a test to avoid a group.
-- **Seasoned sequences.** The golden oracles normalise ids by substring replacement (`<admin>`), which
-  collides when every id starts at 1, as in a fresh clone; the long-lived database the goldens were
-  recorded on has large ids. The lane sets each template sequence to `LANE_SEQUENCE_FLOOR`
-  (100000) plus a distinct offset, in both modes.
+- **Serial groups.** [Host resource analysis](../scripts/ci/server-rust-lane-groups.py)
+  groups binaries that share fixed ports, files, Docker names or other host
+  resources. Each connected component runs with `max-threads = 1`.
+  `--list` shows the groups. Keep the isolation when adding tests.
+- **Sequence ranges.** The template starts each sequence at
+  `LANE_SEQUENCE_FLOOR` (default 100000) plus a distinct offset.
 - **Root container.** `scripts/ci/lane-container.sh` runs each lane step as root in the pinned
   `setjoin-server-rust-lane` image on the host network with the Docker socket, as on the dev host:
-  oracles bind `:53`/`:80`/`:636`, assert root ownership and start sibling containers. Workspace,
+  tests bind `:53`/`:80`/`:636`, assert root ownership and start sibling containers. Workspace,
   `$HOME` and `/tmp` are mounted at identical paths; ownership returns to the runner user on exit.
 - **Postgres.** `lane-setup` starts the baked `setjoin-lane-pg:17` (pgtap) on a job-owned data
   directory under `$RUNNER_TEMP` with `fsync=off`, `synchronous_commit=off`, `full_page_writes=off`,
@@ -493,77 +410,14 @@ requests get a read-only token and no secrets (the lane needs none); caches are 
 
 ## Go-deletion rehearsal (#141)
 
-> **Completed and retired in `#142` ([ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md)):** `#141` passed with `PENDING = 0`, `REHEARSAL-FORWARD-SITES = 0`, `MATRIX_HOPS = 0/0`, and `GO_PEER_REFERENCES = 0`. Go and `scripts/check-gofree-rehearsal.py` were deleted in `#142`; `scripts/dev/test-samlacs-mutants.py` remains active in CI `roots` under `REQUIRE_DB=1`. Historical rehearsal record preserved below.
-
-`scripts/check-gofree-rehearsal.py` (self-test `scripts/test-check-gofree-rehearsal.py`) makes the hosted
-lane the rehearsal for deleting Go. `static` (`roots` and `aggregate`): every route-inventory entry ON
-except the six `fedharness` test-tool entries (owner decision 2026-11-02) and the shrink-only `PENDING`
-list; no ON entry with a `go-*` upstream; `FORWARD_SITES` pins the exact count of forward-to-Go call
-sites in `server-rust/bins/*/src` (auth `.forward(`, gateway `.forward(`, plus Go-hop plumbing
-`Target::GoMail/GoAuth`, `.with_go_counter(`, auth `go_upstream`; `forward_body(`, `forward_unported(`,
-`ws_client`/`client_async(`, and `unported_push_target` are 0 / banned; only the single gateway arm
-`let mut response = upstream.forward(req, &identity).await;` under `Some(upstream) => {` in
-`match &shared.rust_auth_upstream` is exempt as a Rust-to-Rust hop). A pin of 0 is red and an
-unpinned kind is banned: the proof that Go can be deleted is this static ratchet reaching
-`FORWARD_SITES = {}` (DELETE gate, #358).
-The DELETE matrices are a behavioural supplement, not the proof:
-`bins/auth/tests/delete_gate.rs` covers login (plain, device proof, captcha, DPoP, guest) and refresh
-across 12 toggle cells; `bins/setjoind/tests/delete_gate.rs` covers Basic/Negotiate on `/caldav/`,
-`/carddav/` and `/api/drive/native-token`, guest and member drive tokens and member CalDAV/CardDAV
-PROPFIND controls across 5 cells. Every cell has a reviewed expected outcome (`Native(status)` or
-`Hop(owner)`); `MATRIX_HOPS` pins expected Go-hop cells (`auth 0`, `gateway 15`), which only shrink.
-In the `roots` stage under `REQUIRE_DB=1`, `scripts/guards/check-server-rust.sh` also runs
-`scripts/dev/test-samlacs-mutants.py` (38 SAML ACS mutant rejections and positive controls).
-`GO_PEER_REFERENCES` pins every source reference
-to a retired frozen Go peer binary (now `0`: absolute ban); reviewed divergences; the 51
-`worker_semantics.json` workers owned by Rust; every seam present. #141 criteria 1 and 4 stay open until
-`PENDING` is empty and `FORWARD_SITES` is 0 (gateway `.forward(` stands at `12`, excluding the exempt `rust_auth_upstream` arm, with F04 WORM `PutObjectLegalHold`, `mailboxes` `CanonicalEmail`, `mail_security` TLS/trace settings, `directory_sync`, `surface`, `rtc`, and non-Kerberos `drive_native` checks native). `env` (every lane job): any Go upstream or recording
-variable present (even empty) is red; with `LANE_GO_MASKED=1` a reachable `go` is red.
-`scripts/ci/lane-container.sh` masks `/usr/local/go` in the lane container. `lane_go_watch` wraps the
-nextest run and the adequacy gate: ready only after a probe's event came back through `docker events`
-(container and image events, no event filter); the ready line holds the image id of every
-`.github/ci/images.lock` entry (a tag that does not resolve to its pinned digest is red), a snapshot of
-every existing container, and a scan of the whole lane-container filesystem for executable Go-built ELFs
-(`.go.buildinfo`); stop drains up to a second probe and scans again. Red: a container create, start or
-exec whose image is not pinned in `images.lock`; one from a Go-capable image (`setjoin-ci-linux-tc`,
-`setjoin-server-rust-lane`) without a `GO_TASKS` label (only `gofree-rel3`, which runs the Rust updater;
-both Go peers `gofree-fed2` and `gofree-tlsfront` are retired)
-other than the lane container itself; an image tag/untag/delete/load/import or a pull by tag during the
-lane; any Go ELF other than the docker CLI and pebble; an
-incomplete window. Every docker call is bounded (60 s) and probes are removed and checked. Residuals,
-not claimed: `exec()` is not traced, so a Go ELF created and deleted within one window and run in the
-lane tree would be missed (only allowlisted sibling tasks can produce one; the toolchain is masked);
-running an allowlisted Go ELF from the lane tree is excluded by the source pin, not by tracing;
-`gofree-rel3` runs no Go by script review. The proxied-to-Go counter is not summed lane-wide (tests
-drive in-process fake upstreams by design); zero comes from the inventory and `FORWARD_SITES`. The
-webmail Playwright e2e is outside the rehearsal (needs a deployed stack via `E2E_SERVER`, no hosted
-workflow); the front-door goldens cover its HTTP surface.
-
-## Frozen Go recording workflow
-
-> **Deleted in `#142` ([ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md)):** `.github/workflows/gofree-record.yml` and Go recording helpers (`scripts/gofree-record.sh`, `*.go.txt` overlays) were deleted with Go. Existing goldens remain as permanent regression tests; historical workflow record preserved below.
-
-`.github/workflows/gofree-record.yml` (#339) is `workflow_dispatch` only (`contents: read`,
-`packages: read`, never pull_request or push) and is deleted with Go (#142). Inputs: `package`,
-`test`, optional `case_filter`, `go_source` (empty or the dispatched ref's own commit: dispatch on the frozen ref, since recorders such as drain run `go test` on the checkout) and `extra_env`
-(allowlisted `GOFREE_RECORD_*|ORACLE_*|VERIFY_*` lines, e.g. `GOFREE_RECORD_DRAIN=all`). It builds
-`go build -cover ./mailserver/cmd/mailserverd` in `setjoin-ci-linux-tc`, exports
-`GOFREE_RECORD_GO_BINARY` and `GOFREE_GO_SOURCE`, and `scripts/gofree-record.sh` (in the lane
-container) loads one disposable DB, sets `REQUIRE_DB=1`, `TEST_DB_DSN`/`DB_DSN`/`DB_DIRECT_DSN`/
-`DB_APP_DSN`, `GOFREE_RESOURCE_PREFIX`, a created `GOFREE_RESOURCE_LEDGER` and runs
-`cargo test -p <package> --test <test> -- --test-threads=1 --skip mutant --skip fault`. Goldens are
-exclusive-create, so existing ones are only compared; new files, `git status --porcelain` and the
-diff upload as artifact `gofree-record` and are never committed; any modified or deleted tracked file (drain's recorder deletes before it records) fails the run after the upload. After recording, every new file must be JSON whose `go_source` fields equal the checked-out commit, so new oracles (#341, #342 and later) must stamp `GOFREE_GO_SOURCE` (older auth oracles hardcode a historical constant and fail this check for new cases). `*_LEARN` variables are rejected, a run needs at least one `GOLDEN-` line or new file, and all job-started containers are removed and verified. `go_upstream=authserverd` accepts only setjoin-auth `oracle`, `token_oracle`, `mfa_oracle`, `webauthn_oracle`, `guest_invite_oracle`, `threat_oracle`, `device_proof_oracle` and `ca_issuance_oracle` (targets may not exist yet). Input `go_upstream=authserverd` also
-builds `authserverd`, installs the synthetic `identity-login/keys.json` signing row, starts it on
-`127.0.0.1:47335` (host network, fixture DB only, ledgered, stopped always) and exports
-`GOFREE_RECORD_UPSTREAM` for auth-listener `*_oracle` targets.
-
-`extra_env` `GOFREE_RECORD_AUTH_PRESET` (strict `off|threat|tarpit|geo|ca`, default `off`, authserverd mode only) sets Go's threat env in its 0600 env file, each variable once:
-`off` and `ca` = the five `*_ENABLED=false` (`ca`: the oracle seeds CA DB toggles); `threat` = all five true, fixture `CAPTCHA_SECRET`,
-`GEO_BLOCK_COUNTRIES=US`, no GeoIP (country ""), `TRUSTED_PROXY_IP=127.0.0.1`, `THREAT_RATE_LIMIT_PER_MIN=3`, `THREAT_CAPTCHA_THRESHOLD=3`,
-`THREAT_SPRAY_MAX_USERS=3`; `geo` = `threat` plus `GEOIP_DB_PATH=server-rust/tests/conformance/authzgates/us.mmdb` (a one-node tree:
-every address is US, so every source is geo-blocked); `tarpit` = `geo` with `GEO_BLOCK_ENABLED=false`, `CAPTCHA_ENABLED=false`,
-`THREAT_TARPIT_THRESHOLD=2` (every source is a high-risk country).
+The final rehearsal passed with `PENDING = 0`,
+`REHEARSAL-FORWARD-SITES = 0`, `MATRIX_HOPS = 0/0` and
+`GO_PEER_REFERENCES = 0`. [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md)
+records the deletion of Go and its recording workflow in #142.
+[ARCH-041](../docs/adr/ARCH-041-pre-ga-zero-legacy-and-admin-surface-switches.md)
+retired the remaining response comparisons and mutation drivers in #760.
+The historical rehearsal and recording procedures remain in Git history.
+Use the [native checks](#native-contract-checks) for current verification.
 
 ## Rust guard self-test
 
@@ -592,15 +446,11 @@ storage read fails. `drive_b_stream_failure` exercises a truncated TCP response.
 
 ## Guests F11 (#272)
 
-All twenty guest administration/member-submission registrations are native by
-default with recorded Go floors, row effects, repeats and HTTP/effect mutants.
-The gateway also composes F10 guest approval with the Guests helper; neither
-domain crate depends on the other. Acceptance stays with F21 Go (#331–#333).
-`guest-lifecycle` is an explicitly named shared-effect worker; disable its Go
-counterpart when enabling Rust. See the [Guests contract](crates/domains/guests/DOX.md)
-for atomic preparation, postcommit mail/drain ordering, worker cadence, resource
-isolation and executable rollback proofs. The measured Go baseline and remaining
-branch conditions are in the [coverage receipt](tests/conformance/guests/COVERAGE.md).
+The [guest domain](crates/domains/guests/DOX.md) owns administration,
+submission and lifecycle work. The host composes guest approvals without
+linking the domain crates to one another. [Invitation acceptance](tests/conformance/identity-guest-invite/README.md)
+runs through Auth and the public gateway. Verify committed rows, rollback,
+postcommit mail, notifications and LiveKit calls across both principals.
 
 ## Drive sharing and drive-watch (#276)
 
@@ -609,13 +459,10 @@ with `RUST_WORKERS_ON=drive-watch`. See [Drive](crates/domains/drive/DOX.md).
 
 ## JMAP second command (#216)
 
-Moved verbatim from AGENTS.md (budget):
-Same route, second command (#216,
-`crates/domains/jmap/src/http/list.rs`): one inbox-list `Email/query` (`inMailbox` + optional
-`focus`/`$seen`/`$unseen`, `receivedAt` sort, `position`/`limit`) runs
-`query_email_list` through the shared security precondition chain; a failed
-read forwards to Go. JMAP1 (#315) retired both pilot transfer flags: native
-Email/set and Email/query service is independent of their values.
+The [JMAP domain](crates/domains/jmap/DOX.md) handles `Email/query` and
+`Email/set` through the same verified admission chain. The inbox query
+checks filters, sorting, position and limit. Return read failures through
+the protocol. The retired pilot flags have no effect on routing.
 
 ## Problem bodies (#364, #394)
 
@@ -633,24 +480,13 @@ HEAD body suppression. Never expose database diagnostics or credentials.
 `identity-transitions` (`crates/worker-adapters/src/admin_job_workers.rs`) are explicitly named
 shared-effect workers. `RUST_WORKERS_ON=<name>` selects each independently.
 `tests/admin_job_workers_startup.rs` covers activation and refusal.
-They run on `DB_WORKER_DSN` with deployment audit keys applied by `WorkerTx`, call the existing reducers and
-statements unchanged (`bulk-role-jobs` leaves the job `'queued'` on PostgreSQL
-SQLSTATE `57014` instead of stamping `'error'`, matching Go's
-`applyFailureIsCancellation`, #194) and keep Go's cadence (3 s, 3 s, 2 s with
-an immediate first tick, 5 s with an immediate first tick). `identity-transitions`
-takes `LIVEKIT_API_KEY`,
-`LIVEKIT_API_SECRET` and `LIVEKIT_URL` (all three, else it has no SFU, as Go's nil
-`meetRooms`) and reuses `guest_worker::remove_participant`.
-Oracle: `tests/admin_job_workers_recorded.rs` runs one iteration of frozen Go's real worker
-(overlays in `tests/conformance/admin-workers/`, `go test -overlay` in the CI image) over a
-seeded database, then the Rust worker over the same seed; rows, audit rows, NOTIFY payloads,
-LiveKit calls and the diagnostic artifact (zip structure, inflated entries) must be equal
-before a golden is written. Differences kept: the zip's deflate stream is `flate2`'s, not
-`compress/flate`'s (same entries, different compressed bytes and `bytes` count, which the
-oracle masks); the database-wide `boundedMetrics` counts are masked in the stored goldens
-only. Horizon waiting of the eviction loop is asserted directly
-(`livekit_eviction_waits_for_the_horizon`). Record: `GOFREE_RECORD_JOBS=all` with
-`GOFREE_GO_SOURCE=<sha>` (existing goldens are skipped; delete one to re-record).
+These jobs run on `DB_WORKER_DSN` with protected audit settings. Keep a
+cancelled bulk role job queued on SQLSTATE `57014`. LiveKit eviction requires
+the configured API key, secret and service URL. The standalone
+[admin_job_workers_recorded target](bins/setjoind/tests/admin_job_workers_recorded.rs)
+runs real workers over a seeded database. It checks queue recovery,
+committed rows, audits, notifications, diagnostic ZIP entries and LiveKit
+calls, including the wait for the eviction horizon.
 
 WebAuthn's verification-only RSA advisory scope (#335): [reviewed call surface](crates/domains/identity/WEBAUTHN.md#verification-only-rsa-dependency).
 
@@ -674,8 +510,8 @@ lifecycle are reducer/trigger-owned. The cleanup worker drains expired chunks af
 
 Drive node ACL and access governance is the V184–V193 gated rail. PL/pgSQL owns
 closure, exact capabilities, grants/breaks, directory-group generations, epoch
-fences, approvals, leases, invalidations, audit, and rollback refusal. Go remains
-a bounded wire translator; native/web caches must consume the opaque invalidation
+fences, approvals, leases, invalidations, audit and rollback refusal.
+The Rust adapter translates requests. Native and Webmail caches consume the opaque invalidation
 stream and quarantine revoked bytes. `feature.drive_node_acl_reads`,
 `feature.drive_node_acl_writes`, `feature.drive_access_governance`, and
 `feature.drive_emergency_access` are all seeded OFF. Integration and operator
@@ -781,7 +617,7 @@ See [worker ownership](bins/setjoind/DOX.md#http-and-worker-contracts).
 Cron's scheduler is `cron`; each task is independently switchable as
 `cron:<AllTasks Name>` (for example `cron:scan-due-reminders`). `user-risk` is a
 separate loop. The supervisor settles selected workers before the host exits.
-`bash scripts/check-worker-launch-inventory.sh --self-test` proves new bypasses fail.
+[Worker supervision](../scripts/guards/check-worker-supervisor.sh) guards against new unsupervised worker database constructors.
 
 `pushjobs.NewWorker` is constructed once and then configured with the worker
 pool, MinIO bucket, `noreply@<cfg.Hostname>`, `SetJoin`, and
@@ -908,19 +744,28 @@ reconciliation backstop.
 | `feature.tls_rpt` | TLS-RPT (RFC 8460) report receiver |
 | `feature.assist` | AI compose assist + admin ops copilot (default off; provider not yet implemented) |
 | `feature.offline_mail` | Native-shell offline mail cache (default OFF; seeded by `V029__offline_mail_toggle.sql`; gated by bridge presence + `caps.offline.allowed` before activating UI) |
-| `feature.rust_inbox_list` | Answerer for the webmail inbox list (default OFF; #216, ARCH-026/027). Read only by the Rust front door, never by Go: ON, the gateway answers a verified single-tag `Email/query` with a READ ONLY scoped read; OFF, everything proxies here and `jmap_email_query` answers |
-| `feature.rust_mark_read` | Writer for webmail mark-read (default OFF; #215, ARCH-026/027). Read only by the Rust front door (`server/bins/setjoind`), never by Go: ON, the gateway serves a verified `$seen`-only `Email/set`; OFF, everything proxies here and the reducer writes |
 | `device_telemetry` | Privacy-first device telemetry endpoint |
 
 ### Auth priority chain (gateway layer)
 
-JWT Bearer (priority 10) → Kerberos/SPNEGO (priority 20, blocked if user has TOTP) → Basic Auth (priority 30, disableable). All `/auth/*` routes and the explicitly registered OIDC Provider/OAuth protocol endpoints proxy to authserver. The root allowlist includes discovery/JWKS, `/authorize` plus `/authorize/callback`, exact `/oauth/token` and `/oauth/introspect`, `/userinfo`, `/end_session`, and `/revoke`; broad `/oauth/` and `/authorize/` gateway patterns are local 404 sinks, never proxies, so unknown protocol paths cannot expose a future internal authserver endpoint or fall through as SPA HTML 200. App passwords are first-class HTTP Basic credentials (per-app scoped token, no TOTP bypass).
+The [Edge catalog](crates/edge-contract/DOX.md) assigns public auth routes.
+The host dispatches to the in-process or remote Rust authority. Unknown
+OAuth and authorization paths cannot expose internal auth endpoints.
+DAV and Drive also support their own Basic and Negotiate admission.
 
-**JWT dual-verify (ADR-005).** `JWTProvider.Validate` (`internal/auth/jwt.go`) verifies BOTH legacy **HS256** access tokens (shared `JWT_SECRET`, kid `authserver-hmac-1`/`mailserver-hmac-1`) AND first-party **ES256** access tokens (authserver JWKS). It dispatches on the header `alg`: `ES256` → the shared `jwtutil.ParseES256` primitive (which re-asserts ES256 + requires a kid → resolves the key SOLELY via the JWKS client; closes alg-confusion + jku/x5u injection), then the SAME iss/aud/exp checks as the HS256 path. The ES256 key source is `internal/auth/jwks.go` (`JWKSClient`): fetches the authserver JWKS from `AUTHSERVER_JWKS_URL` ONLY (no token-supplied URL is ever trusted), parses it (`go-jose` `jose.JSONWebKeySet`) into a kid→`*ecdsa.PublicKey` map, caches it (bounded TTL), refreshes on an unknown kid (rate-limited so bogus-kid floods can't hammer authserver), serves stale on fetch error, and fails closed with no cache (verification fails, never panics). Wired in `chain.go`: when `AUTHSERVER_JWKS_URL` is set the client is constructed and attached via `JWTProvider.SetES256Verifier` (startup log line either way); when unset, ES256 tokens are rejected (HS256-only mode). `JWT_SECRET` stays required (HS256 path + derived keys). This is the gateway half of the never-a-flag-day rollout: deploy gateway dual-verify first, then flip authserver issuance to ES256; HS256 acceptance is removed in a later release. **SM2 (Xinchuang `smx`/`hybrid` profile, kid `authserver-sm2-1`):** the third verify branch. SM2 is NOT distributed via the JWKS (only ES256 is) — it uses the symmetric-trust model, so `NewChain` loads the shared `SM2_PRIVATE_KEY_FILE` (the same PEM mounted to authserver, exactly as `JWT_SECRET` is shared for HS256) via `cryptokey.LoadSM2PrivateKey` and passes it to `NewJWTProvider` whenever `CryptoProfile == smx` (or `hybrid` with a key file). Without this the SMx gateway has `sm2Key==nil` and rejects EVERY token (authserver issues SM2-only under `smx`); load failure is fatal at chain construction (fail-closed).
+First-party user sessions use ES256 or the configured SM2 profile.
+HS256 user sessions are rejected. The separate Drive-native HMAC profile
+requires its dedicated key ID, Drive scope and explicit admission. See
+[key custody](crates/authz/DOX.md#first-party-key-custody-sm2-and-drive-native-jwts-331-758).
 
 ### Database security (enforced)
 
-Follows root AGENTS.md R1–R4. See `docs/standards/DATABASE_SECURITY.md`. Every reducer with `p_mailbox_id` must reference it and scope its user-data statements by the mailbox (the account slot is a `mailbox_id`, ARCH-003). **Per-user isolation (R4) is enforced at the application layer — `p_mailbox_id` propagation in reducers + ownership predicates in raw gateway queries — NOT by native PostgreSQL RLS** (zero policies exist; native RLS is *deferred*). The load-bearing CI controls are `scripts/guards/check-account-scope.sh` (reducer layer: negative A–G + positive H) and `scripts/check-gateway-ownership.sh` (positive, over the raw gateway query surface). See `sql/AGENTS.md:42` and [ARCH-006](../docs/adr/ARCH-006-app-level-isolation-posture.md). Do not claim native RLS is enforced.
+Follow [R1–R4](../docs/standards/DATABASE_SECURITY.md). Use the verified
+identity for reads and inserts. Repeat ownership in each update and
+delete. Scope every reducer statement by the appropriate account slot,
+using `mailbox_id` for mailbox data (ARCH-003). Apply the required
+PostgreSQL policies and test isolation under `setjoin_app`. See the
+[ownership and RLS checks](../docs/standards/DATABASE_SECURITY.md#audit-commands).
 
 ### Account-scope currency (ARCH-003)
 
@@ -976,9 +821,12 @@ The account-slot argument every reducer receives is ALWAYS a **mailbox id** (the
 - Tag-based folder model: IMAP folders map to tags; `imap_uid_next` tracked per tag
 - App-password authentication
 
-**JMAP (RFC 8620/8621, `internal/jmap/`)**
+**JMAP (RFC 8620/8621)**
 - Full JMAP Core session (`/.well-known/jmap`, `/jmap`)
-- HTTP and WebSocket requests share `JMAPHandler.ExecuteBatch`, the sole owner of non-empty `using`, 32-call and 2,000,000-byte per-call limits, ordered result references, `createdIds`, continuation, registry-derived entitlement/delegate invocation metadata, dispatch metrics, and method error ordering. HTTP retains RFC 7807 request problems; WebSocket projects the same typed failures as RFC 8887 `RequestError` with `requestId`. The transports retain their existing 10 MB/10 MiB body/frame bounds and own no execution loop.
+- HTTP and WebSocket use the [same executor](crates/domains/jmap/DOX.md#http-push-and-synchronization-685).
+  Validate the full request, nonempty `using`, explicit `methodCalls`, 32-call
+  limit and 2 MB per call. Keep ordered result references and method errors.
+  Request problems use the registered JMAP URN.
 - Email/get, Email/query, Email/changes, Email/set (create/update/destroy), Email/queryChanges
 - Thread/get, Thread/changes, SearchSnippet/get (plain GIN + `ts_headline`, not ParadeDB/BM25 — see `sql/AGENTS.md` "Full-text search")
 - Mailbox/get, Mailbox/query, Mailbox/changes, Mailbox/set, Mailbox/queryChanges
@@ -1040,13 +888,11 @@ The account-slot argument every reducer receives is ALWAYS a **mailbox id** (the
   the server without a manual path — the GAL then rides the existing
   account's next collection-list poll.
 
-**LDAP GAL (read-only, `internal/ldap/`)**
-- RFC 4510 LDAP server on `:389`/`:636`; serves Global Address List (company directory)
-- Paged search with `paging.go`, filter evaluation with `search.go`
-- DN escaping via `dn.go`
-- Every People base/subtree search and Compare resolves the bound user's primary mailbox through `identity.ResolvePrimaryMailbox` and reads `directory_visible_users(mailbox_id)`, the same ADR-004 authority as CardDAV/webmail. Hidden and Guest principals disappear uniformly; alias and UPN matching use the seam's full address set. Missing caller mailbox or query failure returns an LDAP operation failure, never a broader directory.
-- Feature-toggle gated (`feature.ldap_gal`)
-- Every data-returning handler (`handleSearch`/`handleCompare`) must assert a typed `BoundPrincipal` via `isBound(msg)` before touching the DB — `handleBind` (server.go) is the only place that stores it, after `auth.CheckPassword` succeeds. A client that never Binds (or fails to) gets `LDAPResultInsufficientAccessRights`, not a directory dump (A1 fix). `scripts/check-ldap-bound-state.sh` guards every `routes.Search()`/`routes.Compare()` registration in `server.go` against a reintroduced unguarded handler.
+**LDAP GAL** is a read-only [listener](crates/protocols/ldap/DOX.md).
+Bind establishes the authenticated principal before directory Search or
+Compare. People queries apply `directory_visible_users` and exclude hidden
+mailboxes and guests. Contacts use the bound user's transaction.
+See the listener contract for Groups, Resources, TLS and paging.
 
 **SCIM 2.0 (RFC 7644, `internal/scim/`)**
 - User and Group provisioning endpoints
@@ -1231,19 +1077,37 @@ The account-slot argument every reducer receives is ALWAYS a **mailbox id** (the
 - **Break-glass startup load (CA-0a Task 9)**: at startup (after `policyEngine.CheckFailModePosture()`), both mailserver and authserver call `policyStore.LoadBreakGlass(ctx)` and `policyEngine.SetBreakGlass(bg)` so the engine honours the break-glass set immediately on boot.
 - **IMAP/SMTP post-auth gate (CA-F F1)**: after a successful LOGIN/AUTHENTICATE (IMAP) or AUTH PLAIN (SMTP submission), `threat.ThreatInterceptor.EvaluatePostAuth(ctx, &meta)` runs a user-scoped CA evaluation with resolved UserID/GroupIDs. A `threat.ActionReject` result disconnects the session. Wired at the IMAP LOGIN+AUTHENTICATE completion points and the SMTP PLAIN/LOGIN completion points.
 - **`scripts/guards/check-migration-allocation.sh`**: CI guard (wired into `scripts/test.sh`) — confirms V025 is the true next-free migration and BZ079 is unused before CA-F allocation. Self-tested by `check-migration-allocation-selftest.sh`.
-- **CA-0b sign-in log (`V027__ca_signin_log.sql`, CA-F §6 structured-decision-log)**: the `ca_signin_log` table is append-only telemetry (BZ083 on UPDATE or unauthorized DELETE — see [`docs/reducer-error-codes.md#BZ083`](../docs/reducer-error-codes.md#BZ083)). Each row records: `user_id`, `source_ip`, `protocol`, `client_type`, `device_fp`, `country`, `matched_policy_id`, `decision`, `report_only`, `evaluated` (jsonb — ordered per-policy outcome trace: `applied`/`would_block`/`would_step_up`/`would_notify`/`skipped`/`excluded`), `correlation_id` (opaque `CA-<hex>` reference minted on enforcing or report-only evaluations), `occurred_at`. No hash-chain; retention pruned by the `prune-ca-signin-log` cron (see below). **CA-F §6 satisfied**: `ca_signin_log` records all resolved attributes (trust_tier, ip_band/score, geo_tier, auth_method/acr via `evaluated` jsonb + `protocol`/`client_type`), matched `policy_id`, decision, principal, source_ip, ts, report_only flag, and correlation_id — the structured decision log the CA-F §6/CONDITIONAL_ACCESS_BREAK_GLASS deferred TODO required.
+- **CA-0b sign-in log (`V027__ca_signin_log.sql`, CA-F §6 structured-decision-log)**: the `ca_signin_log` table is append-only telemetry (BZ083 on UPDATE or unauthorized DELETE — see [`docs/reducer-error-codes.md#BZ083`](../docs/reducer-error-codes.md)). Each row records: `user_id`, `source_ip`, `protocol`, `client_type`, `device_fp`, `country`, `matched_policy_id`, `decision`, `report_only`, `evaluated` (jsonb — ordered per-policy outcome trace: `applied`/`would_block`/`would_step_up`/`would_notify`/`skipped`/`excluded`), `correlation_id` (opaque `CA-<hex>` reference minted on enforcing or report-only evaluations), `occurred_at`. No hash-chain; retention pruned by the `prune-ca-signin-log` cron (see below). **CA-F §6 satisfied**: `ca_signin_log` records all resolved attributes (trust_tier, ip_band/score, geo_tier, auth_method/acr via `evaluated` jsonb + `protocol`/`client_type`), matched `policy_id`, decision, principal, source_ip, ts, report_only flag, and correlation_id — the structured decision log the CA-F §6/CONDITIONAL_ACCESS_BREAK_GLASS deferred TODO required.
 - **`ca_signin_log_append(p_row jsonb)→VOID`** reducer (`reducers/ca_signin_log_append.sql`): the single write seam for telemetry rows; called by `shared/threat/recorder.go` (`pgxSignInRecorder`). Best-effort — a write failure is logged and never blocks the sign-in.
 - **`ca_signin_log_prune(p_retain_days int)→VOID`** reducer (`reducers/ca_signin_log_prune.sql`): deletes rows older than `p_retain_days` days. Must run on the `DB_WORKER_DSN` (`setjoin_worker`, BYPASSRLS) pool — `setjoin_app` cannot DELETE from `ca_signin_log` (BZ083). Wired as the `prune-ca-signin-log` cron task (`internal/cron/tasks.go`, daily at 03:45, retention from `system_config.ca_signin_log_retain_days`, default 30 days).
-- **`GET /admin/conditional-access/signin-log`** endpoint (`ConditionalAccessHandler.SignInLog`): returns recent `ca_signin_log` rows filtered by `user_id` OR `correlation_id` query param (one required). Gated: `access.policy_read`. Direct SELECT on `ca_signin_log` — no reducer (read-only telemetry query). Limit 200 rows; ordered by `occurred_at DESC`. **⚠ IMAP/SMTP caveat (CA-F F1 pending)**: `ca_signin_log` records evaluations at the **web-login seam only** (HTTP auth chain + IMAP/SMTP post-auth gate via `threat.ThreatInterceptor`). IMAP and SMTP logins produce rows with `user_id=NULL` until CA-F §F1 (post-auth identity injection) lands — the `EvaluatePostAuth` pass today resolves group memberships but the `ca_signin_log` recorder does not yet receive the resolved `UserID` from that path. A `user_id`-filtered trace returns empty for IMAP/SMTP protocol logins until CA-F §F1 ships. Verify report-only policies over web login; IMAP/SMTP trace requires the `correlation_id` lookup path.
-- **Named locations (CA-1 D1)** (`admin/admin_named_locations.go`, `NamedLocationsHandler`): CRUD for `named_locations` rows (IP ranges + country codes). Routes: `GET /admin/conditional-access/named-locations` (list; `?include_deleted=1` for tombstoned), `POST` (create), `PUT /{id}` (update), `DELETE /{id}` (soft-delete via `ca_named_location_set(p_deleted=true)`), `POST /{id}/restore` (clear `deleted_at` + audit log + notify). Reducers: `ca_named_location_set`. Gated: read (`access.policy_read`) / write (`access.policy_write`).
-- **Auth strengths (CA-1 D1)** (`admin/admin_auth_strengths.go`, `AuthStrengthsHandler`): CRUD for `auth_strengths` rows (authenticator-combination requirements). Routes: `GET /admin/conditional-access/auth-strengths` (list built-in + custom), `POST` (create custom), `PUT /{id}` (update custom), `DELETE /{id}` (custom only; built-in → 400 via reducer EXCEPTION). Reducers: `ca_auth_strength_set`. Gated: read / write. Built-in delete guard: reducer raises plain EXCEPTION (`cannot delete built-in auth strength`) → `caAuthStrengthErrorStatus` maps to 400.
-- **What-If simulator (CA-1 D6)** (`admin/admin_ca_simulate.go`, `CASimulateHandler`): `POST /admin/conditional-access/simulate`. Accepts a hypothetical `PolicyEvalContext` (user_id, ip, client_type, country, device_fp, auth_method, protocol, user_agent; `from_signin:<id>` seeds from a `ca_signin_log` row). Loads a **fresh uncached** policy/location/strength snapshot, calls `engine.SimulateWithPolicies` (added to `shared/threat/policy.go`), and returns `{matched_policy, decision, grants[], evaluated[{policy_id,name,priority,scope,outcome,first_failed}]}`. `first_failed` names the failing condition key (`"client_type"`, `"country_in"`, etc.) or `"scope:<type>"` for a scope miss. NO-MATCH → `matched_policy:null, decision:"applied"` (calm path). Read-only — no enforcement, no `ca_signin_log` append. Gated: `access.policy_read`. Engine extension: `SimulateEntry`, `SimulateResult`, `PolicyEngine.SimulateWithPolicies` added to `shared/threat/policy.go` (calls `matchAllVerbose` for first_failed annotation).
-- **Doctor health check (CA-1 G1)** (`admin/admin_ca_doctor.go`, `CADoctorHandler`): `GET /admin/conditional-access/doctor`. Aggregates 4 read-only checks into a health score + per-gap next-actions: `feature_on` (feature_toggles), `break_glass_configured` (system_config), `has_report_only_policy` (conditional_access_policies), `no_coverage_gaps` (ca_coverage_report()). Also surfaces policy hygiene (`stale_report_only` = report_only policies older than 30 days) and `time_to_first_policy_sec` (interval from first `ca_policy_upsert` to first `ca_policy_promote` in admin_audit_log). Returns `{score, total, checks:[{name, passed, next_action}], hygiene:{stale_report_only:[...]}, time_to_first_policy_sec}`. Passed checks omit `next_action`. Read-only — no audit / no notify. Gated: `requireCAPolicyRead`. Exit non-zero via `caDoctorCmd` when score < total.
+- The [conditional access console](crates/domains/conditional-access/DOX.md#console-reports-and-risk-314-760)
+  mounts under `/api/admin/conditional-access`. Organization-wide
+  `access.policy_read` and `access.policy_write` grants govern location and
+  strength lists and writes respectively. The sign-in log checks user reach
+  or requires global authority for a correlation ID. Simulation loads a fresh
+  policy snapshot and leaves the sign-in log unchanged.
+- `GET /named-locations` returns `ip_ranges`, `countries` and `is_trusted`.
+  Write `cidrs`, `countries`, `is_trusted`, `name` and `description`.
+  DELETE soft-deletes a location. Include `?include_deleted=1` to list
+  deleted rows and `POST /named-locations/{id}/restore` to restore one.
+- `GET /auth-strengths-list` returns `requirement`. Write `combinations` to
+  `POST /auth-strengths` or `PUT /auth-strengths/{id}`. Built-ins reject PUT
+  and DELETE with 400. A custom DELETE returns 204, records the no-op audit,
+  notifies listeners and retains the strength.
+- `GET /api/admin/conditional-access/doctor` checks enablement, break-glass
+  configuration, report-only policies and coverage gaps. Read the health
+  checks, remediation steps, stale report-only policies and time to first
+  policy without writing audit or notifications. Require organization-wide
+  `access.policy_read`.
 
 **Device lockdown (CA-2 — 终端安全)** — `feature.device_lockdown` (DEFAULT OFF via the toggle registry; fail-closed)
-- **`DeviceLockdownGate`** (`internal/middleware/device_trust_gate.go`) — strict HTTP gate: blocks unenrolled/unbound devices at 403 BZ095 when lockdown is ON. Build-gate (Decision-9): refuses to enforce unless `ca_break_glass_user_ids` is non-empty in `system_config`. Layered AFTER `DeviceTrustGate` on the authenticated chain in `main.go`. See `mailserver/internal/AGENTS.md` middleware entry.
+- The [runtime gate](bins/setjoind/runtime-access.DOX.md) checks device
+  compliance and revocation before lockdown. Lockdown requires conditional
+  access and a nonempty break-glass exclusion.
 - **IMAP/SMTP enforcement**: `ConnectionMeta.DeviceBound=false` / `DeviceID=0` set for IMAP and SMTP connections (legacy protocols cannot carry X-Device-* headers); `EvaluatePostAuth` blocks them when a `client_type:legacy` policy is enforcing. `user_imap_settings.imap_enabled` (V033) is a per-user IMAP kill switch (default `true`).
-- **Admin device endpoints** (`admin/admin_device_lockdown.go`): `GET /admin/devices/queue` (approval queue), `GET /admin/devices?user_id=` (by-user list), `POST /admin/devices/{id}/enroll|approve|revoke` (lifecycle via `device_enroll_transition` reducer; BZ095 → 409). `mam.read` / `mam.write`.
+- The [device adapter](crates/admin-adapters/src/devices.rs) serves the
+  approval queue, device list and enrollment, approval and revocation
+  under `/api/admin/devices`. See the [device contract](crates/domains/devices/DOX.md).
 - **Webmail device-approval console** (`src/routes/admin/device-lockdown/+page.svelte`): DeviceEnrollBadge state map, two-tab queue/by-user layout, revoke-confirm dialog. End-user lockout screen shown when the bridge cannot produce a device proof under lockdown (DeviceNotApprovedBanner / lockout route).
 - **`effective_capabilities` block**: `device_lockdown` boolean emitted in the `features` block of the JMAP session capabilities (default `false`); the SPA reads it to decide whether to show the lockout screen / request deviceProof from the `window.setjoinNative` bridge.
 - **Schema**: V033 (`devices` enrollment columns, `device_enroll_events`, `user_imap_settings.imap_enabled`, toggle seed, `device-lockdown` ca_template). V034 (`ca_validate_policy_document` updated for `device_bound` / `require_compliant_device`). Reducer: `device_enroll_transition` (BZ095). Tests: `device_lockdown_schema.pg`, `device_enroll_transition.pg`, `ca_template_instantiate.pg` (17/17).
@@ -1428,9 +1292,9 @@ The account-slot argument every reducer receives is ALWAYS a **mailbox id** (the
 - `GET/POST/DELETE /admin/deploy/`; `admin/admin_deploy.go`, `internal/deploy/`
 
 **System + upgrade**
-- The legacy `POST /admin/system/upgrade/{check,apply,rollback}` compatibility routes fail closed with typed RFC 7807 `410 Gone` before parsing input or touching the filesystem/database. `GET /admin/system/upgrade/status` remains read-only. No web or CLI path accepts a caller binary/path mutation.
+- The legacy `POST /admin/system/upgrade/{check,apply,rollback}` compatibility routes fail closed with typed RFC 9457 `410 Gone` before parsing input or touching the filesystem/database. `GET /admin/system/upgrade/status` remains read-only. No web or CLI path accepts a caller binary/path mutation.
 - U0/V178 provides signed Community/Enterprise release and intent authority. U1 adds the root-owned no-listener observer, isolated updater credential, journal, and recovery guide. U2 adds immutable staging/adoption, fixed migration/systemd/rollback adapters, and `/usr/libexec/setjoin-recovery`. U3/V179 binds the current database timeline, HMACed application recovery set, exact intent recovery UUID/digest, and separate isolated restore proof; `shared/recoveryset` is the portable verifier. U4 exposes only bounded reducer-authoritative `/admin/system/upgrades*` routes for console/preview/challenge/intent/cancel/diagnostics/recovery evidence. V183+ release manifests additionally bind feature-registry digest/mode/rollback compatibility; updater preflight checks it before host mutation and rechecks post-commit/rollback. The daemon loads its fixed compiled mutation catalog only when root execution config, database execution gate, and verified recovery evidence all agree. Disposable-Ubuntu recovery/switch/rollback and the bilingual browser state matrix pass; production rollout flags remain OFF.
-- The old path-based auto-update and separate maintenance-window routes remain authenticated compatibility shells only: every method returns typed RFC 7807 `410 Gone` before parsing or persistence and points operators to `/admin/updates/server`. No caller-controlled path can reach updater execution.
+- The old path-based auto-update and separate maintenance-window routes remain authenticated compatibility shells only: every method returns typed RFC 9457 `410 Gone` before parsing or persistence and points operators to `/admin/updates/server`. No caller-controlled path can reach updater execution.
 - `/admin/system/upgrade/`, `/admin/system/auto-update`, `/admin/system/maintenance-window`; `admin/admin_upgrade.go`, `admin/admin_autoupdate.go`
 
 **Webhooks**
@@ -1520,10 +1384,10 @@ bash scripts/guards/check-server-rust.sh
 pg_prove -d mailserver_test sql/tests/*.pg
 
 # Webmail type-check (must be 0 errors, 0 warnings)
-cd mailserver/webmail && npm run check
+(cd webmail && npm run check)
 
 # Webmail unit tests
-cd mailserver/webmail && npm test
+(cd webmail && npm test)
 
 # Full suite
 bash scripts/test.sh
@@ -1551,7 +1415,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - `Cargo.toml` — workspace (resolver 2, edition 2021, `rust-version` 1.97.1):
   - `bins/setjoind` owns subsystem selection, socket activation, listener admission, ordered dispatch and drain. See the [host contract](bins/setjoind/DOX.md).
   - `crates/http-adapters` (`setjoin-http-adapters`) binds HTTP, JMAP, DAV and streaming capabilities to the host. See the [HTTP contract](crates/http-adapters/DOX.md).
-  - `crates/admin-adapters` (`setjoin-admin-adapters`) binds account, directory and platform operations to HTTP. See the [administration contract](crates/admin-adapters/DOX.md).
+  - `crates/admin-adapters` (`setjoin-admin-adapters`) binds account, directory, platform and [Agent requests](crates/admin-adapters/DOX.md#agent-requests) to HTTP. See the [administration contract](crates/admin-adapters/DOX.md).
   - `crates/worker-adapters` (`setjoin-worker-adapters`) binds claim leases, stores, clients and supervised jobs. See the [worker contract](crates/worker-adapters/DOX.md).
   - `bins/asrbot` (`setjoin-asrbot`, #356) — Rust `asrbotd`, the Meet captions room bot: [contract](bins/asrbot/DOX.md).
   - `crates/authz` (`setjoin-authz`) — shared `authorize` chain; [contract](crates/authz/DOX.md#shared-authorize-chain-moved-verbatim-from-server-rustagentsmd-385).
@@ -1571,14 +1435,14 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
   - `crates/sql-catalog` (`setjoin-sql-catalog`, #541) — zero-proc-macro typed
     SQL contract catalog (`SqlContract`, `SqlScope`, `pg_rfc3339!`);
     [contract](crates/sql-catalog/DOX.md).
-  - `tests/conformance` — DB-backed parity/golden harness; [contract](DOX.md#conformance-harness-contract).
+  - `tests/conformance` — shared inputs and live protocol and state assertions. See the [fixture contract](tests/conformance/DOX.md).
   - `tests/sql-contracts` (`setjoin-sql-contracts`, #541) — disposable-Postgres SQL verifier (`scripts/guards/check-rust-sql-contracts*.sh`); [contract](crates/sql-catalog/DOX.md).
 - `fuzz/` — standalone libFuzzer parser harness (excluded from main workspace); see [fuzz/README.md](fuzz/README.md).
 - `tools/bench-mark-read/` — see [benchmark details](DOX.md#benchmark-details).
 
 ### Domain, binary, and foundation crate ownership index
 
-- `bins/mailctl` — operator CLI, backups, migration rehearsals and process oracles: [contract](bins/mailctl/DOX.md) (#352–#355).
+- `bins/mailctl` — operator CLI, backups, migration rehearsals and process checks: [contract](bins/mailctl/DOX.md) (#352–#355).
 - `crates/push` (`setjoin-push`) — shared push transports; [contract](crates/push/DOX.md) (#354).
 - `crates/schema` (`setjoin-schema`) — embedded canonical SQL catalog; [contract](crates/schema/DOX.md) (#354).
 - `crates/backup` (`setjoin-backup`) — backup formats and transports; [contract](crates/backup/DOX.md) (#355).
@@ -1588,16 +1452,16 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - F16 defaults ON with qualified replays; [family contract](crates/domains/blobs/DOX.md).
 - `crates/domains/office` (`setjoin-office`, #270) — F15 Office with the shared curated-app response format. See [contract](crates/domains/office/DOX.md).
 - Authenticated Drive user scope: [foundation contract](crates/pg/DOX.md#authenticated-user-scope), used by F15.
-- Direct-DB oracle restoration releases partition locks between DDL statements; see the [mailctl contract](bins/mailctl/DOX.md#direct-database-commands-354).
+- Direct database test restoration releases partition locks between DDL statements; see the [mailctl contract](bins/mailctl/DOX.md#direct-database-commands-354).
 - `crates/domains/approvals` (`setjoin-approvals`, #269) — F10; read its [DOX.md](crates/domains/approvals/DOX.md).
 - `crates/domains/chat` (`setjoin-chat`, #266) — F12 slices and compliance adapters; [contract](crates/domains/chat/DOX.md).
 - Shared [UUID, JSON, command digest, CSV and timestamp formats](crates/contracts/DOX.md) (#266, #682).
 - Conformance fixture boundaries: [contract](tests/conformance/DOX.md) (#266).
-- F12 user channel scope and HTTP oracle: [Chat contract](crates/domains/chat/DOX.md#user-channel-scope-267) (#267).
+- F12 user channel scope and HTTP tests: [Chat contract](crates/domains/chat/DOX.md#user-channel-scope-267) (#267).
 - `crates/domains/guests` (`setjoin-guests`, #272) — F11; [contract](crates/domains/guests/DOX.md).
 - `crates/domains/calendar` (`setjoin-calendar`, #296–#298/#426–#427) — F17 booking and iMIP mail, contacts, DAV, HTTP and both workers. See [contract](crates/domains/calendar/DOX.md).
 - `crates/domains/drive` (`setjoin-drive`, #273) — F14 slices; [contract](crates/domains/drive/DOX.md).
-- `crates/domains/admin-identity` (`setjoin-admin-identity`, #277) — F01 six-slice map, users+roles slices; [contract](crates/domains/admin-identity/DOX.md).
+- [Administration adapters](crates/admin-adapters/DOX.md) bind HTTP requests to the [identity domain](crates/domains/admin-identity/DOX.md), including complete user reads and required nullable grantor IDs.
 - `crates/domains/directory-sync` (`setjoin-directory-sync`, #283) — F02 AD+LDAP+SCIM; [contract](crates/domains/directory-sync/DOX.md).
 - `crates/domains/meet` (`setjoin-meet`, #285) — F13 HTTP, RTC, LiveKit and supervised reconciliation. [Contract](crates/domains/meet/DOX.md).
 - `crates/domains/mailboxes` (`setjoin-mailboxes`, #292) — F05 slices (#293 migration); [contract](crates/domains/mailboxes/DOX.md).
@@ -1609,12 +1473,12 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - `crates/domains/compliance` (`setjoin-compliance`, #289) — F04 eDiscovery, retention/audit and slice ownership; [contract](crates/domains/compliance/DOX.md).
 - `crates/domains/mail-security` (`setjoin-mail-security`, #320) — F06 HTTP, scoped moderation, policy and report workers. See [contract](crates/domains/mail-security/DOX.md), per-slice detail in `slices/*.md`.
 - `crates/domains/platform` (`setjoin-platform`, #299) — F08 HTTP, curated-app and Office responses, configuration, storage, jobs and webhook delivery. See [contract](crates/domains/platform/DOX.md).
-- `crates/domains/user-settings` (`setjoin-user-settings`, #306) — F19 User mail settings and profile: four-slice map (all ON); [contract](crates/domains/user-settings/DOX.md).
-- `crates/domains/conditional-access` (`setjoin-conditional-access`, #313) — F03 Conditional access: two-slice map, policy model, policies; [contract](crates/domains/conditional-access/DOX.md).
+- [User settings and profile](crates/domains/user-settings/DOX.md) own bounded preferences, synchronization, profile and native `suite_settings` checks.
+- [Conditional access](crates/domains/conditional-access/DOX.md) covers policy evaluation, location and strength formats, risk and console operations.
 - `crates/protocols/federation` (`setjoin-federation`, #346) — native socket-activated peer protocol and residue reaper; [contract](crates/protocols/federation/DOX.md).
 - `crates/domains/rules` (`setjoin-rules`, #329) — F09 EdgeContract rule and template routes, scoped reducers, atomic audit/state, rule rescue, personal preview and retroactive sweep admission and polling. [Contract](crates/domains/rules/DOX.md).
 - `crates/protocols/smtp` (`setjoin-smtp`, #348–#351) — native listener, enabled inbound security, mail authentication and outbound delivery; [contract](crates/protocols/smtp/DOX.md).
-- `crates/mime` (`setjoin-mime`, #348) — shared Go-compatible MIME parser and quoted-printable encoder. See [contract](crates/mime/DOX.md).
+- `crates/mime` (`setjoin-mime`, #348) — shared MIME parser and quoted-printable encoder. See [contract](crates/mime/DOX.md).
 - Typed worker error projection: [PG contract](crates/pg/DOX.md#typed-worker-query-failures-348).
 - `bins/auth` (`setjoin-auth`, #112) — identity HTTP library for dedicated and combined hosts with fail-closed native HTTP IP-rule admission; [contract](bins/auth/DOX.md).
 - `bins/setjoind` (#543, #685) — unified binary (`--subsystems`), `AuthAuthority`, `ListenHub`, strict schema refusal, socket handoff, graceful drain and rule rescue integration tests. See the [contract](bins/setjoind/DOX.md).
@@ -1625,7 +1489,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - Terminal HTTP denials and mailbox-less guest discovery (#188): [gateway](bins/setjoind/DOX.md#terminal-shared-admission-406) and [authz](crates/authz/DOX.md#mailbox-less-http-guest-proof-406).
 - Mailbox-less user transaction scope (#188): [PG contract](crates/pg/DOX.md#mailbox-less-user-transactions-188).
 - `crates/release-format` (`setjoin-release-format`, #357) — shared signed manifest format; [contract](crates/release-format/DOX.md).
-- `bins/release` (`setjoin-release`, #357) — CI-only release publisher; [contract](crates/release/DOX.md).
+- `bins/release` (`setjoin-release`, #357) — CI-only release publisher; [contract](bins/release/DOX.md).
 - `bins/updater` (`setjoin-updater`, #358–#359) — privileged updater/recovery process; [contract](bins/updater/DOX.md), [security divergences](bins/updater/SECURITY.md).
 - `crates/threat` (`setjoin-threat`, #202) — shared auth runtime, protocol admission and fallible HTTP IP-rule lookup; [contract](crates/threat/DOX.md).
 - `crates/http-wire` (`setjoin-http-wire`, #681) — shared HTTP response framing, Edge Problem Details, ordinary JSON encoding and bounded request decoding, query handling, conditional requests, byte ranges and HTML escaping. [Contract](crates/http-wire/DOX.md).
@@ -1634,10 +1498,10 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - Mailserver-local F21 self-service (#494): [identity contract](crates/domains/identity/SELF_SERVICE.md).
 - [Strict UUID parsing](crates/contracts/DOX.md#uuid-identifiers-760) and persisted command fingerprints.
 - `crates/spam` (`setjoin-spam`, #526) — shared keyed FTRL model and inbound batch scorer; [contract](crates/spam/DOX.md).
-- `crates/certificates` — shared Go certificate/PEM profile and recipient trust cache; [contract](crates/certificates/DOX.md).
-- `crates/calendar-format` — shared Go calendar parser; [contract](crates/calendar-format/DOX.md).
+- `crates/certificates` — shared certificate/PEM profile and recipient trust cache; [contract](crates/certificates/DOX.md).
+- `crates/calendar-format` — shared calendar parser; [contract](crates/calendar-format/DOX.md).
 - [`crates/workqueue`](crates/workqueue/DOX.md) (#548/#549/#681) — durable WorkQueue, per-item heartbeat guard, `worker_schedules` leases, DLQ (`operator`), privileged `worker` (family-isolated). `crates/worker-adapters/src/supervisor/` owns `WorkerSupervisor`, boot `BYPASSRLS`, WORM arming, drain-then-retire.
 - `SyncWakeupHub` (`crates/domains/jmap/src/sync_hub.rs`, #552), `chat_changes` (`#553`), IMAP CONDSTORE/QRESYNC (`#554`): [setjoind DOX](bins/setjoind/DOX.md), [IMAP DOX](crates/protocols/imap/DOX.md).
 - `crates/search` (`setjoin-search`, #556/#557/#558) — foundation two-tier search, pure-MIT `tantivy` + extraction/indexing + PG re-auth/eDiscovery/purge compaction/HA RPC; [contract](crates/search/DOX.md).
 - `crates/edge-contract` (`setjoin-edge-contract`, #561) — native gateway/auth route and middleware registrations plus edge-only plain `serde` DTOs generated from `contracts/edge/openapi/edge.v1.yaml` (zero OpenAPI proc-macros; `scripts/guards/check-openapi-proc-macro-ban.sh` + `scripts/guards/check-edge-contract-drift.sh`); [contract](crates/edge-contract/DOX.md).
-- `crates/domains/agent` (`setjoin-agent`, #719) — Agent Access Door (`ProtocolSurface::Agent`, `/mcp` JSON-RPC/SSE, step-up `AgentGrant` lifecycle, [reply draft confirmation](crates/domains/agent/DOX.md#reply-drafts), metadata-only `agent_audit_log`).
+- [Agent Access Door](crates/domains/agent/DOX.md) (`setjoin-agent`, #719) owns Agent REST, OAuth and MCP contracts, step-up grant management, [reply draft confirmation](crates/domains/agent/DOX.md#reply-drafts) and metadata-only audit. The [adapter](crates/admin-adapters/DOX.md#agent-requests) preserves protocol errors.

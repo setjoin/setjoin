@@ -11,7 +11,6 @@ from sealed principals
 (`UserPrincipal`, `MailboxPrincipal` capabilities, `AdminPermissionProof`) minted through
 `TxFactory`; path ids, query strings and bodies name targets and never grant authority.
 All SQL statements are static typed `SqlContract` entries in `src/sql.rs` (`SQL_CONTRACTS`).
-Frozen Go is authoritative (ARCH-029/030).
 
 `src/worker` owns the DMARC and TLS report runners, S/MIME trust
 invalidation and spam training. The gateway supplies listener and timer
@@ -20,9 +19,10 @@ lifecycles, mail delivery, object storage and worker-credential SQL.
 these interfaces. Run `suite_serial_mailsec_jmap` for HTTP and database
 behavior and `suite_serial_drain` for worker effects.
 
-## Slice map (all 56 F06 inventory entries, exactly one slice each)
+## Slice map
 
-Guard: `inventory_guard::mail_security_slice_ownership_is_exhaustive_and_disjoint`.
+The [gateway tests](../../../bins/setjoind/tests/suite_serial_mailsec_jmap.rs)
+check mounted routes and their database effects.
 
 | Slice | Routes | State |
 | --- | --- | --- |
@@ -41,7 +41,7 @@ The gateway mounts `GET /link-protect` at the root and all other routes at
 checks every response against the route contract, including repeated calls.
 `checks.rs` compares all observed rows, admin audits, operation receipts and
 notifications. It bounds generated timestamps by the database clock around
-the request. Use `mailsec_<slice>.rs` to run a slice. A blocked-read test
+the request. Filter by `mailsec_<slice>::` in that suite. A blocked-read test
 releases the lock after the error and repeats the request through the same pool.
 
 ## Authorization

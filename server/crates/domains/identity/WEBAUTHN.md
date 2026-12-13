@@ -1,12 +1,10 @@
 # WebAuthn (#335)
 
-The seven concrete auth registrations and `/auth/webauthn/` front-door subtree
-belong to this slice. Possession proof issuers, including their WebAuthn arms,
-remain #336. Runtime threat/device interception remains #420; conditional-access
-and DPoP completion remain #405; guest completion remains #406. Completed shapes
-have no return-to-Go switch (owner decision 2026-11-04).
+The Auth and gateway listeners expose seven routes under `/auth/webauthn/`.
+Possession proof issuers belong to #336. Completion uses the shared
+threat, device, conditional-access, DPoP and guest gates.
 
-The frozen provider stores raw COSE bytes, attestation type and sign count.
+Store raw COSE bytes, attestation type and sign count.
 Handles remain opaque bytes: persisted random handles and legacy decimal ASCII
 must survive unchanged. The #330 facts receipt selects unmodified
 `webauthn-rs-core`0.6 plus a Setjoin ceremony/profile implementation and
@@ -48,24 +46,16 @@ nonce, CTS and timestamp, retaining Go's metadata-disabled trust/age behavior.
 Ring also supplies cookie HKDF/AES-GCM and randomness; subtle supplies
 constant-time comparisons where used.
 
-These profile paths preserve Go's raw COSE storage, opaque/decimal handles,
-UV-preferred policy, wire errors and recorded quirks. Core's authentication and
-registration policies are not drop-in equivalents: the facts check found
-missing EdDSA/PSS and unusable P-521 verification, while Go also accepts
-SafetyNet, non-default PSS salts and none attestations that core rejects.
-The frozen-Go HTTP/effect and stored-key corpora qualify this handwritten
-profile; using core here does not imply that it validates the entire ceremony.
+Setjoin owns the ceremony and profile, including raw COSE storage,
+opaque and decimal handles and UV-preferred policy. Core handles
+supported verification operations. Use the [WebAuthn inputs](../../../tests/conformance/identity-webauthn/README.md)
+with `setjoin-auth` target `suite_auth_catalog` group `webauthn_oracle`.
+Check both listeners, browser cookies, committed credentials, ceremonies,
+grants, audit and signed claims for two independent accounts. Use
+`suite_misc` group `webauthn_faults` for statement and commit failures.
 
-External seams: HTTP through the front door, committed credential/ceremony/grant/
-audit/token effects, stored-key assertion verification, and cross-process JWT
-verification. Goldens are recorded once from covered frozen Go; only generated
-values whose relationships were checked may be normalized. The assigned
-`gofree_e2e_idmfa2` database is disposable and isolated. Tests hold the shared
-identity fixture advisory lock and remove only their own rows.
-
-Owner-approved security fix 2026-11-05: frozen Go accepts counter regression
-and repeated login assertions. Rust rechecks the live owned public key and
-advancing counter under the canonical identity fence, then atomically records
+For a login assertion, recheck the live owned public key and
+advancing counter under the canonical identity fence, then atomically record
 the SHA-256 challenge claim and counter update. Counterless authenticators
 remain supported but cannot replay the same challenge. Login and registration session cookies carry a 300s RFC3339 `expires` timestamp
 enforced server-side (missing/zero/past expiries are refused, #286). Backup
@@ -96,17 +86,14 @@ startup key generation/decoding separately in [OIDC.md](OIDC.md); OP signatures
 remain in ring and never use RustCrypto private-key operations.
 Licences and source checks still cover all dependencies; MPL code is unmodified.
 
-Login begin uses Go's address canonicalization and lazy conditional handle write.
-Unknown/credential-less principals receive a per-process keyed stable decoy with
-fresh challenges and encrypted uid0. Browser cookies are transport; no auth
-identity field in the JSON request supplies authority. Login finish derives the
-principal from the authenticated uid cookie, verifies session/handle/allow-list,
-origin/RP/presence/UV and the stored key signature, then performs Go's independent
-owned counter update before token completion. Go login challenge expiry is zero;
-identical signed assertions can mint another family (recorded, not redesigned).
-Tokens use existing signing custody, live scope/admission, refresh-anchor reducer
-and independent sign-in/session tail. The anonymous failed-auth tail has its own
-immutable `*-anonymous.json` companions. No worker transfer is introduced.
+Login begin canonicalizes the address and creates a missing handle lazily.
+Unknown and credential-less principals receive a stable process-keyed
+decoy with fresh challenges and encrypted uid 0. Login finish takes the
+principal from the authenticated uid cookie. Verify the session, handle,
+allow-list, origin, RP, presence, UV and signature before claiming the
+challenge and updating the owned counter. A repeated assertion cannot
+mint another family. Check the refresh anchor, login and session tail
+and anonymous refusal events independently.
 
 Registration begin runs the person/users/durable-revocation fence, full grant
 peek, one-time target binding, handle initialization and ceremony replacement in
@@ -125,25 +112,16 @@ mailbox state or emits notifications. Error-body replay includes scoped statemen
 failures at the grant, key, generation and audit seams.
 
 The low-level core verifies its supported attestation formats. Packed self
-attestation uses the stored-key verifier for all recorded algorithms. SafetyNet
-uses x509-parser, webpki's hostname checker and RustCrypto's public RSA verifier;
-Go's absent trust-chain and stale-timestamp checks with metadata disabled are
-preserved. None attestation preserves Go's acceptance of an advertised but
-unusable COSE key. Authenticator extension bytes remain opaque as in Go. The
-CBOR parsing uses an unmodified Serde decoder with a schema visitor enforcing
-definite lengths, unique map keys, no tags and four nested containers. The
-compound format's nested envelope exceeds Go's four-container CBOR limit and
-is recorded as a refusal. Backup-eligible credentials register, but Go's normalized
-loader drops backup flags and subsequently rejects their valid assertions.
-These are parity caveats, not new authentication policy.
+attestation uses the stored-key verifier. Reject Android SafetyNet
+registration with `Invalid attestation format` (#504). Authenticator
+extension bytes remain opaque. The CBOR visitor requires definite lengths,
+unique map keys, no tags and at most four nested containers. The compound
+envelope exceeds this depth and is refused. Check backup eligibility at
+registration and on subsequent assertions.
 
 `Operation` selects a code-owned receipt category. Fresh session verification,
 enabled identity, transition admission, credential fence and durable revocation
 precede actor-bound lookup. Lookup returns only whether the transaction committed;
 it cannot recover tokens/cookies or authorize a replay. The wire fault harness
 arms on the specific receipt marker, skipping preceding scoped-read transactions,
-and cuts before COMMIT or after PostgreSQL's commit response. Native replay uses
-the bundled inventory unchanged with both Go upstreams absent. No worker changes.
-
-Update 2026-11-05 (#504, owner-approved): android-safetynet registration is refused outright
-(`Invalid attestation format`); the SafetyNet text above describes frozen Go only.
+and cuts before COMMIT or after PostgreSQL's commit response.
