@@ -21,6 +21,66 @@ use tokio::{
     sync::watch,
 };
 
+/// Direct deliveries return message and optional publication subjects. A
+/// group expansion or durable hold has no single message and no publication.
+struct DataResult {
+    message: Option<i64>,
+    subject_user: Option<i64>,
+    subject_mailbox: Option<i64>,
+    enrolled: bool,
+}
+
+impl DataResult {
+    fn decode(row: &setjoin_pg::Row) -> Option<Self> {
+        let result = Self {
+            message: row.try_get(0).ok()?,
+            subject_user: row.try_get(1).ok()?,
+            subject_mailbox: row.try_get(2).ok()?,
+            enrolled: row.try_get(3).ok()?,
+        };
+        if (result.message.is_none() && result.subject_mailbox.is_some())
+            || (result.subject_mailbox.is_none() && result.subject_user.is_some())
+            || (result.subject_user.is_none() && result.enrolled)
+        {
+            return None;
+        }
+        Some(result)
+    }
+}
+
+/// One accepted DATA, even for fanout or a moderation hold. SMTP has no
+/// client retry key. Only log the server-generated ID for an uncertain commit.
+async fn accept_data(
+    mut tx: setjoin_pg::WorkerTx,
+    effect: setjoin_pg::MailEffect,
+) -> Result<(), ()> {
+    use ring::rand::SecureRandom;
+    use setjoin_contracts::ids::OperationId;
+    use setjoin_pg::CommandOutcome;
+
+    let mut id = [0u8; 16];
+    if ring::rand::SystemRandom::new().fill(&mut id).is_err() {
+        let _ = tx.rollback().await;
+        return Err(());
+    }
+    let operation = OperationId(id);
+    if tx.record_effect(operation, effect).await.is_err() {
+        let _ = tx.rollback().await;
+        return Err(());
+    }
+    match tx.commit_outcome(operation, ()).await {
+        CommandOutcome::Committed(()) => Ok(()),
+        CommandOutcome::RolledBack(_) => Err(()),
+        CommandOutcome::Unknown { operation } => {
+            eprintln!(
+                "setjoin-smtp: {effect:?} commit unknown, operation={}",
+                setjoin_pg::operation_hex(operation)
+            );
+            Err(())
+        }
+    }
+}
+
 pub(crate) fn format_pg_error(err: setjoin_pg::StatementFailure) -> String {
     match err.sqlstate.as_deref() {
         Some(code @ ("57P01" | "57P02" | "57P03")) => {

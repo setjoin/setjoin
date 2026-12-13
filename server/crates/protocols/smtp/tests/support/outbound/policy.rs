@@ -109,6 +109,7 @@ pub(super) fn route(name: &str, address: &str, tick: usize) -> Route {
         | "attempt-log-connection-lost"
         | "delivered-update-connection-lost"
         | "trace-connection-lost"
+        | "receipt-commit-refused"
         | "unlinked-legacy"
         | "data-refused"
         | "final-deferred"

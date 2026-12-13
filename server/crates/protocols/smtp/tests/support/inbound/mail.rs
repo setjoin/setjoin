@@ -100,6 +100,7 @@ pub(super) async fn run(case: &Value, policy: Policy, pipeline: bool) {
     if let Some(models) = case["train_models"].as_array() {
         scoring::train(&owner, models).await;
     }
+    let before = crate::smtp_receipts(&owner, "inbound").await;
     let mut expected = State::seed(&owner, &db).await;
     let peers = Peers::start(case).await;
     let blobs = Arc::new(Blobs::default());
@@ -228,6 +229,16 @@ pub(super) async fn run(case: &Value, policy: Policy, pipeline: bool) {
         assert!(quit && !reading && deliveries > 0);
         peer.closed().await;
         expected.check(&owner, &blobs).await;
+        let accepted = if matches!(policy.status, Code(250, _)) {
+            deliveries as i64
+        } else {
+            0
+        };
+        assert_eq!(
+            crate::smtp_receipts(&owner, "inbound").await - before,
+            accepted,
+            "{name}: one receipt per accepted DATA, independent of recipient count"
+        );
         assert_eq!(
             peers.observed(),
             json!(peer_calls),

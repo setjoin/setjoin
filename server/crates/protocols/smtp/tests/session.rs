@@ -117,6 +117,7 @@ pub(super) async fn conversation(case: &Value, script: Vec<Vec<Reply>>) {
     let owner = db.connect().await.unwrap();
     owner.batch_execute(CLEANUP).await.unwrap();
     owner.batch_execute(SEED).await.unwrap();
+    let before = crate::smtp_receipts(&owner, "inbound").await;
     let restore = if case["restore_reducer"] == true {
         Some(owner.query_one("SELECT pg_get_functiondef('public.smtp_inbound_deliver(jsonb,text,text)'::regprocedure)",&[]).await.unwrap().get::<_,String>(0))
     } else {
@@ -197,6 +198,7 @@ pub(super) async fn conversation(case: &Value, script: Vec<Vec<Reply>>) {
         assert!(blobs.0.lock().unwrap().is_empty());
     }
     empty_mailboxes(&owner).await;
+    assert_eq!(crate::smtp_receipts(&owner, "inbound").await, before);
     assert_eq!(owner.query_one("SELECT count(*) FROM smtp_sessions WHERE remote_ip='127.0.0.1'",&[]).await.unwrap().get::<_,i64>(0),0);
     let stored:String=owner.query_one(include_str!("../oracle/greylist-observe.sql"),&[]).await.unwrap().get(0);
     let grey=match case["name"].as_str().unwrap(){

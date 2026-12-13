@@ -10,9 +10,13 @@ batch. Shutdown cancels owned I/O and closes idle sessions.
 
 ## Delivery
 
-Mark sending and read the current raw reference together with UPDATE RETURNING.
-A reference containing CR or LF is an inline message. Otherwise fetch the named
-object from the host's native S3 store. Never transmit a storage key in DATA.
+Decode every selected row before starting delivery. A failed projection stops
+the batch. Claim a due row with `UPDATE RETURNING` using its ID, mailbox,
+attempt count and selected row version. Only the winning worker reads the raw
+reference and new `xmin` claim token. Perform network I/O outside database
+transactions. A reference containing CR or LF is an inline message. Otherwise
+fetch the named object from the host's native S3 store. Never transmit a storage
+key in DATA.
 An empty reference, a missing object or a malformed successful S3 response
 defers delivery. The host preserves the missing-key diagnostic and requires a
 valid Last-Modified header.
@@ -43,16 +47,26 @@ separate dot line without appending a blank line to an already terminated body.
 - When a message, received time and mailbox are linked, append the per-recipient
   attempt with MX, TLS, SMTP code, diagnostic and outcome. Failure to append an
   attempt leaves delivery independent.
-- Full acceptance atomically updates the queue and writes a delivered trace in
-  one statement. Retry a failed commit once. A persistent error defers the item
-  and leaves no orphan trace.
-- Partial acceptance writes a delivered trace naming the first successful
-  recipient and both counts. Keep only failed recipients for retry so delivery
-  to the successful recipients cannot repeat.
-- Failure defers until the twentieth attempt, which bounces and writes a bounced
-  trace. Delays in minutes are 1, 15 from attempt 2, 240 from attempt 5 and
-  1440 from attempt 10. A state transition that loses its connection recovers on
-  a new worker connection.
+- [smtp_outbound_settle](../../../../../../sql/reducers/smtp_outbound_settle.sql)
+  checks the current claim. The worker reports one acceptance decision for
+  each original recipient position. On full or partial acceptance the queue
+  transition, delivered trace and one `smtp/outbound` receipt commit together.
+  The trace names the first accepted recipient and both counts. The opaque
+  operation identifies the queue row, attempt and claim. Claims, stale writes,
+  admin retries and wholly failed attempts produce no receipt.
+- On partial acceptance keep only failed positions, preserving their order
+  and any duplicates. Retry them until the twentieth attempt, which bounces
+  the remaining recipients and writes their bounce trace. Delays in minutes
+  are 1, 15 from attempt 2, 240 from attempt 5 and 1440 from attempt 10.
+- After a lost COMMIT, acquire the queue row lock on a fresh worker connection
+  and read the attempt receipt in a new snapshot. A matching receipt and
+  changed claim confirm settlement. An absent receipt with the original
+  sending claim proves rollback. On inconclusive evidence log the operation
+  ID and stop. A receipt alone never authorizes another SMTP exchange.
+- Retry the local settlement once on proven rollback. If it fails again,
+  apply the existing guarded defer or bounce policy without an orphan trace
+  or receipt. A future attempt can repeat remote delivery when local
+  settlement failed permanently, or when the final SMTP reply was lost.
 - Above 1000 pending or deferred rows, including future-due entries, log the
   depth and notify `admin:alert` with type queue_backlog and the numeric depth.
 - Submission owns publication of `mail.sent`. Transport adds no duplicate
@@ -118,5 +132,8 @@ alerts. The [delivery assertions](../../tests/support/outbound/contract.rs)
 derive expected outcomes from seeded messages and explicit MX responses.
 Tests check exact recipients, ACK and retry states, trace atomicity, schedule,
 mailbox isolation, report classifications, pooled reuse and DNS request counts.
-Scoped database faults exercise lost connections and unavailable report writes
-without installing an archived schema. These checks do not change activation.
+Scoped database faults exercise both COMMIT cuts, unavailable receipt lookup,
+deferred constraints and unavailable report writes.
+[pgTAP](../../../../../../sql/tests/smtp_outbound_settle.pg) checks worker
+authority, stale attempts, narrowing and atomic rollback. These checks do not
+change activation.

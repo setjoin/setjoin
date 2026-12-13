@@ -1,5 +1,5 @@
 //! Real queue ticks against a loopback SMTP peer and persisted attempts.
-use crate::support;
+use crate::{commit::CommitCut, support};
 use support::replay;
 #[tokio::test]
 async fn a_second_tick_does_not_duplicate_delivery() {
@@ -123,6 +123,66 @@ async fn observer_rejects_missing_attempt_wrong_recipient_double_attempt_and_mis
 /// recipient on the subsequent retry tick.
 #[tokio::test]
 async fn partial_delivery_narrows_rcpt_addrs_and_retries_only_failed_recipient() {
+    partial_delivery(Settlement::Normal).await;
+}
+
+#[tokio::test]
+async fn lost_settlement_commit_never_repeats_an_accepted_recipient() {
+    for cut in [CommitCut::BeforeCommit, CommitCut::AfterCommit] {
+        partial_delivery(Settlement::Cut(cut)).await;
+    }
+}
+
+#[tokio::test]
+async fn unresolved_settlement_cannot_authorize_a_retry() {
+    partial_delivery(Settlement::Unavailable).await;
+}
+
+#[tokio::test]
+async fn concurrent_ticks_can_only_claim_the_same_queue_version_once() {
+    partial_delivery(Settlement::Concurrent).await;
+}
+
+#[tokio::test]
+async fn refused_settlement_commit_defers_without_an_orphan_receipt_or_trace() {
+    let mut cases = support::cases(include_str!("../oracle/outbound-requests.json"), 1);
+    let case = &mut cases[0];
+    case["name"] = "receipt-commit-refused".into();
+    case["sql"] = format!(
+        "{} {}",
+        case["sql"].as_str().unwrap(),
+        "
+        REVOKE SELECT ON public.rust_operation_receipts FROM setjoin_worker;
+        CREATE FUNCTION public.smtp_refuse_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'synthetic private diagnostic' USING ERRCODE='23514'; END $$;
+        CREATE CONSTRAINT TRIGGER smtp_refuse_receipt AFTER INSERT ON public.rust_operation_receipts
+          DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.family='smtp')
+          EXECUTE FUNCTION public.smtp_refuse_receipt();
+    "
+    )
+    .into();
+    case["teardown_sql"] = "
+        DROP TRIGGER smtp_refuse_receipt ON public.rust_operation_receipts;
+        DROP FUNCTION public.smtp_refuse_receipt();
+        GRANT SELECT ON public.rust_operation_receipts TO setjoin_worker;
+    "
+    .into();
+    replay(
+        &serde_json::to_string(&cases).unwrap(),
+        "receipt-commit-refused",
+    )
+    .await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Settlement {
+    Normal,
+    Concurrent,
+    Cut(CommitCut),
+    Unavailable,
+}
+
+async fn partial_delivery(scenario: Settlement) {
     use futures_util::future::BoxFuture;
     use setjoin_pg::WorkerPool;
     use setjoin_smtp::outbound::{Network, OutboundWorker, RawSource};
@@ -226,14 +286,89 @@ async fn partial_delivery_narrows_rcpt_addrs_and_retries_only_failed_recipient()
         }
     }
 
-    let worker = OutboundWorker::new(
-        WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap(),
+    let lookup_available = scenario != Settlement::Unavailable;
+    let cut = match scenario {
+        Settlement::Unavailable => Some(CommitCut::BeforeCommit),
+        Settlement::Cut(cut) => Some(cut),
+        _ => None,
+    };
+    let proxy = if let Some(cut) = cut {
+        Some(crate::faults::proxy(db.worker_dsn(), cut, true).await)
+    } else {
+        None
+    };
+    let dsn = proxy
+        .as_ref()
+        .map_or_else(|| db.worker_dsn(), |p| p.0.as_str());
+    let worker = Arc::new(OutboundWorker::new(
+        WorkerPool::from_dsn(dsn, if proxy.is_none() { 2 } else { 1 }).unwrap(),
         Arc::new(NoRaw),
         Arc::new(StaticNet(addr)),
         "fixture.local".into(),
-    );
+    ));
+    let before = crate::smtp_receipts(&owner, "outbound").await;
+    if !lookup_available {
+        owner
+            .batch_execute("REVOKE SELECT ON public.rust_operation_receipts FROM setjoin_worker")
+            .await
+            .unwrap();
+    }
     // Tick 1: one@dest.test fails (450), two@dest.test succeeds (250).
-    worker.tick().await.unwrap();
+    if scenario == Settlement::Concurrent {
+        // Keep both workers behind the same row lock until each has read
+        // the original pending envelope.
+        owner
+            .batch_execute("BEGIN; SELECT FROM outbound_queue WHERE id=9350011 FOR UPDATE")
+            .await
+            .unwrap();
+        let tasks = [worker.clone(), worker.clone()]
+            .map(|worker| tokio::spawn(async move { worker.tick().await }));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let waiting: i64 = owner
+                    .query_one(
+                        "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+                       AND usename='setjoin_worker' AND wait_event_type='Lock'",
+                        &[],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                if waiting >= 2 {
+                    break;
+                }
+                owner
+                    .batch_execute("SELECT pg_stat_clear_snapshot()")
+                    .await
+                    .unwrap();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("two pending queue claimants");
+        owner.batch_execute("COMMIT").await.unwrap();
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+    } else {
+        worker.tick().await.unwrap();
+    }
+    if !lookup_available {
+        owner
+            .batch_execute("GRANT SELECT ON public.rust_operation_receipts TO setjoin_worker")
+            .await
+            .unwrap();
+    }
+    if let Some((_, _, _, count)) = &proxy {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while count.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the wire cut must intercept settlement COMMIT");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
     let row = owner
         .query_one(
             "SELECT status, rcpt_addrs, attempt_count, last_error FROM outbound_queue WHERE id=9350011",
@@ -241,6 +376,27 @@ async fn partial_delivery_narrows_rcpt_addrs_and_retries_only_failed_recipient()
         )
         .await
         .unwrap();
+    if !lookup_available {
+        worker.tick().await.unwrap();
+        worker.close().await;
+        server.abort();
+        let (_, stop, task, _) = proxy.unwrap();
+        stop.send(true).unwrap();
+        task.await.unwrap();
+        assert_eq!(
+            row.get::<_, String>(0),
+            "sending",
+            "stay unconfirmed until recovery"
+        );
+        assert_eq!(row.get::<_, i32>(2), 0);
+        assert_eq!(crate::smtp_receipts(&owner, "outbound").await, before);
+        assert_eq!(seen_rcpts.lock().unwrap().len(), 2);
+        owner
+            .batch_execute(include_str!("../oracle/outbound-cleanup.sql"))
+            .await
+            .unwrap();
+        return;
+    }
     assert_eq!(row.get::<_, String>(0), "deferred");
     assert_eq!(row.get::<_, Vec<String>>(1), vec!["one@dest.test"]);
     assert_eq!(row.get::<_, i32>(2), 1);
@@ -249,6 +405,11 @@ async fn partial_delivery_narrows_rcpt_addrs_and_retries_only_failed_recipient()
         .unwrap_or_default()
         .starts_with("partial delivery (1/2 failed): "));
 
+    assert_eq!(
+        crate::smtp_receipts(&owner, "outbound").await - before,
+        1,
+        "the first confirmed recipient has a committed settlement"
+    );
     // Make row due immediately and run tick 2.
     owner
         .execute(
@@ -260,6 +421,10 @@ async fn partial_delivery_narrows_rcpt_addrs_and_retries_only_failed_recipient()
     worker.tick().await.unwrap();
     worker.close().await;
     server.abort();
+    if let Some((_, stop, task, _)) = proxy {
+        stop.send(true).unwrap();
+        task.await.unwrap();
+    }
 
     let row2 = owner
         .query_one(
@@ -271,6 +436,11 @@ async fn partial_delivery_narrows_rcpt_addrs_and_retries_only_failed_recipient()
     assert_eq!(row2.get::<_, String>(0), "delivered");
     assert_eq!(row2.get::<_, Vec<String>>(1), vec!["one@dest.test"]);
 
+    assert_eq!(
+        crate::smtp_receipts(&owner, "outbound").await - before,
+        2,
+        "the remaining recipient settles under a new attempt identity"
+    );
     let seen = seen_rcpts.lock().unwrap().clone();
     assert_eq!(
         seen.iter()

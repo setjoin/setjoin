@@ -1,0 +1,125 @@
+-- SMTP DATA confirmations are settled by the cross-tenant worker.
+BEGIN;
+SELECT plan(34);
+SELECT mk_account('smtp-settle') AS mailbox \gset
+SELECT mk_account('smtp-other') AS other \gset
+INSERT INTO outbound_queue(message_id, from_addr, rcpt_addrs, raw_ref, mailbox_id, status)
+VALUES ('<smtp-settle@test>', 'sender@local.test',
+        ARRAY['one@dest.test','two@dest.test','three@dest.test'], 'raw', :mailbox, 'sending')
+RETURNING id AS queue_id, xmin::text AS claim \gset
+SELECT count(*) AS prior FROM rust_operation_receipts WHERE family='smtp' AND command='outbound' \gset
+
+INSERT INTO outbound_queue(message_id, from_addr, rcpt_addrs, raw_ref, status, attempt_count)
+VALUES ('<smtp-refusal@test>', 'sender@local.test', ARRAY['outside@dest.test'], 'raw', 'sending', 19)
+RETURNING id AS refused_id, xmin::text AS refused_claim \gset
+
+INSERT INTO outbound_queue(message_id, from_addr, rcpt_addrs, raw_ref, status, attempt_count)
+VALUES ('<smtp-mixed@test>', 'sender@local.test', ARRAY['first@dest.test','same@dest.test','same@dest.test'],
+        'raw', 'sending', 19)
+RETURNING id AS mixed_id, xmin::text AS mixed_claim \gset
+
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format(
+    $$SELECT public.smtp_outbound_settle(%s,%s,0,%L,ARRAY[false,true,false],'mx.dest.test','retry')$$,
+    :queue_id, :mailbox, :'claim'), '42501', 'permission denied for function smtp_outbound_settle',
+    'the request role cannot report outbound acceptance');
+RESET ROLE;
+SET LOCAL ROLE setjoin_worker;
+SELECT is(public.smtp_outbound_settle(:queue_id, :other, 0, :'claim', ARRAY[true,true,true],
+          'mx.dest.test', NULL), NULL::uuid, 'foreign mailbox cannot settle the queue entry');
+SELECT is(public.smtp_outbound_settle(:queue_id, :mailbox, 1, :'claim', ARRAY[true,true,true],
+          'mx.dest.test', NULL), NULL::uuid, 'wrong attempt cannot settle the queue entry');
+SELECT is(public.smtp_outbound_settle(:queue_id, :mailbox, 0, 'expired', ARRAY[true,true,true],
+          'mx.dest.test', NULL), NULL::uuid, 'a stale claim cannot settle the queue entry');
+SELECT throws_ok(format(
+    $$SELECT public.smtp_outbound_settle(%s,%s,0,%L,ARRAY[true],'mx.dest.test',NULL)$$,
+    :queue_id, :mailbox, :'claim'), 'BZ301', 'Invalid SMTP settlement shape',
+    'each recipient needs a decision');
+SELECT throws_ok(format(
+    $$SELECT public.smtp_outbound_settle(%s,%s,0,%L,ARRAY[true,NULL,true],'mx.dest.test','retry')$$,
+    :queue_id, :mailbox, :'claim'), 'BZ301', 'Invalid SMTP settlement',
+    'an indeterminate decision cannot drop a remaining recipient');
+SELECT is((SELECT count(*) FROM rust_operation_receipts WHERE family='smtp' AND command='outbound'),
+          :prior::bigint, 'rejected claims and malformed results produce no receipts');
+SELECT public.smtp_outbound_settle(:queue_id, :mailbox, 0, :'claim',
+       ARRAY[false,true,false], 'mx.dest.test', 'retry') AS operation \gset
+SELECT is((SELECT status FROM outbound_queue WHERE id=:queue_id), 'deferred',
+          'partial acceptance defers the failed recipients');
+SELECT is((SELECT rcpt_addrs FROM outbound_queue WHERE id=:queue_id),
+          ARRAY['one@dest.test','three@dest.test'], 'retry excludes exactly the accepted recipient');
+SELECT is((SELECT rcpt_addr FROM message_trace WHERE message_id='<smtp-settle@test>' AND event='delivered'),
+          'two@dest.test', 'the accepted recipient owns the delivered trace');
+SELECT is((SELECT count(*) FROM rust_operation_receipts WHERE family='smtp' AND command='outbound'),
+          :prior::bigint+1, 'one settlement receipt for partial acceptance');
+SELECT ok(EXISTS (SELECT FROM rust_operation_receipts WHERE operation_id=:'operation'::uuid
+                  AND family='smtp' AND command='outbound'), 'returned operation identifies the durable receipt');
+SELECT is(public.smtp_outbound_settle(:queue_id, :mailbox, 0, :'claim', ARRAY[false,true,false],
+          'mx.dest.test', 'retry'), NULL::uuid, 'a settled attempt cannot be applied twice');
+SELECT is(public.smtp_outbound_settle(:queue_id, :mailbox, 0, :'claim', ARRAY[true,true,true],
+          'mx.dest.test', NULL), NULL::uuid, 'a changed result cannot claim an earlier attempt');
+SELECT is((SELECT count(*) FROM message_trace WHERE message_id='<smtp-settle@test>' AND event='delivered'),
+          1::bigint, 'a stale replay cannot append a second trace');
+SELECT is(public.smtp_outbound_settle(:refused_id, NULL, 19, :'refused_claim', ARRAY[false],
+             NULL, 'not accepted'), NULL::uuid, 'no receipt identity on total refusal');
+SELECT is((SELECT status FROM outbound_queue WHERE id=:refused_id), 'bounced',
+          'the twentieth refused delivery bounces');
+SELECT is((SELECT count(*) FROM message_trace WHERE message_id='<smtp-refusal@test>' AND event='bounced'),
+          1::bigint, 'one bounce trace without a delivery');
+SELECT is((SELECT count(*) FROM message_trace WHERE message_id='<smtp-refusal@test>' AND event='delivered'),
+          0::bigint, 'a rejected message has no delivered trace');
+SELECT is((SELECT count(*) FROM rust_operation_receipts WHERE family='smtp' AND command='outbound'),
+          :prior::bigint+1, 'no receipt for a refusal or a bounce');
+UPDATE outbound_queue SET status='sending' WHERE id=:queue_id AND mailbox_id=:mailbox
+RETURNING xmin::text AS retry_claim \gset
+RESET ROLE;
+CREATE FUNCTION pg_temp.smtp_skip_effect() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN RETURN NULL; END $$;
+CREATE TRIGGER smtp_skip_receipt BEFORE INSERT ON public.rust_operation_receipts
+    FOR EACH ROW WHEN (NEW.family='smtp') EXECUTE FUNCTION pg_temp.smtp_skip_effect();
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(format(
+    $$SELECT public.smtp_outbound_settle(%s,%s,1,%L,ARRAY[false,true],'mx.dest.test','retry')$$,
+    :queue_id, :mailbox, :'retry_claim'), 'BZ301', 'Missing SMTP settlement receipt',
+    'a skipped receipt aborts settlement');
+SELECT is((SELECT rcpt_addrs FROM outbound_queue WHERE id=:queue_id),
+          ARRAY['one@dest.test','three@dest.test'], 'skipped receipt rolls back recipient narrowing');
+SELECT is((SELECT count(*) FROM message_trace WHERE message_id='<smtp-settle@test>' AND event='delivered'),
+          1::bigint, 'skipped receipt rolls back the delivered trace');
+RESET ROLE;
+DROP TRIGGER smtp_skip_receipt ON public.rust_operation_receipts;
+CREATE TRIGGER smtp_skip_trace BEFORE INSERT ON public.message_trace
+    FOR EACH ROW WHEN (NEW.message_id='<smtp-settle@test>') EXECUTE FUNCTION pg_temp.smtp_skip_effect();
+SET LOCAL ROLE setjoin_worker;
+SELECT throws_ok(format(
+    $$SELECT public.smtp_outbound_settle(%s,%s,1,%L,ARRAY[true,true],'mx.dest.test',NULL)$$,
+    :queue_id, :mailbox, :'retry_claim'), 'BZ301', 'Missing SMTP delivery trace',
+    'a skipped trace aborts settlement');
+SELECT is((SELECT attempt_count FROM outbound_queue WHERE id=:queue_id),
+          1, 'skipped trace rolls back the attempt increment');
+SELECT is((SELECT count(*) FROM rust_operation_receipts WHERE family='smtp' AND command='outbound'),
+          :prior::bigint+1, 'a failed settlement produces no receipt');
+RESET ROLE;
+DROP TRIGGER smtp_skip_trace ON public.message_trace;
+SET LOCAL ROLE setjoin_worker;
+SELECT public.smtp_outbound_settle(:queue_id, :mailbox, 1, :'retry_claim',
+       ARRAY[true,true], 'mx.dest.test', NULL) AS retry_operation \gset
+SELECT isnt(:'retry_operation'::uuid, :'operation'::uuid, 'a later attempt has its own opaque operation');
+SELECT is((SELECT status FROM outbound_queue WHERE id=:queue_id), 'delivered',
+          'all remaining recipients are delivered');
+SELECT is((SELECT count(*) FROM rust_operation_receipts WHERE family='smtp' AND command='outbound'),
+          :prior::bigint+2, 'one new receipt for the second attempt');
+SELECT ok(public.smtp_outbound_settle(:mixed_id, NULL, 19, :'mixed_claim', ARRAY[false,false,true],
+          'mx.dest.test', 'final failure') IS NOT NULL, 'the final attempt can still have an acceptance');
+SELECT is((SELECT status FROM outbound_queue WHERE id=:mixed_id), 'bounced',
+          'the final partial attempt bounces the remaining addresses');
+SELECT is((SELECT rcpt_addrs FROM outbound_queue WHERE id=:mixed_id),
+          ARRAY['first@dest.test','same@dest.test'], 'preserve failed positions even with repeated addresses');
+SELECT is((SELECT array_agg(event || ' ' || rcpt_addr ORDER BY event)
+             FROM message_trace WHERE message_id='<smtp-mixed@test>'),
+          ARRAY['bounced first@dest.test','delivered same@dest.test'],
+          'terminal partial settlement commits both the accepted and bounced traces');
+SELECT is((SELECT count(*) FROM rust_operation_receipts WHERE family='smtp' AND command='outbound'),
+          :prior::bigint+3, 'exactly one receipt for the confirmed subset of a terminal attempt');
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

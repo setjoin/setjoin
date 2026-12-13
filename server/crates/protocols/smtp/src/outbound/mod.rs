@@ -1,6 +1,5 @@
 //! Queue transport on the worker credential. See DOX.md for recovery boundaries.
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
-use serde_json::json;
 use setjoin_pg::{Type, WorkerPool};
 use std::{
     collections::HashMap,
@@ -54,9 +53,9 @@ impl Statements {
     }
 }
 struct Item {
+    version: String,
     forward_unwrap: bool,
     id: i64,
-    message: String,
     from: String,
     recipients: Vec<String>,
     attempt: i32,
@@ -67,9 +66,9 @@ struct Item {
 impl Item {
     fn read(row: setjoin_pg::Row) -> Option<Self> {
         Some(Self {
+            version: row.try_get(1).ok()?,
             forward_unwrap: row.try_get(8).ok()?,
             id: row.try_get(0).ok()?,
-            message: row.try_get(1).ok()?,
             from: row.try_get(2).ok()?,
             recipients: row.try_get(3).ok()?,
             attempt: row.try_get(4).ok()?,
@@ -79,6 +78,20 @@ impl Item {
         })
     }
 }
+enum SettlementFailure {
+    RolledBack(String),
+    Unknown(String),
+}
+
+impl SettlementFailure {
+    fn aborted(error: setjoin_pg::StatementFailure) -> Self {
+        Self::RolledBack(format!(
+            "db error (SQLSTATE {})",
+            error.sqlstate.as_deref().unwrap_or("none")
+        ))
+    }
+}
+
 struct Recipient {
     address: String,
     host: String,
@@ -391,17 +404,13 @@ impl OutboundWorker {
         }
         let rows = crate::worker_query(
             &self.db,
-            "SELECT q.id,q.message_id,q.from_addr,q.rcpt_addrs,q.attempt_count,q.mailbox_id,q.message_pk,m.received_at::text,q.forward_unwrap_links FROM outbound_queue q LEFT JOIN messages m ON m.id=q.message_pk WHERE q.status IN ('pending','deferred') AND q.next_attempt_at<=now() ORDER BY q.queued_at ASC LIMIT 10",
+            "SELECT q.id,q.xmin::text,q.from_addr,q.rcpt_addrs,q.attempt_count,q.mailbox_id,q.message_pk,m.received_at::text,q.forward_unwrap_links FROM outbound_queue q LEFT JOIN messages m ON m.id=q.message_pk AND m.mailbox_id=q.mailbox_id WHERE q.status IN ('pending','deferred') AND q.next_attempt_at<=now() ORDER BY q.queued_at ASC LIMIT 10",
             &[],
         )
         .await?;
-        let mut items = vec![];
-        for row in rows {
-            if let Some(item) = Item::read(row) {
-                items.push(item)
-            }
-        }
-        Ok(items)
+        rows.into_iter()
+            .map(|row| Item::read(row).ok_or_else(|| "invalid outbound queue row".to_owned()))
+            .collect()
     }
     pub async fn tick(&self) -> Result<(), String> {
         let items = self.pending().await?;
@@ -409,7 +418,7 @@ impl OutboundWorker {
         for item in items {
             deliveries.push(async move {
                 let _permit = self.permits.acquire().await.map_err(|e| e.to_string())?;
-                self.deliver_item(&Statements::new(self.db.clone()), &item)
+                self.deliver_item(&Statements::new(self.db.clone()), item)
                     .await;
                 Ok::<_, String>(())
             })
@@ -439,7 +448,7 @@ impl OutboundWorker {
                     for item in items {
                         let permit=tokio::select!{_=&mut stop=>break 'running,permit=worker.permits.clone().acquire_owned()=>permit};
                         let Ok(permit)=permit else{break 'running};let worker=worker.clone();
-                        tasks.spawn(async move {let _permit=permit;worker.deliver_item(&Statements::new(worker.db.clone()),&item).await});
+                        tasks.spawn(async move {let _permit=permit;worker.deliver_item(&Statements::new(worker.db.clone()),item).await});
                     }
                 },
                 result=tasks.join_next(),if !tasks.is_empty()=>{if let Some(Err(e))=result{eprintln!("outbound-mail: {e}")}}
@@ -490,31 +499,56 @@ impl OutboundWorker {
             cached.0 = Instant::now() + Duration::from_secs(300);
         }
     }
-    async fn raw(&self, connection: &Statements, item: &Item) -> Result<Vec<u8>, String> {
-        let rows=connection.query("UPDATE outbound_queue SET status='sending' WHERE id=$1 RETURNING COALESCE(raw_ref,'')",&[(&item.id,Type::INT8)]).await.map_err(|e|format!("failed to read raw_ref: {e}"))?;
-        let raw: String = rows
-            .first()
-            .ok_or("failed to read raw_ref: no rows in result set")?
-            .get(0);
+    async fn raw(
+        &self,
+        connection: &Statements,
+        item: &mut Item,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let rows = connection
+            .query(
+                "UPDATE outbound_queue SET status='sending' \
+                 WHERE id=$1 AND mailbox_id IS NOT DISTINCT FROM $2 AND attempt_count=$3 \
+                   AND xmin::text=$4 AND status IN ('pending','deferred') AND next_attempt_at<=now() \
+                 RETURNING raw_ref,xmin::text",
+                &[
+                    (&item.id, Type::INT8),
+                    (&item.mailbox, Type::INT8),
+                    (&item.attempt, Type::INT4),
+                    (&item.version, Type::TEXT),
+                ],
+            )
+            .await
+            .map_err(|e| format!("failed to read raw_ref: {e}"))?;
+        let Some(row) = rows.first() else {
+            // A concurrent tick or operator transition owns this row now.
+            return Ok(None);
+        };
+        item.version = row.try_get(1).map_err(|e| format!("invalid claim: {e}"))?;
+        let raw: String = row
+            .try_get(0)
+            .map_err(|e| format!("invalid raw_ref: {e}"))?;
         if raw.is_empty() {
             return Err("failed to read raw_ref: empty raw_ref".into());
         }
         if raw.contains(['\r', '\n']) {
-            return Ok(raw.into_bytes());
+            return Ok(Some(raw.into_bytes()));
         }
         self.blobs
             .get(&raw)
             .await
+            .map(Some)
             .map_err(|e| format!("failed to read blob content: {e}"))
     }
-    async fn deliver_item(&self, connection: &Statements, item: &Item) {
-        let raw = match self.raw(connection, item).await {
-            Ok(raw) => raw,
+    async fn deliver_item(&self, connection: &Statements, mut item: Item) {
+        let raw = match self.raw(connection, &mut item).await {
+            Ok(Some(raw)) => raw,
+            Ok(None) => return,
             Err(error) => {
-                self.failed(connection, item, &error, None).await;
+                self.failed(connection, &item, &error).await;
                 return;
             }
         };
+        let item = &item;
         let raw = if item.forward_unwrap {
             self.transform
                 .as_ref()
@@ -547,120 +581,169 @@ impl OutboundWorker {
                 let _=connection.execute("INSERT INTO delivery_attempts(message_pk,received_at,mailbox_id,recipient_email,mx_host,attempt_number,smtp_code,smtp_text,outcome,tls) VALUES($1,$2::timestamptz,$3,$4,$5,$6::integer,$7,$8,$9,$10)",&[(&pk,Type::INT8),(received,Type::TEXT),(&mailbox,Type::INT8),(&r.address,Type::TEXT),(&host,Type::TEXT),(&attempt,Type::INT8),(&smtp_code,Type::INT4),(&text,Type::TEXT),(&r.outcome,Type::TEXT),(&r.tls,Type::BOOL)]).await;
             }
         }
-        let accepted = results
-            .iter()
-            .filter(|r| r.outcome == "accepted")
-            .collect::<Vec<_>>();
-        let failed = results
-            .iter()
-            .filter(|r| r.outcome != "accepted")
-            .collect::<Vec<_>>();
-        if accepted.is_empty() {
+        let Some(first) = results.iter().find(|r| r.outcome == "accepted") else {
             self.failed(
                 connection,
                 item,
                 &format!("all recipients failed: {last_error}"),
-                None,
             )
             .await;
             return;
-        }
-        // Partial acceptance (#278 item 1): do not mark the whole queue item
-        // delivered; record the delivered trace for accepted recipients and
-        // narrow `rcpt_addrs` to the remaining failed recipients for retry/bounce.
-        if !failed.is_empty() {
-            let remaining: Vec<String> = failed.iter().map(|r| r.address.clone()).collect();
-            if let Some(first) = accepted.iter().find(|r| !r.address.is_empty()) {
-                let details = json!({"delivered":accepted.len(),"total":results.len()}).to_string();
-                let _ = connection
-                    .execute(
-                        "INSERT INTO message_trace(message_id,event,from_addr,rcpt_addr,remote_host,details) VALUES($1,'delivered',$2,$3,$4,$5::jsonb)",
-                        &[
-                            (&item.message, Type::TEXT),
-                            (&item.from, Type::TEXT),
-                            (&first.address, Type::TEXT),
-                            (&first.host, Type::TEXT),
-                            (&details, Type::TEXT),
-                        ],
-                    )
-                    .await;
-            }
-            self.failed(
-                connection,
-                item,
-                &format!(
-                    "partial delivery ({}/{} failed): {last_error}",
-                    failed.len(),
-                    results.len()
-                ),
-                Some(&remaining),
+        };
+        let accepted = results
+            .iter()
+            .map(|r| r.outcome == "accepted")
+            .collect::<Vec<_>>();
+        let failed = accepted.iter().filter(|ok| !**ok).count();
+        let error = (failed > 0).then(|| {
+            format!(
+                "partial delivery ({failed}/{} failed): {last_error}",
+                results.len()
             )
-            .await;
-            return;
-        }
-        // Atomic delivered update + message_trace commit (#278 item 3): a failed
-        // delivered update never commits an orphan trace and recovers the row
-        // out of `sending` instead of leaving it wedged.
-        let delivered_result = self
-            .commit_delivered(connection, item, &accepted, results.len())
-            .await;
-        if let Err(first_err) = delivered_result {
-            if let Err(retry_err) = self
-                .commit_delivered(connection, item, &accepted, results.len())
+        });
+        for attempt in 0..2 {
+            match self
+                .settle(item, &accepted, &first.host, error.as_deref())
                 .await
             {
-                eprintln!(
-                    "outbound-mail: delivered update failed for queue id={}: {first_err}; retry: {retry_err}",
-                    item.id
-                );
-                self.failed(
-                    connection,
-                    item,
-                    &format!("failed to mark delivered: {retry_err}"),
-                    None,
-                )
-                .await;
+                Ok(()) => return,
+                Err(SettlementFailure::Unknown(operation)) => {
+                    eprintln!(
+                        "outbound-mail: settlement unknown for queue id={}, operation={operation}",
+                        item.id
+                    );
+                    return;
+                }
+                Err(SettlementFailure::RolledBack(reason)) if attempt == 0 => {
+                    eprintln!(
+                        "outbound-mail: retrying local settlement for queue id={}: {reason}",
+                        item.id
+                    );
+                }
+                Err(SettlementFailure::RolledBack(reason)) => {
+                    self.failed(
+                        connection,
+                        item,
+                        &format!("failed to mark delivered: {reason}"),
+                    )
+                    .await;
+                    return;
+                }
             }
         }
     }
-    async fn commit_delivered(
+
+    async fn settle(
         &self,
-        connection: &Statements,
         item: &Item,
-        accepted: &[&Recipient],
-        total: usize,
-    ) -> Result<(), String> {
-        if let Some(first) = accepted.iter().find(|r| !r.address.is_empty()) {
-            let details = json!({"delivered": accepted.len(), "total": total}).to_string();
-            connection
-                .execute(
-                    "WITH updated AS (\
-                        UPDATE outbound_queue \
-                        SET status='delivered', delivered_at=now(), attempt_count=attempt_count+1 \
-                        WHERE id=$1 AND status='sending' \
-                        RETURNING id\
-                     ) \
-                     INSERT INTO message_trace(message_id,event,from_addr,rcpt_addr,remote_host,details) \
-                     SELECT $2,'delivered',$3,$4,$5,$6::jsonb FROM updated",
+        accepted: &[bool],
+        first_host: &str,
+        error: Option<&str>,
+    ) -> Result<(), SettlementFailure> {
+        use SettlementFailure::{RolledBack, Unknown};
+
+        let mut tx = self
+            .db
+            .begin_read_write_bounded(Duration::from_secs(30))
+            .await
+            .map_err(SettlementFailure::aborted)?;
+        let rows = tx
+            .query(
+                "SELECT public.smtp_outbound_settle($1,$2,$3,$4,$5,$6,$7)::text",
+                &[
+                    (&item.id, Type::INT8),
+                    (&item.mailbox, Type::INT8),
+                    (&item.attempt, Type::INT4),
+                    (&item.version, Type::TEXT),
+                    (&accepted, Type::BOOL_ARRAY),
+                    (&first_host, Type::TEXT),
+                    (&error, Type::TEXT),
+                ],
+            )
+            .await;
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(SettlementFailure::aborted(e));
+            }
+        };
+        let operation = match rows.as_slice() {
+            [row] => row.try_get::<_, Option<String>>(0).ok(),
+            _ => None,
+        };
+        let operation = match operation {
+            Some(Some(id)) => id,
+            Some(None) => {
+                let _ = tx.rollback().await;
+                return Ok(()); // Superseded claim.
+            }
+            None => {
+                let _ = tx.rollback().await;
+                return Err(RolledBack("invalid settlement result".into()));
+            }
+        };
+        if let Err(error) = tx.commit().await {
+            if setjoin_pg::commit_failure_observation(error.sqlstate.as_deref())
+                == setjoin_contracts::command::CommitObservation::RolledBack
+            {
+                return Err(SettlementFailure::aborted(error));
+            }
+            match self.settlement_committed(item, &operation).await {
+                Some(true) => {}
+                Some(false) => return Err(SettlementFailure::aborted(error)),
+                None => return Err(Unknown(operation)),
+            }
+        }
+        Ok(())
+    }
+
+    /// A lost COMMIT cannot authorize retry. Wait for the prior queue writer
+    /// on a fresh lease, then read its receipt in a new READ COMMITTED snapshot.
+    /// Absence proves rollback only while the very same claim is still live.
+    async fn settlement_committed(&self, item: &Item, operation: &str) -> Option<bool> {
+        let mut tx = self
+            .db
+            .begin_read_committed_write_bounded(Duration::from_secs(30))
+            .await
+            .ok()?;
+        let resolution = async {
+            let rows = tx
+                .query(
+                    "SELECT status='sending' AND attempt_count=$3 AND xmin::text=$4 \
+                 FROM outbound_queue WHERE id=$1 AND mailbox_id IS NOT DISTINCT FROM $2 FOR UPDATE",
                     &[
                         (&item.id, Type::INT8),
-                        (&item.message, Type::TEXT),
-                        (&item.from, Type::TEXT),
-                        (&first.address, Type::TEXT),
-                        (&first.host, Type::TEXT),
-                        (&details, Type::TEXT),
+                        (&item.mailbox, Type::INT8),
+                        (&item.attempt, Type::INT4),
+                        (&item.version, Type::TEXT),
                     ],
                 )
                 .await
-        } else {
-            connection
-                .execute(
-                    "UPDATE outbound_queue SET status='delivered',delivered_at=now(),attempt_count=attempt_count+1 WHERE id=$1 AND status='sending'",
-                    &[(&item.id, Type::INT8)],
+                .ok()?;
+            let [claim] = rows.as_slice() else {
+                return None;
+            };
+            let same_claim: bool = claim.try_get(0).ok()?;
+            let rows = tx
+                .query(
+                    "SELECT EXISTS (SELECT FROM public.rust_operation_receipts \
+                    WHERE operation_id=$1::text::uuid AND family='smtp' AND command='outbound')",
+                    &[(&operation, Type::TEXT)],
                 )
                 .await
+                .ok()?;
+            let [receipt] = rows.as_slice() else {
+                return None;
+            };
+            let committed: bool = receipt.try_get(0).ok()?;
+            (committed != same_claim).then_some(committed)
         }
+        .await;
+        tx.rollback().await.ok()?;
+        resolution
     }
+
     async fn recipients(&self, item: &Item, raw: &[u8]) -> (Vec<Recipient>, String) {
         let mut results = vec![];
         let mut last_error = String::new();
@@ -732,73 +815,26 @@ impl OutboundWorker {
         }
         (results, last_error)
     }
-    async fn failed(
-        &self,
-        connection: &Statements,
-        item: &Item,
-        error: &str,
-        remaining_recipients: Option<&[String]>,
-    ) {
-        let attempts = i64::from(item.attempt) + 1;
-        let status = if attempts >= 20 {
-            "bounced"
-        } else {
-            "deferred"
-        };
-        let backoff = match attempts {
-            10.. => 1440,
-            5..=9 => 240,
-            2..=4 => 15,
-            _ => 1,
-        };
-        if let Some(remaining) = remaining_recipients {
-            let remaining_vec: Vec<String> = remaining.to_vec();
-            let _ = connection
-                .execute(
-                    "UPDATE outbound_queue SET status=$1,attempt_count=$2::integer,last_error=$3,next_attempt_at=now()+make_interval(mins=>$4),rcpt_addrs=$6 WHERE id=$5",
-                    &[
-                        (&status, Type::TEXT),
-                        (&attempts, Type::INT8),
-                        (&error, Type::TEXT),
-                        (&backoff, Type::INT4),
-                        (&item.id, Type::INT8),
-                        (&remaining_vec, Type::TEXT_ARRAY),
-                    ],
-                )
-                .await;
-        } else {
-            let _ = connection
-                .execute(
-                    "UPDATE outbound_queue SET status=$1,attempt_count=$2::integer,last_error=$3,next_attempt_at=now()+make_interval(mins=>$4) WHERE id=$5",
-                    &[
-                        (&status, Type::TEXT),
-                        (&attempts, Type::INT8),
-                        (&error, Type::TEXT),
-                        (&backoff, Type::INT4),
-                        (&item.id, Type::INT8),
-                    ],
-                )
-                .await;
-        }
-        if status == "bounced" {
-            let bounce_target = remaining_recipients
-                .and_then(|r| r.first())
-                .or_else(|| item.recipients.first())
-                .filter(|r| !r.is_empty());
-            if let Some(to) = bounce_target {
-                let details = json!({"error":error}).to_string();
-                let _ = connection
-                    .execute(
-                        "INSERT INTO message_trace(message_id,event,from_addr,rcpt_addr,details) VALUES($1,'bounced',$2,$3,$4::jsonb)",
-                        &[
-                            (&item.message, Type::TEXT),
-                            (&item.from, Type::TEXT),
-                            (to, Type::TEXT),
-                            (&details, Type::TEXT),
-                        ],
-                    )
-                    .await;
-            }
+    async fn failed(&self, connection: &Statements, item: &Item, error: &str) {
+        // An all-failed attempt can defer or bounce, but has no acceptance
+        // receipt. Match the exact queue version even after a failed claim.
+        let accepted = vec![false; item.recipients.len()];
+        if connection
+            .execute(
+                "SELECT public.smtp_outbound_settle($1,$2,$3,$4,$5,NULL,$6)",
+                &[
+                    (&item.id, Type::INT8),
+                    (&item.mailbox, Type::INT8),
+                    (&item.attempt, Type::INT4),
+                    (&item.version, Type::TEXT),
+                    (&accepted, Type::BOOL_ARRAY),
+                    (&error, Type::TEXT),
+                ],
+            )
+            .await
+            .is_err()
+        {
+            eprintln!("outbound-mail: could not defer queue id={}", item.id);
         }
     }
 }

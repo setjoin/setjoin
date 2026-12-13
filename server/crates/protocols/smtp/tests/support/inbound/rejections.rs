@@ -102,3 +102,46 @@ async fn failure_for_first_mailbox_rolls_back_the_entire_envelope() {
         .await;
     }
 }
+
+#[tokio::test]
+async fn invalid_delivery_result_rolls_back_the_message_and_receipt() {
+    let cases: Vec<Value> =
+        serde_json::from_str(include_str!("../../../oracle/errors-requests.json")).unwrap();
+    let mut case = cases[0].clone();
+    for result in [
+        "SELECT v_id,NULL::bigint,NULL::bigint,NULL::boolean",
+        "SELECT v_id,1::bigint,NULL::bigint,false",
+        "SELECT v_id,NULL::bigint,1::bigint,true",
+        "SELECT v_id,NULL::bigint,NULL::bigint,false FROM generate_series(1,2)",
+        "SELECT v_id,NULL::bigint,NULL::bigint,false WHERE false",
+    ] {
+        case["setup_sql"] = json!(format!(
+            "CREATE OR REPLACE FUNCTION public.smtp_inbound_deliver(
+            p_params jsonb, p_envelope_from text, p_envelope_to text)
+            RETURNS TABLE (message_id bigint, subject_user_id bigint, subject_mailbox_id bigint,
+                           publication_enrolled boolean)
+            LANGUAGE plpgsql AS $$ DECLARE v_id bigint; BEGIN
+            v_id := deliver_json(p_params);
+            RETURN QUERY {result}; END $$;"
+        ));
+        conversation(
+            &case,
+            one(&[HELLO, Capabilities, OK, OK, READ, RETRY, BYE, End]),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn suppressed_receipt_rolls_back_the_message() {
+    let cases: Vec<Value> =
+        serde_json::from_str(include_str!("../../../oracle/errors-requests.json")).unwrap();
+    let mut case = cases[0].clone();
+    case["setup_sql"] = json!(crate::SUPPRESS_RECEIPT);
+    case["teardown_sql"] = json!(crate::RESTORE_RECEIPT);
+    conversation(
+        &case,
+        one(&[HELLO, Capabilities, OK, OK, READ, RETRY, BYE, End]),
+    )
+    .await;
+}

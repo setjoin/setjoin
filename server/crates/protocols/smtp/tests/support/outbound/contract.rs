@@ -81,14 +81,24 @@ pub(super) async fn observe(owner: &Client, case: &Value) -> Value {
         other => panic!("unknown observation {other:?}"),
     };
     let sql = format!("SELECT ({})::text", sql.trim().trim_end_matches(';'));
-    serde_json::from_str(
+    let mut observed: Value = serde_json::from_str(
         &owner
             .query_one(&sql, &[])
             .await
             .unwrap()
             .get::<_, String>(0),
     )
-    .unwrap()
+    .unwrap();
+    let receipts: i64 = owner
+        .query_one(
+            "SELECT count(*) FROM public.rust_operation_receipts WHERE family='smtp' AND command='outbound'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    observed["settlements"] = json!(receipts);
+    observed
 }
 
 #[derive(Default)]
@@ -212,6 +222,14 @@ impl Plan {
         let total = job.to.len();
         let failures = remaining.len();
         if let Some((address, host)) = first {
+            if name == "receipt-commit-refused" {
+                self.failed(
+                    job,
+                    &job.to,
+                    "failed to mark delivered: db error (SQLSTATE 23514)",
+                );
+                return;
+            }
             if matches!(
                 name,
                 "trace-connection-lost" | "delivered-update-connection-lost"
@@ -415,6 +433,16 @@ impl Plan {
                 "{name}: TLS reports"
             );
         }
+        let settlements = self
+            .traces
+            .iter()
+            .filter(|trace| trace["event"] == "delivered")
+            .count();
+        assert_eq!(
+            observed["settlements"].as_u64().unwrap() - self.prior["settlements"].as_u64().unwrap(),
+            settlements as u64,
+            "{name}: committed effects, one receipt per accepted attempt"
+        );
         let queue = observed["queue"].as_array().unwrap();
         assert_eq!(
             queue.len(),
