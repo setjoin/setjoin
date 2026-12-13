@@ -1,7 +1,7 @@
 -- guest_invite_flow.pg — Guest G1 Task 1 FORCE-RLS denial proofs plus Task 2
 -- invite lifecycle, authority, attribution, and target-invariant coverage.
 BEGIN;
-SELECT plan(61);
+SELECT plan(63);
 
 INSERT INTO domains (name, is_local) VALUES ('g1-rls-host.example', TRUE);
 INSERT INTO domains (name, is_local) VALUES ('g1-rls-other.example', TRUE);
@@ -316,6 +316,20 @@ SELECT is((SELECT gi.expires_at FROM guest_invites gi
   'invite expiry is capped exactly at the guest account expiry');
 UPDATE guest_accounts SET expires_at=NULL
  WHERE user_id=(SELECT id FROM users WHERE email='g1-rls-a@guest.invalid');
+
+-- An unrepresentable TTL must abort before the pending invite is replaced.
+INSERT INTO system_config(key, value) VALUES ('guest.invite_ttl_days', '"2147483648"'::jsonb)
+ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value;
+SELECT throws_ok(
+  format($q$SELECT rust_guest_invite_prepare(%s,%s,'g1-overflow-ttl')$q$,
+    current_setting('g1.invite_admin_id'),
+    (SELECT id FROM users WHERE email='g1-rls-a@guest.invalid')),
+  '22008', NULL, 'overflowing TTL cannot wrap into a usable invitation');
+SELECT is((SELECT token_hash FROM guest_invites
+            WHERE guest_user_id=(SELECT id FROM users WHERE email='g1-rls-a@guest.invalid')
+              AND used_at IS NULL),
+  'g1-capped-expiry', 'overflow leaves the original invitation pending');
+DELETE FROM system_config WHERE key='guest.invite_ttl_days';
 
 UPDATE guest_accounts SET status='disabled'
  WHERE user_id=(SELECT id FROM users WHERE email='g1-rls-a@guest.invalid');
