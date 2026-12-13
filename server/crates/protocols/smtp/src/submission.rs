@@ -1011,8 +1011,19 @@ impl Submission {
                 return Ok(false);
             }
         };
-        // Never acknowledge a lost commit; a dropped connection rolls back.
-        if tx.commit().await.is_err() {
+        let result = match rows.as_slice() {
+            [row] => crate::DataResult::decode(row),
+            _ => None,
+        };
+        let Some(result) = result else {
+            let _ = tx.rollback().await;
+            c.reply(554, "5.3.0 Internal error").await?;
+            return Ok(false);
+        };
+        if crate::accept_data(tx, setjoin_pg::MailEffect::SmtpSubmission)
+            .await
+            .is_err()
+        {
             c.reply(554, "5.3.0 Internal error").await?;
             return Ok(false);
         }
@@ -1029,16 +1040,9 @@ impl Submission {
                 return Ok(false);
             }
         }
-        let Some(row) = rows.first() else {
-            return Ok(true);
-        };
-        let sent: Option<i64> = row.try_get(0).unwrap_or(None);
-        let user_subject: Option<i64> = row.try_get(1).unwrap_or(None);
-        let mailbox_subject: Option<i64> = row.try_get(2).unwrap_or(None);
-        let enrolled: bool = row.try_get(3).unwrap_or(false);
-        if sent.is_some() && !enrolled {
+        if result.message.is_some() && !result.enrolled {
             if let (Some(events), Some(user), Some(mailbox)) =
-                (&self.events, user_subject, mailbox_subject)
+                (&self.events, result.subject_user, result.subject_mailbox)
             {
                 for rcpt in &c.to {
                     events.sent(user, mailbox, &from_addr, rcpt).await;

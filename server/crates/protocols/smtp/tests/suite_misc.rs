@@ -48,3 +48,23 @@ mod submission;
 mod transport;
 #[path = "transport_dns.rs"]
 mod transport_dns;
+
+async fn smtp_receipts(owner: &tokio_postgres::Client, command: &str) -> i64 {
+    owner
+        .query_one(
+            "SELECT count(*) FROM public.rust_operation_receipts WHERE family='smtp' AND command=$1",
+            &[&command],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+const SUPPRESS_RECEIPT: &str = "
+    CREATE FUNCTION public.smtp_drop_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER smtp_drop_receipt BEFORE INSERT ON public.rust_operation_receipts
+        FOR EACH ROW WHEN (NEW.family='smtp') EXECUTE FUNCTION public.smtp_drop_receipt();";
+const RESTORE_RECEIPT: &str = "
+    DROP TRIGGER smtp_drop_receipt ON public.rust_operation_receipts;
+    DROP FUNCTION public.smtp_drop_receipt();";

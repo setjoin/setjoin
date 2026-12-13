@@ -60,7 +60,9 @@ Closed groups reject external senders, moderated groups hold the verbatim reduce
 payload for approval, and condemned holds defer. Group deliveries return no single
 message ID. Every copy inserted by that transaction is quarantined before commit.
 The socket corpus observes holds, approval status, all member copies, notifications
-and raw blobs. SQL fault tests prove failed member quarantine rolls back all copies
+and raw blobs. One [inbound acceptance receipt](../../DOX.md#commit-and-side-effects)
+covers all recipients, including an accepted hold. Rejection and deferral have
+no receipt. SQL fault tests prove failed member quarantine rolls back all copies
 and both tenant states. No iMIP or received callback runs for a held/group-null result.
 
 ## S/MIME

@@ -10,7 +10,7 @@ is logged independently of HTTPS. `smtp.env` is empty unless `SMTP_FRONT_ENABLED
 - [Inbound delivery](src/inbound/DOX.md) owns scoring, quarantine, recipient
   trust, link protection and calendar processing.
 - [Outbound transport](src/outbound/DOX.md) owns queue processing, delivery,
-  DANE, MTA-STS, TLS reporting and retry.
+  DANE, MTA-STS, TLS reporting and [settlement receipts](src/outbound/DOX.md#commit-and-retry).
 - [Security decisions](SECURITY.md) lists the tested protocol boundaries.
 - [Shared MIME parsing](../../mime/DOX.md) defines field and body decoding.
 
@@ -68,9 +68,19 @@ With audit enabled, `smtp_inbound_deliver` writes `message_delivered`.
 `reducer_reply` translates typed SQLSTATE and validated HINT fields to fixed
 public replies. Never infer a business error from diagnostic prose.
 
-A lost COMMIT acknowledgement returns 451 even when the server committed.
-`tests/faults.rs` checks both sides of this boundary through PostgreSQL
-connections. `RawBlobs` and `DeliveryEvents` are injected by the gateway.
+Each accepted DATA transaction records one opaque operation in
+`rust_operation_receipts`. The worker validates one complete result from
+each recipient reducer, then records `smtp/inbound` once for the envelope.
+A group expansion, quarantine or accepted moderation hold counts once.
+Rejection, deferral, malformed results and a missing receipt insert roll
+back the whole transaction. A later approval release is a separate effect.
+
+Withhold success on either side of a lost COMMIT. Return 451 for inbound
+delivery and 554 for submission. Log the uncertain operation ID for server
+reconciliation. SMTP has no HTTP operation header or retry key. Separate
+DATA transactions with the same Message-ID can both commit.
+[Wire faults](tests/faults.rs) exercise both sides of this boundary through
+PostgreSQL connections. `RawBlobs` and `DeliveryEvents` are injected by the gateway.
 The committed reducer supplies the event subject. Durable enrollment sends
 through the publication worker. Dispatch immediately only when publication
 was not enrolled. Host tests exercise organization and recipient-self delivery,
@@ -113,8 +123,11 @@ Use `check_protocol_post_auth` and `TxFactory` from `DB_DSN` to mint sealed
 `UserPrincipal` and `MailboxPrincipal`. Prove `SubmitCapability` at AUTH and
 MAIL FROM. Look up the authenticated sender on `UserTx<ReadOnly>` as
 `setjoin_app`. The cross-mailbox `smtp_submission_send` reducer runs on
-`WorkerPool`. Refuse a lost COMMIT acknowledgement. An unclassified reducer
-failure maps to `554 5.3.0 Failed to send message`.
+`WorkerPool`. Decode the single result before COMMIT. Record one
+`smtp/submission` receipt with the send or accepted approval hold, including
+when the envelope has multiple recipients. A hold has no Sent copy, queue
+entry or `mail.sent` event until approval. An unclassified reducer failure
+maps to `554 5.3.0 Failed to send message`.
 
 ## Verification
 
@@ -122,8 +135,9 @@ Run `cargo nextest run --locked --profile lane -p setjoin-smtp` with the
 assigned disposable PostgreSQL roles and pinned `setjoin-interop-smtp:local`
 image. [Inputs](oracle/) hold peer scripts, SQL and synthetic credentials.
 [Session tests](tests/session.rs) check commands, actual stored bytes, rows,
-audit and notifications. [Submission tests](tests/submission.rs) cover all
-42 scripts, counters, policy, queues and mailbox effects. The
+audit and notifications. [Submission tests](tests/support/submission_contract.rs)
+cover all 42 scripts, counters, policy, queues, mailbox effects, repeated
+Message-IDs, receipt failures and both COMMIT cuts. The
 [interop test](tests/interop.rs) launches disposable CPython and Postfix
 clients. Verify plaintext and CA-checked TLS, capabilities, relay refusal,
 dot transparency, authentication results and raw object references for four

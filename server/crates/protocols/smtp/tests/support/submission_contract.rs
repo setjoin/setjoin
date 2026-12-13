@@ -1,7 +1,10 @@
 //! A script supplies only input on the wire, including credentials and
 //! fault injection. Each test declares the corresponding SMTP transaction.
 use super::{fixture, gate, tx_factory, Peer, SERIAL};
-use crate::auth_blobs;
+use crate::{
+    auth_blobs,
+    commit::{commit_cut_proxy, CommitCut},
+};
 use serde::Deserialize;
 use setjoin_conformance::harness::Db;
 use std::{
@@ -74,6 +77,8 @@ enum Exchange {
     Reply(u16, &'static str),
     SignIn(Login),
     Delivered(Message),
+    Unconfirmed(CommitCut, Message),
+    Held,
     ManyRecipients,
 }
 use Exchange::*;
@@ -209,12 +214,26 @@ async fn run(case: &Case, commands: Vec<Exchange>) {
     }
     let blobs = Arc::new(auth_blobs::Blobs::default());
     let hooks = Arc::new(Hooks::default());
-    let mut server = setjoin_smtp::Submission::new(
-        setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap(),
-    )
-    .with_tx_factory(tx_factory(&db))
-    .with_auth_webhooks(hooks.clone())
-    .with_events(hooks.clone());
+    let cut = commands.iter().find_map(|exchange| match exchange {
+        Unconfirmed(cut, _) => Some(*cut),
+        _ => None,
+    });
+    let (pool, proxy) = if let Some(cut) = cut {
+        let (dsn, proxy) = commit_cut_proxy(db.worker_dsn(), cut).await;
+        (
+            setjoin_pg::WorkerPool::from_dsn(&dsn, 1).unwrap(),
+            Some((cut, proxy)),
+        )
+    } else {
+        (
+            setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap(),
+            None,
+        )
+    };
+    let mut server = setjoin_smtp::Submission::new(pool)
+        .with_tx_factory(tx_factory(&db))
+        .with_auth_webhooks(hooks.clone())
+        .with_events(hooks.clone());
     if case.cert {
         server = server
             .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
@@ -246,6 +265,8 @@ async fn run(case: &Case, commands: Vec<Exchange>) {
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
     let mut sockets: HashMap<u64, (Peer, bool)> = HashMap::new();
     let mut expected = Expected::default();
+    let before = crate::smtp_receipts(&owner, "submission").await;
+    let mut submissions = 0;
     for (step, exchange) in case.steps.iter().zip(commands) {
         if matches!(exchange, Greeting) {
             assert!(sockets
@@ -284,8 +305,30 @@ async fn run(case: &Case, commands: Vec<Exchange>) {
                 peer.reply(code, text).await;
             }
             Delivered(message) => {
+                submissions += 1;
                 expected.deliver(message, &step.send);
                 peer.reply(250, "OK").await;
+            }
+            Unconfirmed(cut, message) => {
+                if cut == CommitCut::AfterCommit {
+                    submissions += 1;
+                    expected.deliver(message, &step.send);
+                }
+                peer.reply(554, "5.3.0 Internal error").await;
+            }
+            Held => {
+                peer.reply(250, "OK").await;
+                submissions += 1;
+                let row = owner
+                    .query_one(
+                        "SELECT payload->>'p_message_id' FROM approval_requests
+                     WHERE requester_user_id=9501011 AND consumer_type='mail.external_send'
+                       AND status='pending'",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(row.get::<_, String>(0), "<2@smtp5.test>");
             }
             ManyRecipients => {
                 assert_eq!(step.count, Some(1001));
@@ -302,7 +345,17 @@ async fn run(case: &Case, commands: Vec<Exchange>) {
     assert!(sockets.is_empty());
     stop.send(true).unwrap();
     task.await.unwrap().unwrap();
-    expected.check(&owner, &hooks, &blobs).await;
+    if let Some((cut, proxy)) = proxy {
+        assert_eq!(proxy.await.unwrap().unwrap(), cut);
+    }
+    let fresh = db.connect().await.unwrap();
+    expected.check(&fresh, &hooks, &blobs).await;
+    assert_eq!(
+        crate::smtp_receipts(&fresh, "submission").await - before,
+        submissions,
+        "{}: each committed submission has exactly one receipt",
+        case.name
+    );
     if let Some(sql) = case.teardown_sql.as_deref() {
         owner.batch_execute(sql).await.unwrap();
     }
@@ -321,5 +374,110 @@ async fn malformed_quota_hint_cannot_claim_a_full_mailbox() {
         assert!(setup.contains(r#"{"type":"over_quota"}"#));
         *setup = setup.replace(r#"{"type":"over_quota"}"#, invalid);
         run(&case, transaction(FAILED)).await;
+    }
+}
+
+#[tokio::test]
+async fn identical_submission_data_gets_a_distinct_receipt_each_time() {
+    let mut case = scripts()["send-local"].clone();
+    // Repeat the complete MAIL, RCPT, DATA and payload before QUIT.
+    let envelope = case.steps[5..9].to_vec();
+    case.steps.splice(9..9, envelope);
+    run(
+        &case,
+        session(&[
+            AUTH,
+            OK,
+            OK,
+            SUBMIT,
+            Delivered(Local),
+            OK,
+            OK,
+            SUBMIT,
+            Delivered(Local),
+        ]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn lost_submission_commit_never_acknowledges_or_resubmits() {
+    for cut in [CommitCut::BeforeCommit, CommitCut::AfterCommit] {
+        let mut case = scripts()["send-local"].clone();
+        case.capture_blobs = cut == CommitCut::AfterCommit;
+        run(
+            &case,
+            session(&[AUTH, OK, OK, SUBMIT, Unconfirmed(cut, Local)]),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn suppressed_submission_receipt_rolls_back_send_and_publication() {
+    let mut case = scripts()["send-local"].clone();
+    case.capture_blobs = false;
+    case.setup_sql = Some(crate::SUPPRESS_RECEIPT.into());
+    case.teardown_sql = Some(crate::RESTORE_RECEIPT.into());
+    run(
+        &case,
+        session(&[AUTH, OK, OK, SUBMIT, Reply(554, "5.3.0 Internal error")]),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn moderation_hold_records_acceptance_without_sending() {
+    let mut case = scripts()["send-external-sender-header"].clone();
+    case.capture_blobs = false;
+    case.setup_sql = Some(r#"
+        CREATE TEMP TABLE original_approval AS SELECT enabled FROM feature_toggles WHERE key='approval.mail_external';
+        UPDATE feature_toggles SET enabled=true WHERE key='approval.mail_external';
+        INSERT INTO approval_policies(consumer_type,name,priority,conditions,requires_approval,approver_spec)
+        VALUES ('mail.external_send','smtp5-hold',10,'{"external":true}',true,'{"kind":"named","user_id":9501012}');
+    "#.into());
+    case.teardown_sql = Some("
+        DELETE FROM approval_requests WHERE requester_user_id=9501011 AND consumer_type='mail.external_send';
+        DELETE FROM approval_policies WHERE name='smtp5-hold' AND consumer_type='mail.external_send';
+        UPDATE feature_toggles SET enabled=(SELECT enabled FROM original_approval) WHERE key='approval.mail_external';
+        DROP TABLE original_approval;
+    ".into());
+    run(&case, session(&[AUTH, OK, OK, OK, SUBMIT, Held])).await;
+}
+
+#[tokio::test]
+async fn incomplete_submission_results_roll_back_real_sent_and_inbox_copies() {
+    const TYPES: &str = "bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb";
+    for result in [
+        "SELECT NULL::bigint,NULL::bigint,NULL::bigint,NULL::boolean",
+        "SELECT NULL::bigint,NULL::bigint,1::bigint,false",
+        "SELECT NULL::bigint,NULL::bigint,NULL::bigint,true",
+        "SELECT NULL::bigint,NULL::bigint,NULL::bigint,false FROM generate_series(1,2)",
+        "SELECT NULL::bigint,NULL::bigint,NULL::bigint,false WHERE false",
+    ] {
+        let mut case = scripts()["send-local"].clone();
+        case.capture_blobs = false;
+        case.setup_sql = Some(format!("
+            ALTER FUNCTION public.smtp_submission_send({TYPES}) RENAME TO smtp_test_valid_send;
+            CREATE FUNCTION public.smtp_submission_send({TYPES})
+            RETURNS TABLE(message_id bigint,subject_user_id bigint,subject_mailbox_id bigint,publication_enrolled boolean)
+            LANGUAGE plpgsql AS $$ BEGIN
+                PERFORM * FROM public.smtp_test_valid_send($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17);
+                RETURN QUERY {result};
+            END $$;
+            REVOKE ALL ON FUNCTION public.smtp_submission_send({TYPES}) FROM PUBLIC, setjoin_app;
+            GRANT EXECUTE ON FUNCTION public.smtp_submission_send({TYPES}) TO setjoin_worker;
+        "));
+        case.teardown_sql = Some(format!(
+            "
+            DROP FUNCTION public.smtp_submission_send({TYPES});
+            ALTER FUNCTION public.smtp_test_valid_send({TYPES}) RENAME TO smtp_submission_send;
+        "
+        ));
+        run(
+            &case,
+            session(&[AUTH, OK, OK, SUBMIT, Reply(554, "5.3.0 Internal error")]),
+        )
+        .await;
     }
 }

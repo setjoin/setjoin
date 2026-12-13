@@ -103,10 +103,10 @@ impl Delivery {
     ///    link-protection, and blob upload work (up to 8 in parallel).
     /// 2. If ANY recipient fails, return the failure before opening any DB
     ///    delivery transaction.
-    /// 3. Commit ALL recipients inside ONE PostgreSQL transaction (sorted by
-    ///    resolved mailbox_id for canonical lock order); any failure rolls back
-    ///    every recipient so no committed delivery survives a non-250 reply.
-    /// 4. Run post-commit blob re-PUT fence, webhook events, and iMIP.
+    /// 3. Commit all recipients in mailbox_id order with one receipt. A
+    ///    pre-commit failure rolls back every recipient. A lost COMMIT reply
+    ///    can leave a durable delivery even though the client receives 451.
+    /// 4. After confirmation run the blob re-PUT fence, webhook events and iMIP.
     pub async fn deliver_all(
         &self,
         from: &str,
@@ -207,13 +207,6 @@ impl Delivery {
                 return Err(Failure::Other);
             }
         }
-        struct Committed {
-            prepared: Prepared,
-            delivered_id: Option<i64>,
-            subject_user_id: Option<i64>,
-            subject_mailbox_id: Option<i64>,
-            enrolled: bool,
-        }
         let mut committed = Vec::with_capacity(prepared.len());
         for p in prepared {
             let rows = if !p.condemned.is_empty() || p.moderation {
@@ -246,36 +239,32 @@ impl Delivery {
                     return Err(err);
                 }
             };
-            let Some(row) = rows.first() else {
+            let [row] = rows.as_slice() else {
                 let _ = tx.rollback().await;
                 return Err(Failure::Other);
             };
-            let outcome = row
-                .try_get::<_, String>(4)
-                .unwrap_or_else(|_| "deferred".to_owned());
-            match outcome.as_str() {
-                "rejected" => {
+            let Some(result) = crate::DataResult::decode(row) else {
+                let _ = tx.rollback().await;
+                return Err(Failure::Other);
+            };
+            match row.try_get::<_, &str>(4) {
+                Ok("delivered") => {}
+                Ok("held") if result.message.is_none() => {}
+                Ok("rejected") => {
                     let _ = tx.rollback().await;
                     return Err(Failure::GroupRejected);
                 }
-                "deferred" => {
+                _ => {
                     let _ = tx.rollback().await;
                     return Err(Failure::Other);
                 }
-                _ => {}
             }
-            committed.push(Committed {
-                prepared: p,
-                delivered_id: row.try_get::<_, Option<i64>>(0).unwrap_or(None),
-                subject_user_id: row.try_get::<_, Option<i64>>(1).unwrap_or(None),
-                subject_mailbox_id: row.try_get::<_, Option<i64>>(2).unwrap_or(None),
-                enrolled: row.try_get::<_, bool>(3).unwrap_or(false),
-            });
+            committed.push((p, result));
         }
-        // Never acknowledge a lost commit. Connection drop rolls back pre-commit errors.
-        tx.commit().await.map_err(|_| Failure::Other)?;
-        for item in committed {
-            let p = item.prepared;
+        crate::accept_data(tx, setjoin_pg::MailEffect::SmtpInbound)
+            .await
+            .map_err(|_| Failure::Other)?;
+        for (p, item) in committed {
             // Post-commit fence (#551): if an orphan cleaner raced between initial PUT and
             // acquiring the commit advisory lock, re-PUT from memory now that the live row is committed.
             if let Some(blobs) = &self.blobs {
@@ -294,14 +283,14 @@ impl Delivery {
                     }
                 }
             }
-            if item.delivered_id.is_some() && !item.enrolled {
+            if item.message.is_some() && !item.enrolled {
                 if let (Some(events), Some(user), Some(mailbox)) =
-                    (&self.events, item.subject_user_id, item.subject_mailbox_id)
+                    (&self.events, item.subject_user, item.subject_mailbox)
                 {
                     events.received(user, mailbox, &p.from, &p.to).await;
                 }
             }
-            if item.delivered_id.is_some() {
+            if item.message.is_some() {
                 crate::inbound::imip::process(
                     &self.inbound,
                     db,
