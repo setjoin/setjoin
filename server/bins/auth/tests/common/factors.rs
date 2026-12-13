@@ -73,25 +73,6 @@ pub fn oversized() -> (u16, Value, Value) {
     )
 }
 
-/// Both rows must be discoverable through the same operation. The second
-/// receipt is keyed by the account-scoped operation ID.
-pub async fn receipt_pair(
-    c: &Client,
-    user: i64,
-    family: &Value,
-    command: &str,
-    scoped: &str,
-) -> Result<(), Error> {
-    let id = uuid::Uuid::parse_str(family.as_str().ok_or("missing operation")?)?;
-    let hash = digest(&format!("{}:{user}", id.simple()));
-    let scoped_id = uuid::Uuid::parse_str(&hash[..32])?;
-    for (key, name) in [(id, command), (scoped_id, scoped)] {
-        c.query_one("SELECT 1 FROM rust_operation_receipts WHERE family='F21' AND command=$1 AND operation_id=$2::text::uuid",
-            &[&name,&key.to_string()]).await?;
-    }
-    Ok(())
-}
-
 pub fn problem(status: u16, path: &str, detail: &str) -> (u16, Value, Value) {
     (
         status,
@@ -259,7 +240,6 @@ impl SignIn<'_> {
             )),
             Pending::Push => {
                 let nonce = body["nonce"].as_str().ok_or("missing challenge nonce")?;
-                receipt(wanted, "mfa-push-send");
                 push_challenge(wanted, after, self.user, token, nonce, self.started)?;
                 Ok((
                     202,
@@ -275,8 +255,6 @@ impl SignIn<'_> {
                     "token_scope":"mfa_pending","operation":"bootstrap.totp.enroll","proof_method":"password",
                     "proving_factor_id":null,"bound_factor_generation":2,"target_ref":null,"refresh_family_id":null,
                     "created_at":row["created_at"],"expires_at":row["expires_at"]}]);
-                receipt(wanted, "mfa-bootstrap-grant");
-                receipt(wanted, "mfa-bootstrap-grant");
                 Ok((
                     403,
                     fields,
@@ -395,13 +373,6 @@ pub fn push_challenge(
     Ok(())
 }
 
-pub fn receipt(wanted: &mut Value, command: &str) {
-    wanted["receipts"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!(command));
-}
-
 /// One signed-in browser starts a link flow. Verify the same UUID, live
 /// session and deadline in its sealed cookie and durable elevation.
 pub struct Elevation<'a> {
@@ -410,7 +381,6 @@ pub struct Elevation<'a> {
     pub jti: &'a str,
     pub kind: &'a str,
     pub provider: &'a str,
-    pub command: &'a str,
 }
 impl Elevation<'_> {
     pub fn verify(
@@ -453,8 +423,6 @@ impl Elevation<'_> {
         }
         rows.push(json!({"flow_id":id.to_string(),"user_id":self.user,"session_jti":self.jti,"session_hash":format!("\\x{hash}"),
             "kind":self.kind,"provider_key":self.provider,"expires_at":row["expires_at"],"created_at":row["created_at"],"consumed_at":null}));
-        receipt(wanted, self.command);
-        receipt(wanted, self.command);
         Ok(v)
     }
 }

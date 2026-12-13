@@ -2,7 +2,7 @@
 //! listeners, with two committed principals and per-request state checks.
 use crate::{commit, common, revoke};
 use common::{factors, listener::{auth_server,gateway}, http::{timestamp,digest,fresh_id}};
-use factors::{problem,receipt,audit};
+use factors::{problem,audit};
 use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
@@ -11,7 +11,6 @@ use std::sync::Arc;
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 type Err = Box<dyn std::error::Error + Send + Sync>;
 
-use setjoin_identity::totp::Operation;
 use tokio_postgres::Client;
 type Expected=(u16,Value,Value);
 
@@ -296,7 +295,7 @@ impl Action{
         ]],
     )
     .await?;
-    common::restore_receipts(&c, &receipts).await;
+    common::assert_receipts_unchanged(&c, &receipts).await;
     fixture::remove(&c, &a).await?;
     fixture::remove(&c, &b).await?;
     if let Some(rate) = rate {
@@ -348,21 +347,21 @@ impl Trial<'_>{
         }
     }
 
-    fn command(&self)->(Operation,&'static str,&'static str){
-        match self.action{
-            Password=>(Operation::PasswordGrant,"mfa-password-grant","Re-authentication"),
-            Totp=>(Operation::TotpGrant,"mfa-totp-grant","TOTP possession"),
-            Generate=>(Operation::BackupGenerate,"mfa-backup-generate","Recovery-code"),
-            Backup=>(Operation::BackupConsume,"mfa-backup-consume","Backup-code verification"),
-            Register=>(Operation::NativeRegister,"mfa-native-register","Native device registration"),
-            Status=>(Operation::PushHarvest,"mfa-push-harvest","Push harvest"),
-            Approve=>(Operation::PushApprove,"mfa-push-approve","Push approval"),
-            SendPush=>(Operation::PushSend,"mfa-push-send","Push challenge"),
-            RecoveryVerify if self.kind.starts_with("push-")=>(Operation::RecoveryPush,"mfa-recovery-push",""),
-            RecoveryVerify=>(Operation::Cycle,"mfa-cycle",""),
-            ManagementBegin=>(Operation::WebauthnPossessionBegin,"mfa-webauthn-possession-begin","Management ceremony"),
-            ManagementFinish=>(Operation::WebauthnPossessionFinish,"mfa-webauthn-possession-finish","Management proof"),
-            RecoveryBegin|Login|Verify=>unreachable!()
+    fn command(&self) -> (&'static str, &'static str) {
+        match self.action {
+            Password => ("rust_identity_possession_issue(", "Re-authentication"),
+            Totp => ("rust_identity_possession_totp_issue(", "TOTP possession"),
+            Generate => ("rust_identity_backup_generate(", "Recovery-code"),
+            Backup => ("UPDATE users SET totp_backup_codes_enc=array_remove", "Backup-code verification"),
+            Register => ("rust_identity_native_register(", "Native device registration"),
+            Status => ("UPDATE push_mfa_challenges SET session_id=NULL", "Push harvest"),
+            Approve => ("rust_identity_push_approval_finish(", "Push approval"),
+            SendPush => ("INSERT INTO push_mfa_challenges(", "Push challenge"),
+            RecoveryVerify if self.kind.starts_with("push-") => ("rust_identity_recovery_push_finish(", ""),
+            RecoveryVerify => ("rust_identity_totp_cycle(", ""),
+            ManagementBegin => ("rust_identity_possession_webauthn_begin(", "Management ceremony"),
+            ManagementFinish => ("rust_identity_possession_webauthn_finish(", "Management proof"),
+            RecoveryBegin | Login | Verify => unreachable!(),
         }
     }
 
@@ -370,7 +369,7 @@ impl Trial<'_>{
         let pool=|dsn:&str,size|setjoin_pg::AppPool::from_dsn(dsn,size).map_err(|e|e.0);
         if !self.cut().starts_with("commit-"){return Ok((pool(db.app_dsn(),4)?,None))}
         let cut=if self.cut()=="commit-before"{commit::CommitCut::BeforeCommit}else{commit::CommitCut::AfterCommit};
-        let (_,command,_)=self.command();
+        let (command,_)=self.command();
         if self.action==SendPush || self.kind.starts_with("push-commit-"){
             let(dsn,task)=commit::multiplex_commit_cut_proxy(db.worker_dsn(),cut,command).await;
             cfg.worker_dsn=Some(dsn);
@@ -395,7 +394,7 @@ impl Trial<'_>{
             let headers=self.headers.iter().map(|(k,v)|(*k,v.as_str())).collect::<Vec<_>>();
             let mut listener=db.listen("session_revoke").await?;
             let since:String=self.c.query_one("SELECT clock_timestamp()::text",&[]).await?.get(0);
-            let mut before=self.snapshot(&since).await?;
+            let mut before=self.snapshot(self.c,&since).await?;
             let count=match self.kind{
                 "ip-limit"=>11,
                 "repeat"|"lockout"|"push-lockout"|"push-replay"|"budget-refused"|"near-lock"|"csrf"=>2,
@@ -417,19 +416,22 @@ impl Trial<'_>{
                 if self.action==RecoveryBegin && self.kind!="invalid-input" && started.elapsed()<std::time::Duration::from_millis(90){
                     return Err("recovery begin returned before the response floor".into());
                 }
-                let after=self.snapshot(&since).await?;
+                let after = if let Some(mut fault) = wire.take() {
+                    let cut = tokio::time::timeout(std::time::Duration::from_secs(10), &mut fault.0).await???;
+                    assert_eq!(cut, if self.committed_only() { commit::CommitCut::AfterCommit } else { commit::CommitCut::BeforeCommit });
+                    self.snapshot(&db.connect().await?, &since).await?
+                } else {
+                    self.snapshot(self.c, &since).await?
+                };
                 let mut wanted=before;
-                let mut expected=match self.action{
+                let expected=match self.action{
                     RecoveryBegin|RecoveryVerify=>self.recovery(step,&reply.2,&mut wanted,&after)?,
                     _ if self.cut()=="commit-before"=>self.indeterminate(),
                     ManagementBegin|ManagementFinish=>self.management(step,&reply.2,&mut wanted,&after)?,
                     _=>self.outcome(step,&reply.2,&mut wanted,&after).await?
                 };
-                if wire.is_some(){
-                    let (operation,_,_)=self.command();
-                    let id=reply.1["x-operation-id"].as_str().ok_or("no operation ID")?;
-                    fault_probe(db,self.c,self.a,self.b,self.cut(),operation,&mut wire,id).await?;
-                    expected.1["x-operation-id"]=json!(id);
+                if self.cut().starts_with("commit-") {
+                    fault_probe(db, self.c, self.a, self.b).await?;
                 }
                 factors::verify(path,reply,expected)?;
                 check::same("account, proof, audit and receipts",&wanted,&after)?;
@@ -452,68 +454,34 @@ impl Drop for FaultWire {
         self.0.abort();
     }
 }
-#[allow(clippy::too_many_arguments)]
 async fn fault_probe(
     db: &Db,
     c: &tokio_postgres::Client,
     a: &fixture::Account,
     b: &fixture::Account,
-    kind: &str,
-    operation: setjoin_identity::totp::Operation,
-    wire: &mut Option<FaultWire>,
-    id:&str,
 ) -> Result<(),Err>{
-    use setjoin_identity::{session::Session,totp};
-    let uuid=uuid::Uuid::parse_str(id)?;
-    assert_eq!(uuid.get_version_num(),4);
-    let op = setjoin_contracts::ids::OperationId(*uuid::Uuid::parse_str(id)?.as_bytes());
-    let mut wire = wire.take().expect("owned wire cut");
-    let cut = tokio::time::timeout(std::time::Duration::from_secs(10), &mut wire.0).await???;
-    assert_eq!(
-        cut,
-        if kind == "commit-before" {
-            commit::CommitCut::BeforeCommit
-        } else {
-            commit::CommitCut::AfterCommit
-        }
-    );
-    let exec =
-        setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2).map_err(|e| e.0)?;
-    let keyset = crate::common::fixture_keyset();
+    let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2).map_err(|e| e.0)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
     let proof = |uid| {
         let claims = json!({"uid":uid,"typ":"access","jti":"idmfa3-fresh-lookup","iat":now,"exp":now+3600,"iss":"mailserver","aud":["mailserver-gateway"]});
-        let token = crate::common::sign_es256_fixture(&claims.to_string());
-        Session::verify(&token, Some(&keyset), None, "mailserver").unwrap()
+        common::sign_es256_fixture(&claims.to_string())
     };
-    let actor = proof(a.user);
-    let foreign = proof(b.user);
-    let auth_db = setjoin_pg::AuthDb::app_only(exec.clone());
-    assert_eq!(
-        totp::lookup_operation(&auth_db, &actor, op, operation)
-            .await
-            .map_err(|e| e.message)?,
-        kind == "commit-after"
-    );
-    assert!(!totp::lookup_operation(&auth_db, &foreign, op, operation)
-        .await
-        .map_err(|e| e.message)?);
-    c.execute("UPDATE users SET enabled=false WHERE id=$1", &[&a.user])
-        .await?;
-    let disabled = totp::lookup_operation(&auth_db, &actor, op, operation).await;
-    c.execute("UPDATE users SET enabled=true WHERE id=$1", &[&a.user])
-        .await?;
-    assert!(disabled.is_err());
+    let actor = common::active_session(&exec, &proof(a.user), a.user).await;
+    let foreign = common::active_session(&exec, &proof(b.user), b.user).await;
+    assert_ne!(actor.user_id(), foreign.user_id());
+    common::assert_disabled(c, &exec, &actor).await;
     c.execute("INSERT INTO session_revocations(user_id,scope,jti,reason,expires_at) VALUES($1,'jti','idmfa3-fresh-lookup','fixture',now()+interval '1 hour')",&[&a.user]).await?;
-    let revoked = totp::lookup_operation(&auth_db, &actor, op, operation).await;
+    let revoked = setjoin_authz::push::revocation(&exec, &actor).await;
+    let other = setjoin_authz::push::revocation(&exec, &foreign).await;
     c.execute(
         "DELETE FROM session_revocations WHERE user_id=$1 AND jti='idmfa3-fresh-lookup'",
         &[&a.user],
     )
     .await?;
-    assert!(revoked.is_err());
+    assert!(revoked.unwrap());
+    assert!(!other.unwrap());
     Ok(())
 }
 
@@ -1529,7 +1497,7 @@ async fn dpop_push_bound_routes_and_possession_fallthrough() {
                 .await;
         }
     }
-    common::restore_receipts(&c, &receipts).await;
+    common::assert_receipts_unchanged(&c, &receipts).await;
     let _ = fixture::remove(&c, &a).await;
     let _ = fixture::remove(&c, &b).await;
     if let Some(prev) = rate {
@@ -1806,7 +1774,7 @@ async fn dpop_backup_verify_and_push_status_issuance() {
             .execute(&format!("DELETE FROM {tbl} WHERE user_id=$1"), &[&a.user])
             .await;
     }
-    common::restore_receipts(&c, &receipts).await;
+    common::assert_receipts_unchanged(&c, &receipts).await;
     let _ = fixture::remove(&c, &a).await;
     for (key, saved) in [
         ("feature.rate_limit", saved_rate),

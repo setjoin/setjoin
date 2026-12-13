@@ -2,6 +2,24 @@
 
 Run `setjoind --subsystems=auth` for a dedicated listener. It runs the [boot notification drain](../../crates/boot/DOX.md#notification-intent-drain) with an immediate first poll and cancellation-aware worker transaction. A combined host serves public identity paths on the shared HTTP listener.
 
+## Commit outcomes
+
+Ordinary F21 writes follow [ARCH-042](../../../docs/adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md)
+and #779. They keep the internal operation lock and deployment audit context.
+They leave historical `rust_operation_receipts` rows untouched and add none.
+Only an acknowledged COMMIT can release new credentials, cookies, grants or success.
+If the reply is lost, preserve the route's failure status and body format and
+omit `X-Operation-ID`. Do not retry a write based on an absent receipt.
+
+The fault tests cut the connection on either side of the targeted COMMIT.
+Use a fresh connection and current authority to check the actual resource.
+For login, `login::lookup_mint` checks the durable refresh family against
+password proof and rejects stale proof after a password change. For OIDC,
+check authorization ownership, code consumption, token anchors and revocation.
+For linking, check each authenticated principal's links, elevations and events.
+
+## Runtime
+
 HTTP handlers use the F21 `setjoin-identity` crate and shared authz key
 custody. `Config::from_env` reads operator settings through the
 [boot configuration loader](../../crates/boot/DOX.md#host-configuration).
@@ -90,7 +108,7 @@ Errors/unknown/revoked/expired/disabled tokens collapse to inactive.
 NULL-client tokens; OAuth clients can revoke their own or NULL-client tokens.
 Unknown/mismatched/already revoked tokens are empty 200 no-ops. JSON carries
 no form token here and is not the introspection legacy contract. COMMIT wire
-loss returns 503 with x-operation-id; `token_faults` proves before/after outcomes.
+loss returns 503. `token_faults` checks introspection against durable revocation.
 
 Direct Auth serves `GET/HEAD /terms/pending` and `POST /terms/accept`.
 Use signature, access, revocation and DPoP checks. The gateway serves both
@@ -131,7 +149,7 @@ Check the full cookie and owned audit rows.
 `POST /device/register` (#333) is the authenticated device bootstrap. It keeps
 an explicit Bearer guard (no cookie), CSRF, a single JSON value up to 1 MiB,
 required fields and fingerprint byte bounds. An invoker reducer commits the
-owned device upsert and event together; unknown COMMIT returns 503/operation ID.
+owned device upsert and event together. Unknown COMMIT returns 503.
 Only first creation returns the secret. The oracle opens complete row envelopes
 and checks them against the returned secret before masking random ciphertext.
 
@@ -196,14 +214,14 @@ The established session routes cover me, token, logout, refresh, local
 password change and reset. The obsolete gateway change-password alias
 returns 404. `suite_serial_auth_2` group [session_faults](tests/session_faults.rs)
 cuts the PostgreSQL connection at COMMIT. Compare credential, revocation,
-audit and reset-proof consumption. An unknown result exposes the operation
-ID without credentials. Reset proof consumption precedes its separate
+audit and reset-proof consumption. An unknown result withholds credentials.
+Reset proof consumption precedes its separate
 write transaction.
 
 Merge compatibility (#333/#332): string-only login/session decodes retain
 `ingress::fields`; token route structs with integer fields use `typed_fields`.
-User-command execution retains both opaque operation receipts and deployment
-crypto context before the reducer; neither is request-controlled. Token-route
+User commands set the trusted actor and deployment crypto context before
+the reducer runs. Token-route
 cookie selection uses the established-session parser from #332, including the
 first empty/bare cookie and whitespace handling.
 
@@ -233,8 +251,8 @@ possession issuer. WebAuthn possession uses its management ceremony.
 
 Test the TOTP subtree for 404 and 405 with the applicable Allow header.
 Factor-management fault tests cover proof tuple, binding, staging and audit
-rollback and bootstrap credential/identity fences. Operation recovery uses the
-actor-bound foundation receipt with fresh authority, never a blind retry.
+rollback and bootstrap credential/identity fences. After commit loss, check
+factor state with a fresh session and compare the grant, audit and generation.
 
 Push discovery (#336): GET /auth/push/vapid-key exposes the public half of
 startup `VAPID_PRIVATE_KEY` (`vapid.private_key` in YAML). Absence
@@ -292,15 +310,15 @@ native provider transport, without transferring authentication authority.
 Password login (#336) tries push before TOTP when the provider is configured,
 using a pending credential tied to the exact proved password version. Ordinary
 creation failure or rate refusal falls back to a fresh TOTP pending token; a
-push-only account without an available method gets Go's500. Unknown COMMIT
-returns an operation ID and never retries through the fallback. No sign-in or
+push-only account without an available method gets 500. Unknown COMMIT
+returns 503 without trying the fallback. No sign-in or
 session tail runs until the second factor completes.
 WebAuthn (#335) lives in `src/webauthn.rs` and the Identity domain's
 [profile contract](../../crates/domains/identity/WEBAUTHN.md). Listing and naming
 share established-session signature/revocation admission and naming retains
 CSRF. The single naming UPDATE repeats verified user ownership; missing,
-foreign and revoked targets return an empty 200 without a change. Unknown COMMIT returns
-an operation ID and never success. The `webauthn_oracle` tests check HTTP responses and committed effects.
+foreign and revoked targets return an empty 200 without a change. Unknown COMMIT
+returns 503. The `webauthn_oracle` tests check HTTP responses and committed effects.
 A failed user-handle write at registration or credential update during
 revocation returns a 500 problem with the
 stable detail `database error`. Keep PostgreSQL diagnostics inside the authority.
@@ -312,7 +330,8 @@ The seven WebAuthn registrations and the gateway subtree are enabled by
 default. Public login reads a MAC-authenticated cookie
 principal and verifies the owned stored credential before counter/token writes;
 registration and revocation consume the complete possession tuple under the
-person/users fence. Unknown commits return an actor-bound opaque operation ID.
+person/users fence. On a lost commit reply, check owned credential changes and
+revocation under a newly verified session.
 Owner-approved security fix 2026-11-05 rejects counter regression and repeated
 login challenges through the atomic live-key claim reducer (including zero counters).
 Check the [WebAuthn cases](../../tests/conformance/identity-webauthn/README.md)
@@ -329,8 +348,8 @@ Recovery verification (#336) shares begin's enumeration/account budget. Its TOTP
 branch reuses the committed replay/lockout cycle and issues the existing
 five-minute password_reset profile from a sealed successful factor proof. It
 creates no login session or refresh anchor. Refused proofs use Go's uniform
-JSON/delay; bookkeeping errors issue no token. Unknown COMMIT exposes an opaque
-operation ID and no reset credential.
+JSON and delay. Bookkeeping errors issue no token. Unknown COMMIT returns 503
+without a reset credential.
 
 WebAuthn possession (#336) uses `src/possession.rs`: threat ingress, CSRF, strict
 JSON media type, then bearer/cookie/pending admission. Invalid earlier session
@@ -344,8 +363,8 @@ dual-token admission, live ceremony, operation/target equality, impersonation,
 then fenced proof verification. Parse errors are 400 without a counter; evaluated
 proof failures are 403 with durable accounting; a locked budget is 429 before
 proof evaluation. Session grants retain the existing reauth_token/300s wire
-profile; pending grants return granted:true without a new secret. COMMIT loss
-returns an operation ID and no grant.
+profile. Pending grants return granted:true without a new secret. COMMIT loss
+returns 503 without a grant.
 
 Push and backup namespaces (#336) are native, including Go's method405/Allow,
 unknown404, and HEAD representation lengths. VAPID HEAD shares GET's public
@@ -361,8 +380,8 @@ no pending token or nonce.
 
 #336's commit qualification covers twelve publishing commands, including public
 recovery's separate worker pool. Actual before/after PG COMMIT cuts withhold all
-secrets and success; fresh actor-bound lookup observes the receipt while foreign,
-disabled and revoked authority is refused. Recovery's earlier fixed-window budget
+secrets and success. Check both accounts, the challenge, factors and grants
+through fresh reads. Refuse disabled and revoked sessions. Recovery's earlier fixed-window budget
 remains independently committed. The corpus also pins pending bootstrap grants,
 access-over-body precedence, cookie/CSRF/media checks, malformed/evaluated UV
 failures, lock horizon, target revocation and statement rollback.
@@ -460,7 +479,7 @@ Signed Redirect and POST login use the [SAML profile](../../crates/domains/ident
 `GET/HEAD /auth/identity-links` and `POST /auth/saml/{idp}/link` (#341) are
 native. List ownership comes from the verified session; query/body user IDs are
 ignored. Linking retains full-session + CSRF admission and fresh AAL2, then
-commits the exact live-session elevation and opaque receipt before returning
+commits the exact live-session elevation before returning
 the encrypted flow and signed request. List no-store, link cookie order,
 90-second tracking and 600-second elevation/flow expiry remain in force. The
 HTTP corpus validates ciphertext contents against the committed row before
@@ -469,8 +488,8 @@ normalizing randomness. `rust_identity_saml.pg` covers the SQL transaction.
 Shared unlink (#341): `DELETE /auth/identity-links/{id}` uses fresh token-owned
 authority and accepts one complete JSON object with a nonempty `reason`
 string and no other fields. The 16 KiB limit includes trailing whitespace.
-Only the canonical reducer and its receipt transaction can detach a link.
-An ambiguous commit publishes no success.
+The canonical reducer detaches the link and commits its revocation and
+notification together. An ambiguous commit publishes no success.
 
 SSO revocation (#394, following #359): auth starts the SAML and OIDC RP
 `config_changed` listeners for their loaded registries before serving requests,

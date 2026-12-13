@@ -273,7 +273,7 @@ impl Ctx {
             };
         }
         self.c.batch_execute(FIXTURE_RESET).await?;
-        common::restore_receipts(&self.c, &self.receipts).await;
+        common::assert_receipts_unchanged(&self.c, &self.receipts).await;
         history_removed?;
         Ok(())
     }
@@ -735,9 +735,6 @@ fn check_effects(fx:&Fx, mut wanted:Value, after:&Value, expected:&ReplyKind,kin
         _=>{}
     }
     wanted["guests"][0]=actor;
-    if matches!(expected,Accepted)||expiry {
-        wanted["live"]["receipts"].as_array_mut().ok_or("guest receipts")?.push(json!("guest_invite_accept"));
-    }
     if method=="POST" && matches!(expected, Accepted|Invalid(_)|Terminal) {
         let attempts=wanted["attempts"].as_array_mut().ok_or("guest attempts")?;
         let attempt=|ip:&str,ok:bool|json!({"ip":ip,"target_username":"","protocol":"http","outcome":if ok{"success"}else{"failure"},

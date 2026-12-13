@@ -2,7 +2,6 @@
 //! COMMIT never releases bearer credentials; lookup requires current password proof.
 use crate::common;
 use crate::webauthn_commit as commit;
-use http_body_util::BodyExt;
 use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
@@ -23,6 +22,7 @@ async fn check(cut: commit::CommitCut) {
     .await
     .unwrap();
     common::signing_key(&c).await;
+    let receipt_ids = common::receipt_ids(&c).await;
     let actor = fixture::account(&c, "idlogin1-fault").await.unwrap();
     c.execute(
         "UPDATE users SET password_hash=$1,mfa_exempt=true WHERE id=$2",
@@ -74,16 +74,12 @@ async fn check(cut: commit::CommitCut) {
                 .unwrap(),
         )
         .await;
-    let status = response.status();
-    let operation = response
-        .headers()
-        .get("x-operation-id")
-        .and_then(|h| h.to_str().ok())
-        .map(str::to_owned);
-    let cookie = response.headers().contains_key("set-cookie");
-    let response_bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let response_text = std::str::from_utf8(&response_bytes).unwrap();
-    assert!(!response_text.contains("access_token") && !response_text.contains("refresh_token"));
+    let raw = common::assert_unavailable(
+        response,
+        "/auth/login",
+        "Token issuance outcome unavailable.",
+    )
+    .await;
     drop(server);
     let observed = tokio::time::timeout(std::time::Duration::from_secs(10), &mut wire.0)
         .await
@@ -94,47 +90,56 @@ async fn check(cut: commit::CommitCut) {
         observed, cut,
         "fault did not reach the intended COMMIT boundary"
     );
-    let rows: i64 = c
-        .query_one(
-            "SELECT count(*) FROM oauth_tokens WHERE user_id=$1",
+    let fresh = db.connect().await.unwrap();
+    assert_eq!(common::receipt_ids(&fresh).await, receipt_ids);
+    let families = fresh
+        .query(
+            "SELECT family_id::text FROM oauth_tokens WHERE user_id=$1",
             &[&actor.user],
         )
         .await
-        .unwrap()
-        .get(0);
-    let lookup = if let Some(ref id) = operation {
-        let clean_app =
-            setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap();
-        let clean_worker = setjoin_pg::AdminWorkerPool::from_dsn(&db.dsn, 2).unwrap();
-        let clean = setjoin_pg::AuthDb::from_pools(clean_app, clean_worker);
-        let proof = setjoin_identity::login::verify(
-            &clean,
-            &email,
-            "Password1!",
-            setjoin_config_secret::CryptoProfile::Standard,
-        )
-        .await
-        .unwrap()
         .unwrap();
-        let found = setjoin_identity::login::lookup_mint(&clean, &proof, id)
+    let committed = cut == commit::CommitCut::AfterCommit;
+    assert_eq!(families.len(), usize::from(committed));
+    assert!(!raw.contains("access_token") && !raw.contains("refresh_token"));
+    // This identifier comes from durable login state, never the failed response.
+    let family = families
+        .first()
+        .map(|row| row.get::<_, String>(0))
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    assert_eq!(uuid::Uuid::parse_str(&family).unwrap().get_version_num(), 4);
+    assert!(!raw.contains(&family));
+    let clean_app = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2).unwrap();
+    let clean_worker = setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2).unwrap();
+    let clean = setjoin_pg::AuthDb::from_pools(clean_app, clean_worker);
+    let proof = setjoin_identity::login::verify(
+        &clean,
+        &email,
+        "Password1!",
+        setjoin_config_secret::CryptoProfile::Standard,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        setjoin_identity::login::lookup_mint(&clean, &proof, &family)
             .await
-            .unwrap();
-        c.execute(
-            "UPDATE users SET password_hash=$1 WHERE id=$2",
-            &[&bcrypt::hash("Changed1!", 4).unwrap(), &actor.user],
-        )
-        .await
-        .unwrap();
-        assert!(
-            !setjoin_identity::login::lookup_mint(&clean, &proof, id)
-                .await
-                .unwrap(),
-            "old password proof recovered an operation after credential replacement"
-        );
-        Some(found)
-    } else {
-        None
-    };
+            .unwrap(),
+        committed
+    );
+    c.execute(
+        "UPDATE users SET password_hash=$1 WHERE id=$2",
+        &[&bcrypt::hash("Changed1!", 4).unwrap(), &actor.user],
+    )
+    .await
+    .unwrap();
+    assert!(
+        !setjoin_identity::login::lookup_mint(&clean, &proof, &family)
+            .await
+            .unwrap(),
+        "old password proof could still access the mint after credential replacement"
+    );
+    assert_eq!(common::receipt_ids(&fresh).await, receipt_ids);
     c.execute("DELETE FROM auth_event_log WHERE email=$1", &[&email])
         .await
         .unwrap();
@@ -154,15 +159,6 @@ async fn check(cut: commit::CommitCut) {
         .await
         .unwrap();
     }
-    assert_eq!(
-        status, 503,
-        "lost COMMIT must not report successful credentials"
-    );
-    assert!(!cookie);
-    assert!(operation.is_some());
-    let committed = cut == commit::CommitCut::AfterCommit;
-    assert_eq!(rows, if committed { 1 } else { 0 });
-    assert_eq!(lookup, Some(committed));
 }
 #[tokio::test]
 async fn lost_commit_before_write_has_no_credentials_and_lookup_is_absent() {

@@ -6,16 +6,15 @@ use action::fifteen_minutes;
 const MESSAGE:&str="If an account with that email exists and has multi-factor authentication enabled, a verification challenge has been sent.";
 
 impl Trial<'_> {
-    pub(super) async fn snapshot(&self, since: &str) -> Result<Value, Err> {
-        let mut state = factors::snapshot(self.c, self.a, self.b, since).await?;
+    pub(super) async fn snapshot(&self, c: &Client, since: &str) -> Result<Value, Err> {
+        let mut state = factors::snapshot(c, self.a, self.b, since).await?;
         let keys = vec![
             format!("recovery_user:{}", self.a.user),
             format!("push_user:{}", self.a.user),
             format!("recovery_user:{}", self.b.user),
             format!("push_user:{}", self.b.user),
         ];
-        let budgets: String = self
-            .c
+        let budgets: String = c
             .query_one(
                 "SELECT coalesce(jsonb_object_agg(lockout_key,l),'{}')::text
             FROM auth_lockouts l WHERE lockout_key=ANY($1)",
@@ -145,7 +144,6 @@ impl Trial<'_> {
     }
 
     fn push_recovery(&self, step: usize, wanted: &mut Value, after: &Value) -> Result<(), Err> {
-        receipt(wanted, "mfa-recovery-push");
         let count = match self.kind {
             "push-lockout" => 5 + step as i64,
             "push-wrong" | "push-burn" => 1,
@@ -187,7 +185,6 @@ impl Trial<'_> {
         );
         if budgeted {
             let count = if kind == "budget-refused" { 31 } else { 1 } + step as i64;
-            receipt(wanted, "mfa-recovery-budget");
             self.budget(wanted, after, false, count, count == 1)?;
             if count == 31 {
                 audit(wanted,self.a.user,"recovery_budget_exhausted",Some("forgot-password recovery budget exhausted: 30 attempts within the 15-minute window"));
@@ -198,7 +195,6 @@ impl Trial<'_> {
             if kind == "push-only" {
                 let body: Value = serde_json::from_str(raw)?;
                 let nonce = body["nonce"].as_str().ok_or("missing recovery nonce")?;
-                receipt(wanted, "mfa-push-send");
                 factors::push_challenge(
                     wanted,
                     after,
@@ -223,7 +219,6 @@ impl Trial<'_> {
         if kind.starts_with("push-") {
             self.push_recovery(step, wanted, after)?;
         } else if kind != "totp-corrupt" {
-            receipt(wanted, "mfa-cycle");
             if kind == "totp-wrong" || step == 1 {
                 self.reject_totp(wanted, after)?;
             } else if kind != "totp-locked" {

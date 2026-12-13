@@ -5,7 +5,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
 };
-use common::factors::{audit, lifetime, problem, reauth, receipt};
+use common::factors::{audit, lifetime, problem, reauth};
 use common::http::{digest, fresh_id, timestamp};
 use setjoin_identity::webauthn::CookieCipher;
 
@@ -81,7 +81,6 @@ impl Ceremony<'_> {
             ("name", "invalid-input") => problem(400, self.path, "invalid JSON"),
             ("name", "fault-write") => problem(400, self.path, "failed: database error"),
             ("name", "cross-tenant" | "success" | "repeat" | "escaped-id" | "noncanonical-id") => {
-                receipt(&mut wanted, "webauthn-name");
                 if self.kind != "cross-tenant" {
                     let row = check::row_mut(
                         &mut wanted["passkeys"],
@@ -101,7 +100,7 @@ impl Ceremony<'_> {
                 plain(413, "request body too large\n")
             }
             ("register-finish", _) => self.registration(&mut wanted, after)?,
-            ("login-finish", _) => self.login(&mut wanted, after, &reply.2).await?,
+            ("login-finish", _) => self.login(&mut wanted, after, &reply.2)?,
             _ => return Err("unknown WebAuthn contract".into()),
         };
         factors::verify(self.path, reply, expected)?;
@@ -135,7 +134,6 @@ impl Ceremony<'_> {
         if self.kind == "invalid-input" {
             return Ok(problem(400, self.path, "invalid credential id"));
         }
-        receipt(wanted, "webauthn-revoke");
         Ok(match (self.kind, self.step) {
             ("cross-tenant" | "wrong-target" | "generation", 0) | ("repeat", 1) => {
                 if matches!(self.kind, "generation" | "wrong-target") {
@@ -177,7 +175,6 @@ impl Ceremony<'_> {
         reply: &(u16, Value, String),
         previous: &mut Option<String>,
     ) -> Result<Expected, Err> {
-        receipt(wanted, "webauthn-register-begin");
         Ok(match (self.kind, self.step) {
             ("invalid-input" | "generation" | "cross-tenant", 0) => {
                 if self.kind == "generation" {
@@ -340,7 +337,6 @@ impl Ceremony<'_> {
                 &format!("registration failed: {detail}"),
             ));
         }
-        receipt(wanted, "webauthn-register-finish");
         let reply = match (self.kind, self.step) {
             ("expired-ceremony", 0) | ("repeat", 1) => reauth(self.path),
             ("missing-proof" | "generation", 0) => {
@@ -453,7 +449,7 @@ impl Ceremony<'_> {
         Ok(problem(401, self.path, &format!("login failed: {detail}")))
     }
 
-    async fn login(&self, wanted: &mut Value, after: &Value, raw: &str) -> Result<Expected, Err> {
+    fn login(&self, wanted: &mut Value, after: &Value, raw: &str) -> Result<Expected, Err> {
         let detail = match self.kind {
             "wrong-challenge" => Some("Error validating challenge"),
             "wrong-origin" => Some("Error validating origin"),
@@ -465,7 +461,6 @@ impl Ceremony<'_> {
         if let Some(detail) = detail {
             return self.failed_login(wanted, after, detail);
         }
-        receipt(wanted, "webauthn-counter");
         if matches!(self.kind, "counter-regression" | "zero-count") {
             return self.failed_login(wanted, after, "invalid credential counter");
         }
@@ -506,7 +501,6 @@ impl Ceremony<'_> {
                         nonce,
                         self.sign_in.started,
                     )?;
-                    receipt(wanted, "mfa-push-send");
                     Ok(json_reply(
                         json!({"mfa_required":true,"mfa_method":"push","mfa_token":token,
                         "nonce":nonce,"ttl_seconds":120,"fallback":["totp","backup_codes"]}),
@@ -518,22 +512,9 @@ impl Ceremony<'_> {
                 }
             }
             "success" | "repeat" | "decimal-handle" | "quoted-cookie" | "backup-eligible"
-            | "es384" | "es512" | "rs256" | "eddsa" | "ps256" | "ps384" | "ps512" => {
-                receipt(wanted, "mfa-mint");
-                receipt(wanted, "webauthn-mint");
-                let issued = self
-                    .sign_in
-                    .issue(wanted, after, raw, &["hwk"], "webauthn", false)?;
-                factors::receipt_pair(
-                    self.c,
-                    self.owner,
-                    &wanted["oauth"][0]["family_id"],
-                    "mfa-mint",
-                    "webauthn-mint",
-                )
-                .await?;
-                Ok(issued)
-            }
+            | "es384" | "es512" | "rs256" | "eddsa" | "ps256" | "ps384" | "ps512" => self
+                .sign_in
+                .issue(wanted, after, raw, &["hwk"], "webauthn", false),
             _ => Err("unhandled WebAuthn login outcome".into()),
         }
     }

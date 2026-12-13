@@ -231,7 +231,6 @@ impl Case<'_> {
             "token_type":"refresh","scope":[],"issued_at":row["issued_at"],"expires_at":row["expires_at"],
             "revoked_at":null,"revoked_by":null,"previous_token_hash":previous,"last_used_at":null,"last_used_protocol":null,
             "rotated_at":null,"family_id":family}));
-        factors::receipt(&mut x.wanted, "refresh");
         let log = x.wanted["auth"].as_array_mut().unwrap();
         let row = &x.after["auth"][log.len()];
         let id = fresh_id(row, log.last())?;

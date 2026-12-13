@@ -2,12 +2,11 @@
 use crate::common;
 use crate::webauthn_commit as commit;
 use base64::Engine;
-use http_body_util::BodyExt;
 use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_identity::webauthn::{CookieCipher, Operation};
+use setjoin_identity::webauthn::CookieCipher;
 use sha2::{Digest, Sha256};
 struct Wire(tokio::task::JoinHandle<std::io::Result<commit::CommitCut>>);
 impl Drop for Wire {
@@ -102,7 +101,7 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
     }
     let codec = CookieCipher::new(f["secret"].as_str().unwrap().as_bytes());
     let mut session = json!({"challenge":v["challenge"],"rpId":"localhost","user_id":base64::engine::general_purpose::STANDARD.encode(&handle),"expires":"2099-01-01T00:00:00Z"});
-    let (method, path, payload, operation) = match kind {
+    let (method, path, payload, command, action) = match kind {
         "name" => (
             "PUT",
             format!(
@@ -110,34 +109,43 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
                 v["id"].as_str().unwrap()
             ),
             json!({"device_name":"New"}).to_string(),
-            Operation::Name,
+            "UPDATE passkey_credentials SET device_name=",
+            "Credential naming",
         ),
         "revoke" => (
             "DELETE",
             format!("/auth/webauthn/credential/{}", v["id"].as_str().unwrap()),
             String::new(),
-            Operation::Revoke,
+            "rust_identity_webauthn_revoke(",
+            "Credential revocation",
         ),
         "register-begin" => (
             "GET",
             "/auth/webauthn/register/begin".into(),
             String::new(),
-            Operation::RegisterBegin,
+            "rust_identity_webauthn_begin(",
+            "Registration begin",
         ),
         "register-finish" => (
             "POST",
             "/auth/webauthn/register/finish".into(),
             v["registration"].to_string(),
-            Operation::RegisterFinish,
+            "rust_identity_webauthn_finish(",
+            "Registration",
         ),
         "counter" | "mint" => (
             "POST",
             "/auth/webauthn/login/finish".into(),
             v["assertions"]["success"]["request"].to_string(),
             if kind == "mint" {
-                Operation::Mint
+                "rust_identity_mfa_mint("
             } else {
-                Operation::Counter
+                "rust_identity_webauthn_login_claim("
+            },
+            if kind == "mint" {
+                "Token issuance"
+            } else {
+                "Passkey assertion"
             },
         ),
         _ => unreachable!(),
@@ -156,15 +164,6 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
             "wa_reg_sess={}",
             codec.seal(session.to_string().as_bytes()).unwrap()
         )
-    };
-    let command = match kind {
-        "name" => "webauthn-name",
-        "counter" => "webauthn-counter",
-        "mint" => "webauthn-mint",
-        "revoke" => "webauthn-revoke",
-        "register-begin" => "webauthn-register-begin",
-        "register-finish" => "webauthn-register-finish",
-        _ => unreachable!(),
     };
     let work = matches!(kind, "counter" | "mint");
     let worker_base = std::env::var("DB_WORKER_DSN")
@@ -195,7 +194,7 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
         .handle(
             Request::builder()
                 .method(method)
-                .uri(path)
+                .uri(&path)
                 .header("authorization", format!("Bearer {token}"))
                 .header("x-mfa-reauth", "idmfa2-proof")
                 .header("cookie", cookie)
@@ -203,15 +202,14 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
                 .unwrap(),
         )
         .await;
-    assert_eq!(response.status(), 503, "{kind} {cut:?}");
-    assert!(!response.headers().contains_key("set-cookie"));
-    let op = setjoin_contracts::ids::OperationId(
-        *uuid::Uuid::parse_str(response.headers()["x-operation-id"].to_str().unwrap())
-            .unwrap()
-            .as_bytes(),
+    let raw =
+        common::assert_unavailable(response, &path, &format!("{action} outcome unavailable."))
+            .await;
+    assert!(
+        !raw.contains("idmfa2-proof")
+            && !raw.contains("access_token")
+            && !raw.contains("refresh_token")
     );
-    let raw = response.into_body().collect().await.unwrap().to_bytes();
-    assert!(!String::from_utf8_lossy(&raw).contains("idmfa2-proof"));
     drop(server);
     assert_eq!(
         tokio::time::timeout(std::time::Duration::from_secs(10), &mut wire.0)
@@ -221,31 +219,45 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
             .unwrap(),
         cut
     );
-    let exec =
-        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap();
-    let keys = common::fixture_keyset();
-    let proof = setjoin_identity::session::Session::verify(&token, Some(&keys), None, "mailserver")
-        .unwrap();
+    let fresh = db.connect().await.unwrap();
+    assert_eq!(common::receipt_ids(&fresh).await, receipts);
+    let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2).unwrap();
+    let auth_db = setjoin_pg::AuthDb::app_only(exec.clone());
     let committed = cut == commit::CommitCut::AfterCommit;
-    let auth_db = setjoin_pg::AuthDb::app_only(exec);
-    assert_eq!(
-        setjoin_identity::webauthn::lookup_operation(&auth_db, &proof, op, operation)
-            .await
-            .unwrap(),
-        committed
-    );
     let mut foreign = claims.clone();
     foreign["uid"] = json!(b.user);
+    foreign["jti"] = json!("idmfa2-commit-foreign");
     let foreign = sign(&foreign);
-    let foreign =
-        setjoin_identity::session::Session::verify(&foreign, Some(&keys), None, "mailserver")
-            .unwrap();
-    assert!(
-        !setjoin_identity::webauthn::lookup_operation(&auth_db, &foreign, op, operation)
+    let owner = common::active_session(&exec, &token, a.user).await;
+    let other = common::active_session(&exec, &foreign, b.user).await;
+    let keys = common::fixture_keyset();
+    for (signed, actor) in [(&token, &owner), (&foreign, &other)] {
+        let proof =
+            setjoin_identity::session::Session::verify(signed, Some(&keys), None, "mailserver")
+                .unwrap();
+        let list = setjoin_identity::webauthn::list(&auth_db, &proof)
             .await
-            .unwrap()
-    );
-    let generation: i64 = c
+            .unwrap();
+        let list: Value = serde_json::from_str(&list).unwrap();
+        let active = list["credentials"].as_array().unwrap();
+        if actor.user_id() == b.user {
+            assert!(active.is_empty(), "other user observed owner passkeys");
+        } else {
+            let n = match (kind, committed) {
+                ("register-finish", true) => 2,
+                ("revoke", true) => 0,
+                _ => 1,
+            };
+            assert_eq!(active.len(), n);
+            if kind == "name" {
+                assert_eq!(
+                    active[0]["device_name"],
+                    if committed { "New" } else { "Original" }
+                );
+            }
+        }
+    }
+    let generation: i64 = fresh
         .query_one(
             "SELECT factor_generation FROM users WHERE id=$1",
             &[&a.user],
@@ -253,7 +265,7 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
         .await
         .unwrap()
         .get(0);
-    let audits: i64 = c
+    let audits: i64 = fresh
         .query_one(
             "SELECT count(*) FROM admin_audit_log WHERE user_id=$1",
             &[&a.user],
@@ -261,7 +273,7 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
         .await
         .unwrap()
         .get(0);
-    let grants: i64 = c
+    let grants: i64 = fresh
         .query_one(
             "SELECT count(*) FROM mfa_reauth_step_ups WHERE user_id=$1",
             &[&a.user],
@@ -269,7 +281,7 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
         .await
         .unwrap()
         .get(0);
-    let ceremonies: i64 = c
+    let ceremonies: i64 = fresh
         .query_one(
             "SELECT count(*) FROM webauthn_ceremonies WHERE user_id=$1",
             &[&a.user],
@@ -277,8 +289,8 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
         .await
         .unwrap()
         .get(0);
-    let credentials=c.query("SELECT id,device_name,sign_count,revoked_at IS NOT NULL FROM passkey_credentials WHERE user_id=$1 ORDER BY id",&[&a.user]).await.unwrap();
-    let refresh: i64 = c
+    let credentials=fresh.query("SELECT id,device_name,sign_count,revoked_at IS NOT NULL FROM passkey_credentials WHERE user_id=$1 ORDER BY id",&[&a.user]).await.unwrap();
+    let refresh: i64 = fresh
         .query_one(
             "SELECT count(*) FROM oauth_tokens WHERE user_id=$1",
             &[&a.user],
@@ -291,7 +303,7 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
         i64::from(kind == "mint" && committed),
         "only the selected mint transaction can create an anchor"
     );
-    let sessions: i64 = c
+    let sessions: i64 = fresh
         .query_one("SELECT count(*) FROM sessions WHERE user_id=$1", &[&a.user])
         .await
         .unwrap()
@@ -320,7 +332,7 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
         }
         "register-begin" => {
             assert_eq!(ceremonies, i64::from(committed));
-            let bound: bool = c
+            let bound: bool = fresh
                 .query_one(
                     "SELECT target_ref IS NOT NULL FROM mfa_reauth_step_ups WHERE user_id=$1",
                     &[&a.user],
@@ -338,14 +350,15 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
         _ => unreachable!(),
     }
     c.execute("INSERT INTO session_revocations(scope,user_id,jti,reason,expires_at) VALUES('jti',$1,'idmfa2-commit','idmfa2 fault authority',now()+interval '1 hour')",&[&a.user]).await.unwrap();
-    assert!(
-        setjoin_identity::webauthn::lookup_operation(&auth_db, &proof, op, operation)
-            .await
-            .is_err()
-    );
+    assert!(setjoin_authz::push::revocation(&exec, &owner)
+        .await
+        .unwrap());
+    assert!(!setjoin_authz::push::revocation(&exec, &other)
+        .await
+        .unwrap());
     fixture::remove(&c, &a).await.unwrap();
     fixture::remove(&c, &b).await.unwrap();
-    common::restore_receipts(&c, &receipts).await;
+    common::assert_receipts_unchanged(&c, &receipts).await;
     if let Some(value) = rate {
         c.execute(
             "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.rate_limit'",

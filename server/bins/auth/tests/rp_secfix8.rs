@@ -340,7 +340,7 @@ impl World {
                 .unwrap();
             }
         }
-        common::restore_receipts(c, &self.receipts).await;
+        common::assert_receipts_unchanged(c, &self.receipts).await;
         if let Some(g) = self.group {
             c.execute("DELETE FROM distribution_groups WHERE id=$1", &[&g])
                 .await

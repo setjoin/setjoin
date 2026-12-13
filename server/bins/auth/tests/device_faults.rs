@@ -153,7 +153,7 @@ impl Case {
         let id = self.device;
         self.c.batch_execute(&format!("BEGIN;SET LOCAL session_replication_role=replica;DELETE FROM device_auth_nonces WHERE device_id={id};DELETE FROM device_events WHERE device_id={id};DELETE FROM devices WHERE id={id};COMMIT;")).await?;
         fixture::remove(&self.c, &self.user).await?;
-        common::restore_receipts(&self.c, &self.receipts).await;
+        common::assert_receipts_unchanged(&self.c, &self.receipts).await;
         self.c
             .query_one(
                 "SELECT pg_advisory_unlock(hashtextextended('gofree-idlogin1-oracle',0))",

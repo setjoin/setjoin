@@ -72,18 +72,8 @@ impl AuthServer {
             setjoin_pg::CommandOutcome::Committed(()) => {
                 finish_response(Response::builder().status(200), body(""))
             }
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut r = Self::failure(
-                    503,
-                    "Credential naming outcome unavailable. Inspect the operation before retrying.",
-                    &path,
-                );
-                set_header(
-                    r.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                r
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "Credential naming outcome unavailable.", &path)
             }
             _ => Self::failure(400, "failed: database error", &path),
         }
@@ -194,8 +184,8 @@ impl AuthServer {
                     .await;
                 return Self::failure(401, &format!("login failed: {detail}"), &path);
             }
-            Err(webauthn::LoginFailure::Unknown(operation)) => {
-                return Self::webauthn_unknown(operation, "Passkey assertion", &path)
+            Err(webauthn::LoginFailure::Unknown(_)) => {
+                return Self::webauthn_unknown("Passkey assertion", &path)
             }
         };
         let user = match proof.completion(&self.auth_db).await {
@@ -291,8 +281,8 @@ impl AuthServer {
                             json!({"mfa_required":true,"mfa_method":"push","mfa_token":token,"nonce":nonce,"ttl_seconds":120,"fallback":["totp","backup_codes"]}),
                         );
                     }
-                    setjoin_pg::CommandOutcome::Unknown { operation } => {
-                        return Self::webauthn_unknown(operation, "Push challenge", &path)
+                    setjoin_pg::CommandOutcome::Unknown { .. } => {
+                        return Self::webauthn_unknown("Push challenge", &path)
                     }
                     _ => {}
                 }
@@ -386,8 +376,8 @@ impl AuthServer {
             .await
         {
             setjoin_pg::CommandOutcome::Committed(v) if v["status"] == "minted" => {}
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                return Self::webauthn_unknown(operation, "Token issuance", &path)
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                return Self::webauthn_unknown("Token issuance", &path)
             }
             _ => return Self::failure(500, "An internal error occurred. Please try again.", &path),
         }
@@ -410,22 +400,8 @@ impl AuthServer {
         }
         response
     }
-    fn webauthn_unknown(
-        operation: setjoin_contracts::ids::OperationId,
-        action: &str,
-        path: &str,
-    ) -> Response<Body> {
-        let mut r = Self::failure(
-            503,
-            &format!("{action} outcome unavailable. Inspect the operation before retrying."),
-            path,
-        );
-        set_header(
-            r.headers_mut(),
-            "x-operation-id",
-            &(uuid::Uuid::from_bytes(operation.0).to_string()),
-        );
-        r
+    fn webauthn_unknown(action: &str, path: &str) -> Response<Body> {
+        Self::failure(503, &format!("{action} outcome unavailable."), path)
     }
 }
 fn cookie_value(headers: &hyper::HeaderMap, name: &str) -> Option<String> {
@@ -528,8 +504,8 @@ impl AuthServer {
                 Some("webauthn_error") => Self::failure(500, "database error", &path),
                 _ => Self::failure(500, "internal error", &path),
             },
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                return Self::webauthn_unknown(operation, "Registration begin", &path)
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                return Self::webauthn_unknown("Registration begin", &path)
             }
             _ => Self::failure(500, "internal error", &path),
         };
@@ -665,8 +641,8 @@ impl AuthServer {
                 ),
                 _ => Self::failure(500, "internal error", &path),
             },
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                Self::webauthn_unknown(operation, "Registration", &path)
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::webauthn_unknown("Registration", &path)
             }
             setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(failure))
                 if failure.hint.as_deref() == Some("webauthn-verification") =>
@@ -764,8 +740,8 @@ impl AuthServer {
                 }
                 _ => Self::failure(500, "internal error", &path),
             },
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                Self::webauthn_unknown(operation, "Credential revocation", &path)
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::webauthn_unknown("Credential revocation", &path)
             }
             _ => Self::failure(500, "internal error", &path),
         }

@@ -14,6 +14,16 @@ pub(crate) async fn request(
     payload: String,
     headers: &[(&str, &str)],
 ) -> Result<Reply, Err> {
+    request_bytes(addr, method, path, payload.into_bytes(), headers).await
+}
+
+pub(crate) async fn request_bytes(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    payload: Vec<u8>,
+    headers: &[(&str, &str)],
+) -> Result<Reply, Err> {
     let client: hyper_util::client::legacy::Client<_, setjoin_auth::Body> =
         hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
             .build_http();

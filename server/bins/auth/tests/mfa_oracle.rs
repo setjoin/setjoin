@@ -3,6 +3,7 @@
 mod outcome;
 use common::{listener::{gateway,auth_server},factors};
 use crate::common;
+use crate::commit::{CommitCut, Publication};
 use crate::revoke;
 use hyper::Request;
 use serde_json::{json, Value};
@@ -72,6 +73,14 @@ const STAGED: &str = "JBSWY3DPEHPK3PXP";
 const ENROLLMENT: &str = "00000000-0000-4000-8000-000000000334";
 const SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 async fn run(route: &str, kind: &str) -> Result<(), Err> {
+    exercise(route, kind, None).await
+}
+
+async fn exercise(
+    route: &str,
+    kind: &str,
+    loss: Option<(&'static str, &'static str, CommitCut)>,
+) -> Result<(), Err> {
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("IDMFA1-remove").expect("assigned DB required");
     let c = db.connect().await?;
@@ -138,8 +147,16 @@ async fn run(route: &str, kind: &str) -> Result<(), Err> {
     if route.starts_with("login-") || matches!(route, "verify" | "bootstrap-confirm") {
         cfg.signing_alg = "ES256".into();
     }
-    let exec =
-        setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).map_err(|e| e.0)?;
+    let (exec, mut publication) = if let Some((sql, action, cut)) = loss {
+        let (pool, proxy) =
+            Publication::pool(&db, &mut cfg, sql, route == "login-bootstrap", cut).await?;
+        (pool, Some((sql, action, proxy)))
+    } else {
+        (
+            setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).map_err(|e| e.0)?,
+            None,
+        )
+    };
     let auth=auth_server(Arc::new(AuthServer::load(exec,cfg).await?.with_threat_gate(db.worker_dsn()).await?)).await;
     let gw=gateway(auth.addr,route=="subtree").await;
     let fault = fault_plan(route, kind, a.user);
@@ -232,14 +249,25 @@ async fn run(route: &str, kind: &str) -> Result<(), Err> {
       let before=factors::snapshot(&c,&a,&b,&since).await?;
       let started=jiff::Timestamp::now().as_second();
       let reply=request(gw.addr,method,path,payload.clone(),&headers_in).await?;
-      let after=factors::snapshot(&c,&a,&b,&since).await?;
+      let lost = match publication.take() {
+          Some((sql, action, proxy)) => Some((sql, action, proxy.committed().await?, db.connect().await?)),
+          None => None,
+      };
+      let reader = lost.as_ref().map(|(_,_,_,fresh)|fresh).unwrap_or(&c);
+      let after=factors::snapshot(reader,&a,&b,&since).await?;
       if repeat && matches!(route,"setup"|"bootstrap-setup"){
           if step==0{first_body=Some(reply.2.clone());}
           else if first_body.as_ref()!=Some(&reply.2){return Err("resume returned a different enrollment".into())}
       }
-      let ceremony=outcome::Ceremony{route,kind,path,step,owner:uid,code_time:now as i64,c:&c,
+      let ceremony=outcome::Ceremony{route,kind,path,step,owner:uid,code_time:now as i64,c:reader,
           sign_in:factors::SignIn{user:a.user,email:&actor_email,agent:"IDMFA1 oracle",started}};
-      ceremony.expect(before,&after,reply).await.map_err(|e|format!("{route}/{kind} step {step}: {e}"))?;
+      if let Some((sql,action,committed,_))=&lost {
+          let minted = *sql == "rust_identity_mfa_mint(";
+          ceremony.expect_lost(action,*committed,minted,before,&after,reply).await
+              .map_err(|e|format!("{route} {action} committed={committed}: {e}"))?;
+      } else {
+          ceremony.expect(before,&after,reply).await.map_err(|e|format!("{route}/{kind} step {step}: {e}"))?;
+      }
       for notices in [&mut revocations,&mut actor_notifications,&mut foreign_notifications] {
           if !notices.drain(&c).await?.is_empty(){return Err("unexpected session or mailbox notification".into())}
       }
@@ -291,7 +319,7 @@ async fn run(route: &str, kind: &str) -> Result<(), Err> {
         &[&vec![a.user, b.user]],
     )
     .await?;
-    common::restore_receipts(&c, &receipt_ids).await;
+    common::assert_receipts_unchanged(&c, &receipt_ids).await;
     fixture::remove(&c, &a).await?;
     fixture::remove(&c, &b).await?;
     for (key, saved) in [
@@ -1565,7 +1593,7 @@ async fn dpop_totp_bound_sessions_and_verify_issuance() {
             .execute(&format!("DELETE FROM {tbl} WHERE user_id=$1"), &[&a.user])
             .await;
     }
-    common::restore_receipts(&c, &receipt_ids).await;
+    common::assert_receipts_unchanged(&c, &receipt_ids).await;
     let _ = fixture::remove(&c, &a).await;
     for (key, saved) in [
         ("feature.rate_limit", saved_rate),
@@ -1771,7 +1799,7 @@ async fn dpop_totp_bootstrap_confirm_issuance() {
             .execute(&format!("DELETE FROM {tbl} WHERE user_id=$1"), &[&a.user])
             .await;
     }
-    common::restore_receipts(&c, &receipt_ids).await;
+    common::assert_receipts_unchanged(&c, &receipt_ids).await;
     let _ = fixture::remove(&c, &a).await;
     for (key, saved) in [
         ("feature.rate_limit", saved_rate),
@@ -1799,3 +1827,58 @@ async fn dpop_totp_bootstrap_confirm_issuance() {
     .unwrap();
     result.unwrap();
 }
+
+macro_rules! lost_mfa_commit {
+    ($test:ident, $route:literal, $sql:literal, $action:literal) => {
+        #[tokio::test]
+        async fn $test() -> Result<(), Err> {
+            for cut in [CommitCut::BeforeCommit, CommitCut::AfterCommit] {
+                exercise($route, "success", Some(($sql, $action, cut))).await?;
+            }
+            Ok(())
+        }
+    };
+}
+
+lost_mfa_commit!(
+    lost_step_up,
+    "begin",
+    "rust_identity_totp_cycle(",
+    "TOTP step-up"
+);
+lost_mfa_commit!(
+    lost_setup,
+    "setup",
+    "rust_identity_totp_setup(",
+    "TOTP setup"
+);
+lost_mfa_commit!(
+    lost_confirm,
+    "confirm",
+    "rust_identity_totp_confirm(",
+    "TOTP confirmation"
+);
+lost_mfa_commit!(
+    lost_enrollment_setup,
+    "bootstrap-setup",
+    "rust_identity_totp_bootstrap_setup(",
+    "TOTP setup"
+);
+lost_mfa_commit!(
+    lost_verification,
+    "verify",
+    "rust_identity_totp_cycle(",
+    "TOTP verification"
+);
+lost_mfa_commit!(
+    lost_verification_mint,
+    "verify",
+    "rust_identity_mfa_mint(",
+    "Token issuance"
+);
+lost_mfa_commit!(
+    lost_bootstrap_grant,
+    "login-bootstrap",
+    "rust_identity_mfa_bootstrap_grant(",
+    "MFA challenge"
+);

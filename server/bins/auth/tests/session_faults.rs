@@ -21,6 +21,7 @@ async fn refresh(cut: wire::Cut) {
     .await
     .unwrap();
     common::signing_key(&c).await;
+    let receipts = common::receipt_ids(&c).await;
     let a = fixture::account(&c, "idlogin2-commit").await.unwrap();
     let email: String = c
         .query_one("SELECT email FROM users WHERE id=$1", &[&a.user])
@@ -103,42 +104,39 @@ async fn refresh(cut: wire::Cut) {
             .unwrap(),
         cut
     );
-    let rows: i64 = c
+    // ARCH-042 §4: the signed refresh family and parent hash bind the actual
+    // rotation. Inspect them through a fresh client after the wire cut.
+    let refresh = login["refresh_token"].as_str().unwrap();
+    let keys = common::fixture_keyset();
+    let proof =
+        setjoin_identity::session::Session::verify(refresh, Some(&keys), None, "mailserver")
+            .unwrap();
+    assert_eq!(proof.user(), a.user);
+    let fresh = db.connect().await.unwrap();
+    let anchors = fresh
         .query_one(
-            "SELECT count(*) FROM oauth_tokens WHERE user_id=$1",
-            &[&a.user],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    let audit:i64=c.query_one("SELECT count(*) FROM auth_event_log WHERE user_id=$1 AND event='login' AND provider='jwt'",&[&a.user]).await.unwrap().get(0);
-    if let Some(header) = &operation {
-        let id = uuid::Uuid::parse_str(header.to_str().unwrap()).unwrap();
-        let keys = common::fixture_keyset();
-        let proof = setjoin_identity::session::Session::verify(
-            login["refresh_token"].as_str().unwrap(),
-            Some(&keys),
-            None,
-            "mailserver",
-        )
-        .unwrap();
-        let clean = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2).unwrap();
-        let clean_worker = setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2).unwrap();
-        let clean = setjoin_pg::AuthDb::from_pools(clean, clean_worker);
-        assert_eq!(
-            proof
-                .lookup_refresh(&clean, setjoin_contracts::ids::OperationId(*id.as_bytes()))
-                .await
-                .unwrap(),
-            cut == wire::Cut::After
-        );
-        c.execute(
-            "DELETE FROM rust_operation_receipts WHERE operation_id=$1::text::uuid",
-            &[&id.to_string()],
+            "SELECT count(*),
+                count(*) FILTER (WHERE token_hash=sha256(convert_to($3,'UTF8'))
+                    AND family_id::text=$2 AND token_type='refresh' AND revoked_at IS NULL
+                    AND (rotated_at IS NOT NULL)=$4),
+                count(*) FILTER (WHERE previous_token_hash=sha256(convert_to($3,'UTF8'))
+                    AND family_id::text=$2 AND token_type='refresh' AND revoked_at IS NULL
+                    AND rotated_at IS NULL)
+           FROM oauth_tokens WHERE user_id=$1",
+            &[
+                &proof.user(),
+                &proof.text("fam"),
+                &refresh,
+                &(cut == wire::Cut::After),
+            ],
         )
         .await
         .unwrap();
-    }
+    let rows: i64 = anchors.get(0);
+    assert_eq!(anchors.get::<_, i64>(1), 1);
+    assert_eq!(anchors.get::<_, i64>(2), i64::from(cut == wire::Cut::After));
+    let audit:i64=fresh.query_one("SELECT count(*) FROM auth_event_log WHERE user_id=$1 AND event='login' AND provider='jwt'",&[&a.user]).await.unwrap().get(0);
+    let after_receipts = common::receipt_ids(&fresh).await;
     c.execute("DELETE FROM auth_event_log WHERE user_id=$1", &[&a.user])
         .await
         .unwrap();
@@ -151,7 +149,8 @@ async fn refresh(cut: wire::Cut) {
     assert!(!raw.contains("access_token") && !raw.contains("refresh_token"));
     assert_eq!(status,401);
     check::same("refresh commit refusal",&check::problem(401,"/auth/refresh","invalid or revoked refresh token"),&serde_json::from_str(raw).unwrap()).unwrap();
-    assert!(operation.is_some());
+    assert!(operation.is_none());
+    assert_eq!(receipts, after_receipts);
     assert!(!cookie);
     assert_eq!(rows, if cut == wire::Cut::After { 2 } else { 1 });
     assert_eq!(audit,1,"the independent auth event precedes COMMIT, including a lost acknowledgement");
@@ -167,7 +166,9 @@ async fn refresh_lost_commit_after_never_releases_credentials() {
 
 // Credential publish is a separate transaction shape from token rotation. The
 // reset proof is deliberately consumed before the intercepted publish COMMIT.
-async fn credential_commit(cut: wire::Cut, reset: bool) {
+async fn credential_commit(cut: wire::Cut, path: &str) {
+    let reset = path == "/auth/forgot-password/reset";
+    let logout = path == "/auth/logout";
     let db = Db::for_case("IDLOGIN2-credential-commit").unwrap();
     let c = db.connect().await.unwrap();
     c.query_one(
@@ -234,41 +235,60 @@ async fn credential_commit(cut: wire::Cut, reset: bool) {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    let (dsn, task, active) = wire::armable(db.app_dsn(), cut, 1).await;
-    let mut wire = Wire(task);
-    let path = if reset {
-        "/auth/forgot-password/reset"
+    // Logout publishes through the user-bound worker contract.
+    let target = if logout {
+        db.worker_dsn()
     } else {
-        "/auth/password"
+        db.app_dsn()
     };
-    let method = if reset { "POST" } else { "PUT" };
-    let input = if reset {
+    let (dsn, task, active) = wire::armable(target, cut, 1).await;
+    let mut wire = Wire(task);
+    let method = if reset || logout { "POST" } else { "PUT" };
+    let input = if logout {
+        json!({})
+    } else if reset {
         json!({"email":email,"reset_token":proof,"new_password":"NewPassword2!"})
     } else {
         json!({"old_password":"Password1!","new_password":"NewPassword2!"})
     };
-        let server = AuthServer::load(setjoin_pg::AppPool::from_dsn(&dsn, 4).unwrap(), cfg())
-            .await
-            .unwrap()
-            .with_threat_gate(db.worker_dsn())
-            .await
-            .unwrap();
-        active.store(true, std::sync::atomic::Ordering::SeqCst);
-        let r = server
-            .handle(
-                Request::builder()
-                    .method(method)
-                    .uri(path)
-                    .header(
-                        "authorization",
-                        format!("Bearer {}", login["access_token"].as_str().unwrap()),
-                    )
-                    .body(body(input.to_string()))
-                    .unwrap(),
-            )
-            .await;
-    check::header(r.headers(),"content-type",Some(if reset{"application/json"}else{"application/problem+json"})).unwrap();
-    check::header(r.headers(),"cache-control",Some("no-store")).unwrap();
+    let mut config = cfg();
+    let app = if logout {
+        config.worker_dsn = Some(dsn.clone());
+        db.app_dsn()
+    } else {
+        &dsn
+    };
+    let server = AuthServer::load(setjoin_pg::AppPool::from_dsn(app, 4).unwrap(), config)
+        .await
+        .unwrap()
+        .with_threat_gate(db.worker_dsn())
+        .await
+        .unwrap();
+    active.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = server
+        .handle(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header(
+                    "authorization",
+                    format!("Bearer {}", login["access_token"].as_str().unwrap()),
+                )
+                .body(body(input.to_string()))
+                .unwrap(),
+        )
+        .await;
+    check::header(
+        r.headers(),
+        "content-type",
+        Some(if reset {
+            "application/json"
+        } else {
+            "application/problem+json"
+        }),
+    )
+    .unwrap();
+    check::header(r.headers(), "cache-control", Some("no-store")).unwrap();
     let status = r.status().as_u16();
     let operation = r.headers().get("x-operation-id").cloned();
     let cookie = r.headers().contains_key("set-cookie");
@@ -283,12 +303,13 @@ async fn credential_commit(cut: wire::Cut, reset: bool) {
             .unwrap(),
         cut
     );
-    let stored: String = c
+    let fresh = db.connect().await.unwrap();
+    let stored: String = fresh
         .query_one("SELECT password_hash FROM users WHERE id=$1", &[&a.user])
         .await
         .unwrap()
         .get(0);
-    let revoked: i64 = c
+    let revoked: i64 = fresh
         .query_one(
             "SELECT count(*) FROM oauth_tokens WHERE user_id=$1 AND revoked_at IS NOT NULL",
             &[&a.user],
@@ -296,8 +317,8 @@ async fn credential_commit(cut: wire::Cut, reset: bool) {
         .await
         .unwrap()
         .get(0);
-    let audit:i64=c.query_one("SELECT count(*) FROM admin_audit_log WHERE target_type='user' AND target_id=$1 AND action='revoke_user_sessions'",&[&a.user]).await.unwrap().get(0);
-    let consumed: bool = c
+    let audit:i64= fresh.query_one("SELECT count(*) FROM admin_audit_log WHERE target_type='user' AND target_id=$1 AND action='revoke_user_sessions'",&[&a.user]).await.unwrap().get(0);
+    let consumed: bool = fresh
         .query_one(
             "SELECT EXISTS(SELECT 1 FROM used_password_reset_tokens WHERE token_hash=$1)",
             &[&proof_hash],
@@ -306,21 +327,27 @@ async fn credential_commit(cut: wire::Cut, reset: bool) {
         .unwrap()
         .get(0);
     let changed = stored != old;
-    assert_eq!(changed, cut == wire::Cut::After);
-    assert_eq!(revoked, if changed { 1 } else { 0 });
+    assert_eq!(changed, !logout && cut == wire::Cut::After);
+    assert_eq!(revoked, i64::from(cut == wire::Cut::After));
     assert_eq!(audit, revoked);
     assert_eq!(consumed, reset);
     if changed {
         assert!(setjoin_authz::password::verify(&stored, "NewPassword2!"));
     }
-    if let Some(header) = &operation {
-        let op = header.to_str().unwrap();
-        let committed:bool=c.query_one("SELECT EXISTS(SELECT 1 FROM rust_operation_receipts WHERE operation_id=$1::text::uuid)",&[&op]).await.unwrap().get(0);
-        assert_eq!(committed, changed);
-    }
-    let expected=if reset{json!({"error":"internal error"})}else{check::problem(500,path,"internal error")};
-    check::same("password commit refusal",&expected,&serde_json::from_str(raw).unwrap()).unwrap();
-    common::restore_receipts(&c, &receipts).await;
+    assert_eq!(common::receipt_ids(&fresh).await, receipts);
+    let expected = if logout {
+        check::problem(503, path, "session revocation failed")
+    } else if reset {
+        json!({"error":"internal error"})
+    } else {
+        check::problem(500, path, "internal error")
+    };
+    check::same(
+        "credential commit refusal",
+        &expected,
+        &serde_json::from_str(raw).unwrap(),
+    )
+    .unwrap();
     c.execute(
         "DELETE FROM used_password_reset_tokens WHERE token_hash=$1",
         &[&proof_hash],
@@ -350,23 +377,31 @@ async fn credential_commit(cut: wire::Cut, reset: bool) {
         .await
         .unwrap();
     c.execute("INSERT INTO feature_toggles SELECT * FROM jsonb_populate_recordset(NULL::feature_toggles,$1::text::jsonb)",&[&flags]).await.unwrap();
-    assert_eq!(status, 500);
+    assert_eq!(status, if logout { 503 } else { 500 });
     assert!(!cookie);
-    assert!(operation.is_some());
+    assert!(operation.is_none());
 }
 #[tokio::test]
 async fn password_publish_commit_before() {
-    credential_commit(wire::Cut::Before, false).await;
+    credential_commit(wire::Cut::Before, "/auth/password").await;
 }
 #[tokio::test]
 async fn password_publish_commit_after() {
-    credential_commit(wire::Cut::After, false).await;
+    credential_commit(wire::Cut::After, "/auth/password").await;
 }
 #[tokio::test]
 async fn reset_publish_commit_before() {
-    credential_commit(wire::Cut::Before, true).await;
+    credential_commit(wire::Cut::Before, "/auth/forgot-password/reset").await;
 }
 #[tokio::test]
 async fn reset_publish_commit_after() {
-    credential_commit(wire::Cut::After, true).await;
+    credential_commit(wire::Cut::After, "/auth/forgot-password/reset").await;
+}
+#[tokio::test]
+async fn logout_publish_commit_before() {
+    credential_commit(wire::Cut::Before, "/auth/logout").await;
+}
+#[tokio::test]
+async fn logout_publish_commit_after() {
+    credential_commit(wire::Cut::After, "/auth/logout").await;
 }

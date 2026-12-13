@@ -169,7 +169,7 @@ async fn native_device_completes_login_only_after_signed_approval() {
                 .unwrap();
         }
     }
-    common::restore_receipts(&c, &receipts).await;
+    common::assert_receipts_unchanged(&c, &receipts).await;
     fixture::remove(&c, &a).await.unwrap();
     fixture::remove(&c, &b).await.unwrap();
     if let Some(rate) = rate {

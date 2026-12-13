@@ -415,7 +415,7 @@ async fn exercise(
     }
     .await;
     let cleaned = seed.cleanup(c).await;
-    common::restore_receipts(c, &receipts).await;
+    common::assert_receipts_unchanged(c, &receipts).await;
     outcome.and(cleaned)
 }
 

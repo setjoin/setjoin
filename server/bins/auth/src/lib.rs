@@ -1462,9 +1462,7 @@ impl AuthServer {
                 Self::json_no_store(status, json!({"error":detail}))
             }
             Err(setjoin_identity::password::Failure::Unknown(_)) => {
-                let mut r = Self::json_no_store(500, json!({"error":"internal error"}));
-                set_header(r.headers_mut(), "x-operation-id", &op.to_string());
-                r
+                Self::json_no_store(500, json!({"error":"internal error"}))
             }
         }
     }
@@ -1529,11 +1527,6 @@ impl AuthServer {
                 .await
             {
                 CommandOutcome::Committed(c) if c["status"] == "mint" => c,
-                CommandOutcome::Unknown { .. } => {
-                    let mut r = Self::failure(401, "invalid or revoked refresh token", &path);
-                    set_header(r.headers_mut(), "x-operation-id", &operation.to_string());
-                    return r;
-                }
                 _ => return Self::failure(401, "invalid or revoked refresh token", &path),
             };
             if risk.is_none() {
@@ -1612,11 +1605,6 @@ impl AuthServer {
                         200,
                         json!({"access_token":access,"refresh_token":refresh,"expires_in":self.config.access_seconds}),
                     );
-                }
-                CommandOutcome::Unknown { .. } => {
-                    let mut r = Self::failure(401, "invalid or revoked refresh token", &path);
-                    set_header(r.headers_mut(), "x-operation-id", &operation.to_string());
-                    return r;
                 }
                 _ => return Self::failure(401, "invalid or revoked refresh token", &path),
             }
@@ -1775,9 +1763,7 @@ impl AuthServer {
                     Self::failure(status, &detail, &path)
                 }
                 Err(setjoin_identity::password::Failure::Unknown(_)) => {
-                    let mut r = Self::failure(500, "internal error", &path);
-                    set_header(r.headers_mut(), "x-operation-id", &op.to_string());
-                    r
+                    Self::failure(500, "internal error", &path)
                 }
             };
         }
@@ -1795,11 +1781,6 @@ impl AuthServer {
                 .await;
             return match result {
                 setjoin_pg::CommandOutcome::Committed(_) => status_no_body(204),
-                setjoin_pg::CommandOutcome::Unknown { .. } => {
-                    let mut r = Self::failure(503, "session revocation failed", path);
-                    set_header(r.headers_mut(), "x-operation-id", &op.to_string());
-                    r
-                }
                 _ => Self::failure(503, "session revocation failed", path),
             };
         }
@@ -2251,13 +2232,7 @@ impl AuthServer {
                 return Self::failure(500, "An internal error occurred. Please try again.", &path)
             }
             setjoin_pg::CommandOutcome::Unknown { .. } => {
-                let mut response = Self::failure(
-                    503,
-                    "Token issuance outcome unavailable. Look up the operation before retrying.",
-                    &path,
-                );
-                set_header(response.headers_mut(), "x-operation-id", &family);
-                return response;
+                return Self::failure(503, "Token issuance outcome unavailable.", &path);
             }
         }
         login::record_success(

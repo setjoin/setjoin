@@ -315,7 +315,7 @@ async fn run_on(id:&str,public:bool)->Result<(),Err>{
         &[&reset_markers],
     )
     .await?;
-    common::restore_receipts(&c, &receipts).await;
+    common::assert_receipts_unchanged(&c, &receipts).await;
     let cleanup = cleanup(&c, &s).await;
     c.query_one(
         "SELECT pg_advisory_unlock(hashtextextended('gofree-idlogin1-oracle',0))",

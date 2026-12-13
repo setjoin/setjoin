@@ -94,10 +94,6 @@ impl Scenario<'_> {
             rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
             sign_in(wanted, after, started, true, Some(actor), &self.s.email)?;
         } else {
-            wanted["receipts"]
-                .as_array_mut()
-                .ok_or("receipts")?
-                .push(json!("refresh"));
             let log = wanted["auth"].as_array_mut().ok_or("refresh log")?;
             let row = &after["auth"][log.len()];
             let id = fresh_id(row, log.last())?;
@@ -141,17 +137,6 @@ impl Scenario<'_> {
             let id = fresh_id(row, rows.last())?;
             timestamp(&row["created_at"], started)?;
             rows.push(json!({"id":id,"user_id":actor,"created_at":row["created_at"],"password_hash":hash}));
-        }
-        if result != StaleProof {
-            let command = if result == Changed {
-                "password-change"
-            } else {
-                "password-reset"
-            };
-            wanted["receipts"]
-                .as_array_mut()
-                .ok_or("receipts")?
-                .push(json!(command));
         }
         Ok(())
     }

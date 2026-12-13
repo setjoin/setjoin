@@ -429,7 +429,7 @@ impl AuthServer {
         {
             Ok(user) => user,
             Err(error) => {
-                let mut reply = Self::failure(
+                return Self::failure(
                     if error.message.ends_with("reconciliation failed") {
                         409
                     } else {
@@ -438,12 +438,6 @@ impl AuthServer {
                     &error.message,
                     path,
                 );
-                if error.message == "SSO entitlement commit failed" {
-                    if let Some(op) = error.hint {
-                        set_header(reply.headers_mut(), "x-operation-id", &(op));
-                    }
-                }
-                return reply;
             }
         };
         // #454: the verified user is known only after settlement; read the risk once here,
@@ -636,14 +630,8 @@ impl AuthServer {
                     "federated identity changed before SSO settlement",
                 )
             }
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut reply = Self::failure(503, "identity token commit failed", path);
-                set_header(
-                    reply.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                return reply;
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                return Self::failure(503, "identity token commit failed", path)
             }
             _ => return Self::failure(500, "An internal error occurred. Please try again.", path),
         }
@@ -727,15 +715,8 @@ impl AuthServer {
         let worker = self.recovery_worker.as_ref().unwrap_or(&self.auth_db);
         match flow.persist(worker).await {
             setjoin_pg::CommandOutcome::Committed(_) => {}
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut reply =
-                    Self::failure(503, "identity link authorization could not start", "");
-                set_header(
-                    reply.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                return reply;
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                return Self::failure(503, "identity link authorization could not start", "")
             }
             _ => return Self::failure(503, "identity link authorization could not start", ""),
         }
@@ -874,14 +855,8 @@ impl AuthServer {
                 }
                 _ => Self::rp_classified_link_failure(&value, req.uri().path()),
             },
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut reply = Self::failure(503, "identity link commit failed", "");
-                set_header(
-                    reply.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                reply
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "identity link commit failed", "")
             }
             _ => Self::failure(503, "identity link transaction unavailable", ""),
         }

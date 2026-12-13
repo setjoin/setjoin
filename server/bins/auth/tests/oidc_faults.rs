@@ -21,23 +21,23 @@ async fn lost(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
     let result=async{
   let session=grants::session(&env,false).await?;
   let mut headers=vec![("content-type","application/x-www-form-urlencoded")];let mut method="POST";let mut path="/oauth/token".to_owned();let payload;
-  let marker;let operation_kind;
+  let marker;
   match kind{
-   "authorize"=>{method="GET";path=format!("/authorize?client_id={}&redirect_uri=https%3A%2F%2Frp.idfed1.test%2Fcallback&response_type=code&scope=openid",grants::CLIENT);payload=String::new();marker="oidc-authorize";operation_kind=None;},
+   "authorize"=>{method="GET";path=format!("/authorize?client_id={}&redirect_uri=https%3A%2F%2Frp.idfed1.test%2Fcallback&response_type=code&scope=openid",grants::CLIENT);payload=String::new();marker="INSERT INTO oidc_auth_requests(";},
    "complete"|"code"=>{
     let id=grants::pending(&env).await?;method="GET";
-    if kind=="complete"{let page=request(env.gw.addr,"GET",&format!("/auth/oidc/op/complete?id={id}"),String::new(),&[("authorization",&session)]).await?;let csrf=grants::csrf_of(&page.2).ok_or("completion page")?;path="/auth/oidc/op/complete".to_owned();method="POST";payload=format!("id={id}&csrf={csrf}");headers.push(("authorization",session.as_str()));marker="oidc-complete";operation_kind=Some(setjoin_identity::oidc::Operation::Complete);}
-    else{payload=String::new();let r=grants::complete_flow(&env,&id,&session).await?;if r.0!=302{return Err("callback fault setup".into());}path=format!("/authorize/callback?id={id}");headers.push(("authorization",session.as_str()));marker="oidc-code";operation_kind=Some(setjoin_identity::oidc::Operation::Code);}
+    if kind=="complete"{let page=request(env.gw.addr,"GET",&format!("/auth/oidc/op/complete?id={id}"),String::new(),&[("authorization",&session)]).await?;let csrf=grants::csrf_of(&page.2).ok_or("completion page")?;path="/auth/oidc/op/complete".to_owned();method="POST";payload=format!("id={id}&csrf={csrf}");headers.push(("authorization",session.as_str()));marker="UPDATE oidc_auth_requests SET user_id=";}
+    else{payload=String::new();let r=grants::complete_flow(&env,&id,&session).await?;if r.0!=302{return Err("callback fault setup".into());}path=format!("/authorize/callback?id={id}");headers.push(("authorization",session.as_str()));marker="UPDATE oidc_auth_requests SET code_hash=";}
    },
    "consume"|"access"|"attach"=>{
     let(_,code)=tokens::code(&env).await?;payload=format!("grant_type=authorization_code&client_id={}&code={code}&redirect_uri=https%3A%2F%2Frp.idfed1.test%2Fcallback&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",grants::CLIENT);
-    (marker,operation_kind)=match kind{"consume"=>("oidc-consume",Some(setjoin_identity::oidc::Operation::Consume)),"access"=>("oidc-access",Some(setjoin_identity::oidc::Operation::Access)),_=>("oidc-refresh-attach",Some(setjoin_identity::oidc::Operation::RefreshAttach))};
+    marker=match kind{"consume"=>"rust_identity_oidc_consume(","access"=>"INSERT INTO oidc_tokens(",_=>"UPDATE oidc_tokens SET refresh_token_hash="};
    },
    _=>{let fresh=tokens::fresh(&env).await?;
     match kind{
-     "rotate"=>{payload=format!("grant_type=refresh_token&client_id={}&refresh_token={}",grants::CLIENT,fresh.refresh);marker="oidc-rotate";operation_kind=Some(setjoin_identity::oidc::Operation::Rotate);},
-     "revoke"=>{path="/revoke".into();payload=format!("client_id={}&token={}",grants::CLIENT,fresh.access);marker="oidc-revoke";operation_kind=Some(setjoin_identity::oidc::Operation::Revoke);},
-     _=>{path="/end_session".into();payload=format!("client_id={}&id_token_hint={}",grants::CLIENT,fresh.id);marker="oidc-end-session";operation_kind=Some(setjoin_identity::oidc::Operation::EndSession);},
+     "rotate"=>{payload=format!("grant_type=refresh_token&client_id={}&refresh_token={}",grants::CLIENT,fresh.refresh);marker="rust_identity_oidc_rotate(";},
+     "revoke"=>{path="/revoke".into();payload=format!("client_id={}&token={}",grants::CLIENT,fresh.access);marker="UPDATE oidc_tokens SET revoked_at=now() WHERE (refresh_token_hash=";},
+     _=>{path="/end_session".into();payload=format!("client_id={}&id_token_hint={}",grants::CLIENT,fresh.id);marker="UPDATE oidc_tokens SET revoked_at=now() WHERE user_id=";},
     }
    }
   }
@@ -55,28 +55,50 @@ async fn lost(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
   gw.close().await;auth.close().await;let response=response?;
   let observed=tokio::time::timeout(std::time::Duration::from_secs(10),&mut proxy.0).await???;if observed!=cut{return Err("wrong COMMIT cut".into());}
   if response.2.contains("access_token")||response.2.contains("refresh_token")||response.1["location"].as_str().is_some_and(|s|s.contains("code=")){return Err("OIDC credential escaped an unknown COMMIT".into());}
-  let id=response.1["x-operation-id"].as_str().ok_or_else(||format!("missing unknown operation, status {}",response.0))?;let operation=setjoin_contracts::ids::OperationId(*uuid::Uuid::parse_str(id)?.as_bytes());
+  let status=match kind{"code"=>302,"complete"|"consume"=>400,_=>500};
+  if response.0!=status || response.1.get("set-cookie").is_some() || response.2.contains("id_token") {
+    return Err(format!("{kind} lost commit returned status {} or published a credential", response.0).into());
+  }
+  if kind=="code" {
+    let redirect=response.1["location"].as_str().ok_or("expected callback error redirect")?;
+    if !redirect.starts_with(grants::REDIRECT) || !redirect.contains("error=server_error"){
+        return Err("authorization callback reported an uncertain code as successful".into());
+    }
+  }else if response.1.get("location").is_some(){
+    return Err("unexpected redirect on lost commit".into());
+  }
+  let c=db.connect().await?;
   let clean_app=setjoin_pg::AppPool::from_dsn(db.app_dsn(),2).map_err(|e|e.0)?;
   let clean_worker=setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(),2).map_err(|e|e.0)?;
-  let clean=setjoin_pg::AuthDb::from_pools(clean_app,clean_worker);let committed=cut==wire::CommitCut::AfterCommit;
-  if let Some(kind)=operation_kind{
-   let keys=common::fixture_keyset();
-   let proof=setjoin_identity::session::Session::verify(session.strip_prefix("Bearer ").unwrap(),Some(&keys),None,"mailserver").ok_or("fresh session verification")?;
-   if setjoin_identity::oidc::lookup_operation(&clean,&proof,operation,kind).await.map_err(|e|e.message)?!=committed{return Err("OIDC receipt disagrees with COMMIT".into());}
-   let foreign=grants::session(&env,true).await?;let foreign=setjoin_identity::session::Session::verify(foreign.strip_prefix("Bearer ").unwrap(),Some(&keys),None,"mailserver").ok_or("foreign proof")?;
-   if setjoin_identity::oidc::lookup_operation(&clean,&foreign,operation,kind).await.map_err(|e|e.message)?{return Err("foreign user observed OIDC receipt".into());}
-   env.c.execute("UPDATE users SET enabled=false WHERE id=$1",&[&env.a.user]).await?;
-   if setjoin_identity::oidc::lookup_operation(&clean,&proof,operation,kind).await.is_ok(){return Err("disabled user retained receipt authority".into());}
-   env.c.execute("UPDATE users SET enabled=true WHERE id=$1",&[&env.a.user]).await?;
-  }else{
-   if setjoin_identity::oidc::lookup_authorization(&clean,grants::CLIENT,operation).await.map_err(|e|e.message)?!=committed{return Err("authorization receipt disagrees with COMMIT".into());}
-   if setjoin_identity::oidc::lookup_authorization(&clean,grants::OTHER,operation).await.map_err(|e|e.message)?{return Err("foreign client observed authorization receipt".into());}
-   env.c.execute("UPDATE oidc_clients SET enabled=false WHERE id=$1",&[&grants::CLIENT]).await?;
-   if setjoin_identity::oidc::lookup_authorization(&clean,grants::CLIENT,operation).await.is_ok(){return Err("disabled client retained receipt authority".into());}
+  let clean=setjoin_pg::AuthDb::from_pools(clean_app.clone(),clean_worker);
+  let committed=cut==wire::CommitCut::AfterCommit;
+  let owner=common::active_session(&clean_app,session.strip_prefix("Bearer ").ok_or("missing bearer")?,env.a.user).await;
+  let foreign=grants::session(&env,true).await?;
+  let foreign=common::active_session(&clean_app,foreign.strip_prefix("Bearer ").ok_or("missing foreign bearer")?,env.b.user).await;
+  let requests=c.query("SELECT client_id,user_id,done,code_hash IS NOT NULL FROM oidc_auth_requests WHERE client_id IN ($1,$2)", &[&grants::CLIENT,&grants::OTHER]).await?;
+  let pending=match kind{"authorize"=>committed,"complete"|"code"=>true,"consume"=>!committed,_=>false};
+  if requests.len()!=usize::from(pending){return Err("authorization count disagrees with COMMIT".into());}
+  for row in requests {
+    let done=kind=="code" || kind=="consume" || (kind=="complete"&&committed);
+    let has_code=kind=="consume" || (kind=="code"&&committed);
+    if row.get::<_,String>(0)!=grants::CLIENT || row.get::<_,Option<i64>>(1)!=done.then_some(owner.user_id()) || row.get::<_,bool>(2)!=done || row.get::<_,bool>(3)!=has_code {
+        return Err("authorization client, owner, completion or code binding disagrees with COMMIT".into());
+    }
   }
-  let n: i64=env.c.query_one("SELECT count(*) FROM oidc_tokens WHERE client_id=$1",&[&grants::CLIENT]).await?.get(0);
-  let expected=match kind{"authorize"|"complete"|"code"|"consume"=>0,"access"=>i64::from(committed),"rotate"=>1+i64::from(committed),_=>1};if n!=expected{return Err(format!("{kind} leaked/lost token anchors: {n}, expected{expected}").into());}
-  if matches!(kind,"rotate"|"revoke"|"end") {let n:i64=env.c.query_one("SELECT count(*) FROM oidc_tokens WHERE client_id=$1 AND revoked_at IS NOT NULL",&[&grants::CLIENT]).await?.get(0);if n!=i64::from(committed){return Err("revocation escaped the publishing transaction".into());}}
+  let tokens=c.query_one("SELECT count(*),count(*) FILTER (WHERE client_id=$1 AND user_id=$3),count(revoked_at),count(refresh_token_hash),count(*) FILTER (WHERE user_id=$4) FROM oidc_tokens WHERE client_id IN ($1,$2)",&[&grants::CLIENT,&grants::OTHER,&owner.user_id(),&foreign.user_id()]).await?;
+  let n:i64=tokens.get(0);
+  let expected=match kind{"authorize"|"complete"|"code"|"consume"=>0,"access"=>i64::from(committed),"rotate"=>1+i64::from(committed),_=>1};
+  if n!=expected || tokens.get::<_,i64>(1)!=expected || tokens.get::<_,i64>(4)!=0{return Err(format!("{kind} leaked/lost token anchors: {n}, expected {expected}").into());}
+  if tokens.get::<_,i64>(2)!=i64::from(committed&&matches!(kind,"rotate"|"revoke"|"end")){return Err("revocation escaped the publishing transaction".into());}
+  let refresh=match kind{"rotate"|"revoke"|"end"=>expected,"attach"=>i64::from(committed),_=>0};
+  if tokens.get::<_,i64>(3)!=refresh{return Err("refresh binding disagrees with COMMIT".into());}
+  common::assert_disabled(&c,&clean_app,&owner).await;
+  if kind=="authorize" {
+    if setjoin_identity::oidc::client(&clean,grants::CLIENT).await?.id!=grants::CLIENT {return Err("unexpected authorization client".into());}
+    env.c.execute("UPDATE oidc_clients SET enabled=false WHERE id=$1",&[&grants::CLIENT]).await?;
+    if setjoin_identity::oidc::client(&clean,grants::CLIENT).await.is_ok(){return Err("disabled client could still authorize".into());}
+  }
+  if common::receipt_ids(&c).await!=env.receipts {return Err("OIDC wrote a CRUD receipt".into());}
   Ok::<(),Err>(())
  }.await;
     env.close().await?;

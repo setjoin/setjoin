@@ -2,7 +2,7 @@
 use super::*;
 use setjoin_conformance::fixture;
 use super::observation::{Watch,Observed};
-use common::{factors::{problem,receipt,verify},http::{digest,timestamp}};
+use common::{factors::{problem,verify},http::{digest,timestamp}};
 use sha2::{Digest, Sha256};
 pub(crate) struct Env {
     pub base: flows::Env,
@@ -65,7 +65,7 @@ impl Env {
             .c
             .execute("DELETE FROM sessions WHERE id='idfed2-session'", &[])
             .await?;
-        common::restore_receipts(&self.base.c, &self.receipts).await;
+        common::assert_receipts_unchanged(&self.base.c, &self.receipts).await;
         match self.old {
             Some(old) => {
                 self.base.c.execute("UPDATE feature_toggles SET enabled=$1 WHERE key='feature.identity_model_v2'",&[&old]).await?;
@@ -173,7 +173,6 @@ async fn start_link(env:&Env,kind:&str)->Result<Option<(flows::Flow,Value)>,Err>
         "success"|"setup"|"cross-tenant"|"repeat"=>{
             let values=flows::linked_flow(reply)?;
             let flow=elevation(env,&mut x,&values["identity_link_flow"])?;
-            common::factors::receipt_pair(&env.base.c,env.a.user,&flow["flowId"],"rp-link-begin","rp-link-begin").await?;
             Some((values,flow))
         }
         _=>return Err("unknown link entry".into())
@@ -183,7 +182,7 @@ async fn start_link(env:&Env,kind:&str)->Result<Option<(flows::Flow,Value)>,Err>
 }
 
 fn elevation(env:&Env,x:&mut Observed,sealed:&str)->Result<Value,Err>{
-    let grant=common::factors::Elevation{user:env.a.user,access:&env.token,jti:"idfed2-session",kind:"oidc",provider:"oidc:idfed2",command:"rp-link-begin"};
+    let grant=common::factors::Elevation{user:env.a.user,access:&env.token,jti:"idfed2-session",kind:"oidc",provider:"oidc:idfed2"};
     grant.verify(sealed,fixture()["secret"].as_str().unwrap().as_bytes(),x.started,&mut x.wanted,&x.after)
 }
 
@@ -231,7 +230,6 @@ async fn callback_step(env:&Env,flow:&flows::Flow,grant:&Value,cookie:&str,kind:
     let mut expected=match kind{
         "success"=>{
             notice.push(activate(&env.base.c,&mut x,env.a.user,grant).await?);
-            receipt(&mut x.wanted,"rp-link-finish");
             (303,json!({"location":"/settings?identity=linked","content-type":"text/html; charset=utf-8"}),
                 json!("<a href=\"/settings?identity=linked\">See Other</a>.\n\n"))
         }
@@ -244,9 +242,6 @@ async fn callback_step(env:&Env,flow:&flows::Flow,grant:&Value,cookie:&str,kind:
         "foreign-subject"=>conflict("BZ230"),
         _=>return Err("unknown explicit link callback".into())
     };
-    if matches!(kind,"success"|"mapping-failure"|"replay"|"revoked-elevation"|"foreign-subject"){
-        receipt(&mut x.wanted,"rp-link-finish");
-    }
     if kind!="no-session"{
         expected.1["set-cookie"]=json!(["identity_link_flow=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"]);
     }

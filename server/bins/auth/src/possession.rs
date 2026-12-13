@@ -206,14 +206,8 @@ impl AuthServer {
                 }
                 _ => Self::failure(500, "internal error", &path),
             },
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut reply=Self::failure(503,"Management ceremony outcome unavailable. Inspect the operation before retrying.",&path);
-                set_header(
-                    reply.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                reply
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "Management ceremony outcome unavailable.", &path)
             }
             _ => Self::failure(500, "internal error", &path),
         }
@@ -318,18 +312,8 @@ impl AuthServer {
                 Some("invalid") => Self::failure(403, "assertion verification failed", &path),
                 _ => Self::failure(500, "internal error", &path),
             },
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut reply = Self::failure(
-                    503,
-                    "Management proof outcome unavailable. Inspect the operation before retrying.",
-                    &path,
-                );
-                set_header(
-                    reply.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                reply
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "Management proof outcome unavailable.", &path)
             }
             _ => Self::failure(500, "internal error", &path),
         }

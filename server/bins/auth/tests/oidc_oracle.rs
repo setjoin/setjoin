@@ -362,3 +362,51 @@ async fn bundled_inventory_serves_the_provider_lifecycle() {
     env.close().await.unwrap();
     result.unwrap();
 }
+
+#[tokio::test]
+async fn malformed_provider_requests_preserve_grants_and_tokens() -> Result<(), Err> {
+    use crate::common::factors;
+    use grants::plain;
+
+    let _serial = SERIAL.lock().await;
+    let env = grants::Env::start(false).await?;
+    let result = async {
+        let session = grants::session(&env,false).await?;
+        let form = ("content-type","application/x-www-form-urlencoded");
+        for (path, expected) in [
+            ("/userinfo", plain(401,"access token missing")),
+            ("/oauth/introspect", plain(401,"ErrorType=invalid_request Description=cannot parse form Parent=invalid request body")),
+            ("/end_session", plain(500,"ErrorType=invalid_request Description=error parsing form Parent=invalid request body")),
+            ("/revoke", tokens::oauth_error(false,"invalid_request","unable to parse request")),
+            ("/oauth/token", tokens::oauth_error(true,"invalid_request","error parsing form")),
+        ] {
+            env.send("POST",path,"field=%GG".into(),&[form]).await?.verify(expected)?;
+        }
+        env.send("POST","/oauth/introspect?token=query","token=form".into(),&[form]).await?
+            .verify(plain(401,"ErrorType=invalid_request Description=cannot parse form Parent=duplicate parameter"))?;
+        // The HTTP admission limit runs before the form decoder and attempt recorder.
+        let large = env.send("POST","/oauth/introspect","x".repeat((1<<20)+1),&[form]).await?;
+        factors::verify("/oauth/introspect",large.reply,factors::oversized())?;
+        setjoin_conformance::check::same("oversized form stores",&large.wanted,&large.after)?;
+        for value in ["Bearer", "Bearer session"] {
+            env.send("POST","/oauth/introspect","token=fixture".into(),&[form,("authorization",value)]).await?
+                .verify(plain(401,"ErrorType=invalid_client Parent=no client credentials provided"))?;
+        }
+        let auth=("authorization",session.as_str());
+        for (query,reason) in [("id=%GG","invalid authorization callback"),("id=absent","auth request not found")] {
+            env.send("GET",&format!("/authorize/callback?{query}"),String::new(),&[auth]).await?
+                .verify(plain(400,reason))?;
+        }
+        for (method,path,payload) in [
+            ("GET","/auth/oidc/op/complete?id=%GG",""),
+            ("POST","/auth/oidc/op/complete","id=%GG"),
+            ("POST","/auth/oidc/op/complete?id=query","id=form"),
+        ] {
+            env.send(method,path,payload.into(),&[form,auth]).await?
+                .verify(factors::problem(400,"","Invalid authorization request"))?;
+        }
+        Ok::<(),Err>(())
+    }.await;
+    env.close().await?;
+    result
+}

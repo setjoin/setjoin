@@ -1,4 +1,4 @@
-//! Receipt-marked PostgreSQL COMMIT loss; skip preceding scoped read transactions.
+//! Interrupt only the transaction carrying the selected publishing statement.
 use std::io;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -78,7 +78,10 @@ pub async fn commit_cut_proxy(
                 }
                 let mut body = vec![0; len as usize - 4];
                 client_read.read_exact(&mut body).await?;
-                if body.windows(command.len()).any(|w| w == command.as_bytes()) {
+                // Match SQL on Parse or simple Query, never data in a Bind.
+                if matches!(tag, b'P' | b'Q')
+                    && body.windows(command.len()).any(|w| w == command.as_bytes())
+                {
                     armed.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
                 if armed.load(std::sync::atomic::Ordering::SeqCst)
@@ -186,4 +189,53 @@ pub async fn multiplex_commit_cut_proxy(
         }
     });
     (proxied, task)
+}
+
+/// Intercept the publishing statement on its original pool. Leave reads and
+/// unrelated transactions alone, including multi-connection pre-commit work.
+pub struct Publication {
+    expected: CommitCut,
+    observed: JoinHandle<io::Result<CommitCut>>,
+}
+impl Drop for Publication {
+    fn drop(&mut self) {
+        self.observed.abort();
+    }
+}
+impl Publication {
+    pub async fn pool(
+        db: &setjoin_conformance::harness::Db,
+        config: &mut setjoin_auth::Config,
+        statement: &'static str,
+        worker: bool,
+        cut: CommitCut,
+    ) -> Result<(setjoin_pg::AppPool, Self), Box<dyn std::error::Error + Send + Sync>> {
+        let upstream = if worker {
+            db.worker_dsn()
+        } else {
+            db.app_dsn()
+        };
+        let (dsn, observed) = multiplex_commit_cut_proxy(upstream, cut, statement).await;
+        let proxy = Self {
+            expected: cut,
+            observed,
+        };
+        let app = if worker {
+            config.worker_dsn = Some(dsn);
+            db.app_dsn()
+        } else {
+            &dsn
+        };
+        let pool = setjoin_pg::AppPool::from_dsn(app, 4).map_err(|e| e.0)?;
+        Ok((pool, proxy))
+    }
+
+    pub async fn committed(mut self) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(10), &mut self.observed)
+            .await???;
+        if observed != self.expected {
+            return Err("wrong commit cut".into());
+        }
+        Ok(observed == CommitCut::AfterCommit)
+    }
 }

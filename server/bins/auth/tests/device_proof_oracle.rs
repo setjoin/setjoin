@@ -702,7 +702,7 @@ async fn login_device_proof_cases_reseal_and_foreign_ownership() -> Result<(), E
     .await?;
     fixture::remove(&c, &a).await?;
     fixture::remove(&c, &b).await?;
-    common::restore_receipts(&c, &receipts).await;
+    common::assert_receipts_unchanged(&c, &receipts).await;
     restore_toggles(&c, &saved).await?;
     result
 }
@@ -1057,7 +1057,7 @@ async fn mfa_completions_and_webpush_device_proof_parity() -> Result<(), Err> {
     let _ = spy_task.await;
     cleanup_user_artifacts(&c, &[a.user], &[], &[dev_a]).await?;
     fixture::remove(&c, &a).await?;
-    common::restore_receipts(&c, &receipts).await;
+    common::assert_receipts_unchanged(&c, &receipts).await;
     restore_toggles(&c, &saved).await?;
     result
 }
@@ -1315,7 +1315,7 @@ async fn sso_oidc_callback_and_saml_acs_device_proof_parity() -> Result<(), Err>
             .await;
     }
     fixture::remove(&c, &a).await?;
-    common::restore_receipts(&c, &receipts).await;
+    common::assert_receipts_unchanged(&c, &receipts).await;
     restore_toggles(&c, &saved).await?;
     result
 }

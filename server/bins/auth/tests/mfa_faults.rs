@@ -62,53 +62,38 @@ async fn removal(cut: commit::CommitCut) {
                 .unwrap(),
         )
         .await;
-    let status = response.status();
-    let operation = response
-        .headers()
-        .get("x-operation-id")
-        .and_then(|h| h.to_str().ok())
-        .map(str::to_owned);
-    assert!(!response.headers().contains_key("set-cookie"));
-    let raw = response.into_body().collect().await.unwrap().to_bytes();
+    let raw = common::assert_unavailable(
+        response,
+        "/auth/totp/remove",
+        "TOTP removal outcome unavailable.",
+    )
+    .await;
     drop(server);
     let observed = tokio::time::timeout(std::time::Duration::from_secs(10), &mut wire.0)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    let lookup_exec =
-        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap();
-    let keys = crate::common::fixture_keyset();
-    let proof = setjoin_identity::session::Session::verify(&token, Some(&keys), None, "mailserver")
+    let fresh = db.connect().await.unwrap();
+    assert_eq!(common::receipt_ids(&fresh).await, receipt_ids);
+    let pool = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2).unwrap();
+    let owner = common::active_session(&pool, &token, a.user).await;
+    let lookup_db = setjoin_pg::AuthDb::app_only(pool.clone());
+    let committed = cut == commit::CommitCut::AfterCommit;
+    let factors = setjoin_identity::webauthn::factors_for_user(&lookup_db, owner.user_id())
+        .await
         .unwrap();
-    let op = setjoin_contracts::ids::OperationId(
-        *uuid::Uuid::parse_str(operation.as_deref().unwrap())
-            .unwrap()
-            .as_bytes(),
-    );
-    let lookup_db = setjoin_pg::AuthDb::app_only(lookup_exec.clone());
-    let found = setjoin_identity::totp::lookup_operation(
-        &lookup_db,
-        &proof,
-        op,
-        setjoin_identity::totp::Operation::Remove,
-    )
-    .await
-    .unwrap();
+    assert_eq!(factors.0, !committed);
     let mut foreign_claims = claims.clone();
     foreign_claims["uid"] = json!(b.user);
     let foreign = crate::common::sign_es256_fixture(&foreign_claims.to_string());
-    let foreign =
-        setjoin_identity::session::Session::verify(&foreign, Some(&keys), None, "mailserver")
-            .unwrap();
-    assert!(!setjoin_identity::totp::lookup_operation(
-        &lookup_db,
-        &foreign,
-        op,
-        setjoin_identity::totp::Operation::Remove
-    )
-    .await
-    .unwrap());
+    let foreign = common::active_session(&pool, &foreign, b.user).await;
+    assert!(
+        !setjoin_identity::webauthn::factors_for_user(&lookup_db, foreign.user_id())
+            .await
+            .unwrap()
+            .0
+    );
     let clean = AuthServer::load(
         setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap(),
         Config::for_secret(f["secret"].as_str().unwrap().into()),
@@ -127,7 +112,7 @@ async fn removal(cut: commit::CommitCut) {
     let recovered: Value =
         serde_json::from_slice(&recovered.into_body().collect().await.unwrap().to_bytes()).unwrap();
     drop(clean);
-    let rows=c.query_one("SELECT factor_generation,(SELECT count(*) FROM admin_audit_log WHERE user_id=$1 AND action='totp_removed'),(SELECT count(*) FROM totp_removal_step_ups WHERE user_id=$1) FROM users WHERE id=$1",&[&a.user]).await.unwrap();
+    let rows=fresh.query_one("SELECT factor_generation,(SELECT count(*) FROM admin_audit_log WHERE user_id=$1 AND action='totp_removed'),(SELECT count(*) FROM totp_removal_step_ups WHERE user_id=$1) FROM users WHERE id=$1",&[&a.user]).await.unwrap();
     let generation: i64 = rows.get(0);
     let audits: i64 = rows.get(1);
     let stepups: i64 = rows.get(2);
@@ -138,26 +123,12 @@ async fn removal(cut: commit::CommitCut) {
     )
     .await
     .unwrap();
-    c.execute("UPDATE users SET enabled=false WHERE id=$1", &[&a.user])
-        .await
-        .unwrap();
-    assert!(setjoin_identity::totp::lookup_operation(
-        &lookup_db,
-        &proof,
-        op,
-        setjoin_identity::totp::Operation::Remove
-    )
-    .await
-    .is_err());
+    common::assert_disabled(&fresh, &pool, &owner).await;
     fixture::remove(&c, &a).await.unwrap();
     fixture::remove(&c, &b).await.unwrap();
-    common::restore_receipts(&c, &receipt_ids).await;
+    common::assert_receipts_unchanged(&c, &receipt_ids).await;
     assert_eq!(observed, cut);
-    assert_eq!(status, 503);
-    assert!(operation.is_some_and(|op| uuid::Uuid::parse_str(&op).is_ok()));
-    assert!(!String::from_utf8_lossy(&raw).contains("idmfa1-commit-stepup"));
-    let committed = cut == commit::CommitCut::AfterCommit;
-    assert_eq!(found, committed);
+    assert!(!raw.contains("idmfa1-commit-stepup"));
     assert_eq!(recovered["totp_enabled"], !committed);
     assert_eq!(generation, if committed { 3 } else { 2 });
     assert_eq!(audits, i64::from(committed));

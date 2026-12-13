@@ -119,18 +119,8 @@ impl AuthServer {
         };
         match issuance::revoke(&self.auth_db, &caller, &token).await {
             setjoin_pg::CommandOutcome::Committed(()) => Response::new(body("")),
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut r = Self::failure(
-                    503,
-                    "Revocation outcome unavailable. Look up the operation before retrying.",
-                    &path,
-                );
-                set_header(
-                    r.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                r
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "Revocation outcome unavailable.", &path)
             }
             _ => Self::failure(500, "revocation failed", &path),
         }
@@ -255,18 +245,8 @@ impl AuthServer {
             setjoin_pg::CommandOutcome::Committed(()) => {
                 finish_response(Response::builder().status(204), body(""))
             }
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut r = Self::failure(
-                    503,
-                    "Acceptance outcome unavailable. Look up the operation before retrying.",
-                    &path,
-                );
-                set_header(
-                    r.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                r
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "Acceptance outcome unavailable.", &path)
             }
             setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e))
                 if e.sqlstate.as_deref() == Some("BZ102") =>
@@ -329,14 +309,8 @@ impl AuthServer {
                 200,
                 "{\"reason\":\"user not found\",\"revoked\":false}\n".into(),
             ),
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut r=Self::failure(503,"Session revocation outcome unavailable. Look up the operation before retrying.",&path);
-                set_header(
-                    r.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                r
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "Session revocation outcome unavailable.", &path)
             }
             _ => Self::failure(500, "session revocation failed", &path),
         }
@@ -663,14 +637,8 @@ impl AuthServer {
                     )),
                 )
             }
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut r=Self::failure(503,"Device registration outcome unavailable. Look up the operation before retrying.",&path);
-                set_header(
-                    r.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                r
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "Device registration outcome unavailable.", &path)
             }
             _ => Self::failure(500, "Device registration failed", &path),
         }
@@ -788,14 +756,8 @@ impl AuthServer {
             setjoin_pg::CommandOutcome::Committed(()) => {
                 finish_response(Response::builder().status(204), super::body(""))
             }
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut r=Self::failure(503,"Device registration outcome unavailable. Look up the operation before retrying.",&path);
-                set_header(
-                    r.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                r
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "Device registration outcome unavailable.", &path)
             }
             _ => Self::failure(500, "internal error", &path),
         }

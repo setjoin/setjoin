@@ -100,18 +100,8 @@ impl AuthServer {
                 totp::audit(&self.auth_db, &session, &ip, "totp_removal_refused", notes).await;
                 Self::failure(status, detail, &path)
             }
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut r = Self::failure(
-                    503,
-                    "TOTP removal outcome unavailable. Inspect the operation before retrying.",
-                    &path,
-                );
-                set_header(
-                    r.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                r
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "TOTP removal outcome unavailable.", &path)
             }
             _ => Self::failure(500, "totp removal failed", &path),
         }
@@ -213,18 +203,8 @@ impl AuthServer {
                 }
                 Self::failure(status, detail, &path)
             }
-            Err(totp::Failure::Unknown(operation)) => {
-                let mut r = Self::failure(
-                    503,
-                    "TOTP step-up outcome unavailable. Inspect the operation before retrying.",
-                    &path,
-                );
-                set_header(
-                    r.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                r
+            Err(totp::Failure::Unknown(_)) => {
+                Self::failure(503, "TOTP step-up outcome unavailable.", &path)
             }
         }
     }
@@ -309,18 +289,8 @@ impl AuthServer {
                 Some("internal") => Self::failure(500, "internal error", &path),
                 _ => Self::failure(500, "totp setup failed", &path),
             },
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut r = Self::failure(
-                    503,
-                    "TOTP setup outcome unavailable. Inspect the operation before retrying.",
-                    &path,
-                );
-                set_header(
-                    r.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                r
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "TOTP setup outcome unavailable.", &path)
             }
             _ => Self::failure(500, "totp setup failed", &path),
         };
@@ -434,18 +404,8 @@ impl AuthServer {
                 Some("internal") => Self::failure(500, "internal error", &path),
                 _ => Self::failure(500, "totp confirmation failed", &path),
             },
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut r = Self::failure(
-                    503,
-                    "TOTP confirmation outcome unavailable. Inspect the operation before retrying.",
-                    &path,
-                );
-                set_header(
-                    r.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                r
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "TOTP confirmation outcome unavailable.", &path)
             }
             _ => Self::failure(500, "totp confirmation failed", &path),
         }
@@ -570,7 +530,7 @@ impl AuthServer {
                 Some("bound")=>Self::totp_problem(409,"this proof already authorized a different enrollment; sign in again for a fresh proof",Some("proof_already_bound"),&path),
                 _=>Self::failure(500,"totp setup failed",&path)
             },
-            setjoin_pg::CommandOutcome::Unknown{operation}=>{let mut r=Self::failure(503,"TOTP setup outcome unavailable. Inspect the operation before retrying.",&path);set_header(r.headers_mut(), "x-operation-id", &(uuid::Uuid::from_bytes(operation.0).to_string()));r},
+            setjoin_pg::CommandOutcome::Unknown { .. } => Self::failure(503, "TOTP setup outcome unavailable.", &path),
             setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable)=>Self::failure(503,"identity mint fence unavailable",&path),
             _=>Self::failure(500,"totp setup failed",&path)
         }
@@ -912,18 +872,8 @@ impl AuthServer {
                 "invalid" => return Self::failure(401, "invalid TOTP code", &path),
                 _ => return Self::failure(500, "internal error", &path),
             },
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut r = Self::failure(
-                    503,
-                    "TOTP verification outcome unavailable. Inspect the operation before retrying.",
-                    &path,
-                );
-                set_header(
-                    r.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                return r;
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                return Self::failure(503, "TOTP verification outcome unavailable.", &path)
             }
             _ => return Self::failure(500, "internal error", &path),
         }
@@ -997,18 +947,8 @@ impl AuthServer {
                     )
                 }
             },
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut r = Self::failure(
-                    503,
-                    "Token issuance outcome unavailable. Look up the operation before retrying.",
-                    &path,
-                );
-                set_header(
-                    r.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                return r;
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                return Self::failure(503, "Token issuance outcome unavailable.", &path)
             }
             setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable) => {
                 return Self::failure(503, "identity mint fence unavailable", &path)
@@ -1276,18 +1216,8 @@ impl AuthServer {
                 }
                 _ => Self::failure(500, "totp confirmation failed", &path),
             },
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut r = Self::failure(
-                    503,
-                    "TOTP enrollment outcome unavailable. Inspect the operation before retrying.",
-                    &path,
-                );
-                set_header(
-                    r.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                r
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                Self::failure(503, "TOTP enrollment outcome unavailable.", &path)
             }
             setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable) => {
                 Self::failure(503, "identity mint fence unavailable", &path)
@@ -1311,18 +1241,8 @@ impl AuthServer {
         if let Some(policy) = policy {
             match login::bootstrap_mfa_grant(&self.auth_db, proof, &token, &jti).await {
                 setjoin_pg::CommandOutcome::Committed(true) => {}
-                setjoin_pg::CommandOutcome::Unknown { operation } => {
-                    let mut r = Self::failure(
-                        503,
-                        "MFA challenge outcome unavailable. Inspect the operation before retrying.",
-                        path,
-                    );
-                    set_header(
-                        r.headers_mut(),
-                        "x-operation-id",
-                        &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                    );
-                    return r;
+                setjoin_pg::CommandOutcome::Unknown { .. } => {
+                    return Self::failure(503, "MFA challenge outcome unavailable.", path)
                 }
                 _ => return Self::failure(500, "token issue failed", path),
             }
@@ -1417,14 +1337,8 @@ impl AuthServer {
             setjoin_pg::CommandOutcome::Committed(false) => {
                 return Self::failure(401, "invalid or used backup code", &path)
             }
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut r=Self::failure(503,"Backup-code verification outcome unavailable. Inspect the operation before retrying.",&path);
-                set_header(
-                    r.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                return r;
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                return Self::failure(503, "Backup-code verification outcome unavailable.", &path)
             }
             _ => return Self::failure(500, "verification failed", &path),
         }
@@ -1524,18 +1438,8 @@ impl AuthServer {
                     )
                 }
             },
-            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                let mut r = Self::failure(
-                    503,
-                    "Token issuance outcome unavailable. Look up the operation before retrying.",
-                    &path,
-                );
-                set_header(
-                    r.headers_mut(),
-                    "x-operation-id",
-                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
-                );
-                return r;
+            setjoin_pg::CommandOutcome::Unknown { .. } => {
+                return Self::failure(503, "Token issuance outcome unavailable.", &path)
             }
             setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable) => {
                 return Self::failure(503, "identity mint fence unavailable", &path)

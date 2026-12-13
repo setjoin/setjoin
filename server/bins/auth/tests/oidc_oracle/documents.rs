@@ -170,9 +170,13 @@ pub(super) async fn check(env: &grants::Env, route: &str, kind: &str) -> Result<
     let body = if kind == "invalid-input" { "{" } else { "" };
     let exchange = env.send(method, path, body.to_owned(), &hs).await?;
     if kind == "preflight" {
-        return exchange.verify((204,json!({"vary":"Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+        return exchange.verify((
+            204,
+            json!({"vary":"Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
             "access-control-allow-origin":ISSUER,"access-control-allow-methods":"POST",
-            "access-control-allow-headers":"authorization,content-type"}),json!("")),&[]);
+            "access-control-allow-headers":"authorization,content-type"}),
+            json!(""),
+        ));
     }
     let mut headers = json!({"content-type":"application/json"});
     if route == "metadata" {
@@ -193,5 +197,5 @@ pub(super) async fn check(env: &grants::Env, route: &str, kind: &str) -> Result<
         "success" | "invalid-input" | "cross-tenant" | "post" | "cors-denied" => {}
         _ => return Err("unknown document scenario".into()),
     }
-    exchange.verify((200, headers, json!(doc)), &[])
+    exchange.verify((200, headers, json!(doc)))
 }

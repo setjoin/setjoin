@@ -295,7 +295,6 @@ impl Trial<'_> {
             "fault-ceremony" => return Ok(problem(500, path, "internal error")),
             _ => {}
         }
-        receipt(wanted, self.command().1);
         match kind {
             "locked" | "near-lock" if kind == "locked" || step == 1 => Ok(problem(
                 429,

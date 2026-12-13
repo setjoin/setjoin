@@ -943,6 +943,18 @@ async fn malformed_oversized_and_ambiguous_posts_are_refused() {
     let w = World::start(Opts::default()).await.unwrap();
     let result = async {
         let h = [("content-type", "application/x-www-form-urlencoded")];
+        for raw in [b"SAMLResponse=\xff".to_vec(), b"SAMLResponse=%GG".to_vec()] {
+            let rejected = flows::request_bytes(w.srv.addr, "POST", &acs_path(), raw, &h).await?;
+            common::factors::verify(
+                &acs_path(),
+                rejected,
+                common::factors::problem(400, &acs_path(), "invalid SAML response"),
+            )?;
+        }
+        assert_eq!(
+            w.audit().await?,
+            ["saml.acs.malformed", "saml.acs.malformed"]
+        );
         let r = request(w.srv.addr, "POST", &acs_path(), "SAMLResponse=".into(), &h).await?;
         assert_eq!(r.0, 400);
         let r = request(
@@ -982,7 +994,7 @@ async fn malformed_oversized_and_ambiguous_posts_are_refused() {
         assert_eq!(r.0, 405);
         let audit = w.audit().await?;
         assert!(
-            audit.iter().all(|a| a.starts_with("saml.acs.")) && audit.len() >= 6,
+            audit.iter().all(|a| a.starts_with("saml.acs.")) && audit.len() >= 8,
             "{audit:?}"
         );
         Ok::<_, Err>(())

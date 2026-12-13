@@ -23,6 +23,7 @@ async fn check(cut: commit::CommitCut) {
     .await
     .unwrap();
     common::signing_key(&c).await;
+    let receipt_ids = common::receipt_ids(&c).await;
     let actor = fixture::account(&c, "idlogin3-commit").await.unwrap();
     let token = "idlogin3-fault-token";
     let hash = Sha256::digest(token.as_bytes()).to_vec();
@@ -47,20 +48,18 @@ async fn check(cut: commit::CommitCut) {
                 .unwrap(),
         )
         .await;
-    let status = response.status();
-    let operation = response
-        .headers()
-        .get("x-operation-id")
-        .and_then(|h| h.to_str().ok())
-        .map(str::to_owned);
-    let raw = response.into_body().collect().await.unwrap().to_bytes();
+    let raw =
+        common::assert_unavailable(response, "/auth/revoke", "Revocation outcome unavailable.")
+            .await;
     drop(server);
     let observed = tokio::time::timeout(std::time::Duration::from_secs(10), &mut wire.0)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    let revoked: bool = c
+    let fresh = db.connect().await.unwrap();
+    assert_eq!(common::receipt_ids(&fresh).await, receipt_ids);
+    let revoked: bool = fresh
         .query_one(
             "SELECT revoked_at IS NOT NULL FROM oauth_tokens WHERE user_id=$1 AND token_hash=$2",
             &[&actor.user, &hash],
@@ -91,9 +90,8 @@ async fn check(cut: commit::CommitCut) {
         serde_json::from_slice(&recovered.into_body().collect().await.unwrap().to_bytes()).unwrap();
     fixture::remove(&c, &actor).await.unwrap();
     assert_eq!(observed, cut, "fault did not reach COMMIT");
-    assert_eq!(status, 503, "Unknown must not serialize success");
-    assert!(operation.is_some_and(|s| uuid::Uuid::parse_str(&s).is_ok()));
-    assert!(!String::from_utf8_lossy(&raw).contains(token));
+    assert!(!raw.contains(token));
+    assert_eq!(common::receipt_ids(&fresh).await, receipt_ids);
     let committed = cut == commit::CommitCut::AfterCommit;
     assert_eq!(revoked, committed);
     assert_eq!(recovered["active"], !committed);

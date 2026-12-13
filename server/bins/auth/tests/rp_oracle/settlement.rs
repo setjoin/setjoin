@@ -3,7 +3,7 @@
 use super::*;
 use super::observation::{Observed,Watch};
 use setjoin_conformance::fixture::{self,Account};
-use common::{factors::{self,receipt,verify,problem},http::{digest,timestamp,fresh_id}};
+use common::{factors::{self,verify,problem},http::{digest,timestamp,fresh_id}};
 
 pub(crate) async fn run(kind:&str)->Result<(),Err>{
     let extra = if kind.starts_with("jit") {
@@ -89,7 +89,7 @@ async fn settle(env:&flows::Env,kind:&str)->Result<(),Err>{
                 .await?;
         }
     }
-    common::restore_receipts(&env.c, &receipts).await;
+    common::assert_receipts_unchanged(&env.c, &receipts).await;
     if let Some(g) = group {
         env.c
             .execute("DELETE FROM distribution_groups WHERE id=$1", &[&g])
@@ -137,7 +137,6 @@ impl Callback<'_>{
             "address-collision"=>problem(409,flows::CALLBACK,"explicit account linking is required"),
             "profile-invalid"=>problem(409,flows::CALLBACK,"SSO profile reconciliation failed"),
             "groups-failure"=>{
-                receipt(&mut x.wanted,"rp-settle");
                 problem(409,flows::CALLBACK,"SSO entitlement reconciliation failed")
             }
             "disabled"=>problem(401,flows::CALLBACK,"user not found"),
@@ -151,9 +150,8 @@ impl Callback<'_>{
                 let link=x.wanted["links"].as_array().unwrap().iter().find(|r|r["user_id"]==actor.user).ok_or("missing identity")?.clone();
                 self.mappings(kind,&mut x,&link).await?;
                 reconciled(&mut x,actor.user,&link)?;
-                receipt(&mut x.wanted,"rp-settle");
                 let access=flows::cookies(&response.1).remove("access_token").ok_or("no first-party login cookie")?;
-                sign_in(&self.env.c,&mut x,actor.user,&access,kind=="groups-first").await?;
+                sign_in(&mut x,actor.user,&access,kind=="groups-first")?;
                 (303,json!({"location":"/apps","cache-control":"no-store",
                     "set-cookie":[format!("access_token={access}; Path=/; Max-Age=3600; HttpOnly; SameSite=Strict")]}),json!(""))
             }
@@ -284,7 +282,7 @@ pub(super) fn reconciled(x:&mut Observed,user:i64,link:&Value)->Result<(),Err>{
     Ok(())
 }
 
-async fn sign_in(c:&tokio_postgres::Client,x:&mut Observed,user:i64,access:&str,admin:bool)->Result<(),Err>{
+fn sign_in(x:&mut Observed,user:i64,access:&str,admin:bool)->Result<(),Err>{
     let owner=check::row_mut(&mut x.wanted["users"],"id",&json!(user))?;
     let email=owner["email"].as_str().ok_or("owner email")?.to_owned();
     let agent="IDFED2 oracle";
@@ -313,9 +311,6 @@ async fn sign_in(c:&tokio_postgres::Client,x:&mut Observed,user:i64,access:&str,
         "ip":"127.0.0.1","user_agent":agent,"auth_method":"password","ad_grace_until":null,
         "expires_at":persisted["expires_at"],"created_at":persisted["created_at"],"last_seen_at":persisted["created_at"]}));
     factors::sign_in(&mut x.wanted,&x.after,x.started,true,Some(user),&email)?;
-    receipt(&mut x.wanted,"rp-mint");
-    receipt(&mut x.wanted,"rp-mint");
-    factors::receipt_pair(c,user,&json!(family),"rp-mint","rp-mint").await?;
     Ok(())
 }
 pub(crate) async fn session_token(user: i64, email: &str, acr: &str) -> Result<String, Err> {
