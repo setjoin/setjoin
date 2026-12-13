@@ -111,8 +111,7 @@ fn acl_problem(
     slug: &str,
     code: &str,
     holder: Option<i64>,
-    c: &RequestContext,
-    id: String,
+    ctx: &Ctx<'_>,
 ) -> Response<Body> {
     let mut p = crate::problem::Problem::new(status, detail)
         .instance(path.unwrap_or(""))
@@ -128,7 +127,12 @@ fn acl_problem(
     if let Some(holder) = holder {
         p = p.holder_id(holder);
     }
-    setjoin_http_wire::response::render_problem(&p, path.map(|_| "en"), c.identity.proto, &id)
+    setjoin_http_wire::response::render_problem(
+        &p,
+        path.map(|_| "en"),
+        ctx.c.identity.proto,
+        &ctx.id,
+    )
 }
 
 /// Everything the response helpers need, so each arm stays short.
@@ -139,16 +143,7 @@ struct Ctx<'a> {
 }
 impl Ctx<'_> {
     fn problem(&self, status: u16, detail: &str) -> Response<Body> {
-        acl_problem(
-            status,
-            detail,
-            Some(self.path),
-            "",
-            "",
-            None,
-            self.c,
-            self.id.clone(),
-        )
+        acl_problem(status, detail, Some(self.path), "", "", None, self)
     }
     fn wire(&self) -> Response<Body> {
         self.problem(422, "invalid Drive access input")
@@ -202,16 +197,7 @@ impl Ctx<'_> {
                     .filter(|n| *n != 0)
             })
             .flatten();
-        acl_problem(
-            status,
-            detail,
-            Some(self.path),
-            slug,
-            code,
-            holder,
-            self.c,
-            self.id.clone(),
-        )
+        acl_problem(status, detail, Some(self.path), slug, code, holder, self)
     }
     fn read(&self, out: Result<Option<String>, StatementFailure>) -> Response<Body> {
         match out {
@@ -284,7 +270,7 @@ pub(super) async fn handle<K: KeySource + 'static>(
     };
     match flag("feature.drive").await {
         Ok(true) => {}
-        Ok(false) | Err(_) => return acl_problem(404, "not found", None, "", "", None, &c, id),
+        Ok(false) | Err(_) => return acl_problem(404, "not found", None, "", "", None, &ctx),
     }
     let client_ip = c.identity.client_ip.to_string();
     let Ok(user) = factory.mint_user_from_authorized(&auth, &client_ip).await else {
@@ -750,8 +736,7 @@ pub(super) async fn handle<K: KeySource + 'static>(
                     "https://setjoin.com/errors/validation-failed",
                     "",
                     None,
-                    &c,
-                    id.clone(),
+                    &ctx,
                 );
             };
             match dc::read_text(&factory, &user, &dsql::SPACE_AS_OF, &[&space, &at]).await {

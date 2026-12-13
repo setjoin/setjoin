@@ -238,8 +238,13 @@ async fn strict_body<T: serde::de::DeserializeOwned>(
 pub use setjoin_contracts::ids::parse_uuid;
 const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
 
-pub async fn json_body<T: serde::de::DeserializeOwned>(r: &mut Request<Body>) -> Result<T, ()> {
-    crate::admin_identity_input::first(r, 1 << 20).await
+pub async fn json_body<T: serde::de::DeserializeOwned>(
+    r: &mut Request<Body>,
+) -> Result<T, setjoin_http_wire::input::JsonBodyError> {
+    use setjoin_http_wire::input::{read_bounded_json, Object};
+    read_bounded_json::<Object<T>>(r, 1 << 20)
+        .await
+        .map(|object| object.0)
 }
 
 /// Go's `validate.CanonicalEmail`: parses an RFC 5322 single address (`net/mail.ParseAddress`,

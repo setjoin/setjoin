@@ -22,7 +22,7 @@
       "panic": 0
     },
     "server/bins/mailctl/src/client.rs": {
-      "unwrap": 12,
+      "unwrap": 4,
       "expect": 0,
       "panic": 0
     },
@@ -82,7 +82,7 @@
       "panic": 0
     },
     "server/bins/mailctl/src/part_b.rs": {
-      "unwrap": 12,
+      "unwrap": 11,
       "expect": 1,
       "panic": 0
     },
@@ -153,12 +153,12 @@
     },
     "server/crates/admin-adapters/src/admin_access_reviews.rs": {
       "unwrap": 0,
-      "expect": 4,
+      "expect": 2,
       "panic": 0
     },
     "server/crates/admin-adapters/src/admin_identity.rs": {
       "unwrap": 0,
-      "expect": 4,
+      "expect": 1,
       "panic": 0
     },
     "server/crates/admin-adapters/src/admin_identity/roles.rs": {
@@ -168,7 +168,7 @@
     },
     "server/crates/admin-adapters/src/admin_identity_v2.rs": {
       "unwrap": 0,
-      "expect": 14,
+      "expect": 10,
       "panic": 0
     },
     "server/crates/admin-adapters/src/admin_identity_v2/transitions.rs": {
@@ -183,35 +183,30 @@
     },
     "server/crates/admin-adapters/src/admin_org_policies.rs": {
       "unwrap": 0,
-      "expect": 4,
+      "expect": 3,
       "panic": 0
     },
     "server/crates/admin-adapters/src/admin_scope_sets.rs": {
       "unwrap": 0,
-      "expect": 4,
+      "expect": 2,
       "panic": 0
     },
     "server/crates/admin-adapters/src/admin_sod.rs": {
       "unwrap": 0,
-      "expect": 3,
+      "expect": 1,
       "panic": 0
     },
     "server/crates/admin-adapters/src/admin_users_lifecycle.rs": {
       "unwrap": 0,
-      "expect": 6,
+      "expect": 3,
       "panic": 0
     },
     "server/crates/admin-adapters/src/approvals.rs": {
       "unwrap": 0,
-      "expect": 24,
+      "expect": 16,
       "panic": 0
     },
     "server/crates/admin-adapters/src/conditional_access.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
-    "server/crates/admin-adapters/src/conditional_access_more.rs": {
       "unwrap": 0,
       "expect": 1,
       "panic": 0
@@ -263,7 +258,7 @@
     },
     "server/crates/admin-adapters/src/user_settings.rs": {
       "unwrap": 0,
-      "expect": 2,
+      "expect": 1,
       "panic": 0
     },
     "server/crates/authz/src/dpop.rs": {
@@ -381,11 +376,6 @@
       "expect": 2,
       "panic": 0
     },
-    "server/crates/domains/compliance/src/kql.rs": {
-      "unwrap": 0,
-      "expect": 3,
-      "panic": 0
-    },
     "server/crates/domains/devices/src/lib.rs": {
       "unwrap": 0,
       "expect": 1,
@@ -398,7 +388,7 @@
     },
     "server/crates/domains/directory-sync/src/ldap/mod.rs": {
       "unwrap": 0,
-      "expect": 3,
+      "expect": 1,
       "panic": 0
     },
     "server/crates/domains/directory-sync/src/scim/wire.rs": {
@@ -538,7 +528,7 @@
     },
     "server/crates/domains/jmap/src/http/ws_request.rs": {
       "unwrap": 0,
-      "expect": 9,
+      "expect": 8,
       "panic": 0
     },
     "server/crates/domains/jmap/src/session.rs": {
@@ -587,7 +577,7 @@
       "panic": 0
     },
     "server/crates/domains/platform/src/deploy.rs": {
-      "unwrap": 5,
+      "unwrap": 3,
       "expect": 1,
       "panic": 0
     },
@@ -614,16 +604,6 @@
     "server/crates/domains/static/src/health.rs": {
       "unwrap": 0,
       "expect": 6,
-      "panic": 0
-    },
-    "server/crates/domains/static/src/wellknown.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/crates/domains/user-settings/src/lib.rs": {
-      "unwrap": 0,
-      "expect": 3,
       "panic": 0
     },
     "server/crates/http-adapters/src/calendar.rs": {
@@ -701,17 +681,7 @@
       "expect": 1,
       "panic": 0
     },
-    "server/crates/http-adapters/src/exchange_input.rs": {
-      "unwrap": 0,
-      "expect": 2,
-      "panic": 0
-    },
     "server/crates/http-adapters/src/guest_allowlist.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/crates/http-adapters/src/guests_input.rs": {
       "unwrap": 0,
       "expect": 1,
       "panic": 0
@@ -777,7 +747,7 @@
       "panic": 0
     },
     "server/crates/protocols/smtp/src/inbound/links.rs": {
-      "unwrap": 4,
+      "unwrap": 3,
       "expect": 0,
       "panic": 0
     },

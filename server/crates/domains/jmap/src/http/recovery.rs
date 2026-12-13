@@ -555,7 +555,7 @@ impl JmapCommands {
         };
         let parts = rest
             .split('/')
-            .map(|s| setjoin_http_wire::query::path_text(s))
+            .map(setjoin_http_wire::query::path_text)
             .collect::<Vec<_>>();
         let account = parts
             .first()

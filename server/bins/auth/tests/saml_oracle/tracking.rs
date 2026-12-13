@@ -159,7 +159,7 @@ fn verify_post_xml_signature(
     xml: &str,
     id: &str,
     certificate_pem: &[u8],
-    verify_signature: &dyn Fn(&[u8], &[u8]) -> Result<(), Err>,
+    verify_signature: &impl Fn(&[u8], &[u8]) -> Result<(), Err>,
 ) -> Result<(), Err> {
     use bergshamra_c14n::{canonicalize_doc, C14nMode};
     use bergshamra_xml::{uppsala, NodeSet, XmlDocument};

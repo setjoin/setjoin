@@ -2,12 +2,12 @@
 
 use setjoin_http_wire::input::read_json_object;
 
-fn pattern_id<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<(), D::Error> {
+fn pattern_id<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<i64>, D::Error> {
     let id: i64 = serde::Deserialize::deserialize(decoder)?;
     if id <= 0 {
         return Err(serde::de::Error::custom("expected a positive pattern id"));
     }
-    Ok(())
+    Ok(Some(id))
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -60,7 +60,7 @@ pub struct TlsPolicy {
 pub struct DlpPattern {
     // The full replacement allocates fresh IDs. Validate a returned ID but never use it as authority.
     #[serde(rename = "id", default, deserialize_with = "pattern_id")]
-    _id: (),
+    _id: Option<i64>,
     pub name: String,
     pub regex: String,
     pub severity: String,
@@ -151,10 +151,7 @@ pub async fn one_capped<T: serde::de::DeserializeOwned>(
     setjoin_http_wire::input::read_bounded_json::<setjoin_http_wire::input::Object<T>>(r, cap)
         .await
         .map(|v| v.0)
-        .map_err(|error| match error {
-            setjoin_http_wire::input::JsonBodyError::Trailing => false,
-            _ => true,
-        })
+        .map_err(|error| !matches!(error, setjoin_http_wire::input::JsonBodyError::Trailing))
 }
 
 pub fn normalize_sender(raw: &str) -> String {

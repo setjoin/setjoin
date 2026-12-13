@@ -379,9 +379,9 @@ fn storage(c: &mut Case, action: &str, label: &str) {
             let details = "'[{\"sha256\":\"aa\",\"issue\":\"orphaned\",\"size\":12345},{\"sha256\":\"bb\",\"issue\":\"missing\"},{\"sha256\":\"cc\",\"issue\":\"refcount_drift\",\"refCountExpected\":3,\"refCountActual\":1.5e300},{\"sha256\":\"<d>&\",\"issue\":\"orphaned\",\"size\":9007199254740993}]'::jsonb";
             let rows: Vec<String> = match label {
                 "empty" | "denied" if action == "storage-dr-list" => vec![],
-                "null-details" => vec![format!("(9401,'completed',3,0,0,0,NULL,'2026-10-01T10:00:00Z','2026-10-01T10:05:00Z',0)")],
-                "odd-details" => vec![format!("(9401,'completed',3,0,0,0,'[1,null,\"x\",{{\"b\":2,\"a\":[1,2.50,true]}},[3]]'::jsonb,'2026-10-01T10:00:00Z','2026-10-01T10:05:00.123456Z',0)")],
-                "object-details" => vec![format!("(9401,'completed',3,0,0,0,'{{\"not\":\"a list\"}}'::jsonb,'2026-10-01T10:00:00Z',NULL,0)")],
+                "null-details" => vec!["(9401,'completed',3,0,0,0,NULL,'2026-10-01T10:00:00Z','2026-10-01T10:05:00Z',0)".to_owned()],
+                "odd-details" => vec!["(9401,'completed',3,0,0,0,'[1,null,\"x\",{\"b\":2,\"a\":[1,2.50,true]},[3]]'::jsonb,'2026-10-01T10:00:00Z','2026-10-01T10:05:00.123456Z',0)".to_owned()],
+                "object-details" => vec!["(9401,'completed',3,0,0,0,'{\"not\":\"a list\"}'::jsonb,'2026-10-01T10:00:00Z',NULL,0)".to_owned()],
                 _ => vec![
                     format!("(9401,'completed',1500,2,1,1,{details},'2026-10-01T10:00:00Z','2026-10-01T10:05:00Z',1)"),
                     "(9402,'running',20,0,0,0,'[]'::jsonb,'2026-10-02T10:00:00.5Z',NULL,0)".into(),

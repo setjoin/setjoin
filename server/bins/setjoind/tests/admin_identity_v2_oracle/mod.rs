@@ -685,12 +685,14 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
                     fixture
                         .verify(
                             &response,
-                            action,
-                            if case.is_empty() { label } else { case },
-                            path,
-                            began,
                             &win,
-                            tag.as_deref(),
+                            read::ReadCase {
+                                action,
+                                label: if case.is_empty() { label } else { case },
+                                path,
+                                began,
+                                etag: tag.as_deref(),
+                            },
                         )
                         .await?;
                     Ok::<_, BoxError>(response)
@@ -724,7 +726,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
                 let encoded = match label {
                     "cursor-folded" => raw_cursor(&text.replace("\"resource\":", "\"Resource\":")),
                     "cursor-duplicate" => raw_cursor(&text.replacen('{', r#"{"v":1,"#, 1)),
-                    _ => format!("{}%0A", &c),
+                    _ => format!("{c}%0A"),
                 };
                 query_for(&format!("&limit=1&cursor={encoded}"))
             }

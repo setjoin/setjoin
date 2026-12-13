@@ -1332,7 +1332,7 @@ pub async fn handle_public(
         .uri()
         .path()
         .split('/')
-        .map(|s| setjoin_http_wire::query::path_text(s))
+        .map(setjoin_http_wire::query::path_text)
         .collect();
     let slug = segments[4].clone();
     if kind == Kind::PublicCreate {

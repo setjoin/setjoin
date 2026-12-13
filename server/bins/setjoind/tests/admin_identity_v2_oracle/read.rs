@@ -9,6 +9,14 @@ use setjoin_conformance::check;
 use sha2::{Digest, Sha256};
 use tokio_postgres::Client;
 
+pub(super) struct ReadCase<'a> {
+    pub action: &'a str,
+    pub label: &'a str,
+    pub path: &'a str,
+    pub began: i64,
+    pub etag: Option<&'a str>,
+}
+
 pub(super) struct Read<'a> {
     pub db: &'a Client,
     pub actor: i64,
@@ -423,13 +431,16 @@ impl Read<'_> {
     pub async fn verify(
         &self,
         reply: &admin::Reply,
-        action: &str,
-        label: &str,
-        path: &str,
-        began: i64,
         window: &admin::Window<'_>,
-        etag: Option<&str>,
+        request: ReadCase<'_>,
     ) -> Result<(), BoxError> {
+        let ReadCase {
+            action,
+            label,
+            path,
+            began,
+            etag,
+        } = request;
         if let Some((status, detail)) = refusal(action, label) {
             let audit = if detail == "Forbidden" {
                 let perm = if label == "scoped" {

@@ -99,7 +99,6 @@ impl<S: ObjectStore> DeletionWorker<S> {
             let Ok(raw) = serde_json::to_string(&subject) else {
                 continue;
             };
-            let raw = raw;
             let sha = format!("{:x}", Sha256::digest(raw.as_bytes()));
             let now = jiff::Timestamp::now()
                 .to_zoned(jiff::tz::TimeZone::UTC)
@@ -173,7 +172,8 @@ mod tests {
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
         let signer = Arc::new(ReceiptSigner::from_pkcs8(pkcs8.as_ref(), "k1").unwrap());
         let store = Arc::new(S3Store::new("http://127.0.0.1:1", "bkt", "ak", "sk").unwrap());
-        let pool = WorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        let pool =
+            WorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
         DeletionWorker::new(pool, store, signer).tick().await;
     }
 }

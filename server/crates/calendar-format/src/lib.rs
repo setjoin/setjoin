@@ -248,7 +248,7 @@ fn component_line(ev: &mut Event, line: &str) {
                             }
                         }
                         "PARTSTAT" => status = value.to_ascii_lowercase(),
-                        "RSVP" => rsvp = value.to_ascii_uppercase() == "TRUE",
+                        "RSVP" => rsvp = value.eq_ignore_ascii_case("TRUE"),
                         _ => {}
                     }
                 }
