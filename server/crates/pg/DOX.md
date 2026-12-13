@@ -18,7 +18,30 @@ The request executor's contract remains in `src/lib.rs`. `operator` (#354)
 provides standalone local CLI connections whose authority is the configured
 operator credential. It never impersonates an HTTP user or changes role.
 Statements bind parameters over the unnamed protocol, including on DB_DSN.
-Schema/bootstrap choose direct-owner → owner → legacy direct → pooled DSN;
+Schema changes require a direct `DB_OWNER_DSN`. The authenticated session
+and current user must both be `setjoin_owner` on the expected database.
+`OperatorConnection::lock_schema` takes advisory lock `(21322, 21840)` once,
+before ledger selection. `LockedSchema` checks the PID, login, database and
+lock through inspection, migration, provisioning and verification. Dropping
+the handle aborts the connection driver. After a connection loss or unknown
+commit, acquire a new lock and reconcile the complete ledger and evidence.
+
+`apply_batch` admits only a pending prefix. It checks expiry before each step
+and writes the canonical filename and raw SQL digest in the DDL transaction.
+V178 through V335 use the legacy evidence table. V336 and later use
+`schema_migration_evidence`. Even a current target requires grant repair and
+verification. Provisioning checks exactly the owner, app and worker roles.
+Run `cargo test --locked -p setjoin-pg --features operator --test suite_misc rls_preflight`
+with a disposable `TEST_DB_DSN` and a matching direct `TEST_OWNER_DSN`.
+Without the latter the test serializes temporary access to a dormant,
+passwordless owner and restores it on exit.
+
+`LockedSchema::backup_upgrade_input` returns JSON text from the owner-only
+invoker at V336 or later. The flat object has the live installation, timeline
+and schema, and the newest matching registration fields. A null `recoverySetId`
+means no registration. Verify the source release, status, lifetime and signed
+bytes independently. Never fall back to older evidence on refusal.
+
 SCIM/S/MIME/push/sources use only `DB_DSN`.
 
 This operator adapter is for trusted local operators only; request handlers use
@@ -69,7 +92,7 @@ by external pg_restore against the provisioned standard roles.
 Backup uses `WorkerPool` for global live-blob and configuration inventories
 and run bookkeeping.
 
-Operator recovery snapshots use a dedicated owner connection and a read-only
+Operator recovery snapshots use a dedicated direct backup worker connection and a read-only
 repeatable-read transaction. The exported snapshot remains alive until external
 pg_dump completes and its restore list is durable. This global inventory is an
 explicit local operator operation; it never uses a request/authenticated pool.

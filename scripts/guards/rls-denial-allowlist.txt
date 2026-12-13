@@ -52,8 +52,6 @@ mailbox_delegates	COVERED	rls_mailbox_delegates.pg	the sibling delegate''s row i
 user_image_allow	COVERED	rls_user_image_allow.pg	A''s row is invisible	SET LOCAL ROLE setjoin_app; two-tenant GUC=B proof + no-op DELETE of A's row.
 calendar_subscriptions	COVERED	rls_calendar_subscriptions.pg	A''s row is invisible	SET LOCAL ROLE setjoin_app; two-tenant GUC=B proof + no-op DELETE of A's row.
 jmap_changes_journal	COVERED	changes_journal.pg	direct predicate on tenant-B mailbox_id returns 0 rows (invisible under FORCE)	SET LOCAL ROLE setjoin_app; two-tenant GUC=A proof (also journal_op.pg: cross-mailbox write silently skipped under setjoin_app).
-upgrade_recovery_sets	COVERED	transactional_upgrade_control.pg	upgrade_recovery_sets: app role cannot read installation-wide evidence directly	Installation-wide recovery evidence has no direct app policy; SET LOCAL ROLE setjoin_app proves even an authorized admin must use the bounded SECURITY DEFINER reducer/API projection.
-upgrade_restore_proofs	COVERED	transactional_upgrade_control.pg	upgrade_restore_proofs: app role cannot read installation-wide evidence directly	Installation-wide restore evidence has no direct app policy; SET LOCAL ROLE setjoin_app proves even an authorized admin must use the bounded SECURITY DEFINER reducer/API projection.
 task_lists	COVERED	rls_task_lists.pg	stranger / user GUC=C: sees ZERO rows of A''s list	SET LOCAL ROLE setjoin_app; owner/member/stranger three-way GUC proof (shared task lists Phase 1, V112).
 task_list_members	COVERED	rls_task_lists.pg	stranger / user GUC=C: sees ZERO roster rows	SET LOCAL ROLE setjoin_app; owner/member/stranger three-way GUC proof + member-arm read-only WITH CHECK violation (shared task lists Phase 1, V112).
 
@@ -156,14 +154,6 @@ migration_thread_reconcile_jobs	COVERED	migration_source_identity.pg	migration t
 mail_work_action_links	COVERED	mail_work_internal_actions.pg	mail work action links hide another principal	V205 immutable internal-action associations deny an unrelated principal under the real app role.
 mail_work_sla_policies	COVERED	mail_work_business_time.pg	mail work SLA policies hide another principal	V206 mailbox business calendars deny a principal after its delegated read authority is removed.
 identity_job_results	COVERED	rls_identity_model.pg	identity_job_results hides both principals result evidence from setjoin_app	Identity I6/I7 V167 — bounded per-person job evidence; two-principal SET LOCAL ROLE denial.
-upgrade_control_state	COVERED	transactional_upgrade_role.pg	setjoin_app cannot read upgrade_control_state	U0 V178 — singleton installation control is reducer-only and deny-all to the app role.
-upgrade_release_catalog	COVERED	transactional_upgrade_role.pg	setjoin_app cannot read upgrade_release_catalog	U0 V178 — signed global release metadata is reducer-only and deny-all to the app role.
-upgrade_readiness	COVERED	transactional_upgrade_role.pg	setjoin_app cannot read upgrade_readiness	U0 V178 — manifest-bound global readiness is reducer-only and deny-all to the app role.
-upgrade_challenges	COVERED	transactional_upgrade_role.pg	setjoin_app cannot read upgrade_challenges	U0 V178 — step-up challenge evidence is available only through SECURITY DEFINER reducers.
-upgrade_elevations	COVERED	transactional_upgrade_role.pg	setjoin_app cannot read upgrade_elevations	U0 V178 — one-use AAL2 evidence is available only through SECURITY DEFINER reducers.
-upgrade_intents	COVERED	transactional_upgrade_role.pg	setjoin_app cannot read upgrade_intents	U0 V178 — upgrade intent state is available only through bounded reducers.
-upgrade_intent_events	COVERED	transactional_upgrade_role.pg	setjoin_app cannot read upgrade_intent_events	U0 V178 — append-only event evidence is available only through bounded reducers.
-upgrade_schema_migration_evidence	COVERED	transactional_upgrade_role.pg	setjoin_app cannot read upgrade_schema_migration_evidence	U2 V178 — owner-only migration evidence remains invisible even if the ordinary app table grant exists.
 
 # ── Drive ACL governance (V189–V192). ─────────
 directory_groups	COVERED	directory_group_authority.pg	setjoin_app group RLS rejects stale cross-domain discovery	A stale cross-domain member cannot enumerate the directory group object.
@@ -417,3 +407,7 @@ exchange_assessment_deletion_requests	COVERED	rls_exchange_assessments.pg	outsid
 
 # V328 ContactCard photo provenance.
 blob_dedup_uploads	COVERED	jmap_contact_photo.pg	the original uploader sees only their own accounting	The first uploader sees no dedup receipt for the second user's upload of the same bytes.
+installation_identity	COVERED	backup_recovery_role.pg	setjoin_app cannot read installation_identity	V336 protects installation-wide records from direct application access.
+backup_recovery_sets	COVERED	backup_recovery_role.pg	setjoin_app cannot read backup_recovery_sets	V336 protects installation-wide records from direct application access.
+backup_restore_proofs	COVERED	backup_recovery_role.pg	setjoin_app cannot read backup_restore_proofs	V336 protects installation-wide records from direct application access.
+schema_migration_evidence	COVERED	backup_recovery_role.pg	setjoin_app cannot read schema_migration_evidence	V336 protects installation-wide records from direct application access.

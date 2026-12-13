@@ -36,17 +36,35 @@ fn bare(statement: &[TokenWithSpan], word: &str) -> bool {
 
 fn validate(statement: &[TokenWithSpan]) -> Result<(), &'static str> {
     let words: Vec<_> = statement.iter().filter_map(keyword).collect();
-    let first = words.first().map(String::as_str).ok_or("missing statement")?;
+    let first = words
+        .first()
+        .map(String::as_str)
+        .ok_or("missing statement")?;
     let second = words.get(1).map(String::as_str).unwrap_or_default();
     if matches!(
         first,
-        "BEGIN" | "START" | "COMMIT" | "END" | "ABORT" | "ROLLBACK"
-            | "SAVEPOINT" | "RELEASE" | "PREPARE" | "VACUUM" | "REINDEX"
-            | "CLUSTER" | "CALL" | "COPY" | "DISCARD"
+        "BEGIN"
+            | "START"
+            | "COMMIT"
+            | "END"
+            | "ABORT"
+            | "ROLLBACK"
+            | "SAVEPOINT"
+            | "RELEASE"
+            | "PREPARE"
+            | "VACUUM"
+            | "REINDEX"
+            | "CLUSTER"
+            | "CALL"
+            | "COPY"
+            | "DISCARD"
     ) || matches!(
         (first, second),
         ("ALTER", "SYSTEM")
-            | ("CREATE" | "DROP" | "ALTER", "DATABASE" | "TABLESPACE" | "SUBSCRIPTION")
+            | (
+                "CREATE" | "DROP" | "ALTER",
+                "DATABASE" | "TABLESPACE" | "SUBSCRIPTION"
+            )
             | ("SET", "TRANSACTION" | "SESSION")
     ) || (first == "ALTER" && second == "TYPE" && words.iter().any(|w| w == "ADD"))
         || words.iter().any(|w| w == "CONCURRENTLY")
@@ -67,9 +85,13 @@ pub(crate) fn execution_range(sql: &str) -> Result<(usize, usize), &'static str>
         .collect();
     let (statements, range) = match statements.as_slice() {
         [first, middle @ .., last] if bare(first, "BEGIN") && bare(last, "COMMIT") => {
-            let delimiter = tokens
-                .iter().find(|t| t.token == Token::SemiColon)
-                .ok_or("missing BEGIN delimiter")?;
+            // Empty leading statements must not move the cut before BEGIN.
+            if !bare(&tokens[..1], "BEGIN")
+                || tokens.last().is_none_or(|t| t.token != Token::SemiColon)
+            {
+                return Err("expected an exact BEGIN; ... COMMIT; wrapper");
+            }
+            let delimiter = &tokens[1];
             let start = offset(sql, delimiter.span.end)?;
             let end = offset(sql, last[0].span.start)?;
             (middle, (start, end))

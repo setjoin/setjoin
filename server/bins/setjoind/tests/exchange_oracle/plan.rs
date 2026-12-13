@@ -28,7 +28,6 @@ pub struct Fx {
     pub pub_digest: String,
     pub profile: String,
     pub installation: String,
-    pub inserted_upgrade: bool,
     pub storage: std::sync::Mutex<Option<std::net::SocketAddr>>,
 }
 impl Fx {
@@ -110,24 +109,16 @@ impl Fx {
             let projection=json!({"schemaVersion":"setjoin.exchange.claim-projection/v1","runId":rs[0],"runGeneration":1,"supportCellStale":kind=="stale-cell","rows":[{"capabilityId":"EX-CALENDAR-VISIBILITY","claimState":if kind=="unassessed"{"unassessed"}else{"supported"},"outcomeMapping":"native"}]}).to_string();
             pub_digest=c.query_one("INSERT INTO exchange_assessment_claim_snapshots(run_id,run_generation,registry_digest,support_cell_digest,projection,projection_digest,resolved_by) SELECT id,generation,registry_digest,support_cell_digest,$2::text::jsonb,encode(digest(($2::text::jsonb)::text,'sha256'),'hex'),$3 FROM exchange_assessment_runs WHERE id=$1 RETURNING projection_digest",&[&rs[0],&projection,&b.user]).await?.get(0);
         }
-        let mut inserted_upgrade = false;
-        let mut installation = String::new();
-        if matches!(action, "bundle" | "publish") {
-            let row = c
-                .query_opt(
-                    "SELECT installation_id::text FROM upgrade_control_state WHERE singleton",
-                    &[],
-                )
-                .await?;
-            installation = if let Some(row) = row {
-                row.get(0)
-            } else {
-                inserted_upgrade = true;
-                let id = "00000000-0000-4000-8000-000000000294";
-                c.execute("INSERT INTO upgrade_control_state(singleton,installation_id) VALUES (true,$1::text::uuid)",&[&id]).await?;
-                id.into()
-            };
-        }
+        let installation = if matches!(action, "bundle" | "publish") {
+            c.query_one(
+                "SELECT installation_id::text FROM public.installation_identity_read()",
+                &[],
+            )
+            .await?
+            .get(0)
+        } else {
+            String::new()
+        };
         let spec:String=c.query_one("SELECT jsonb_build_object('supportCellId',support_cell_id,'supportCellDigest',support_cell_digest,'registryVersion',registry_version,'registryDigest',registry_digest,'catalogVersion',catalog_version,'collectorVersion',collector_version)::text FROM exchange_assessment_runs WHERE id=$1",&[&rs[0]]).await?.get(0);
         Ok(Self {
             a,
@@ -147,7 +138,6 @@ impl Fx {
             },
             pub_digest,
             installation,
-            inserted_upgrade,
             storage: std::sync::Mutex::new(None),
         })
     }
@@ -186,13 +176,6 @@ impl Fx {
             &[&self.reason_areas],
         )
         .await?;
-        if self.inserted_upgrade {
-            c.execute(
-                "DELETE FROM upgrade_control_state WHERE installation_id=$1::text::uuid",
-                &[&self.installation],
-            )
-            .await?;
-        }
         fixture::remove(c, &self.a).await?;
         fixture::remove(c, &self.b).await?;
         Ok(())

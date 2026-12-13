@@ -6,7 +6,7 @@ CREATE TEMP TABLE storage_consumers (consumer_type text PRIMARY KEY);
 INSERT INTO storage_consumers VALUES
   ('rbac.jit_activation'), ('mail.external_send'), ('mail.group_moderation'),
   ('drive.share'), ('drive.export'), ('drive.access'), ('guest.invite'),
-  ('identity.transition'), ('mailbox.purge'), ('system_upgrade');
+  ('identity.transition'), ('mailbox.purge');
 SELECT lives_ok(format($q$
     INSERT INTO approval_policies(consumer_type,name,priority,conditions,requires_approval,approver_spec)
     VALUES (%L,'consumer compatibility',9090,'{}',false,'{"kind":"manager"}')
@@ -20,12 +20,12 @@ SELECT throws_ok(format($q$
     INSERT INTO approval_policies(consumer_type,name,priority,conditions,approver_spec)
     VALUES (%L,'retired',9090,'{}','{"kind":"manager"}')
 $q$, consumer), '23514', NULL, 'policy storage rejects ' || consumer)
-  FROM unnest(ARRAY['hr.leave','hr.expense','unknown.consumer']) consumer;
+  FROM unnest(ARRAY['hr.leave','hr.expense','system_upgrade','unknown.consumer']) consumer;
 SELECT throws_ok(format($q$
     INSERT INTO approval_requests(consumer_type,subject,payload,approver_kind,approver_ref,expires_at)
     VALUES (%L,'retired','{}','user',9090,now()+interval '1 hour')
 $q$, consumer), '23514', NULL, 'request storage rejects ' || consumer)
-  FROM unnest(ARRAY['hr.leave','hr.expense','unknown.consumer']) consumer;
+  FROM unnest(ARRAY['hr.leave','hr.expense','system_upgrade','unknown.consumer']) consumer;
 SELECT ok(to_regprocedure('public.hr_request_create(bigint,text,jsonb)') IS NULL,
           'retired submission reducer cannot be called');
 SELECT ok(to_regprocedure('public.hr_approval_decide(bigint,bigint,text,text)') IS NULL,

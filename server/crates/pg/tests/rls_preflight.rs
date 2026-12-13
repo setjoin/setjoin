@@ -7,6 +7,7 @@
 //! Runs strictly against a disposable database (`mailserver_e2e_545`) cloned
 //! from `mailserver_test` and cleans up all temporary DB/role state unconditionally.
 
+use futures_util::FutureExt;
 use setjoin_pg::rls_preflight::{
     inspect_rls_posture_client, provision_roles_and_verify_client, rewrite_dsn_credentials,
     PostureContext,
@@ -68,36 +69,33 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
     let admin_dsn = replace_dbname(&test_dsn, "postgres");
     let admin = connect(&admin_dsn).await;
 
-    // Clean any leftover disposable DB, clone TEST_DB_DSN template schema cleanly.
-    let _ = admin
-        .batch_execute(&format!(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{disposable_db}' AND pid <> pg_backend_pid();"
-        ))
-        .await;
+    // Serialize the disposable login fixture across processes. Never replace
+    // an existing password or modify an already configured owner login.
     admin
-        .batch_execute(&format!("DROP DATABASE IF EXISTS {disposable_db};"))
+        .query_one("SELECT pg_advisory_lock(21322, 545)", &[])
         .await
-        .expect("drop old disposable db");
+        .unwrap();
+    let provided_owner = std::env::var("TEST_OWNER_DSN").ok();
+    if provided_owner.is_none() {
+        let dormant: bool = admin.query_one(
+            "SELECT NOT rolcanlogin AND rolpassword IS NULL FROM pg_authid WHERE rolname='setjoin_owner'", &[]
+        ).await.unwrap().get(0);
+        assert!(
+            dormant,
+            "provide TEST_OWNER_DSN for an existing owner credential"
+        );
+    }
     admin
         .batch_execute(&format!(
-            "CREATE DATABASE {disposable_db} TEMPLATE {template_db};"
+            "CREATE DATABASE {disposable_db} OWNER setjoin_owner TEMPLATE {template_db};"
         ))
         .await
         .expect("create disposable db from TEST_DB_DSN template");
 
     let e2e_dsn = replace_dbname(&test_dsn, &disposable_db);
 
-    // Save original setjoin_owner rolcanlogin so we always restore it cleanly.
-    let orig_owner_login: bool = admin
-        .query_one(
-            "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'setjoin_owner'",
-            &[],
-        )
-        .await
-        .expect("read setjoin_owner")
-        .get(0);
-
-    let test_result = async {
+    let mut temporary_owner = false;
+    let run = async {
         let mut super_client = connect(&e2e_dsn).await;
 
         // 1. Introduce drift on one canonical ARCH-018 scope helper AND check
@@ -111,9 +109,10 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
             .await
             .expect("inject scope helper drift");
 
-        let drifted = inspect_rls_posture_client(&super_client, PostureContext::OperatorOwner, None)
-            .await
-            .expect("inspect drifted posture");
+        let drifted =
+            inspect_rls_posture_client(&super_client, PostureContext::OperatorOwner, None)
+                .await
+                .expect("inspect drifted posture");
         assert!(
             drifted
                 .scope_helpers_drifted
@@ -166,7 +165,7 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
                 "DO $$
                 DECLARE r record;
                 BEGIN
-                  ALTER SCHEMA public OWNER TO setjoin_owner;
+                  ALTER SCHEMA public OWNER TO pg_database_owner;
                   FOR r IN
                     SELECT c.oid, c.relkind
                     FROM pg_class c
@@ -211,15 +210,47 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
                 END $$;
                 ALTER MATERIALIZED VIEW public.antiphish_contact_graph OWNER TO setjoin_worker;
                 ALTER FUNCTION public.drive_member_role(bigint,bigint) OWNER TO setjoin_owner;
-                GRANT EXECUTE ON FUNCTION public.drive_member_role(bigint,bigint) TO PUBLIC;
-                ALTER ROLE setjoin_owner WITH LOGIN PASSWORD 'e2e_owner_tmp_pw';",
+                GRANT EXECUTE ON FUNCTION public.drive_member_role(bigint,bigint) TO PUBLIC;",
             )
             .await
             .expect("prepare non-superuser setjoin_owner fixture");
 
-        let owner_dsn =
-            rewrite_dsn_credentials(&e2e_dsn, "setjoin_owner", "e2e_owner_tmp_pw").unwrap();
+        let owner_dsn = if let Some(dsn) = &provided_owner {
+            replace_dbname(dsn, &disposable_db)
+        } else {
+            let password: String = admin
+                .query_one("SELECT gen_random_uuid()::text", &[])
+                .await
+                .unwrap()
+                .get(0);
+            admin
+                .batch_execute(&format!(
+                    "ALTER ROLE setjoin_owner LOGIN PASSWORD '{password}'"
+                ))
+                .await
+                .unwrap();
+            temporary_owner = true;
+            rewrite_dsn_credentials(&e2e_dsn, "setjoin_owner", &password).unwrap()
+        };
         let mut owner_client = connect(&owner_dsn).await;
+        let owner_pid: i32 = owner_client
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let same_fixture: bool = super_client
+            .query_one(
+                "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid=$1
+               AND datname=current_database() AND usename='setjoin_owner')",
+                &[&owner_pid],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(
+            same_fixture,
+            "TEST_OWNER_DSN must use the disposable test cluster"
+        );
 
         // Verify pg_authid gating: non-superuser inspect succeeds with has_password = None.
         let pre_owner =
@@ -228,6 +259,8 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
                 .expect("non-superuser inspect_rls_posture");
         assert_eq!(pre_owner.current_role.name, "setjoin_owner");
         assert!(!pre_owner.current_role.rolsuper);
+        assert_eq!(pre_owner.roles.len(), 3);
+        assert!(pre_owner.all_roles_exist_with_expected_attrs());
         assert!(pre_owner.roles.iter().all(|r| r.has_password.is_none()));
         assert!(pre_owner
             .scope_helpers_drifted
@@ -268,6 +301,47 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
             "setjoin_worker must not retain CREATE on schema public after owner-safe pass"
         );
 
+        #[cfg(feature = "operator")]
+        {
+            use setjoin_pg::operator::OperatorConnection;
+            let connect_owner = || OperatorConnection::connect(&owner_dsn);
+            assert!(connect_owner()
+                .await
+                .unwrap()
+                .lock_schema("wrong_database")
+                .await
+                .is_err());
+            let mut locked = connect_owner()
+                .await
+                .unwrap()
+                .lock_schema(&disposable_db)
+                .await
+                .unwrap();
+            let pid = locked.backend_pid();
+            let contender = connect_owner()
+                .await
+                .unwrap()
+                .lock_schema(&disposable_db)
+                .await;
+            assert!(matches!(contender, Err(message) if message.contains("held by another")));
+            assert!(locked.ledger().await.unwrap().pending.is_empty());
+            locked.backup_upgrade_input().await.unwrap();
+            locked.provision_and_verify().await.unwrap();
+            assert_eq!(locked.backend_pid(), pid);
+            let stopped: bool = super_client
+                .query_one(
+                    "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
+                 WHERE pid=$1 AND datname=current_database() AND usename='setjoin_owner'",
+                    &[&pid],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert!(stopped);
+            assert!(locked.ledger().await.is_err());
+            assert!(locked.provision_and_verify().await.is_err());
+        }
+
         // 4. Wave 1.9 (#547): verify BOTH inspect_rls_posture_client AND
         //    inspect_rls_posture_app_pool detect:
         //    (a) ENABLE ROW LEVEL SECURITY without FORCE ROW LEVEL SECURITY, and
@@ -279,8 +353,7 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
         let indirect_app_pw = "rls_app_547_pw";
         super_client
             .batch_execute(&format!(
-                "DROP ROLE IF EXISTS {indirect_app}; \
-                 CREATE ROLE {indirect_app} LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '{indirect_app_pw}'; \
+                "CREATE ROLE {indirect_app} LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '{indirect_app_pw}'; \
                  GRANT USAGE ON SCHEMA public TO {indirect_app}; \
                  CREATE TABLE {unforced_tbl}(id int); \
                  ALTER TABLE {unforced_tbl} ENABLE ROW LEVEL SECURITY; \
@@ -353,14 +426,15 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
 
         drop(owner_client);
         drop(super_client);
-    }
-    .await;
+    };
+    let test_result = std::panic::AssertUnwindSafe(run).catch_unwind().await;
 
     // Unconditional cleanup: restore setjoin_owner attribute & drop disposable DB.
-    if !orig_owner_login {
-        let _ = admin
+    if temporary_owner {
+        admin
             .batch_execute("ALTER ROLE setjoin_owner NOLOGIN PASSWORD NULL;")
-            .await;
+            .await
+            .expect("restore dormant owner");
     }
     let _ = admin
         .batch_execute(&format!(
@@ -371,5 +445,7 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
         .batch_execute(&format!("DROP DATABASE IF EXISTS {disposable_db};"))
         .await;
 
-    test_result
+    if let Err(panic) = test_result {
+        std::panic::resume_unwind(panic);
+    }
 }

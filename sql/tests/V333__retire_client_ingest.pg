@@ -14,7 +14,7 @@ SELECT is((SELECT count(*) FROM pg_catalog.pg_proc
               AND proname ~ '^(mail_recovery_|continuity_)'),
           0::bigint,'all intake and witness overloads are absent');
 SELECT is((SELECT count(*) FROM pg_catalog.pg_attribute
-            WHERE attrelid='public.upgrade_control_state'::regclass
+            WHERE attrelid='public.installation_identity'::regclass
               AND attnum > 0 AND NOT attisdropped
               AND (attname='timeline_generation' OR attname ~ '^continuity_')),
           0::bigint,'no client timeline or rollback fields remain');
@@ -32,11 +32,11 @@ SELECT is(feature_registry_classify('feature.client_recovery_cache'),'unknown',
 SELECT is(feature_registry_classify('feature.client_recovery_ingest'),'unknown',
   'client_recovery_ingest retired in V311');
 
-SELECT ok(EXISTS(SELECT 1 FROM public.upgrade_control_state
+SELECT ok(EXISTS(SELECT 1 FROM public.installation_identity
                   WHERE singleton AND installation_id IS NOT NULL AND timeline_id IS NOT NULL),
           'operator recovery keeps its installation and timeline');
-SELECT has_table('public','upgrade_recovery_sets','operator recovery sets survive');
-SELECT has_table('public','upgrade_restore_proofs','isolated restore evidence survives');
+SELECT has_table('public','backup_recovery_sets','operator recovery sets survive');
+SELECT has_table('public','backup_restore_proofs','isolated restore evidence survives');
 
 SELECT mk_account('retired-intake') AS account_id \gset
 SET LOCAL ROLE setjoin_worker;

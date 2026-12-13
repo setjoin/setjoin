@@ -1,7 +1,7 @@
 -- Lifecycle authority is evaluated after the request row lock, including
 -- for SECURITY DEFINER consumer wrappers.
 BEGIN;
-SELECT plan(35);
+SELECT plan(33);
 SELECT mk_account('approval-owner') AS owner_mb, mk_account('approval-actor') AS actor_mb,
        mk_account('approval-other') AS other_mb \gset
 SELECT user_id AS own FROM mailboxes WHERE id = :owner_mb \gset
@@ -12,7 +12,7 @@ SELECT approval_request_create('guest.invite', :own, 'boundary', '{}', NULL, 'us
 UPDATE approval_requests SET expires_at = now() WHERE id = :due;
 INSERT INTO approval_requests(consumer_type, requester_user_id, subject, payload, approver_kind, approver_ref, expires_at)
 SELECT consumer, :own, 'protected', '{}', 'user', :actor, now() + interval '1 hour'
-FROM unnest(ARRAY['identity.transition','mailbox.purge','system_upgrade']) consumer;
+FROM unnest(ARRAY['identity.transition','mailbox.purge']) consumer;
 SELECT is((SELECT revision FROM approval_requests WHERE id = :req), 1::bigint, 'a new request starts at revision one');
 SELECT is((SELECT count(*) FROM notify_intents WHERE channel = 'approval_created'
            AND payload::jsonb = jsonb_build_object('request_id', :req, 'consumer_type', 'guest.invite')),
@@ -41,7 +41,7 @@ SELECT throws_ok(format('SELECT approval_request_cancel(%s,%s)', id, :own),
 SELECT throws_ok('SELECT approval_expire_due()', '42501', NULL, 'the sweep requires worker authority');
 RESET ROLE;
 SELECT is((SELECT count(*) FROM approval_requests WHERE requester_user_id = :own AND status = 'pending'),
-          5::bigint, 'denials do not decide, apply or cancel any requests');
+          4::bigint, 'denials do not decide, apply or cancel any requests');
 SELECT is((SELECT count(*) FROM admin_audit_log WHERE target_type = 'approval_request' AND target_id = :req
              AND action <> 'approval_created'), 0::bigint, 'denials leave no other audit for this request');
 UPDATE users SET enabled = false WHERE id = :actor;
@@ -70,7 +70,7 @@ SELECT throws_ok('SELECT approval_expire_due()', 'P0001', 'late approval event f
                  'queue failure rejects the worker expiry');
 DROP TRIGGER fail_decision_enqueue ON notify_intents;
 SELECT is((SELECT count(*) FROM approval_requests WHERE requester_user_id = :own AND status = 'pending'),
-          5::bigint, 'failed commands leave all existing requests pending and create none');
+          4::bigint, 'failed commands leave all existing requests pending and create none');
 SELECT is((SELECT revision FROM approval_requests WHERE id = :req), 1::bigint,
           'failed commands do not move the live request revision');
 SELECT is((SELECT count(*) FROM admin_audit_log WHERE target_type = 'approval_request'

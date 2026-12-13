@@ -75,7 +75,10 @@ fn a_malformed_version_identifies_the_offending_file() -> io::Result<()> {
 fn migration_cannot_end_the_callers_transaction() -> io::Result<()> {
     let root = source_tree()?;
     let path = root.path().join("sql/dbschema/V002__transaction.sql");
-    fs::write(path, "SELECT 1; /* nested /* COMMIT; */ comment */ COMMIT; SELECT 2;")?;
+    fs::write(
+        path,
+        "SELECT 1; /* nested /* COMMIT; */ comment */ COMMIT; SELECT 2;",
+    )?;
     let error = generator::migration_source(root.path()).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(error.to_string().contains("V002__transaction.sql"));
@@ -90,7 +93,10 @@ fn removes_exactly_one_outer_pair_and_keeps_body_bytes() {
     let wrapped = format!("/* 前言 */ BeGiN /* x */;{body}cOmMiT; -- trailer");
     let (start, end) = generator::migration::execution_range(&wrapped).unwrap();
     assert_eq!(&wrapped[start..end], body);
-    assert_eq!(generator::migration::execution_range(body), Ok((0, body.len())));
+    assert_eq!(
+        generator::migration::execution_range(body),
+        Ok((0, body.len()))
+    );
 }
 
 #[test]
@@ -107,6 +113,8 @@ fn rejects_unbalanced_framing_and_nontransactional_work() {
         "ABORT;",
         "PREPARE TRANSACTION 'x';",
         "BEGIN; COMMIT;",
+        "; BEGIN; SELECT 1; COMMIT;",
+        "BEGIN; SELECT 1; COMMIT",
         "ALTER SYSTEM SET search_path = public;",
         "VACUUM;",
         "CREATE INDEX CONCURRENTLY ix ON t(c);",
@@ -123,7 +131,9 @@ fn rejects_unbalanced_framing_and_nontransactional_work() {
 #[test]
 fn historical_ledger_gaps_are_not_migrations() {
     use setjoin_schema::{compare_ledger, migration_body, MIGRATIONS};
-    let mut versions: Vec<i32> = (1..=334).filter(|v| !matches!(v, 136 | 228 | 230 | 231)).collect();
+    let mut versions: Vec<i32> = (1..=336)
+        .filter(|v| !matches!(v, 136 | 228 | 230 | 231))
+        .collect();
     let prefix = compare_ledger(&versions[..135]).unwrap();
     assert_eq!(prefix.current, 135);
     assert!(prefix.pending[0].starts_with("V137__"));
@@ -131,7 +141,19 @@ fn historical_ledger_gaps_are_not_migrations() {
     assert!(compare_ledger(&[1, 2, 2]).is_err());
     assert!(compare_ledger(&[1, 3, 2]).is_err());
     assert!(compare_ledger(&[1, 999999]).is_err());
-    assert!(compare_ledger(&versions).is_ok());
+    assert_eq!(MIGRATIONS.len(), 332);
+    let state = compare_ledger(&versions).unwrap();
+    assert_eq!((state.current, state.expected), (336, 336));
+    assert!(state.pending.is_empty());
+    let mut missing = versions.clone();
+    missing.remove(177);
+    assert!(compare_ledger(&missing).is_err());
+    versions.push(337);
+    assert!(matches!(
+        compare_ledger(&versions),
+        Err(setjoin_schema::LedgerError::Ahead { .. })
+    ));
+    versions.pop();
     versions.insert(135, 136);
     assert!(compare_ledger(&versions).is_err());
     assert!(migration_body(1).is_none());
@@ -143,4 +165,74 @@ fn historical_ledger_gaps_are_not_migrations() {
             assert_ne!(body.len(), sql.len(), "{name}");
         }
     }
+}
+
+#[test]
+fn external_manifest_rescans_backdated_checkouts_with_a_shared_target() -> io::Result<()> {
+    use std::process::Command;
+
+    let cwd = tempfile::tempdir()?;
+    let first = source_tree()?;
+    let second = source_tree()?;
+    for (root, head) in [(&first, 2), (&second, 3)] {
+        let pkg = root.path().join("server/crates/schema");
+        fs::create_dir_all(pkg.join("src"))?;
+        fs::create_dir(root.path().join("scripts"))?;
+        fs::write(
+            root.path().join("scripts/provision-roles.sql"),
+            format!("-- === SETJOIN_PROVISION_ROLES_DB_LOCAL_PASS ===\nSELECT {head};"),
+        )?;
+        for version in 2..=head {
+            fs::write(
+                root.path()
+                    .join(format!("sql/dbschema/V{version}__step.sql")),
+                format!("SELECT {version};"),
+            )?;
+        }
+        for file in ["build.rs", "migration.rs"] {
+            fs::copy(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file),
+                pkg.join(file),
+            )?;
+        }
+        let dependencies = include_str!("../Cargo.toml")
+            .split("[build-dependencies]")
+            .nth(1)
+            .unwrap()
+            .split("[dev-dependencies]")
+            .next()
+            .unwrap();
+        fs::write(pkg.join("Cargo.toml"), format!(
+            "[package]\nname='catalog-probe'\nversion='0.0.0'\nedition='2021'\n[build-dependencies]\n{dependencies}"
+        ))?;
+        fs::write(
+            pkg.join("src/main.rs"),
+            r#"
+            include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
+            include!(concat!(env!("OUT_DIR"), "/provision_roles.rs"));
+            fn main() {
+                let &(version, _, sql) = MIGRATIONS.last().unwrap();
+                assert!(PROVISION_ROLES_DB_LOCAL_SQL.ends_with(sql));
+                print!("{version}");
+            }
+        "#,
+        )?;
+    }
+    // Both source trees already exist before the first build. No mtime
+    // changes can rescue a stale cache on either subsequent invocation.
+    for (root, expected) in [(&first, "2"), (&second, "3"), (&first, "2")] {
+        let output = Command::new(env!("CARGO"))
+            .current_dir(cwd.path())
+            .env("CARGO_TARGET_DIR", cwd.path().join("target"))
+            .args(["run", "--offline", "--quiet", "--manifest-path"])
+            .arg(root.path().join("server/crates/schema/Cargo.toml"))
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, expected.as_bytes());
+    }
+    Ok(())
 }

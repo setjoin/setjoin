@@ -10,6 +10,22 @@ All business logic for the mail server lives in these PostgreSQL stored procedur
 
 ## Function Index
 
+### Backup recovery
+
+V336 delivers the following functions as a unit in `backup_recovery.sql`.
+All four actor-facing functions require an enabled, unconfined administrator
+with live organization-wide `system.upgrade`. The server supplies the actor.
+
+| Function | File | Purpose | Key parameters | Effects |
+| --- | --- | --- | --- | --- |
+| `installation_identity_read` | backup_recovery.sql | Read the installation and timeline UUIDs for Exchange and operators | none | Read only |
+| `backup_require_authority` | backup_recovery.sql | Check authority inside the worker-owned functions | actor | Raises BZ250 on refusal |
+| `backup_recovery_context_read` | backup_recovery.sql | Read identity, schema, counts and sample IDs | actor | Read only |
+| `backup_recovery_set_record` | backup_recovery.sql | Store verified evidence or replay an exact active tuple | actor, set, timeline, release, schema, digest, checks, signed lifetime | Core audit and `backup_recovery_set_changed` on insert |
+| `backup_recovery_set_read` | backup_recovery.sql | Read an explicit set or the newest on this timeline, including freshness and latest proof | actor, optional set | Read only |
+| `backup_restore_proof_record` | backup_recovery.sql | Store a separate isolated rehearsal | actor, proof, set, target, checks, proof time | Core audit and `backup_restore_proof_changed` on insert |
+| `backup_upgrade_input` | backup_recovery.sql | Return current identity and newest matching registration to the locked owner | none | Read only |
+
 ### Feature registry authority
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
@@ -562,7 +578,7 @@ Records which directory members each caller's primary mailbox has been DISCLOSED
 | `approval_resolve_approver` | approval_resolve_approver.sql | Resolve an approver spec and substitute one active delegate for a user. | requester, approver spec | read-only |
 | `approval_request_create` | approval_request_create.sql | Store a caller-scoped request with a resolved approver. Moderation may have an external requester. | consumer, requester, subject, payload, policy, approver kind and reference, TTL, optional domain | revision 1, core audit, `approval_created` |
 | `approval_decide` | approval_decide.sql | Consumer wrappers lock and decide an unexpired pending request. Separate the requester from the reviewer and require the assigned user or active role group. | request, actor, decision, comment | revision, core audit, `approval_decided` |
-| `approval_request_cancel` | approval_request_cancel.sql | Withdraw the requester's pending personal request. System upgrades enter through their dedicated worker-owned command. | request, actor | revision, core audit, `approval_decided` |
+| `approval_request_cancel` | approval_request_cancel.sql | Withdraw the requester's pending personal request. | request, actor | revision, core audit, `approval_decided` |
 | `approval_expire_due` | approval_expire_due.sql | Worker sweeps at most 100 due personal requests, skipping locked rows and applying consumer cleanup. | none | revision, core audit, `approval_decided` |
 
 ### Admin Display Helpers

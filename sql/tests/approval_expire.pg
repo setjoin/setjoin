@@ -77,7 +77,7 @@ INSERT INTO approval_requests
 INSERT INTO approval_requests
   (consumer_type, requester_user_id, subject, payload, approver_kind, approver_ref, expires_at)
 SELECT consumer, 95601, 'dedicated', '{}', 'user', 95602, now() - interval '1 minute'
-FROM unnest(ARRAY['identity.transition','mailbox.purge','system_upgrade']) consumer;
+FROM unnest(ARRAY['identity.transition','mailbox.purge']) consumer;
 
 SET LOCAL ROLE setjoin_worker;
 -- ── Run the reducer ───────────────────────────────────────────────────────────
@@ -138,7 +138,7 @@ SELECT is(
   '(f) guest.invite request expires at equality');
 
 SELECT is((SELECT count(*) FROM approval_requests WHERE subject = 'dedicated' AND status = 'pending'),
-          3::bigint, 'generic sweep leaves dedicated workflow state intact');
+          2::bigint, 'generic sweep leaves dedicated workflow state intact');
 SELECT is((SELECT count(*) FROM approval_requests WHERE status = 'expired' AND revision = 2 AND decided_at IS NOT NULL),
           4::bigint, 'expiry stamps time and advances one revision');
 SELECT is((SELECT count(*) FROM admin_audit_log WHERE action = 'approval_expired' AND user_id IS NULL),

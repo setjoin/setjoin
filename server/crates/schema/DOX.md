@@ -6,6 +6,18 @@ by `mailctl schema` and `setjoind`. The build embeds every
 redirected migration files so archived definitions cannot enter the catalog.
 The two role-provisioning passes come from `scripts/provision-roles.sql`.
 
+`BUILD_VERSION` comes from the workspace package version. `0.0.0` denotes an
+unpublished build. `parse_calver` accepts canonical `YYYY.M.P` release strings
+and returns a numeric `(u16, u8, u16)` tuple for ordering.
+
+The build script rescans the SQL tree every invocation, including fixed-cwd
+`--manifest-path` builds with a shared target and older checkout timestamps.
+It tokenizes SQL to reject interior transaction control and computes byte
+ranges for `migration_body`. V001 remains a psql bootstrap. Hash the untouched
+`MIGRATIONS` bytes, including any outer `BEGIN;` and `COMMIT;`.
+`compare_ledger` requires a nonempty sorted prefix of that catalog. At V336 it
+contains 332 files, with historical gaps at 136, 228, 230 and 231.
+
 The crate opens no database connections. The CLI applies pending migrations
 through `setjoin-pg` and the server checks the compiled version before binding.
 Installers and disposable database builders load all `sql/reducers/*.sql` with

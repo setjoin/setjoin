@@ -17,12 +17,16 @@ pub use schema::{LockedSchema, MigrationEvidence, MigrationRelease, RecoveryCont
 /// Obtain the expected database from the selected explicit owner endpoint.
 /// The connected backend must independently prove its authority.
 pub fn schema_database(dsn: &str) -> Result<String, String> {
-    let config = dsn.parse::<tokio_postgres::Config>()
+    let config = dsn
+        .parse::<tokio_postgres::Config>()
         .map_err(|_| "invalid schema owner DSN".to_owned())?;
     if config.get_user() != Some("setjoin_owner") {
         return Err("schema changes require a dedicated setjoin_owner login".into());
     }
-    config.get_dbname().filter(|name| !name.is_empty()).map(str::to_owned)
+    config
+        .get_dbname()
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
         .ok_or_else(|| "schema owner DSN must name the target database".into())
 }
 
@@ -158,7 +162,7 @@ impl OperatorConnection {
         Ok((user, devices, unreadable))
     }
 
-    /// Owner-only repeatable-read snapshot, kept alive while external pg_dump
+    /// Direct repeatable-read snapshot, kept alive while external pg_dump
     /// imports its exported snapshot identifier.
     pub async fn backup_snapshot(&mut self) -> Result<OperatorSnapshot<'_>, String> {
         let tx = self
@@ -204,7 +208,6 @@ impl OperatorConnection {
             .await
             .map_err(|e| format!("commit restore schema reset: {}", error(e)))
     }
-
 }
 
 // Only standalone operator connections use libpq/pgx credential defaults.

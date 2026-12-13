@@ -125,20 +125,6 @@ END
 $$;
 ALTER ROLE setjoin_worker NOSUPERUSER BYPASSRLS NOCREATEDB NOCREATEROLE;
 
--- setjoin_updater — the host coordinator's narrow database identity. It has no
--- table, sequence, schema-create, role-management, owner, or BYPASSRLS grant.
--- V178 reducer footers grant only the exact claim/progress/complete/read
--- functions needed by the compiled updater. LOGIN is enabled so systemd can
--- supply a dedicated root-readable credential out of band.
-DO $$
-BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'setjoin_updater') THEN
-    CREATE ROLE setjoin_updater LOGIN;
-  END IF;
-END
-$$;
-ALTER ROLE setjoin_updater NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
-
 -- apply_worker_ownership() transfers SECURITY DEFINER reducer ownership from
 -- the migration identity to the isolated BYPASSRLS worker. PostgreSQL permits
 -- ALTER FUNCTION ... OWNER TO only when the current owner can SET ROLE to the
@@ -156,10 +142,6 @@ GRANT setjoin_worker TO setjoin_owner;
 
 GRANT USAGE ON SCHEMA public TO setjoin_app, setjoin_worker;
 
--- USAGE permits resolving the three explicitly granted updater functions; it
--- does not permit creating objects or reading any table.
-GRANT USAGE ON SCHEMA public TO setjoin_updater;
-
 GRANT SELECT, INSERT, UPDATE, DELETE
   ON ALL TABLES IN SCHEMA public
   TO setjoin_app, setjoin_worker;
@@ -172,34 +154,30 @@ GRANT EXECUTE
   ON ALL FUNCTIONS IN SCHEMA public
   TO setjoin_app, setjoin_worker;
 
--- PostgreSQL grants new functions to PUBLIC by default. That would let the
--- narrow updater role execute arbitrary reducers merely through membership in
--- PUBLIC. Remove that ambient capability; app/worker retain their explicit
--- runtime grant above, while the exact updater grant list is restored below.
+-- Keep runtime execution explicit. The exceptions below must follow this pass.
 REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC;
 
-DO $$
-DECLARE
-  v_func regprocedure;
+-- The history and evidence tables must stay protected after the blanket grants.
+DO $recovery_acl$
 BEGIN
-  FOR v_func IN
-    SELECT to_regprocedure(signature)
-      FROM (VALUES
-        ('public.upgrade_intent_claim(bigint,bigint,text,uuid)'),
-        ('public.upgrade_intent_progress(bigint,bigint,text,uuid,text,text,jsonb)'),
-        ('public.upgrade_intent_complete(bigint,bigint,text,uuid,text,text,jsonb)')
-      ) AS exact_updater(signature)
-     WHERE to_regprocedure(signature) IS NOT NULL
-  LOOP
-    EXECUTE format('REVOKE ALL ON FUNCTION %s FROM setjoin_app',v_func::text);
-    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO setjoin_updater',v_func::text);
-  END LOOP;
-  v_func := to_regprocedure('public.upgrade_intent_read(bigint)');
-  IF v_func IS NOT NULL THEN
-    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO setjoin_updater',v_func::text);
-  END IF;
-END
-$$;
+    IF to_regclass('public.upgrade_history') IS NOT NULL THEN
+        REVOKE ALL ON public.upgrade_history FROM PUBLIC, setjoin_app, setjoin_worker;
+        GRANT SELECT ON public.upgrade_history TO setjoin_app, setjoin_worker;
+        REVOKE ALL ON SEQUENCE public.upgrade_history_id_seq FROM PUBLIC, setjoin_app, setjoin_worker;
+    END IF;
+    IF to_regclass('public.installation_identity') IS NOT NULL THEN
+        REVOKE ALL ON public.installation_identity, public.schema_migration_evidence,
+            public.backup_recovery_sets, public.backup_restore_proofs FROM PUBLIC, setjoin_app, setjoin_worker;
+        GRANT SELECT ON public.installation_identity TO setjoin_worker;
+        GRANT SELECT, INSERT ON public.backup_recovery_sets, public.backup_restore_proofs TO setjoin_worker;
+        -- FOR SHARE serializes proof registration with invalidation.
+        GRANT UPDATE(status) ON public.backup_recovery_sets TO setjoin_worker;
+        REVOKE ALL ON FUNCTION public.backup_upgrade_input() FROM PUBLIC, setjoin_app, setjoin_worker;
+        GRANT EXECUTE ON FUNCTION public.backup_upgrade_input() TO setjoin_owner;
+        REVOKE ALL ON FUNCTION public.backup_require_authority(bigint) FROM PUBLIC, setjoin_app;
+    END IF;
+END;
+$recovery_acl$;
 
 -- R4 webhook publication is a cross-tenant worker protocol. Keep the exact
 -- reducer family off the app credential after the broad compatibility grant;

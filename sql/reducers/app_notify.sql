@@ -14,7 +14,7 @@
 --   1. The capture is gated on a SESSION GUC, default OFF. current_setting(
 --      'app.capture_notify', TRUE) returns NULL when unset (the TRUE second arg
 --      suppresses the "unrecognized parameter" error), so production — which
---      never sets it — takes the pg_notify-only branch.
+--      never sets it — only enqueues the durable intent.
 --   2. _test_notify_log exists ONLY in tests/_fixtures.sql (loaded into
 --      mailserver_test only) and is NEVER created by a migration, so it is ABSENT
 --      in production. Even if the GUC were somehow set in prod, the INSERT target
@@ -105,15 +105,6 @@ BEGIN
   IF coalesce(current_setting('app.capture_notify', TRUE), '') = 'on' THEN
     INSERT INTO _test_notify_log(channel, payload, seq)
       VALUES (p_channel, p_payload, nextval('_test_notify_log_seq'));
-  END IF;
-
-  -- Transactional upgrade / recovery transitions run inside setjoin-updater
-  -- while setjoin-server (NotifyIntentDrain) is stopped, so emit
-  -- upgrade_intent_changed directly via pg_notify (rare control-plane event,
-  -- never on a hot user write path).
-  IF p_channel = 'upgrade_intent_changed' THEN
-    PERFORM pg_notify(p_channel, COALESCE(p_payload, ''));
-    RETURN;
   END IF;
 
   PERFORM public.app_notify_enqueue_intent(p_channel, p_payload);

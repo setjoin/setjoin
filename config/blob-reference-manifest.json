@@ -265,7 +265,7 @@
       "reason": "Release binary verification digest, not an S3 blob."
     },
     {
-      "table": "upgrade_schema_migration_evidence",
+      "table": "schema_migration_evidence",
       "column": "migration_sha256",
       "reason": "Schema migration SQL file checksum, not an S3 blob."
     }

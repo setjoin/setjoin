@@ -1,0 +1,98 @@
+-- Registration and proof replay are exact and never extend eligibility.
+BEGIN;
+SELECT plan(35);
+SELECT mk_account('backup-actor') AS actor_mb, mk_account('backup-other') AS other_mb \gset
+SELECT user_id AS actor FROM mailboxes WHERE id=:actor_mb \gset
+SELECT user_id AS other_id FROM mailboxes WHERE id=:other_mb \gset
+INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES (:actor,1,:actor);
+SELECT installation_id, timeline_id, gen_random_uuid() AS sid, gen_random_uuid() AS pid,
+       (SELECT max(version) FROM schema_migrations) AS head,
+       clock_timestamp()-interval '1 minute' AS created, clock_timestamp()+interval '22 hours' AS expires,
+       clock_timestamp() AS proved FROM installation_identity_read() \gset
+\set checks '{"database":true,"databaseRestoreList":true,"blobs":true,"configuration":true,"protectedKey":true,"featureToggles":true,"hmac":true}'
+\set proof '{"isolated":true,"schema":true,"login":true,"mail":true,"blob":true,"productionEndpointsAbsent":true}'
+SELECT set_config('app.current_user_id',:actor::text,true);
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('SELECT backup_recovery_context_read(%s)',:other_id),'BZ250',NULL,'outsider denied context');
+SELECT throws_ok(format('SELECT backup_recovery_set_read(%s)',:other_id),'BZ250',NULL,'outsider denied sets');
+SELECT throws_ok(format('SELECT backup_recovery_set_record(%s,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)',:other_id),
+                 'BZ250',NULL,'outsider denied registration');
+SELECT throws_ok(format('SELECT backup_restore_proof_record(%s,NULL,NULL,NULL,NULL,NULL)',:other_id),
+                 'BZ250',NULL,'outsider denied proof');
+SELECT ok(backup_recovery_context_read(:actor) @> jsonb_build_object('installationId',:'installation_id'::text,
+          'timelineId',:'timeline_id'::text,'schemaVersion',:head),'live authorized installation context');
+SELECT is(backup_recovery_set_read(:actor,:'sid'),NULL::jsonb,'absent registration');
+SELECT format('SELECT backup_recovery_set_record(%s,%L,%L,%L,%s,%L,%L,',:actor,:'sid',:'timeline_id',
+              'test-release',:head,repeat('c',64),:'checks') AS cmd \gset
+SELECT throws_ok(:'cmd'||'clock_timestamp()+interval ''1 second'',clock_timestamp()+interval ''1 hour'')',
+          'BZ251',NULL,'no positive clock skew allowance');
+SELECT throws_ok(:'cmd'||'clock_timestamp()-interval ''24 hours'',clock_timestamp()+interval ''1 second'')',
+          'BZ251',NULL,'age equality is stale');
+SELECT throws_ok(:'cmd'||'now()-interval ''1 hour'',clock_timestamp())','BZ251',NULL,'expiry equality is stale');
+SELECT throws_ok(:'cmd'||'now(),now()+interval ''24 hours 1 microsecond'')','BZ251',NULL,'24 hour ceiling');
+SELECT throws_ok(replace(:'cmd',:'timeline_id',gen_random_uuid()::text)||format('%L,%L)',:'created',:'expires'),
+                 'BZ245',NULL,'cannot register for another timeline');
+SELECT is(backup_recovery_set_record(:actor,:'sid',:'timeline_id','test-release',:head,repeat('c',64),
+          :'checks',:'created',:'expires')->>'replayed','false','fresh registration');
+SELECT is(backup_recovery_set_record(:actor,:'sid',:'timeline_id','test-release',:head,repeat('c',64),
+          :'checks',:'created',:'expires')->>'replayed','true','exact replay');
+SELECT throws_ok(:'cmd'||format('%L,%L)',:'created',:'expires'::timestamptz+interval '1 microsecond'),
+                 'BZ245',NULL,'one microsecond cannot extend a registration');
+SELECT throws_ok(replace(:'cmd','test-release','different')||format('%L,%L)',:'created',:'expires'),
+                 'BZ245',NULL,'source release binding is immutable');
+SELECT ok(backup_recovery_set_read(:actor,:'sid') @> jsonb_build_object('manifestDigest',repeat('c',64),
+          'fresh',true,'createdAt',:'created'::timestamptz,'expiresAt',:'expires'::timestamptz,
+          'restoreProof',NULL),'signed lifetime and independent proof state');
+SELECT format('SELECT backup_restore_proof_record(%s,%L,%L,',:actor,:'pid',:'sid') AS prove \gset
+SELECT throws_ok(:'prove'||format('%L,%L,%L)',:'installation_id',:'proof',:'proved'),
+                 'BZ243',NULL,'reject in-place restore');
+SELECT throws_ok(:'prove'||format('%L,%L,%L)','isolated',:'proof',:'created'::timestamptz-interval '1 microsecond'),
+                 'BZ243',NULL,'reject proof before creation');
+SELECT throws_ok(:'prove'||format('%L,%L,%L)','isolated',:'proof',clock_timestamp()+interval '1 second'),
+                 'BZ251',NULL,'reject future proof');
+SELECT lives_ok(:'prove'||format('%L,%L,%L)','isolated',:'proof',:'proved'),'first isolated restore');
+SELECT lives_ok(:'prove'||format('%L,%L,%L)','isolated',:'proof',:'proved'),'exact restore replay');
+SELECT throws_ok(:'prove'||format('%L,%L,%L)','different',:'proof',:'proved'),'BZ245',NULL,'changed proof replay');
+SELECT is(backup_recovery_set_read(:actor,:'sid')#>>'{restoreProof,staleWarning}','false','fresh rehearsal');
+RESET ROLE;
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE user_id=:actor
+           AND action IN ('backup_recovery_set_verified','backup_restore_proof_recorded')),2::bigint,
+          'one audit per new registration and proof');
+SELECT is((SELECT count(*) FROM notify_intents WHERE channel IN ('backup_recovery_set_changed','backup_restore_proof_changed')
+           AND payload::jsonb->>'recovery_set_id'=:'sid'),2::bigint,'one durable notification per change');
+SET LOCAL ROLE setjoin_owner;
+SELECT is(backup_upgrade_input()->>'recoverySetId',:'sid','locked reader sees matching registration');
+RESET ROLE;
+-- An enqueue failure after the audit must roll the whole registration back.
+CREATE FUNCTION pg_temp.fail_backup_enqueue() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'backup enqueue failed';
+END;
+$$;
+CREATE TRIGGER fail_backup_enqueue AFTER INSERT ON public.notify_intents
+ FOR EACH ROW WHEN (NEW.channel IN ('backup_recovery_set_changed','backup_restore_proof_changed'))
+ EXECUTE FUNCTION pg_temp.fail_backup_enqueue();
+SELECT gen_random_uuid() AS fail_id \gset
+SELECT throws_ok(replace(replace(:'cmd',:'sid',:'fail_id'),repeat('c',64),repeat('d',64))
+                 ||format('%L,%L)',:'created',:'expires'),'P0001','backup enqueue failed','set enqueue fault');
+SELECT throws_ok(replace(:'prove',:'pid',:'fail_id')||format('%L,%L,%L)','other',:'proof',:'proved'),
+                 'P0001','backup enqueue failed','proof enqueue fault');
+DROP TRIGGER fail_backup_enqueue ON public.notify_intents;
+SELECT ok(NOT EXISTS (SELECT FROM backup_recovery_sets WHERE recovery_set_id=:'fail_id')
+          AND NOT EXISTS (SELECT FROM backup_restore_proofs WHERE proof_id=:'fail_id'),
+          'failed notifications roll back both kinds of evidence');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE user_id=:actor
+           AND action IN ('backup_recovery_set_verified','backup_restore_proof_recorded')),2::bigint,
+          'failed notifications roll back audits');
+UPDATE backup_recovery_sets SET status='invalidated' WHERE recovery_set_id=:'sid';
+SELECT throws_ok(:'cmd'||format('%L,%L)',:'created',:'expires'),'BZ245',NULL,'cannot revive invalidated registration');
+SELECT throws_ok(:'prove'||format('%L,%L,%L)','isolated',:'proof',:'proved'),'BZ243',NULL,'invalidated proof replay');
+SELECT is(backup_recovery_set_read(:actor,:'sid')->>'fresh','false','invalidated registration stays stale');
+UPDATE backup_recovery_sets SET created_at=now()-interval '92 days',expires_at=now()-interval '91 days'
+ WHERE recovery_set_id=:'sid';
+UPDATE backup_restore_proofs SET proved_at=now()-interval '91 days' WHERE proof_id=:'pid';
+SELECT is(backup_recovery_set_read(:actor,:'sid')#>>'{restoreProof,staleWarning}','true','90 day warning');
+UPDATE users SET enabled=false WHERE id=:actor;
+SELECT throws_ok(format('SELECT backup_recovery_set_read(%s)',:actor),'BZ250',NULL,'disabled admin loses access');
+SELECT * FROM finish();
+ROLLBACK;

@@ -725,24 +725,18 @@ plan's contiguous source/link/transition range is shifted by one.
 | **BZ240** | `identity_idempotency_conflict` | Idempotency key was reused with a different canonical request digest | transition request/retry/rollback | `operation` |
 | **BZ241** | `identity_argument_invalid` | A normalized-identity reducer received malformed, missing, out-of-range, or internally inconsistent request arguments before target lookup or state evaluation | identity link/unlink, elevation, media mint, and transition command reducers | `field` |
 
-### BZ242–BZ251 (Transactional Updater U0–U4) {#BZ242}
+### BZ242–BZ251 (application recovery and retired updater codes) {#BZ242}
 
-These codes are the stable reducer/RFC 7807 contract for the web-authorized,
-root-executed updater. Semantic type slugs are carried in bounded HINT JSON;
-the shared classifier supplies the status without exposing SQL text.
+V336 retires BZ242, BZ244, BZ246, BZ247, BZ248 and BZ249 with the transactional updater.
+Keep those numbers reserved. Recovery retains the existing HINT slugs.
 
 | Code | Type Slug | Human Message | Used In | Context Fields |
 |------|-----------|---------------|---------|---------------|
-| **BZ242** | `upgrade_intent_state_conflict` | Intent state, generation, executor lease, or idempotency binding conflicts with the requested command | `upgrade_intent_request/approve/cancel/claim/progress/complete` | `operation`, `from`, `to`, `reason` |
-| **BZ243** | `upgrade_readiness_stale` | Preview, release, readiness, or approval-policy generation is no longer current | preview/challenge/request/claim reducers | `reason`, `operation` |
-| **BZ244** | `upgrade_entitlement_scope` | Enterprise entitlement does not authorize this installation/channel/release/time | `upgrade_preview_payload` | `reason` |
-| **BZ245** | `upgrade_manifest_trust` | Signed manifest evidence is invalid, expired, withdrawn, replayed, equivocated, or unavailable | catalog/readiness/preview reducers | `reason` |
-| **BZ246** | `upgrade_journal_checksum` | Root-owned local journal checksum, version, or manifest binding does not reconcile | updater journal/reconcile | `step`, `expectedDigest`, `actualDigest` |
-| **BZ247** | `upgrade_recovery_set_missing` | Required application recovery point is missing, stale, incomplete, or unverifiable | recovery gate | `recoverySetId`, `reason` |
-| **BZ248** | `upgrade_rollback_unavailable` | Executable prior-release rollback is outside the signed compatibility boundary | rollback gate | `boundary`, `reason` |
-| **BZ249** | `upgrade_recovery_required` | Automated rollback cannot restore readiness and has stopped for operator recovery | completion/status | `intentId`, `runbook` |
-| **BZ250** | `upgrade_authorization_invalid` | Global `system.upgrade` authority, independent approver, or fresh one-use AAL2 elevation is absent or invalid | actor/challenge/request/approval reducers | `remediation` |
-| **BZ251** | `upgrade_argument_invalid` | Updater input is malformed, unbounded, or outside the closed command vocabulary | all upgrade reducers | `field` |
+| **BZ243** | `upgrade_readiness_stale` | Recovery expired during registration or restore proof lacks an eligible set or isolated target | backup_recovery_set_record, backup_restore_proof_record | reason |
+| **BZ245** | `upgrade_manifest_trust` | Timeline mismatch, invalidated registration or conflicting evidence replay | backup_recovery_set_record, backup_restore_proof_record | reason |
+| **BZ250** | `upgrade_authorization_invalid` | Active, unconfined organization-wide system.upgrade permission required | backup_require_authority | — |
+| **BZ251** | `upgrade_argument_invalid` | Invalid identity, checks, digest or timestamps | backup_recovery_set_record, backup_restore_proof_record | field |
+
 ### BZ252–BZ260 (Drive node ACL and directory-group authority) {#BZ252}
 
 | Code | Type Slug | Human Message | Used In | Context Fields |
@@ -913,7 +907,7 @@ membership or resolving delivery failures.
 ## Future Error Codes
 
 Allocations currently extend through **BZ333**. Always check the registry before choosing a code.
-Verify reducer usage and the Rust classifier before allocating (BZ261–BZ263 are Feature Registry Authority; BZ252–BZ260 are Drive node ACL and normalized directory-group authority; BZ242–BZ251 are the Transactional Updater control plane; BZ228–BZ241 are Identity Model Modernization and its registry hardening; BZ227 is Identity Model Modernization I0 federation-pair completeness; BZ224–BZ226 are Guest Accounts G2; BZ209–BZ213 are now registered — Pillar C2 Task 2's
+Verify reducer usage and the Rust classifier before allocating (BZ261–BZ263 are Feature Registry Authority; BZ252–BZ260 are Drive node ACL and normalized directory-group authority; BZ242–BZ251 cover application recovery and retired updater codes; BZ228–BZ241 are Identity Model Modernization and its registry hardening; BZ227 is Identity Model Modernization I0 federation-pair completeness; BZ224–BZ226 are Guest Accounts G2; BZ209–BZ213 are now registered — Pillar C2 Task 2's
 room lifecycle reducers (BZ209/BZ210/BZ211, see the BZ209 section above) and Task 3's outbound room arm
 (BZ212/BZ213, see the BZ212 section above); BZ207/BZ208
 are registered — Pillar C1 Task 8's

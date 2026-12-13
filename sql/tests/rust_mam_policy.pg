@@ -7,7 +7,7 @@ SELECT is((SELECT count(*) FROM pg_proc p
               AND 'search_path=pg_catalog, public, pg_temp'=ANY(p.proconfig)
               AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')
               AND has_function_privilege('setjoin_worker',p.oid,'EXECUTE')
-              AND NOT has_function_privilege('setjoin_updater',p.oid,'EXECUTE')),
+              AND NOT has_function_privilege('public',p.oid,'EXECUTE')),
           8::bigint,'MAM invokers keep ownership, search paths and runtime-only grants');
 CREATE TEMP TABLE mam_receipts AS SELECT * FROM rust_operation_receipts;
 CREATE TEMP TABLE rust_mam_fixture AS SELECT mk_account('rust-mam-writer') AS mailbox;

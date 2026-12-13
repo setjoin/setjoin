@@ -138,20 +138,21 @@ pub async fn run_for_subsystems(
     );
     const PROBE_ERROR: &str = "schema-version probe failed — cannot verify the database schema";
     let versions = match db
-        .run_public_read_pipelined("SELECT version FROM schema_migrations ORDER BY version", &[])
+        .run_public_read_pipelined(
+            "SELECT version FROM schema_migrations ORDER BY version",
+            &[],
+        )
         .await
     {
-        Ok(rows) => rows.iter().map(|row| row.try_get::<_, i32>(0))
-            .collect::<Result<Vec<_>, _>>().map_err(|_| refuse(1, PROBE_ERROR))?,
+        Ok(rows) => rows
+            .iter()
+            .map(|row| row.try_get::<_, i32>(0))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| refuse(1, PROBE_ERROR))?,
         Err(error) if error.sqlstate.as_deref() == Some("42P01") => Vec::new(),
         Err(_) => return Err(refuse(1, PROBE_ERROR)),
     };
-    let expected = setjoin_schema::MIGRATIONS.last().map_or(0, |m| m.0);
-    let actual = versions.last().copied().unwrap_or_default();
-    verify_schema_version(actual, expected, strict_schema)?;
-    if strict_schema && setjoin_schema::compare_ledger(&versions).is_err() {
-        return Err(refuse(1, "incomplete or invalid schema ledger — refusing to start"));
-    }
+    verify_schema_ledger(&versions, strict_schema)?;
     log("INFO", "database schema version verified");
     let store = if subsystems.workers || subsystems.http {
         Some(
@@ -328,6 +329,17 @@ fn verify_registry_state(
             "toggle init failed",
             "toggle registry digest mismatch in strict_schema mode",
         ));
+    }
+    Ok(())
+}
+
+fn verify_schema_ledger(versions: &[i32], strict: bool) -> Result<(), Refusal> {
+    let expected = setjoin_schema::MIGRATIONS.last().map_or(0, |m| m.0);
+    let actual = versions.last().copied().unwrap_or_default();
+    verify_schema_version(actual, expected, strict)?;
+    if strict {
+        setjoin_schema::compare_ledger(versions)
+            .map_err(|_| refuse(1, "incomplete or invalid schema ledger — refusing to start"))?;
     }
     Ok(())
 }
@@ -640,6 +652,16 @@ mod tests {
         assert!(verify_registry_state("enforce", "other", 0, &d, false).is_err());
         assert!(verify_registry_state("enforce", &d, 1, &d, false).is_err());
         assert!(verify_registry_state("bad", &d, 0, &d, false).is_err());
+    }
+
+    #[test]
+    fn strict_schema_checks_every_ledger_row() {
+        let mut versions: Vec<_> = setjoin_schema::MIGRATIONS.iter().map(|m| m.0).collect();
+        assert!(super::verify_schema_ledger(&versions, true).is_ok());
+        versions.remove(1);
+        assert!(super::verify_schema_ledger(&versions, true).is_err());
+        versions.insert(1, 1);
+        assert!(super::verify_schema_ledger(&versions, true).is_err());
     }
 
     #[test]

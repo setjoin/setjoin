@@ -20,16 +20,18 @@ Authentication, threat processing and mail share one schema, one migration chain
 
 ### Upgrade and application recovery
 
-- V178 established the original catalog, approval, intent and event authority.
-  V311 retired its five rollout flags. Never re-enable client intake.
-- V179 adds a durable `upgrade_control_state.timeline_id`, authoritative
-  application recovery sets and isolated restore proofs, plus exact nullable
-  recovery UUID/digest binding on intents. A recovery record must match the
-  current installation timeline, be no older than 24 hours, and carry all seven
-  verified checks (DB, `pg_restore --list`, blobs, configuration, protected key,
-  feature toggles, HMAC). `upgrade_recovery_context_read` returns only aggregate
-  counts and opaque IDs; it never returns content, addresses, configuration,
-  credentials, DSNs, or object keys.
+- [V336](dbschema/V336__retire_transactional_updater.sql) retires the V178 host
+  updater. V311 already removed its rollout flags and client recovery flags.
+  Keep the V154 installation UUID and V179 timeline UUID in `installation_identity`.
+  Exchange reads both via `installation_identity_read()`.
+- [Backup recovery](reducers/README.md#backup-recovery) uses live, unconfined,
+  organization-wide `system.upgrade` permission. Only aggregate counts and
+  opaque sample IDs leave the recovery context. Registration records the
+  verifier's database, restore-list, blob, configuration, protected-key,
+  feature-toggle and HMAC checks. The CLI must still verify signed bytes.
+  A set must satisfy `createdAt <= now < expiresAt <= createdAt + 24 hours`.
+  Replay preserves timestamps and the original recorder. Invalidation is final.
+  An isolated restore proof is a separate record with a warning after 90 days.
 - V333 retires the client ledger, witnesses, staged uploads, incidents and
   receipt verification added in V180–V181. Historical migrations remain
   immutable. Apply V333 and later migrations in a caller-owned transaction
@@ -47,9 +49,9 @@ Authentication, threat processing and mail share one schema, one migration chain
   change atomically on every membership add/remove, then backfills existing rows.
   Mailbox quota recovery sums each live message once; it must never sum tag
   counters because a multi-label message would be charged repeatedly.
-- `transactional_upgrade_control.pg` is the exact state/authority/replay/timeline/
-  recovery contract. Reducers remain the sole business authority; API and updater
-  code may not recreate these decisions.
+- [Recovery tests](tests/backup_recovery.pg) exercise clock boundaries,
+  authority, replay and rollback. [Role tests](tests/backup_recovery_role.pg)
+  check retirement, ownership, grants and FORCE RLS after reload.
 - [Retirement assertions](tests/V333__retire_client_ingest.pg) check the active
   catalog. Also run [blob GC](tests/blob_mark_and_sweep_gc.pg), the direct CLI
   predecessor and rollback cases, and the [restore rehearsal](../docs/guides/RESTORE_REHEARSAL.md).
@@ -1368,29 +1370,27 @@ Tests: `identity_link_entitlement_cutover.pg`, `identity_operations.pg`, and
 `authserver/internal/handlers/identity_resolver_test.go`.
 V176 completes the OIDC Provider authorization-code hand-off. `oidc_auth_requests` gains `done`, `auth_time`, `acr`, and `amr`; creation leaves `user_id` NULL, the authenticated completion route one-shot binds the exact session subject/context only while `done=FALSE AND user_id IS NULL`, and callback/code consumption require a completed, unexpired row. V177 adds the missing generated-code binding: `SaveAuthCode(request_id, code)` stores only `SHA-256(code)` in the unique nullable `code_hash`, and `AuthRequestByCode` resolves that digest before its one-transaction `FOR UPDATE` + DELETE replay fence. The request ID is never accepted as the bearer code, a completion or code cannot be replaced after binding, and neither same-user replay nor a different authenticated user can overwrite a bound request. The table remains UNLOGGED: a crash safely invalidates in-flight login state rather than making it durable authority. DB-backed test: `authserver/internal/federation/oidc_op_test.go::TestOPStorage_AuthorizationRequestCompletionAndConsume`.
 
-### Transactional upgrade control plane (`dbschema/V178__transactional_upgrade_control.sql`, `reducers/upgrade_*.sql`)
+### V336 retirement and migration evidence
 
-V178 adds deployment-bound signed catalog/readiness evidence, five-minute
-step-up challenges and one-use elevations, a one-active-intent partial unique
-index, and append-only exact-generation events. `system.upgrade` plus unconfined
-authority is rechecked live; preview digests bind catalog/readiness/approval
-policy generations, reason, and schedule. Optional `system_upgrade` approval
-preserves independent requester/approver separation. Claim/progress/complete are
-executable only by `setjoin_updater`; the gateway cannot claim host work. Exact
-claim revalidates metadata plus the signed Enterprise `grace_until` boundary;
-once work is claimed, later entitlement time passage cannot strand maintenance.
-Exact
-progress and terminal response-loss retries require the same lease, generation,
-digest, and JSON evidence; changed replays raise BZ242. The owner-only
-`upgrade_schema_migration_evidence` row is committed in the same transaction as
-each signed expand migration. `upgrade_intent_recover` is the only transition
-from updater-authored `recovery_required` to a newly evidenced `rolled_back`.
-All new tables use FORCE
-RLS with no direct role policies. `scripts/provision-roles.sql` creates a
-NOBYPASSRLS/NOCREATE updater, revokes PUBLIC function execution, restores app/
-worker access explicitly, and grants only read/claim/progress/complete/recover to the
-updater. The five rollout flags seed OFF. Tests:
-`transactional_upgrade_control.pg` and `transactional_upgrade_role.pg`.
+Drain writers and reconcile any unfinished host operation before crossing V336.
+Under the direct owner session lock, V336 locks the V335 tables and uses the
+worker role locally for the full inventory. It refuses unresolved intents
+(including `recovery_required`), pending approvals, unlinked approvals still
+marked approved, inconsistent identity and foreign workflow references.
+It archives terminal intents, events, resolved requests and their policies
+as digested row images in `retired_approval_records`. Both live approval
+constraints lose `system_upgrade`. V001 `upgrade_history` stays read-only.
+
+The V178 evidence rows are copied and compared under `setjoin_owner` before
+the old table is dropped. The new `schema_migration_evidence` retains FORCE RLS
+and the original owner policy. The signed V336 row goes into this table
+before commit. Neither runtime role can read it or call `backup_upgrade_input()`.
+Runtime roles lose direct writes to the identity. The worker can insert sets
+and proofs and update set status. The app uses the bounded worker-owned functions.
+Reapply `scripts/provision-roles.sql` after loading reducers. It provisions only
+`setjoin_owner`, `setjoin_app` and `setjoin_worker`. The migration revokes the
+old login's explicit schema grant. Cluster administrators retire its credentials
+and role after checking other databases and dependencies.
 
 ### Mail platform modernization (`dbschema/V195`–`V208`)
 
@@ -1544,7 +1544,7 @@ projection. V227 explicitly enables Drive, Drive History, browser editing, deskt
 local-open and managed delivery for the pre-release product, while compiled missing-row
 fallbacks remain fail closed. It also adds the root-controlled
 `office.insecure_test_transport` seam; reducers restrict it to loopback/host-gateway
-URLs and the updater independently requires one-shot app-only execution. Office lifecycle,
+URLs. Office lifecycle,
 admission, atomic install commit and recovery remain
 reducer-authoritative and are pinned by `tests/office_delivery_control.pg` and
 `tests/office_foundation.pg`. V314 removes the former split revision writer and direct
@@ -1943,6 +1943,7 @@ grep -rn 'CREATE OR REPLACE FUNCTION' sql/reducers/ --include='*.sql' | wc -l
 
 ## Child DOX Index
 
+- [Backup recovery](reducers/README.md#backup-recovery) covers installation identity and operator evidence.
 - [Approval governance](reducers/README.md#approval-governance) covers policy contracts, permissions and consumer-specific execution.
 - [Drive version checkouts](#drive-version-checkouts) cover per-ref saves, hard-lock rejection and soft-lock branching.
 - [JMAP Contacts](reducers/README.md#jmap-contacts) covers contact edits and photo ownership.
@@ -1997,7 +1998,7 @@ once, records a core audit and queues one `approval_policy_changed` intent.
 An error in any of those steps rolls back the command.
 
 Personal decisions also support `drive.access`, which has a separate policy
-administrator. Identity transitions, mailbox purges and system upgrades use
+administrator. Identity transitions and mailbox purges use
 their own commands and authority. Personal submission binds the requester
 and domain to the caller. External group moderation stores a null requester
 and has no personal withdrawal. Assignment snapshots one active delegate at

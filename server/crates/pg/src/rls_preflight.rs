@@ -26,11 +26,7 @@ pub const CANONICAL_ARCH018_SCOPE_HELPERS: &[&str] = &[
 ];
 
 /// Expected cluster-global Setjoin database roles.
-pub const EXPECTED_ROLES: &[&str] = &[
-    "setjoin_app",
-    "setjoin_worker",
-    "setjoin_owner",
-];
+pub const EXPECTED_ROLES: &[&str] = &["setjoin_app", "setjoin_worker", "setjoin_owner"];
 
 /// Release N vs Release N+1 enforcement mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,7 +174,10 @@ impl RlsPreflightReport {
 
     pub fn all_roles_exist_with_expected_attrs(&self) -> bool {
         self.roles.len() == EXPECTED_ROLES.len()
-            && self.roles.iter().all(|r| r.exists && r.attributes_ok)
+            && EXPECTED_ROLES.iter().all(|name| {
+                self.role(name)
+                    .is_some_and(|role| role.exists && role.attributes_ok)
+            })
             && self.owner_has_worker_membership
     }
 
@@ -188,7 +187,11 @@ impl RlsPreflightReport {
 
     /// All findings block Release N+1 startup and schema preflight.
     pub fn fail_closed_errors(&self) -> Vec<String> {
-        self.hard_errors.iter().chain(&self.warnings).cloned().collect()
+        self.hard_errors
+            .iter()
+            .chain(&self.warnings)
+            .cloned()
+            .collect()
     }
 
     fn effective_dsn_roles<'a>(
@@ -1563,13 +1566,42 @@ pub async fn inspect_rls_posture_client(
     Ok(report)
 }
 
+pub(crate) async fn check_schema_session(
+    client: &impl tokio_postgres::GenericClient,
+    pid: i32,
+    database: &str,
+) -> Result<(), String> {
+    let row = client
+        .query_typed_one(
+            "SELECT pg_catalog.pg_backend_pid() = $1 AND current_database() = $2
+                AND current_user = 'setjoin_owner' AND session_user = current_user
+                AND EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = current_user
+                    AND rolcanlogin AND NOT (rolsuper OR rolbypassrls OR rolcreatedb))
+                AND EXISTS (SELECT FROM pg_catalog.pg_locks
+                    WHERE locktype = 'advisory' AND pid = $1 AND granted
+                      AND classid = 21322 AND objid = 21840 AND objsubid = 2
+                      AND mode = 'ExclusiveLock')",
+            &[(&pid, Type::INT4), (&database, Type::TEXT)],
+        )
+        .await
+        .map_err(pg_error)?;
+    if !row.try_get::<_, bool>(0).map_err(pg_error)? {
+        return Err(
+            "lost schema migration lock or owner backend, inspect again on a new direct connection"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Split-pass role/grant provisioner on an [`OperatorConnection`].
 #[cfg(feature = "operator")]
-pub async fn provision_roles_and_verify_operator(
+pub(crate) async fn provision_roles_and_verify_operator(
     conn: &mut OperatorConnection,
-    dsn_roles: Option<DsnRoleSummary>,
+    pid: i32,
+    database: &str,
 ) -> Result<ProvisionReport, String> {
-    provision_roles_and_verify_client(conn.client_mut(), dsn_roles).await
+    provision(conn.client_mut(), None, Some((pid, database))).await
 }
 
 /// Split-pass role/grant provisioner safe for BOTH superuser/CREATEROLE admins
@@ -1593,6 +1625,14 @@ pub async fn provision_roles_and_verify_client(
     client: &mut Client,
     dsn_roles: Option<DsnRoleSummary>,
 ) -> Result<ProvisionReport, String> {
+    provision(client, dsn_roles, None).await
+}
+
+async fn provision(
+    client: &mut Client,
+    dsn_roles: Option<DsnRoleSummary>,
+    locked: Option<(i32, &str)>,
+) -> Result<ProvisionReport, String> {
     let pre = inspect_rls_posture_client(client, PostureContext::OperatorOwner, dsn_roles.clone())
         .await?;
     let (cluster_sql, db_local_sql) = setjoin_schema::provision_roles_passes();
@@ -1602,6 +1642,9 @@ pub async fn provision_roles_and_verify_client(
     let mut pass1_executed = false;
     let mut pass1_attempts = 0u32;
     let roles_ready = pre.all_roles_exist_with_expected_attrs();
+    if locked.is_some() && (pre.current_role.rolsuper || !roles_ready) {
+        return Err("locked schema provisioning requires the three pre-provisioned roles".into());
+    }
     if pre.current_role.rolsuper || (!roles_ready && pre.current_role.rolcreaterole) {
         const MAX_ATTEMPTS: u32 = 6;
         for attempt in 1..=MAX_ATTEMPTS {
@@ -1655,6 +1698,9 @@ pub async fn provision_roles_and_verify_client(
             redact_dsn(&pg_error(e))
         )
     })?;
+    if let Some((pid, database)) = locked {
+        check_schema_session(&tx, pid, database).await?;
+    }
     let worker_already_has_create: bool = tx
         .query_typed(
             "SELECT has_schema_privilege('setjoin_worker', 'public', 'CREATE')",
@@ -1664,9 +1710,15 @@ pub async fn provision_roles_and_verify_client(
         .map_err(|e| redact_dsn(&pg_error(e)))?[0]
         .get(0);
     // The default public schema is owned by pg_database_owner on PG15+.
-    let can_grant_create: bool = tx.query_typed_one(
-        "SELECT has_schema_privilege(current_user,'public','CREATE WITH GRANT OPTION')", &[]
-    ).await.map_err(pg_error)?.try_get(0).map_err(pg_error)?;
+    let can_grant_create: bool = tx
+        .query_typed_one(
+            "SELECT has_schema_privilege(current_user,'public','CREATE WITH GRANT OPTION')",
+            &[],
+        )
+        .await
+        .map_err(pg_error)?
+        .try_get(0)
+        .map_err(pg_error)?;
     let granted_transient_create =
         !pre.current_role.rolsuper && !worker_already_has_create && can_grant_create;
     if granted_transient_create {
@@ -1751,6 +1803,9 @@ pub async fn provision_roles_and_verify_client(
                     redact_dsn(&pg_error(e))
                 )
             })?;
+    }
+    if let Some((pid, database)) = locked {
+        check_schema_session(&tx, pid, database).await?;
     }
     tx.commit().await.map_err(|e| {
         format!(

@@ -39,16 +39,20 @@ pub(crate) fn migration_source(root: &Path) -> io::Result<String> {
     let mut ranges = Vec::new();
     for (version, name, path) in migrations {
         if version <= 0 || ranges.last().is_some_and(|&(v, _, _)| v == version) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData,
-                format!("duplicate or invalid migration version: {name}")));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("duplicate or invalid migration version: {name}"),
+            ));
         }
+        println!("cargo:rerun-if-changed={}", path.display());
         // V001 is a psql bootstrap script. It can never be selected for DDL.
         let (start, end) = if version == 1 {
             (0, 0)
         } else {
             let sql = fs::read_to_string(&path)?;
-            migration::execution_range(&sql).map_err(|reason|
-                io::Error::new(io::ErrorKind::InvalidData, format!("{name}: {reason}")))?
+            migration::execution_range(&sql).map_err(|reason| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("{name}: {reason}"))
+            })?
         };
         ranges.push((version, start, end));
         source.push_str(&format!(
@@ -67,9 +71,14 @@ pub(crate) fn migration_source(root: &Path) -> io::Result<String> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::{env, path::PathBuf};
 
-    // Shared targets can be reused by checkouts whose SQL files predate
-    // the previous build. Its generated include paths belong to that checkout.
-    println!("cargo:rerun-if-env-changed=PWD");
+    // Cargo fingerprints path dependencies relative to the workspace. With a
+    // shared target, fixed caller cwd and backdated inputs, even an absolute
+    // rerun-if-changed can keep watching the *previous* checkout. An absent
+    // input forces catalog discovery on every invocation (including additions).
+    println!(
+        "cargo:rerun-if-changed={}/catalog-rescan",
+        env::var("OUT_DIR")?
+    );
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=migration.rs");
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?).join("../../..");

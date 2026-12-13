@@ -1,6 +1,5 @@
 -- Personal withdrawal is requester-only. Identity transitions and mailbox
--- purges have dedicated cancellation procedures. Upgrade cancellation is
--- called from its own worker-owned command after checking upgrade authority.
+-- purges have dedicated cancellation procedures.
 CREATE OR REPLACE FUNCTION approval_request_cancel(
   p_request_id bigint, p_actor bigint
 ) RETURNS text LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
@@ -9,10 +8,9 @@ DECLARE
 BEGIN
   SELECT consumer_type INTO v_consumer FROM public.approval_requests
    WHERE id = p_request_id AND requester_user_id = p_actor AND status = 'pending'
-     AND ((public.approval_personal_consumer(consumer_type) AND consumer_type <> 'mail.group_moderation'
+     AND public.approval_personal_consumer(consumer_type) AND consumer_type <> 'mail.group_moderation'
            AND (public.rls_caller_is_privileged()
-                OR p_actor = NULLIF(current_setting('app.current_user_id', true), '')::bigint))
-          OR (consumer_type = 'system_upgrade' AND current_user = 'setjoin_worker'))
+                OR p_actor = NULLIF(current_setting('app.current_user_id', true), '')::bigint)
    FOR UPDATE;
 
   UPDATE public.approval_requests

@@ -25,25 +25,32 @@ impl LockedSchema {
         let current = self.ledger().await?.current;
         let query = match current {
             ..178 => return Ok(Vec::new()),
-            178..336 => "SELECT schema_version,release_id,manifest_digest,migration_id,migration_sha256
-                          FROM public.upgrade_schema_migration_evidence ORDER BY schema_version",
-            _ => "SELECT schema_version,release_id,manifest_digest,migration_id,migration_sha256
-                    FROM public.schema_migration_evidence ORDER BY schema_version",
+            178..336 => {
+                "SELECT schema_version,release_id,manifest_digest,migration_id,migration_sha256
+                          FROM public.upgrade_schema_migration_evidence ORDER BY schema_version"
+            }
+            _ => {
+                "SELECT schema_version,release_id,manifest_digest,migration_id,migration_sha256
+                    FROM public.schema_migration_evidence ORDER BY schema_version"
+            }
         };
         let rows = self.db.query(query, &[]).await?;
-        rows.iter().map(|row| {
-            let schema_version = row.try_get(0).map_err(error)?;
-            if schema_version > current || migration_body(schema_version).is_none() {
-                return Err("migration evidence lies outside the installed ledger".into());
-            }
-            Ok(MigrationEvidence {
-                schema_version,
-                release_id: row.try_get(1).map_err(error)?,
-                manifest_digest: row.try_get(2).map_err(error)?,
-                migration_id: row.try_get(3).map_err(error)?,
-                migration_sha256: row.try_get(4).map_err(error)?,
+        self.check_lock().await?;
+        rows.iter()
+            .map(|row| {
+                let schema_version = row.try_get(0).map_err(error)?;
+                if schema_version > current || migration_body(schema_version).is_none() {
+                    return Err("migration evidence lies outside the installed ledger".into());
+                }
+                Ok(MigrationEvidence {
+                    schema_version,
+                    release_id: row.try_get(1).map_err(error)?,
+                    manifest_digest: row.try_get(2).map_err(error)?,
+                    migration_id: row.try_get(3).map_err(error)?,
+                    migration_sha256: row.try_get(4).map_err(error)?,
+                })
             })
-        }).collect()
+            .collect()
     }
 
     /// Commit an exact nonempty prefix of pending files and their provenance
@@ -57,13 +64,17 @@ impl LockedSchema {
     ) -> Result<(), String> {
         let state = self.verify_source().await?;
         let pending = &MIGRATIONS[MIGRATIONS.len() - state.pending.len()..];
-        let batch = pending.get(..versions.len())
-            .filter(|steps| !steps.is_empty() && steps.iter().map(|m| m.0).eq(versions.iter().copied()))
+        let batch = pending
+            .get(..versions.len())
+            .filter(|steps| {
+                !steps.is_empty() && steps.iter().map(|m| m.0).eq(versions.iter().copied())
+            })
             .ok_or("migration batch must be an exact nonempty prefix of the pending catalog")?;
         let tx = self.db.client.transaction().await.map_err(error)?;
         check_session(&tx, self.pid, &self.database).await?;
         tx.batch_execute("LOCK TABLE public.schema_migrations IN SHARE ROW EXCLUSIVE MODE")
-            .await.map_err(error)?;
+            .await
+            .map_err(error)?;
         if read_ledger(&tx).await? != state {
             return Err("schema changed after preflight, inspect again".into());
         }
@@ -72,16 +83,23 @@ impl LockedSchema {
             before_step(version)?;
             check_session(&tx, self.pid, &self.database).await?;
             if let Some(release) = release {
-                let row = tx.query_typed_one(
-                    "SELECT pg_catalog.clock_timestamp() < $1",
-                    &[(&release.valid_until, Type::TIMESTAMPTZ)]
-                ).await.map_err(error)?;
-                if !row.try_get::<_,bool>(0).map_err(error)? {
+                let row = tx
+                    .query_typed_one(
+                        "SELECT pg_catalog.clock_timestamp() < $1",
+                        &[(&release.valid_until, Type::TIMESTAMPTZ)],
+                    )
+                    .await
+                    .map_err(error)?;
+                if !row.try_get::<_, bool>(0).map_err(error)? {
                     return Err("release or recovery evidence expired before migration".into());
                 }
             }
-            tx.batch_execute(sql).await.map_err(|e|
-                format!("{name} failed (rolled back, schema unchanged): {}", error(e)))?;
+            tx.batch_execute(sql).await.map_err(|e| {
+                format!(
+                    "{name} failed (rolled back, schema unchanged): {}",
+                    error(e)
+                )
+            })?;
             check_session(&tx, self.pid, &self.database).await?;
             if read_ledger(&tx).await?.current != version {
                 return Err(format!("{name} recorded the wrong schema version"));
@@ -90,6 +108,7 @@ impl LockedSchema {
                 record(&tx, release, version, name, raw.as_bytes()).await?;
             }
         }
+        check_session(&tx, self.pid, &self.database).await?;
         tx.commit().await.map_err(|e|
             format!("migration COMMIT failed, inspect the locked ledger and evidence before retrying: {}", error(e)))?;
         self.check_lock().await
@@ -103,7 +122,7 @@ async fn record(
     name: &str,
     raw: &[u8],
 ) -> Result<(), String> {
-    // V336 renames the table within its transaction. A conflicting row must
+    // V336 moves the evidence within its transaction. A conflicting row must
     // fail, including on a resume. Never replace an existing attestation.
     let (insert, verify) = if version >= 336 {
         (
@@ -125,13 +144,15 @@ async fn record(
         )
     };
     let params: &[crate::Param<'_>] = &[
-        (&version,Type::INT4),
-        (&release.release_id,Type::TEXT),
-        (&release.manifest_digest,Type::TEXT),
-        (&name,Type::TEXT),
-        (&raw,Type::BYTEA),
+        (&version, Type::INT4),
+        (&release.release_id, Type::TEXT),
+        (&release.manifest_digest, Type::TEXT),
+        (&name, Type::TEXT),
+        (&raw, Type::BYTEA),
     ];
     tx.query_typed(insert, params).await.map_err(error)?;
-    tx.query_typed_one(verify, params).await.map_err(|_| format!("{name} migration evidence differs"))?;
+    tx.query_typed_one(verify, params)
+        .await
+        .map_err(|_| format!("{name} migration evidence differs"))?;
     Ok(())
 }
