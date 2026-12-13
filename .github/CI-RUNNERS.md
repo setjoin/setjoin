@@ -85,7 +85,8 @@ when no `server/` file other than `*.md` changed. Otherwise `scripts/ci/precheck
 (rule in its docstring, fixtures in `selftest`, which runs first in the job): every `tests/*.rs` target of each changed
 package and of its normal/build reverse dependents when there are at most 5 of them; for `setjoind` and
 `setjoin-auth` only targets whose test file changed or names a changed test helper or fixture, or whose name matches a
-changed path. The precheck follows direct and indirect uses of shared helpers. In consolidated suites, it
+changed path. A change to a module imported by a standalone test selects that entire binary.
+The precheck follows direct and indirect uses of shared helpers. In consolidated suites, it
 treats private modules as test groups and public modules as helpers by default. For exceptions, put
 `// precheck: cases` or `// precheck: helper` after the module declaration. The archive build verifies
 the groups against the unfiltered nextest list. Above the caps of 30 and 20, only changed or referencing
@@ -113,8 +114,9 @@ duplicated or retried assignment fails the lane. The coverage wrapper publishes 
 sparse profile for every passing selector. The exporter requires the exact profile set
 and all archived executable paths before merging profiles and validating LLVM segments.
 
-The roots job also runs a two-shard smoke test with a planted missing case using the
-pinned nextest image. The aggregate recomputes assignments from the downloaded list,
+The roots job runs a two-shard workspace fixture using the pinned nextest image.
+It checks coverage of a child executable and verifies that a missing case fails the lane.
+The aggregate recomputes assignments from the downloaded list,
 checks completion and log evidence for roots and each shard, and verifies JUnit and
 coverage digests against the source SHA, run and attempt. Rerun all jobs together
 because partial reruns mix attempts. The aggregate checks Rust changed-line coverage

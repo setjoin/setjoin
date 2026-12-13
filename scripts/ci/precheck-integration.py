@@ -134,7 +134,7 @@ def load(meta, root):
     return pkgs
 
 
-def expand_units(pkg_dir, tests, read):
+def expand_units(tests, read):
     """Expand consolidated `suite_*` targets into (target, mod_stem, src_path) units;
     standalone targets become (target, None, src_path). By default, public
     suite modules are shared helpers and private modules own test groups."""
@@ -142,35 +142,38 @@ def expand_units(pkg_dir, tests, read):
     suite_weights = {}
     helpers = {}
     for target, src in sorted(tests.items()):
-        if target.startswith("suite_"):
-            subs = []
-            for rel, visibility, module, annotation in SUITE_MOD.findall(read(src)):
-                if rel.startswith("/") or ".." in rel.split("/") or module == "common":
-                    continue
-                if not rel:
-                    rel = f"{module}.rs"
-                    try:
-                        read(f"{pkg_dir}/tests/{rel}")
-                    except FileNotFoundError:
-                        rel = f"{module}/mod.rs"
-                # Most public imports share fixtures and private imports own cases.
-                # An explicit marker overrides that default without changing visibility.
-                runnable = annotation == "cases" or (not visibility and not annotation)
-                if visibility or not runnable:
-                    helpers[target, module] = f"{pkg_dir}/tests/{rel}"
-                if runnable:
-                    subs.append((rel, module))
-            if subs:
-                suite_weights[target] = len(subs)
-                for rel_file, mod_stem in subs:
-                    units.append((target, mod_stem, f"{pkg_dir}/tests/{rel_file}"))
+        suite = target.startswith("suite_")
+        subs = []
+        base = os.path.dirname(src)
+        for rel, visibility, module, annotation in SUITE_MOD.findall(read(src)):
+            if rel.startswith("/") or ".." in rel.split("/") or module == "common":
                 continue
+            if not rel:
+                rel = f"{module}.rs"
+                try:
+                    read(f"{base}/{rel}")
+                except FileNotFoundError:
+                    rel = f"{module}/mod.rs"
+            path = f"{base}/{rel}"
+            # Standalone binaries run as one unit, including their private helpers.
+            # In consolidated suites a marker can override the visibility default.
+            runnable = suite and (
+                annotation == "cases" or (not visibility and not annotation)
+            )
+            if visibility or not runnable:
+                helpers[target, module] = path
+            if runnable:
+                subs.append((path, module))
+        if subs:
+            suite_weights[target] = len(subs)
+            units.extend((target, module, path) for path, module in subs)
+            continue
         units.append((target, None, src))
     return units, suite_weights, helpers
 
 
 def helper_consumers(changed, helpers, units, read):
-    """Follow suite-local module aliases through shared helpers to runnable tests."""
+    """Follow binary-local module aliases through shared helpers to runnable tests."""
     selected = set()
     for target in {t for (t, _), src in helpers.items() if src in changed}:
         sources = {m: src for (t, m), src in helpers.items() if t == target}
@@ -250,7 +253,7 @@ def select(changed, pkgs, read, heavy=None, max_total_units=None):
         tests = pkgs[n]["tests"]
         if not tests:
             continue
-        units, suite_weights, helpers = expand_units(pkgs[n]["dir"], tests, read)
+        units, suite_weights, helpers = expand_units(tests, read)
         pkg_weights[n] = suite_weights
         cap = heavy.get(n)
         if cap is None:
@@ -405,7 +408,7 @@ def catalog_issues(pkgs, read, compiled):
     """A selectable group must own real cases, and no compiled group may disappear."""
     for name in HEAVY:
         pkg = pkgs[name]
-        units, weights, _ = expand_units(pkg["dir"], pkg["tests"], read)
+        units, weights, _ = expand_units(pkg["tests"], read)
         for target in pkg["tests"]:
             key = f"{name}::{target}"
             cases = compiled.get(key, {}).get("testcases", {})
@@ -522,16 +525,22 @@ def selftest():
         gw_dir + "suite_misc.rs": (
             "pub mod common;\n"
             "mod f16_http; // precheck: helper\n"
+            "pub mod wire_checks;\n"
             '#[path = "fixture_user.rs"]\nmod fixture_user;\n'
             '#[path = "startup.rs"]\nmod startup;\n'
         ),
-        gw_dir + "platform_dns.rs": "mod common;\n",
+        gw_dir + "platform_dns.rs": (
+            "mod common;\nmod dns_checks;\n"
+            '#[path = "wire_checks.rs"]\nmod checks;\n'
+        ),
+        gw_dir + "dns_checks.rs": "pub fn check() {}\n",
+        gw_dir + "wire_checks.rs": "pub fn verify() {}\n",
         gw_dir + "chat_compliance_cases.rs": "use crate::common;\n",
         gw_dir + "compliance_cases.rs": "use crate::common;\n",
         gw_dir
         + "assets/dispatch.rs": 'use crate::common;\nconst D: &str = "tests/static_helpers/cases.rs";\n',
         gw_dir + "identity_self_service.rs": "use crate::common;\n",
-        gw_dir + "fixture_user.rs": 'include_str!("fixtures/request.json");\n',
+        gw_dir + "fixture_user.rs": 'use crate::wire_checks;\ninclude_str!("fixtures/request.json");\n',
         gw_dir + "startup.rs": "use crate::{common, f16_http};\n",
         gw_dir + "f16_http.rs": "pub fn setup() {}\n",
         gw_dir + "support/wire.rs": "use crate::f16_http;\n",
@@ -660,6 +669,24 @@ def selftest():
             "exact-standalone-file",
             [gw + "tests/platform_dns.rs"],
             {"setjoind": [("platform_dns", None)]},
+            None,
+        ),
+        (
+            "standalone-private-helper",
+            [gw + "tests/dns_checks.rs"],
+            {"setjoind": [("platform_dns", None)]},
+            None,
+        ),
+        (
+            "standalone-and-suite-helper",
+            [gw + "tests/wire_checks.rs"],
+            {"setjoind": [("platform_dns", None), ("suite_misc", "fixture_user")]},
+            None,
+        ),
+        (
+            "standalone-helper-and-unrelated-test",
+            [gw + "tests/dns_checks.rs", gw + "tests/startup.rs"],
+            {"setjoind": [("platform_dns", None), ("suite_misc", "startup")]},
             None,
         ),
         (
