@@ -33,6 +33,9 @@
   PUT accepts one typed object up to 1 MiB, rejects unknown fields and writes
   six settings in one statement. An absent exclusion list stores `null`.
 - The audit list accepts `since` in RFC 3339 and a limit of 1..100, default 50.
+  The [HTTP timestamp parser](../../../http-wire/DOX.md#input) rejects empty
+  or malformed values with 400. A supplied bound is inclusive and truncates
+  to microseconds. Omitting the bound keeps the full time range.
   Results use `created_at DESC, id DESC`. Unresolved links retain a null
   `message_id` and a missing `client_ip` becomes `""`. Read failures return
   a 500 problem before any items are sent.

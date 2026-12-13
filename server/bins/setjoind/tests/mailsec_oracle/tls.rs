@@ -606,7 +606,7 @@ fn policy_write(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxErro
     if case.label.starts_with("bad-mode") {
         return fail(&format!(
             "global_mode must be 'enforce' or 'opportunistic', got {}",
-            input["global_mode"].to_string().replace("\\u0001", "\\x01")
+            input["global_mode"]
         ));
     }
     for field in [

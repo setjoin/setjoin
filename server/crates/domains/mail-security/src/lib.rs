@@ -5,8 +5,7 @@
 //! The actor and mailbox come from sealed principals (`UserPrincipal`, `MailboxPrincipal`,
 //! `AdminPermissionProof`); path ids, query strings and bodies name targets but never grant
 //! authority. Permissions and domain scope are resolved live per request via `TxFactory`.
-//! Responses render in `encoding/json` field order (structs) or sorted key order (maps),
-//! HTML-escaped, with the trailing newline of Go's `Encoder`.
+//! The HTTP wire crate defines input validation and Problem Details.
 #![forbid(unsafe_code)]
 pub mod certificate;
 pub mod dlp;
@@ -38,7 +37,7 @@ use sha2::{Digest as _, Sha256};
 
 pub const FAMILY: &str = "F06";
 
-/// Go's `admin.ConsoleScopes[ConsoleMail]` in registration order (`requireMailPerm`, any-of).
+/// Any of these permissions grants mail console access.
 pub const MAIL_CONSOLE: [&str; 5] = [
     "domains.read",
     "queue.read",
@@ -46,7 +45,7 @@ pub const MAIL_CONSOLE: [&str; 5] = [
     "mail.pipeline",
     "mail.security",
 ];
-/// Go's `admin.ConsoleScopes[ConsoleLogs]` (`requireLogsPerm`); org-wide only.
+/// The logs console requires an organization-wide grant.
 pub const LOGS_CONSOLE: [&str; 1] = ["audit.read"];
 /// `requireMailSecurity` (`permissions.PermMailSecurity`).
 pub const MAIL_SECURITY: [&str; 1] = ["mail.security"];
@@ -114,7 +113,7 @@ pub(crate) fn command(name: &'static str) -> ReceiptCommand {
     }
 }
 
-/// Go writes the same durable console-denial audit row, best effort.
+/// Record denied console access in the audit log.
 pub async fn console_denied(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -148,11 +147,11 @@ pub async fn console_denied(
         .await
 }
 
-/// encoding/json HTML escaping of an already rendered document.
+/// Quote a text value as one JSON string.
 pub fn s(text: &str) -> String {
     serde_json::to_string(text).expect("string")
 }
-/// Go's `Encoder` output: escaped, with the trailing newline.
+/// End a rendered JSON response with one newline.
 pub fn done(text: String) -> String {
     text + "\n"
 }

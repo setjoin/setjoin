@@ -11,7 +11,11 @@ from sealed principals
 (`UserPrincipal`, `MailboxPrincipal` capabilities, `AdminPermissionProof`) minted through
 `TxFactory`; path ids, query strings and bodies name targets and never grant authority.
 All SQL statements are static typed `SqlContract` entries in `src/sql.rs` (`SQL_CONTRACTS`).
-Frozen Go is authoritative (ARCH-029/030).
+Under [ARCH-041](../../../../docs/adr/ARCH-041-pre-ga-zero-legacy-and-admin-surface-switches.md),
+the [HTTP input and error contract](../../http-wire/DOX.md) governs validation and
+Problem Details. The [S/MIME](slices/smime.md), [IP rule](slices/threat.md),
+[trace](slices/trace.md) and [link audit](slices/dlp.md) tests cover rejected
+inputs and the resulting database state.
 
 `src/worker` owns the DMARC and TLS report runners, S/MIME trust
 invalidation and spam training. The gateway supplies listener and timer
@@ -137,6 +141,8 @@ each write.
   returns 500 and prevents the audit. A failed `tls_cert_import` audit
   also returns 500. Files already written stay on disk.
 - `PUT /admin/outbound-tls-policy` requires one typed object within 1 MiB.
+  Invalid `global_mode` values return 400 with the mode quoted as a JSON
+  string. The policy and notifications stay unchanged.
   `rust_mailsec_tls_policy_set` upserts three policy fields, optional
   `outbound_tls_pqc_enabled` and the `config_changed` notification together.
   GET defaults missing or malformed values, including `pqc_enabled` to true.
@@ -145,19 +151,19 @@ each write.
 
 ## Slice `trace`
 
-Detail: [slices/trace.md](slices/trace.md) (moved verbatim from this file; #327).
+See [slices/trace.md](slices/trace.md) for #327.
 
 ## Slice `smime`
 
-Detail: [slices/smime.md](slices/smime.md) (moved verbatim from this file; #328).
+See [slices/smime.md](slices/smime.md) for #328.
 
 ## Slice `dlp`
 
-Detail: [slices/dlp.md](slices/dlp.md) (moved verbatim from this file; #325).
+See [slices/dlp.md](slices/dlp.md) for #325.
 
 ## Slice `threat`
 
-Detail: [slices/threat.md](slices/threat.md) (moved verbatim from this file; #326).
+See [slices/threat.md](slices/threat.md) for #326.
 
 ## Slice `dmarc`
 
@@ -183,8 +189,7 @@ Detail: [slices/threat.md](slices/threat.md) (moved verbatim from this file; #32
 
 ## Security fix: quarantine domain scope (#448, #511)
 
-Owner-approved security fix 2026-11-05 (ARCH-029 exception): frozen Go's admin list, stats,
-preview, release and reject had no per-domain filter. They now require `admin_can_reach_perm` over
+Admin list, stats, preview, release and reject require `admin_can_reach_perm` over
 the route's permission (list/stats `MAIL_CONSOLE`, preview `mail.export`, release/reject
 `security.write`) for the owner of the mailbox stored on the quarantine row. Preview, release and
 reject of a foreign row answer exactly like a missing one (404); stats count only reachable rows;
@@ -200,17 +205,6 @@ Native tests check every persisted byte, database rows and signed S3 requests.
 
 ## Delivery batch gauges (#468)
 
-The exact live source while delivery remains in Go (#526, the remaining #351 pipeline) is the `spamStore`
-`*spam.PGModelStore` created in `mailserver/cmd/mailserverd/main.go`, passed to the
-inbound SMTP server and wired by `adminSpamH.SetBatchLoadStats(spamStore.BatchLoadStats)`.
-`mailserver/internal/spam/batchload.go::PGModelStore.BatchLoadStats` reads that store's
-`batchResidentModels`, `batchResidentBytes`, `batchLoadsTotal` and `batchHitsTotal` atomics
-(`store.go`). `recordBatchLoad` increments loads and residency on a successful first load;
-`recordBatchRelease` subtracts residency at reset. Preserve Go's counter defects:
-`BatchScorer.Score` increments only its local hit count (the store's dashboard hits
-stay zero), and resetting several models decrements the store model gauge only once.
-They are not `user_spam_model` aggregates or the Rust trainer's counters.
-
 Rust inbound scoring (#526) now consumes the shared `setjoin-spam` model store.
 The gateway shares `process_stats` between its inbound listeners and the authenticated
 spam dashboard. `smtp_inbound_dashboard` verifies live loads/hits/residency, repeated
@@ -225,16 +219,17 @@ no trust. The private profile uses RustCrypto `der` for canonical tag/length/pri
 reads and RustCrypto NIST curves for public point validity, then `x509-parser` for
 certificate fields. P-224 is pinned to 0.14.0-rc.15: the stable 0.13 line brings
 advisory-affected crypto-bigint; the release candidate shares the patched workspace
-arithmetic graph. No private-key arithmetic or certificate-signature check is added. Field OIDs use Go's
-signed31bit component bound; policy OIDs retain arbitrary-width canonical components
+arithmetic graph. No private-key arithmetic or certificate-signature check is added.
+Field OIDs have a signed 31-bit component bound. Policy OIDs retain
+arbitrary-width canonical components
 (validated with the existing audited byte-regex engine after DER field decoding).
 TLS status and S/MIME import tests derive metadata from public certificate
 fixtures and check the resulting rows and notifications.
 
 `smime::first_certificate_dates` (#494) composes the same parsing profile for
 the mailserver's owned-certificate date hints. It decodes the first PEM block
-without checking its label or trailing bytes, matching Go's ParseCert; it
-returns validity seconds only and grants no trust or signature authority.
+without checking its label or trailing bytes. It returns validity seconds only
+and grants no trust or signature authority.
 
 `smime::first_pem_bytes` (#494) exposes the same first-block decoding for the
 independent private-key parser composed by the gateway. It performs no key

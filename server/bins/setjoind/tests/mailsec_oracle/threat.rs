@@ -733,40 +733,6 @@ fn rules(case: &Case<'_>) -> Result<Reply, BoxError> {
     ))
 }
 
-fn cidr_error(label: &str, input: &str) -> Result<String, BoxError> {
-    let (address, bits) = input.split_once('/').unwrap_or((input, ""));
-    let quote = |s: &str| json!(s).to_string().replace("\\u0001", "\\x01");
-    let invalid = |reason: &str| format!("ParseAddr({}): {reason}", quote(address));
-    let reason = match label {
-        "bad-cidr-empty" | "bad-cidr-nomask" => "no '/'".to_owned(),
-        "bad-cidr-zone" => "IPv6 zones cannot be present in a prefix".to_owned(),
-        "bad-cidr-bits" | "bad-cidr-v6-bits" => "prefix length out of range".to_owned(),
-        "bad-cidr-bits-text" | "bad-cidr-bits-zero-pad" => {
-            format!("bad bits after slash: {}", quote(bits))
-        }
-        "bad-cidr-text" => invalid("unable to parse IP"),
-        "bad-cidr-octet" => invalid("IPv4 field has value >255"),
-        "bad-cidr-leading-zero" => invalid("IPv4 field has octet with leading zero"),
-        "bad-cidr-short" | "bad-cidr-embedded" => invalid("IPv4 address too short"),
-        "bad-cidr-v6" => invalid(r#"multiple :: in address (at ":3")"#),
-        "bad-cidr-unicode" | "bad-cidr-control" => {
-            let last = address
-                .chars()
-                .next_back()
-                .ok_or("missing final character")?;
-            invalid(&format!(
-                "unexpected character (at {})",
-                quote(&last.to_string())
-            ))
-        }
-        _ => return Err("unrecognized CIDR case".into()),
-    };
-    let value = quote(input);
-    Ok(format!(
-        "invalid CIDR {value}: netip.ParsePrefix({value}): {reason}"
-    ))
-}
-
 fn rule_audit(case: &Case<'_>, action: &str, id: i64, before: Value) -> Value {
     json!({"user_id":case.a.user,"ip":"127.0.0.1","action":action,"target_type":"ip_rule","target_id":id,
            "before_state":before,"after_state":null,"notes":""})
@@ -792,11 +758,27 @@ fn create(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
         ));
     }
     let input: Value = serde_json::from_str(&case.req.body)?;
+    // Public validation details identify the field without reflecting raw input.
     if case.label.starts_with("bad-cidr-") {
-        return Ok(bad(&cidr_error(
-            case.label,
-            input["cidr"].as_str().ok_or("missing cidr")?,
-        )?));
+        let detail = match case.label {
+            "bad-cidr-empty" | "bad-cidr-nomask" => "CIDR must include a prefix length",
+            "bad-cidr-bits" => "IPv4 prefix length must be between 0 and 32",
+            "bad-cidr-v6-bits" => "IPv6 prefix length must be between 0 and 128",
+            "bad-cidr-bits-text" | "bad-cidr-bits-zero-pad" => {
+                "CIDR prefix length must be decimal without leading zeros"
+            }
+            "bad-cidr-zone"
+            | "bad-cidr-text"
+            | "bad-cidr-octet"
+            | "bad-cidr-short"
+            | "bad-cidr-leading-zero"
+            | "bad-cidr-unicode"
+            | "bad-cidr-control"
+            | "bad-cidr-v6"
+            | "bad-cidr-embedded" => "CIDR must contain a valid IP address",
+            _ => return Err("unrecognized CIDR case".into()),
+        };
+        return Ok(bad(detail));
     }
     if case.label.starts_with("bad-action") {
         return Ok(bad(&format!(

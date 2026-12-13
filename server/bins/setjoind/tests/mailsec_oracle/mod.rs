@@ -383,7 +383,12 @@ async fn run_inner(
                 for (name, value) in &headers {
                     request = request.header(name.as_str(), value.as_str());
                 }
-                Ok::<_, BoxError>(common::send(address, request.body(common::full(body))?).await)
+                let bytes = if slice == "smime" {
+                    smime::wire_body(label, body)?
+                } else {
+                    body.into_bytes()
+                };
+                Ok::<_, BoxError>(common::send(address, request.body(common::full(bytes))?).await)
             }
         };
         let attempts = if lock.is_some() || label == "repeat" || label.ends_with("-repeat") {

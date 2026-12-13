@@ -7,7 +7,8 @@ use crate::trace as db;
 use hyper::{Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_authz::Authorized;
-use setjoin_http_wire::query::{query_param, query_param_bytes, unescape_percent};
+use setjoin_http_wire::input::time::timestamp;
+use setjoin_http_wire::query::{parse_query, query_param, unescape_percent};
 use setjoin_http_wire::response::status_problem;
 
 pub const DEFAULT_JMAP_BASE: &str = "http://127.0.0.1/jmap/download";
@@ -144,27 +145,26 @@ async fn fetch_header_bytes(config: &TraceConfig, r: &Request<Body>, url: &str) 
     Some(out)
 }
 
-fn bad_text(r: &Request<Body>, name: &str) -> bool {
-    let raw_q = r.uri().query().unwrap_or("");
-    query_param_bytes(raw_q, name).is_some_and(|v| std::str::from_utf8(&v).is_err())
-}
-
 fn filters(r: &Request<Body>) -> Option<db::Filters> {
-    let get = |name: &str| query_param(r.uri().query(), name).unwrap_or_default();
-    if ["from", "to", "subject", "event", "status"]
-        .iter()
-        .any(|n| bad_text(r, n))
-    {
+    let (fields, malformed) = parse_query(r.uri().query());
+    if malformed {
         return None;
     }
+    let get = |name: &str| {
+        fields
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    let text = |name| get(name).unwrap_or_default().to_owned();
     Some(db::Filters {
-        from: get("from"),
-        to: get("to"),
-        subject: get("subject"),
-        event: get("event"),
-        status: get("status"),
-        date_from: get("dateFrom"),
-        date_to: get("dateTo"),
+        from: text("from"),
+        to: text("to"),
+        subject: text("subject"),
+        event: text("event"),
+        status: text("status"),
+        date_from: get("dateFrom").map(timestamp).transpose().ok()?,
+        date_to: get("dateTo").map(timestamp).transpose().ok()?,
     })
 }
 

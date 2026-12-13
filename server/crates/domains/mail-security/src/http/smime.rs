@@ -1,11 +1,11 @@
 //! F06 slice `smime`: HTTP side of the admin S/MIME trust-anchor routes and
 //! the user client-certificate status (#684).
 
-use setjoin_http_wire::response::status_problem;
 use super::{chunked_json_response, segment, unknown_outcome, Action, Body, RequestContext};
 use crate::smime as db;
 use hyper::{Method, Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
+use setjoin_http_wire::response::status_problem;
 use setjoin_pg::CommandOutcome;
 
 pub fn action(method: &Method, path: &str) -> Option<Action> {
@@ -55,8 +55,9 @@ async fn parse_form(r: &mut Request<Body>) -> Result<Form, ()> {
         let file = field.file_name().is_some_and(|n| !n.is_empty());
         let data = field.bytes().await.map_err(|_| ())?;
         match (name.as_deref(), file) {
-            (Some("label"), false) if label.is_none() => {
-                label = Some(String::from_utf8_lossy(&data).into_owned())
+            (Some("label"), false) => {
+                let text = std::str::from_utf8(&data).map_err(|_| ())?;
+                label.get_or_insert_with(|| text.to_owned());
             }
             (Some("cert"), true) if cert.is_none() => cert = Some(data.to_vec()),
             _ => {}

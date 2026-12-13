@@ -150,7 +150,7 @@ pub async fn seed(
     for r in &rows {
         ids.push(insert(owner, a, b, r).await?);
     }
-    if action == "import" && matches!(label, "existing" | "scoped") {
+    if action == "import" && matches!(label, "existing" | "scoped" | "invalid-label-utf8") {
         insert(owner, a, b, &row("old-label", A, None, 1)).await?;
     }
     if action == "import" && label == "scoped-existing" {
@@ -231,6 +231,22 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
                 &mut headers,
                 &[("label", None, "  "), ("cert", Some("ca.pem"), A)],
             ),
+            "invalid-label-utf8" => {
+                // A would be renamed and B inserted if this label reached the reducer.
+                query = "?label=fallback".into();
+                form(
+                    &mut headers,
+                    &[("cert", Some("bundle.pem"), &certs(&[A, B])), ("label", None, "bad-label")],
+                )
+            }
+            "invalid-repeated-label-utf8" => form(
+                &mut headers,
+                &[("label", None, "first"), ("label", None, "bad-label"), ("cert", Some("ca.pem"), A)],
+            ),
+            "invalid-query-label-utf8" => {
+                query = "?label=bad-%E2%82".into();
+                form(&mut headers, &[("cert", Some("ca.pem"), A)])
+            }
             "label-in-query" => {
                 query = "?label=from-query".into();
                 form(
@@ -423,6 +439,16 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
     }
 }
 
+/// Keep the multipart envelope and valid certificate chain intact while
+/// transmitting a truncated three-byte sequence in the text field (#760).
+pub fn wire_body(label: &str, body: String) -> Result<Vec<u8>, BoxError> {
+    if !matches!(label, "invalid-label-utf8" | "invalid-repeated-label-utf8") {
+        return Ok(body.into_bytes());
+    }
+    let (prefix, suffix) = body.split_once("bad-label").ok_or("missing label field")?;
+    Ok([prefix.as_bytes(), b"bad-\xe2\x82", suffix.as_bytes()].concat())
+}
+
 pub(crate) struct Material {
     pem: String,
     pub subject_cn: String,
@@ -520,7 +546,10 @@ pub fn expect(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError>
             },
         ));
     }
-    if matches!(case.label, "bad-query" | "ignored-query") {
+    if matches!(
+        case.label,
+        "bad-query" | "ignored-query" | "invalid-query-label-utf8"
+    ) {
         return Ok(Reply::problem(400, "invalid URL encoding"));
     }
     match case.action {
@@ -582,9 +611,13 @@ fn import(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
     let invalid = || Reply::problem(400, "not a valid PEM certificate");
     let strict;
     let (label, certs): (&str, &[&str]) = match case.label {
-        "not-multipart" | "no-boundary" | "empty-body" | "too-large" | "semicolon-query" => {
-            return Ok(Reply::problem(400, "failed to parse form"))
-        }
+        "not-multipart"
+        | "no-boundary"
+        | "empty-body"
+        | "too-large"
+        | "semicolon-query"
+        | "invalid-label-utf8"
+        | "invalid-repeated-label-utf8" => return Ok(Reply::problem(400, "failed to parse form")),
         "missing-cert" | "cert-not-file" | "empty-file-name" => {
             return Ok(Reply::problem(400, "missing cert file"))
         }

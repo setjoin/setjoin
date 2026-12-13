@@ -1,7 +1,6 @@
 //! F06 slice `dlp`: HTTP side of the DLP pattern list/replace, anti-phishing
 //! configuration and link-protect audit list routes (#684).
 
-use setjoin_http_wire::response::status_problem;
 use super::{
     chunked_json_response, input, unknown_outcome, Action, Body, MailSecurityWorkerPort,
     RequestContext,
@@ -10,9 +9,11 @@ use crate::dlp as db;
 use hyper::{Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_contracts::ids::OperationId;
+use setjoin_http_wire::input::time::timestamp;
 use setjoin_http_wire::input::Object;
 use setjoin_http_wire::input::{read_bounded_json, JsonBodyError};
-use setjoin_http_wire::query::{atoi, query_param};
+use setjoin_http_wire::query::{atoi, parse_query};
+use setjoin_http_wire::response::status_problem;
 use setjoin_pg::CommandOutcome;
 
 fn local_rfc3339(epoch: i64) -> String {
@@ -136,34 +137,29 @@ pub async fn handle(
             }
         }
         Action::LinkAudit => {
-            let get = |name: &str| query_param(r.uri().query(), name).unwrap_or_default();
-            let mut limit = atoi(&get("limit"));
+            let (fields, malformed) = parse_query(r.uri().query());
+            if malformed {
+                return status_problem(400, "invalid query", c.scheme, id);
+            }
+            let get = |name: &str| {
+                fields
+                    .iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.as_str())
+            };
+            let mut limit = atoi(get("limit").unwrap_or_default());
             if limit <= 0 || limit > 100 {
                 limit = 50;
             }
-            let since_text = get("since");
-            let mut since = None;
-            if !since_text.is_empty() {
-                let Ok(parsed) = setjoin_contracts::go_time::parse_rfc3339(&since_text) else {
-                    return status_problem(400, "invalid since format, use RFC 3339", c.scheme, id);
-                };
-                let utc = parsed.utc();
-                if utc.as_second() != -62_135_596_800 || utc.subsec_nanosecond() != 0 {
-                    since = Some(format!(
-                        "{}.{:06}Z",
-                        utc.to_zoned(jiff::tz::TimeZone::UTC)
-                            .strftime("%Y-%m-%dT%H:%M:%S"),
-                        utc.subsec_nanosecond() / 1000
-                    ));
-                }
-            }
-            let rows =
-                match db::audit_list(factory, admin, since.as_deref(), &get("url_hash"), limit)
-                    .await
-                {
-                    Ok(rows) => rows,
-                    Err(_) => return status_problem(500, "database error", c.scheme, id),
-                };
+            let Ok(since) = get("since").map(timestamp).transpose() else {
+                return status_problem(400, "invalid since format, use RFC 3339", c.scheme, id);
+            };
+            let url_hash = get("url_hash").unwrap_or_default();
+            let rows = match db::audit_list(factory, admin, since.as_deref(), url_hash, limit).await
+            {
+                Ok(rows) => rows,
+                Err(_) => return status_problem(500, "database error", c.scheme, id),
+            };
             let s = crate::s;
             let items = rows
                 .iter()

@@ -690,6 +690,16 @@ fn list_query(label: &str) -> String {
         "date-offset" => "?dateFrom=2026-10-01T12:00:05%2B02:00",
         "date-fraction" => "?dateFrom=2026-10-01T10:00:00.4Z&dateTo=2026-10-01T10:00:00.6Z",
         "date-micro" => "?dateFrom=2026-10-02T10:05:00.123456Z&dateTo=2026-10-02T10:05:00.1234569Z",
+        // Both endpoints truncate the UTC range to the exact microsecond of t12.
+        "date-nanos" => {
+            "?dateFrom=2026-10-02T12:05:00.123456789%2B02:00&dateTo=2026-10-02T10:05:00.123456999Z"
+        }
+        "date-comma" => "?dateFrom=2026-10-01T10:00:00Z&dateTo=2026-10-02T10:05:00,123456Z",
+        "date-precision" => "?dateFrom=2026-10-01T10:00:00.1234567890Z",
+        "date-invalid-day" => "?dateFrom=2026-02-30T10:00:00Z",
+        "date-leap-second" => "?dateFrom=2026-10-01T10:00:60Z",
+        "date-missing-zone" => "?dateTo=2026-10-01T10:00:00",
+        "date-empty" => "?dateFrom=",
         "bad-date" => "?dateFrom=yesterday&dateTo=2026-13-01T00:00:00Z",
         "date-space" => "?dateFrom=2026-10-01%2010:00:05Z",
         "date-lower" => "?dateFrom=2026-10-01t10:00:05z",
@@ -894,6 +904,10 @@ fn jmap_body(label: &str) -> Option<Vec<u8>> {
             received("h2.example", "h1.example", "Mon, 02 Oct 2026 10:00:00 +0000"),
         )
         .into_bytes(),
+        "inbound-body-non-utf8" => {
+            // Opaque message bytes and unrelated fields do not enter the trace.
+            b"Subject: \xff\r\nReceived: from a.example by mailserver with SMTP; Mon, 02 Oct 2026 10:00:00 +0000\r\n\r\nbody\xff".to_vec()
+        }
         "inbound-invalid-utf8" => {
             let mut v = b"Received: from a.example by mailserver (\xff\xfe) with SMTP; Mon, 02 Oct 2026 10:00:00 +0000\r\n\r\n".to_vec();
             v.extend_from_slice(b"body\xff");
@@ -1091,7 +1105,10 @@ fn report(case: &Case<'_>) -> Result<Reply, BoxError> {
         "date-to" => &[5, 6, 7, 8, 9, 10],
         "date-range" => &[4, 5, 6, 7, 8],
         "date-fraction" => &[10],
-        "date-micro" => &[12],
+        "date-micro" | "date-nanos" => &[12],
+        "bad-date" | "date-space" | "date-lower" | "date-offset-24" | "date-comma"
+        | "date-precision" | "date-invalid-day" | "date-leap-second" | "date-missing-zone"
+        | "date-empty" => return Ok(Reply::problem(400, "invalid filter")),
         _ => &[14, 13, 12, 11, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
     };
     let (limit, offset) = match case.label {
@@ -1301,6 +1318,7 @@ fn inbound(label: &str) -> Result<Reply, BoxError> {
         | "inbound-no-received"
         | "inbound-hostile"
         | "inbound-space-start"
+        | "inbound-invalid-utf8"
         | "inbound-year-overflow" => Vec::new(),
         "inbound-big" => vec![hop(0, "first.example", "mail.test", day, Some(ten), None)],
         "inbound-folded" => vec![
@@ -1308,10 +1326,10 @@ fn inbound(label: &str) -> Result<Reply, BoxError> {
             "ip":"10.0.0.1","rdns":"x.example","timestamp":ten,"delayMs":null,"tlsActive":false,
             "isOurInfra":true,"parseOk":true,"rawLine":format!("from a.example (x.example [10.0.0.1]) by mailserver with ESMTP id 7; {day}")}),
         ],
-        "inbound-invalid-utf8" => vec![
+        "inbound-body-non-utf8" => vec![
             json!({"index":0,"fromHost":"a.example","byHost":"mailserver","withProtocol":"SMTP",
             "timestamp":ten,"delayMs":null,"tlsActive":false,"isOurInfra":true,"parseOk":true,
-            "rawLine":format!("from a.example by mailserver (\u{fffd}\u{fffd}) with SMTP; {day}")}),
+            "rawLine":format!("from a.example by mailserver with SMTP; {day}")}),
         ],
         "inbound-long-line" => vec![
             json!({"index":0,"fromHost":"a".repeat(253),"timestamp":null,
