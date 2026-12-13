@@ -61,11 +61,23 @@ fn text(status: StatusCode, body: &'static str, allow: Option<&'static str>) -> 
 }
 
 fn problem(status: u16, detail: &str) -> Resp {
+    problem_with_header(status, detail, None)
+}
+
+fn problem_with_header(
+    status: u16,
+    detail: &str,
+    extra: Option<(header::HeaderName, &str)>,
+) -> Resp {
+    let mut b = Response::builder()
+        .status(status)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_TYPE, "application/problem+json");
+    if let Some((name, value)) = extra {
+        b = b.header(name, value);
+    }
     finish_resp(
-        Response::builder()
-            .status(status)
-            .header(header::CACHE_CONTROL, "no-store")
-            .header(header::CONTENT_TYPE, "application/problem+json"),
+        b,
         Full::new(Bytes::from(
             setjoin_http_wire::problem::Problem::new(status, detail).body(),
         )),

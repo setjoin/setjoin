@@ -1,14 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, screen } from "@testing-library/svelte/svelte5";
+import { screen } from "@testing-library/svelte/svelte5";
 import { renderAsUser, resetStores, mockSessionLoad } from "$lib/test-utils";
 import { jmapSession } from "$lib/stores/session";
 const api = vi.hoisted(() => ({
   apps: vi.fn(),
-  install: vi.fn(),
 }));
 vi.mock("$lib/admin/client", () => ({
   adminOfficeAppsGet: api.apps,
-  adminOfficeAppInstall: api.install,
 }));
 import Page from "./+page.svelte";
 
@@ -67,52 +65,85 @@ describe("curated Collabora app", () => {
       operations: [],
     });
   });
-  it("lets apps.manage install without loading or requiring Office permission", async () => {
+
+  it("retires managed install controls even when apps.manage and server install action exist, and gates Office link on office permissions", async () => {
     await renderAsUser(Page, {}, { isAdmin: true });
     grant(["apps.manage"]);
     expect(
-      await screen.findByText("Self-supported test editor"),
+      await screen.findByText("Managed Collabora installation is retired"),
     ).toBeInTheDocument();
-    await fireEvent.click(screen.getByRole("button", { name: "Install" }));
     expect(
-      screen.getByRole("dialog", {
-        name: "Install Collabora CODE test editor",
-      }),
+      screen.getByText(
+        "Ask an Office administrator to configure an externally managed provider in Office settings.",
+      ),
     ).toBeInTheDocument();
-    expect(api.install).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole("link", { name: "Open Office configuration" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Install" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
-  it("shows an explicit view-only state and server-projected revisions", async () => {
+  it("links to /admin/office when office.view is granted and keeps revisions and operation history readable", async () => {
     api.apps.mockResolvedValue({
       app: {
         appId: "collabora-code",
         name: "Collabora CODE",
         channel: "test",
-        managedDeliveryEnabled: true,
+        managedDeliveryEnabled: false,
         allowedActions: [],
         providerReadiness: null,
       },
-      revisions: [{
-        revisionId: "revision-1",
-        revision: 1,
-        providerId: "collabora",
-        state: "active",
-        imageReference: "collabora/code",
-        imageDigest: `sha256:${"a".repeat(64)}`,
-        artifactReceipt: {},
-        runtimeConfig: {},
-        createdAt: "2026-08-25T00:00:00Z",
-        updatedAt: "2026-08-25T00:00:00Z",
-      }],
+      revisions: [
+        {
+          revisionId: "revision-1",
+          revision: 1,
+          providerId: "collabora",
+          state: "active",
+          imageReference: "collabora/code",
+          imageDigest: `sha256:${"a".repeat(64)}`,
+          artifactReceipt: {},
+          runtimeConfig: {},
+          createdAt: "2026-08-25T00:00:00Z",
+          updatedAt: "2026-08-25T00:00:00Z",
+        },
+      ],
       operations: [recoverableOperation],
     });
     await renderAsUser(Page, {}, { isAdmin: true });
-    grant(["apps.view"]);
+    grant(["apps.view", "office.view"]);
 
-    expect(await screen.findByText("You can inspect application state, but you cannot request changes.")).toBeInTheDocument();
-    expect(screen.getByRole("columnheader", { name: "Image digest" })).toBeInTheDocument();
-    expect(screen.getByText("Auto-refreshing active operation")).toBeInTheDocument();
-    expect(screen.getByText("Restore Docker access and recover")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Install" })).not.toBeInTheDocument();
+    expect(
+      await screen.findByText(
+        "You can inspect application state, but you cannot request changes.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Managed Collabora installation is retired"),
+    ).toBeInTheDocument();
+    const officeLink = screen.getByRole("link", {
+      name: "Open Office configuration",
+    });
+    expect(officeLink).toHaveAttribute("href", "/admin/office");
+    expect(
+      screen.getByRole("columnheader", { name: "Image digest" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(`sha256:${"a".repeat(64)}`)).toBeInTheDocument();
+    expect(
+      screen.getByText("Auto-refreshing active operation"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("operation-1")).toBeInTheDocument();
+    expect(
+      screen.getByText("Restore Docker access and recover"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Install" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /recover/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 });

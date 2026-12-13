@@ -43,7 +43,6 @@ INSTANCE_DIR="${TMPDIR:-/tmp}/setjoin-e2e-${DB_NAME}-${GATEWAY_PORT}"
 CONTROL_SOCKET="${E2E_CONTROL_SOCKET:-$INSTANCE_DIR/control.sock}"
 GATEWAY_BIN="${INSTANCE_DIR}/setjoind"
 MAILCTL_BIN="${INSTANCE_DIR}/mailctl"
-UPDATER_BIN="${INSTANCE_DIR}/setjoin-updater"
 LIVEKIT_CONTAINER="setjoin-e2e-livekit-${GATEWAY_PORT}"
 LIVEKIT_MODE="${E2E_MEET_LIVE:-0}"
 if [ "${E2E_BROWSER_COMPLETE:-0}" = "1" ]; then
@@ -342,26 +341,16 @@ if [ "$RUST_PROFILE" = "release" ]; then
 fi
 if [ "${E2E_SKIP_RUST_BUILD:-0}" = "1" ] && \
    [ -x "$RUST_BIN_DIR/setjoind" ] && \
-   [ -x "$RUST_BIN_DIR/mailctl" ] && \
-   { [ "${E2E_MANAGED_OFFICE:-0}" != "1" ] || [ -x "$RUST_BIN_DIR/setjoin-updater" ]; }; then
+   [ -x "$RUST_BIN_DIR/mailctl" ]; then
     echo "[e2e] Using prebuilt Rust binaries from $RUST_BIN_DIR"
 else
     RUST_PKGS=(-p setjoind -p setjoin-mailctl)
-    if [ "${E2E_MANAGED_OFFICE:-0}" = "1" ]; then
-        command -v docker >/dev/null 2>&1 || { echo "ERROR: E2E_MANAGED_OFFICE=1 requires Docker"; exit 1; }
-        RUST_PKGS+=(-p setjoin-updater)
-    fi
     echo "[e2e] Building Rust binaries (${RUST_PROFILE})..."
     (cd "$ROOT/server" && cargo build --locked "${CARGO_PROFILE_ARGS[@]}" "${RUST_PKGS[@]}")
 fi
 install -m 0755 "$RUST_BIN_DIR/setjoind" "$GATEWAY_BIN"
 install -m 0755 "$RUST_BIN_DIR/mailctl" "$MAILCTL_BIN"
 echo "[e2e] mailctl: $MAILCTL_BIN (point specs at it via MAILCTL_BIN)"
-if [ "${E2E_MANAGED_OFFICE:-0}" = "1" ]; then
-    command -v docker >/dev/null 2>&1 || { echo "ERROR: E2E_MANAGED_OFFICE=1 requires Docker"; exit 1; }
-    install -m 0755 "$RUST_BIN_DIR/setjoin-updater" "$UPDATER_BIN"
-    echo "[e2e] updater: $UPDATER_BIN (point specs at it via SETJOIN_UPDATER_BIN)"
-fi
 
 # Normal browser coverage runs in one host. The retained-web-root rehearsal
 # keeps an independent auth node alive while replacing only the HTTP process.

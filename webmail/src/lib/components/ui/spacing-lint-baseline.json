@@ -2372,8 +2372,7 @@
 	],
 	"routes/admin/(system)/apps/+page.svelte": [
 		"max-width: 260px",
-		"max-width: 960px",
-		"min-height: 40px"
+		"max-width: 960px"
 	],
 	"routes/admin/(system)/deploy/+page.svelte": [
 		"gap: 10px",

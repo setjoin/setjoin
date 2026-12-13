@@ -89,7 +89,7 @@ fn authenticate(trust: &Trust, raw: &[u8], sig: &[u8]) -> Result<()> {
     Ok(())
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Release {
     format: String,
@@ -110,7 +110,7 @@ struct Release {
     files: Vec<FileRecord>,
     legacy_sources: Vec<Legacy>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Migration {
     version: i32,
@@ -118,14 +118,14 @@ struct Migration {
     sha256: String,
     impact: Impact,
 }
-#[derive(Deserialize, PartialEq)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum Impact {
     Additive,
     Major,
     Destructive,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileRecord {
     path: String,

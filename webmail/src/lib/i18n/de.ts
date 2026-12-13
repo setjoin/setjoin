@@ -6505,7 +6505,7 @@ const de: Record<string, string> = {
   "admin.office.qualification_complete": "Qualifizierung abgeschlossen",
   "admin.apps.title": "Anwendungen",
   "admin.apps.subtitle":
-    "Kuratierte Kollaborationsdienste installieren, ohne Fachautorität in Container zu verlagern.",
+    "Verlauf kuratierter Kollaborationsdienste einsehen, ohne Fachautorität in Container zu verlagern.",
   "admin.apps.load_failed": "Anwendungen konnten nicht geladen werden.",
   "admin.apps.code_description":
     "Gepinnter Web-Office-Editor für Setjoin WOPI und Drive.",
@@ -6515,37 +6515,20 @@ const de: Record<string, string> = {
   "admin.apps.self_supported": "Selbst unterstützter Test-Editor",
   "admin.apps.runtime": "Laufzeit",
   "admin.apps.source_code": "Quellcode und Hinweise",
-  "admin.apps.office_routing": "Office-Routing und Qualifizierung",
-  "admin.apps.install": "Installieren",
   "admin.apps.operations": "Vorgänge",
   "admin.apps.no_operations": "Noch keine Anwendungsvorgänge.",
-  "admin.apps.install_title": "Collabora CODE Test-Editor installieren",
-  "admin.apps.install_notice":
-    "Die Installation prüft den gepinnten Digest, startet einen nur lokal erreichbaren Docker-Container und endet verbunden-inaktiv.",
-  "admin.apps.flag_required":
-    "Verwaltete CODE-Bereitstellung vor der Installation aktivieren.",
-  "admin.apps.provider_required":
-    "Zuerst einen inaktiven Collabora-Anbieter konfigurieren.",
-  "admin.apps.ingress_mode": "Ingress-Modus",
-  "admin.apps.ingress_wildcard": "Setjoin-Wildcard",
-  "admin.apps.ingress_certificate": "Kunden-Hostname und Zertifikat",
-  "admin.apps.ingress_proxy": "Vorhandener Reverse Proxy",
-  "admin.apps.hostname": "Endgültiger Editor-Hostname",
-  "admin.apps.required":
-    "Anbieter, Hostname und Audit-Grund sind erforderlich.",
-  "admin.apps.install_failed":
-    "Collabora-CODE-Installation konnte nicht angefordert werden.",
-  "admin.apps.installing": "Wird angefordert…",
-  "admin.apps.confirm_install": "Test-Editor installieren",
   "admin.apps.refreshing": "Wird aktualisiert…",
   "admin.apps.auto_refreshing": "Aktiver Vorgang wird automatisch aktualisiert",
   "admin.apps.view_only":
     "Du kannst den Anwendungsstatus einsehen, aber keine Änderungen anfordern.",
   "admin.apps.unknown_failure": "Der Vorgang meldete einen unbekannten Fehler.",
-  "admin.apps.provider_not_ready": "Office-Anbietervoraussetzung nicht bereit",
+  "admin.apps.managed_retired_title":
+    "Verwaltete Collabora-Installation wurde eingestellt",
+  "admin.apps.managed_retired_body":
+    "Setjoin installiert oder verwaltet keine Collabora-CODE-Container mehr über diese Konsole. Konfigurieren Sie stattdessen einen extern verwalteten Office-Anbieter in den Office-Einstellungen; vorhandene Revisionen und Vorgangsverläufe bleiben unten einsehbar.",
   "admin.apps.open_office": "Office-Konfiguration öffnen",
   "admin.apps.contact_office_admin":
-    "Bitte einen Office-Administrator, die Voraussetzung abzuschließen.",
+    "Bitte einen Office-Administrator, einen extern verwalteten Anbieter in den Office-Einstellungen zu konfigurieren.",
   "admin.apps.revisions": "Installierte Revisionen",
   "admin.apps.no_revisions": "Noch keine Anwendungsrevision installiert.",
   "admin.apps.revision": "Revision",

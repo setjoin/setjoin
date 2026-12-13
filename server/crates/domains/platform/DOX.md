@@ -111,7 +111,7 @@ sync with `scripts/api-pinned-prefixes.txt`.
 | `domains` (`src/domains.rs`) | `/admin/domains` list, get, create, update, delete (5) | ON |
 | `alerts` (`src/alerts.rs`) | `/admin/alerts`, `ack`, `unsuppress`, `config` get/put (5) | ON |
 | `monitor` (`src/monitor.rs`) | `/admin/monitor/live`, `/admin/reports/summary` (2) | ON |
-| `apps` (`src/apps.rs`) | `/admin/apps`, `operations`, `recover` (3) | ON |
+| `apps` (`src/apps.rs`) | `GET /admin/apps` (read-only); `operations`, `recover` (410 Gone retired) | ON |
 | `federation` (`src/federation.rs`) | `/admin/federation/peers` list, upsert, delete (3) | ON |
 | `dns` (`src/dns.rs`) | `/admin/dns/records`, `/admin/dns/verify` (2) | ON |
 | `branding` (`src/branding.rs`) | `/admin/branding` get, post (2) | ON |

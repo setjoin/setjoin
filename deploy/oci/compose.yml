@@ -41,6 +41,7 @@ services:
       BACKUP_ACCESS_KEY_FILE: /run/recovery/access
       BACKUP_SECRET_KEY_FILE: /run/recovery/secret
       RECOVERY_SET_HMAC_KEY_FILE: /run/recovery/hmac
+      RECOVERY_PROTECTED_KEY_ID: ${RECOVERY_PROTECTED_KEY_ID:-}
       DB_ENCRYPTION_KEY_FILE: /run/recovery/encryption
     volumes:
       - /opt/setjoin:/opt/setjoin:ro

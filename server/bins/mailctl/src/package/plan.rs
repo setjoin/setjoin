@@ -87,6 +87,16 @@ impl PackagePlan {
         ledger: SchemaState,
         evidence: &[MigrationEvidence],
     ) -> Result<Self> {
+        Self::derive_with(active, p, ledger, evidence, files::historical_release)
+    }
+
+    fn derive_with(
+        active: &Active,
+        p: &Package,
+        ledger: SchemaState,
+        evidence: &[MigrationEvidence],
+        mut load_release: impl FnMut(&str) -> Result<Release>,
+    ) -> Result<Self> {
         let r = &p.release;
         // Candidate/build identity was checked at admission. Re-zip the
         // signed classifications against the catalog at the locked ledger.
@@ -136,17 +146,11 @@ impl PackagePlan {
             if n >= 336 && n <= active.schema {
                 let prior = match history.entry(&e.manifest_digest) {
                     std::collections::btree_map::Entry::Vacant(slot) => {
-                        slot.insert(files::historical_release(&e.manifest_digest)?)
+                        slot.insert(load_release(&e.manifest_digest)?)
                     }
                     std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
                 };
-                if prior.version != e.release_id
-                    || version(&prior.version)? > version(&active.version)?
-                    || e.migration_id != name
-                    || !prior.migrations.iter().any(|m| m.version == n)
-                {
-                    return Err("migration does not belong to the recorded release".into());
-                }
+                check_prior_migration(prior, active, e, n, name)?;
             }
             if !active.legacy
                 && e.release_id == active.version
@@ -187,6 +191,36 @@ impl PackagePlan {
         })
     }
 }
+fn check_prior_migration(
+    prior: &Release,
+    active: &Active,
+    e: &MigrationEvidence,
+    n: i32,
+    name: &str,
+) -> Result<()> {
+    let expected_path = format!("sql/dbschema/{name}");
+    let provenance_matches = if n <= prior.schema_floor {
+        n <= prior.schema_version
+            && prior
+                .files
+                .iter()
+                .any(|f| f.path == expected_path && f.sha256 == e.migration_sha256)
+    } else {
+        prior
+            .migrations
+            .iter()
+            .any(|m| m.version == n && m.file == name && m.sha256 == e.migration_sha256)
+    };
+    if prior.version != e.release_id
+        || version(&prior.version)? > version(&active.version)?
+        || e.migration_id != name
+        || !provenance_matches
+    {
+        return Err("migration does not belong to the recorded release".into());
+    }
+    Ok(())
+}
+
 fn crossings(active: &Active, r: &Release) -> Result<(Vec<i32>, Vec<String>)> {
     let mut steps = Vec::new();
     for m in &r.migrations {
@@ -329,5 +363,157 @@ mod tests {
         assert_eq!(plan(&package, 334, &suffix[..1]).unwrap().versions[0], 335);
         package.digest = "d".repeat(64);
         assert!(plan(&package, 334, &suffix[..1]).is_err());
+    }
+
+    #[test]
+    fn bootstrap_floor_336_evidence_validates_files_and_rejects_tampering() {
+        let &(_, v336_name, v336_sql) = MIGRATIONS.iter().find(|m| m.0 == 336).unwrap();
+        let mut prior = fixture().1;
+        prior.version = "2027.1.0".into();
+        prior.schema_floor = 336;
+        prior.schema_version = 336;
+        prior.major_boundaries.clear();
+        prior.migrations.clear();
+        prior.files = vec![FileRecord {
+            path: format!("sql/dbschema/{v336_name}"),
+            size: v336_sql.len() as u64,
+            sha256: digest(v336_sql.as_bytes()),
+            mode: "0644".into(),
+        }];
+        let prior_digest = "e".repeat(64);
+        let active = Active {
+            version: "2027.1.0".into(),
+            schema: 336,
+            registry: COMPILED_REGISTRY_DIGEST.into(),
+            legacy: false,
+            digest: prior_digest.clone(),
+        };
+        let evidence = vec![MigrationEvidence {
+            schema_version: 336,
+            release_id: "2027.1.0".into(),
+            manifest_digest: prior_digest.clone(),
+            migration_id: v336_name.into(),
+            migration_sha256: digest(v336_sql.as_bytes()),
+        }];
+
+        // Case 1: same-schema upgrade from floor-336 / head-336 release.
+        let mut same_schema = prior.clone();
+        same_schema.version = "2027.2.0".into();
+        same_schema.validate(false).unwrap();
+        let pkg_same = Package {
+            root: PathBuf::new(),
+            release: same_schema,
+            digest: "f".repeat(64),
+            advisory: None,
+        };
+        let make_ledger_336 = || {
+            setjoin_schema::compare_ledger(
+                &MIGRATIONS
+                    .iter()
+                    .filter(|m| m.0 <= 336)
+                    .map(|m| m.0)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        let plan_same = PackagePlan::derive_with(&active, &pkg_same, make_ledger_336(), &evidence, |_| {
+            Ok(prior.clone())
+        })
+        .unwrap();
+        assert!(plan_same.versions.is_empty());
+        assert!(!plan_same.requires_recovery());
+
+        // Case 2: tampered file digest in prior release inventory or evidence is rejected.
+        let mut tampered_prior = prior.clone();
+        tampered_prior.files[0].sha256 = "0".repeat(64);
+        assert!(PackagePlan::derive_with(&active, &pkg_same, make_ledger_336(), &evidence, |_| {
+            Ok(tampered_prior.clone())
+        })
+        .is_err());
+
+        let tampered_evidence = vec![MigrationEvidence {
+            schema_version: evidence[0].schema_version,
+            release_id: evidence[0].release_id.clone(),
+            manifest_digest: evidence[0].manifest_digest.clone(),
+            migration_id: evidence[0].migration_id.clone(),
+            migration_sha256: "0".repeat(64),
+        }];
+        assert!(
+            PackagePlan::derive_with(&active, &pkg_same, make_ledger_336(), &tampered_evidence, |_| {
+                Ok(prior.clone())
+            })
+            .is_err()
+        );
+
+        // Case 3: n > prior.schema_floor requires matching prior.migrations classification,
+        // and a hypothetical V337 step checks its own classification against prior.migrations.
+        let mut prior_floor_335 = fixture().1;
+        prior_floor_335.version = "2027.1.0".into();
+        prior_floor_335.schema_floor = 335;
+        prior_floor_335.schema_version = 336;
+        prior_floor_335.major_boundaries.clear();
+        prior_floor_335.migrations = vec![Migration {
+            version: 336,
+            file: v336_name.into(),
+            sha256: digest(v336_sql.as_bytes()),
+            impact: Impact::Additive,
+        }];
+        check_prior_migration(&prior_floor_335, &active, &evidence[0], 336, v336_name).unwrap();
+
+        let mut missing_classification = prior_floor_335.clone();
+        missing_classification.migrations.clear();
+        missing_classification.files = prior.files.clone();
+        assert!(check_prior_migration(
+            &missing_classification,
+            &active,
+            &evidence[0],
+            336,
+            v336_name,
+        )
+        .is_err());
+
+        let v337_sql = "-- V337 synthetic";
+        let v337_name = "V337__synthetic_additive.sql";
+        let mut prior_337 = prior.clone();
+        prior_337.version = "2027.2.0".into();
+        prior_337.schema_floor = 336;
+        prior_337.schema_version = 337;
+        prior_337.migrations = vec![Migration {
+            version: 337,
+            file: v337_name.into(),
+            sha256: digest(v337_sql.as_bytes()),
+            impact: Impact::Additive,
+        }];
+        let active_337 = Active {
+            version: "2027.2.0".into(),
+            schema: 337,
+            registry: COMPILED_REGISTRY_DIGEST.into(),
+            legacy: false,
+            digest: "2".repeat(64),
+        };
+        let evidence_337 = MigrationEvidence {
+            schema_version: 337,
+            release_id: "2027.2.0".into(),
+            manifest_digest: "2".repeat(64),
+            migration_id: v337_name.into(),
+            migration_sha256: digest(v337_sql.as_bytes()),
+        };
+        check_prior_migration(&prior_337, &active_337, &evidence_337, 337, v337_name).unwrap();
+        let tampered_337 = MigrationEvidence {
+            schema_version: evidence_337.schema_version,
+            release_id: evidence_337.release_id.clone(),
+            manifest_digest: evidence_337.manifest_digest.clone(),
+            migration_id: evidence_337.migration_id.clone(),
+            migration_sha256: "0".repeat(64),
+        };
+        assert!(
+            check_prior_migration(&prior_337, &active_337, &tampered_337, 337, v337_name).is_err()
+        );
+        let mut unlisted_337 = prior_337.clone();
+        unlisted_337.migrations.clear();
+        assert!(
+            check_prior_migration(&unlisted_337, &active_337, &evidence_337, 337, v337_name)
+                .is_err()
+        );
     }
 }

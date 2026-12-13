@@ -1,8 +1,8 @@
-//! Platform slice `terms-remaining`, group `apps`: the curated-application console
-//! (`/admin/apps*`), the application half of Go's `OfficeHandler`.
-use super::{deadline, envelope, invalid, sql};
-use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
-use setjoin_pg::{CommandOutcome, StatementFailure};
+//! Platform slice `terms-remaining`, group `apps`: read-only historical
+//! projection (`GET /admin/apps`). Managed install and recovery mutations are retired.
+use super::{invalid, sql};
+use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
+use setjoin_pg::StatementFailure;
 
 fn text(rows: &[setjoin_pg::Row]) -> Result<String, StatementFailure> {
     rows.first()
@@ -22,78 +22,3 @@ pub async fn list(
         .await?;
     text(&rows)
 }
-
-/// `POST /admin/apps/{appId}/operations`.
-#[allow(clippy::too_many_arguments)]
-pub async fn request(
-    factory: &TxFactory,
-    admin: &AdminPermissionProof,
-    kind: &str,
-    provider: &str,
-    generation: i64,
-    key: &str,
-    body: &str,
-    reason: &str,
-    operation: [u8; 16],
-) -> CommandOutcome<String, StatementFailure> {
-    let env = envelope(
-        admin.actor(),
-        admin.generation(),
-        operation,
-        &format!("{kind}:{provider}:{key}"),
-    );
-    factory
-        .run_admin_audited_reducer_contract(
-            admin,
-            &env,
-            deadline(),
-            &sql::APPS_OPERATION_REQUEST,
-            &[&kind, &provider, &generation, &key, &body, &reason],
-            |rows, _audited| text(&rows),
-        )
-        .await
-}
-
-/// `POST /admin/apps/{appId}/operations/{operationId}/recover`.
-pub async fn recover(
-    factory: &TxFactory,
-    admin: &AdminPermissionProof,
-    operation_id: &str,
-    generation: i64,
-    reason: &str,
-    operation: [u8; 16],
-) -> CommandOutcome<String, StatementFailure> {
-    let env = envelope(
-        admin.actor(),
-        admin.generation(),
-        operation,
-        &format!("recover:{operation_id}"),
-    );
-    factory
-        .run_admin_audited_reducer_contract(
-            admin,
-            &env,
-            deadline(),
-            &sql::APPS_OPERATION_RECOVER,
-            &[&operation_id, &generation, &reason],
-            |rows, _audited| text(&rows),
-        )
-        .await
-}
-
-/// Whether `audit_policy` demands a reason for the `apps` area.
-pub async fn reason_required(factory: &TxFactory, admin: &AdminPermissionProof) -> bool {
-    crate::reason_required(factory, admin, "apps").await
-}
-
-/// The durable `sensitive_action.reason_missing` row of Go's required-reason middleware.
-pub async fn reason_missing(
-    factory: &TxFactory,
-    user: &UserPrincipal,
-    ip: &str,
-    operation: [u8; 16],
-) {
-    crate::missing_reason(factory, user, ip, "apps.manage", operation).await;
-}
-
-pub use setjoin_contracts::ids::parse_uuid as uuid;

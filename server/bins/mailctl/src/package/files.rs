@@ -24,9 +24,9 @@ pub(super) fn exists(path: &Path) -> Result<bool> {
         Err(e) => Err(e.to_string()),
     }
 }
-fn controlled(path: &Path, directory: bool) -> Result<fs::Metadata> {
+fn controlled_mode(path: &Path, directory: bool, require_root: bool) -> Result<fs::Metadata> {
     let m = fs::symlink_metadata(path).map_err(|e| format!("inspect {}: {e}", path.display()))?;
-    if m.uid() != 0
+    if (require_root && m.uid() != 0)
         || m.mode() & 0o6022 != 0
         || (if directory {
             !m.is_dir()
@@ -38,6 +38,9 @@ fn controlled(path: &Path, directory: bool) -> Result<fs::Metadata> {
     }
     Ok(m)
 }
+fn controlled(path: &Path, directory: bool) -> Result<fs::Metadata> {
+    controlled_mode(path, directory, true)
+}
 pub(crate) fn ancestry(dir: &Path) -> Result<()> {
     if !dir.is_absolute() || dir.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("unsafe package directory".into());
@@ -47,9 +50,11 @@ pub(crate) fn ancestry(dir: &Path) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    ancestry(path.parent().ok_or("missing parent")?)?;
-    let m = controlled(path, false)?;
+fn read_checked(path: &Path, limit: u64, require_root: bool) -> Result<Vec<u8>> {
+    if require_root {
+        ancestry(path.parent().ok_or("missing parent")?)?;
+    }
+    let m = controlled_mode(path, false, require_root)?;
     if m.len() > limit {
         return Err("metadata too large".into());
     }
@@ -63,6 +68,9 @@ pub(super) fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
         return Err("metadata changed while reading".into());
     }
     Ok(bytes)
+}
+pub(super) fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    read_checked(path, limit, true)
 }
 
 fn inventory(root: &Path) -> Result<BTreeMap<String, FileRecord>> {
@@ -395,14 +403,34 @@ fn retain(p: &Package) -> Result<()> {
     result
 }
 
-pub(super) fn advance(p: &mut Package) -> Result<()> {
-    let dir = Path::new(STATE);
-    ancestry(dir)?;
-    let lock = File::open(dir).map_err(|e| e.to_string())?;
+fn check_pending_receipt(receipt: Option<&Receipt>, version: &str, digest: &str) -> Result<()> {
+    if let Some(r) = receipt {
+        if r.phase != "staged" && (r.to_release_id != version || r.manifest_sha256 != digest) {
+            return Err("conflicting in-progress package receipt".into());
+        }
+    }
+    Ok(())
+}
+
+fn advance_in(
+    p: &mut Package,
+    state_dir: &Path,
+    receipt_path: &Path,
+    require_root: bool,
+    retain_fn: impl FnOnce(&Package) -> Result<()>,
+) -> Result<()> {
+    if require_root {
+        ancestry(state_dir)?;
+    } else {
+        controlled_mode(state_dir, true, false)?;
+    }
+    let lock = File::open(state_dir).map_err(|e| e.to_string())?;
     lock.try_lock().map_err(|_| "package state busy")?;
-    let path = dir.join("release-high-water.json");
+    let pending = receipt_at(receipt_path, require_root)?;
+    check_pending_receipt(pending.as_ref(), p.version(), &p.digest)?;
+    let path = state_dir.join("release-high-water.json");
     let mut mark = if exists(&path)? {
-        let old: Watermark = strict(&read(&path, 4096)?)?;
+        let old: Watermark = strict(&read_checked(&path, 4096, require_root)?)?;
         old.check(p.version(), &p.digest)?;
         old
     } else {
@@ -413,7 +441,7 @@ pub(super) fn advance(p: &mut Package) -> Result<()> {
             enterprise: None,
         }
     };
-    retain(p)?;
+    retain_fn(p)?;
     mark.version = p.version().into();
     mark.manifest_sha256 = p.digest.clone();
     if let Some(a) = &p.advisory {
@@ -431,7 +459,7 @@ pub(super) fn advance(p: &mut Package) -> Result<()> {
             *field = Some(a.published_at.clone());
         }
     }
-    let temp = dir.join(format!(
+    let temp = state_dir.join(format!(
         ".water-{}",
         crate::part_b::new_uuid().map_err(|e| e.to_string())?
     ));
@@ -442,6 +470,10 @@ pub(super) fn advance(p: &mut Package) -> Result<()> {
     fs::rename(temp, path)
         .and_then(|_| lock.sync_all())
         .map_err(|e| e.to_string())
+}
+
+pub(super) fn advance(p: &mut Package) -> Result<()> {
+    advance_in(p, Path::new(STATE), Path::new(RECEIPT), true, retain)
 }
 
 pub(super) fn quarantine(root: &Path) -> Result<()> {
@@ -539,13 +571,12 @@ pub(crate) struct Receipt {
     pub manifest_sha256: String,
     pub recovery_set_id: Option<String>,
 }
-pub(crate) fn receipt() -> Result<Option<Receipt>> {
-    let path = Path::new(RECEIPT);
+fn receipt_at(path: &Path, require_root: bool) -> Result<Option<Receipt>> {
     if !exists(path)? {
         return Ok(None);
     }
-    let r: Receipt = strict(&read(path, 16384)?)?;
-    if controlled(path, false)?.mode() & 0o777 != 0o600
+    let r: Receipt = strict(&read_checked(path, 16384, require_root)?)?;
+    if controlled_mode(path, false, require_root)?.mode() & 0o777 != 0o600
         || r.format.is_empty()
         || !matches!(
             r.phase.as_str(),
@@ -558,6 +589,9 @@ pub(crate) fn receipt() -> Result<Option<Receipt>> {
         return Err("invalid package receipt".into());
     }
     Ok(Some(r))
+}
+pub(crate) fn receipt() -> Result<Option<Receipt>> {
+    receipt_at(Path::new(RECEIPT), true)
 }
 
 #[cfg(test)]
@@ -575,5 +609,121 @@ mod tests {
         assert!(state.check("2027.10.1", &"b".repeat(64)).is_err());
         state.check("2027.10.1", &state.manifest_sha256).unwrap();
         state.check("2027.10.2", &"b".repeat(64)).unwrap();
+    }
+
+    #[test]
+    fn non_staged_receipt_blocks_watermark_advance_until_original_resumes() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        fn stub_pkg(version: &str, digest_hex: &str) -> Package {
+            let release: Release = strict(
+                json!({
+                    "format": "setjoin.package.v1",
+                    "os": "linux",
+                    "arch": arch().unwrap(),
+                    "version": version,
+                    "channels": ["community"],
+                    "sourceCommit": "a".repeat(40),
+                    "publishedAt": "2027-01-01T00:00:00Z",
+                    "expiresAt": "2027-01-02T00:00:00Z",
+                    "schemaFloor": 336,
+                    "schemaVersion": 336,
+                    "minimumFreeBytes": 0,
+                    "registrySha256": COMPILED_REGISTRY_DIGEST,
+                    "migrations": [],
+                    "majorBoundaries": [],
+                    "webmailBuildId": "a",
+                    "files": [],
+                    "legacySources": []
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+            Package {
+                root: PathBuf::new(),
+                release,
+                digest: digest_hex.into(),
+                advisory: None,
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "sj-p8-{}",
+            crate::part_b::new_uuid().unwrap()
+        ));
+        let _guard = Scratch(dir.clone());
+        let state_dir = dir.join("state");
+        fs::DirBuilder::new().recursive(true).mode(0o755).create(&state_dir).unwrap();
+        let receipt_path = dir.join(".package-pending");
+        let digest_2 = "2".repeat(64);
+        let digest_3 = "3".repeat(64);
+        let mut p2 = stub_pkg("2027.2.0", &digest_2);
+        let mut p3 = stub_pkg("2027.3.0", &digest_3);
+
+        advance_in(&mut p2, &state_dir, &receipt_path, false, |_| Ok(())).unwrap();
+        for phase in ["applying", "activating", "confirming"] {
+            let _ = fs::remove_file(&receipt_path);
+            private(
+                &receipt_path,
+                json!({
+                    "format": "setjoin.package-pending.v1",
+                    "phase": phase,
+                    "fromReleaseId": "2027.1.0",
+                    "fromSchema": 336,
+                    "toReleaseId": "2027.2.0",
+                    "manifestSha256": digest_2,
+                    "recoverySetId": null
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+            let mut retained = false;
+            assert!(
+                advance_in(&mut p3, &state_dir, &receipt_path, false, |_| {
+                    retained = true;
+                    Ok(())
+                })
+                .is_err(),
+                "newer release must be rejected during {phase}"
+            );
+            assert!(!retained, "retain must not run when {phase} conflicts");
+            let wm: Watermark =
+                strict(&read_checked(&state_dir.join("release-high-water.json"), 4096, false).unwrap())
+                    .unwrap();
+            assert_eq!(wm.version, "2027.2.0", "watermark stayed at 2027.2.0 during {phase}");
+            assert_eq!(wm.manifest_sha256, digest_2);
+            advance_in(&mut p2, &state_dir, &receipt_path, false, |_| Ok(())).unwrap();
+        }
+
+        let _ = fs::remove_file(&receipt_path);
+        private(
+            &receipt_path,
+            json!({
+                "format": "setjoin.package-pending.v1",
+                "phase": "staged",
+                "fromReleaseId": "2027.1.0",
+                "fromSchema": 336,
+                "toReleaseId": "2027.2.0",
+                "manifestSha256": digest_2,
+                "recoverySetId": null
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut p1 = stub_pkg("2027.1.0", &"1".repeat(64));
+        assert!(advance_in(&mut p1, &state_dir, &receipt_path, false, |_| Ok(())).is_err());
+        let mut p2_eq = stub_pkg("2027.2.0", &"b".repeat(64));
+        assert!(advance_in(&mut p2_eq, &state_dir, &receipt_path, false, |_| Ok(())).is_err());
+        advance_in(&mut p3, &state_dir, &receipt_path, false, |_| Ok(())).unwrap();
+        let wm: Watermark =
+            strict(&read_checked(&state_dir.join("release-high-water.json"), 4096, false).unwrap())
+                .unwrap();
+        assert_eq!(wm.version, "2027.3.0");
     }
 }

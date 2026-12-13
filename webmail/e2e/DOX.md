@@ -119,7 +119,7 @@ The serial `admin-switches.spec.ts` toggles the seeded Drive switch through the 
 ## Browser coverage details
 
 - `server-version.spec.ts` checks both System and the read-only server deep link on the PR static build, including nullable metadata, staged guidance, and the absence of server upgrade controls and requests.
-- `restart-continuity.spec.ts` runs the built Chat UI in an unchanged document. A disposable loopback listener serves the SPA, channel history and guest SSE. Playwright routes member JMAP WebSockets. Each case drops the first stream, commits a silent change, requires cursor catch-up before any new wakeup, then verifies ordered rows after duplicate wakeups. This simulates a restart. Real process and socket ownership checks belong to the deployment rehearsal.
+- `restart-continuity.spec.ts` covers two distinct layers in an unchanged document: (1) a mocked browser-harness continuity check (`Restart continuity (browser harness)`) using a local loopback SPA/SSE server and Playwright `routeWebSocket` for both member WS and guest SSE stream drops (used in both `pr-browser` and `main`, not live server proof), and (2) a live `setjoind` `SyncCoordinator` WebSocket continuity test (`Live server SyncCoordinator continuity`, `main` only) proxied to real `setjoind` via `socket.connectToServer()` that verifies `ScopeAttachResponse`, gap message catch-up by cursor across a real WS disconnect, and subsequent live `SyncWakeup` delivery. Real process and socket ownership checks belong to the deployment rehearsal.
 
 
 The contact photo journey checks both a confirmed edit and a rejected edit after concurrent deletion. The draft must remain visible on rejection. Forced-colors checks cover thread headers, composer fields and reveal buttons, and Drive folder rows and controls under keyboard focus.
@@ -172,18 +172,7 @@ bytes, versions, and History remain available, then restores every feature OFF.
 It uses a test-only proof-disabled provider solely inside the disposable DB;
 renderer fidelity remains the separately declared live Collabora/corpus gate.
 
-`office-managed-install.spec.ts` always verifies that the real Apps endpoint
-and administrator card with managed delivery disabled offer no installation.
-The Docker continuation is the separate `office-managed-install` gate. With
-`E2E_MANAGED_OFFICE=1`, it configures an inactive provider, clicks the curated
-Apps card, proves the reducer queue reaches the updater/Docker runner, waits via
-the admin API for `connected_inactive`, checks the browser-visible terminal
-state, live discovery and the manifest-bound revision digest, then restores the
-toggle and removes only fixed test runtime resources. The source-bound front
-door is `bash scripts/dev/e2e-office-managed-install.sh`. An external runner may be
-used through `E2E_MANAGED_OFFICE_EXTERNAL_RUNNER=1` when a supported browser is
-connected to a separate Linux Docker host; that mode never runs or cleans Docker
-on the browser host.
+`office-managed-install.spec.ts` verifies that the real `GET /api/admin/apps` endpoint reports `managedDeliveryEnabled: false` without `install` in `allowedActions`, and that `/admin/apps` renders the read-only retired managed-installation notice, keeps revisions and operations history readable without any Install button or dialog, and navigates cleanly to `/admin/office`.
 
 `identity-model.spec.ts` is the live-stack Identity Model release-evidence lane. It requires all three identity behavior flags to remain OFF, renders the source/person/conflict/transition/audit console from normalized shadow evidence, proves preview fails closed with actionable BZ234 remediation while admission is off, checks mobile overflow, and retains desktop/mobile screenshots. Source generation and link-count assertions must tolerate legitimate evidence retained by earlier isolated canary/rollback drills; the test may not weaken the OFF-toggle assertion or mutate a production database.
 

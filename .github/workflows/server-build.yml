@@ -45,7 +45,14 @@ jobs:
           git diff --exit-code HEAD
       - name: Assemble unsigned owner inputs
         run: |
-          bash scripts/deploy/package-server-release.sh amd64 server/target/release/setjoind server/target/release/mailctl webmail/build payload --asrbotd server/target/release/asrbotd
+          set -euo pipefail
+          bin_stage="$(mktemp -d)"
+          trap 'rm -rf "$bin_stage"' EXIT
+          for bin in setjoind mailctl asrbotd; do
+            install -m 0755 "server/target/release/$bin" "$bin_stage/$bin"
+            [[ "$(stat -c '%h' "$bin_stage/$bin")" == 1 ]]
+          done
+          bash scripts/deploy/package-server-release.sh amd64 "$bin_stage/setjoind" "$bin_stage/mailctl" webmail/build payload --asrbotd "$bin_stage/asrbotd"
           tar -czf payload.tar.gz payload
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:

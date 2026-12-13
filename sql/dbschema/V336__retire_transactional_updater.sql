@@ -422,9 +422,9 @@ BEGIN
 END;
 $$;
 
--- Source: sql/reducers/backup_recovery.sql
 -- Durable installation identity and operator evidence. Only aggregate counts
 -- and opaque sample IDs leave the application recovery context.
+-- Source: sql/reducers/installation_identity_read.sql (installation_identity_read)
 CREATE OR REPLACE FUNCTION public.installation_identity_read()
 RETURNS TABLE (installation_id uuid, timeline_id uuid)
 LANGUAGE sql STABLE SECURITY DEFINER
@@ -433,6 +433,7 @@ AS $$
     SELECT i.installation_id, i.timeline_id FROM public.installation_identity i WHERE i.singleton
 $$;
 
+-- Source: sql/reducers/backup_require_authority.sql (backup_require_authority)
 CREATE OR REPLACE FUNCTION public.backup_require_authority(p_actor bigint)
 RETURNS void LANGUAGE plpgsql STABLE SECURITY INVOKER
 SET search_path = pg_catalog, public, pg_temp
@@ -450,6 +451,7 @@ BEGIN
 END;
 $$;
 
+-- Source: sql/reducers/backup_recovery_context_read.sql (backup_recovery_context_read)
 CREATE OR REPLACE FUNCTION public.backup_recovery_context_read(
     p_actor BIGINT
 ) RETURNS JSONB
@@ -495,6 +497,7 @@ BEGIN
 END;
 $$;
 
+-- Source: sql/reducers/backup_recovery_set_record.sql (backup_recovery_set_record)
 CREATE OR REPLACE FUNCTION public.backup_recovery_set_record(
     p_actor BIGINT,
     p_recovery_set_id UUID,
@@ -582,6 +585,7 @@ BEGIN
 END;
 $$;
 
+-- Source: sql/reducers/backup_recovery_set_read.sql (backup_recovery_set_read)
 CREATE OR REPLACE FUNCTION public.backup_recovery_set_read(
     p_actor BIGINT,
     p_recovery_set_id UUID DEFAULT NULL
@@ -625,6 +629,7 @@ BEGIN
 END;
 $$;
 
+-- Source: sql/reducers/backup_restore_proof_record.sql (backup_restore_proof_record)
 CREATE OR REPLACE FUNCTION public.backup_restore_proof_record(
     p_actor BIGINT,
     p_proof_id UUID,
@@ -645,7 +650,7 @@ BEGIN
        OR p_target_id !~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
        OR p_checks IS NULL OR jsonb_typeof(p_checks)<>'object'
        OR octet_length(p_checks::text)>65536
-       OR NOT (p_checks @> '{"isolated":true,"schema":true,"login":true,"mail":true,"blob":true,"productionEndpointsAbsent":true}'::jsonb)
+       OR NOT (p_checks @> '{"isolated":true,"schema":true,"login":true,"mail":true,"blob":true,"protectedConfig":true,"productionEndpointsAbsent":true}'::jsonb)
        OR p_proved_at IS NULL OR p_proved_at > clock_timestamp() THEN
         RAISE EXCEPTION 'invalid isolated restore proof'
             USING ERRCODE='BZ251',HINT='{"type":"upgrade_argument_invalid","field":"restoreProof"}';
@@ -684,6 +689,7 @@ $$;
 
 -- Return the newest matching registration, even if invalidated or expired.
 -- The locked verifier must independently check the signed source and bytes.
+-- Source: sql/reducers/backup_upgrade_input.sql (backup_upgrade_input)
 CREATE OR REPLACE FUNCTION public.backup_upgrade_input()
 RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER
 SET search_path = pg_catalog, public, pg_temp
@@ -747,6 +753,211 @@ BEGIN
 END;
 $acl$;
 
+-- Source: sql/reducers/ensure_admin.sql
+-- audit: EXEMPT bootstrap/seed helper outside WP3 MUST classes
+CREATE OR REPLACE FUNCTION ensure_default_admin(p_email TEXT, p_password_hash TEXT) RETURNS JSONB
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+DECLARE
+  v_domain_name TEXT;
+  v_domain_id   BIGINT;
+  v_user_id     BIGINT;
+  v_role_group_id BIGINT;
+BEGIN
+  -- Serialize every first-boot actor before inspecting users. This reducer is
+  -- reachable only through the local operator CLI, but the database remains the
+  -- authority if two SSH sessions or installer retries race.
+  PERFORM pg_advisory_xact_lock(1936025198, 1);
+
+  IF EXISTS (SELECT 1 FROM users) THEN
+    RETURN jsonb_build_object('admin_created', FALSE, 'reason', 'setup already completed');
+  END IF;
+
+  v_domain_name := split_part(p_email, '@', 2);
+
+  IF v_domain_name = '' THEN
+    RAISE EXCEPTION 'ensure_admin: invalid email %, cannot extract domain', p_email;
+  END IF;
+
+  SELECT id INTO v_domain_id FROM domains WHERE name = v_domain_name;
+
+  IF v_domain_id IS NULL THEN
+    INSERT INTO domains (name, is_primary, is_local)
+    VALUES (v_domain_name, TRUE, TRUE)
+    RETURNING id INTO v_domain_id;
+  END IF;
+
+  INSERT INTO users (username, domain_id, email, display_name, password_hash, is_local_admin)
+  VALUES (
+    split_part(p_email, '@', 1),
+    v_domain_id,
+    p_email,
+    'Administrator',
+    p_password_hash,
+    TRUE
+  )
+  RETURNING id INTO v_user_id;
+
+  IF NOT EXISTS (SELECT 1 FROM mailboxes WHERE user_id = v_user_id AND is_primary) THEN
+    INSERT INTO mailboxes (user_id, domain_id, email, display_name, type, is_primary)
+    VALUES (v_user_id, v_domain_id, p_email, 'Administrator', 'personal', TRUE);
+  END IF;
+
+  -- The first-boot administrator must receive authority through the governed
+  -- RBAC axis. users.is_admin/is_local_admin are not authorization grants.
+  SELECT id
+    INTO v_role_group_id
+    FROM admin_role_groups
+   WHERE name = 'Super Admin'
+     AND is_builtin = TRUE;
+
+  IF v_role_group_id IS NULL THEN
+    RAISE EXCEPTION 'ensure_admin: built-in Super Admin role is missing';
+  END IF;
+
+  INSERT INTO admin_role_assignments (user_id, role_group_id, granted_by)
+  VALUES (v_user_id, v_role_group_id, v_user_id)
+  ON CONFLICT (user_id, role_group_id) DO NOTHING;
+
+  RETURN jsonb_build_object(
+    'admin_created', TRUE,
+    'email', p_email,
+    'user_id', v_user_id,
+    'domain', v_domain_name
+  );
+END;
+$$;
+
+DO $ensure_admin_acl$
+DECLARE
+  v_create BOOLEAN := FALSE;
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'setjoin_worker') THEN
+    v_create := has_schema_privilege('setjoin_worker', 'public', 'CREATE');
+    IF NOT v_create THEN
+      GRANT CREATE ON SCHEMA public TO setjoin_worker;
+    END IF;
+    ALTER FUNCTION public.ensure_default_admin(TEXT, TEXT) OWNER TO setjoin_worker;
+    IF NOT v_create THEN
+      REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+    END IF;
+  END IF;
+  REVOKE ALL ON FUNCTION public.ensure_default_admin(TEXT, TEXT) FROM PUBLIC;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'setjoin_app') THEN
+    REVOKE ALL ON FUNCTION public.ensure_default_admin(TEXT, TEXT) FROM setjoin_app;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'setjoin_worker') THEN
+    REVOKE ALL ON FUNCTION public.ensure_default_admin(TEXT, TEXT) FROM setjoin_worker;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'setjoin_owner') THEN
+    GRANT EXECUTE ON FUNCTION public.ensure_default_admin(TEXT, TEXT) TO setjoin_owner;
+  END IF;
+END;
+$ensure_admin_acl$;
+
+-- Source: sql/reducers/office_app_admin_list.sql (office_app_admin_list)
+CREATE OR REPLACE FUNCTION office_app_admin_list(p_user_id bigint)
+RETURNS jsonb
+LANGUAGE plpgsql STABLE SECURITY DEFINER
+SET search_path=pg_catalog,public AS $$
+DECLARE
+  v_provider jsonb;
+BEGIN
+  IF NOT (public.drive_has_admin_perm(p_user_id,'apps.view')
+          OR public.drive_has_admin_perm(p_user_id,'apps.manage')) THEN
+    RAISE EXCEPTION 'application management forbidden' USING ERRCODE='BZ323';
+  END IF;
+  SELECT jsonb_build_object('providerId',p.provider_id,'generation',p.generation,
+      'ready',p.route_state IN ('connected_inactive','fenced'),'state',p.route_state,
+      'remedy',CASE WHEN p.route_state IN ('connected_inactive','fenced') THEN NULL
+        ELSE 'Configure an inactive Office provider under Admin > System > Office' END)
+    INTO v_provider
+    FROM public.office_provider_policies p
+   WHERE p.provider_id='collabora' AND p.removed_at IS NULL;
+  -- Managed Collabora CODE delivery is retired (ARCH-042); never advertise
+  -- install or recovery actions while preserving historical revisions/ops.
+  RETURN jsonb_build_object(
+    'app',jsonb_build_object(
+      'appId','collabora-code','name','Collabora CODE','channel','test',
+      'allowedActions','[]'::jsonb,'providerReadiness',v_provider,
+      'managedDeliveryEnabled',false),
+    'revisions',COALESCE((SELECT jsonb_agg(jsonb_build_object(
+      'revisionId',r.id::text,'revision',r.revision,'providerId',r.provider_id,
+      'state',r.state,'imageReference',r.image_reference,'imageDigest',r.image_digest,
+      'artifactReceipt',r.artifact_receipt,'runtimeConfig',r.runtime_config,
+      'createdAt',r.created_at,'updatedAt',r.updated_at) ORDER BY r.revision DESC)
+      FROM public.office_app_revisions r),'[]'::jsonb),
+    'operations',COALESCE((SELECT jsonb_agg(jsonb_build_object(
+      'operationId',o.id::text,'kind',o.kind,'state',o.state,
+      'stateGeneration',o.state_generation,'phase',o.phase,'progress',o.progress,
+      'error',o.error,'providerId',o.request->>'providerId',
+      'allowedActions','[]'::jsonb,
+      'recovery',NULL,
+      'createdAt',o.created_at,'updatedAt',o.updated_at) ORDER BY o.created_at DESC)
+      FROM public.office_app_operations o
+      WHERE o.created_at>statement_timestamp()-interval '30 days'),'[]'::jsonb));
+END;
+$$;
+-- Source: sql/reducers/office_app_operation_request.sql (office_app_operation_request)
+CREATE OR REPLACE FUNCTION office_app_operation_request(
+  p_user_id bigint,
+  p_kind text,
+  p_provider_id text,
+  p_expected_provider_generation bigint,
+  p_idempotency_key uuid,
+  p_request jsonb,
+  p_reason text
+) RETURNS jsonb
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path=pg_catalog,public AS $$
+BEGIN
+  IF NOT public.drive_has_admin_perm(p_user_id,'apps.manage') THEN
+    RAISE EXCEPTION 'application management forbidden' USING ERRCODE='BZ323',
+      HINT='{"type":"forbidden","detail":"apps.manage is required"}';
+  END IF;
+  RAISE EXCEPTION 'managed Office delivery is retired' USING ERRCODE='BZ327',
+    HINT='{"type":"providerUnavailable","detail":"managed Collabora CODE installation is retired"}';
+END;
+$$;
+-- Source: sql/reducers/office_app_operation_recover_request.sql (office_app_operation_recover_request)
+CREATE OR REPLACE FUNCTION office_app_operation_recover_request(
+  p_user_id bigint,p_operation_id uuid,p_expected_generation bigint,p_reason text
+) RETURNS jsonb
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path=pg_catalog,public AS $$
+BEGIN
+  IF NOT public.drive_has_admin_perm(p_user_id,'apps.manage') THEN
+    RAISE EXCEPTION 'application management forbidden' USING ERRCODE='BZ323';
+  END IF;
+  RAISE EXCEPTION 'managed Office delivery is retired' USING ERRCODE='BZ327',
+    HINT='{"type":"providerUnavailable","detail":"managed Collabora CODE recovery is retired"}';
+END;
+$$;
+
+DO $office_acl$
+DECLARE
+  v_fn regprocedure;
+  v_create boolean := has_schema_privilege('setjoin_worker', 'public', 'CREATE');
+BEGIN
+  IF NOT v_create THEN
+    GRANT CREATE ON SCHEMA public TO setjoin_worker;
+  END IF;
+  FOREACH v_fn IN ARRAY ARRAY[
+    'public.office_app_admin_list(bigint)'::regprocedure,
+    'public.office_app_operation_request(bigint,text,text,bigint,uuid,jsonb,text)'::regprocedure,
+    'public.office_app_operation_recover_request(bigint,uuid,bigint,text)'::regprocedure
+  ] LOOP
+    EXECUTE format('ALTER FUNCTION %s OWNER TO setjoin_worker', v_fn);
+    EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', v_fn);
+    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO setjoin_app, setjoin_worker, setjoin_owner', v_fn);
+  END LOOP;
+  IF NOT v_create THEN
+    REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+  END IF;
+END;
+$office_acl$;
+
 -- The history and evidence tables must stay protected after the blanket grants.
 DO $recovery_acl$
 BEGIN
@@ -766,6 +977,21 @@ BEGIN
         REVOKE ALL ON FUNCTION public.backup_upgrade_input() FROM PUBLIC, setjoin_app, setjoin_worker;
         GRANT EXECUTE ON FUNCTION public.backup_upgrade_input() TO setjoin_owner;
         REVOKE ALL ON FUNCTION public.backup_require_authority(bigint) FROM PUBLIC, setjoin_app;
+    END IF;
+    IF to_regprocedure('public.ensure_default_admin(text,text)') IS NOT NULL THEN
+        DECLARE
+            v_admin_create boolean := has_schema_privilege('setjoin_worker','public','CREATE');
+        BEGIN
+            IF NOT v_admin_create THEN
+                GRANT CREATE ON SCHEMA public TO setjoin_worker;
+            END IF;
+            ALTER FUNCTION public.ensure_default_admin(text,text) OWNER TO setjoin_worker;
+            IF NOT v_admin_create THEN
+                REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+            END IF;
+        END;
+        REVOKE ALL ON FUNCTION public.ensure_default_admin(text,text) FROM PUBLIC, setjoin_app, setjoin_worker;
+        GRANT EXECUTE ON FUNCTION public.ensure_default_admin(text,text) TO setjoin_owner;
     END IF;
 END;
 $recovery_acl$;

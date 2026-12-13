@@ -24,7 +24,11 @@ CalVer, a matching `vYYYY.M.P` Git tag and committed review data in
   object containing `sha256` of its committed bytes and an explicit `impact`
   of `additive`, `major` or `destructive`. Include intervening releases.
 * `majorBoundaries` lists all named major releases in increasing numeric order.
-  This build admits no legacy source trees.
+* `legacySources` is optional (default `[]`) and lists reviewed pre-package
+  installations eligible for V336 adoption. Each entry must supply exact keys
+  `sourceReleaseId` (safe release identifier), `schemaVersion` (integer in
+  `[schemaFloor, min(336, schemaVersion))`), and a unique 64-lowercase-hex
+  `treeSha256` matching the pre-package tree inventory hash.
 
 ```sh
 bash scripts/deploy/package-server-release.sh amd64 server/target/release/setjoind \

@@ -6324,7 +6324,7 @@ const en: Record<string, string> = {
   "admin.office.qualification_complete": "Qualification complete",
   "admin.apps.title": "Applications",
   "admin.apps.subtitle":
-    "Install and observe curated collaboration sidecars without moving product authority into containers.",
+    "Inspect curated collaboration sidecar history without moving product authority into containers.",
   "admin.apps.load_failed": "Could not load applications.",
   "admin.apps.code_description":
     "Pinned web Office editor for the Setjoin WOPI and Drive integration.",
@@ -6334,35 +6334,20 @@ const en: Record<string, string> = {
   "admin.apps.self_supported": "Self-supported test editor",
   "admin.apps.runtime": "Runtime",
   "admin.apps.source_code": "Source code and notices",
-  "admin.apps.office_routing": "Office routing and qualification",
-  "admin.apps.install": "Install",
   "admin.apps.operations": "Operations",
   "admin.apps.no_operations": "No application operations yet.",
-  "admin.apps.install_title": "Install Collabora CODE test editor",
-  "admin.apps.install_notice":
-    "Installation downloads the pinned digest, verifies it, starts a loopback-only Docker container, and stops at connected inactive.",
-  "admin.apps.flag_required": "Enable Managed CODE delivery before installing.",
-  "admin.apps.provider_required":
-    "Configure an inactive Collabora provider first.",
-  "admin.apps.ingress_mode": "Ingress mode",
-  "admin.apps.ingress_wildcard": "Setjoin wildcard",
-  "admin.apps.ingress_certificate": "Customer hostname and certificate",
-  "admin.apps.ingress_proxy": "Existing reverse proxy",
-  "admin.apps.hostname": "Final editor hostname",
-  "admin.apps.required": "Provider, hostname, and audit reason are required.",
-  "admin.apps.install_failed":
-    "Collabora CODE installation could not be requested.",
-  "admin.apps.installing": "Requesting…",
-  "admin.apps.confirm_install": "Install test editor",
   "admin.apps.refreshing": "Refreshing…",
   "admin.apps.auto_refreshing": "Auto-refreshing active operation",
   "admin.apps.view_only":
     "You can inspect application state, but you cannot request changes.",
   "admin.apps.unknown_failure": "The operation reported an unknown failure.",
-  "admin.apps.provider_not_ready": "Office provider prerequisite not ready",
+  "admin.apps.managed_retired_title":
+    "Managed Collabora installation is retired",
+  "admin.apps.managed_retired_body":
+    "Setjoin no longer installs or manages Collabora CODE containers from this console. Configure an externally managed Office provider in Office settings; existing revisions and operation history remain readable below.",
   "admin.apps.open_office": "Open Office configuration",
   "admin.apps.contact_office_admin":
-    "Ask an Office administrator to complete the prerequisite.",
+    "Ask an Office administrator to configure an externally managed provider in Office settings.",
   "admin.apps.revisions": "Installed revisions",
   "admin.apps.no_revisions": "No application revision has been installed.",
   "admin.apps.revision": "Revision",

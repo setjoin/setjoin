@@ -163,8 +163,7 @@
 			"--surface-input"
 		],
 		"routes/admin/(system)/apps/+page.svelte": [
-			"--space-7",
-			"--surface-primary"
+			"--space-7"
 		],
 		"routes/admin/(system)/office/+page.svelte": [
 			"--space-7"

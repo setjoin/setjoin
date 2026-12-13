@@ -1,0 +1,577 @@
+#!/usr/bin/env bash
+# Isolated stub-docker tests for deploy/oci/compose-upgrade.sh.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
+UPGRADE_SH="$SCRIPT_DIR/compose-upgrade.sh"
+
+[ -x "$UPGRADE_SH" ] || {
+  echo "test-compose-upgrade: $UPGRADE_SH must be executable" >&2
+  exit 1
+}
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/sj-oci-upgrade.XXXXXX")"
+HTTP_PID=""
+cleanup() {
+  if [ -n "$HTTP_PID" ]; then
+    kill "$HTTP_PID" 2>/dev/null || true
+    wait "$HTTP_PID" 2>/dev/null || true
+  fi
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+mkdir -p "$TMP/bin" "$TMP/opt/setjoin/releases" "$TMP/var/lib/setjoin" \
+  "$TMP/etc/setjoin/oci/units" "$TMP/etc/setjoin/oci/projections" \
+  "$TMP/candidates" "$TMP/state"
+
+# Start a local loopback HTTP stub for /_gateway/healthz, /ready, /.well-known/jwks.json.
+python3 - "$TMP/http.port" <<'PY' &
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import sys
+
+port_file = Path(sys.argv[1])
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def do_GET(self):
+        if self.path == "/_gateway/healthz":
+            body = b"ok"
+        elif self.path == "/ready":
+            body = b"ready"
+        elif self.path == "/.well-known/jwks.json":
+            body = b'{"keys":[{"kty":"OKP","crv":"Ed25519","kid":"k1"}]}'
+        else:
+            self.send_response(404)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+port_file.write_text(str(server.server_address[1]))
+server.serve_forever()
+PY
+HTTP_PID=$!
+for _ in $(seq 1 50); do
+  [ -s "$TMP/http.port" ] && break
+  sleep 0.1
+done
+HTTP_PORT="$(cat "$TMP/http.port")"
+[ -n "$HTTP_PORT" ] || {
+  echo "test-compose-upgrade: HTTP stub failed to start" >&2
+  exit 1
+}
+
+# Render valid projections and unit registrations using container path /opt/setjoin.
+for name in setjoind setjoind-auth federation storage smtp tls; do
+  printf 'KEEP=1\n' >"$TMP/etc/setjoin/oci/projections/$name.env"
+done
+cat >"$TMP/etc/setjoin/oci/units/setjoind.socket" <<EOF
+[Unit]
+ConditionPathExists=/opt/setjoin/current/setjoind
+[Socket]
+Service=setjoind.service
+Accept=no
+FileDescriptorName=http
+ListenStream=127.0.0.1:$HTTP_PORT
+EOF
+cat >"$TMP/etc/setjoin/oci/units/setjoin-imap.socket" <<'EOF'
+[Unit]
+ConditionPathExists=/opt/setjoin/current/setjoind
+[Socket]
+Service=setjoind.service
+Accept=no
+FileDescriptorName=imap
+ListenStream=1143
+EOF
+cat >"$TMP/etc/setjoin/oci/units/setjoind.service" <<EOF
+[Unit]
+ConditionPathExists=/opt/setjoin/current/setjoind
+Requires=setjoind.socket
+[Service]
+Type=notify
+TimeoutStopSec=40
+ExecStart=/opt/setjoin/current/setjoind --subsystems=all
+EnvironmentFile=/etc/setjoin/setjoind.env
+EnvironmentFile=/etc/setjoin/setjoind-auth.env
+Environment=SETJOIND_SOCKET_HTTP=127.0.0.1:$HTTP_PORT
+Environment=SETJOIND_SOCKET_IMAP=1143
+EOF
+
+# Create stub docker binary implementing compose exec + compose --profile upgrade run.
+cat >"$TMP/bin/docker" <<'PY'
+#!/usr/bin/env python3
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import tarfile
+
+args = sys.argv[1:]
+assert args[:2] == ["compose", "-f"], f"unexpected docker args: {args}"
+compose_file = args[2]
+rest = args[3:]
+
+state_file = Path(os.environ["SETJOIN_OCI_TEST_STATE"])
+state = json.loads(state_file.read_text())
+log_file = Path(os.environ["SETJOIN_OCI_TEST_LOG"])
+with log_file.open("a") as log:
+    log.write(" ".join(rest) + "\n")
+
+def save():
+    state_file.write_text(json.dumps(state))
+
+if rest[:3] == ["exec", "-T", "runtime"]:
+    sub = rest[3:]
+    if sub[0] == "test" and sub[2] == "-ef":
+        pid = sub[1].split("/")[2]
+        expected_rel = sub[3].split("/")[4]
+        ok = str(state["pid"]) == pid and state["running_release"] == expected_rel
+        sys.exit(0 if ok else 1)
+    assert sub[0] == "systemctl", f"unexpected runtime command: {sub}"
+    cmd = sub[1:]
+    if cmd[0] == "is-enabled":
+        print("enabled")
+        sys.exit(0)
+    if cmd[0] == "show":
+        unit, _, key = cmd[1], cmd[2], cmd[3]
+        if unit == "setjoind.service":
+            vals = {
+                "ActiveState": "active" if state["pid"] else "inactive",
+                "MainPID": str(state["pid"]),
+                "Type": "notify",
+                "SubState": "running" if state["pid"] else "dead",
+                "Result": "success",
+            }
+            print(vals[key])
+            sys.exit(0)
+        sock_active = state["sockets"].get(unit, False)
+        vals = {
+            "ActiveState": "active" if sock_active else "inactive",
+            "SubState": "listening" if sock_active else "dead",
+            "InvocationID": state["invocations"][unit],
+        }
+        print(vals[key])
+        sys.exit(0)
+    if cmd[0] == "daemon-reload":
+        sys.exit(0)
+    if cmd[0] == "stop":
+        unit = cmd[1]
+        fence = Path(os.environ["SETJOIN_OCI_TEST_INSTALL_DIR"]) / ".package-maintenance"
+        assert fence.exists(), "stop without maintenance fence"
+        if unit == "setjoind.service":
+            state["pid"] = 0
+            state["running_release"] = ""
+        else:
+            state["sockets"][unit] = False
+        save()
+        sys.exit(0)
+    if cmd[0] == "start":
+        unit = cmd[1]
+        if unit == "setjoind.service":
+            current = os.readlink(Path(os.environ["SETJOIN_OCI_TEST_INSTALL_DIR"]) / "current").split("/", 1)[1]
+            state["next_pid"] += 1
+            state["pid"] = state["next_pid"]
+            state["running_release"] = current
+        else:
+            state["sockets"][unit] = True
+            state["inv_seq"] += 1
+            state["invocations"][unit] = f"inv-{unit}-{state['inv_seq']}"
+        save()
+        sys.exit(0)
+    if cmd[0] == "restart":
+        unit = cmd[1]
+        assert unit == "setjoind.service"
+        current = os.readlink(Path(os.environ["SETJOIN_OCI_TEST_INSTALL_DIR"]) / "current").split("/", 1)[1]
+        state["next_pid"] += 1
+        state["pid"] = state["next_pid"]
+        state["running_release"] = current
+        save()
+        sys.exit(0)
+    sys.exit(f"unhandled systemctl: {cmd}")
+
+assert rest[:5] == ["--profile", "upgrade", "run", "--rm", "-T"] and "--no-deps" in rest, rest
+cand_dir = Path(os.environ["SETJOIN_OCI_TEST_CANDIDATE_MAP"]) / os.environ["CANDIDATE_SHA256"]
+assert cand_dir.is_dir(), f"missing candidate dir for {os.environ['CANDIDATE_SHA256']}"
+
+if "--entrypoint" in rest:
+    idx = rest.index("--entrypoint")
+    assert rest[idx + 1 : idx + 3] == ["tar", "migrate"]
+    with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as tf:
+        for path in sorted(cand_dir.rglob("*")):
+            rel = path.relative_to(cand_dir).as_posix()
+            tf.add(path, arcname=rel, recursive=False)
+    sys.exit(0)
+
+mig_idx = rest.index("migrate")
+cmd = rest[mig_idx + 1 :]
+release_raw = (cand_dir / "release.json").read_bytes()
+release_doc = json.loads(release_raw)
+manifest_sha = hashlib.sha256(release_raw).hexdigest()
+
+if cmd == ["package", "verify", "--package", "/candidate", "--json"]:
+    advisory = json.loads((cand_dir / "advisory.json").read_bytes())
+    out = {
+        "version": release_doc["version"],
+        "manifestSha256": manifest_sha,
+        "sourceCommit": release_doc["sourceCommit"],
+        "arch": release_doc["arch"],
+        "schemaVersion": release_doc["schemaVersion"],
+        "webmailBuildId": release_doc["webmailBuildId"],
+        "advisory": advisory,
+    }
+    print(json.dumps(out))
+    sys.exit(0)
+
+# Default command from compose.yml: schema apply --yes --handoff --package /candidate
+assert cmd == []
+mode = state.get("handoff_mode", "additive")
+if mode == "missing-proof":
+    sys.exit(2)
+
+prepared = {
+    "event": "prepared",
+    "manifestSha256": manifest_sha,
+    "current": state["db_schema"],
+    "expected": release_doc["schemaVersion"],
+    "requiresRecoveryPoint": mode == "maintenance" or mode == "expired-proof",
+    "recoverySetId": state.get("recovery_id"),
+    "expiresAt": state.get("recovery_expires"),
+}
+sys.stdout.write(json.dumps(prepared) + "\n")
+sys.stdout.flush()
+
+line = sys.stdin.readline()
+if not line:
+    sys.exit(1)
+ack = json.loads(line)
+assert ack == {"event": "continue", "manifestSha256": manifest_sha}, ack
+
+if mode in ("additive", "maintenance", "resume-applying"):
+    state["db_schema"] = release_doc["schemaVersion"]
+    save()
+
+ready = {
+    "event": "schemaReady",
+    "manifestSha256": manifest_sha,
+    "expected": release_doc["schemaVersion"],
+}
+sys.stdout.write(json.dumps(ready) + "\n")
+sys.stdout.flush()
+
+line2 = sys.stdin.readline()
+if not line2:
+    sys.exit(1)
+ack2 = json.loads(line2)
+assert ack2 == {"event": "activated", "manifestSha256": manifest_sha}, ack2
+sys.exit(0)
+PY
+chmod 0755 "$TMP/bin/docker"
+
+python3 - "$TMP" "$REPO_ROOT" "$UPGRADE_SH" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess as sp
+import sys
+
+tmp = Path(sys.argv[1])
+repo_root = Path(sys.argv[2])
+upgrade_sh = sys.argv[3]
+arch = {"x86_64": "amd64", "aarch64": "arm64", "loongarch64": "loong64"}[os.uname().machine]
+
+
+def make_release(target_dir: Path, version: str, schema: int) -> tuple[str, str]:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    records = []
+    webmail_build_id = f"web-{version}"
+    static_manifest = json.dumps({
+        "schemaVersion": 1,
+        "buildId": webmail_build_id,
+        "parameters": {"gzip": {"level": 9, "mtime": 0}, "brotli": {"quality": 5}},
+        "assets": [],
+    }).encode()
+    version_json = json.dumps({"version": webmail_build_id}).encode()
+    files_to_write = (
+        ("setjoind", "0755", f"setjoind-{version}\n".encode()),
+        ("mailctl", "0755", f"mailctl-{version}\n".encode()),
+        ("webmail/index.html", "0644", f"webmail-{version}\n".encode()),
+        ("webmail/_app/version.json", "0644", version_json),
+        ("webmail/static-representations.v1.json", "0644", static_manifest),
+    )
+    for rel, mode, body in files_to_write:
+        p = target_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(body)
+        p.chmod(int(mode, 8))
+        records.append({
+            "path": rel,
+            "mode": mode,
+            "size": len(body),
+            "sha256": hashlib.sha256(body).hexdigest(),
+        })
+    advisory = {
+        "format": "setjoin.advisory.v1",
+        "channel": "community",
+        "latestVersion": version,
+        "publishedAt": "2026-01-01T00:00:00Z",
+        "expiresAt": "2099-01-01T00:00:00Z",
+    }
+    release = {
+        "format": "setjoin.package.v1",
+        "version": version,
+        "sourceCommit": "a" * 40,
+        "channels": ["community"],
+        "os": "linux",
+        "arch": arch,
+        "publishedAt": "2026-01-01T00:00:00Z",
+        "expiresAt": "2099-01-01T00:00:00Z",
+        "minimumFreeBytes": 0,
+        "schemaFloor": 335,
+        "schemaVersion": schema,
+        "registrySha256": "b" * 64,
+        "migrations": [],
+        "majorBoundaries": [],
+        "webmailBuildId": webmail_build_id,
+        "files": records,
+        "legacySources": [],
+    }
+    raw_rel = (json.dumps(release) + "\n").encode()
+    raw_adv = (json.dumps(advisory) + "\n").encode()
+    (target_dir / "release.json").write_bytes(raw_rel)
+    (target_dir / "release.json").chmod(0o644)
+    (target_dir / "advisory.json").write_bytes(raw_adv)
+    (target_dir / "advisory.json").chmod(0o644)
+    return hashlib.sha256(raw_rel).hexdigest(), f"sha256-{version}"
+
+
+def register_candidate(version: str, schema: int) -> tuple[str, str]:
+    cand = tmp / "candidates" / version
+    sha, cand_digest = make_release(cand, version, schema)
+    digest_hex = hashlib.sha256(f"oci-candidate-{version}".encode()).hexdigest()
+    (tmp / "candidates" / digest_hex).symlink_to(cand)
+    return sha, digest_hex
+
+
+# Seed initial active release 2027.8.1 at schema 336.
+sha_8, _ = make_release(tmp / "staging-8", "2027.8.1", 336)
+active_8 = tmp / "opt/setjoin/releases" / f"2027.8.1-{sha_8}"
+(tmp / "staging-8").rename(active_8)
+(tmp / "opt/setjoin/current").symlink_to(f"releases/{active_8.name}")
+
+state_file = tmp / "state/runtime.json"
+log_file = tmp / "state/docker.log"
+state = {
+    "pid": 100,
+    "next_pid": 100,
+    "running_release": active_8.name,
+    "db_schema": 336,
+    "sockets": {"setjoind.socket": True, "setjoin-imap.socket": True},
+    "invocations": {"setjoind.socket": "inv-http-1", "setjoin-imap.socket": "inv-imap-1"},
+    "inv_seq": 1,
+    "handoff_mode": "additive",
+    "recovery_id": None,
+    "recovery_expires": None,
+}
+state_file.write_text(json.dumps(state))
+
+runtime_digest = "c" * 64
+base_env = {
+    **os.environ,
+    "INSTALL_DIR": str(tmp / "opt/setjoin"),
+    "STATE_DIR": str(tmp / "var/lib/setjoin"),
+    "OCI_UNITS_DIR": str(tmp / "etc/setjoin/oci/units"),
+    "OCI_PROJECTIONS_DIR": str(tmp / "etc/setjoin/oci/projections"),
+    "CONTAINER_OPT_DIR": "/opt/setjoin",
+    "COMPOSE_FILE": str(repo_root / "deploy/oci/compose.yml"),
+    "SETJOIN_UNIT_CATALOG": str(repo_root / "deploy/generated/unit-catalog.sh"),
+    "SETJOIN_INSTALL_LOCK": str(tmp / "install.lock"),
+    "SETJOIN_OCI_ALLOW_NON_ROOT": "1",
+    "DOCKER_BIN": str(tmp / "bin/docker"),
+    "RUNTIME_SHA256": runtime_digest,
+    "SETJOIN_OCI_TEST_STATE": str(state_file),
+    "SETJOIN_OCI_TEST_LOG": str(log_file),
+    "SETJOIN_OCI_TEST_CANDIDATE_MAP": str(tmp / "candidates"),
+    "SETJOIN_OCI_TEST_INSTALL_DIR": str(tmp / "opt/setjoin"),
+}
+
+
+def run_upgrade(cand_digest: str, *args: str, expect_ok: bool = True) -> sp.CompletedProcess:
+    env = {**base_env, "CANDIDATE_SHA256": cand_digest}
+    res = sp.run(["bash", upgrade_sh, *args], env=env, capture_output=True, text=True)
+    if expect_ok and res.returncode != 0:
+        raise AssertionError(f"unexpected failure ({res.returncode}): {res.stderr}\n{res.stdout}")
+    if not expect_ok and res.returncode == 0:
+        raise AssertionError("expected failure but succeeded")
+    return res
+
+
+# 1. Additive transition 2027.8.1 -> 2027.9.0 (schema 337): preserves socket invocation IDs.
+sha_9, cand_9 = register_candidate("2027.9.0", 337)
+run_upgrade(cand_9)
+assert os.readlink(tmp / "opt/setjoin/current") == f"releases/2027.9.0-{sha_9}"
+assert os.readlink(tmp / "opt/setjoin/previous") == f"releases/2027.8.1-{sha_8}"
+assert not (tmp / "opt/setjoin/.package-pending").exists()
+assert not (tmp / "opt/setjoin/.package-maintenance").exists()
+status_9 = json.loads((tmp / "var/lib/setjoin/release-status.json").read_text())
+assert status_9["runningVersion"] == "2027.9.0" and status_9["stagedVersion"] is None
+s_after_9 = json.loads(state_file.read_text())
+assert s_after_9["pid"] == 101
+assert s_after_9["invocations"] == {"setjoind.socket": "inv-http-1", "setjoin-imap.socket": "inv-imap-1"}
+log_9 = log_file.read_text().splitlines()
+assert any("exec -T runtime systemctl restart setjoind.service" in line for line in log_9)
+assert not any("systemctl stop" in line for line in log_9)
+
+# 2. Recovery-gated transition: missing/expired proof fails safely, then fresh <24h proof succeeds.
+sha_10, cand_10 = register_candidate("2027.10.0", 338)
+s = json.loads(state_file.read_text())
+s.update(
+    handoff_mode="expired-proof",
+    recovery_id="a19779ed-541a-40db-8733-e3cbfe3e90ae",
+    recovery_expires="2020-01-01T00:00:00Z",
+)
+state_file.write_text(json.dumps(s))
+run_upgrade(cand_10, expect_ok=False)
+assert os.readlink(tmp / "opt/setjoin/current") == f"releases/2027.9.0-{sha_9}"
+assert not (tmp / "opt/setjoin/.package-maintenance").exists()
+pending_expired = json.loads((tmp / "opt/setjoin/.package-pending").read_text())
+assert pending_expired["phase"] == "staged" and pending_expired["recoverySetId"] is None
+
+import datetime as dt
+
+fresh_exp = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%SZ")
+s = json.loads(state_file.read_text())
+s.update(handoff_mode="maintenance", recovery_expires=fresh_exp)
+state_file.write_text(json.dumps(s))
+log_file.write_text("")
+run_upgrade(cand_10)
+assert os.readlink(tmp / "opt/setjoin/current") == f"releases/2027.10.0-{sha_10}"
+assert os.readlink(tmp / "opt/setjoin/previous") == f"releases/2027.9.0-{sha_9}"
+assert not (tmp / "opt/setjoin/.package-pending").exists()
+assert not (tmp / "opt/setjoin/.package-maintenance").exists()
+assert not (tmp / "etc/setjoin/oci/units/setjoind.service.d/90-setjoin-maintenance.conf").exists()
+log_10 = log_file.read_text().splitlines()
+stop_idx = [i for i, l in enumerate(log_10) if "systemctl stop setjoind.service" in l][0]
+start_idx = [i for i, l in enumerate(log_10) if "systemctl start setjoind.service" in l][0]
+assert stop_idx < start_idx
+assert any("systemctl stop setjoin-imap.socket" in l for l in log_10[:stop_idx])
+assert any("systemctl stop setjoind.socket" in l for l in log_10[:stop_idx])
+s_after_10 = json.loads(state_file.read_text())
+assert s_after_10["pid"] == 102
+assert s_after_10["invocations"]["setjoind.socket"] != "inv-http-1"
+
+# 3. Interrupted activation resume:
+# 3a. Interrupted in 'applying' after maintenance drain & SQL commit, with mismatched digest rejected.
+sha_11, cand_11 = register_candidate("2027.11.0", 339)
+# Stage release 2027.11.0 via a pre-existing directory, fence, and applying receipt.
+dest_11 = tmp / "opt/setjoin/releases" / f"2027.11.0-{sha_11}"
+for p in (tmp / "candidates/2027.11.0").rglob("*"):
+    rel = p.relative_to(tmp / "candidates/2027.11.0")
+    out = dest_11 / rel
+    if p.is_dir():
+        out.mkdir(parents=True, exist_ok=True)
+    else:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(p.read_bytes())
+        out.chmod(p.stat().st_mode & 0o777)
+
+pending_11 = {
+    "format": "setjoin.package-pending.v1",
+    "phase": "applying",
+    "fromReleaseId": "2027.10.0",
+    "fromSchema": 338,
+    "toReleaseId": "2027.11.0",
+    "manifestSha256": sha_11,
+    "recoverySetId": "a19779ed-541a-40db-8733-e3cbfe3e90ae",
+}
+(tmp / "opt/setjoin/.package-pending").write_text(json.dumps(pending_11) + "\n")
+(tmp / "opt/setjoin/.package-pending").chmod(0o600)
+(tmp / "opt/setjoin/.package-blocked").write_text("activation\n")
+(tmp / "opt/setjoin/.package-blocked").chmod(0o600)
+fence_doc = {"manifestSha256": sha_11, "listeners": ["setjoind.socket", "setjoin-imap.socket"]}
+(tmp / "opt/setjoin/.package-maintenance").write_text(json.dumps(fence_doc) + "\n")
+(tmp / "opt/setjoin/.package-maintenance").chmod(0o600)
+for unit in ("setjoind.service", "setjoind.socket", "setjoin-imap.socket"):
+    d = tmp / "etc/setjoin/oci/units" / f"{unit}.d"
+    d.mkdir(parents=True, exist_ok=True)
+    c = d / "90-setjoin-maintenance.conf"
+    c.write_text("[Unit]\nConditionPathExists=!/opt/setjoin/.package-maintenance\n")
+    c.chmod(0o644)
+
+s = json.loads(state_file.read_text())
+s.update(
+    pid=0,
+    running_release="",
+    db_schema=339,
+    sockets={"setjoind.socket": False, "setjoin-imap.socket": False},
+    handoff_mode="resume-applying",
+    recovery_id=None,
+    recovery_expires=None,
+)
+state_file.write_text(json.dumps(s))
+
+status_res = run_upgrade(cand_11, "status", expect_ok=False)
+assert "package: blocked applying 2027.11.0" in status_res.stdout
+run_upgrade(cand_10, expect_ok=False)  # mismatched candidate digest refused on resume
+run_upgrade(cand_11)
+assert os.readlink(tmp / "opt/setjoin/current") == f"releases/2027.11.0-{sha_11}"
+assert not (tmp / "opt/setjoin/.package-pending").exists()
+assert not (tmp / "opt/setjoin/.package-maintenance").exists()
+assert not (tmp / "opt/setjoin/.package-blocked").exists()
+assert json.loads(state_file.read_text())["pid"] == 103
+
+# 3b. Interrupted in 'confirming' after symlink swap and restart: finishes without extra restart.
+sha_12, cand_12 = register_candidate("2027.12.0", 340)
+dest_12 = tmp / "opt/setjoin/releases" / f"2027.12.0-{sha_12}"
+for p in (tmp / "candidates/2027.12.0").rglob("*"):
+    rel = p.relative_to(tmp / "candidates/2027.12.0")
+    out = dest_12 / rel
+    if p.is_dir():
+        out.mkdir(parents=True, exist_ok=True)
+    else:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(p.read_bytes())
+        out.chmod(p.stat().st_mode & 0o777)
+(tmp / "opt/setjoin/previous").unlink()
+(tmp / "opt/setjoin/previous").symlink_to(f"releases/2027.11.0-{sha_11}")
+(tmp / "opt/setjoin/current").unlink()
+(tmp / "opt/setjoin/current").symlink_to(f"releases/2027.12.0-{sha_12}")
+pending_12 = {
+    "format": "setjoin.package-pending.v1",
+    "phase": "confirming",
+    "fromReleaseId": "2027.11.0",
+    "fromSchema": 339,
+    "toReleaseId": "2027.12.0",
+    "manifestSha256": sha_12,
+    "recoverySetId": None,
+}
+(tmp / "opt/setjoin/.package-pending").write_text(json.dumps(pending_12) + "\n")
+(tmp / "opt/setjoin/.package-pending").chmod(0o600)
+s = json.loads(state_file.read_text())
+s.update(
+    pid=104,
+    next_pid=104,
+    running_release=dest_12.name,
+    db_schema=340,
+    handoff_mode="additive",
+)
+state_file.write_text(json.dumps(s))
+log_file.write_text("")
+run_upgrade(cand_12)
+assert not (tmp / "opt/setjoin/.package-pending").exists()
+assert json.loads(state_file.read_text())["pid"] == 104
+assert not any("restart setjoind.service" in l for l in log_file.read_text().splitlines())
+
+print("OCI Compose upgrade tests passed (additive, recovery-gated/maintenance, interrupted resume)")
+PY

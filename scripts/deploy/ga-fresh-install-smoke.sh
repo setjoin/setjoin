@@ -4,7 +4,8 @@
 # published keys, first admin login, immutable current and socket ownership.
 # Force an occupied required HTTP bind during configuration refresh and prove
 # automatic recovery of the previously working generation, including its PID 1
-# registrations. Signed cross-version upgrades use transactional-updater-rehearsal.sh.
+# registrations. Signed cross-version upgrades are exercised by
+# test-package-server-release.py, test-package-upgrade.sh and test-socket-handoff.py.
 #
 # USAGE.
 #   Local (on a Linux host with Docker, e.g. the self-hosted CI runner):
@@ -405,7 +406,7 @@ echo "constrained DSN shape: OK"
 echo ">> assert first-boot authority + Guest invitation public origin"
 source /etc/setjoin/config.env
 source "$CRED_ENV"
-psql "$DB_DIRECT_OWNER_DSN" -X -v ON_ERROR_STOP=1 -tAc "
+psql "$DB_WORKER_DSN" -X -v ON_ERROR_STOP=1 -tAc "
   SELECT count(*) = 1
     FROM admin_role_assignments ara
     JOIN admin_role_groups arg ON arg.id=ara.role_group_id
@@ -494,4 +495,4 @@ rc=$?
 [ "$rc" -eq 0 ] || die "immutable-layout refresh and automatic rollback"
 say "RESULT: PASS"
 echo "Fresh install, constrained login, configuration refresh and rollback verified."
-echo "Signed cross-version upgrades are exercised by transactional-updater-rehearsal.sh."
+echo "Signed cross-version upgrades are exercised by test-package-server-release.py, test-package-upgrade.sh and test-socket-handoff.py."

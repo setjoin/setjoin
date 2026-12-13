@@ -365,6 +365,66 @@ class ServerRelease(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "identity"):
             inventory.webmail(self.root, files)
 
+    def test_legacy_sources_admission_and_validation(self):
+        review = fixture(self.root)
+        for number, impact in ((335, "additive"), (336, "additive"), (337, "additive")):
+            name = f"V{number}__legacy_cutover.sql"
+            body = f"SELECT {number};\n".encode()
+            write(self.root / "sql/dbschema" / name, body)
+            review["migrations"][name] = {
+                "sha256": hashlib.sha256(body).hexdigest(),
+                "impact": impact,
+            }
+        review["schemaFloor"] = 335
+        review["migrations"] = {
+            name: meta
+            for name, meta in review["migrations"].items()
+            if int(name[1:].split("__", 1)[0]) > 335
+        }
+        valid_entries = [
+            {
+                "sourceReleaseId": "2027.7.0-legacy_1:rc",
+                "schemaVersion": 335,
+                "treeSha256": "b" * 64,
+            }
+        ]
+        release, advisory = build.manifest(
+            self.root, "amd64", SHA, LAST, "a" * 64, review | {"legacySources": valid_entries}
+        )
+        self.assertEqual(release["legacySources"], valid_entries)
+        write(self.root / "release.json", release)
+        write(self.root / "advisory.json", advisory)
+        signed = self.tmp / "legacy-signed"
+        sign.sign_payload(self.root, signed, self.keys, self.private)
+        self.assertEqual(formats.verify(signed, self.keys)["legacySources"], valid_entries)
+
+        for bad_sources in (
+            {},
+            None,
+            [{"sourceReleaseId": "legacy-1", "schemaVersion": 335}],
+            [{**valid_entries[0], "extra": True}],
+            [{**valid_entries[0], "sourceReleaseId": ""}],
+            [{**valid_entries[0], "sourceReleaseId": "-bad"}],
+            [{**valid_entries[0], "sourceReleaseId": "bad/path"}],
+            [{**valid_entries[0], "sourceReleaseId": "a" * 129}],
+            [{**valid_entries[0], "schemaVersion": True}],
+            [{**valid_entries[0], "schemaVersion": "335"}],
+            [{**valid_entries[0], "schemaVersion": 334}],
+            [{**valid_entries[0], "schemaVersion": 336}],
+            [{**valid_entries[0], "schemaVersion": 337}],
+            [{**valid_entries[0], "treeSha256": "B" * 64}],
+            [{**valid_entries[0], "treeSha256": "b" * 63}],
+            [valid_entries[0], {**valid_entries[0], "sourceReleaseId": "other"}],
+        ):
+            with self.subTest(bad=bad_sources):
+                with self.assertRaises(ValueError):
+                    build.manifest(
+                        self.root, "amd64", SHA, LAST, "a" * 64, review | {"legacySources": bad_sources}
+                    )
+                write(self.root / "release.json", release | {"legacySources": bad_sources})
+                with self.assertRaises(ValueError):
+                    formats.verify(self.root)
+
     def test_pair_delivery_and_replay(self):
         state = self.tmp / "state"
         state.mkdir()

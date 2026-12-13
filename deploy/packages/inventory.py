@@ -236,6 +236,30 @@ def migrations(files, floor, reviewed):
     return max(catalog), records
 
 
+def validate_legacy_sources(release):
+    sources = release["legacySources"]
+    require(type(sources) is list, "invalid legacy sources")
+    floor = release["schemaFloor"]
+    limit = min(336, release["schemaVersion"])
+    trees = set()
+    for item in sources:
+        fields(item, "sourceReleaseId schemaVersion treeSha256")
+        source_id = item["sourceReleaseId"]
+        schema = item["schemaVersion"]
+        tree = item["treeSha256"]
+        require(
+            type(source_id) is str
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", source_id)
+            and type(schema) is int
+            and floor <= schema < limit
+            and type(tree) is str
+            and re.fullmatch(r"[a-f0-9]{64}", tree)
+            and tree not in trees,
+            "invalid legacy source",
+        )
+        trees.add(tree)
+
+
 def validate(release, advisory, arch, channel):
     fields(
         release,
@@ -257,8 +281,7 @@ def validate(release, advisory, arch, channel):
         and re.fullmatch("[a-f0-9]{40}", release["sourceCommit"])
         and re.fullmatch("[a-f0-9]{64}", release["registrySha256"])
         and type(release["webmailBuildId"]) is str
-        and release["webmailBuildId"].strip()
-        and release["legacySources"] == [],
+        and release["webmailBuildId"].strip(),
         "package identity mismatch",
     )
     fresh(release)
@@ -269,6 +292,7 @@ def validate(release, advisory, arch, channel):
     reserve = release["minimumFreeBytes"]
     require(type(reserve) is int and 0 <= reserve < 2**64, "bad space reserve")
     validate_files(release)
+    validate_legacy_sources(release)
     require(
         advisory == advisory_for(release, channel),
         "advisory identity mismatch",

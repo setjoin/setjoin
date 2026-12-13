@@ -12,19 +12,19 @@ All business logic for the mail server lives in these PostgreSQL stored procedur
 
 ### Backup recovery
 
-V336 delivers the following functions as a unit in `backup_recovery.sql`.
+V336 delivers the following functions across single-function files under `sql/reducers/`.
 All four actor-facing functions require an enabled, unconfined administrator
 with live organization-wide `system.upgrade`. The server supplies the actor.
 
 | Function | File | Purpose | Key parameters | Effects |
 | --- | --- | --- | --- | --- |
-| `installation_identity_read` | backup_recovery.sql | Read the installation and timeline UUIDs for Exchange and operators | none | Read only |
-| `backup_require_authority` | backup_recovery.sql | Check authority inside the worker-owned functions | actor | Raises BZ250 on refusal |
-| `backup_recovery_context_read` | backup_recovery.sql | Read identity, schema, counts and sample IDs | actor | Read only |
-| `backup_recovery_set_record` | backup_recovery.sql | Store verified evidence or replay an exact active tuple | actor, set, timeline, release, schema, digest, checks, signed lifetime | Core audit and `backup_recovery_set_changed` on insert |
-| `backup_recovery_set_read` | backup_recovery.sql | Read an explicit set or the newest on this timeline, including freshness and latest proof | actor, optional set | Read only |
-| `backup_restore_proof_record` | backup_recovery.sql | Store a separate isolated rehearsal | actor, proof, set, target, checks, proof time | Core audit and `backup_restore_proof_changed` on insert |
-| `backup_upgrade_input` | backup_recovery.sql | Return current identity and newest matching registration to the locked owner | none | Read only |
+| `installation_identity_read` | installation_identity_read.sql | Read the installation and timeline UUIDs for Exchange and operators | none | Read only |
+| `backup_require_authority` | backup_require_authority.sql | Check authority inside the worker-owned functions | actor | Raises BZ250 on refusal |
+| `backup_recovery_context_read` | backup_recovery_context_read.sql | Read identity, schema, counts and sample IDs | actor | Read only |
+| `backup_recovery_set_record` | backup_recovery_set_record.sql | Store verified evidence or replay an exact active tuple | actor, set, timeline, release, schema, digest, checks, signed lifetime | Core audit and `backup_recovery_set_changed` on insert |
+| `backup_recovery_set_read` | backup_recovery_set_read.sql | Read an explicit set or the newest on this timeline, including freshness and latest proof | actor, optional set | Read only |
+| `backup_restore_proof_record` | backup_restore_proof_record.sql | Store a separate isolated rehearsal | actor, proof, set, target, checks, proof time | Core audit and `backup_restore_proof_changed` on insert |
+| `backup_upgrade_input` | backup_upgrade_input.sql | Return current identity and newest matching registration to the locked owner | none | Read only |
 
 ### Feature registry authority
 
@@ -44,13 +44,13 @@ with live organization-wide `system.upgrade`. The server supplies the actor.
 | `office_provider_qualification_target` | office_provider_qualification_target.sql | Returns the exact generation/config/revision inputs that qualification must prove. | actor, provider | none |
 | `office_provider_qualify` | office_provider_qualify.sql | Binds discovery/editor/save evidence and managed revision to a provider generation. | actor, provider, evidence, receipt, reason | audit + provider health + notify |
 | `office_provider_activate` | office_provider_activate.sql | Activates only the exact live qualification under a generation fence. | actor, provider, generation, qualification, reason | audit + notify |
-| `office_app_operation_request` | office_app_operation_request.sql | Queues the closed Collabora install goal idempotently after reducer authorization. | actor, app, kind, request, idempotency, reason | audit + notify |
+| `office_app_operation_request` | office_app_operation_request.sql | Retired managed Collabora install entry point: enforces apps.manage (`BZ323`) then refuses new operations (`BZ327`). | actor, app, kind, request, idempotency, reason | none |
 | `office_app_operation_claim_next` | office_app_operation_claim_next.sql | Claims or lease-reclaims the next accepted managed operation for one installation. | installation, executor, lease | notify |
 | `office_app_operation_heartbeat` | office_app_operation_heartbeat.sql | Extends only the current executor/generation lease. | operation, executor, generation, lease | none |
 | `office_app_operation_advance` | office_app_operation_advance.sql | Generation-fenced lifecycle transition with bounded public/private facts. | operation, executor, generation, state, facts | audit + notify |
 | `office_app_install_commit` | office_app_install_commit.sql | Atomically records the immutable revision and terminal install state after exact execution proof. | operation, executor, generation, artifact/runtime receipts | audit + notify |
-| `office_app_operation_recover_request` | office_app_operation_recover_request.sql | Authorizes explicit recovery of a paused operation and advances its generation. | actor, operation, generation, reason | audit + notify |
-| `office_app_admin_list` | office_app_admin_list.sql | Secret-free app/revision/operation/readiness/allowed-action admin projection. | actor | none |
+| `office_app_operation_recover_request` | office_app_operation_recover_request.sql | Retired managed Collabora recovery entry point: enforces apps.manage (`BZ323`) then refuses new recovery requests (`BZ327`). | actor, operation, generation, reason | none |
+| `office_app_admin_list` | office_app_admin_list.sql | Secret-free historical revision/operation and readiness admin projection (always advertises `allowedActions: []` and `managedDeliveryEnabled: false`). | actor | none |
 
 ### Account provisioning (identity lifecycle)
 
@@ -534,7 +534,7 @@ Records which directory members each caller's primary mailbox has been DISCLOSED
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `ensure_default_admin` | ensure_admin.sql | Create first admin user + domain + primary mailbox + governed built-in Super Admin assignment (idempotent if admin already exists; local-admin markers never substitute for RBAC authority) | p_email, p_password_hash | Inserts users, domains, mailboxes, admin_role_assignments |
+| `ensure_default_admin` | ensure_admin.sql | Worker-owned SECURITY DEFINER bootstrap (owner-only EXECUTE): create first admin user + domain + primary mailbox + governed built-in Super Admin assignment (idempotent if admin already exists; local-admin markers never substitute for RBAC authority) | p_email, p_password_hash | Inserts users, domains, mailboxes, admin_role_assignments |
 
 ### Identity resolver seams (ADR-003 / ADR-004)
 

@@ -41,9 +41,14 @@ and keys. Account for mail and external deliveries after the chosen cutoff.
 Disable legacy execution, reconcile the last local journal event against
 the database and resolve all active intents and pending upgrade approvals.
 Include work requiring recovery. Preserve an independent copy of historical
-events and audit records before retirement. The first adoption requires an
-exact signed legacy inventory, a qualified dedicated DDL owner and fresh
-proof. On a legacy source use the authenticated candidate CLI with
+events and audit records before retirement. The first adoption requires a
+reviewed `legacySources` entry (`sourceReleaseId`, `schemaVersion` in
+`[schemaFloor, min(336, schemaVersion))`, and unique `treeSha256`) in the
+signed `release.json` matching the pre-package installation tree, a
+qualified dedicated DDL owner and fresh proof. If the active installation
+lacks `release.json` and is not listed in `legacySources`, admission refuses
+it as an unqualified pre-package source. On a legacy source use the
+authenticated candidate CLI with
 `mailctl backup create --pre-upgrade --json --reason "create pre-upgrade recovery point"`.
 The host checks predecessor inactivity before and after disabling the legacy
 unit, preserves evidence and removes its executable and obsolete credentials

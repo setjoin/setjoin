@@ -1,9 +1,9 @@
 //! Operator calls are admitted on the private listener before reading the body.
-use super::{json_response, problem, Resp};
+use super::{json_response, problem, problem_with_header, Resp};
 use crate::{deadline, envelope, invalid, sql, SYSTEM_UPGRADE};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
-use hyper::{HeaderMap, Method, Request};
+use hyper::{header, HeaderMap, Method, Request};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use setjoin_authz::{
@@ -218,20 +218,26 @@ where
     }
     let (parts, body) = req.into_parts();
     let path = parts.uri.path();
-    let method = match path {
-        "/operator/backup/context" => Method::GET,
-        "/operator/backup/recovery-sets" | "/operator/backup/restore-proofs" => Method::POST,
-        _ if path.starts_with("/operator/backup/recovery-sets/") => Method::GET,
+    let (method, allow) = match path {
+        "/operator/backup/context" => (Method::GET, "GET"),
+        "/operator/backup/recovery-sets" | "/operator/backup/restore-proofs" => {
+            (Method::POST, "POST")
+        }
+        _ if path.starts_with("/operator/backup/recovery-sets/") => (Method::GET, "GET"),
         _ => return problem(404, "not found"),
     };
     if method != parts.method {
-        return problem(405, "method not allowed");
+        return problem_with_header(405, "method not allowed", Some((header::ALLOW, allow)));
     }
     if single(&parts.headers, "authorization")
         .and_then(|v| v.strip_prefix("Bearer "))
         .is_none_or(|token| token.is_empty() || token.contains(char::is_whitespace))
     {
-        return problem(401, "bearer token required");
+        return problem_with_header(
+            401,
+            "bearer token required",
+            Some((header::WWW_AUTHENTICATE, "Bearer")),
+        );
     }
     let auth = match setjoin_authz::admit(
         factory.app_pool(),
@@ -248,7 +254,13 @@ where
         Err(setjoin_authz::Refusal::Unavailable) => {
             return problem(503, "authentication unavailable")
         }
-        Err(_) => return problem(401, "invalid bearer token"),
+        Err(_) => {
+            return problem_with_header(
+                401,
+                "invalid bearer token",
+                Some((header::WWW_AUTHENTICATE, "Bearer")),
+            )
+        }
     };
     let actor = auth.context();
     if !actor.signed_admin() || actor.actor_id().is_some() || actor.signed_domain_scope().is_some()

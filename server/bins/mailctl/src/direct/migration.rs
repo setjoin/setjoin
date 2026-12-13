@@ -6,7 +6,7 @@ use crate::{
 };
 use jiff::Timestamp;
 use serde_json::{json, Value};
-use setjoin_backup::recovery::{instant, VerifiedSet};
+use setjoin_backup::recovery::{instant, Envelope, VerifiedSet};
 use setjoin_pg::{
     operator::{LockedSchema, MigrationRelease, OperatorConnection, RecoveryContext},
     Type,
@@ -85,14 +85,36 @@ async fn registration(
     Ok(row)
 }
 
+fn revalidate_fields(latest: &Value, env: &Envelope, fresh: Result<(), String>) -> Result<(), String> {
+    recovery::registered(latest, env).and_then(|()| fresh)
+}
+
 async fn recheck(
     db: &mut LockedSchema,
     source: &Active,
     ctx: &RecoveryContext,
     set: &VerifiedSet,
-) -> Result<(), String> {
-    recovery::registered(&registration(db, source, ctx).await?, set.envelope())?;
-    set.check_fresh(clock(db).await?)
+) -> Result<Result<(), String>, String> {
+    let latest = registration(db, source, ctx).await?;
+    let now = clock(db).await?;
+    Ok(revalidate_fields(&latest, set.envelope(), set.check_fresh(now)))
+}
+
+fn admit_verified<T>(
+    verified: Result<T, String>,
+    recheck_result: Result<Result<(), String>, String>,
+) -> Result<Option<T>, String> {
+    let resolved = match verified {
+        Ok(set) => recheck_result?.map(|()| set),
+        Err(e) => Err(e),
+    };
+    match resolved {
+        Ok(set) => Ok(Some(set)),
+        Err(e) => {
+            eprintln!("Recovery point unavailable: {e}\n{REMEDY}");
+            Ok(None)
+        }
+    }
 }
 
 async fn inspect(db: &LockedSchema, source: &Active, p: &Package) -> Result<PackagePlan, String> {
@@ -152,22 +174,12 @@ pub(super) async fn execute(f: &Flags, apply: bool) -> Result<i32, String> {
             clock(&mut db).await?,
         )
         .await;
-        let verified = match verified {
-            Ok(set) => {
-                let latest = registration(&mut db, &active, &context).await?;
-                let now = clock(&mut db).await?;
-                recovery::registered(&latest, set.envelope())
-                    .and_then(|()| set.check_fresh(now))
-                    .map(|()| set)
-            }
-            Err(e) => Err(e),
-        };
         match verified {
-            Ok(set) => Some(set),
-            Err(e) => {
-                eprintln!("Recovery point unavailable: {e}\n{REMEDY}");
-                None
+            Ok(ref candidate) => {
+                let outcome = recheck(&mut db, &active, &context, candidate).await;
+                admit_verified(verified, outcome)?
             }
+            Err(e) => admit_verified(Err(e), Ok(Ok(())))?,
         }
     } else {
         None
@@ -220,7 +232,7 @@ pub(super) async fn execute(f: &Flags, apply: bool) -> Result<i32, String> {
     let mut until = p.expires()?;
     if let Some(set) = &set {
         recheck(&mut db, &active, &context, set)
-            .await
+            .await?
             .map_err(|e| format!("{e}\n{REMEDY}"))?;
         until = until.min(instant(&set.envelope().manifest.expires_at)?);
     }
@@ -278,4 +290,86 @@ pub(super) async fn execute(f: &Flags, apply: bool) -> Result<i32, String> {
         println!("database schema is up to date (version {})", plan.expected)
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_preserves_operational_errors_and_defers_proof_failures_to_exit_two() {
+        assert_eq!(admit_verified(Ok("set"), Ok(Ok(()))).unwrap(), Some("set"));
+        assert_eq!(
+            admit_verified(Ok("set"), Ok(Err("expired".into()))).unwrap(),
+            None
+        );
+        assert_eq!(
+            admit_verified::<&str>(Err("missing proof".into()), Ok(Ok(()))).unwrap(),
+            None
+        );
+        assert_eq!(
+            admit_verified(Ok("set"), Err("database connection lost".into())).unwrap_err(),
+            "database connection lost"
+        );
+    }
+
+    #[test]
+    fn revalidation_checks_registration_and_expiry_uniformly() {
+        use setjoin_backup::recovery::{Counts, Envelope, Manifest};
+
+        let now_s = Timestamp::now().as_second();
+        let created_at =
+            setjoin_backup::recovery::time(Timestamp::from_second(now_s - 3600).unwrap());
+        let expires_at =
+            setjoin_backup::recovery::time(Timestamp::from_second(now_s + 10800).unwrap());
+
+        let env = Envelope {
+            manifest: Manifest {
+                recovery_set_id: "aaaaaaaa-0000-4000-8000-000000000001".into(),
+                installation_id: "bbbbbbbb-0000-4000-8000-000000000002".into(),
+                timeline_id: "cccccccc-0000-4000-8000-000000000003".into(),
+                source_release_id: "2027.1.0".into(),
+                schema_version: 336,
+                counts: Counts {
+                    users: 1,
+                    mailboxes: 1,
+                    blobs: 0,
+                    blob_bytes: 0,
+                },
+                created_at: created_at.clone(),
+                expires_at: expires_at.clone(),
+                ..Default::default()
+            },
+            manifest_sha256: "d".repeat(64),
+            hmac_sha256: "e".repeat(64),
+        };
+        let matching = json!({
+            "status": "verified",
+            "fresh": true,
+            "checks": {
+                "database": true,
+                "databaseRestoreList": true,
+                "blobs": true,
+                "configuration": true,
+                "protectedKey": true,
+                "featureToggles": true,
+                "hmac": true
+            },
+            "recoverySetId": "aaaaaaaa-0000-4000-8000-000000000001",
+            "installationId": "bbbbbbbb-0000-4000-8000-000000000002",
+            "timelineId": "cccccccc-0000-4000-8000-000000000003",
+            "schemaVersion": 336,
+            "sourceReleaseId": "2027.1.0",
+            "manifestDigest": "d".repeat(64),
+            "createdAt": created_at,
+            "expiresAt": expires_at,
+        });
+        assert!(revalidate_fields(&matching, &env, Ok(())).is_ok());
+
+        let mut changed = matching.clone();
+        changed["recoverySetId"] = json!("eeeeeeee-0000-4000-8000-000000000005");
+        assert!(revalidate_fields(&changed, &env, Ok(())).is_err());
+
+        assert!(revalidate_fields(&matching, &env, Err("recovery set expired".into())).is_err());
+    }
 }

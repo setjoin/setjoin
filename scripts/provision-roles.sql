@@ -177,6 +177,21 @@ BEGIN
         GRANT EXECUTE ON FUNCTION public.backup_upgrade_input() TO setjoin_owner;
         REVOKE ALL ON FUNCTION public.backup_require_authority(bigint) FROM PUBLIC, setjoin_app;
     END IF;
+    IF to_regprocedure('public.ensure_default_admin(text,text)') IS NOT NULL THEN
+        DECLARE
+            v_admin_create boolean := has_schema_privilege('setjoin_worker','public','CREATE');
+        BEGIN
+            IF NOT v_admin_create THEN
+                GRANT CREATE ON SCHEMA public TO setjoin_worker;
+            END IF;
+            ALTER FUNCTION public.ensure_default_admin(text,text) OWNER TO setjoin_worker;
+            IF NOT v_admin_create THEN
+                REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+            END IF;
+        END;
+        REVOKE ALL ON FUNCTION public.ensure_default_admin(text,text) FROM PUBLIC, setjoin_app, setjoin_worker;
+        GRANT EXECUTE ON FUNCTION public.ensure_default_admin(text,text) TO setjoin_owner;
+    END IF;
 END;
 $recovery_acl$;
 

@@ -89,6 +89,20 @@ check_hook() {
   fi
 }
 
+check_oci_compose() {
+  local script="$1"
+  [ -x "$script" ] || {
+    echo "[upgrade-contract] $script must be executable" >&2
+    return 1
+  }
+  contains_all "$script" 'lock_installation' '.package-pending' '.package-maintenance' \
+    'os.fsync(' 'os.replace(' 'release-status.json' '"--profile"' '"upgrade"' \
+    'receive(child, "prepared"' 'send(child, "continue"' 'receive(child, "schemaReady"' \
+    'send(child, "activated"' 'LIMIT = 16 * 1024' 'ConditionPathExists=!' \
+    'socket_ids(names)' 'check_proof(plan)' '"/.well-known/jwks.json"' \
+    'systemctl' || return 1
+}
+
 check_rehearsal_u8_eligibility() {
   local gate row status open=""
   for gate in \
@@ -240,6 +254,7 @@ check_restore_guide "$RESTORE_GUIDE"
 check_rehearsal_characterization
 
 check_hook "$HOOK"
+check_oci_compose "$ROOT/deploy/oci/compose-upgrade.sh"
 check_units "$ROOT/deploy"
 contains_all "$ROOT/server/crates/domains/static/assets/openapi.full.yaml" '/api/admin/system/version:'
 contains_all "$ROOT/deploy/scripts/install.sh" 'lock_installation' 'refuse_pending_package' \
@@ -339,5 +354,6 @@ if grep -Eq '^\| Physical (iOS|Android) device \| OPEN \|' "$continuity_verifica
     }
 fi
 check_rehearsal_u8_eligibility || true
+bash "$ROOT/deploy/oci/test-compose-upgrade.sh"
 bash "$ROOT/scripts/guards/check-unified-deployment-contracts.sh"
 echo 'Upgrade contracts passed for package lifecycle, listener handoff, recovery and historical holds.'

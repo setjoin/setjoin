@@ -154,36 +154,6 @@ pub const APPS_LIST: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const APPS_OPERATION_REQUEST: SqlContract = SqlContract {
-    id: "platform.apps_operation_request",
-    domain: "platform",
-    sql: "SELECT office_app_operation_request($1, $2, $3, $4, $5::text::uuid, $6::text::jsonb, $7)::text",
-    params: &[
-        Type::INT8,
-        Type::TEXT,
-        Type::TEXT,
-        Type::INT8,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-    ],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::AdminWrite,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::ReducerWritesCoreAudit,
-};
-
-pub const APPS_OPERATION_RECOVER: SqlContract = SqlContract {
-    id: "platform.apps_operation_recover",
-    domain: "platform",
-    sql: "SELECT office_app_operation_recover_request($1, $2::text::uuid, $3, $4)::text",
-    params: &[Type::INT8, Type::TEXT, Type::INT8, Type::TEXT],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::AdminWrite,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::ReducerWritesCoreAudit,
-};
-
 // ---- auth_methods ----
 
 pub const AUTH_METHODS_LIST: SqlContract = SqlContract {
@@ -1821,8 +1791,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     ALERTS_UNSUPPRESS,
     ALERTS_CONFIG_SET,
     APPS_LIST,
-    APPS_OPERATION_REQUEST,
-    APPS_OPERATION_RECOVER,
     AUTH_METHODS_LIST,
     AUTH_METHODS_UPDATE,
     BRANDING_GET,

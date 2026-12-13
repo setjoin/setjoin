@@ -1775,7 +1775,7 @@ a clean slate, and re-invite as reuse of the original guest user id.
 
 ### Bootstrap & admin
 
-- **`ensure_default_admin()`** (`reducers/ensure_admin.sql`) — local-only first-admin creation (email, password_hash, domain, primary mailbox, and a self-attributed governed built-in Super Admin assignment). It takes the transaction-scoped bootstrap advisory lock and atomically refuses when any user already exists. `users.is_local_admin` remains a local-auth marker, never the authorization grant. Called by `mailctl bootstrap-admin`; never exposed by public setup HTTP and NOT called at startup.
+- **`ensure_default_admin()`** (`reducers/ensure_admin.sql`) — local-only first-admin creation (email, password_hash, domain, primary mailbox, and a self-attributed governed built-in Super Admin assignment). Worker-owned `SECURITY DEFINER` with pinned `search_path`, executable only by `setjoin_owner` (and superuser). Takes the transaction-scoped bootstrap advisory lock and atomically refuses when any user already exists. `users.is_local_admin` remains a local-auth marker, never the authorization grant. Called by `mailctl bootstrap-admin`; never exposed by public setup HTTP and NOT called at startup.
 
 ### Import/export
 

@@ -1,6 +1,6 @@
 -- Registration and proof replay are exact and never extend eligibility.
 BEGIN;
-SELECT plan(35);
+SELECT plan(39);
 SELECT mk_account('backup-actor') AS actor_mb, mk_account('backup-other') AS other_mb \gset
 SELECT user_id AS actor FROM mailboxes WHERE id=:actor_mb \gset
 SELECT user_id AS other_id FROM mailboxes WHERE id=:other_mb \gset
@@ -10,7 +10,7 @@ SELECT installation_id, timeline_id, gen_random_uuid() AS sid, gen_random_uuid()
        clock_timestamp()-interval '1 minute' AS created, clock_timestamp()+interval '22 hours' AS expires,
        clock_timestamp() AS proved FROM installation_identity_read() \gset
 \set checks '{"database":true,"databaseRestoreList":true,"blobs":true,"configuration":true,"protectedKey":true,"featureToggles":true,"hmac":true}'
-\set proof '{"isolated":true,"schema":true,"login":true,"mail":true,"blob":true,"productionEndpointsAbsent":true}'
+\set proof '{"isolated":true,"schema":true,"login":true,"mail":true,"blob":true,"protectedConfig":true,"productionEndpointsAbsent":true}'
 SELECT set_config('app.current_user_id',:actor::text,true);
 SET LOCAL ROLE setjoin_app;
 SELECT throws_ok(format('SELECT backup_recovery_context_read(%s)',:other_id),'BZ250',NULL,'outsider denied context');
@@ -50,6 +50,10 @@ SELECT throws_ok(:'prove'||format('%L,%L,%L)','isolated',:'proof',:'created'::ti
                  'BZ243',NULL,'reject proof before creation');
 SELECT throws_ok(:'prove'||format('%L,%L,%L)','isolated',:'proof',clock_timestamp()+interval '1 second'),
                  'BZ251',NULL,'reject future proof');
+SELECT throws_ok(:'prove'||format('%L,%L,%L)','isolated','{"isolated":true,"schema":true,"login":true,"mail":true,"blob":true,"productionEndpointsAbsent":true}'::jsonb,:'proved'),
+                 'BZ251',NULL,'reject proof missing protectedConfig');
+SELECT throws_ok(:'prove'||format('%L,%L,%L)','isolated','{"isolated":true,"schema":true,"login":true,"mail":true,"blob":true,"protectedConfig":false,"productionEndpointsAbsent":true}'::jsonb,:'proved'),
+                 'BZ251',NULL,'reject proof with protectedConfig false');
 SELECT lives_ok(:'prove'||format('%L,%L,%L)','isolated',:'proof',:'proved'),'first isolated restore');
 SELECT lives_ok(:'prove'||format('%L,%L,%L)','isolated',:'proof',:'proved'),'exact restore replay');
 SELECT throws_ok(:'prove'||format('%L,%L,%L)','different',:'proof',:'proved'),'BZ245',NULL,'changed proof replay');
@@ -95,5 +99,10 @@ SELECT is(backup_recovery_set_read(:actor,:'sid')#>>'{restoreProof,staleWarning}
 INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES (:other_id,1,:actor);
 UPDATE users SET enabled=false WHERE id=:actor;
 SELECT throws_ok(format('SELECT backup_recovery_set_read(%s)',:actor),'BZ250',NULL,'disabled admin loses access');
+SELECT is((SELECT count(*) FROM backup_restore_proofs WHERE recovery_set_id=:'sid'),1::bigint,
+          'rejected proofs never commit partial rows');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE user_id=:actor
+           AND action='backup_restore_proof_recorded'),1::bigint,
+          'rejected proofs never write audit rows');
 SELECT * FROM finish();
 ROLLBACK;

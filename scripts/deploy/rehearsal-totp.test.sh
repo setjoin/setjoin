@@ -12,7 +12,6 @@ CALLERS=(
   scripts/deploy/unified-deployment-d4.sh
   scripts/deploy/unified-deployment-d5.sh
   scripts/deploy/unified-deployment-d4-oidc-flow.sh
-  scripts/deploy/transactional-updater-rehearsal.sh
 )
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -50,4 +49,4 @@ if [[ "$(sh "$tmp/mutant.sh" code "$secret" 59)" == 287082 ]]; then
   exit 1
 fi
 
-echo 'architecture-r5 rehearsal TOTP: PASS (five callers, RFC vector, malformed URI/secret, duplicate deletion, planted mutant)'
+echo 'architecture-r5 rehearsal TOTP: PASS (four callers, RFC vector, malformed URI/secret, duplicate deletion, planted mutant)'

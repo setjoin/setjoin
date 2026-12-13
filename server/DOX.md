@@ -1379,7 +1379,7 @@ DOX and `docs/guides/WEBMAIL_PERFORMANCE_VERIFICATION.md`.
 ## 6. Verification
 
 ```bash
-# Build Rust server binaries (setjoind, mailctl, asrbotd, setjoin-updater)
+# Build Rust server binaries (setjoind, mailctl, asrbotd)
 bash scripts/ci/build.sh
 
 # Rust server tests and conformance gates
@@ -1493,9 +1493,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - Shared HTTP runtime gates and F03 evaluator (#187): [gateway contract](bins/setjoind/runtime-access.DOX.md).
 - Terminal HTTP denials and mailbox-less guest discovery (#188): [gateway](bins/setjoind/DOX.md#terminal-shared-admission-406) and [authz](crates/authz/DOX.md#mailbox-less-http-guest-proof-406).
 - Mailbox-less user transaction scope (#188): [PG contract](crates/pg/DOX.md#mailbox-less-user-transactions-188).
-- `crates/release-format` (`setjoin-release-format`, #357) — shared signed manifest format; [contract](crates/release-format/DOX.md).
-- `bins/release` (`setjoin-release`, #357) — CI-only release publisher; [contract](bins/release/DOX.md).
-- `bins/updater` (`setjoin-updater`, #358–#359) — privileged updater/recovery process; [contract](bins/updater/DOX.md), [security divergences](bins/updater/SECURITY.md).
+- `bins/mailctl` (`setjoin-mailctl`, #355/#778) — operator CLI for signed package verification, schema handoff, backup/restore, and database maintenance; [contract](bins/mailctl/DOX.md) and [release packaging](../deploy/packages/README.md).
 - `crates/threat` (`setjoin-threat`, #202) — shared auth runtime, protocol admission and fallible HTTP IP-rule lookup; [contract](crates/threat/DOX.md).
 - `crates/http-wire` (`setjoin-http-wire`, #681) — shared HTTP response framing, Edge Problem Details, ordinary JSON encoding and bounded request decoding, query handling, conditional requests, byte ranges and HTML escaping. [Contract](crates/http-wire/DOX.md).
   - `crates/boot` (`setjoin-boot`, #415/#681) — host configuration, private auth paths, pre-listener checks and notification drain. See the [boot contract](crates/boot/DOX.md).

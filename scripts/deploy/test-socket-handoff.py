@@ -17,7 +17,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from socket_handoff import CATALOG, Traffic, exercise
+from socket_handoff import CATALOG, SyncContinuity, Traffic, exercise
 from systemd_fixture import ROOT, check_process, show
 
 SERVICE = "setjoind.service"
@@ -181,7 +181,66 @@ class Local:
             )
         for name, port in self.ports.items():
             self.env["SETJOIND_SOCKET_" + name.upper()] = f"127.0.0.1:{port}"
+        self.worker_dsn = worker
         self.launch(list(self.sockets))
+
+    def sync_continuity(self):
+        tag = os.urandom(4).hex()
+        member_email = f"handoff-member-{tag}@handoff-sync.test"
+        guest_email = f"handoff-guest-{tag}@external.test"
+        password = "Handoff-Sync-Passw0rd!1"
+        sql = f"""
+DO $$
+DECLARE
+  v_domain_id bigint;
+  v_guest_domain_id bigint;
+  v_member_id bigint;
+  v_guest_id bigint;
+  v_hash text := crypt('{password}', gen_salt('bf', 6));
+BEGIN
+  INSERT INTO domains(name, is_local, is_primary)
+  VALUES ('handoff-sync.test', true, false)
+  ON CONFLICT (name) DO NOTHING;
+  SELECT id INTO STRICT v_domain_id FROM domains WHERE name = 'handoff-sync.test';
+
+  INSERT INTO domains(name, is_local, is_primary)
+  VALUES ('guest.invalid', false, false)
+  ON CONFLICT (name) DO NOTHING;
+  SELECT id INTO STRICT v_guest_domain_id FROM domains WHERE name = 'guest.invalid';
+
+  INSERT INTO users(username, domain_id, email, display_name, password_hash, enabled, mfa_exempt, must_change_password)
+  VALUES ('handoff-m-' || '{tag}', v_domain_id, '{member_email}', 'Handoff Member', v_hash, true, true, false)
+  RETURNING id INTO v_member_id;
+
+  INSERT INTO mailboxes(user_id, domain_id, email, display_name, type, is_primary)
+  VALUES (v_member_id, v_domain_id, '{member_email}', 'Handoff Member', 'personal', true);
+
+  INSERT INTO users(username, domain_id, email, display_name, password_hash, enabled, mfa_exempt, must_change_password)
+  VALUES ('handoff-g-' || '{tag}', v_guest_domain_id, '{guest_email}', 'Handoff Guest', v_hash, true, true, false)
+  RETURNING id INTO v_guest_id;
+
+  INSERT INTO guest_accounts(user_id, invited_email, invited_by, invited_by_email, host_domain_id, status)
+  VALUES (v_guest_id, '{guest_email}', v_member_id, '{member_email}', v_domain_id, 'active');
+
+  INSERT INTO user_app_entitlements(user_id, app, enabled)
+  VALUES (v_guest_id, 'chat', true)
+  ON CONFLICT (user_id, app) DO UPDATE SET enabled = true;
+
+  UPDATE feature_toggles SET enabled = true WHERE key IN ('feature.chat', 'feature.guest_accounts');
+  INSERT INTO system_config(key, value) VALUES ('mfa_enforcement_mode', '"optional"'::jsonb)
+  ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
+END $$;
+SELECT id FROM users WHERE email = '{guest_email}';
+"""
+        guest_id = int(
+            subprocess.check_output(
+                ["psql", self.worker_dsn, "-X", "-v", "ON_ERROR_STOP=1", "-At", "-c", sql],
+                text=True,
+            )
+            .strip()
+            .splitlines()[-1]
+        )
+        return SyncContinuity(member_email, password, guest_email, password, guest_id)
 
     def launch(self, order):
         fds = [self.sockets[name].fileno() for name in order]
@@ -255,6 +314,7 @@ def main():
     parser.add_argument("--listeners")
     parser.add_argument("--staged", action="store_true")
     parser.add_argument("--stalled-drain", action="store_true")
+    parser.add_argument("--skip-sync", action="store_true")
     parser.add_argument("--tls-ca", type=Path, default=TLS / "cert.pem")
     parser.add_argument("--peer-dir", type=Path, default=PEERS)
     parser.add_argument("command", nargs=argparse.REMAINDER)
@@ -268,7 +328,8 @@ def main():
     with ExitStack() as stack:
         manager = Local(args, stack) if args.local_binary else Package(args, stack)
         traffic = Traffic(manager.ports, args.tls_ca, args.peer_dir)
-        exercise(traffic, manager, staged=args.staged)
+        sync = manager.sync_continuity() if args.local_binary and not args.skip_sync else None
+        exercise(traffic, manager, staged=args.staged, sync=sync)
         if args.stalled_drain:
             manager.stalled_drain(traffic)
 

@@ -48,7 +48,13 @@ this topology. Provide a matching service UID and writable search directory.
   invocation IDs before acknowledgement. Maintenance transitions require the
   same backup proof, drain and activation fence as the host lifecycle.
 
-Compose provides the two processes and mounts. The host must orchestrate
-the exchange and verify the transition. Keep rollout disabled until a
+Compose provides the two processes and mounts. Use `deploy/oci/compose-upgrade.sh`
+(as root with verified `RUNTIME_SHA256` and `CANDIDATE_SHA256`) to orchestrate
+the host lock, candidate staging, bounded `migrate` handoff, maintenance
+interlock, atomic `current` swap, service restart/start, socket and health
+verification, and interrupted-activation resume (`status` inspects pending or
+blocked state). Exercise additive, recovery-gated/maintenance, and
+interrupted-resume transitions in isolation with
+`bash deploy/oci/test-compose-upgrade.sh`. Keep rollout disabled until a
 disposable guest demonstrates the handoff with concurrent connections on
 every enabled listener. Runtime image replacement requires separate maintenance.

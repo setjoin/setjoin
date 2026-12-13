@@ -1256,8 +1256,38 @@ impl Socket {
                 "application/problem+json"
             }),
         )?;
+        if expected == 401 {
+            check::header(response.headers(), "www-authenticate", Some("Bearer"))?;
+        }
         let body = common::body_bytes_unchecked(response).await;
         Ok(setjoin_http_wire::input::parse_json(&body)?)
+    }
+
+    async fn operator_method_not_allowed(
+        &self,
+        method: &str,
+        path: &str,
+        expected_allow: &str,
+    ) -> Result<(), BoxError> {
+        let response = self.request(method, path, None, None, None, b"").await?;
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let body = common::body_bytes(response).await;
+        check::reply(
+            status,
+            &headers,
+            &body,
+            405,
+            Some("application/problem+json"),
+        )?;
+        check::header(&headers, "allow", Some(expected_allow))?;
+        common::problem_bytes::check(405, &body)?;
+        check::same(
+            "operator 405 problem",
+            &check::problem(405, "", "method not allowed"),
+            &setjoin_http_wire::input::parse_json(&body)?,
+        )?;
+        Ok(())
     }
 }
 
@@ -1296,7 +1326,32 @@ async fn operator_backup_uses_live_actor_and_private_socket() -> Result<(), BoxE
     let result = std::panic::AssertUnwindSafe(async {
         let denied = socket.send("GET", CONTEXT, Some(TOKEN), b"").await?;
         assert_eq!(denied.status(), 401);
-        socket.operator(CONTEXT, "invalid", None, None, 401).await?;
+        check::header(denied.headers(), "www-authenticate", Some("Bearer"))?;
+        let denied_body = common::body_bytes(denied).await;
+        common::problem_bytes::check(401, &denied_body)?;
+        check::same(
+            "operator missing bearer",
+            &check::problem(401, "", "bearer token required"),
+            &setjoin_http_wire::input::parse_json(&denied_body)?,
+        )?;
+        let bad_auth = socket.operator(CONTEXT, "invalid", None, None, 401).await?;
+        check::same(
+            "operator invalid bearer",
+            &check::problem(401, "", "invalid bearer token"),
+            &bad_auth,
+        )?;
+        socket
+            .operator_method_not_allowed("POST", CONTEXT, "GET")
+            .await?;
+        socket
+            .operator_method_not_allowed("POST", &format!("{SETS}/{id}"), "GET")
+            .await?;
+        socket
+            .operator_method_not_allowed("GET", SETS, "POST")
+            .await?;
+        socket
+            .operator_method_not_allowed("GET", PROOFS, "POST")
+            .await?;
         socket.operator(CONTEXT, &token, None, None, 403).await?;
         owner
             .execute(
@@ -1438,8 +1493,25 @@ async fn verify_evidence(
     assert_eq!(read["installationId"], context["installationId"]);
     assert!(read["restoreProof"].is_null());
     let proof = json!({"proofId":proof_id,"recoverySetId":id,"targetId":"isolated-test",
-            "checks":{"isolated":true,"schema":true,"login":true,"mail":true,"blob":true,"productionEndpointsAbsent":true},
+            "checks":{"isolated":true,"schema":true,"login":true,"mail":true,"blob":true,"protectedConfig":true,"productionEndpointsAbsent":true},
             "provedAt":now(owner).await?.to_string(),"reason":REASON});
+    let mut missing_protected = proof.clone();
+    missing_protected["checks"] = json!({"isolated":true,"schema":true,"login":true,"mail":true,"blob":true,"productionEndpointsAbsent":true});
+    let mut false_protected = proof.clone();
+    false_protected["checks"]["protectedConfig"] = json!(false);
+    for invalid in [&missing_protected, &false_protected] {
+        socket
+            .operator(PROOFS, token, Some(invalid), Some(REASON), 400)
+            .await?;
+    }
+    let committed_proofs: i64 = owner
+        .query_one(
+            "SELECT count(*) FROM backup_restore_proofs WHERE proof_id=$1::text::uuid",
+            &[&proof_id],
+        )
+        .await?
+        .get(0);
+    assert_eq!(committed_proofs, 0);
     socket
         .operator(PROOFS, token, Some(&proof), None, 400)
         .await?;

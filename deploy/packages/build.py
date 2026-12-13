@@ -74,6 +74,9 @@ def committed_assets(root, commit):
 
 
 def manifest(root, arch, commit, version, registry, review):
+    require(type(review) is dict, "expected review object")
+    review = dict(review)
+    legacy = review.pop("legacySources", [])
     fields(
         review,
         "channels advisoryChannel publishedAt expiresAt schemaFloor minimumFreeBytes "
@@ -95,7 +98,7 @@ def manifest(root, arch, commit, version, registry, review):
         "migrations": rows,
         "webmailBuildId": webmail(root, files),
         "files": list(files.values()),
-        "legacySources": [],
+        "legacySources": legacy,
     }
     channel = release.pop("advisoryChannel")
     advisory = advisory_for(release, channel)

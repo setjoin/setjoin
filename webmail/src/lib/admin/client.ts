@@ -7,7 +7,6 @@ import type { Recipient } from "$lib/types/delivery";
 import { adminFetch } from "./transport";
 import {
   decodeOfficeAdminState,
-  decodeOfficeAppOperationAccepted,
   decodeOfficeAppsState,
   decodeOfficeProviderActivationResult,
   decodeOfficeProviderConfigureResult,
@@ -22,7 +21,6 @@ import type {
   OfficeProviderConfigureResult,
   OfficeProviderQualificationResult,
   OfficeProviderActivationResult,
-  OfficeAppOperationAccepted,
 } from "./office";
 export { adminFetch } from "./transport";
 export { adminHealth } from "./health";
@@ -159,35 +157,6 @@ export async function adminOfficeActivateProvider(
 export async function adminOfficeAppsGet(): Promise<OfficeAppsState> {
   const response = await adminFetch("/admin/apps");
   return decodeOfficeAppsState(await response.json());
-}
-
-export async function adminOfficeAppInstall(input: {
-  providerId: string;
-  expectedProviderGeneration: number;
-  profile: string;
-  ingress: Record<string, unknown>;
-  reason: string;
-  idempotencyKey: string;
-}): Promise<OfficeAppOperationAccepted> {
-  const response = await adminFetch("/admin/apps/collabora-code/operations", {
-    method: "POST",
-    headers: {
-      "X-Audit-Reason": input.reason,
-      "Idempotency-Key": input.idempotencyKey,
-    },
-    body: JSON.stringify({
-      kind: "install",
-      providerId: input.providerId,
-      expectedProviderGeneration: input.expectedProviderGeneration,
-      idempotencyKey: input.idempotencyKey,
-      request: {
-        profile: input.profile,
-        ingress: input.ingress,
-        catalogRevision: 1,
-      },
-    }),
-  });
-  return decodeOfficeAppOperationAccepted(await response.json());
 }
 
 export async function adminOfficeRemoveProvider(

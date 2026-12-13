@@ -8,7 +8,6 @@ import {
   adminOfficeActivateProvider,
   adminOfficeRemoveProvider,
   adminOfficeAppsGet,
-  adminOfficeAppInstall,
   adminMailboxLifecycleTransition,
   adminMailboxPurgeSchedule,
   adminMailboxPurgeCancel,
@@ -183,9 +182,7 @@ describe("admin client", () => {
     );
   });
 
-  it("Office application clients decode readiness/actions and preserve install idempotency", async () => {
-    const operationId = "11111111-1111-4111-8111-111111111111";
-    const idempotencyKey = "22222222-2222-4222-8222-222222222222";
+  it("Office application clients decode readiness and actions from read-only apps endpoint", async () => {
     const mockFetch = vi
       .fn()
       .mockResolvedValueOnce({
@@ -196,8 +193,8 @@ describe("admin client", () => {
             appId: "collabora-code",
             name: "Collabora CODE",
             channel: "test",
-            managedDeliveryEnabled: true,
-            allowedActions: ["install"],
+            managedDeliveryEnabled: false,
+            allowedActions: [],
             providerReadiness: {
               providerId: "collabora",
               generation: 4,
@@ -209,40 +206,13 @@ describe("admin client", () => {
           revisions: [],
           operations: [],
         }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 202,
-        json: async () => ({
-          operationId,
-          state: "requested",
-          stateGeneration: 1,
-          phase: "requested",
-          replayed: false,
-        }),
       });
     vi.stubGlobal("fetch", mockFetch);
 
     await expect(adminOfficeAppsGet()).resolves.toMatchObject({
-      app: { allowedActions: ["install"], providerReadiness: { ready: true } },
+      app: { allowedActions: [], providerReadiness: { ready: true } },
     });
-    await expect(adminOfficeAppInstall({
-      providerId: "collabora",
-      expectedProviderGeneration: 4,
-      profile: "managed-customer-proxy",
-      ingress: { hostname: "office.test" },
-      reason: "install test editor",
-      idempotencyKey,
-    })).resolves.toMatchObject({ operationId, replayed: false });
-
-    expect(mockFetch.mock.calls[1][0]).toBe("/api/admin/apps/collabora-code/operations");
-    expect(mockFetch.mock.calls[1][1]).toEqual(expect.objectContaining({
-      method: "POST",
-      headers: expect.objectContaining({
-        "X-Audit-Reason": "install test editor",
-        "Idempotency-Key": idempotencyKey,
-      }),
-    }));
+    expect(mockFetch.mock.calls[0][0]).toBe("/api/admin/apps");
   });
 
   it("Office qualification and mailbox lifecycle mutations preserve every audit and generation fence", async () => {
