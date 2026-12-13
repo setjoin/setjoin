@@ -3,6 +3,7 @@ import { renderAsUser, resetStores } from '$lib/test-utils';
 import { screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import ApprovalsPage from './approvals/+page.svelte';
 import { t } from '$lib/i18n';
+import { approvalsCount } from '$lib/stores/approvals.svelte';
 import en from '$lib/i18n/en';
 import de from '$lib/i18n/de';
 import zh from '$lib/i18n/zh';
@@ -51,12 +52,13 @@ const SELF_ROW = {
 };
 
 function mockFetch(opts: {
-	pendingForMe?: typeof PENDING_ROW[];
+	pendingForMe?: (Omit<typeof PENDING_ROW, 'consumerType' | 'payload'> & { consumerType: string; payload?: Record<string, unknown> })[];
 	myRequests?: typeof PENDING_ROW[];
+	onDecision?: (url: string, init: RequestInit) => Promise<Response>;
 	decideStatus?: string;
 	decideError?: string;
 } = {}) {
-	const { pendingForMe = [PENDING_ROW], myRequests = [], decideStatus = 'approved', decideError } = opts;
+	const { pendingForMe = [PENDING_ROW], myRequests = [], decideStatus = 'applied', decideError } = opts;
 
 	vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
 		const url = typeof input === 'string' ? input : input.toString();
@@ -78,6 +80,7 @@ function mockFetch(opts: {
 
 		// POST /me/approvals/{id}/decide
 		if (url.includes('/me/approvals/') && method === 'POST') {
+			if (opts.onDecision) return opts.onDecision(url, init ?? {});
 			if (decideError) {
 				const code = decideError;
 				return { ok: false, status: 409, json: async () => ({ code }), text: async () => code };
@@ -105,6 +108,31 @@ describe('Approvals App', () => {
 		await renderAsUser(ApprovalsPage);
 		await waitFor(() => expect(screen.getByText('Bob Smith')).toBeInTheDocument());
 		expect(screen.getByText('Admin: Helpdesk role')).toBeInTheDocument();
+	});
+
+	// ARCH-042 §3 and #779 restrict this queue to personal governance.
+	it('lists only supported governance requests, without a new-request form', async () => {
+		const labels = [
+			['rbac.jit_activation', 'JIT Activation'],
+			['mail.external_send', 'External Mail'],
+			['mail.group_moderation', 'Group Mail'],
+			['guest.invite', 'Guest invitation'],
+			['drive.access', 'Drive access'],
+			['drive.share', 'Drive sharing'],
+			['drive.export', 'Drive export'],
+		];
+		const consumers = [...labels.map(([type]) => type), 'hr.leave', 'hr.expense', 'identity.transition', 'mailbox.purge', 'system_upgrade'];
+		mockFetch({
+			pendingForMe: consumers.map((consumerType, id) => ({ ...PENDING_ROW, id: id + 1, consumerType, subject: consumerType })),
+		});
+		await renderAsUser(ApprovalsPage);
+		const options = await screen.findAllByRole('option');
+		expect(screen.queryByRole('button', { name: 'New request' })).not.toBeInTheDocument();
+		expect(options).toHaveLength(labels.length);
+		for (const [index, [consumer, label]] of labels.entries()) {
+			expect(options[index]).toHaveTextContent(consumer);
+			expect(options[index]).toHaveTextContent(label);
+		}
 	});
 
 	it('SoD self-row never appears in Pending tab', async () => {
@@ -161,6 +189,161 @@ describe('Approvals App', () => {
 		expect(approveBtn).toBeDisabled();
 	});
 
+	it('applies a delayed decision to the original row and preserves the next selection', async () => {
+		vi.useRealTimers();
+		let finish!: (value: Response) => void;
+		const pending = new Promise<Response>((resolve) => { finish = resolve; });
+		const onDecision = vi.fn(async (_url: string, _init: RequestInit) => pending);
+		const next = { ...PENDING_ROW, id: 4, subject: 'Review billing' };
+		mockFetch({ pendingForMe: [PENDING_ROW, next], onDecision });
+		await renderAsUser(ApprovalsPage);
+		await fireEvent.click(await screen.findByText(PENDING_ROW.subject));
+		await fireEvent.click(screen.getByRole('button', { name: /^Approve:/ }));
+		await waitFor(() => expect(onDecision).toHaveBeenCalledOnce());
+		await fireEvent.click(screen.getByText(next.subject));
+		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'For billing' } });
+		finish(Response.json({ status: 'applied' }));
+		await waitFor(() => expect(screen.queryByText(PENDING_ROW.subject)).not.toBeInTheDocument());
+		expect(screen.getByRole('button', { name: 'Approve: Review billing' })).toBeEnabled();
+		expect(screen.getByLabelText('Comment')).toHaveValue('For billing');
+		expect(screen.queryByText('Request approved')).not.toBeInTheDocument();
+		expect(onDecision.mock.calls[0][0]).toMatch(/\/api\/me\/approvals\/1\/decide$/);
+		expect(JSON.parse(String(onDecision.mock.calls[0][1].body))).toEqual({ decision: 'approve', comment: '' });
+	});
+
+	it.each([
+		['mail.external_send', 'BZ005', 403, 'The current mail policy blocked this message.'],
+		['mail.external_send', 'BZ107', 403, 'You are not authorized to decide this request'],
+		['mail.group_moderation', '', 503, 'Delivery reference 0123456789abcdef0123456789abcdef'],
+		['mail.external_send', '', 503, 'Delivery reference 0123456789abcdef0123456789abcdef'],
+		['rbac.jit_activation', '', 503, 'Refresh the queue before trying again.'],
+		['drive.export', '', 200, 'Refresh the queue before trying again.'],
+	] as const)('displays only confirmed decisions and eligible mail receipts for %s %s (%s)', async (consumerType, code, status, message) => {
+		vi.useRealTimers();
+		const reference = '0123456789abcdef0123456789abcdef';
+		const onDecision = vi.fn(async () => Response.json(
+			{ status: 'denied', code, detail: 'Internal implementation detail' },
+			{ status, headers: { 'x-operation-id': reference } },
+		));
+		mockFetch({ pendingForMe: [{ ...PENDING_ROW, consumerType }], onDecision });
+		await renderAsUser(ApprovalsPage);
+		await fireEvent.click(await screen.findByText(PENDING_ROW.subject));
+		await fireEvent.click(screen.getByRole('button', { name: /^Approve:/ }));
+		const error = await screen.findByRole('alert');
+		expect(error).toHaveTextContent(message);
+		if (!message.includes(reference)) expect(error).not.toHaveTextContent(reference);
+		expect(error).not.toHaveTextContent('Internal implementation detail');
+		expect(screen.queryByText('Request approved')).not.toBeInTheDocument();
+		expect(screen.getByRole('option')).toHaveTextContent(PENDING_ROW.subject);
+		expect(approvalsCount.count).toBe(1);
+		expect(onDecision).toHaveBeenCalledOnce();
+	});
+
+	it('sends only narrowed Drive access with the exact string epoch', async () => {
+		const requestedExpiresAt = new Date(Math.floor(Date.now() / 60_000) * 60_000 + 3_600_000).toISOString();
+		const payload = {
+			nodeId: '12', spaceId: '7', requestedCapabilities: ['preview', 'download'],
+			requestedPropagation: 'subtree', requestedExpiresAt, requestedMaxUses: 10,
+			reason: 'Audit evidence', emergency: false, expectedEpoch: '9007199254740993',
+		};
+		const onDecision = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ status: 'applied' }));
+		mockFetch({ pendingForMe: [{ ...PENDING_ROW, consumerType: 'drive.access', payload }], onDecision });
+		await renderAsUser(ApprovalsPage);
+		await fireEvent.click(await screen.findByText(PENDING_ROW.subject));
+		await fireEvent.click(screen.getByLabelText('Preview'));
+		await fireEvent.change(screen.getByLabelText('Scope'), { target: { value: 'self' } });
+		const uses = screen.getByLabelText('Maximum uses');
+		const submit = screen.getByRole('button', { name: /^Approve:/ });
+		for (const value of ['0', '-1', '2.5', '11', '']) {
+			await fireEvent.input(uses, { target: { value } });
+			expect(submit).toBeDisabled();
+		}
+		await fireEvent.input(uses, { target: { value: '3' } });
+		const expires = screen.getByLabelText('Access expires') as HTMLInputElement;
+		const initial = expires.value;
+		for (const value of ['1999-12-31T10:00', '2099-12-31T10:00', '']) {
+			await fireEvent.input(expires, { target: { value } });
+			expect(submit).toBeDisabled();
+		}
+		expect(onDecision).not.toHaveBeenCalled();
+		await fireEvent.input(expires, { target: { value: initial } });
+		await fireEvent.click(submit);
+		expect(await screen.findByText('Request approved')).toHaveAttribute('role', 'status');
+		expect(onDecision).toHaveBeenCalledOnce();
+		expect(JSON.parse(String(onDecision.mock.calls[0][1].body))).toEqual({
+			decision: 'approve', capabilities: ['download'], propagation: 'self',
+			maxUses: 3, expiresAt: requestedExpiresAt, expectedEpoch: '9007199254740993', comment: '',
+		});
+	});
+
+	it('keeps denial available when Drive has no valid epoch', async () => {
+		const payload = {
+			nodeId: '12', spaceId: '7', requestedCapabilities: ['preview'],
+			requestedPropagation: 'self', requestedExpiresAt: PENDING_ROW.expiresAt,
+			reason: 'Audit evidence', emergency: false, expectedEpoch: '01',
+		};
+		const onDecision = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ status: 'denied' }));
+		mockFetch({ pendingForMe: [{ ...PENDING_ROW, consumerType: 'drive.access', payload }], onDecision });
+		await renderAsUser(ApprovalsPage);
+		await fireEvent.click(await screen.findByText(PENDING_ROW.subject));
+		expect(screen.getByRole('button', { name: /^Approve:/ })).toBeDisabled();
+		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'No access' } });
+		await fireEvent.click(screen.getByRole('button', { name: /^Deny:/ }));
+		expect(await screen.findByText('Request denied')).toHaveAttribute('role', 'status');
+		expect(onDecision).toHaveBeenCalledOnce();
+		expect(JSON.parse(String(onDecision.mock.calls[0][1].body))).toEqual({ decision: 'deny', comment: 'No access' });
+	});
+
+	it('ignores an older poll after a decision changed the queue', async () => {
+		const rows = { pendingForMe: [PENDING_ROW], myRequests: [] };
+		let reply!: (value: Response) => void;
+		let reads = 0;
+		const late = new Promise<Response>(resolve => { reply = resolve; });
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			if (String(input).endsWith('/api/me/approvals')) {
+				reads++;
+				return reads === 1 ? Response.json(rows) : late;
+			}
+			if (init?.method === 'POST' && String(input).endsWith('/api/me/approvals/1/decide')) {
+				return Response.json({ status: 'applied' });
+			}
+			return Response.json({});
+		}));
+		await renderAsUser(ApprovalsPage);
+		await fireEvent.click(await screen.findByText(PENDING_ROW.subject));
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(reads).toBe(2);
+		await fireEvent.click(screen.getByRole('button', { name: /^Approve:/ }));
+		expect(await screen.findByText('Request approved')).toBeInTheDocument();
+		reply(Response.json(rows));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(screen.queryByRole('option')).not.toBeInTheDocument();
+		expect(approvalsCount.count).toBe(0);
+	});
+
+	it('withdraws pending actions at expiry without waiting for another poll', async () => {
+		const expiresAt = new Date(Date.now() + 1_500).toISOString();
+		const onDecision = vi.fn();
+		mockFetch({
+			pendingForMe: [{ ...PENDING_ROW, expiresAt }],
+			myRequests: [{ ...SELF_ROW, expiresAt }],
+			onDecision,
+		});
+		await renderAsUser(ApprovalsPage);
+		await fireEvent.click(await screen.findByText(PENDING_ROW.subject));
+		await fireEvent.input(screen.getByLabelText('Comment'), { target: { value: 'Too late' } });
+		expect(screen.getByRole('button', { name: /^Approve:/ })).toBeEnabled();
+		expect(screen.getByRole('button', { name: /^Deny:/ })).toBeEnabled();
+		await vi.advanceTimersByTimeAsync(2_000);
+		expect(screen.getByText('Expired')).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: /^Approve:/ })).toBeDisabled();
+		expect(screen.getByRole('button', { name: /^Deny:/ })).toBeDisabled();
+		await fireEvent.click(screen.getByText(t('approvals.tab.my_requests')));
+		await fireEvent.click(screen.getByText(SELF_ROW.subject));
+		expect(screen.getByRole('button', { name: 'Cancel request' })).toBeDisabled();
+		expect(onDecision).not.toHaveBeenCalled();
+	});
+
 	it('BZ108 race shows calm inline message and removes row', async () => {
 		mockFetch({ decideError: 'BZ108' });
 		await renderAsUser(ApprovalsPage);
@@ -169,6 +352,25 @@ describe('Approvals App', () => {
 		await waitFor(() => expect(screen.getByRole('button', { name: /Approve/ })).toBeInTheDocument());
 		await fireEvent.click(screen.getByRole('button', { name: /Approve/ }));
 		await waitFor(() => expect(screen.queryByText('Bob Smith')).toBeNull());
+		expect(await screen.findByText(t('approvals.decision.race'))).toHaveAttribute('role', 'status');
+		expect(approvalsCount.count).toBe(0);
+	});
+
+	it('keeps a cancellation race visible and makes the stale request non-actionable', async () => {
+		const cancel = vi.fn(async (_url: string, _init: RequestInit) =>
+			Response.json({ status: 404, code: 'BZ125' }, { status: 404 }));
+		mockFetch({ myRequests: [SELF_ROW], onDecision: cancel });
+		await renderAsUser(ApprovalsPage);
+		await fireEvent.click(screen.getByText(t('approvals.tab.my_requests')));
+		await fireEvent.click(await screen.findByText(SELF_ROW.subject));
+		await fireEvent.click(screen.getByRole('button', { name: 'Cancel request' }));
+		await waitFor(() => expect(cancel).toHaveBeenCalledOnce());
+		expect(cancel.mock.calls[0][0]).toMatch(/\/api\/me\/approvals\/2\/cancel$/);
+		expect(cancel.mock.calls[0][1].body).toBeUndefined();
+		expect(await screen.findByText(t('approvals.decision.race'))).toHaveAttribute('role', 'status');
+		expect(screen.queryByRole('button', { name: 'Cancel request' })).not.toBeInTheDocument();
+		expect(screen.queryByText(SELF_ROW.subject)).not.toBeInTheDocument();
+		expect(approvalsCount.count).toBe(1);
 	});
 
 	it('Cancel button on My requests POSTs /cancel (not /decide) and succeeds', async () => {
@@ -206,6 +408,8 @@ describe('Approvals App', () => {
 
 		await waitFor(() => expect(calledUrl).toContain('/cancel'));
 		expect(calledUrl).not.toContain('/decide');
+		expect(await screen.findByText('Request cancelled')).toHaveAttribute('role', 'status');
+		expect(screen.getByRole('option')).toHaveTextContent('Cancelled');
 	});
 
 	it('i18n keys resolve in en, de, zh — no missing-key fallback', () => {

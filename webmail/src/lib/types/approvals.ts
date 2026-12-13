@@ -1,5 +1,21 @@
 export type ApprovalStatus = 'pending' | 'approved' | 'applied' | 'denied' | 'cancelled' | 'expired' | 'skipped' | 'apply_failed';
-export type ConsumerType = 'rbac.jit_activation' | 'mail.external_send' | 'mail.group_moderation' | 'hr.leave' | 'hr.expense' | 'guest.invite' | 'drive.access';
+// Only these consumers have a personal workflow. Other administrative
+// approvals use dedicated consoles and cannot be acted on here.
+export const approvalConsumerLabels = {
+	'rbac.jit_activation': 'approvals.consumer.rbac',
+	'mail.external_send': 'approvals.consumer.mail_external',
+	'mail.group_moderation': 'approvals.consumer.mail_group',
+	'guest.invite': 'approvals.consumer.guest_invite',
+	'drive.access': 'approvals.consumer.drive_access',
+	'drive.share': 'approvals.consumer.drive_share',
+	'drive.export': 'approvals.consumer.drive_export',
+} as const;
+
+export type ConsumerType = keyof typeof approvalConsumerLabels;
+
+export function isPersonalApproval(request: ApprovalRequest): boolean {
+	return Object.hasOwn(approvalConsumerLabels, request.consumerType);
+}
 
 export interface DriveAccessApprovalPayload {
 	nodeId: string;
@@ -24,33 +40,6 @@ export interface DriveAccessDecisionInput {
 	expectedEpoch: string;
 }
 
-export type LeaveType = 'annual' | 'sick' | 'personal' | 'marriage' | 'maternity' | 'paternity' | 'bereavement' | 'other';
-export type ExpenseCategory = 'travel' | 'meals' | 'lodging' | 'supplies' | 'other';
-
-/** hr.leave payload contract — mirrors hr_request_create.sql's validation exactly. */
-export interface HrLeaveForm {
-	leave_type: LeaveType;
-	start_date: string; // YYYY-MM-DD
-	end_date: string; // YYYY-MM-DD
-	days: number;
-	reason: string;
-}
-
-export interface HrExpenseLineItem {
-	description: string;
-	amount_cents: number;
-	category: ExpenseCategory;
-	receipt_sha256?: string;
-	receipt_filename?: string;
-}
-
-/** hr.expense payload contract — mirrors hr_request_create.sql's validation exactly. */
-export interface HrExpenseForm {
-	currency: string; // ISO-4217, 3 uppercase letters
-	total_cents: number;
-	line_items: HrExpenseLineItem[];
-}
-
 export interface ApprovalRequest {
 	id: number;
 	consumerType: ConsumerType;
@@ -58,7 +47,7 @@ export interface ApprovalRequest {
 	requesterName?: string; // legacy/enriched response only; base list rows omit it
 	requesterEmail?: string; // legacy/enriched response only; base list rows omit it
 	subject: string;
-	payload?: Record<string, unknown>; // returned only for allowlisted HR/guest review evidence
+	payload?: Record<string, unknown>; // returned only for guest invitation and Drive access evidence
 	status: ApprovalStatus;
 	approverKind: 'user' | 'role_group';
 	approverRef: number;

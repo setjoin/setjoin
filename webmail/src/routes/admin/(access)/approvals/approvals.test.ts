@@ -54,8 +54,8 @@ function policy(id: number, overrides: Partial<ApprovalPolicy> = {}): ApprovalPo
 function auditRow(id: number, overrides: Partial<ApprovalRequestAuditRow> = {}): ApprovalRequestAuditRow {
 	return {
 		id,
-		consumerType: 'hr.leave',
-		subject: `Leave ${id}`,
+		consumerType: 'drive.access',
+		subject: `Drive request ${id}`,
 		status: 'approved',
 		approverKind: 'manager',
 		approverRef: 4,
@@ -113,8 +113,9 @@ describe('approval policy admin workflows', () => {
 		for (const [tab, consumer] of [
 			['External send', 'mail.external_send'],
 			['Group moderation', 'mail.group_moderation'],
-			['Leave', 'hr.leave'],
-			['Expense', 'hr.expense'],
+			['Guest invitation', 'guest.invite'],
+			['Drive sharing', 'drive.share'],
+			['Drive export', 'drive.export'],
 		] as const) {
 			await fireEvent.click(screen.getByRole('tab', { name: tab }));
 			await waitFor(() => expect(listPolicies).toHaveBeenCalledWith(consumer));
@@ -137,7 +138,7 @@ describe('approval policy admin workflows', () => {
 		expect(reorderPolicies).toHaveBeenLastCalledWith('rbac.jit_activation', [1, 2, 3]);
 	});
 
-	it('surfaces reorder failures without reverting the visible deterministic order', async () => {
+	it('surfaces reorder failures and preserves the last committed order', async () => {
 		grant('approvals.manage');
 		listPolicies.mockResolvedValueOnce([policy(1), policy(2)]);
 		reorderPolicies.mockRejectedValueOnce(new Error('reorder denied'));
@@ -181,10 +182,10 @@ describe('approval policy admin workflows', () => {
 		listAudit.mockResolvedValueOnce(first).mockResolvedValueOnce([auditRow(51)]);
 		render(Page);
 		await fireEvent.click(screen.getByRole('tab', { name: /audit log/i }));
-		expect(await screen.findByText('Leave 1')).toBeTruthy();
+		expect(await screen.findByText('Drive request 1')).toBeTruthy();
 		expect(screen.getByText('—')).toBeTruthy();
 		await fireEvent.click(screen.getByRole('button', { name: /load more/i }));
-		expect(await screen.findByText('Leave 51')).toBeTruthy();
+		expect(await screen.findByText('Drive request 51')).toBeTruthy();
 		expect(listAudit).toHaveBeenNthCalledWith(1, 50, 0);
 		expect(listAudit).toHaveBeenNthCalledWith(2, 50, 50);
 		expect(screen.queryByRole('button', { name: /load more/i })).toBeNull();

@@ -340,7 +340,6 @@ model GuestInviteDeliveryUnconfirmedBody {
 model GuestInviteDeliveryUnconfirmedResponse {
   @statusCode statusCode: 503;
   @header("content-type") contentType: "application/json";
-  @header("X-Operation-ID") operationId?: string;
   @body body: GuestInviteDeliveryUnconfirmedBody;
 }
 
@@ -411,7 +410,7 @@ interface AdminRolesApi {
     | UnauthorizedProblem
     | ForbiddenProblem
     | ConflictProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("Get details and current members of an admin role.")
@@ -439,7 +438,7 @@ interface AdminRolesApi {
     | ForbiddenProblem
     | NotFoundProblem
     | ConflictProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("Delete a custom admin role.")
@@ -455,7 +454,7 @@ interface AdminRolesApi {
     | ForbiddenProblem
     | NotFoundProblem
     | ConflictProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("Assign a user to an admin role.")
@@ -475,7 +474,7 @@ interface AdminRolesApi {
     | ForbiddenProblem
     | NotFoundProblem
     | ConflictProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("Remove a user from an admin role.")
@@ -492,7 +491,7 @@ interface AdminRolesApi {
     | ForbiddenProblem
     | NotFoundProblem
     | ConflictProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("Resolve effective admin permissions and accessible consoles for a user.")
@@ -528,7 +527,7 @@ interface AdminRolesApi {
     | ForbiddenProblem
     | SodModeConflictResponse
     | ConflictProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 }
 
@@ -554,7 +553,7 @@ interface AdminAccessReviewsApi {
     | UnauthorizedProblem
     | ForbiddenProblem
     | ConflictProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("Get campaign summary and review items.")
@@ -582,7 +581,7 @@ interface AdminAccessReviewsApi {
     | ForbiddenProblem
     | NotFoundProblem
     | ConflictProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("Record bulk keep/revoke decisions across access review items.")
@@ -598,7 +597,7 @@ interface AdminAccessReviewsApi {
     | ForbiddenProblem
     | NotFoundProblem
     | ConflictProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("Close an access review campaign.")
@@ -611,7 +610,7 @@ interface AdminAccessReviewsApi {
     | ForbiddenProblem
     | NotFoundProblem
     | ConflictProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 }
 
@@ -642,7 +641,7 @@ interface AdminGuestsApi {
     | ConflictProblem
     | UnprocessableEntityProblem
     | GuestInviteDeliveryUnconfirmedResponse
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("Get full detail for a guest account.")
@@ -669,7 +668,7 @@ interface AdminGuestsApi {
     | ForbiddenProblem
     | NotFoundProblem
     | ConflictProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("Disable a guest account.")
@@ -682,7 +681,7 @@ interface AdminGuestsApi {
     | ForbiddenProblem
     | NotFoundProblem
     | ConflictProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("Re-enable a disabled guest account.")
@@ -695,7 +694,7 @@ interface AdminGuestsApi {
     | ForbiddenProblem
     | NotFoundProblem
     | ConflictProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("Extend a guest account expiration timestamp.")
@@ -712,7 +711,7 @@ interface AdminGuestsApi {
     | NotFoundProblem
     | ConflictProblem
     | UnprocessableEntityProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("Search eligible sponsors for a guest account.")
@@ -742,7 +741,7 @@ interface AdminGuestsApi {
     | ForbiddenProblem
     | NotFoundProblem
     | ConflictProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("Issue a fresh invitation email for an existing guest account.")
@@ -763,7 +762,7 @@ interface AdminGuestsApi {
     | ConflictProblem
     | UnprocessableEntityProblem
     | GuestInviteDeliveryUnconfirmedResponse
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("Revoke a pending guest invitation.")
@@ -779,7 +778,7 @@ interface AdminGuestsApi {
     | ForbiddenProblem
     | NotFoundProblem
     | ConflictProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("List configured guest profiles.")
@@ -805,7 +804,7 @@ interface AdminGuestsApi {
     | ForbiddenProblem
     | ConflictProblem
     | UnprocessableEntityProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("Get a single guest profile by id.")
@@ -833,7 +832,7 @@ interface AdminGuestsApi {
     | NotFoundProblem
     | ConflictProblem
     | UnprocessableEntityProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("Delete a guest profile.")
@@ -846,7 +845,7 @@ interface AdminGuestsApi {
     | ForbiddenProblem
     | NotFoundProblem
     | ConflictProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 
   @doc("List host domains eligible for guest profiles.")
@@ -892,7 +891,7 @@ interface AdminOutboundTlsPolicyApi {
     | BadRequestProblem
     | UnauthorizedProblem
     | ForbiddenProblem
-    | UnknownOutcomeProblem
+    | ServiceUnavailableProblem
     | InternalServerProblem;
 }
 
@@ -948,5 +947,5 @@ interface AdminSwitchesApi {
     @header("X-Audit-Reason") auditReason: string,
     @body body: SwitchUpdate,
   ): NoContentResponse | BadRequestProblem | UnauthorizedProblem | ForbiddenProblem
-      | NotFoundProblem | ConflictProblem | UnknownOutcomeProblem | InternalServerProblem;
+      | NotFoundProblem | ConflictProblem | ServiceUnavailableProblem | InternalServerProblem;
 }

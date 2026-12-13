@@ -73,6 +73,14 @@ Every spec MUST import `test`, `expect`, and Playwright types from `./fixtures/t
 
 alice/bob/admin (+ terms/risky/device for CA specs and `e2e-w0`..`e2e-w3` for `user-parallel` workers), passwords and `WORKER_USERS` / `workerAuthFile` in `fixtures/test-data.ts`. The seed also carries the active, enabled, mailbox-less `e2e-drive-guest@external.test` identity used only to prove that employee directory search does not disclose guest principals. alice has 3 numbered inbound messages (`E2E seeded message 1..3` — 1 belongs to email-to-task, 2 to labels-apply, 3 to inbox-read's exact count), one HTML message, and `E2E pile probe` (focused-other's pile-move fixture). Do not repurpose another spec's message; seed your own (via the `deliver()` reducer in seed.sql) or create data through the UI/API with `Date.now()`-unique names.
 
+### Approval workflows
+
+`fixtures/seed.sql` creates a static moderated group and a recipient under `moderation.test`. Both mailboxes are hidden and have no login. The seed refreshes the moderator reference to `admin@test.local`. Each `fixtures/approvals.ts` arrangement calls `group_moderation_hold` with a fresh message reference and sender. Look up state by the captured request, assigned user and recipient. Keep terminal requests, delivery evidence and audits in the disposable database. Avoid cleanup by subject or queue-wide counts.
+
+- `approvals-app.spec.ts` exercises decisions, keyboard access and the required denial reason. The group cases assert a consumed hold, the new revision and exactly one or zero recipient deliveries.
+- `approve-by-email.spec.ts` uses empty browser storage and a synthetic v1 signing vector for the isolated HTTP host. `start-test-stack.sh` supplies the dedicated approval root only to the combined or HTTP/worker process. The standard browser stack runs without an approval notifier. The Rust mail suite checks actual notification delivery. GET leaves the hold intact. A bodyless confirmation POST delivers it once. Replay cannot deliver again. Keep signed actions out of diagnostics. This file turns off trace recording because both network URLs and the confirmation form carry the signed action. The browser fault guard still records every failure and redacts the action from summaries.
+- `approval-policies.spec.ts` checks six policy tabs and the scoped audit view. It creates a disabled guest policy, verifies the update through a fresh read and deletes only the captured ID through the product API. At a 390px viewport the editor must fit the named manager fallback and the rest of its controls inside the dialog.
+
 ## The rules that keep the suite deterministic
 
 `rule-replay.spec.ts` uses `@user-parallel` and two messages delivered to

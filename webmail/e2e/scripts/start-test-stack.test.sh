@@ -50,7 +50,7 @@ run_host_fixture() (
   local GATEWAY_WEBSITE_DIR="$sandbox/site" CONTROL_SOCKET="$sandbox/control.sock"
   local GATEWAY_LIVEKIT_API_KEY= GATEWAY_LIVEKIT_API_SECRET= GATEWAY_LIVEKIT_URL=
   export DB_OWNER_DSN=owner DB_DIRECT_OWNER_DSN=owner PGPASSWORD=owner
-  export JWT_SECRET=ambient SM2_PRIVATE_KEY_FILE=ambient
+  export JWT_SECRET=ambient SM2_PRIVATE_KEY_FILE=ambient APPROVAL_LINK_SECRET=ambient
   cat >"$GATEWAY_BIN" <<'HOST'
 #!/usr/bin/env bash
 set -eu
@@ -63,6 +63,9 @@ case "$EXPECTED_SELECTION" in
 esac
 if [[ "$EXPECTED_SELECTION" != auth ]]; then
   [[ "$GATEWAY_LISTEN" = 127.0.0.1:12346 && "$WEBSITE_DIR" = */site ]]
+  [[ "${APPROVAL_LINK_SECRET-}" = "$(printf '42%.0s' {1..32})" ]] || { echo "Missing approval link fixture on $EXPECTED_SELECTION" >&2; exit 1; }
+else
+  [[ -z "${APPROVAL_LINK_SECRET-}" ]]
 fi
 HOST
   chmod +x "$GATEWAY_BIN"

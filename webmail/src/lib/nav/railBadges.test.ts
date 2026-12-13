@@ -9,9 +9,9 @@ import type { ApprovalRequest } from '$lib/types/approvals';
 function makeApproval(overrides: Partial<ApprovalRequest> = {}): ApprovalRequest {
 	return {
 		id: 1,
-		consumerType: 'hr.leave',
+		consumerType: 'mail.external_send',
 		requesterEmail: 'bob@example.com',
-		subject: 'Leave request',
+		subject: 'External mail request',
 		status: 'pending',
 		approverKind: 'user',
 		approverRef: 1,
@@ -120,6 +120,23 @@ describe('scheduleRailBadgeHydration', () => {
 		await vi.runAllTimersAsync();
 		expect(fetchApprovals).not.toHaveBeenCalled();
 		expect(fetchChat).toHaveBeenCalledTimes(1);
+	});
+
+	it('counts only personal approvals the user can open from the rail', async () => {
+		const onApprovalsCount = vi.fn();
+		scheduleRailBadgeHydration({
+			approvalsEnabled: true,
+			chatEnabled: false,
+			guestSession: false,
+			userEmail: 'alice@example.com',
+			fetchApprovals: vi.fn().mockResolvedValue({
+				pendingForMe: [makeApproval(), { ...makeApproval({ id: 2 }), consumerType: 'identity.transition' }],
+				myRequests: [],
+			}),
+			onApprovalsCount,
+		});
+		await vi.runAllTimersAsync();
+		expect(onApprovalsCount).toHaveBeenCalledExactlyOnceWith(1);
 	});
 
 	it('hydrates only enabled apps after idle and silently swallows errors', async () => {

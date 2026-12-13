@@ -1,130 +1,105 @@
-import { test, expect } from './fixtures/test';
+import { randomUUID } from 'node:crypto';
+import { test, expect, type Page } from './fixtures/test';
 import { loginAsAdmin, psql } from './helpers';
+import { holdPost, moderationState } from './fixtures/approvals';
 
-// Standalone Approvals app — split-view decide (the "DD1" detail panel).
-// The three CONSUMER triggers (RBAC/JIT activation, outbound external send,
-// inbound group moderation) are covered end-to-end by pgTAP; here we seed
-// approval_requests directly and drive the REAL decide UI through the real
-// POST /me/approvals/{id}/decide → consumer-wrapper reducers, proving every
-// consumer type surfaces in the queue and the approve/deny wiring works.
-//
-// Seed choices match the wrapper apply-semantics:
-//   • group_moderation with NO held_inbound_messages row applies CLEANLY on
-//     approve (the wrapper guards `IF deliver_params IS NOT NULL` before
-//     deliver()), so approve → status 'applied'.
-//   • rbac with requester != approver denies cleanly (the deny path applies
-//     nothing), so deny → status 'denied'. requester = alice keeps SoD happy
-//     (admin, the approver, is not the requester).
-
-const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const sq = (s: string) => s.replace(/'/g, "''");
-
-function userId(email: string): string {
-  return psql(`SELECT id FROM users WHERE email = '${sq(email)}'`);
+function decision(page: Page, id: string) {
+  return page.waitForResponse(r =>
+    new URL(r.url()).pathname === `/api/me/approvals/${id}/decide` && r.request().method() === 'POST',
+  );
 }
-
-function seedRequest(opts: {
-  consumer: 'rbac.jit_activation' | 'mail.group_moderation';
-  subject: string;
-  approverId: string;
-  requesterId?: string;
-}): string {
-  const requester = opts.requesterId ?? 'NULL';
-  // CTE-wrap so psql -tA returns ONLY the id; a bare INSERT...RETURNING also
-  // emits the "INSERT 0 1" command tag on stdout, corrupting the captured id.
-  return psql(`
-    WITH ins AS (
-      INSERT INTO approval_requests
-        (consumer_type, requester_user_id, subject, payload, status,
-         approver_kind, approver_ref, expires_at)
-      VALUES ('${opts.consumer}', ${requester}, '${sq(opts.subject)}', '{}'::jsonb, 'pending',
-              'user', ${opts.approverId}, now() + interval '1 hour')
-      RETURNING id
-    ) SELECT id FROM ins`);
-}
-
-const statusOf = (id: string): string => psql(`SELECT status FROM approval_requests WHERE id = ${id}`);
 
 test.describe('Approvals app — decide @admin', () => {
-  let admin: string;
-  let alice: string;
-
-  test.beforeAll(() => {
-    admin = userId('admin@test.local');
-    alice = userId('alice@test.local');
-    // NB: do NOT broadly DELETE 'E2E %' requests here — the approve-by-email spec
-    // runs in parallel with 'E2E email …' subjects; a broad delete clobbers its
-    // seeded row. Each test uses a unique Date.now() subject, so no cleanup needed.
-  });
-
   test.beforeEach(async ({ page }) => {
-    // Approver console — pin to one project (both runs log in as admin anyway;
-    // running both projects in parallel races on the shared pending queue).
     await loginAsAdmin(page);
   });
 
   test('pending requests for me are listed with their consumer label', async ({ page }) => {
-    const subj = `E2E pending ${Date.now()}`;
-    seedRequest({ consumer: 'mail.group_moderation', subject: subj, approverId: admin });
-
+    const post = holdPost();
     await page.goto('/approvals');
-    // The queue renders as a labelled listbox of options.
-    await expect(page.getByRole('listbox').first()).toBeVisible({ timeout: 15000 });
-    await expect(page.getByText(subj)).toBeVisible({ timeout: 10000 });
-    // Consumer label for mail.group_moderation = "Group Mail".
-    await expect(page.getByText(/group mail/i).first()).toBeVisible();
+    const row = page.getByRole('listbox').getByRole('option').filter({ hasText: post.subject });
+    await expect(row).toBeVisible();
+    await expect(row).toContainText('Group Mail');
+    await row.click();
+    await expect(page.getByRole('button', { name: `Approve: ${post.subject}` })).toBeEnabled();
+    const deny = page.getByRole('button', { name: `Deny: ${post.subject}` });
+    await expect(deny).toBeDisabled();
+    await page.locator('#ad-comment-input').fill('Reject this post.');
+    const ack = decision(page, post.id);
+    await deny.click();
+    const reply = await ack;
+    expect(reply.status()).toBe(200);
+    expect(await reply.json()).toEqual({ status: 'denied' });
+    expect(await reply.headerValue('x-operation-id')).toBeNull();
+    await expect(row).toHaveCount(0);
+    expect(moderationState(post)).toEqual({ status: 'denied', revision: 2, held: 0, delivered: 0 });
   });
 
   test('approving a group-moderation request marks it applied', async ({ page }) => {
-    const subj = `E2E approve ${Date.now()}`;
-    const id = seedRequest({ consumer: 'mail.group_moderation', subject: subj, approverId: admin });
-
+    const post = holdPost();
     await page.goto('/approvals');
-    await page.getByRole('option', { name: new RegExp(esc(subj)) }).click();
-    // Anchor ^approve: the aria-label is "Approve: {subject}"; an unanchored
-    // /approve/i also matches "Deny: {subject}" when the subject contains "approve".
-    const approve = page.getByRole('button', { name: /^approve/i });
-    await expect(approve).toBeEnabled({ timeout: 10000 });
-    await approve.click();
-
-    // UI POST → group_moderation_approval_decide → status 'applied'.
-    await expect.poll(() => statusOf(id), { timeout: 10000 }).toBe('applied');
+    const row = page.getByRole('option').filter({ hasText: post.subject });
+    await row.click();
+    expect(moderationState(post)).toEqual({ status: 'pending', revision: 1, held: 1, delivered: 0 });
+    const ack = decision(page, post.id);
+    await page.getByRole('button', { name: `Approve: ${post.subject}` }).click();
+    const reply = await ack;
+    expect(reply.status()).toBe(200);
+    expect(reply.request().postDataJSON()).toEqual({ decision: 'approve', comment: '' });
+    expect(await reply.json()).toEqual({ status: 'applied' });
+    await expect(row).toHaveCount(0);
+    expect(moderationState(post)).toEqual({ status: 'applied', revision: 2, held: 0, delivered: 1 });
   });
 
   test('denying requires a comment, then denies', async ({ page }) => {
-    const subj = `E2E deny ${Date.now()}`;
-    const id = seedRequest({
-      consumer: 'rbac.jit_activation',
-      subject: subj,
-      approverId: admin,
-      requesterId: alice,
-    });
-
+    const subject = `E2E JIT ${randomUUID()}`;
+    const id = psql(`
+      WITH settings AS MATERIALIZED (
+        SELECT set_config('app.audit_hmac_key', 'e2e-audit-hmac-key-32-bytes-fixed', true)
+      )
+      SELECT approval_request_create('rbac.jit_activation', requester.id, '${subject}',
+        '{}'::jsonb, NULL, 'user', reviewer.id, 60)
+      FROM users requester CROSS JOIN users reviewer CROSS JOIN settings
+      WHERE requester.email = 'alice@test.local' AND reviewer.email = 'admin@test.local'`);
+    expect(id).toMatch(/^[1-9]\d*$/);
     await page.goto('/approvals');
-    await page.getByRole('option', { name: new RegExp(esc(subj)) }).click();
-
-    const deny = page.getByRole('button', { name: /^deny/i });
-    // Wait for the detail panel to load (the decision buttons render) before
-    // asserting the disabled-until-comment state.
-    await expect(deny).toBeVisible({ timeout: 10000 });
+    const row = page.getByRole('option').filter({ hasText: subject });
+    await row.click();
+    const deny = page.getByRole('button', { name: `Deny: ${subject}` });
     await expect(deny).toBeDisabled();
-    await page.locator('#ad-comment-input').fill('Not this time (e2e).');
+    const comment = 'Not this time (e2e).';
+    await page.locator('#ad-comment-input').fill(comment);
     await expect(deny).toBeEnabled();
+    const ack = decision(page, id);
     await deny.click();
-
-    await expect.poll(() => statusOf(id), { timeout: 10000 }).toBe('denied');
+    const reply = await ack;
+    expect(reply.status()).toBe(200);
+    expect(reply.request().postDataJSON()).toEqual({ decision: 'deny', comment });
+    expect(await reply.headerValue('x-operation-id')).toBeNull();
+    expect(await reply.json()).toEqual({ status: 'denied' });
+    await expect(row).toHaveCount(0);
+    expect(psql(`SELECT r.status, r.revision, r.decision_comment
+      FROM approval_requests r JOIN users u ON u.id = r.decided_by_user_id
+      WHERE r.id = ${id} AND r.approver_ref = u.id AND u.email = 'admin@test.local'`))
+      .toBe(`denied|2|${comment}`);
   });
 
   test('queue and decision controls are accessible', async ({ page }) => {
-    const subj = `E2E a11y ${Date.now()}`;
-    seedRequest({ consumer: 'mail.group_moderation', subject: subj, approverId: admin });
-
+    const post = holdPost();
     await page.goto('/approvals');
-    await expect(page.getByRole('listbox').first()).toBeVisible({ timeout: 15000 });
-    await page.getByRole('option', { name: new RegExp(esc(subj)) }).click();
-    // Decision actions are real buttons with accessible names (anchored ^ so the
-    // approve matcher doesn't also catch "Deny: {subject}" and vice-versa).
-    await expect(page.getByRole('button', { name: /^approve/i })).toBeVisible();
-    await expect(page.getByRole('button', { name: /^deny/i })).toBeVisible();
+    const queue = page.getByRole('listbox');
+    await expect(queue).toBeVisible();
+    await queue.getByRole('option').filter({ hasText: post.subject }).click();
+    await expect(page.getByRole('button', { name: `Approve: ${post.subject}` })).toBeVisible();
+    const deny = page.getByRole('button', { name: `Deny: ${post.subject}` });
+    await expect(deny).toBeVisible();
+    await page.locator('#ad-comment-input').fill('End accessibility check.');
+    const ack = decision(page, post.id);
+    await deny.focus();
+    await page.keyboard.press('Enter');
+    const reply = await ack;
+    expect(reply.status()).toBe(200);
+    expect(await reply.json()).toEqual({ status: 'denied' });
+    expect(moderationState(post)).toEqual({ status: 'denied', revision: 2, held: 0, delivered: 0 });
   });
 });

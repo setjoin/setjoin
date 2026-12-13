@@ -116,6 +116,36 @@ FROM users u
 CROSS JOIN domains d
 WHERE d.name = 'test.local' AND u.email LIKE '%@test.local';
 
+-- Moderated mail uses an isolated static group and a hidden recipient.
+-- Neither has a login or shares a mailbox with a behavioral or visual spec.
+-- Refresh the moderator after the normal @test.local account reset.
+INSERT INTO domains (name, is_primary, is_local)
+VALUES ('moderation.test', false, true)
+ON CONFLICT (name) DO NOTHING;
+
+INSERT INTO mailboxes (domain_id, email, display_name, type, is_primary, hidden_from_gal)
+SELECT d.id, fixture.address, fixture.label, 'personal', false, true
+FROM domains d CROSS JOIN (VALUES
+  ('review@moderation.test', 'Review group'),
+  ('member@moderation.test', 'Review member')
+) AS fixture(address, label)
+WHERE d.name = 'moderation.test'
+ON CONFLICT (lower(email)) DO NOTHING;
+
+INSERT INTO distribution_groups (mailbox_id, moderated, allow_external_senders, moderator_mailbox_id)
+SELECT mb.id, true, true, reviewer.id
+FROM mailboxes mb CROSS JOIN mailboxes reviewer
+WHERE mb.email = 'review@moderation.test' AND reviewer.email = 'admin@test.local'
+ON CONFLICT (mailbox_id) DO UPDATE
+  SET moderator_mailbox_id = EXCLUDED.moderator_mailbox_id;
+
+INSERT INTO distribution_group_members (group_id, mailbox_id)
+SELECT g.id, recipient.id
+FROM distribution_groups g JOIN mailboxes mb ON mb.id = g.mailbox_id
+CROSS JOIN mailboxes recipient
+WHERE mb.email = 'review@moderation.test' AND recipient.email = 'member@moderation.test'
+ON CONFLICT (group_id, mailbox_id) DO NOTHING;
+
 -- E2E auth: the test users must log in via /auth/login without an MFA challenge
 -- or a forced password change. Otherwise /auth/login returns an mfa_required /
 -- force_pw_change token (still HTTP 200), and global.setup silently saves an

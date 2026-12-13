@@ -370,7 +370,7 @@ HOST_SUBSYSTEMS=all
 run_host() {
     local selection=$1
     unset DB_OWNER_DSN DB_DIRECT_OWNER_DSN PGPASSWORD POSTGRES_PASSWORD E2E_PGPASSWORD
-    unset JWT_SECRET SM2_PRIVATE_KEY_FILE AUTHSERVER_URL AUTHSERVER_JWKS_URL
+    unset JWT_SECRET APPROVAL_LINK_SECRET SM2_PRIVATE_KEY_FILE AUTHSERVER_URL AUTHSERVER_JWKS_URL
     export DB_DSN="$APP_DSN" DB_DIRECT_DSN="$APP_DSN" DB_WORKER_DSN="$WORKER_DSN"
     export DB_ENCRYPTION_KEY="$ENC_KEY" HOSTNAME=localhost INTERNAL_API_KEY="$INTERNAL_KEY"
     export CONFIG_PATH="$INSTANCE_DIR/$selection.env" WORM_MODE=""
@@ -393,6 +393,8 @@ run_host() {
     if [ "$selection" = auth ]; then
         export LISTEN_ADDR="127.0.0.1:${AUTH_PORT}"
     else
+        # Synthetic root shared only with approve-by-email.spec.ts on this disposable stack.
+        export APPROVAL_LINK_SECRET="4242424242424242424242424242424242424242424242424242424242424242"
         export S3_ENDPOINT="127.0.0.1:${S3_PORT}"
         export S3_ACCESS_KEY="${E2E_S3_ACCESS_KEY:-any}"
         export S3_SECRET_KEY="${E2E_S3_SECRET_KEY:-anysecret}"

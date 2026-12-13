@@ -1,83 +1,146 @@
-import { test, expect } from './fixtures/test';
+import { randomUUID } from 'node:crypto';
+import { test, expect, type Page } from './fixtures/test';
 import { loginAsAdmin } from './helpers';
 
-// Admin approval-policy console (approval engine, Task 13 — spec §11).
-// Tabbed by consumer type (RBAC/JIT · External send · Group moderation) + an
-// Audit log tab. Read gate: approvals.view; write gate: approvals.manage — both
-// held by the seeded Super Admin. Mirrors the admin auth/setup of the other
-// admin specs (email-address-policies, conditional-access). Requires the full
-// running stack (gateway + DB).
+const route = '/admin/approvals';
+const policies = '/api/admin/approval-policies';
 
-const ROUTE = '/admin/approvals';
-const rx = (s: string) => new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+function ack(page: Page, method: string, target: string) {
+  return page.waitForResponse(r => {
+    const { pathname, search } = new URL(r.url());
+    return pathname + search === target && r.request().method() === method;
+  });
+}
+
+async function selectConsumer(page: Page, name: string, consumer: string) {
+  const loaded = ack(page, 'GET', `${policies}?consumer_type=${consumer}`);
+  await page.getByRole('tab', { name, exact: true }).click();
+  const reply = await loaded;
+  expect(reply.status()).toBe(200);
+  await expect(page.getByRole('button', { name: 'Add policy' }).first()).toBeEnabled();
+  return reply.json();
+}
 
 test.describe('Approval policies console @admin', () => {
+  let createdId = 0;
+
   test.beforeEach(async ({ page }) => {
-    // Admin console — every test logs in as admin anyway, so the user-storage
-    // project run is redundant. Pin to one project to avoid two projects
-    // mutating the shared policy list in parallel.
     await loginAsAdmin(page);
-    await page.goto(ROUTE);
-    // h1 from i18n key admin.approvals.title = "Approval policies".
-    await expect(page.getByRole('heading', { name: /approval polic/i })).toBeVisible({ timeout: 15000 });
+    const loaded = ack(page, 'GET', `${policies}?consumer_type=rbac.jit_activation`);
+    await page.goto(route);
+    await expect(page.getByRole('heading', { name: 'Approval policies' })).toBeVisible();
+    expect((await loaded).status()).toBe(200);
+  });
+
+  test.afterEach(async ({ request }) => {
+    if (createdId) {
+      const reply = await request.delete(`${policies}/${createdId}`);
+      expect(reply.status()).toBe(204);
+      createdId = 0;
+    }
   });
 
   test('create, edit, and delete a policy', async ({ page }) => {
-    const name = `E2E Approval Policy ${Date.now()}`;
-
-    // ── Create ── (defaults: enabled + requires-approval + default_admin approver)
-    await page.getByRole('button', { name: /add policy/i }).first().click();
+    const name = `E2E guest ${randomUUID()}`;
+    const changes = {
+      name, enabled: false, requiresApproval: true,
+      approverSpec: { kind: 'default_admin' }, conditions: { invited_domain: 'outside.test' },
+    };
+    await selectConsumer(page, 'Guest invitation', 'guest.invite');
+    await page.getByRole('button', { name: 'Add policy' }).first().click();
     const dialog = page.getByRole('dialog');
-    await expect(dialog).toBeVisible({ timeout: 10000 });
-    await dialog.getByLabel(/^name$/i).first().fill(name);
-    await dialog.getByRole('button', { name: /^save$/i }).click();
-    await expect(dialog).toBeHidden({ timeout: 10000 });
+    await dialog.getByRole('textbox', { name: 'Name' }).fill(name);
+    // Leave the test policy disabled throughout the journey.
+    const enabled = dialog.getByRole('switch', { name: 'Enabled' });
+    await enabled.press('Space');
+    await expect(enabled).not.toBeChecked();
+    await dialog.getByRole('textbox', { name: 'Conditions (JSON)' }).fill(JSON.stringify(changes.conditions));
+    const create = ack(page, 'POST', policies);
+    await dialog.getByRole('button', { name: 'Save' }).click();
+    const created = await create;
+    expect(created.status()).toBe(201);
+    createdId = (await created.json()).id;
+    expect(createdId).toBeGreaterThan(0);
+    expect(await created.headerValue('x-operation-id')).toBeNull();
+    expect(created.request().postDataJSON()).toEqual({ consumerType: 'guest.invite', ...changes });
+    await expect(dialog).toBeHidden();
 
-    // ── Appears in the list ──
-    await expect(page.getByText(name)).toBeVisible({ timeout: 10000 });
+    const target = `${policies}/${createdId}`;
+    await page.getByRole('row').filter({ hasText: name }).getByRole('button', { name: 'Edit' }).click();
+    await expect(dialog).toHaveAccessibleName('Edit policy');
+    await expect(enabled).not.toBeChecked();
+    const revised = `${name} revised`;
+    await dialog.getByRole('textbox', { name: 'Name' }).fill(revised);
+    const update = ack(page, 'PUT', target);
+    await dialog.getByRole('button', { name: 'Save' }).click();
+    const updated = await update;
+    expect(updated.status()).toBe(204);
+    expect(updated.request().postDataJSON()).toEqual({ ...changes, name: revised });
+    expect(await updated.headerValue('x-operation-id')).toBeNull();
+    await expect(dialog).toBeHidden();
+    const table = page.getByRole('region', { name: 'Approval policies' });
+    await expect(table).toHaveAttribute('tabindex', '0');
+    const row = table.getByRole('row').filter({ hasText: revised });
+    await expect(row).toBeVisible();
+    await page.reload();
+    const saved = await selectConsumer(page, 'Guest invitation', 'guest.invite');
+    expect(saved).toContainEqual(expect.objectContaining({ ...changes, id: createdId, name: revised }));
 
-    // ── Edit opens the editor in edit mode ──
-    const row = page.getByRole('row', { name: rx(name) });
-    await row.getByRole('button', { name: /^edit$/i }).click();
-    const editDialog = page.getByRole('dialog');
-    await expect(editDialog).toBeVisible({ timeout: 10000 });
-    await expect(editDialog.getByText(/edit policy/i)).toBeVisible();
-    await editDialog.getByRole('button', { name: /^cancel$/i }).click();
-    await expect(editDialog).toBeHidden({ timeout: 10000 });
-
-    // ── Delete (with confirm dialog) ──
-    const row2 = page.getByRole('row', { name: rx(name) });
-    await row2.getByRole('button', { name: /^delete$/i }).click();
-    // The delete confirm is its own overlay (aria-label "Confirm delete"),
-    // distinct from the PolicyEditor dialog — scope to it so the right Delete fires.
-    const delDialog = page.getByRole('dialog', { name: /confirm delete/i });
-    await expect(delDialog).toBeVisible({ timeout: 5000 });
-    await delDialog.getByRole('button', { name: /^delete$/i }).click();
-    await expect(delDialog).toBeHidden({ timeout: 10000 });
-    // Reload to assert the delete PERSISTED — a fresh fetch reflects the DB,
-    // independent of the in-app list-refresh timing right after the mutation.
-    // (Scope to the row: a bare getByText(name) also matches the confirm message.)
-    await page.goto(ROUTE);
-    await expect(page.getByRole('heading', { name: /approval polic/i })).toBeVisible({ timeout: 15000 });
-    await expect(page.getByRole('row', { name: rx(name) })).toBeHidden({ timeout: 10000 });
+    await row.getByRole('button', { name: 'Delete' }).click();
+    const confirm = page.getByRole('dialog', { name: 'Confirm delete' });
+    const remove = ack(page, 'DELETE', target);
+    await confirm.getByRole('button', { name: 'Delete' }).click();
+    const removed = await remove;
+    expect(removed.status()).toBe(204);
+    const deletedId = createdId;
+    createdId = 0;
+    expect(removed.request().postDataBuffer()).toBeNull();
+    expect(await removed.headerValue('x-operation-id')).toBeNull();
+    await expect(confirm).toBeHidden();
+    await expect(row).toHaveCount(0);
+    await page.reload();
+    const remaining = await selectConsumer(page, 'Guest invitation', 'guest.invite');
+    expect(remaining).not.toContainEqual(expect.objectContaining({ id: deletedId }));
+    await expect(row).toHaveCount(0);
   });
 
   test('navigates all consumer tabs and the audit log', async ({ page }) => {
-    // Every policy tab offers the Add-policy action (admin can manage).
-    for (const tab of [/external send/i, /group moderation/i, /rbac/i]) {
-      await page.getByRole('tab', { name: tab }).click();
-      await expect(page.getByRole('button', { name: /add policy/i }).first()).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole('tab')).toHaveCount(7);
+    for (const [tab, consumer] of [
+      ['External send', 'mail.external_send'],
+      ['Group moderation', 'mail.group_moderation'],
+      ['Guest invitation', 'guest.invite'],
+      ['Drive sharing', 'drive.share'],
+      ['Drive export', 'drive.export'],
+      ['RBAC / JIT', 'rbac.jit_activation'],
+    ]) {
+      await selectConsumer(page, tab, consumer);
     }
-    // The audit tab shows the audit table heading or its empty state.
-    await page.getByRole('tab', { name: /audit log/i }).click();
-    await expect(page.getByRole('heading', { name: 'All approval requests' })).toBeVisible({ timeout: 10000 });
+    const audit = ack(page, 'GET', '/api/admin/approval-requests/audit?limit=50&offset=0');
+    await page.getByRole('tab', { name: 'Audit log' }).click();
+    expect((await audit).status()).toBe(200);
+    await expect(page.getByRole('heading', { name: 'All approval requests' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Add policy' })).toHaveCount(0);
   });
 
   test('console exposes accessible controls', async ({ page }) => {
-    await expect(page.getByRole('button', { name: /add policy/i }).first()).toBeVisible();
-    await page.getByRole('button', { name: /add policy/i }).first().click();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole('button', { name: 'Add policy' }).first().click();
     const dialog = page.getByRole('dialog');
-    await expect(dialog).toBeVisible({ timeout: 10000 });
+    await expect(dialog).toBeVisible();
     await expect(dialog).toHaveAttribute('aria-modal', 'true');
+    await expect(dialog.getByRole('textbox', { name: 'Conditions (JSON)' })).toBeVisible();
+    await expect(dialog.getByRole('radio', { name: /skip/i })).toHaveCount(0);
+    await dialog.getByRole('radio', { name: 'Manager' }).check();
+    await dialog.getByRole('combobox', { name: 'If manager not found' }).selectOption('named');
+    await expect(dialog.getByRole('spinbutton', { name: 'User ID' })).toBeVisible();
+    const fits = await dialog.evaluate(node => {
+      const outer = node.getBoundingClientRect();
+      return [...node.querySelectorAll('form, input, textarea, select, button')].every(control => {
+        const bounds = control.getBoundingClientRect();
+        return bounds.left >= outer.left && bounds.right <= outer.right;
+      });
+    });
+    expect(fits, 'Policy controls fit inside the dialog without horizontal scrolling').toBe(true);
   });
 });

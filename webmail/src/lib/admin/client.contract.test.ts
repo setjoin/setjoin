@@ -188,7 +188,7 @@ describe('admin REST helper endpoint contracts', () => {
 
 	it('projects writable approval fields and sends stored reference names only within approverSpec', async () => {
 		const fields = {
-			name: 'Review', enabled: false, conditions: { userId: 17 }, requiresApproval: true,
+			name: 'Review', enabled: false, conditions: { external: false, recipient_domain: 'outside.example' }, requiresApproval: true,
 		};
 		const policy: admin.ApprovalPolicy = {
 			...fields, id: 4, consumerType: 'mail.external_send', priority: 3,
@@ -221,6 +221,22 @@ describe('admin REST helper endpoint contracts', () => {
 			['/api/admin/approval-policies/reorder', 'POST', {
 				consumerType: policy.consumerType, orderedIds: [4, 7],
 			}],
+		]);
+	});
+
+	it('never sends stale approver keys when changing the policy target', async () => {
+		const stale = { userId: 21, roleGroupId: 8, fallback: [{ kind: 'named' as const, userId: 5 }], oldField: true };
+		await admin.adminUpdateApprovalPolicy(4, { approverSpec: { kind: 'named', ...stale } });
+		await admin.adminUpdateApprovalPolicy(4, { approverSpec: { kind: 'role_group', ...stale } });
+		await admin.adminUpdateApprovalPolicy(4, { approverSpec: { kind: 'default_admin', ...stale } });
+		await admin.adminUpdateApprovalPolicy(4, {
+			approverSpec: { kind: 'manager', ...stale, fallback: [{ kind: 'skip', ...stale }, { kind: 'named', ...stale }] },
+		});
+		expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body))).toEqual([
+			{ approverSpec: { kind: 'named', user_id: 21 } },
+			{ approverSpec: { kind: 'role_group', role_group_id: 8 } },
+			{ approverSpec: { kind: 'default_admin' } },
+			{ approverSpec: { kind: 'manager', fallback: [{ kind: 'skip' }, { kind: 'named', user_id: 21 }] } },
 		]);
 	});
 

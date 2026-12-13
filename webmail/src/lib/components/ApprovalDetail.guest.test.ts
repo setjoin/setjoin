@@ -9,7 +9,7 @@ describe('ApprovalDetail guest invite evidence', () => {
 			subject: 'Invite guest@example.net', status: 'pending', approverKind: 'user', approverRef: 2,
 			createdAt: new Date().toISOString(), expiresAt: new Date(Date.now()+60_000).toISOString(),
 			payload: { invited_email: 'guest@example.net', requester_name: 'Rae Requester', message: 'For the launch' },
-		}, deciding: null, decideError: '', decideSuccess: '', comment: '', tab: 'pending',
+		}, deciding: null, decideError: '', comment: '', tab: 'pending',
 		onCommentChange: vi.fn(), onApprove: vi.fn(), onDeny: vi.fn(), onCancel: vi.fn(), onBack: vi.fn() });
 		expect(screen.getByText('guest@example.net')).toBeTruthy();
 		expect(screen.getAllByText('Rae Requester')).toHaveLength(2);
