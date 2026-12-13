@@ -59,8 +59,6 @@ DECLARE
     v_ddl name := current_user;
     v_retired constant text[] := ARRAY['hr.leave','hr.expense'];
     v_table text;
-    v_reference record;
-    v_blocked boolean;
     v_count bigint;
     v_bytes bigint;
 BEGIN
@@ -68,7 +66,10 @@ BEGIN
     -- itself cannot establish an inventory through forced row security.
     SET LOCAL ROLE setjoin_worker;
     FOREACH v_table IN ARRAY ARRAY['approval_policies','approval_requests','hr_expense_receipts',
-            'feature_toggles','system_config','notify_intents','blobs','retired_approval_records']
+            'feature_toggles','system_config','notify_intents','blobs','retired_approval_records',
+            'held_inbound_messages','drive_export_grants','identity_transitions','upgrade_intents',
+            'drive_acl_grants','drive_access_request_details','mailbox_purge_requests',
+            'drive_access_request_policies','mailbox_lifecycle_policies']
     LOOP
         IF current_user <> 'setjoin_worker'
            OR NOT has_table_privilege(('public.'||v_table)::regclass,'SELECT')
@@ -98,37 +99,50 @@ BEGIN
         RAISE EXCEPTION 'V334 found an inconsistent receipt or missing blob';
     END IF;
 
-    -- Verify every external FK, including CASCADE dependents. Never use an
-    -- implicit cascade to dispose of another workflow's records.
-    FOR v_reference IN
-        SELECT c.conrelid AS child, c.confrelid AS parent, a.attname AS field,
-               cardinality(c.conkey) AS width, f.attname AS target
-          FROM pg_constraint c
+    -- Never let an implicit cascade dispose of another workflow's data.
+    -- Reject unclassified links before deleting even a single receipt.
+    IF EXISTS (
+        SELECT FROM pg_constraint c
           JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=c.conkey[1]
           JOIN pg_attribute f ON f.attrelid=c.confrelid AND f.attnum=c.confkey[1]
          WHERE c.contype='f' AND c.confrelid IN ('public.approval_requests'::regclass,
                'public.approval_policies'::regclass,'public.hr_expense_receipts'::regclass)
-           AND c.oid NOT IN (
-               SELECT oid FROM pg_constraint WHERE
-                 (conrelid='public.approval_requests'::regclass AND conname='approval_requests_policy_id_fkey')
-                 OR (conrelid='public.hr_expense_receipts'::regclass AND conname='hr_expense_receipts_approval_request_id_fkey')
-           )
-         ORDER BY c.conrelid,c.oid
-    LOOP
-        IF v_reference.width<>1 OR v_reference.target<>'id'
-           OR v_reference.parent='public.hr_expense_receipts'::regclass
-           OR NOT has_table_privilege(v_reference.child,'SELECT')
-           OR row_security_active(v_reference.child) THEN
-            RAISE EXCEPTION 'V334 cannot verify dependent relation %', v_reference.child::regclass;
-        END IF;
-        EXECUTE format('SELECT EXISTS (SELECT FROM %s x JOIN %s p ON p.id=x.%I
-                        WHERE p.consumer_type=ANY($1))',
-                       v_reference.child::regclass,v_reference.parent::regclass,v_reference.field)
-            INTO v_blocked USING v_retired;
-        IF v_blocked THEN
-            RAISE EXCEPTION 'V334 requires disposition of references in %', v_reference.child::regclass;
-        END IF;
-    END LOOP;
+           AND (cardinality(c.conkey)<>1 OR f.attname<>'id'
+             OR c.confrelid='public.hr_expense_receipts'::regclass
+             OR (c.confrelid='public.approval_requests'::regclass AND (c.conrelid,a.attname) NOT IN (
+                 ('public.hr_expense_receipts'::regclass,'approval_request_id'),
+                 ('public.held_inbound_messages'::regclass,'approval_request_id'),
+                 ('public.drive_export_grants'::regclass,'approval_id'),
+                 ('public.identity_transitions'::regclass,'approval_request_id'),
+                 ('public.identity_transitions'::regclass,'rollback_approval_request_id'),
+                 ('public.upgrade_intents'::regclass,'approval_request_id'),
+                 ('public.drive_acl_grants'::regclass,'approval_request_id'),
+                 ('public.drive_access_request_details'::regclass,'request_id'),
+                 ('public.mailbox_purge_requests'::regclass,'approval_request_id')))
+             OR (c.confrelid='public.approval_policies'::regclass AND (c.conrelid,a.attname) NOT IN (
+                 ('public.approval_requests'::regclass,'policy_id'),
+                 ('public.drive_access_request_policies'::regclass,'approval_policy_id'),
+                 ('public.mailbox_lifecycle_policies'::regclass,'approval_policy_id'))))
+    ) THEN
+        RAISE EXCEPTION 'V334 requires classification of an unexpected approval dependency';
+    END IF;
+    IF EXISTS (
+        SELECT FROM public.approval_requests r WHERE r.consumer_type=ANY(v_retired) AND (
+            EXISTS (SELECT FROM public.held_inbound_messages x WHERE x.approval_request_id=r.id)
+         OR EXISTS (SELECT FROM public.drive_export_grants x WHERE x.approval_id=r.id)
+         OR EXISTS (SELECT FROM public.identity_transitions x WHERE x.approval_request_id=r.id
+                                                             OR x.rollback_approval_request_id=r.id)
+         OR EXISTS (SELECT FROM public.upgrade_intents x WHERE x.approval_request_id=r.id)
+         OR EXISTS (SELECT FROM public.drive_acl_grants x WHERE x.approval_request_id=r.id)
+         OR EXISTS (SELECT FROM public.drive_access_request_details x WHERE x.request_id=r.id)
+         OR EXISTS (SELECT FROM public.mailbox_purge_requests x WHERE x.approval_request_id=r.id))
+    ) OR EXISTS (
+        SELECT FROM public.approval_policies p WHERE p.consumer_type=ANY(v_retired) AND (
+            EXISTS (SELECT FROM public.drive_access_request_policies x WHERE x.approval_policy_id=p.id)
+         OR EXISTS (SELECT FROM public.mailbox_lifecycle_policies x WHERE x.approval_policy_id=p.id))
+    ) THEN
+        RAISE EXCEPTION 'V334 requires disposition of references from another workflow';
+    END IF;
 
     -- Keep the source read-only until the exact row images have been checked.
     -- No ambiguous or mismatched intent can be reassigned to a new request.
