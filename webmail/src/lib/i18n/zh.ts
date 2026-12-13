@@ -2578,6 +2578,8 @@ const zh: Record<string, string> = {
   "admin.roles.member_added": "成员已添加。",
   "admin.roles.member_removed": "成员已移除。",
   "admin.roles.no_members": "未分配成员。",
+  "admin.roles.granted_sso": "通过单点登录授予",
+  "admin.roles.granted_by": "由管理员 #{id} 授予",
   "admin.roles.scope_inherit": "继承自角色",
   "admin.roles.expiring_soon": "即将到期",
   "admin.roles.never": "永不",

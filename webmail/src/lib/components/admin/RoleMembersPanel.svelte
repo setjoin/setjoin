@@ -492,6 +492,11 @@
 					<div class="sj-member-name-group">
 						<strong>{m.displayName || m.userEmail}</strong>
 						<span class="sj-muted">{m.userEmail}</span>
+						<span class="sj-muted">
+							{m.grantedBy === null
+								? t('admin.roles.granted_sso')
+								: t('admin.roles.granted_by', { id: String(m.grantedBy) })}
+						</span>
 					</div>
 					{#if m.manageable === false}
 						<Tooltip text={t('admin.protection.reason_protected', { email: m.userEmail })}>

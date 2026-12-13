@@ -195,7 +195,14 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
             let mut created = db.listen("approval_created").await?;
             let mut decided = db.listen("approval_decided").await?;
             let start = clock(&owner).await?;
-            let reply = Reply::read(send(&p).await?).await;
+            let change = (label == "bad-list-row").then_some((
+                "ALTER TABLE mailboxes RENAME COLUMN quota_bytes TO saved_quota; \
+                 ALTER TABLE mailboxes ADD COLUMN quota_bytes text DEFAULT 'invalid'",
+                "ALTER TABLE mailboxes DROP COLUMN quota_bytes; \
+                 ALTER TABLE mailboxes RENAME COLUMN saved_quota TO quota_bytes",
+            ));
+            let response = common::with_read_fixture(&owner, change, send(&p)).await??;
+            let reply = Reply::read(response).await;
             let window = Window(start, clock(&owner).await?);
             let after = snapshot(&owner, &fx).await?;
             let call = expected::Call {

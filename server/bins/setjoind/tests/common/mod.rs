@@ -36,6 +36,23 @@ use tokio::net::TcpListener;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+/// Scope a reversible read failure to one request against the private lane database.
+/// Restore the schema before the caller checks the response and the database state.
+pub async fn with_read_fixture<T>(
+    owner: &tokio_postgres::Client,
+    change: Option<(&str, &str)>,
+    request: impl Future<Output = T>,
+) -> Result<T, BoxError> {
+    if let Some((setup, _)) = change {
+        owner.batch_execute(setup).await?;
+    }
+    let result = request.await;
+    if let Some((_, restore)) = change {
+        owner.batch_execute(restore).await?;
+    }
+    Ok(result)
+}
+
 /// Frozen pre-V322 fixtures never compose a reply. Assert both new fields
 /// are present and NULL before comparing every legacy column byte-for-byte.
 pub fn legacy_message_row(raw: &str) -> Result<serde_json::Value, BoxError> {
@@ -337,14 +354,14 @@ pub async fn body_bytes_unchecked(resp: Response<Incoming>) -> Bytes {
 }
 
 pub async fn body_bytes(resp: Response<Incoming>) -> Bytes {
-    let status=resp.status().as_u16();
+    let status = resp.status().as_u16();
     let content_type = resp
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    problem_bytes::check_if_problem(status,content_type.as_deref(), &bytes);
+    problem_bytes::check_if_problem(status, content_type.as_deref(), &bytes);
     bytes
 }
 
@@ -405,7 +422,6 @@ pub fn recovery_token_with(user: i64, extra: serde_json::Value) -> String {
 pub mod approval_submit;
 
 pub mod approval_notify;
-
 
 #[allow(dead_code)]
 pub trait AsWorkerExec {

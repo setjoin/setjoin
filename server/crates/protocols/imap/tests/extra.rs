@@ -673,6 +673,8 @@ async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
             ("v2", "FETCH +2 (UID)", "Invalid sequence number"),
             ("v3", "UID FETCH 3(UID)", "Invalid sequence number"),
             ("v4", r"STORE 2 +FLAGS (\Seen", "Invalid flag list"),
+            ("v4b", r"STORE 2 +FLAGS \Deleted)", "Invalid flag list"),
+            ("v4c", r"STORE 2 +FLAGS ((\Deleted))", "Invalid flag list"),
             (
                 "v5",
                 r"STORE 2 FLAGS (\Unknown $custom)",

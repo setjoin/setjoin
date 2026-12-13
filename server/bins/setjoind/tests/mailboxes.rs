@@ -19,6 +19,7 @@ macro_rules! fault {
 }
 
 case!(list_success, "list", "success");
+case!(list_rejects_bad_row, "list", "bad-list-row");
 case!(list_q, "list", "q");
 case!(list_global_q, "list", "global-q");
 case!(list_q_escape, "list", "q-escape");

@@ -13600,8 +13600,11 @@ components:
               format: int64
             - type: 'null'
         grantedBy:
-          type: integer
-          format: int64
+          anyOf:
+            - type: integer
+              format: int64
+            - type: 'null'
+          description: Administrator ID, or null for an SSO assignment.
         grantedAt:
           type: string
         expiresAt:

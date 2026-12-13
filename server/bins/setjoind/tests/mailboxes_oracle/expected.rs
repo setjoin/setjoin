@@ -132,6 +132,7 @@ impl Call<'_> {
         let foreign = (403, "access denied: mailbox not in domain scope");
         let db = (500, "database error");
         let result=match (self.action,self.label) {
+            ("list","bad-list-row")=>db,
             ("get","invalid")|("update"|"delete","invalid")|("folders","invalid"|"zero")|("folder-create","invalid"|"invalid-mailbox")=>(400,"invalid mailbox id"),
             ("get","zero"|"foreign"|"missing")|("update","missing"|"foreign")|("delete","missing"|"missing-global")|("folders","missing")=>gone,
             ("create","invalid")=>(400,"userId and email required"),

@@ -104,6 +104,14 @@ pub fn spec(action: &str, label: &str, w: &World) -> Case {
         ("sp", "empty-bearer") => raw_auth(mk("GET", SP, SP.into(), "", "", Tok::A, 401, 0, 0), "Bearer "),
         ("sp", "wrong-scheme") => raw_auth(mk("GET", SP, SP.into(), "", "", Tok::A, 401, 0, 0), "Basic abc"),
         // Users list
+        ("users-list", "bad-user-row") => mk("GET", USERS, USERS.into(), "", "", Tok::A, 500, 0, 0),
+        ("users-get", "bad-user-row") => mk("GET", USER, user(&alice_id), "", "", Tok::A, 500, 0, 0),
+        ("users-put", "bad-user-row") => mk("PUT", USER, user(&alice_id), "", "{\"userName\":\"x\"}", Tok::A, 500, 0, 0),
+        ("users-patch", "bad-user-row") => mk("PATCH", USER, user(&alice_id), "", &patch("[]"), Tok::A, 500, 0, 0),
+        ("users-delete", "bad-user-row") => mk("DELETE", USER, user(&bob_id), "", "", Tok::A, 500, 0, 0),
+        ("groups-list", "bad-group-row" | "bad-member-row") => mk("GET", GROUPS, GROUPS.into(), "", "", Tok::A, 500, 0, 0),
+        ("groups-get", "bad-group-row" | "bad-member-row") => mk("GET", GROUP, grp(&group_id), "", "", Tok::A, 500, 0, 0),
+        ("groups-patch", "bad-group-row") => mk("PATCH", GROUP, grp(&group_id), "", &patch("[]"), Tok::A, 500, 0, 0),
         ("users-list", "success") => mk("GET", USERS, USERS.into(), "", "", Tok::A, 200, 0, 0),
         ("users-list", "foreign") => mk("GET", USERS, USERS.into(), "", "", Tok::B, 200, 0, 0),
         ("users-list", "invalid") => mk("GET", USERS, USERS.into(), "filter=bogus", "", Tok::A, 400, 0, 0),
@@ -175,6 +183,8 @@ pub fn spec(action: &str, label: &str, w: &World) -> Case {
         ("users-delete", "missing") => mk("DELETE", USER, user("999999999"), "", "", Tok::A, 404, 0, 0),
         ("users-delete", "repeat") => mk("DELETE", USER, user(&bob_id), "", "", Tok::A, 204, 0, 1),
         // Groups list
+        ("groups-list", "members-unavailable") => mk("GET", GROUPS, GROUPS.into(), "", "", Tok::A, 500, 0, 0),
+        ("groups-get", "members-unavailable") => mk("GET", GROUP, grp(&group_id), "", "", Tok::A, 500, 0, 0),
         ("groups-list", "success") => mk("GET", GROUPS, GROUPS.into(), "", "", Tok::A, 200, 0, 0),
         ("groups-list", "foreign") => mk("GET", GROUPS, GROUPS.into(), "", "", Tok::B, 200, 0, 0),
         ("groups-list", "invalid") => none_auth(mk("GET", GROUPS, GROUPS.into(), "", "", Tok::A, 401, 0, 0)),

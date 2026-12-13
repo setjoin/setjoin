@@ -293,9 +293,13 @@ fn import(label: &str) -> Plan {
         "charsets" => {
             eml_upload("cs.mbox", &mbox(&[&latin2(), &sjis(), b"From: g@example.cn\r\nMessage-ID: <gbk-1@e.cn>\r\nContent-Type: text/plain; charset=gbk\r\n\r\n\xc4\xe3\xba\xc3\r\n", b"From: k@example.ru\r\nMessage-ID: <koi-1@e.ru>\r\nContent-Type: text/plain; charset=koi8-r\r\n\r\n\xf0\xd2\xc9\xd7\xc5\xd4\r\n", b"From: u@example.com\r\nMessage-ID: <bogus-1@e.com>\r\nContent-Type: text/plain; charset=bogus\r\n\r\ncaf\xe9\r\n"]))
         }
-        "headers" => {
+        "headers" | "headers-valid-cc" => {
             let m = "From: \"Doe, John\" <john@example.com> (ignored)\r\nTo: undisclosed-recipients:;\r\nCc: a@b.co, ???, c@d.co\r\nBcc: Hidden <h@d.co>\r\nSubject: =?UTF-8?Q?caf=C3=A9_au_lait?=\r\nIn-Reply-To: <a@b>\r\nReferences: <a@b>\r\n <c@d>\r\nMessage-ID: <headers-1@e.com>\r\nDate: Sun Nov  6 08:49:37 1994\r\nList-Id: <list.example.com>\r\n\r\nbody\r\n";
-            eml_upload("h.eml", m.as_bytes())
+            if label == "headers-valid-cc" {
+                eml_upload("h.eml", m.replace("???", "middle@example.org").as_bytes())
+            } else {
+                eml_upload("h.eml", m.as_bytes())
+            }
         }
         "headers-odd" => {
             let m = "From: a@[192.168.0.1]\r\nTo: Zo\u{eb} <z@ex\u{e4}mple.com>\r\nSubject: Re: =?bogus?Q?x?=\r\nMessage-ID: <odd-1@e.com>\r\nDate: Mon, 02 Jan 2006 15:04:05 -0700\r\n\r\nrfc2822 date is not an http date\r\n";
@@ -341,7 +345,7 @@ fn import(label: &str) -> Plan {
             multipart(&[("file", None, PLAIN.as_bytes())])
         }
         "bad-multipart" => ("application/json".into(), b"{}".to_vec()),
-        "folder" | "folder-form" | "folder-missing" | "folder-zero" => {
+        "folder" | "folder-form" | "folder-missing" | "folder-zero" | "folder-foreign" | "folder-unavailable" | "folder-malformed" => {
             match label {
                 "folder-form" => multipart(&[
                     ("folder_id", None, b"__FOLDER__"),
@@ -375,13 +379,18 @@ fn import(label: &str) -> Plan {
         | "file-without-name"
         | "bad-multipart"
         | "bad-query"
-        | "invalid-folder-text" => 400,
-        "missing" => 404,
+        | "invalid-folder-text"
+        | "folder-zero"
+        | "folder-malformed" => 400,
+        "missing" | "folder-missing" | "folder-foreign" => 404,
+        "folder-unavailable" => 500,
         _ => 200,
     };
     let query = match label {
-        "folder" => "?folder_id=__FOLDER__".into(),
-        "folder-query" => "?folder_id=__FOLDER__".into(),
+        "folder" | "folder-query" | "folder-unavailable" | "folder-foreign" => {
+            "?folder_id=__FOLDER__".into()
+        }
+        "folder-malformed" => "?folder_id=oops".into(),
         "folder-missing" => "?folder_id=999999999".into(),
         "folder-zero" => "?folder_id=0".into(),
         "bad-query" => "?folder_id=%zz".into(),
@@ -449,7 +458,10 @@ fn export(label: &str) -> Plan {
         "success-mbox" => query = "?format=mbox".into(),
         "success-zip" => query = "?format=eml".into(),
         "unknown-format" => query = "?format=tar".into(),
-        "folder" => query = "?folder_id=__FOLDER__".into(),
+        "folder" | "folder-unavailable" | "folder-foreign" => query = "?folder_id=__FOLDER__".into(),
+        "folder-malformed" => query = "?folder_id=oops".into(),
+        "folder-zero" => query = "?folder_id=0".into(),
+        "bad-export-row" => {}
         "mbox-folder" => query = "?format=mbox&folder_id=__FOLDER__".into(),
         "folder-missing" => query = "?folder_id=999999999".into(),
         "empty-mbox" => {
@@ -502,8 +514,9 @@ fn export(label: &str) -> Plan {
     }
     let want = match label {
         "cross-tenant" | "denied" | "wrong-perm" => 403,
-        "invalid-id" | "zero-id" => 400,
-        "missing" => 404,
+        "invalid-id" | "zero-id" | "folder-malformed" | "folder-zero" => 400,
+        "missing" | "folder-missing" | "folder-foreign" => 404,
+        "folder-unavailable" | "bad-export-row" => 500,
         _ => 200,
     };
     Plan {
@@ -515,7 +528,11 @@ fn export(label: &str) -> Plan {
         body: vec![],
         perms,
         scoped,
-        seeds: if want == 200 { seeds } else { vec![] },
+        seeds: if want == 200 || label.starts_with("folder-") || label == "bad-export-row" {
+            seeds
+        } else {
+            vec![]
+        },
         repeat: false,
         want,
     }

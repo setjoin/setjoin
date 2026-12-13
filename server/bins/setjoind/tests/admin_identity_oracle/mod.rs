@@ -108,6 +108,7 @@ fn refusal(action: &str, label: &str, path: &str) -> Option<Value> {
     match (action, label) {
         (_, "denied") => Some(check::problem(403, "", "Forbidden")),
         ("users", "invalid") => Some(check::problem(400, "", "invalid URL encoding")),
+        ("users", "bad-user-row" | "flags-unavailable") => blank(500, "database error"),
         ("sessions", "invalid") => Some(check::problem(400, "", "bad id")),
         ("sessions", "foreign" | "missing") => Some(check::problem(404, "", "not found")),
         ("app-passwords", "invalid") => Some(check::problem(400, "", "invalid user id")),
@@ -528,7 +529,25 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
                 .get(0);
             let mut alerts = db.listen("admin:alert").await?;
             let started = timestamp(&owner).await?;
-            let response = send(body.clone()).await?;
+            let bad_user = format!(
+                "ALTER TABLE users RENAME COLUMN display_name TO saved_name; \
+                 ALTER TABLE users ADD COLUMN display_name text GENERATED ALWAYS AS \
+                 (CASE WHEN id = {} THEN NULL ELSE saved_name END) STORED",
+                b.user
+            );
+            let change = match label {
+                "bad-user-row" => Some((
+                    bad_user.as_str(),
+                    "ALTER TABLE users DROP COLUMN display_name; \
+                     ALTER TABLE users RENAME COLUMN saved_name TO display_name",
+                )),
+                "flags-unavailable" => Some((
+                    "ALTER FUNCTION admin_can_reach(bigint,bigint) RENAME TO unavailable_admin_can_reach",
+                    "ALTER FUNCTION unavailable_admin_can_reach(bigint,bigint) RENAME TO admin_can_reach",
+                )),
+                _ => None,
+            };
+            let response = common::with_read_fixture(&owner, change, send(body.clone())).await??;
             let status = response.status().as_u16();
             let headers = response.headers().clone();
             let raw = common::body_bytes_unchecked(response).await;

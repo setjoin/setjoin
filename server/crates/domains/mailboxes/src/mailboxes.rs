@@ -8,7 +8,7 @@ use super::{done, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_pg::{Row, StatementFailure};
 
-/// One mailbox as Go's `adminMailboxResponse`; `None` when Go's `Scan` fails.
+/// Decode a single mailbox, preserving an absent user for shared mailboxes.
 fn mailbox_json(row: &Row) -> Option<String> {
     let user = row.try_get::<_, Option<i64>>(1).ok()?;
     Some(format!(
@@ -39,7 +39,7 @@ pub enum Filter<'a> {
     Search(&'a str),
 }
 
-/// `GET /admin/mailboxes`: rows Go fails to scan are skipped.
+/// `GET /admin/mailboxes` returns one complete page.
 pub async fn list(
     factory: &TxFactory,
     proof: &AdminPermissionProof,
@@ -66,7 +66,10 @@ pub async fn list(
             ],
         )
         .await?;
-    let out: Vec<String> = rows.iter().filter_map(mailbox_json).collect();
+    let out: Vec<String> = rows
+        .iter()
+        .map(|row| mailbox_json(row).ok_or_else(invalid))
+        .collect::<Result<_, _>>()?;
     Ok(done(format!("[{}]", out.join(","))))
 }
 

@@ -429,14 +429,14 @@ impl GatewaySearchFacade {
             .and_then(|r| r.try_get::<_, Option<String>>(0).ok())
             .flatten()
         else {
-            let _ = tx.finish().await;
+            tx.finish().await.ok()?;
             return None;
         };
 
         let mut hits = reauthorize_mail_candidates(&mut tx, &candidates, &reauth_filter)
             .await
             .ok()?;
-        let _ = tx.finish().await;
+        tx.finish().await.ok()?;
 
         // Preserve canonical `jmap_email_query` ordering:
         // - Explicit `sort: [{"property":"receivedAt","isAscending":false}]` -> `(received_at DESC, id DESC)`.
@@ -546,10 +546,11 @@ impl GatewaySearchFacade {
                 )
                 .await
                 .ok()?;
-            let _ = tx.finish().await;
+            tx.finish().await.ok()?;
             rows.iter()
-                .filter_map(|r| r.try_get::<_, i64>(0).ok())
-                .collect()
+                .map(|r| r.try_get::<_, i64>(0))
+                .collect::<Result<_, _>>()
+                .ok()?
         };
         if channel_ids.is_empty() {
             return Some("[]".to_owned());
@@ -614,7 +615,7 @@ impl GatewaySearchFacade {
             (&channel, Type::INT8),
         ];
         let rows = tx.query(sql, &params).await.ok()?;
-        let _ = tx.finish().await;
+        tx.finish().await.ok()?;
         rows.first().and_then(|r| r.try_get::<_, String>(0).ok())
     }
 
@@ -687,11 +688,12 @@ impl GatewaySearchFacade {
                     )
                     .await
                     .ok()?;
-                let _ = tx.finish().await;
+                tx.finish().await.ok()?;
                 let sids: Vec<i64> = rows
                     .iter()
-                    .filter_map(|r| r.try_get::<_, i64>(0).ok())
-                    .collect();
+                    .map(|r| r.try_get::<_, i64>(0))
+                    .collect::<Result<_, _>>()
+                    .ok()?;
                 if sids.is_empty() {
                     return Some(Value::Array(Vec::new()));
                 }
@@ -718,7 +720,7 @@ impl GatewaySearchFacade {
         let mut hits = reauthorize_drive_candidates(&mut tx, &candidates, space)
             .await
             .ok()?;
-        let _ = tx.finish().await;
+        tx.finish().await.ok()?;
 
         // Exact ordering matching `drive_search_nodes.sql:52`: `lower(n.name), n.id`.
         hits.sort_by(|a, b| {

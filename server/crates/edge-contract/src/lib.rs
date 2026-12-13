@@ -174,6 +174,24 @@ mod tests {
     }
 
     #[test]
+    fn role_member_requires_an_explicit_grant_source() -> Result<(), serde_json::Error> {
+        let mut member = serde_json::json!({
+            "userId": 1,
+            "userEmail": "a@example.test",
+            "displayName": "A",
+            "grantedAt": "2026-01-01T00:00:00Z"
+        });
+        assert!(serde_json::from_value::<RoleMember>(member.clone()).is_err());
+        for grantor in [None, Some(72_i64)] {
+            member["grantedBy"] = serde_json::json!(grantor);
+            let parsed: RoleMember = serde_json::from_value(member.clone())?;
+            assert_eq!(parsed.granted_by, grantor);
+            assert_eq!(serde_json::to_value(parsed)?, member);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn offline_and_outbound_delivery_dtos_round_trip() -> Result<(), serde_json::Error> {
         let est_json = r#"{"buckets":[{"window":"30d","messageCount":12,"bodyBytes":4096},{"window":"all","messageCount":20,"bodyBytes":8192}]}"#;
         let est: OfflineSizeEstimate = serde_json::from_str(est_json)?;

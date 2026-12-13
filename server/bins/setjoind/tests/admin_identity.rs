@@ -10,6 +10,8 @@ macro_rules! case {
     };
 }
 case!(users_success, "users", "success");
+case!(users_rejects_bad_row, "users", "bad-user-row");
+case!(users_requires_flags, "users", "flags-unavailable");
 case!(users_cross_tenant, "users", "foreign");
 case!(users_denied, "users", "denied");
 case!(users_invalid_input, "users", "invalid");
@@ -264,7 +266,11 @@ async fn authority_lookup_failure_fails_closed_without_forwarding() -> Result<()
         );
         let v: serde_json::Value = serde_json::from_str(&body)?;
         assert_eq!(v["detail"], "Forbidden");
-        assert_eq!(auth_hits.load(Ordering::SeqCst), 0, "unexpected remote auth request");
+        assert_eq!(
+            auth_hits.load(Ordering::SeqCst),
+            0,
+            "unexpected remote auth request"
+        );
         let metrics = common::send(
             gw,
             Request::get("/_gateway/metrics").body(common::full(""))?,
