@@ -580,10 +580,21 @@ versions, audit, journal and notifications unchanged. A soft checkout creates
 an automatic branch even at the current head. The holder, an expired lock
 and a lock on a different ref follow the usual base-version rules.
 
-[V330](dbschema/V330__drive_version_checkout.sql) delivers the same invoker
-function on upgrade. [The constrained editor tests](tests/drive_lock_enforce.pg)
-check both refs, quota and release. The mounted [Drive tests](../server/crates/domains/drive/DOX.md#verification)
-also cover a branch save waiting for a soft checkout to become hard.
+[V330](dbschema/V330__drive_version_checkout.sql) delivered per-ref checkout
+enforcement. [V332](dbschema/V332__drive_conflict_retry.sql) records the
+requested branch and whether the client omitted the base on each new
+automatic branch. These values describe the original request and grant
+no access. After checking live permissions and locks, a retry by the same
+author for the same file, content, ref and base returns the original version
+and branch without charging quota or recording another change. A client
+can also supply the exact result branch and its parent. Older conflicts
+have no recorded source. They retain the main-ref lookup by explicit
+parent and never infer a named source from a shared fork point.
+
+[Checkout](tests/drive_lock_enforce.pg) and [retry](tests/drive_branch_retry.pg)
+tests cover both refs, distinct authors, quota and release. The mounted
+[Drive tests](../server/crates/domains/drive/DOX.md#verification) also cover
+a branch save waiting for a soft checkout to become hard.
 
 ### Drive node ACL and access governance (V184–V193)
 

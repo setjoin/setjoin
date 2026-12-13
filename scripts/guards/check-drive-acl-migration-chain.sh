@@ -2,7 +2,7 @@
 # Drive ACL migrations start at V184. The chain was a contiguous suffix
 # V184..V193. Later phases include V255 (drive-space-update RLS backstop),
 # V269 (Meet Drive-History ledger), V319 (shadow reducer retirement),
-# and V330 (version saves under an editor checkout).
+# V330 (version saves under an editor checkout) and V332 (conflict retries).
 # The pinned sequence rejects unlisted, missing, duplicate, or out-of-order
 # phases. Append new Drive ACL phases here after review.
 set -euo pipefail
@@ -11,7 +11,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DBSCHEMA_DIR="${DBSCHEMA_DIR:-$ROOT/sql/dbschema}"
 
 # Reviewed drive-ACL chain, in order.
-PINNED_CHAIN=(184 185 186 187 188 189 190 191 192 193 255 269 319 330)
+PINNED_CHAIN=(184 185 186 187 188 189 190 191 192 193 255 269 319 330 332)
 
 check_chain() {
   local dir="$1" found expected v seen
@@ -98,16 +98,19 @@ if [ "${1:-}" = "--self-test" ]; then
   : >"$tmp/full/V188__drive_duplicate.sql"
   local_test "$tmp/full" fail "duplicate phase" "duplicate drive migration V188"
   rm "$tmp/full/V188__drive_duplicate.sql"
+  rm "$tmp/full/V332__drive_phase.sql"
+  local_test "$tmp/full" fail "missing conflict retry upgrade" "pinned phase V332 missing"
   rm "$tmp/full/V330__drive_phase.sql"
   local_test "$tmp/full" fail "missing checkout upgrade" "pinned phase V330 missing"
   : >"$tmp/full/V330__drive_version_checkout.sql"
-  local_test "$tmp/full" pass "checkout upgrade"
+  : >"$tmp/full/V332__drive_conflict_retry.sql"
+  local_test "$tmp/full" pass "checkout and conflict retry upgrades"
   # Out-of-order file names cannot reorder the numeric sort, so a stale-number
   # rebase collision surfaces as unplanned/duplicate — covered above.
   echo "check-drive-acl-migration-chain: SELF-TEST OK — gap, unplanned, duplicate rejected; full pinned chain accepted"
   exit 0
 fi
 
-echo "==> Drive ACL migration chain (pinned sequence, V184..V193 + V255, V269, V319, V330)"
+echo "==> Drive ACL migration chain (pinned sequence, V184..V193 + V255, V269, V319, V330, V332)"
 check_chain "$DBSCHEMA_DIR"
 echo "    pinned chain complete and in order."

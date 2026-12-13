@@ -9,7 +9,7 @@ Owns reducer authority, schema/forward migrations, partitions, RLS and pgTAP. Re
 - [Local Contracts](DOX.md#local-contracts) — [Reducer conventions](DOX.md#reducer-conventions-non-negotiable), [Schema conventions](DOX.md#schema-conventions), [Queue failure contract (F1)](DOX.md#queue-failure-contract-f1--enforced-by-scriptsguardscheck-queue-contractsh), [ARCH-007 baseline rules](DOX.md#schema-truth-rule-post-collapse--arch-007), [Migration numbering](DOX.md#migration-numbering), [Test load recipe](DOX.md#schema-load-recipe-test-environment), [Key files](DOX.md#key-files).
 - [Features / Capabilities](DOX.md#features--capabilities) — domain schemas, reducers, RLS, blob GC, notify, and partitioning contracts in [DOX.md](DOX.md).
 - [Authentication and threat reducers](DOX.md#authentication-and-threat-reducers) — lockout, recovery, device and sign-in authority, worker grants, and pgTAP coverage.
-- [Drive version checkouts](DOX.md#drive-version-checkouts) — serialize saves and checkout changes before enforcing hard or soft locks.
+- [Drive version checkouts](DOX.md#drive-version-checkouts) — serialize saves with checkout changes and replay conflicts by actor, source ref and base.
 - [Guest invitation expiry](DOX.md#guest-invitation-expiry) — bound lifetimes and preserve pending invitations on error.
 - [Policy replay and protection](DOX.md#policy-replay-and-protection) — read-only personal previews, live protection exclusions, scope conversion, worker-only org previews, submission eligibility and scoped sender checks.
 - [Retroactive rule sweeps](DOX.md#retroactive-rule-sweeps) — caller-bound enqueue, message eligibility, bounded progress, chunk fencing, settlement, and legacy handles.

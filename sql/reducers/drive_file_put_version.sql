@@ -95,21 +95,36 @@ BEGIN
     v_force_branch := TRUE;   -- soft: allow-but-auto-branch, even from a current base
   END IF;
 
-  -- Idempotency (retry-safe resume, §4.2). AUTOPLAN batch-1 #5: a mirror
-  -- retrying a conflicted save re-sends p_branch_id=NULL (it never learned
-  -- the auto-branch id) — match the stored conflict-sibling shape too, not
-  -- just the exact (branch,base) pair.
-  SELECT id INTO v_vid FROM drive_file_versions
-   WHERE file_node_id = p_file_node_id AND content_sha256 = p_content_sha256
-     AND ((branch_id IS NOT DISTINCT FROM p_branch_id
-           AND parent_version_id IS NOT DISTINCT FROM p_base_version_id)
-       OR (p_branch_id IS NULL AND conflict_of IS NOT NULL
-           AND parent_version_id IS NOT DISTINCT FROM p_base_version_id));
+  -- Prefer an exact save to the requested ref. A conflict instead stores
+  -- the version on a new branch. Its source ref and the distinction between
+  -- an absent and an explicit base must survive a later source-head change.
+  SELECT v.id, v.branch_id, v.conflict_of IS NOT NULL
+    INTO v_vid, v_auto_branch_id, v_conflict
+    FROM drive_file_versions v
+   WHERE v.space_id = v_space AND v.file_node_id = p_file_node_id
+     AND v.author_user_id = p_user_id AND v.content_sha256 = p_content_sha256
+     AND ((v.branch_id IS NOT DISTINCT FROM p_branch_id
+           AND v.parent_version_id IS NOT DISTINCT FROM p_base_version_id)
+       OR (v.conflict_of IS NOT NULL AND EXISTS (
+             SELECT 1 FROM drive_file_branches b
+              WHERE b.id = v.branch_id AND b.auto_created
+                AND b.space_id = v_space AND b.file_node_id = p_file_node_id
+                AND b.created_by = p_user_id
+                AND b.forked_from_version_id = v.parent_version_id
+                AND b.conflict_source_branch_id IS NOT DISTINCT FROM p_branch_id
+                -- Older rows have no source marker. Only the historical
+                -- main-ref retry with an explicit parent can match them.
+                AND CASE WHEN b.conflict_base_omitted IS TRUE
+                         THEN p_base_version_id IS NULL
+                         ELSE v.parent_version_id = p_base_version_id END)))
+   ORDER BY (v.branch_id IS NOT DISTINCT FROM p_branch_id) DESC, v.id
+   LIMIT 1;
   IF FOUND THEN
     RETURN jsonb_build_object('versionId', v_vid,
-      'conflict', (SELECT conflict_of IS NOT NULL FROM drive_file_versions WHERE id = v_vid),
-      'branchId', (SELECT branch_id FROM drive_file_versions WHERE id = v_vid),
-      'headVersionId', (SELECT head_version_id FROM drive_files WHERE node_id = p_file_node_id),
+      'conflict', v_conflict,
+      'branchId', v_auto_branch_id,
+      'headVersionId', (SELECT head_version_id FROM drive_files
+                         WHERE node_id = p_file_node_id AND space_id = v_space),
       'wormPending', false);
   END IF;
 
@@ -203,9 +218,11 @@ BEGIN
       v_bn := v_bn + 1; v_candidate := v_bname || ' -' || v_bn;      -- G4, case-insensitive (LR-7)
     END LOOP;
     INSERT INTO drive_file_branches (file_node_id, space_id, name, head_version_id,
-        forked_from_version_id, auto_created, created_by)
+        forked_from_version_id, auto_created, created_by,
+        conflict_source_branch_id, conflict_base_omitted)
     VALUES (p_file_node_id, v_space, v_candidate, v_vid,
-            COALESCE(p_base_version_id, v_ref_head), true, p_user_id)
+            COALESCE(p_base_version_id, v_ref_head), true, p_user_id,
+            p_branch_id, p_base_version_id IS NULL)
     RETURNING id INTO v_auto_branch_id;
     UPDATE drive_file_versions SET branch_id = v_auto_branch_id WHERE id = v_vid;
     PERFORM drive_access_audit(p_user_id, v_space, 'branch.create', 'branch', v_auto_branch_id,
