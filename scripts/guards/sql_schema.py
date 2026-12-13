@@ -194,21 +194,24 @@ def expand_execute(words, loop):
         raise ValueError("cannot resolve dynamic EXECUTE command")
     if words[0] == "format" and not words[2].startswith(("'", "$")):
         raise ValueError("expected a literal EXECUTE format template")
-    text = " ".join(words).lower()
-    # Ownership transfers do not change the replayed state. Monthly child
-    # names built from timestamps are not logical tables. They are checked
-    # against the runtime catalog separately.
-    if not re.search(
-        r"\b(?:row\s+level\s+security|(?:create|alter|drop)\s+policy|drop\s+table"
-        r"|alter\s+table\b.*\b(?:rename|attach|detach|force|enable|disable)"
-        r"|create\s+table\b(?!.*\bpartition\s+of))\b",
-        text,
-        re.DOTALL,
-    ):
-        return
     if len(words) == 1:
         yield literal(words[0])
         return
+    # Decide by the leading statement, never a search for individual action
+    # keywords. The entire action can be supplied as a format argument.
+    if words[:2] == ["format", "("] and words[-1] == ")":
+        template = literal(words[2])
+        if ";" not in template and re.fullmatch(
+            r"\s*(?:(?:grant|revoke|(?:alter|drop|comment on)\s+function"
+            r"|create\s+index|set\s+local\s+role)\s+.+"
+            r"|alter\s+table\s+public\.%I\s+owner\s+to\s+setjoin_owner"
+            r"|create\s+table\s+%I\s+partition\s+of\s+public\.\w+\s+for\s+values\s+.+)\s*",
+            template,
+            re.IGNORECASE | re.DOTALL,
+        ):
+            # No changes to logical tables or policies. Monthly range children
+            # are checked against the runtime catalog separately.
+            return
     if not loop or words[:2] != ["format", "("] or words[-1] != ")":
         raise ValueError("dynamic RLS requires a fixed FOREACH and EXECUTE format")
     variable, targets = loop
@@ -395,7 +398,19 @@ def extract_schema_state(schema_dir: Path):
     return replay_schema(schema_dir).state()
 
 
+def command_literal(words):
+    """The initial command text, including a constant prefix before ||/USING."""
+    if words[:2] == ["format", "("]:
+        words = words[2:]
+    if words and words[0].startswith(("'", "$")):
+        return literal(words[0])
+    return None
+
+
 def _writers(source):
+    # Follow local assignments only when their variable is actually executed.
+    # These are static relation names, not a general PL/pgSQL interpreter.
+    commands = {}
     for words, _ in statements(source):
         if words[:3] == ["create", "or", "replace"]:
             words = ["create", *words[3:]]
@@ -406,6 +421,18 @@ def _writers(source):
                     break
             continue
         for i, token in enumerate(words):
+            if token == "execute":
+                expression = words[i + 1 :]
+                if prefix := command_literal(expression):
+                    yield from _writers(prefix)
+                elif expression:
+                    for prefix in commands.get(expression[0], ()):
+                        yield from _writers(prefix)
+                continue
+            if words[i + 1 : i + 3] == [":", "="] and (
+                prefix := command_literal(words[i + 3 :])
+            ):
+                commands.setdefault(token, set()).add(prefix)
             if token == "update":
                 offset = i + 1
             elif words[i : i + 2] in (["insert", "into"], ["delete", "from"]):

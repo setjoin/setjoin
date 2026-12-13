@@ -10,6 +10,7 @@ from pathlib import Path
 
 from sql_schema import (
     SchemaExtractionError,
+    clauses,
     literal,
     reducer_writers,
     replay_schema,
@@ -19,24 +20,67 @@ from sql_schema import (
 HERE = Path(__file__).resolve().parent
 SQL = HERE.parents[1] / "sql"
 APP_ROLE = re.compile(r"\bset (?:local )?role setjoin_app$")
-ASSERTION = re.compile(
-    r"\bselect (?:\w+ \. )?(?:is|isnt|ok|cmp_ok|lives_ok|throws_ok|throws_like|"
-    r"throws_matching|results_eq|set_eq|is_empty|isnt_empty|like|unlike|matches) \("
-)
+# Count a description only in the documented final argument position.
+DESCRIPTION_ARITY = {
+    "ok": 2,
+    "lives_ok": 2,
+    "is_empty": 2,
+    "isnt_empty": 2,
+    "is": 3,
+    "isnt": 3,
+    "throws_like": 3,
+    "throws_matching": 3,
+    "results_eq": 3,
+    "set_eq": 3,
+    "like": 3,
+    "unlike": 3,
+    "matches": 3,
+    "cmp_ok": 4,
+    "throws_ok": 4,
+}
 
 
-def switches_role(words):
-    if APP_ROLE.fullmatch(" ".join(words)):
-        return True
-    # throws_ok can execute a DO block containing its own role switch.
-    if "throws_ok" in words or "lives_ok" in words:
-        for word in words:
-            if word.startswith("$") and "setjoin_app" in word:
-                for sql, _ in statements(literal(word)):
-                    if sql[:1] == ["do"]:
-                        for inner, _ in statements(literal(sql[1])):
-                            if APP_ROLE.search(" ".join(inner)):
-                                return True
+def assertion_call(words):
+    """Recognize a single top-level SELECT [schema.]assertion(..., description)."""
+    # psql's \gset executes without a semicolon. Do not treat the preceding
+    # statement, a CTE, a nested call or literal text as the assertion.
+    start = None
+    depth = 0
+    for i, token in enumerate(words):
+        if token == "select" and not depth:
+            start = i + 1
+        elif token == "(":
+            depth += 1
+        elif token == ")":
+            depth -= 1
+            if depth == 0 and i != len(words) - 1:
+                start = None
+    if depth or start is None or words[-1] != ")":
+        return None
+    if words[start + 1 : start + 2] == ["."]:
+        start += 2
+    if words[start + 1 : start + 2] != ["("]:
+        return None
+    args = list(clauses(words[start + 2 : -1]))
+    if len(args) != DESCRIPTION_ARITY.get(words[start]) or len(args[-1]) != 1:
+        return None
+    # Classifiers cite raw SQL fragments, including doubled apostrophes.
+    if args[-1][0].startswith(("'", "$")):
+        return words[start], args
+    return None
+
+
+def executes_role_change(command):
+    # In nested pgTAP checks only the executable first argument can switch role.
+    if len(command) != 1 or not command[0].startswith(("$", "'")):
+        return False
+    for sql, _ in statements(literal(command[0])):
+        if sql[:1] == ["do"] and len(sql) == 2:
+            for inner, _ in statements(literal(sql[1])):
+                if inner[:1] == ["begin"]:
+                    inner = inner[1:]
+                if APP_ROLE.fullmatch(" ".join(inner)):
+                    return True
     return False
 
 
@@ -46,14 +90,13 @@ def proof(path):
     role = False
     descriptions = []
     for words, _ in statements(path.read_text(encoding="utf-8")):
-        role = role or switches_role(words)
-        if (
-            len(words) >= 4
-            and words[-1] == ")"
-            and words[-2].startswith(("'", "$"))
-            and ASSERTION.search(" ".join(words))
-        ):
-            descriptions.append(words[-2])
+        if APP_ROLE.fullmatch(" ".join(words)):
+            role = True
+        if call := assertion_call(words):
+            name, args = call
+            descriptions.append(args[-1][0])
+            if not role and name in ("throws_ok", "lives_ok"):
+                role = executes_role_change(args[0])
     return role, descriptions
 
 

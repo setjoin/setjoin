@@ -231,12 +231,24 @@ class CoverageTests(unittest.TestCase):
             "-- " + assertion,
             assertion.replace("proof text", "changed"),
             "SELECT 'proof text';",
+            "SELECT concat('select is (', 'proof text');",
+            "SELECT ok(true, 'wrong'), concat('extra', 'proof text');",
+            "SELECT is('proof text', 'proof text');",
+            "SELECT ok(false, concat('wrong', 'proof text'));",
         ):
             with self.subTest(stale=stale):
                 self.write("tests/extra.pg", role + stale)
                 self.guard(1, "extra: ", "assertion")
-        self.write("tests/extra.pg", role + assertion)
-        self.guard(0)
+        for prefix in ("", "SELECT 1 AS id \\gset\n", "WITH sample AS (SELECT 1)\n"):
+            with self.subTest(prefix=prefix):
+                self.write("tests/extra.pg", role + prefix + assertion)
+                self.guard(0)
+        self.write(
+            "tests/extra.pg",
+            "SELECT concat('x', $sql$DO $$ BEGIN SET ROLE setjoin_app; END $$;$sql$) "
+            "AS throws_ok;\n" + assertion,
+        )
+        self.guard(1, "extra: ", "ROLE setjoin_app")
 
     def test_input_paths_and_empty_extraction(self):
         keys = ["SCHEMA_DIR", "TESTS_DIR", "ALLOWLIST_FILE"]
@@ -302,6 +314,50 @@ class CoverageTests(unittest.TestCase):
             """,
         )
         self.guard(1, "UNSUPPORTED", "V4__unknown.sql:")
+
+    def test_dynamic_action_cannot_be_discarded(self):
+        for command in (
+            "format('ALTER TABLE public.%I %s', t, operation)",
+            "'ALTER TABLE public.' || t || ' ' || operation",
+            "format('%s', operation)",
+        ):
+            with self.subTest(command=command):
+                self.write(
+                    "schema/V2__unresolved.sql",
+                    f"""
+                    DO $block$ DECLARE t text; operation text := 'FORCE ROW LEVEL SECURITY';
+                    BEGIN
+                      FOREACH t IN ARRAY ARRAY['anchor'] LOOP
+                        EXECUTE {command};
+                      END LOOP;
+                    END $block$;
+                    """,
+                )
+                self.guard(1, "UNSUPPORTED", "V2__unresolved.sql:")
+
+    def test_dynamic_reducer_writers(self):
+        self.write(
+            "schema/V2__dynamic.sql",
+            """
+            CREATE TABLE dyn(id int);
+            ALTER TABLE dyn FORCE ROW LEVEL SECURITY;
+            CREATE POLICY writer ON dyn USING (true);
+            """,
+        )
+        for command in (
+            "EXECUTE 'INSERT INTO public.dyn VALUES (1)'",
+            "EXECUTE 'DELETE FROM ONLY public.dyn WHERE ' || 'id=1'",
+            "EXECUTE format('UPDATE dyn SET id=%L', 1)",
+            "cmd := 'UPDATE public.dyn SET id=' || '1'; EXECUTE cmd",
+            "EXECUTE $cmd$DELETE FROM public.dyn WHERE id=$1$cmd$ USING 2",
+        ):
+            with self.subTest(command=command):
+                self.write(
+                    "reducers/new.sql",
+                    f"""CREATE OR REPLACE FUNCTION f() RETURNS void LANGUAGE plpgsql
+                    AS $body$ DECLARE cmd text; BEGIN {command}; END $body$;""",
+                )
+                self.guard(1, "dyn: FORCE'd", "NO entry")
 
     def test_force_on_a_partition_still_requires_coverage(self):
         self.write(

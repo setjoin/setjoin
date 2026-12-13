@@ -113,6 +113,14 @@ order. Table renames carry policies forward. Dropping a table clears its state.
 A new table with the same name must establish its own policies. Reconcile changes
 with the public catalog on both a fresh load and a real upgrade.
 
+For dynamic policy changes use a literal statement or the supported finite
+`FOREACH` and `%I` expansion. Keep reducer write targets explicit in SQL or in
+the literal prefix passed to `EXECUTE`. Deriving a table name at runtime requires
+a separate caller and catalog check. A COVERED classification cites a literal
+pgTAP description and a file with an application role switch. Verify the actual
+role at the read or write in the live test, including when a later assertion
+checks committed effects as the owner.
+
 - [Denial](../scripts/guards/check-rls-denial.sh) classifies every live FORCE
   target, including a table missing ENABLE. Exercise a second tenant under a
   constrained role. [Ownership](../scripts/guards/check-table-ownership-manifest.py)
