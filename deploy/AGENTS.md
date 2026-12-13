@@ -7,6 +7,7 @@ Root `AGENTS.md` rules apply unchanged. Preserve credential-separated allowlist 
 ## DOX sections
 
 - [Ownership and installer contracts](DOX.md#ownership-and-installer-contracts)
+- [Named sockets and package handoff](DOX.md#socket-identity-during-package-upgrades-778)
 - [Rust operator CLI and backup transfer (#355)](DOX.md#rust-operator-cli-and-backup-transfer-355)
 - [Native federation deployment (#347)](DOX.md#native-federation-deployment-347)
 - [Native HTTPS deployment (#413)](DOX.md#native-https-deployment-413)

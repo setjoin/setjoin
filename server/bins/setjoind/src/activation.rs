@@ -280,6 +280,52 @@ pub struct CapturedActivation {
 }
 
 impl CapturedActivation {
+    /// The packaged service pins each descriptor to the ListenStream rendered
+    /// with it. Optional protocol units use Wants: a failed bind may be absent,
+    /// but no unexpected listener can take its place. Native HTTPS is required
+    /// when configured, as is the service's primary HTTP socket.
+    fn validate_service(&self, names: &str) -> Result<(), String> {
+        if names.is_empty() {
+            return Err("socket activation: missing descriptor names".into());
+        }
+        let mut endpoints = std::collections::BTreeSet::new();
+        for ((_, listener), name) in self.listeners.iter().zip(names.split(':')) {
+            if matches!(name, "auth" | "setjoind" | "setjoind.socket") {
+                return Err(format!(
+                    "socket activation: invalid service descriptor name {name}"
+                ));
+            }
+            let address =
+                std::env::var(format!("SETJOIND_SOCKET_{}", name.to_ascii_uppercase()))
+                    .map_err(|_| format!("socket activation: unconfigured descriptor {name}"))?;
+            let actual = listener
+                .local_addr()
+                .map_err(|e| format!("socket activation: {e}"))?;
+            if !endpoints.insert(actual) {
+                return Err(format!("socket activation: duplicate address for {name}"));
+            }
+            // systemd binds a bare port to the wildcard address, usually [::].
+            let matches = match address.parse::<u16>() {
+                Ok(port) => actual.ip().is_unspecified() && actual.port() == port,
+                Err(_) => address.parse::<std::net::SocketAddr>() == Ok(actual),
+            };
+            if !matches {
+                return Err(format!(
+                    "socket activation: {name} address does not match ListenStream"
+                ));
+            }
+        }
+        if !names.split(':').any(|n| n == "http") {
+            return Err("socket activation: missing required http listener".into());
+        }
+        if std::env::var_os("SETJOIND_SOCKET_HTTPS").is_some()
+            && !names.split(':').any(|n| n == "https")
+        {
+            return Err("socket activation: missing required https listener".into());
+        }
+        Ok(())
+    }
+
     /// True after systemd has transferred at least one validated listener.
     pub(crate) fn is_active(&self) -> bool {
         !self.listeners.is_empty()
@@ -377,31 +423,54 @@ fn adopt_planned(fds: Vec<OwnedFd>, names: Option<&str>) -> Result<Activated, St
 /// Captures and sets `FD_CLOEXEC` on all inherited descriptors **before** any
 /// fallible check so every descriptor is closed cleanly on error.
 pub fn capture_from_env() -> Result<CapturedActivation, String> {
-    if std::env::var("LISTEN_PID").ok().as_deref() != Some(&std::process::id().to_string()) {
-        return Ok(CapturedActivation::default());
-    }
+    // A partial set of service settings must never select standalone mode.
+    let managed =
+        std::env::vars_os().any(|(key, _)| key.as_encoded_bytes().starts_with(b"SETJOIND_SOCKET_"));
+    let pid = std::env::var("LISTEN_PID").ok();
     let fds = std::env::var("LISTEN_FDS").unwrap_or_default();
-    let names = std::env::var("LISTEN_FDNAMES").ok();
+    let names = std::env::var_os("LISTEN_FDNAMES");
     std::env::remove_var("LISTEN_PID");
     std::env::remove_var("LISTEN_FDS");
     std::env::remove_var("LISTEN_FDNAMES");
-    if fds == "0" {
+    if pid.as_deref() != Some(&std::process::id().to_string()) {
+        if managed {
+            return Err("socket activation: LISTEN_PID does not identify this process".into());
+        }
         return Ok(CapturedActivation::default());
     }
     let raw_count: usize = fds
         .parse()
-        .map_err(|_| "socket activation requires exactly one listener".to_string())?;
+        .map_err(|_| "socket activation: invalid LISTEN_FDS".to_string())?;
+    if managed && (raw_count == 0 || raw_count.to_string() != fds) {
+        return Err("socket activation: invalid service LISTEN_FDS".into());
+    }
     if raw_count == 0 {
         return Ok(CapturedActivation::default());
     }
     // Atomically own + FD_CLOEXEC all descriptors BEFORE validating count/names/sockets.
     let owned = capture_and_cloexec(FIRST_FD, raw_count)?;
+    let names = names
+        .as_ref()
+        .map(|value| {
+            value
+                .to_str()
+                .ok_or("socket activation: invalid descriptor name encoding")
+        })
+        .transpose()?;
     if !(1..=MAX_LISTEN_FDS).contains(&raw_count) {
         return Err(format!(
             "socket activation supports 1..={MAX_LISTEN_FDS} listeners (got {raw_count})"
         ));
     }
-    capture_planned(owned, names.as_deref())
+    let captured = capture_planned(owned, names)?;
+    if managed {
+        // systemd passes a contiguous range. Never claim an unadvertised FD.
+        if is_listening_stream_socket(FIRST_FD + raw_count as i32) {
+            return Err("socket activation: listener beyond advertised count".into());
+        }
+        captured.validate_service(names.unwrap_or_default())?;
+    }
+    Ok(captured)
 }
 
 /// Take what systemd passed to this process, if anything.

@@ -125,6 +125,8 @@ Requires=setjoind.socket
 ConditionPathExists=$I/current/setjoind
 [Service]
 Type=notify
+TimeoutStopSec=40
+Environment=SETJOIND_SOCKET_HTTP=127.0.0.1:18089
 ExecStart=$I/current/setjoind --subsystems=all
 EOF
 cat >"$U/setjoind.socket" <<EOF
@@ -132,6 +134,7 @@ cat >"$U/setjoind.socket" <<EOF
 ConditionPathExists=$I/current/setjoind
 [Socket]
 ListenStream=127.0.0.1:18089
+Accept=no
 Service=setjoind.service
 FileDescriptorName=http
 EOF

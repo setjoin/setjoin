@@ -24,7 +24,8 @@
 - **Socket activation & `sd_notify`:** Inherited `LISTEN_FDS` are atomically wrapped in `OwnedFd` with `FD_CLOEXEC`, validated against active subsystems (`Slot::Auth`, `http`, `https`, `imap`, `imaps`, `smtp`, `smtps`, `submission`, `federation`; retired `acme` socket is refused fail-closed per `#560`), and closed on any refusal. `NOTIFY_SOCKET` is scrubbed at startup; `READY=1` is sent only after all active listeners bind, and `STOPPING=1` is sent when the unified 30-second concurrent graceful drain begins.
 - A nonempty `GATEWAY_ROUTE_INVENTORY` fails startup. Compiled Edge registrations select the routes.
 - Socket-activated database-backed HTTP, protocol or worker hosts require explicit `WORM_MODE`. An empty value disables retention. Enabling it requires explicit storage configuration. The host validates this before asynchronous startup.
-- The HTTP subsystem owns the `http` and `https` descriptors. A single unnamed HTTP descriptor or `setjoind.socket` works too. Auth-only hosts use `auth`.
+- **Packaged socket activation (#778)** uses `SETJOIND_SOCKET_<NAME>` in the rendered service to pin each named descriptor to its `ListenStream`. Any such setting selects this contract. `SETJOIND_SOCKET_HTTP` is mandatory. A bare port requires a wildcard bind. Explicit addresses must match the inherited TCP endpoint. The service checks the exact PID, positive decimal count, contiguous descriptors and individual names before accepting traffic. It requires `http` and any configured `https`. The other protocol units use `Wants`, so an occupied optional port may leave HTTP serving. An additive package handoff requires the whole configured set. See the [deployment contract](../../../deploy/DOX.md#socket-identity-during-package-upgrades-778).
+- Standalone and split hosts without these service settings can still accept a single unnamed HTTP descriptor or the default `setjoind` and `setjoind.socket` names. Foreign PID activation leaves the normal standalone bind path intact. The separate `auth` descriptor stays outside the package catalog.
 
 ## Verification
 
@@ -36,6 +37,11 @@ how to derive expected results from independent data. Some test targets
 retain historical names ending in `_recorded` or `_oracle`.
 
 `suite_misc` includes `socket_activation::failed_http_bind_preserves_the_activated_auth_queue_for_restart`, which queues a health request on a parent-owned socket, forces a bind failure, then restarts on the same socket under [ARCH-042](../../../docs/adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md). Only the replacement may serve that request or probe the sidecar.
+
+`host_launch::packaged_service_` cases cover wrong PID, count, names, omitted,
+stray and swapped listeners, with an unconsumed request and no readiness on
+refusal. The [handoff probe](../../../scripts/deploy/test-socket-handoff.py)
+checks all eight protocols on retained descriptors across a restart.
 
 `socket_activation::sigterm_during_schedule_registration_cannot_start_the_host` blocks schedule registration in a private database, sends `SIGTERM` and verifies that releasing the lock cannot bring the interrupted process online.
 

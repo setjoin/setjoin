@@ -119,6 +119,25 @@ the service. Confirm stopping an execution-enabled updater with
 the catalog registrations. Config, data, PostgreSQL, object storage, recovery
 sets and release trees stay in place.
 
+### Socket identity during package upgrades (#778)
+
+Each rendered `Accept=no` socket has one `FileDescriptorName` and one
+`ListenStream`. The renderer writes the same endpoint into the service as
+`SETJOIND_SOCKET_<NAME>`, with an uppercase descriptor name. For example,
+`SETJOIND_SOCKET_IMAP=143` denotes a wildcard port and
+`SETJOIND_SOCKET_HTTP=127.0.0.1:8090` denotes an explicit loopback endpoint.
+The [host](../server/bins/setjoind/DOX.md#contract) checks the actual named TCP
+listeners independently of file descriptor order. Standalone and split hosts
+can still launch without the package settings.
+
+Before an additive restart verify **every** configured socket is active.
+Keep PID 1's listeners open. Replace only the service and verify its new PID
+and readiness with the same sockets. A degraded initial start with an occupied
+optional port cannot qualify as a successful package handoff. Use
+`check_legacy_setjoind_registration` only for a separately authenticated
+pre-package installation without these settings. Use
+`check_setjoind_registration` for every staged and newly installed unit set.
+
 ## Rust operator CLI and backup transfer (#355)
 
 Package from a committed checkout using
@@ -245,6 +264,43 @@ socket invocation IDs. The TLS variant exercises HTTPS and an unavailable
 optional listener. Certificate monitoring stays on full database nodes.
 The SMTP and federation systemd tests need their separately assigned test
 databases. Keep them in disposable guests.
+
+The [additive handoff test](../scripts/deploy/test-socket-handoff.py) needs a
+disposable Linux guest with the real installed service. Run it around a single
+package operation. Supply every enabled loopback port. The example exercises
+the same restart independently of a package manager.
+
+```sh
+python3 scripts/deploy/test-socket-handoff.py --disposable-guest \
+  --ports http=8090,https=18443,imap=1143,imaps=1993,smtp=1025,smtps=1465,submission=1587,federation=17443 \
+  -- systemctl restart setjoind.service
+```
+
+For package evidence replace the command after `--` with the actual
+installation command. Add `--staged` before `--` to require the same PID for
+an opted-out upgrade. Enable `feature.device_telemetry` on the disposable
+database. The probe holds a telemetry request body after HTTP 100 Continue
+and sends incomplete JSON to verify the request finishes with the expected
+400 response before any device verification or storage. It also completes a
+protocol exchange on every port before, during and after the transaction.
+Fresh connections continue during unpacking. Every attempt must complete.
+Keep successive full runs on independent fixtures to respect the inbound
+SMTP connection budget. Supply the fixture's trusted localhost certificate with
+`--tls-ca` if it differs from `server/tests/conformance/tlsfront/cert.pem`.
+The full fixture needs IMAP, inbound SMTP, submission and federation enabled
+on its private database, with the `zulu.test` server certificate and
+`alpha.test` allowlist anchor from the
+[federation fixture](../server/crates/protocols/federation/oracle/certs).
+Keep these test identities out of real installations.
+
+For Linux development, run the same test with
+`--local-binary /path/to/setjoind` and optional `--listeners http,imap,submission`
+on a private loopback `_e2e_` clone with `DB_APP_DSN` and `DB_WORKER_DSN`.
+This mode owns the sockets in the parent process, observes both
+`READY=1` and `STOPPING=1`, and reverses descriptor order on restart.
+Add `--stalled-drain` to hold a request through the 25-second cooperative
+deadline and verify clean exit before 30 seconds.
+It tests the binary independently of the package and systemd release gates.
 
 For a local full-stack smoke, supply an empty loopback PG17 test clone named
 with `test_` or `e2e_` and a unique suffix. Export `TEST_DB_DSN`, `DB_APP_DSN`,

@@ -38,21 +38,26 @@ Requires=setjoind.socket
 ConditionPathExists=$root/current/setjoind
 [Service]
 Type=notify
+TimeoutStopSec=40
 ExecStart=$root/current/setjoind --subsystems=all
 EOF
+port=8090
 for fd in http https imap imaps smtp smtps submission federation; do
   socket="setjoin-$fd.socket"
   if [ "$fd" = http ]; then socket=setjoind.socket; fi
+  printf '\n[Service]\nEnvironment=SETJOIND_SOCKET_%s=127.0.0.1:%s\n' "${fd^^}" "$port" >> "$tmp/systemd/setjoind.service"
   cat > "$tmp/systemd/$socket" <<EOF
 [Unit]
 ConditionPathExists=$root/current/setjoind
 [Socket]
 Service=setjoind.service
 FileDescriptorName=$fd
-ListenStream=127.0.0.1:8090
+ListenStream=127.0.0.1:$port
+Accept=no
 EOF
+  if [ "$fd" = http ]; then cp "$tmp/systemd"/setjoind.{service,socket} "$tmp/etc/"; fi
+  port=$((port + 1))
 done
-cp "$tmp/systemd"/setjoind.{service,socket} "$tmp/etc/"
 printf '{"version":1,"enabled":false}\n' > "$tmp/etc/execution.json"
 
 run_lifecycle() {
@@ -71,6 +76,16 @@ expected_start=$'start setjoin-valkey\nstart setjoin-sfu\nstart setjoin-egress\n
 [ "$(cat "$log")" = "$expected_start" ] || {
   echo "unexpected start order" >&2; cat "$log" >&2; exit 1;
 }
+
+# Only the old-layout adoption preflight recognizes the unpinned predecessor.
+(
+  source "$ROOT/deploy/generated/unit-catalog.sh"
+  cp -r "$tmp/systemd" "$tmp/legacy"
+  if check_legacy_setjoind_registration "$tmp/legacy" "$root/current" 2>/dev/null; then exit 1; fi
+  sed '/^Environment=SETJOIND_SOCKET_/d' "$tmp/systemd/setjoind.service" > "$tmp/legacy/setjoind.service"
+  check_legacy_setjoind_registration "$tmp/legacy" "$root/current"
+  if check_setjoind_registration "$tmp/legacy" "$root/current" 2>/dev/null; then exit 1; fi
+)
 
 : > "$log"
 run_lifecycle restart
@@ -120,7 +135,9 @@ for conflict in setjoin-auth.service setjoin-gateway.service setjoin.service set
   test ! -s "$log"
   rm "$tmp/systemd/$conflict"
 done
-for bad in 'ExecStart=/old/server' 'Type=simple' 'EnvironmentFile=/etc/setjoin/config.env'; do
+for bad in 'ExecStart=/old/server' 'Type=simple' 'EnvironmentFile=/etc/setjoin/config.env' \
+  'Environment=' 'UnsetEnvironment=SETJOIND_SOCKET_HTTP' \
+  'Environment=SETJOIND_SOCKET_HTTP=127.0.0.1:8090' 'Environment=SETJOIND_SOCKET_AUTH=127.0.0.1:8100'; do
   : > "$log"
   cp "$tmp/systemd/setjoind.service" "$tmp/prior"
   echo "$bad" >> "$tmp/systemd/setjoind.service"
@@ -128,6 +145,22 @@ for bad in 'ExecStart=/old/server' 'Type=simple' 'EnvironmentFile=/etc/setjoin/c
   test ! -s "$log"
   mv "$tmp/prior" "$tmp/systemd/setjoind.service"
 done
+for bad in 's/TimeoutStopSec=40/TimeoutStopSec=10/' '/^Environment=SETJOIND_SOCKET_HTTP=/d' \
+  '/^Environment=SETJOIND_SOCKET_SMTP=/d' '/^Environment=SETJOIND_SOCKET_/d'; do
+  cp "$tmp/systemd/setjoind.service" "$tmp/prior"
+  sed "$bad" "$tmp/prior" > "$tmp/systemd/setjoind.service"
+  reject_start "invalid service registration $bad"
+  mv "$tmp/prior" "$tmp/systemd/setjoind.service"
+done
+for bad in 's/Accept=no/Accept=yes/' 's/^ListenStream=.*/ListenStream=127.0.0.1:9191/'; do
+  cp "$tmp/systemd/setjoin-imaps.socket" "$tmp/prior"
+  sed "$bad" "$tmp/prior" > "$tmp/systemd/setjoin-imaps.socket"
+  reject_start "invalid socket registration $bad"
+  mv "$tmp/prior" "$tmp/systemd/setjoin-imaps.socket"
+done
+mv "$tmp/systemd/setjoin-imap.socket" "$tmp/prior"
+reject_start 'missing configured IMAP socket'
+mv "$tmp/prior" "$tmp/systemd/setjoin-imap.socket"
 cp "$tmp/systemd/setjoind.socket" "$tmp/prior"
 echo FileDescriptorName=auth >> "$tmp/systemd/setjoind.socket"
 if run_lifecycle start >/dev/null 2>&1; then echo "accepted duplicate socket FD" >&2; exit 1; fi

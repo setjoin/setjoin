@@ -968,20 +968,24 @@ render_setjoind_auth_env() {
 # Socket templates name the service and descriptor explicitly. Reject an
 # incomplete template before enabling any member of the rendered set.
 _render_setjoind_socket() {
-  local src="$1" dst="$2" runtime_dir="$3" name
-  shift 3
+  local src="$1" dst="$2" runtime_dir="$3" service="$4" field="$5" address="$6" name
   name="${dst##*/}"
   name="${name%.socket}"
   name="${name#setjoin-}"
   if [ "$name" = setjoind ]; then name=http; fi
-  sed "$@" -e "s#{{RUNTIME_DIR}}#${runtime_dir}#g" "$src" > "$dst" || return 1
+  case "$address" in *[!a-zA-Z0-9.:\[\]-]*|'') echo "invalid $name listen address" >&2; return 1;; esac
+  sed -e "s#{{${field}}}#${address}#g" -e "s#{{RUNTIME_DIR}}#${runtime_dir}#g" "$src" > "$dst" || return 1
   if grep -q '{{' "$dst" ||
     [ "$(grep '^ConditionPathExists=' "$dst")" != "ConditionPathExists=$runtime_dir/setjoind" ] ||
     [ "$(grep '^FileDescriptorName=' "$dst")" != "FileDescriptorName=$name" ] ||
+    [ "$(grep '^ListenStream=' "$dst")" != "ListenStream=$address" ] ||
+    [ "$(grep '^Accept=' "$dst")" != "Accept=no" ] ||
     [ "$(grep '^Service=' "$dst")" != "Service=setjoind.service" ]; then
     echo "invalid socket template: $src" >&2
     return 1
   fi
+  # Pin the service to the same endpoint independently of descriptor order.
+  printf '\n[Service]\nEnvironment=SETJOIND_SOCKET_%s=%s\n' "${name^^}" "$address" >> "$service"
 }
 
 # Ordinary lifecycle restart retains PID 1's listeners. A changed binding
@@ -1055,7 +1059,7 @@ PY
 
   _render_setjoind_socket \
     "$gw_socket_tmpl" "$out_dir/setjoind.socket" "$runtime_dir" \
-    -e "s#{{GATEWAY_LISTEN}}#${listen}#g" || return 1
+    "$outfile" GATEWAY_LISTEN "$listen" || return 1
 
   local cache
   cache=$(tls_import_cache_dir "${CONFIG_ENV:-}")
@@ -1066,10 +1070,9 @@ PY
     local https_listen="${GATEWAY_HTTPS_LISTEN:-$(tls_front_value "$CONFIG_ENV" GATEWAY_HTTPS_LISTEN)}"
     https_listen="${https_listen:-443}"
     https_listen="${https_listen#:}"
-    case "$https_listen" in *[!a-zA-Z0-9.:\[\]-]*|'') echo 'invalid HTTPS listen address' >&2; return 1;; esac
     _render_setjoind_socket \
       "$tmpl_dir/setjoin-https.socket.template" "$out_dir/setjoin-https.socket" "$runtime_dir" \
-      -e "s#{{HTTPS_LISTEN}}#${https_listen}#g" || return 1
+      "$outfile" HTTPS_LISTEN "$https_listen" || return 1
     cat >> "$outfile" <<'TLS'
 
 [Unit]
@@ -1089,10 +1092,9 @@ TLS
       imap_listen=$(imap_front_listen "$CONFIG_ENV" "$imap_key" "$imap_default")
       [ -n "$imap_listen" ] || continue
       imap_listen="${imap_listen#:}"
-      case "$imap_listen" in *[!a-zA-Z0-9.:\[\]-]*|'') echo 'invalid IMAP listen address' >&2; return 1;; esac
       _render_setjoind_socket \
         "$tmpl_dir/setjoin-$imap_kind.socket.template" "$out_dir/setjoin-$imap_kind.socket" "$runtime_dir" \
-        -e "s#{{IMAP_LISTEN}}#${imap_listen}#g" || return 1
+        "$outfile" IMAP_LISTEN "$imap_listen" || return 1
       printf '\n[Unit]\nWants=setjoin-%s.socket\nAfter=setjoin-%s.socket\n\n[Install]\nAlso=setjoin-%s.socket\n' "$imap_kind" "$imap_kind" "$imap_kind" >> "$outfile"
     done
   fi
@@ -1108,10 +1110,9 @@ TLS
       smtp_listen=$(smtp_front_listen "$CONFIG_ENV" "$smtp_key" "$smtp_default")
       [ -n "$smtp_listen" ] || continue
       smtp_listen="${smtp_listen#:}"
-      case "$smtp_listen" in *[!a-zA-Z0-9.:\[\]-]*|'') echo 'invalid SMTP listen address' >&2; return 1;; esac
       _render_setjoind_socket \
         "$tmpl_dir/setjoin-$smtp_kind.socket.template" "$out_dir/setjoin-$smtp_kind.socket" "$runtime_dir" \
-        -e "s#{{SMTP_LISTEN}}#${smtp_listen}#g" || return 1
+        "$outfile" SMTP_LISTEN "$smtp_listen" || return 1
       printf '\n[Unit]\nWants=setjoin-%s.socket\nAfter=setjoin-%s.socket\n\n[Install]\nAlso=setjoin-%s.socket\n' "$smtp_kind" "$smtp_kind" "$smtp_kind" >> "$outfile"
     done
   fi
@@ -1119,10 +1120,9 @@ TLS
   if [ "${FEDERATION_ENABLED:-false}" = true ]; then
     local fed_listen="${FEDERATION_LISTEN_ADDR:-:7443}"
     fed_listen="${fed_listen#:}"
-    case "$fed_listen" in *$'\n'*|*'#'*|*'&'*) echo 'invalid federation listen address' >&2; return 1;; esac
     _render_setjoind_socket \
       "$tmpl_dir/setjoin-federation.socket.template" "$out_dir/setjoin-federation.socket" "$runtime_dir" \
-      -e "s#{{FEDERATION_LISTEN}}#${fed_listen}#g" || return 1
+      "$outfile" FEDERATION_LISTEN "$fed_listen" || return 1
     cat >> "$outfile" <<'FED'
 
 [Unit]

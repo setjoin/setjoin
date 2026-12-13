@@ -213,6 +213,24 @@ pub fn run_cli() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // Consume activation before vars() so a malformed descriptor name cannot
+    // panic during Unicode conversion. Own and mark inherited FDs before
+    // building the Tokio runtime or running boot/schema checks, so FD 3+ is
+    // never Tokio's own epoll/eventfd and any refusal closes every descriptor
+    // with zero `accept()` calls.
+    let captured = match crate::activation::capture_from_env() {
+        Ok(captured) => captured,
+        Err(err) => {
+            eprintln!("setjoind: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(err) = captured.validate_for_subsystems(subsystems) {
+        drop(captured);
+        eprintln!("setjoind: {err}");
+        return ExitCode::FAILURE;
+    }
+
     let environment: Vec<(String, String)> = std::env::vars().collect();
     let env_get = |k: &str| {
         environment
@@ -240,23 +258,6 @@ pub fn run_cli() -> ExitCode {
         }
     }
     settings.install_startup_environment();
-
-    // Atomically capture + FD_CLOEXEC all inherited systemd descriptors BEFORE
-    // building the Tokio runtime or running boot/schema checks, so FD 3+ is
-    // never Tokio's own epoll/eventfd and any refusal closes every descriptor
-    // with zero `accept()` calls.
-    let captured = match crate::activation::capture_from_env() {
-        Ok(captured) => captured,
-        Err(err) => {
-            eprintln!("setjoind: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    if let Err(err) = captured.validate_for_subsystems(subsystems) {
-        drop(captured);
-        eprintln!("setjoind: {err}");
-        return ExitCode::FAILURE;
-    }
 
     if captured.is_active()
         && (subsystems.http || subsystems.protocols || subsystems.workers)
