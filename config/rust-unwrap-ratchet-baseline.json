@@ -246,11 +246,6 @@
       "expect": 8,
       "panic": 0
     },
-    "server/crates/admin-adapters/src/platform_recovery_admin.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
     "server/crates/admin-adapters/src/scim.rs": {
       "unwrap": 0,
       "expect": 2,
@@ -783,11 +778,6 @@
     },
     "server/crates/release-format/src/validation.rs": {
       "unwrap": 6,
-      "expect": 0,
-      "panic": 0
-    },
-    "server/crates/schema/build.rs": {
-      "unwrap": 16,
       "expect": 0,
       "panic": 0
     },

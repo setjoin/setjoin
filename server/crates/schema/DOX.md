@@ -14,5 +14,7 @@ definitions through forward migrations.
 
 Run `cargo test --locked -p setjoin-schema` in `server/` to compare embedded
 bytes, migration order and provisioning sections with their source files.
+The [generator tests](tests/migration_catalog.rs) exercise the build script
+on isolated trees, including a redirected file and a numbered directory.
 The `setjoind` test `suite_misc schema_refusal` covers startup against both
 older and newer schema versions.

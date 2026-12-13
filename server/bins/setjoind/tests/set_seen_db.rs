@@ -602,7 +602,17 @@ async fn commit_cut_proxy(db: &Db, cut: CommitCut) -> (String, JoinHandle<io::Re
                 client_write.write_all(&body).await?;
             }
         };
-        tokio::select! { result = requests => result, result = responses => result }
+        let stopped_at =
+            tokio::select! { result = requests => result, result = responses => result }?;
+        if stopped_at == CommitCut::BeforeCommit {
+            // The client has pipelined the mutation. Cut its reply immediately
+            // but drain the upstream connection so teardown cannot deadlock
+            // against the still-running mutation on the same message rows.
+            client_write.shutdown().await?;
+            server_write.shutdown().await?;
+            tokio::io::copy(&mut server_read, &mut tokio::io::sink()).await?;
+        }
+        Ok(stopped_at)
     });
     (proxied, task)
 }
