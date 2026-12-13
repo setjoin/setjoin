@@ -604,11 +604,6 @@ class RustChangedCoverageTests(unittest.TestCase):
                 "+++ b/server/crates/authz/tests/suite_misc.rs\n"
                 "@@ -1,0 +1,1 @@\n"
                 "+#[test] fn t() {}\n"
-                "diff --git a/server/crates/contracts/src/mutants.rs b/server/crates/contracts/src/mutants.rs\n"
-                "--- a/server/crates/contracts/src/mutants.rs\n"
-                "+++ b/server/crates/contracts/src/mutants.rs\n"
-                "@@ -1,0 +1,1 @@\n"
-                "+pub fn on(_: &str) -> bool { false }\n"
                 "diff --git a/server/crates/mime/src/lib.rs b/server/crates/mime/src/lib.rs\n"
                 "--- a/server/crates/mime/src/lib.rs\n"
                 "+++ b/server/crates/mime/src/lib.rs\n"
@@ -678,7 +673,7 @@ class RustChangedCoverageTests(unittest.TestCase):
             self.assertEqual(doc["status"], "pass")
             self.assertEqual(doc["executableLines"], 3)
             self.assertEqual(doc["coveredLines"], 3)
-            self.assertEqual(len(doc["excludedFiles"]), 3)
+            self.assertEqual(len(doc["excludedFiles"]), 2)
 
     def test_singular_test_suffix_module_mechanically_excluded(self):
         with tempfile.TemporaryDirectory(prefix="rust-cov-s4-test-suffix-") as d:

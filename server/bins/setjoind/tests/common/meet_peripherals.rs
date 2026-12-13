@@ -83,6 +83,16 @@ pub fn decode_tokens(value: &mut Value) {
     }
 }
 
+// LiveKit's RoomParticipantIdentity message. The dynamic HTTP peer uses
+// Twirp JSON, while the lifecycle worker uses Twirp protobuf.
+#[derive(Clone, PartialEq, prost::Message)]
+struct RoomParticipantIdentity {
+    #[prost(string, tag = "1")]
+    room: String,
+    #[prost(string, tag = "2")]
+    identity: String,
+}
+
 #[derive(Clone)]
 pub struct Fake {
     pub addr: SocketAddr,
@@ -126,6 +136,12 @@ impl Fake {
                         .headers()
                         .get("content-type")
                         .is_some_and(|v| v == "application/json");
+                let removal = req.method() == hyper::Method::POST
+                    && path == "/twirp/livekit.RoomService/RemoveParticipant"
+                    && req
+                        .headers()
+                        .get("content-type")
+                        .is_some_and(|v| v == "application/protobuf");
                 let auth = req
                     .headers()
                     .get("authorization")
@@ -151,12 +167,16 @@ impl Fake {
                         }
                         None => json!("invalid-token"),
                     };
-                    let decoded: Value =
-                        if json_request && path == format!("/twirp/{service}/{method}") {
-                            serde_json::from_slice(&body).unwrap_or(Value::Null)
-                        } else {
-                            Value::Null
-                        };
+                    let decoded: Value = if removal {
+                        use prost::Message;
+                        let target = RoomParticipantIdentity::decode(body.clone())
+                            .expect("valid removal request");
+                        json!({"room":target.room,"identity":target.identity})
+                    } else if json_request && path == format!("/twirp/{service}/{method}") {
+                        serde_json::from_slice(&body).unwrap_or(Value::Null)
+                    } else {
+                        Value::Null
+                    };
                     calls.lock().unwrap().push(json!({
                         "service": service, "method": method, "grant": grant, "body": decoded,
                     }));
@@ -172,6 +192,14 @@ impl Fake {
                         .body(common::full(
                             json!({"code":twirp,"msg":"injected"}).to_string(),
                         ))
+                        .unwrap();
+                }
+                if removal {
+                    // The success message has no fields. An empty protobuf
+                    // message is distinct from a JSON object on this transport.
+                    return builder
+                        .header("content-type", "application/protobuf")
+                        .body(common::full(""))
                         .unwrap();
                 }
                 let result = if method == "StartRoomCompositeEgress" {

@@ -472,6 +472,25 @@ async fn dlp_replacement_requires_authority_and_a_complete_unambiguous_list() {
     )
     .await
     .unwrap();
+    // A large valid request still fits in one statement. Its four array
+    // parameters are independent of the number of pattern rows.
+    let patterns: Vec<_> = (0..13_108)
+        .map(|i| json!({"name": format!("P{i}"), "regex":"x", "severity":"low", "enabled":true}))
+        .collect();
+    let payload = serde_json::to_vec(&patterns).expect("serialize DLP patterns");
+    assert!(payload.len() < 1 << 20);
+    session.replace_patterns(payload, 200).await;
+    let observed = session.patterns().await;
+    let readback = observed.as_array().expect("pattern list");
+    assert_eq!(readback.len(), patterns.len());
+    let mut ids = std::collections::HashSet::new();
+    for (mut expected, actual) in patterns.into_iter().zip(readback) {
+        let id = actual["id"].as_i64().expect("pattern ID");
+        assert!(id > 0 && ids.insert(id));
+        expected["id"] = json!(id);
+        assert_eq!(&expected, actual);
+    }
+
     session.replace_patterns("[]", 200).await;
     assert_eq!(session.patterns().await, json!([]));
 }

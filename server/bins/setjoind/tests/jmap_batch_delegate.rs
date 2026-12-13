@@ -441,6 +441,10 @@ wave1_case!(http_transport_errors_and_auth_first_forwarding, |e| {
         r#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":[]} extra"#,
         r#"{"using":"core","methodCalls":[]}"#,
         r#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":[["Core/echo",{}]]}"#,
+        r#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":[[null,{},"id"]]}"#,
+        r#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":[["Core/echo",{},null]]}"#,
+        r#"{"using":[null],"methodCalls":[]}"#,
+        r#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":[],"createdIds":{"a":null}}"#,
     ] {
         let (status, ct, text, hit) = e.post_raw(Some(&token), bad).await;
         assert_eq!(
@@ -475,6 +479,23 @@ wave1_case!(http_transport_errors_and_auth_first_forwarding, |e| {
         let doc: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(doc["type"], "urn:ietf:params:jmap:error:notRequest");
         assert_eq!(doc["detail"], "'using' array must not be empty");
+    }
+
+    // An explicitly empty batch is valid. An absent array is not.
+    for req in [
+        r#"{"using":["urn:ietf:params:jmap:core"]}"#,
+        r#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":null}"#,
+        r#"{"using":["urn:ietf:params:jmap:core"],"MethodCalls":[]}"#,
+    ] {
+        let (status, ct, text, hit) = e.post_raw(Some(&token), req).await;
+        assert_eq!(
+            (status, ct.as_str(), hit),
+            (400, "application/problem+json", false),
+            "{req}"
+        );
+        let doc: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["type"], "urn:ietf:params:jmap:error:notRequest");
+        assert_eq!(doc["detail"], "'methodCalls' array is required");
     }
 
     // 5. > 32 calls -> 400 requestTooLarge.

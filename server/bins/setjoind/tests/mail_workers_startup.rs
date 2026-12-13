@@ -291,7 +291,23 @@ async fn shutdown_cancels_an_established_media_horizon() -> Result<(), BoxError>
         let deadline=tokio::time::Instant::now()+Duration::from_secs(10);
         loop {
             let calls=fake.drain();
-            if !calls.is_empty() {if calls[0]["grant"]!=serde_json::json!({"room":"cancel-room","roomAdmin":true}) {return Err("startup did not wire the signed LiveKit credentials".into())}break}
+            let mut evicting = false;
+            for call in calls {
+                assert_eq!(call["service"], "livekit.RoomService");
+                if call["method"] == "ListRooms" {
+                    // The startup observer can probe SFU health first.
+                    assert_eq!(call["body"], serde_json::json!({}));
+                    assert_eq!(call["grant"], serde_json::json!({"roomList":true}));
+                } else {
+                    assert_eq!(call["method"], "RemoveParticipant");
+                    assert_eq!(call["body"], serde_json::json!({"room":"cancel-room","identity":"u:cancel"}));
+                    assert_eq!(call["grant"], serde_json::json!({"room":"cancel-room","roomAdmin":true}));
+                    evicting = true;
+                }
+            }
+            if evicting {
+                break;
+            }
             if process.0.try_wait()?.is_some() {return Err(format!("media startup failed: {}",process.stderr()?).into())}
             if tokio::time::Instant::now()>=deadline {return Err("worker never began media eviction".into())}
             tokio::time::sleep(Duration::from_millis(25)).await;

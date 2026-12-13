@@ -4,6 +4,11 @@ Use the [host tests](../../../bins/setjoind/tests/) to drive the public gateway.
 Run them from `server/` with the [isolated database lane](../../../DOX.md#parallel-full-lane-550)
 and the [conformance harness](../DOX.md). The lane supplies a disposable schema,
 separate application and worker pools, and a direct connection for LISTEN.
+The [HTTP batch](../../../bins/setjoind/tests/jmap_batch_delegate.rs) and
+[WebSocket](../../../bins/setjoind/tests/jmap_push_lifetime/calls.rs) cases
+cover missing, null, misnamed and explicitly empty method lists. Both
+listeners enforce [one batch contract](../../../crates/domains/jmap/DOX.md#http-push-and-synchronization-685).
+
 Keep all peers on the local test host. The executable tests serve the public
 [test JWKS](test-jwks.json) on loopback.
 

@@ -155,7 +155,7 @@ impl Seed {
             (a.user, "idlogin3-client-a", "idlogin3-token-a"),
             (b.user, "idlogin3-client-b", "idlogin3-token-b"),
         ] {
-            c.execute("INSERT INTO oauth_tokens(user_id,client_id,token_hash,token_type,scope,issued_at,expires_at) VALUES($1,$2,$3,'access',ARRAY['mail.read','profile'],'2026-01-02T03:04:05Z','2036-01-02T03:04:05Z')",&[&user,&client,&Sha256::digest(token.as_bytes()).to_vec()]).await?;
+            c.execute("INSERT INTO oauth_tokens(user_id,client_id,token_hash,token_type,scope,issued_at,expires_at) VALUES($1,$2,$3,'access',ARRAY['mail.read','profile'],'2026-01-02T03:04:05Z','2100-01-02T03:04:05Z')",&[&user,&client,&Sha256::digest(token.as_bytes()).to_vec()]).await?;
         }
         Ok(Self {
             a,

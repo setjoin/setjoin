@@ -51,7 +51,7 @@ pub struct Envelope {
     pub kind: String,
     pub id: String,
     pub using: Vec<String>,
-    pub calls: Vec<Call>,
+    pub calls: Option<Vec<Call>>,
     pub scopes: Option<Vec<RawScope>>,
 }
 #[derive(Clone)]
@@ -63,12 +63,8 @@ pub struct Call {
 
 impl<'de> serde::Deserialize<'de> for Call {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let (name, args, id) = <(Option<String>, Box<RawValue>, Option<String>)>::deserialize(d)?;
-        Ok(Self {
-            name: name.unwrap_or_default(),
-            args,
-            id: id.unwrap_or_default(),
-        })
+        let (name, args, id) = <(String, Box<RawValue>, String)>::deserialize(d)?;
+        Ok(Self { name, args, id })
     }
 }
 
@@ -98,15 +94,10 @@ impl<'de> serde::Deserialize<'de> for Envelope {
                             }
                         }
                         "using" => {
-                            env.using = m
-                                .next_value::<Option<Vec<Option<String>>>>()?
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(Option::unwrap_or_default)
-                                .collect()
+                            env.using = m.next_value::<Option<Vec<String>>>()?.unwrap_or_default();
                         }
                         "methodCalls" => {
-                            env.calls = m.next_value::<Option<Vec<Call>>>()?.unwrap_or_default()
+                            env.calls = m.next_value()?;
                         }
                         "dataTypes" => {
                             m.next_value::<Option<Vec<Option<String>>>>()?;
@@ -121,7 +112,7 @@ impl<'de> serde::Deserialize<'de> for Envelope {
                             m.next_value::<Option<i64>>()?;
                         }
                         "createdIds" => {
-                            m.next_value::<Option<BTreeMap<String, Option<String>>>>()?;
+                            m.next_value::<Option<BTreeMap<String, String>>>()?;
                         }
                         "changed" => {
                             m.next_value::<Option<BTreeMap<String,Option<BTreeMap<String,Option<String>>>>>>()?;
@@ -153,25 +144,16 @@ pub async fn execute(
     identity: &setjoin_authz::push::PushIdentity,
     env: &Envelope,
 ) -> String {
-    if env.using.is_empty() {
-        return request_error(&env.id, "notRequest", "'using' array must not be empty");
-    }
-    if env.calls.len() > 32 {
-        return request_error(
-            &env.id,
-            "requestTooLarge",
-            &format!(
-                "maxCallsInRequest of 32 exceeded ({} calls)",
-                env.calls.len()
-            ),
-        );
-    }
+    let batch = match super::Batch::validate(&env.using, env.calls.as_deref()) {
+        Ok(batch) => batch,
+        Err((kind, detail)) => return request_error(&env.id, kind, &detail),
+    };
     let Some(authorized) = commands.admission.command_authorization(identity).await else {
         return request_error_status(&env.id, "serverFail", 500, "internal error");
     };
     let session = authorized.session_state().encode();
     let (_, outcome) = commands
-        .execute_batch_verified(&authorized, "", &env.using, &env.calls, false)
+        .execute_batch_verified(&authorized, "", batch, false)
         .await;
     match outcome {
         super::BatchOutcome::Problem {

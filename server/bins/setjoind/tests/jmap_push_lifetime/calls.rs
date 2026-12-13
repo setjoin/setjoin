@@ -14,6 +14,9 @@ fn expected(id: &str, state: &str, a: &fixture::Account) -> Result<Value, BoxErr
     let invalid = |detail| wire::problem("invalidResultReference", 400, detail);
     Ok(match id {
         "no-using" => request_error(id, "notRequest", "'using' array must not be empty"),
+        "missing-list" | "null-list" | "misnamed-list" => {
+            request_error(id, "notRequest", "'methodCalls' array is required")
+        }
         "many" => request_error(
             id,
             "requestTooLarge",
@@ -88,6 +91,9 @@ impl Session<'_> {
                     json!({"@type":"Request","id":"mail-cap","using":[core],"methodCalls":[["Email/query",{},"q"]]}),
                     json!({"@type":"Request","id":"unknown","using":[core],"methodCalls":[["Does/notExist",{},"u"]]}),
                     json!({"@type":"Request","id":"core-cap","using":["unknown"],"methodCalls":[["Core/echo",{},"e"]]}),
+                    json!({"@type":"Request","id":"missing-list","using":[core]}),
+                    json!({"@type":"Request","id":"null-list","using":[core],"methodCalls":null}),
+                    json!({"@type":"Request","id":"misnamed-list","using":[core],"MethodCalls":[]}),
                     json!({"@type":"Request","id":"empty","using":[core],"methodCalls":[]}),
                     json!({"@type":"Request","id":"array","using":[core],"methodCalls":[["Core/echo",[1,2],"a"]]}),
                     json!({"@type":"Request","id":"chain","using":[core],"methodCalls":[

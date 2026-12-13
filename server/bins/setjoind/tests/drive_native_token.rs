@@ -157,6 +157,10 @@ async fn wire_case(
     let bytes = common::body_bytes(response).await;
     let mut extra = vec![];
     let refusal = match kind {
+        "unconfigured" => Some((
+            500,
+            check::problem(500, "", "native-token minting is not configured"),
+        )),
         "usage-path" => {
             extra.push(("content-language", "en"));
             Some((
@@ -195,10 +199,7 @@ async fn wire_case(
         check::same("Drive response", &problem, &serde_json::from_slice(&bytes)?)?;
     } else {
         check::reply(status, &h, &bytes, 200, Some("application/json"))?;
-        check::header(&h, "cache-control", Some("no-store"))?;
-        check::header(&h, "x-content-type-options", Some("nosniff"))?;
-        httpdate::parse_http_date(h["date"].to_str()?)?;
-        assert_eq!(h.len(), 5, "Drive response fields");
+        check::api_headers(&h, "drive-native", &[])?;
         assert!(serde_json::from_slice::<Value>(&bytes)?["token"].is_string());
     }
     Ok(String::from_utf8(bytes.to_vec())?)
@@ -342,7 +343,8 @@ async fn run(kind: &str) -> Result<(), BoxError> {
                 secret.as_bytes(),
             )),
     );
-    let native_fixture = NativeFixture::new(&db, keys.clone(), secret).await?;
+    let configured = if kind == "unconfigured" { "" } else { secret };
+    let native_fixture = NativeFixture::new(&db, keys.clone(), configured).await?;
     let server = start(native_fixture.routes()).await;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -501,6 +503,13 @@ async fn run(kind: &str) -> Result<(), BoxError> {
 #[tokio::test]
 async fn drive_native_success() {
     run("success").await.unwrap();
+}
+
+#[tokio::test]
+async fn drive_native_unconfigured_signer_uses_request_problem() {
+    run("unconfigured")
+        .await
+        .expect("HTTP denial and unchanged state");
 }
 
 #[tokio::test]

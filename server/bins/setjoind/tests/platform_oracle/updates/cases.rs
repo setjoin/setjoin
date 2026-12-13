@@ -744,7 +744,7 @@ fn upgrades(c: &mut Case, action: &str, label: &str, user: i64) {
         ("preview" | "challenge" | "intent-request", "schedule") => {
             c.body = c.body.replacen(
                 "\"reason\"",
-                "\"scheduleAt\":\"2030-01-02T03:04:05.123456789+01:00\",\"reason\"",
+                "\"scheduleAt\":\"2100-01-02T03:04:05.123456789+01:00\",\"reason\"",
                 1,
             )
         }

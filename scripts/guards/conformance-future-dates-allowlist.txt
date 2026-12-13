@@ -5,19 +5,12 @@
 # Entries are sorted by path.
 # Remove entries when fixtures are deleted or switch to relative or far-future dates.
 # New, duplicate, unsorted, or stale entries fail check-conformance-future-dates.sh.
-server/bins/auth/tests/token_faults.rs
-server/bins/auth/tests/token_oracle.rs
-server/bins/auth/tests/token_oracle/stores.rs
 server/bins/mailctl/tests/cases-b.json
 server/bins/setjoind/tests/blob_mark_and_sweep_gc.rs
 server/bins/setjoind/tests/calendar_oracle/mod.rs @ 2026-12-31
-server/bins/setjoind/tests/chat_compliance_oracle/mod.rs
-server/bins/setjoind/tests/compliance_oracle/mod.rs
 server/bins/setjoind/tests/drive_workers_recorded.rs
 server/bins/setjoind/tests/exchange_oracle/plan.rs
 server/bins/setjoind/tests/mail_workers_recorded.rs @ 2026-12-31
 server/bins/setjoind/tests/mailsec_oracle/threat.rs @ 2026-12-31
-server/bins/setjoind/tests/platform_oracle/updates.rs
-server/bins/setjoind/tests/retention_audit_oracle/mod.rs
 server/bins/setjoind/tests/rules_oracle/profiles.rs
 server/bins/setjoind/tests/subscription_sync.rs

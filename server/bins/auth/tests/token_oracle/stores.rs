@@ -12,18 +12,18 @@ impl Seed {
                 &[&user, &external],
             )
             .await?;
-            c.execute("INSERT INTO sessions(id,user_id,token_hash,auth_method,created_at,last_seen_at,expires_at) VALUES($1,$2,digest($1,'sha256'),'password','2026-01-02','2026-01-02','2036-01-02')",&[&id,&user]).await?;
-            c.execute("INSERT INTO oidc_tokens(id,client_id,user_id,subject,scopes,expires_at,created_at) VALUES($1,$2,$3,'fixture',ARRAY['openid'],'2036-01-02','2026-01-02')",&[&id,&client,&user]).await?;
+            c.execute("INSERT INTO sessions(id,user_id,token_hash,auth_method,created_at,last_seen_at,expires_at) VALUES($1,$2,digest($1,'sha256'),'password','2026-01-02','2026-01-02','2100-01-02')",&[&id,&user]).await?;
+            c.execute("INSERT INTO oidc_tokens(id,client_id,user_id,subject,scopes,expires_at,created_at) VALUES($1,$2,$3,'fixture',ARRAY['openid'],'2100-01-02','2026-01-02')",&[&id,&client,&user]).await?;
             c.execute("INSERT INTO ws_subscriptions(connection_id,session_id,user_id,subscribed_at,last_ping_at) VALUES($1,$1,$2,'2026-01-02','2026-01-02')",&[&id,&user]).await?;
-            c.execute("INSERT INTO session_revocations(user_id,scope,not_before,reason,created_at,expires_at) VALUES($1,'all','2020-01-02','fixture','2020-01-02','2036-01-02')",&[&user]).await?;
+            c.execute("INSERT INTO session_revocations(user_id,scope,not_before,reason,created_at,expires_at) VALUES($1,'all','2020-01-02','fixture','2020-01-02','2100-01-02')",&[&user]).await?;
             let flow = if label == "a" {
                 "33333333-3333-4333-8333-333333333331"
             } else {
                 "33333333-3333-4333-8333-333333333332"
             };
-            c.execute("INSERT INTO identity_auth_link_elevations(flow_id,user_id,session_jti,session_hash,kind,provider_key,created_at,expires_at) VALUES($1::text::uuid,$2,$3,digest($3,'sha256'),'oidc','fixture','2036-01-02','2036-01-02 00:05')",&[&flow,&user,&id]).await?;
-            c.execute("INSERT INTO mfa_reauth_step_ups(token_hash,user_id,session_jti,created_at,expires_at,operation,proof_method,bound_factor_generation,token_scope) VALUES($1,$2,$1,'2026-01-02','2036-01-02','device.register.native','password',0,'session')",&[&id,&user]).await?;
-            c.execute("INSERT INTO webauthn_ceremonies(challenge_hash,user_id,kind,operation,session_jti,created_at,expires_at) VALUES($1,$2,'registration','webauthn.register',$1,'2026-01-02','2036-01-02')",&[&id,&user]).await?;
+            c.execute("INSERT INTO identity_auth_link_elevations(flow_id,user_id,session_jti,session_hash,kind,provider_key,created_at,expires_at) VALUES($1::text::uuid,$2,$3,digest($3,'sha256'),'oidc','fixture','2100-01-02','2100-01-02 00:05')",&[&flow,&user,&id]).await?;
+            c.execute("INSERT INTO mfa_reauth_step_ups(token_hash,user_id,session_jti,created_at,expires_at,operation,proof_method,bound_factor_generation,token_scope) VALUES($1,$2,$1,'2026-01-02','2100-01-02','device.register.native','password',0,'session')",&[&id,&user]).await?;
+            c.execute("INSERT INTO webauthn_ceremonies(challenge_hash,user_id,kind,operation,session_jti,created_at,expires_at) VALUES($1,$2,'registration','webauthn.register',$1,'2026-01-02','2100-01-02')",&[&id,&user]).await?;
         }
         Ok(())
     }

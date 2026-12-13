@@ -413,7 +413,7 @@ async fn spam_trainer_seed_plus_one_tick() -> Result<(), BoxError> {
             };
             let modified = match name {
                 "invalid-object-date" => "invalid",
-                "legacy-object-date" => "Tue, 2 Nov 26 0:00:00,123 GMT",
+                "legacy-object-date" => "Mon, 2 Nov 26 0:00:00,123 GMT",
                 _ => "Mon, 02 Nov 2026 00:00:00 GMT",
             };
             let peer = Peer::start(owner.clone(), &mutation(name), status, modified).await?;

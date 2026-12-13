@@ -66,7 +66,6 @@ use crate::{
 use bytes::{Bytes, BytesMut};
 use http_body_util::BodyExt;
 use hyper::{Method, Request, Response};
-use serde::de::{MapAccess, Visitor};
 use serde_json::value::RawValue;
 use setjoin_contracts::command::{CommandEnvelope, OperationResult, SetMessageSeen};
 use setjoin_contracts::ids::{ActorId, Digest, Generation, MailboxId, MessageId, OperationId};
@@ -182,53 +181,40 @@ pub(super) enum BatchOutcome {
     },
 }
 
-/// Strictly-typed `POST /jmap` request envelope matching Go's `encoding/json` decode.
-#[derive(Default)]
+/// Decode the HTTP request as a named object. Unrecognized extension
+/// properties are allowed. A missing array is distinct from an empty one.
+#[derive(Default, serde::Deserialize)]
 struct HttpBatchRequest {
-    using: Vec<String>,
-    calls: Vec<ws_request::Call>,
+    using: Option<Vec<String>>,
+    #[serde(rename = "methodCalls")]
+    calls: Option<Vec<ws_request::Call>>,
+    #[serde(rename = "createdIds")]
+    _created_ids: Option<BTreeMap<String, String>>,
 }
 
-impl<'de> serde::Deserialize<'de> for HttpBatchRequest {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = HttpBatchRequest;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("JMAP HTTP batch request")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(HttpBatchRequest::default())
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<Self::Value, M::Error> {
-                let mut req = HttpBatchRequest::default();
-                while let Some(key) = m.next_key::<String>()? {
-                    match key.as_str() {
-                        "using" => {
-                            req.using = m
-                                .next_value::<Option<Vec<Option<String>>>>()?
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(Option::unwrap_or_default)
-                                .collect();
-                        }
-                        "methodCalls" => {
-                            req.calls = m
-                                .next_value::<Option<Vec<ws_request::Call>>>()?
-                                .unwrap_or_default();
-                        }
-                        "createdIds" => {
-                            m.next_value::<Option<BTreeMap<String, Option<String>>>>()?;
-                        }
-                        _ => {
-                            m.next_value::<serde::de::IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(req)
-            }
+struct Batch<'a> {
+    using: &'a [String],
+    calls: &'a [ws_request::Call],
+}
+
+impl<'a> Batch<'a> {
+    fn validate(
+        using: &'a [String],
+        calls: Option<&'a [ws_request::Call]>,
+    ) -> Result<Self, (&'static str, String)> {
+        if using.is_empty() {
+            return Err(("notRequest", "'using' array must not be empty".into()));
         }
-        d.deserialize_any(Fields)
+        let Some(calls) = calls else {
+            return Err(("notRequest", "'methodCalls' array is required".into()));
+        };
+        if calls.len() > 32 {
+            return Err((
+                "requestTooLarge",
+                format!("maxCallsInRequest of 32 exceeded ({} calls)", calls.len()),
+            ));
+        }
+        Ok(Self { using, calls })
     }
 }
 
@@ -368,25 +354,28 @@ impl JmapCommands {
         ctx: &RequestContext,
         authorized: &setjoin_authz::Authorized,
     ) -> Response<Body> {
-        let req: HttpBatchRequest = match setjoin_http_wire::input::parse_json(bytes) {
-            Ok(req) => req,
-            Err(_) => {
-                let req_id = reply::request_id(
-                    parts.headers.get("x-request-id"),
-                    random_bytes().unwrap_or([0; 16]),
-                );
-                return reply::problem_response(
-                    400,
-                    "notJSON",
-                    "invalid JSON in request body",
-                    ctx.identity.proto,
-                    req_id,
-                );
-            }
+        use setjoin_http_wire::input::{parse_json, Object};
+        let problem = |kind, detail: &str| {
+            let id = reply::request_id(
+                parts.headers.get("x-request-id"),
+                random_bytes().unwrap_or([0; 16]),
+            );
+            reply::problem_response(400, kind, detail, ctx.identity.proto, id)
+        };
+        let Object(req) = match parse_json::<Option<Object<HttpBatchRequest>>>(bytes) {
+            Ok(value) => value.unwrap_or_default(),
+            Err(_) => return problem("notJSON", "invalid JSON in request body"),
+        };
+        let batch = match Batch::validate(
+            req.using.as_deref().unwrap_or_default(),
+            req.calls.as_deref(),
+        ) {
+            Ok(batch) => batch,
+            Err((kind, detail)) => return problem(kind, &detail),
         };
         let client_ip = ctx.identity.client_ip.to_string();
         let (request_random, outcome) = self
-            .execute_batch_verified(authorized, &client_ip, &req.using, &req.calls, true)
+            .execute_batch_verified(authorized, &client_ip, batch, true)
             .await;
         let request_id = reply::request_id(
             parts.headers.get("x-request-id"),
@@ -407,12 +396,11 @@ impl JmapCommands {
     }
 
     /// Shared RNG reservation + batch execution engine for HTTP & WS.
-    pub(super) async fn execute_batch_verified(
+    async fn execute_batch_verified(
         &self,
         authorized: &setjoin_authz::Authorized,
         client_ip: &str,
-        using: &[String],
-        calls: &[ws_request::Call],
+        batch: Batch<'_>,
         need_request_random: bool,
     ) -> (Option<[u8; 16]>, BatchOutcome) {
         let server_fail = || BatchOutcome::Problem {
@@ -420,42 +408,7 @@ impl JmapCommands {
             kind: "serverFail",
             detail: "internal error".into(),
         };
-        if using.is_empty() {
-            let req_rand = if need_request_random {
-                let Ok(r) = random_bytes() else {
-                    return (None, server_fail());
-                };
-                Some(r)
-            } else {
-                None
-            };
-            return (
-                req_rand,
-                BatchOutcome::Problem {
-                    status: 400,
-                    kind: "notRequest",
-                    detail: "'using' array must not be empty".into(),
-                },
-            );
-        }
-        if calls.len() > 32 {
-            let req_rand = if need_request_random {
-                let Ok(r) = random_bytes() else {
-                    return (None, server_fail());
-                };
-                Some(r)
-            } else {
-                None
-            };
-            return (
-                req_rand,
-                BatchOutcome::Problem {
-                    status: 400,
-                    kind: "requestTooLarge",
-                    detail: format!("maxCallsInRequest of 32 exceeded ({} calls)", calls.len()),
-                },
-            );
-        }
+        let Batch { using, calls } = batch;
         let request_random = if need_request_random {
             let Ok(r) = random_bytes() else {
                 return (None, server_fail());

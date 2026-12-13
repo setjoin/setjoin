@@ -6,7 +6,12 @@ The [server contract](../../../AGENTS.md) applies.
 
 [HTTP](src/http/mod.rs) owns command classification, argument decoding,
 ordered batch execution, created IDs, result references and wire errors.
-Both HTTP and WebSocket calls use the same executor and a maximum of 32
+Both HTTP and WebSocket requests require a nonempty `using` array and an
+explicit `methodCalls` array. A missing, null or misnamed call list yields
+`notRequest`. An empty list runs no methods. Each capability, method name
+and call ID must be a string. Preserve raw method arguments and ignore
+unknown extension properties after validating the complete JSON document.
+Both transports share one batch validator and executor with a maximum of 32
 calls. Both check each call's 2 MB limit and declared capability in request
 order before any method can commit. A violation rejects the entire request.
 Method errors, including invalid result references and unknown methods, stay

@@ -79,7 +79,12 @@ Historical front-door and per-family qualification details below document how ea
 
 The host's `RouteTable` resolves ownership, mounts and methods through the
 [compiled Edge registrations](../../crates/edge-contract/DOX.md). Ordered local
-adapters retain their PolicyGate, session and credential requirements. The final
+adapters retain their PolicyGate, session and credential requirements. Validate path text and gateway-owned queries before dispatch. Reject
+malformed escapes and non-UTF-8 text with a 400 problem carrying the
+request ID. The [subtree tests](tests/subtree_dispatch.rs) distinguish
+an invalid byte from a valid encoded replacement character. The
+[public Auth tests](tests/public_auth.rs) verify both split transports.
+The final
 catchall owns SPA and subtree fallbacks. The `route-tests` feature restricts
 fixtures to conformance tests. Explicit transport adapters own their clients.
 `RequestContext` carries the resolved client identity alone. The direct Rust auth proxy
@@ -176,9 +181,15 @@ F05 (#292): every registration is an `/admin` console route, so the Edge catalog
 family at `/api` like F01; the mailboxes slice is served by `../../crates/http-adapters/src/mailboxes.rs` (contract:
 [Mailboxes DOX](../../crates/domains/mailboxes/DOX.md)). Import/export (#425) and all migration
 shapes (#446) are native; [Microsoft provider contract](../../crates/domains/mailboxes/MICROSOFT.md)
-and [provider oracle](../../tests/conformance/migration/README.md).
+and [provider tests](tests/migration_providers.rs).
 F05 worker slice (#295): [worker contract](../../crates/domains/mailboxes/DOX.md#worker-slice-295).
 `mail-work` and `mailbox-lifecycle` send webhook events through the shared dispatcher (#457).
+The [lifecycle tests](tests/mail_workers_recorded.rs) use a local Twirp peer
+to check each participant removal, including the protobuf payload, room
+grant and response. A successful empty protobuf response confirms the call.
+The [startup test](tests/mail_workers_startup.rs) distinguishes a room-list
+health check from eviction. Shutdown during the eviction horizon must leave
+the target incomplete for the next worker.
 
 F07 (#310): the `/admin` consoles of the family (`/admin/mdm/*`, `/admin/devices*`) mount at `/api`; the
 `mdm` slice is served by `../../crates/admin-adapters/src/devices.rs` (contract: [Devices DOX](../../crates/domains/devices/DOX.md)).
@@ -892,14 +903,11 @@ resolve to the platform endpoints. The host rejects retired configuration
 overrides before starting workers or probing sidecars.
 
 `src/configuration` exposes [boot's HostConfig](../../crates/boot/DOX.md#host-configuration)
-as `Settings`. The loader applies frozen Go's defaults,
-optional `SETJOIN_CONFIG` YAML, then overrides only for existing keys using
-Go's first-underscore/double-underscore transform and unique conventional-name
-fallback. `config.env` is supplied by systemd as the process environment, as in
-Go. The YAML parser is the workspace's `serde-saphyr`; scalar conversions
-preserve Go and `auth.login_field` / `auth.login_domain_hint` are decoded from
-YAML and environment overrides (`#284`). The recorded precedence table and
-recording overlay live in [gateway-config](../../tests/conformance/gateway-config/README.md).
+as `Settings`. [Gateway configuration tests](tests/gateway_config.rs) cover
+compiled defaults, optional `SETJOIN_CONFIG` YAML and ordered environment
+overrides, including aliases, login fields and domain hints. Use nested
+maps for YAML. A literal dotted key cannot override a nested setting.
+Systemd supplies `config.env` through the process environment.
 
 `Runtime` publishes a newly validated config snapshot on SIGHUP and
 `POST /api/admin/reload`; both refresh `trusted_proxy_ips` through the request

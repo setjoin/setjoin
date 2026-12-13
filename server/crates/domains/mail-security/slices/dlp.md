@@ -21,10 +21,13 @@
   or unknown properties, malformed text and trailing input with 400. Return
   413 for oversized bodies. Only an explicit `[]` clears the list.
 - `rust_mailsec_dlp_patterns_replace` clears and inserts in one transaction.
-  Position determines priority. Any failed row rolls back the entire change.
+  Pass four arrays for names, enabled flags, actions and regular expressions.
+  Their length does not change the bind count. Position determines priority.
+  Any failed row rolls back the entire change.
   Return 200 with an empty body on success. The PostgreSQL-backed
   `dlp_replacement_requires_authority_and_a_complete_unambiguous_list` test
-  verifies readback after denial, validation errors, rollback and clearing.
+  checks ordered readback of 13,108 patterns as well as denial, validation
+  errors, rollback and clearing.
 - Anti-phish GET reads `antiphish_%` rows. It recognizes `true` and `True`.
   An undecodable exclusion list yields `[]` and a stored null yields `null`.
   PUT accepts one typed object up to 1 MiB, rejects unknown fields and writes
