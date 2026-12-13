@@ -63,9 +63,7 @@ impl Call<'_> {
             );
         }
         if self.route == "entitlement" {
-            if self.fault != Some("no-audit") {
-                changes.blocked(self.a.user, "contacts");
-            }
+            changes.blocked(self.a.user, "contacts");
             return forbidden(reply, path);
         }
         if matches!(self.fault, Some("commit-before" | "commit-after")) {

@@ -58,16 +58,11 @@ impl Call<'_> {
     ) -> Result<(), BoxError> {
         let calendar = row_mut(&mut state["calendars"], "id", &json!(CAL))?;
         increment(&mut calendar["jmap_state"])?;
-        if self.fault == Some("double-bump") {
-            increment(&mut calendar["jmap_state"])?;
-        }
         let saved = row(&self.after["calendars"], "id", &json!(CAL))?;
         calendar["updated_at"] = self.window.stamp(&saved["updated_at"])?;
-        if self.fault != Some("no-notify") {
-            delta
-                .events
-                .push(json!({"calendar_id":CAL,"event_id":event,"event":kind}));
-        }
+        delta
+            .events
+            .push(json!({"calendar_id":CAL,"event_id":event,"event":kind}));
         delta
             .bells
             .push(format!("mailbox:{}:0:Calendar", self.a.mailbox));

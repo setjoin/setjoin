@@ -64,14 +64,9 @@ impl Call<'_> {
     ) -> Result<(), BoxError> {
         let book = row_mut(&mut state["books"], "id", &json!(BOOK))?;
         increment(&mut book["jmap_state"])?;
-        if self.fault == Some("double-bump") {
-            increment(&mut book["jmap_state"])?;
-        }
-        if self.fault != Some("no-notify") {
-            delta
-                .events
-                .push(json!({"event":kind,"contact_id":contact}));
-        }
+        delta
+            .events
+            .push(json!({"event":kind,"contact_id":contact}));
         delta
             .bells
             .push(format!("mailbox:{}:0:Contact", self.a.mailbox));

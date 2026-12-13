@@ -92,8 +92,28 @@ impl Driver<'_> {
         };
         let mut changes = Delta::default();
         call.verify(&reply, &mut expected, &mut changes)?;
-        check::same("CardDAV", &expected, &after)?;
-        watch.finish(self.owner, &window, changes).await?;
+        // Require the ordinary comparisons to catch each injected fault.
+        // A different error still fails the case and runs fixture cleanup.
+        let state = check::same("CardDAV", &expected, &after);
+        match (fault, state) {
+            (Some("double-bump"), Err(mismatch))
+                if mismatch == "CardDAV.books[0].jmap_state differs" => {}
+            (Some("double-bump"), Ok(())) => {
+                return Err("extra DAV state increment went undetected".into())
+            }
+            (_, result) => result?,
+        }
+        let effects = watch.finish(self.owner, &window, changes).await;
+        match (fault, effects) {
+            (Some("no-audit"), Err(error)) if error.to_string() == "expected 1 audits, got 0" => {}
+            (Some("no-audit"), Ok(())) => return Err("missing DAV audit went undetected".into()),
+            (Some("no-notify"), Err(error))
+                if error.to_string() == "notifications expected 1 items, got 0" => {}
+            (Some("no-notify"), Ok(())) => {
+                return Err("missing DAV notification went undetected".into())
+            }
+            (_, result) => result?,
+        }
         Ok(reply)
     }
 }
