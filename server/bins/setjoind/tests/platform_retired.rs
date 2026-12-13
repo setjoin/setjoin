@@ -110,3 +110,68 @@ case!(
     "retired-upgrade-rollback",
     "invalid-encoding"
 );
+
+#[tokio::test]
+async fn host_does_not_mount_upgrade_or_operator_routes() -> Result<(), common::BoxError> {
+    use setjoin_admin_adapters::platform_updates::PlatformUpdatesRoute;
+    use setjoin_http_adapters::{catchall::CatchallRoute, TrustedProxies};
+    use setjoind::{Config, Gateway, RouteTable};
+    let app = setjoin_pg::AppPool::from_dsn("postgres://nobody@127.0.0.1:1/none", 1)?;
+    let adapter = PlatformUpdatesRoute::new(
+        app,
+        std::sync::Arc::new(common::recovery_keys()),
+        "mailserver".into(),
+    );
+    let gateway = Gateway::new(
+        Config {
+            trusted_proxies: TrustedProxies::parse("")?,
+            upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
+            edge_limit: None,
+        },
+        RouteTable::default()
+            .with(adapter)
+            .with_catchall(CatchallRoute::new()),
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(gateway.serve(listener));
+    for path in [
+        "/admin/system/upgrades",
+        "/admin/system/upgrades/preview",
+        "/admin/system/upgrades/challenges",
+        "/admin/system/upgrades/challenges/complete",
+        "/admin/system/upgrades/intents",
+        "/admin/system/upgrades/intents/1",
+        "/admin/system/upgrades/intents/1/diagnostics",
+        "/admin/system/upgrades/intents/1/cancel",
+        "/admin/system/upgrades/recovery-context",
+        "/admin/system/upgrades/recovery-sets",
+        "/admin/system/upgrades/restore-proofs",
+        "/operator/backup/context",
+        "/operator/backup/recovery-sets",
+        "/operator/backup/recovery-sets/aaaaaaaa-0000-4000-8000-000000000001",
+        "/operator/backup/restore-proofs",
+    ] {
+        for prefix in ["/api", ""] {
+            let uri = format!("{prefix}{path}");
+            for method in ["GET", "POST", "HEAD"] {
+                let request = hyper::Request::builder()
+                    .method(method)
+                    .uri(uri.as_str())
+                    .header("host", "mail.test")
+                    .header("origin", "http://mail.test")
+                    .body(common::full(""))?;
+                let response = common::send(address, request).await;
+                assert_eq!(response.status(), 404, "{method} {uri}");
+                assert!(!response.headers().contains_key("allow"));
+                let bytes = common::body_bytes_unchecked(response).await;
+                if method == "HEAD" {
+                    assert!(bytes.is_empty());
+                }
+            }
+        }
+    }
+    server.abort();
+    let _ = server.await;
+    Ok(())
+}

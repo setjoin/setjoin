@@ -103,7 +103,7 @@ impl<'a> Wizard<'a> {
         Ok(Self {
             address,
             peer,
-            probe: token(user, &json!({})),
+            probe: admin_token(user),
             user,
             action,
             label,

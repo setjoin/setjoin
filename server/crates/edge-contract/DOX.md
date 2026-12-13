@@ -13,6 +13,13 @@ Edge-only plain `serde` DTOs generated from `contracts/edge/openapi/edge.v1.yaml
 - ARCH-042 §2 removed all client ingestion endpoints and their upload budget.
   Keep the [catalog regression](src/routes.rs) and [live dispatcher tests](../../bins/setjoind/tests/f16_dispatch.rs)
   aligned. Unregistered paths must stay absent from method and Allow resolution.
+- #778 removes all eleven public `/admin/system/upgrades` operations.
+  The [operator backup dispatcher](../domains/platform/DOX.md#operator-backup-evidence-778)
+  is private to the setup-control Unix socket. Neither surface participates
+  in Edge method or Allow resolution. Keep the seven authenticated 410
+  responses and singular `/admin/system/upgrade/status` history read.
+  `GET` and implicit `HEAD /api/admin/system/version` are read-only.
+  Client update and deploy routes retain their own gates.
 - Native rule previews use `Scope::Endpoint` on the API mount. Both Admin previews require the Admin budget and a session. The personal preview requires a session.
 - Host tests resolve each generated operation and check listener ownership, distinct patterns, session requirements and rate limits. The API namespace and coverage guards compile this same registration source. `setjoind` refuses a nonempty `GATEWAY_ROUTE_INVENTORY`.
 - `#![forbid(unsafe_code)]`.

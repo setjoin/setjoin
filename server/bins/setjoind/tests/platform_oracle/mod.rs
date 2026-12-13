@@ -270,7 +270,11 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::default().with(adapter),
+            if action == "version" {
+                RouteTable::default().with(system::version_route(adapter, label)?)
+            } else {
+                RouteTable::default().with(adapter)
+            },
         )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
@@ -341,6 +345,16 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
                 }
             }
 
+            if action=="version" {
+                let request = Request::head("/api/admin/system/version")
+                    .header("host","mail.test")
+                    .header("authorization",format!("Bearer {}",admin_token(a.user)))
+                    .body(common::full(""))?;
+                let head=admin::Reply::read(common::send(address,request).await).await?;
+                if head.status != (if label=="denied" {403} else {200}) || !head.bytes.is_empty() {
+                    return Err("incorrect version HEAD response".into());
+                }
+            }
             for index in 0..=usize::from(label == "repeat") {
                 let again = index == 1;
                 let svc = admin::Window::open(&db, &owner).await?;

@@ -1,9 +1,5 @@
-//! F08 updates, deploy wizard, air-gapped bundles, and server upgrades (#684).
-use super::{
-    airgap, deploy, language, render, segment_path, unknown_outcome,
-    upgrades::{self, Kind},
-    Body, BoxFuture, RequestContext,
-};
+//! F08 updates, deploy wizard, air-gapped bundles, and historical status (#684).
+use super::{airgap, deploy, language, render, unknown_outcome, Body, BoxFuture, RequestContext};
 use crate::{airgap::Store as AirgapStore, deploy::Wizard, updates};
 use hyper::{Method, Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
@@ -40,7 +36,6 @@ pub enum Action {
     UpdatesSummary,
     UpdatesDevices,
     UpdatesPush,
-    Upgrade(Kind),
     Appcast,
     AirgapFile,
     AirgapUpload,
@@ -103,14 +98,9 @@ pub fn action(method: &Method, path: &str) -> Option<Action> {
         (reads, "/api/admin/updates/devices", Action::UpdatesDevices),
         (post, "/api/admin/updates/push", Action::UpdatesPush),
     ];
-    let console = upgrades::TABLE.iter().map(|(m, pattern, kind)| {
-        let ok = if *m == "GET" { reads } else { post };
-        (ok, *pattern, Action::Upgrade(*kind))
-    });
     table
         .iter()
         .copied()
-        .chain(console)
         .filter(|(ok, pattern, _)| {
             *ok && setjoin_edge_contract::routes::path_score(pattern, path).is_some()
         })
@@ -129,8 +119,7 @@ pub fn gate(what: Action) -> &'static [&'static str] {
         | Action::AirgapUpload
         | Action::DeployStatus
         | Action::DeployStart
-        | Action::DeployCancel
-        | Action::Upgrade(_) => &crate::SYSTEM_UPGRADE,
+        | Action::DeployCancel => &crate::SYSTEM_UPGRADE,
         Action::AutoUpdateGet
         | Action::MaintenanceGet
         | Action::UpgradeHistory
@@ -175,7 +164,6 @@ pub async fn handle_authorized(
     id: &str,
     go_path: &str,
 ) -> Response<Body> {
-    let ip = c.client_ip.to_string();
     if matches!(
         what,
         Action::DeployStart | Action::DeployCancel | Action::DeployStatus | Action::AirgapUpload
@@ -229,25 +217,6 @@ pub async fn handle_authorized(
             return airgap::plain(404, "404 page not found", &c, id);
         };
         return airgap::upload(store, &mut r, &c, id).await;
-    }
-    if let Action::Upgrade(kind) = what {
-        if upgrades::reason_wrapped(kind)
-            && crate::upgrades::reason_required(factory, admin, "system").await
-            && r.headers()
-                .get("x-audit-reason")
-                .is_none_or(|v| v.as_bytes().is_empty())
-        {
-            crate::upgrades::missing_reason(
-                factory,
-                user_principal,
-                &ip,
-                "system.upgrade",
-                operation,
-            )
-            .await;
-            return status_problem(400, "reason_required", c.scheme, id);
-        }
-        return upgrades::serve(kind, r, &c, factory, admin, auth, operation, id, go_path).await;
     }
     let reach = if domain_scope > 0 {
         auth.context().user_id()
@@ -312,8 +281,7 @@ pub async fn handle_authorized(
         | Action::AirgapUpload
         | Action::DeployStatus
         | Action::DeployStart
-        | Action::DeployCancel
-        | Action::Upgrade(_) => unreachable!("served above"),
+        | Action::DeployCancel => unreachable!("served above"),
         Action::AutoUpdateGet
         | Action::AutoUpdatePut
         | Action::MaintenanceGet
@@ -338,7 +306,7 @@ pub async fn handle_authorized(
     }
 }
 
-const RETIRED_REMEDIATION: &str = "Open /admin/updates/server to preview or schedule a signed release. Use mailctl upgrade status --json for read-only host status and follow docs/guides/UPGRADE.md for operator recovery.";
+const RETIRED_REMEDIATION: &str = "Check the running version in System. Install the signed server package on the host and run setjoinctl upgrade to activate a staged version.";
 
 fn retired(
     kind: &str,
@@ -349,7 +317,6 @@ fn retired(
     c: &RequestContext<'_>,
     id: &str,
 ) -> Response<Body> {
-    let _ = segment_path;
     render(
         &Problem::new(410, detail)
             .kind(kind)

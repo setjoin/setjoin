@@ -6781,9 +6781,10 @@ paths:
     x-visibility: admin
     post:
       tags: [generated]
-      summary: "Create admin system upgrade apply"
+      summary: "Retired server upgrade apply"
+      deprecated: true
       responses:
-        "201": { description: Created }
+        "410": { $ref: "#/components/responses/Gone" }
         "401": { description: Not authenticated }
         "403": { $ref: "#/components/responses/Forbidden" }
 
@@ -6791,9 +6792,10 @@ paths:
     x-visibility: admin
     post:
       tags: [generated]
-      summary: "Create admin system upgrade check"
+      summary: "Retired server upgrade check"
+      deprecated: true
       responses:
-        "201": { description: Created }
+        "410": { $ref: "#/components/responses/Gone" }
         "401": { description: Not authenticated }
         "403": { $ref: "#/components/responses/Forbidden" }
 
@@ -6801,9 +6803,10 @@ paths:
     x-visibility: admin
     post:
       tags: [generated]
-      summary: "Create admin system upgrade rollback"
+      summary: "Retired server upgrade rollback"
+      deprecated: true
       responses:
-        "201": { description: Created }
+        "410": { $ref: "#/components/responses/Gone" }
         "401": { description: Not authenticated }
         "403": { $ref: "#/components/responses/Forbidden" }
 
@@ -6811,204 +6814,28 @@ paths:
     x-visibility: admin
     get:
       tags: [generated]
-      summary: "Get admin system upgrade status"
+      summary: "Read historical server upgrade attempts"
       responses:
         "200": { description: OK }
         "401": { description: Not authenticated }
         "403": { $ref: "#/components/responses/Forbidden" }
 
-  /api/admin/system/upgrades:
-    x-visibility: admin
-    get:
-      tags: [System upgrades]
-      summary: Read the release-first transactional-upgrade console model
-      description: Requires global `system.upgrade`. Returns only signed catalog metadata, bounded readiness checks, recovery evidence, and the current intent.
-      responses:
-        "200": { description: "Transactional upgrade console model" }
-        "401": { description: Not authenticated }
-        "403": { $ref: "#/components/responses/Forbidden" }
-
-  /api/admin/system/upgrades/preview:
-    x-visibility: admin
-    post:
-      tags: [System upgrades]
-      summary: Preview an upgrade intent against current signed evidence
-      parameters:
-        - $ref: "#/components/parameters/IdentityAuditReason"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/UpgradePreviewRequest" }
-      responses:
-        "200": { description: "Digest-bound preview" }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { description: Not authenticated }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "409": { description: "Catalog, readiness, entitlement, or recovery evidence is stale" }
-
-  /api/admin/system/upgrades/challenges:
-    x-visibility: admin
-    post:
-      tags: [System upgrades]
-      summary: Issue a preview-bound five-minute upgrade challenge
-      parameters:
-        - $ref: "#/components/parameters/IdentityAuditReason"
-        - $ref: "#/components/parameters/IdentityIdempotencyKey"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/UpgradeChallengeRequest" }
-      responses:
-        "200": { description: "Challenge issued or exactly replayed" }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "409": { description: "Preview or idempotency binding is stale" }
-
-  /api/admin/system/upgrades/challenges/complete:
-    x-visibility: admin
-    post:
-      tags: [System upgrades]
-      summary: Convert the caller's fresh AAL2 session into a one-use elevation
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [challengeId]
-              properties:
-                challengeId: { type: string, format: uuid }
-      responses:
-        "200": { description: "One-use upgrade elevation" }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "409": { description: "Challenge is stale or replay evidence changed" }
-
-  /api/admin/system/upgrades/intents:
-    x-visibility: admin
-    post:
-      tags: [System upgrades]
-      summary: Create one reducer-authorized transactional upgrade intent
-      parameters:
-        - $ref: "#/components/parameters/IdentityAuditReason"
-        - $ref: "#/components/parameters/IdentityIdempotencyKey"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/UpgradeIntentRequest" }
-      responses:
-        "202": { description: "Intent accepted, awaiting approval, or scheduled" }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "409": { description: "Intent, approval, evidence, or idempotency conflict" }
-
-  /api/admin/system/upgrades/intents/{id}:
-    x-visibility: admin
-    get:
-      tags: [System upgrades]
-      summary: Read one authoritative upgrade intent and its event history
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema: { type: string, pattern: "^[1-9][0-9]*$" }
-      responses:
-        "200": { description: "Upgrade intent with decimal-string identifiers" }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-
-  /api/admin/system/upgrades/intents/{id}/cancel:
-    x-visibility: admin
-    post:
-      tags: [System upgrades]
-      summary: Request cancellation at a manifest-declared safe boundary
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema: { type: string, pattern: "^[1-9][0-9]*$" }
-        - $ref: "#/components/parameters/IdentityAuditReason"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/UpgradeCancelRequest" }
-      responses:
-        "200": { description: "Cancelled or cancel requested" }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "409": { description: "Generation stale or current boundary is not cancellable" }
-
-  /api/admin/system/upgrades/intents/{id}/diagnostics:
-    x-visibility: admin
-    get:
-      tags: [System upgrades]
-      summary: Export bounded ID-driven upgrade diagnostics without raw logs or secrets
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema: { type: string, pattern: "^[1-9][0-9]*$" }
-      responses:
-        "200": { description: "Sanitized identifiers, digests, state, and event summaries" }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-
-  /api/admin/system/upgrades/recovery-sets:
-    x-visibility: admin
-    post:
-      tags: [System upgrades]
-      summary: Record a locally cryptographically verified application recovery set
-      parameters:
-        - $ref: "#/components/parameters/IdentityAuditReason"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/UpgradeRecoverySetRecord" }
-      responses:
-        "201": { description: "Recovery-set evidence recorded" }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "409": { description: "Recovery-set identity equivocation" }
-
-  /api/admin/system/upgrades/recovery-context:
-    x-visibility: admin
-    get:
-      tags: [System upgrades]
-      summary: Read non-secret installation identity and aggregate recovery evidence
-      responses:
-        "200": { description: "Installation, timeline, schema, counts, and opaque representative IDs" }
-        "401": { description: Not authenticated }
-        "403": { $ref: "#/components/responses/Forbidden" }
-
-  /api/admin/system/upgrades/restore-proofs:
-    x-visibility: admin
-    post:
-      tags: [System upgrades]
-      summary: Record proof produced only by a new isolated restore target
-      parameters:
-        - $ref: "#/components/parameters/IdentityAuditReason"
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/UpgradeRestoreProofRecord" }
-      responses:
-        "201": { description: "Isolated restore proof recorded" }
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "403": { $ref: "#/components/responses/Forbidden" }
-        "409": { description: "Target is not new and isolated" }
-
   /api/admin/system/version:
     x-visibility: admin
     get:
       tags: [generated]
-      summary: "Get admin system version"
+      summary: "Read running version, staged version and advisory"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SystemVersion" }
+        "401": { description: Not authenticated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    head:
+      tags: [generated]
+      summary: "Check system version access"
       responses:
         "200": { description: OK }
         "401": { description: Not authenticated }
@@ -13055,88 +12882,22 @@ components:
         token: { type: string, description: Returned once; persist securely until consumed }
         grantId: { type: integer, format: int64, nullable: true, description: Present when status is granted }
         requestId: { type: integer, format: int64, nullable: true, description: Present when status is pending }
-    UpgradePreviewRequest:
+    SystemVersion:
       type: object
       additionalProperties: false
-      required: [releaseId, reason]
+      required: [version, stagedVersion, advisory]
       properties:
-        releaseId: { type: string, minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$" }
-        reason: { type: string, minLength: 8, maxLength: 1024 }
-        scheduleAt: { type: string, format: date-time, nullable: true }
-    UpgradeChallengeRequest:
-      type: object
-      additionalProperties: false
-      required: [releaseId, reason, previewDigest, idempotencyKey]
-      properties:
-        releaseId: { type: string, minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$" }
-        reason: { type: string, minLength: 8, maxLength: 1024 }
-        scheduleAt: { type: string, format: date-time, nullable: true }
-        previewDigest: { type: string, pattern: "^[0-9a-f]{64}$" }
-        idempotencyKey: { type: string, format: uuid }
-    UpgradeIntentRequest:
-      type: object
-      additionalProperties: false
-      required: [releaseId, reason, previewDigest, elevationId, idempotencyKey]
-      properties:
-        releaseId: { type: string, minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$" }
-        reason: { type: string, minLength: 8, maxLength: 1024 }
-        scheduleAt: { type: string, format: date-time, nullable: true }
-        previewDigest: { type: string, pattern: "^[0-9a-f]{64}$" }
-        elevationId: { type: string, format: uuid }
-        idempotencyKey: { type: string, format: uuid }
-    UpgradeCancelRequest:
-      type: object
-      additionalProperties: false
-      required: [expectedGeneration, reason]
-      properties:
-        expectedGeneration: { type: string, pattern: "^[1-9][0-9]*$" }
-        reason: { type: string, minLength: 8, maxLength: 1024 }
-    UpgradeRecoverySetRecord:
-      type: object
-      additionalProperties: false
-      required: [recoverySetId, timelineId, sourceReleaseId, schemaVersion, manifestDigest, checks, createdAt, expiresAt, reason]
-      properties:
-        recoverySetId: { type: string, format: uuid }
-        timelineId: { type: string, format: uuid }
-        sourceReleaseId: { type: string, minLength: 1, maxLength: 128 }
-        schemaVersion: { type: integer, minimum: 1 }
-        manifestDigest: { type: string, pattern: "^[0-9a-f]{64}$" }
-        checks:
+        version: { type: string }
+        stagedVersion: { type: [string, "null"] }
+        advisory:
           type: object
           additionalProperties: false
-          required: [database, databaseRestoreList, blobs, configuration, protectedKey, featureToggles, hmac]
+          required: [status, latestVersion, publishedAt, expiresAt]
           properties:
-            database: { type: boolean, const: true }
-            databaseRestoreList: { type: boolean, const: true }
-            blobs: { type: boolean, const: true }
-            configuration: { type: boolean, const: true }
-            protectedKey: { type: boolean, const: true }
-            featureToggles: { type: boolean, const: true }
-            hmac: { type: boolean, const: true }
-        createdAt: { type: string, format: date-time }
-        expiresAt: { type: string, format: date-time }
-        reason: { type: string, minLength: 8, maxLength: 1024 }
-    UpgradeRestoreProofRecord:
-      type: object
-      additionalProperties: false
-      required: [proofId, recoverySetId, targetId, checks, provedAt, reason]
-      properties:
-        proofId: { type: string, format: uuid }
-        recoverySetId: { type: string, format: uuid }
-        targetId: { type: string, minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]*$" }
-        checks:
-          type: object
-          additionalProperties: false
-          required: [isolated, schema, login, mail, blob, productionEndpointsAbsent]
-          properties:
-            isolated: { type: boolean, const: true }
-            schema: { type: boolean, const: true }
-            login: { type: boolean, const: true }
-            mail: { type: boolean, const: true }
-            blob: { type: boolean, const: true }
-            productionEndpointsAbsent: { type: boolean, const: true }
-        provedAt: { type: string, format: date-time }
-        reason: { type: string, minLength: 8, maxLength: 1024 }
+            status: { type: string, enum: [current, update_available, stale, unknown] }
+            latestVersion: { type: [string, "null"] }
+            publishedAt: { type: [string, "null"], format: date-time }
+            expiresAt: { type: [string, "null"], format: date-time }
     OfflinePolicyWrite:
       type: object
       additionalProperties: false

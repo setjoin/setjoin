@@ -1,10 +1,11 @@
-//! The unix setup control socket (#305): `POST /setup/preflight` and `POST /setup/restore`,
-//! gated by the one-time `X-Setup-Token`, exactly as frozen Go's `startSetupControlSocket`.
+//! Private Unix operator backup and setup control. Only `POST /setup/preflight` and `POST /setup/restore`,
+//! are gated by the one-time `X-Setup-Token`, exactly as frozen Go's `startSetupControlSocket`.
 //! The socket is born 0700 (umask) and chmod 0600, its directory is held to 0750, and the public
 //! mux never registers these routes. Rust starts it only with `RUST_WORKERS_ON=setup-control`.
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{body::Incoming, Request, Response};
+use setjoin_authz::{principals::TxFactory, token::KeySource};
 use setjoin_backup::{restore, store::Store};
 use setjoin_pg::WorkerPool;
 use setjoin_platform::setup_control::{BoxFuture, SetupControlRunner, SetupControlStore};
@@ -180,24 +181,107 @@ pub fn bind(socket: &Path) -> Result<UnixListener, String> {
     UnixListener::from_std(listener).map_err(|e| e.to_string())
 }
 
-/// Serve until `stop` resolves, then remove the socket (as Go's shutdown goroutine does).
+type Reply = Response<Full<Bytes>>;
+type OperatorHandler = dyn Fn(Request<Incoming>, bool) -> BoxFuture<'static, Reply> + Send + Sync;
+
+/// The private listener is started separately from the HTTP subsystem.
+#[derive(Clone)]
+struct Operator(Arc<OperatorHandler>);
+
+impl Operator {
+    fn new<K: KeySource + 'static>(factory: TxFactory, keys: Arc<K>, issuer: String) -> Self {
+        Self(Arc::new(move |req, allowed| {
+            let (factory, keys, issuer) = (factory.clone(), keys.clone(), issuer.clone());
+            Box::pin(async move {
+                setjoin_platform::setup_control::operator_backup(
+                    req, allowed, &factory, &keys, &issuer,
+                )
+                .await
+            })
+        }))
+    }
+
+    // A workers-only process has no HTTP host to supply the live verifier.
+    fn from_worker(pool: &WorkerPool) -> Option<Self> {
+        let url = std::env::var("AUTHSERVER_JWKS_URL").ok()?.parse().ok()?;
+        let keys = setjoin_authz::jwks::Jwks::new(url).ok()?;
+        let app = setjoin_pg::AppPool::from_dsn(&std::env::var("DB_DSN").ok()?, 2).ok()?;
+        let enc = std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default();
+        let hmac = std::env::var("AUDIT_HMAC_KEY").unwrap_or_default();
+        let worker = pool.clone().with_audit_keys(enc.clone(), hmac.clone());
+        let factory =
+            TxFactory::without_listener(app.with_audit_keys(enc, hmac), Some(worker.admin_pool()));
+        let issuer = std::env::var("JWT_ISSUER")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "mailserver".into());
+        Some(Self::new(factory, Arc::new(keys), issuer))
+    }
+}
+
+// The host builds its shared auth dependencies before binding the worker socket.
+// Consume the handoff once and never reuse another runtime's authority.
+static STARTUP: std::sync::Mutex<Option<(tokio::runtime::Id, Operator)>> =
+    std::sync::Mutex::new(None);
+
+pub fn share_admin_auth<K: KeySource + 'static>(
+    factory: TxFactory,
+    keys: Arc<K>,
+    issuer: String,
+) -> Result<(), String> {
+    let mut slot = STARTUP.lock().map_err(|_| "operator auth unavailable")?;
+    *slot = Some((
+        tokio::runtime::Handle::current().id(),
+        Operator::new(factory, keys, issuer),
+    ));
+    Ok(())
+}
+
+fn allowed_peer(uid: Option<u32>, server: u32) -> bool {
+    uid == Some(0) || uid == Some(server)
+}
+
+/// Serve until the worker stops, then remove the private socket.
 pub async fn serve(
     listener: UnixListener,
     path: PathBuf,
     control: Arc<Control>,
     stop: impl std::future::Future<Output = ()>,
 ) {
+    let operator = STARTUP
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take_if(|(id, _)| *id == tokio::runtime::Handle::current().id()))
+        .map(|(_, auth)| auth)
+        .or_else(|| Operator::from_worker(&control.pool));
     use hyper::service::service_fn;
     use hyper_util::rt::{TokioIo, TokioTimer};
     tokio::pin!(stop);
     loop {
         let accepted = tokio::select! {biased; () = &mut stop => break, r = listener.accept() => r};
         let Ok((stream, _)) = accepted else { continue };
+        // Tokio obtains SO_PEERCRED on Linux. No forwarded identity is accepted.
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        let allowed = allowed_peer(stream.peer_cred().ok().map(|peer| peer.uid()), unsafe {
+            libc::geteuid()
+        });
+        let operator = operator.clone();
         let control = control.clone();
         tokio::spawn(async move {
-            let service = service_fn(move |req| {
+            let service = service_fn(move |req: Request<Incoming>| {
                 let control = control.clone();
-                async move { Ok::<_, std::convert::Infallible>(control.handle(req).await) }
+                let operator = operator.clone();
+                async move {
+                    let response = if req.uri().path().starts_with("/operator/backup/") {
+                        match operator {
+                            Some(auth) => (auth.0)(req, allowed).await,
+                            None => setjoin_platform::setup_control::operator_unavailable(allowed),
+                        }
+                    } else {
+                        control.handle(req).await
+                    };
+                    Ok::<_, std::convert::Infallible>(response)
+                }
             });
             let _ = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
@@ -208,4 +292,17 @@ pub async fn serve(
     }
     drop(listener);
     let _ = std::fs::remove_file(path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operator_peer_requires_kernel_credentials() {
+        assert!(allowed_peer(Some(0), 123));
+        assert!(allowed_peer(Some(123), 123));
+        assert!(!allowed_peer(Some(124), 123));
+        assert!(!allowed_peer(None, 0));
+    }
 }

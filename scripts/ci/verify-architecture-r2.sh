@@ -261,7 +261,7 @@ run_registry_db() {
   ARCH_R2_TEST_MODE=1 DB_NAME="$db" bash "$ROOT/scripts/ci/run-pgtap-evidence.sh" \
     test-results/pgtap/feature-toggle-registry.tap -d "$db" \
     "$ROOT/sql/tests/feature_toggle_registry.pg"
-  (cd "$ROOT/server" && DB_DSN="$dsn" DB_OWNER_DSN="$dsn" cargo test --locked -p setjoin-platform -p setjoin-updater)
+  (cd "$ROOT/server" && DB_DSN="$dsn" DB_OWNER_DSN="$dsn" cargo test --locked -p setjoin-platform)
   evidence_dir="$ROOT/test-results/toggle-registry"
   mkdir -p "$evidence_dir"
   evidence_tmp="$(mktemp "$evidence_dir/.compatibility.XXXXXX")"
@@ -274,7 +274,6 @@ const evidence = {
     "v183_pgTAP_set_delete_mode_audit_notify",
     "n_minus_1_concurrent_unknown_write_fence",
     "signed_manifest_registry_digest_modes",
-    "updater_preflight_before_host_action",
     "post_commit_digest_and_zero_unknown",
     "observe_rollback_and_enforce_refusal"
   ]

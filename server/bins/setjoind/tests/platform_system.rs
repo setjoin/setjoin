@@ -10,7 +10,10 @@ macro_rules! case {
     };
 }
 
-case!(version_success, "version", "success");
+case!(version_success, "version", "active");
+case!(version_missing, "version", "missing");
+case!(version_staged, "version", "staged");
+case!(version_stale, "version", "stale");
 case!(version_denied, "version", "denied");
 case!(version_scoped, "version", "scoped");
 case!(version_ignored_query, "version", "ignored-query");

@@ -59,7 +59,7 @@ impl Attempt<'_> {
             ("legacy-auto-update-retired","Legacy auto-update configuration retired","Path-based auto-update and its separate maintenance-window configuration are retired because they bypass signed releases, application recovery points, and transactional rollback.")
         };
         let mut expected = admin::typed(410, self.path, kind, title, detail);
-        expected["remediation"]=json!("Open /admin/updates/server to preview or schedule a signed release. Use mailctl upgrade status --json for read-only host status and follow docs/guides/UPGRADE.md for operator recovery.");
+        expected["remediation"]=json!("Check the running version in System. Install the signed server package on the host and run setjoinctl upgrade to activate a staged version.");
         let language = if self.label == "accept-language" {
             "fr-CA"
         } else {

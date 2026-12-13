@@ -66,8 +66,6 @@ mod platform_system;
 mod platform_terms;
 #[path = "platform_updates.rs"]
 mod platform_updates;
-#[path = "platform_upgrades.rs"]
-mod platform_upgrades;
 #[path = "platform_webhooks.rs"]
 mod platform_webhooks;
 #[path = "secfix11.rs"]
