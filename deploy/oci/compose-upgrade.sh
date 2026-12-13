@@ -716,8 +716,18 @@ def send(child, event, sha):
 
 @contextlib.contextmanager
 def owner():
+    extra_env = []
+    for key in (
+        "BACKUP_ENDPOINT",
+        "BACKUP_REGION",
+        "BACKUP_BUCKET",
+        "RECOVERY_PROTECTED_KEY_ID",
+    ):
+        val = ENV.get(key, "")
+        if val:
+            extra_env.extend(("-e", f"{key}={val}"))
     with sp.Popen(
-        compose_cmd("--profile", "upgrade", "run", "--rm", "-T", "--no-deps", "migrate"),
+        compose_cmd("--profile", "upgrade", "run", "--rm", "-T", "--no-deps", *extra_env, "migrate"),
         env=ENV,
         stdin=sp.PIPE,
         stdout=sp.PIPE,

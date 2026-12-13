@@ -290,6 +290,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess as sp
 import sys
 
@@ -414,8 +415,10 @@ base_env = {
 }
 
 
-def run_upgrade(cand_digest: str, *args: str, expect_ok: bool = True) -> sp.CompletedProcess:
+def run_upgrade(cand_digest: str, *args: str, expect_ok: bool = True, extra_env=None) -> sp.CompletedProcess:
     env = {**base_env, "CANDIDATE_SHA256": cand_digest}
+    if extra_env:
+        env.update(extra_env)
     res = sp.run(["bash", upgrade_sh, *args], env=env, capture_output=True, text=True)
     if expect_ok and res.returncode != 0:
         raise AssertionError(f"unexpected failure ({res.returncode}): {res.stderr}\n{res.stdout}")
@@ -718,10 +721,12 @@ assert not (tmp / "opt/setjoin/.package-maintenance").exists()
 s_after_13 = json.loads(state_file.read_text())
 assert s_after_13["pid"] == 107
 
-# Subsequent signed same-schema upgrade R1 -> R2 (2027.12.1 -> 2027.12.2, schema 336 -> 336).
+# Subsequent signed same-schema upgrade R1 -> R2 (2027.12.1 -> 2027.12.2, schema 336 -> 336),
+# verifying compose-upgrade passes -e BACKUP_* only when set non-empty on host.
 inv_before_14 = dict(s_after_13["invocations"])
 log_file.write_text("")
 run_upgrade(cand_14)
+assert "-e BACKUP_BUCKET=" not in log_file.read_text()
 assert os.readlink(tmp / "opt/setjoin/current") == f"releases/2027.12.2-{sha_14}"
 assert os.readlink(tmp / "opt/setjoin/previous") == f"releases/2027.12.1-{sha_13}"
 assert not (tmp / "opt/setjoin/.package-pending").exists()
@@ -729,6 +734,51 @@ s_after_14 = json.loads(state_file.read_text())
 assert s_after_14["pid"] == 108
 assert s_after_14["invocations"] == inv_before_14
 assert any("exec -T runtime systemctl restart setjoind.service" in l for l in log_file.read_text().splitlines())
+
+# Host-set BACKUP_BUCKET flows to migrate as explicit -e flag when non-empty.
+sha_15, cand_15 = register_candidate("2027.12.3", 336)
+log_file.write_text("")
+run_upgrade(cand_15, extra_env={"BACKUP_BUCKET": "setjoin-override"})
+lines_15 = [l for l in log_file.read_text().splitlines() if "--profile upgrade run" in l and "migrate" in l and "package verify" not in l]
+assert any("-e BACKUP_BUCKET=setjoin-override" in l for l in lines_15), lines_15
+
+# Verify Compose env_file precedence when host vars are unset.
+real_docker = shutil.which("docker")
+if real_docker and sp.run([real_docker, "compose", "version"], capture_output=True).returncode == 0:
+    compose_dir = tmp / "compose-check"
+    compose_dir.mkdir(exist_ok=True)
+    store_env = compose_dir / "recovery-store.env"
+    store_env.write_text(
+        "BACKUP_ENDPOINT=https://s3.internal.test:9000\n"
+        "BACKUP_REGION=eu-central-1\n"
+        "BACKUP_BUCKET=setjoin-rec\n"
+        "RECOVERY_PROTECTED_KEY_ID=db-encryption-key\n"
+    )
+    backup_env = compose_dir / "backup.env"
+    backup_env.write_text("MAILCTL_SERVER=http://127.0.0.1:18090\n")
+    compose_copy = compose_dir / "compose.yml"
+    compose_copy.write_text(
+        (repo_root / "deploy/oci/compose.yml")
+        .read_text()
+        .replace("/etc/setjoin/oci/recovery-store.env", str(store_env))
+        .replace("/etc/setjoin/oci/backup/backup.env", str(backup_env))
+    )
+    dc_env = dict(os.environ, RUNTIME_SHA256="c" * 64, CANDIDATE_SHA256="d" * 64)
+    for k in ("MAILCTL_SERVER", "BACKUP_ENDPOINT", "BACKUP_REGION", "BACKUP_BUCKET", "RECOVERY_PROTECTED_KEY_ID"):
+        dc_env.pop(k, None)
+    rendered = sp.check_output(
+        [real_docker, "compose", "-f", str(compose_copy), "--profile", "backup", "--profile", "upgrade", "config", "--format", "json"],
+        env=dc_env,
+        text=True,
+    )
+    cfg = json.loads(rendered)
+    for svc in ("migrate", "backup"):
+        senv = cfg["services"][svc]["environment"]
+        assert senv.get("BACKUP_ENDPOINT") == "https://s3.internal.test:9000", (svc, senv)
+        assert senv.get("BACKUP_REGION") == "eu-central-1", (svc, senv)
+        assert senv.get("BACKUP_BUCKET") == "setjoin-rec", (svc, senv)
+        assert senv.get("RECOVERY_PROTECTED_KEY_ID") == "db-encryption-key", (svc, senv)
+    assert cfg["services"]["backup"]["environment"].get("MAILCTL_SERVER") == "http://127.0.0.1:18090", cfg["services"]["backup"]["environment"]
 
 print("OCI Compose upgrade tests passed (additive, recovery-gated/maintenance, interrupted resume, V336 bootstrap)")
 PY

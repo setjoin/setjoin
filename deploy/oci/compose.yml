@@ -35,14 +35,13 @@ services:
     security_opt: ["no-new-privileges:true"]
     tmpfs:
       - /tmp
+    env_file:
+      - path: /etc/setjoin/oci/recovery-store.env
+        required: false
     environment:
-      BACKUP_ENDPOINT: ${BACKUP_ENDPOINT:-}
-      BACKUP_REGION: ${BACKUP_REGION:-}
-      BACKUP_BUCKET: ${BACKUP_BUCKET:-}
       BACKUP_ACCESS_KEY_FILE: /run/recovery/access
       BACKUP_SECRET_KEY_FILE: /run/recovery/secret
       RECOVERY_SET_HMAC_KEY_FILE: /run/recovery/hmac
-      RECOVERY_PROTECTED_KEY_ID: ${RECOVERY_PROTECTED_KEY_ID:-}
       DB_ENCRYPTION_KEY_FILE: /run/recovery/encryption
     volumes:
       - /opt/setjoin:/opt/setjoin:ro
@@ -65,18 +64,15 @@ services:
     tmpfs:
       - /tmp
     env_file:
+      - path: /etc/setjoin/oci/recovery-store.env
+        required: false
       - path: /etc/setjoin/oci/backup/backup.env
         required: false
     environment:
       SETJOIN_CONTROL_SOCKET: /run/setjoin/control.sock
-      MAILCTL_SERVER: ${MAILCTL_SERVER:-http://127.0.0.1:8090}
-      BACKUP_ENDPOINT: ${BACKUP_ENDPOINT:-}
-      BACKUP_REGION: ${BACKUP_REGION:-}
-      BACKUP_BUCKET: ${BACKUP_BUCKET:-}
       BACKUP_ACCESS_KEY_FILE: /run/recovery/access
       BACKUP_SECRET_KEY_FILE: /run/recovery/secret
       RECOVERY_SET_HMAC_KEY_FILE: /run/recovery/hmac
-      RECOVERY_PROTECTED_KEY_ID: ${RECOVERY_PROTECTED_KEY_ID:-}
       DB_ENCRYPTION_KEY_FILE: /run/recovery/encryption
     volumes:
       - /opt/setjoin:/opt/setjoin:ro

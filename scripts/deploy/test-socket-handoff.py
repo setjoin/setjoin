@@ -211,6 +211,7 @@ BEGIN
     DELETE FROM chat_channels WHERE id = ANY(v_cids);
   END IF;
   IF cardinality(v_uids) > 0 THEN
+    DELETE FROM chat_send_counters WHERE user_id = ANY(v_uids);
     DELETE FROM chat_messages WHERE author_id = ANY(v_uids);
     DELETE FROM chat_channel_members WHERE user_id = ANY(v_uids);
     DELETE FROM user_app_entitlements WHERE user_id = ANY(v_uids);

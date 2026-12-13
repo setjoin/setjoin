@@ -29,17 +29,32 @@ this topology. Provide a matching service UID and writable search directory.
   and the configured subset of `https`, `imap`, `imaps`, `smtp`, `smtps`,
   `submission` and `federation` targeting the same notify service. Use the
   runtime paths in the rendered service.
-* Place only the six runtime environment projections and referenced runtime
-  certificates in `/etc/setjoin/oci/projections`. The separate private
-  `owner/db-credentials.env` contains the direct DB_OWNER_DSN and is mounted
-  read-only only during migration. Provide root-only recovery files named
-  `access`, `secret`, `hmac` and `encryption` under `/etc/setjoin/oci/recovery`
-  for `migrate`. Keep `/etc/setjoin/oci/backup` separate for the `backup`
-  profile service (which runs as `setjoin:setjoin` to match the `0600`
-  `/run/setjoin/control.sock` owned by `setjoin` inside `runtime`):
+* Place the six runtime environment projections, referenced runtime
+  certificates, and `backup-signing-key` (`0600` `setjoin:setjoin` regular
+  non-symlink file containing one 64-hex-character / 32-byte Ed25519 seed,
+  mounted inside `runtime` at `/etc/setjoin/backup-signing-key`) in
+  `/etc/setjoin/oci/projections`. Configure the embedded runtime backup worker
+  in `/etc/setjoin/oci/projections/setjoind.env` against the same recovery
+  store (`BACKUP_PROVIDER`, `BACKUP_ENDPOINT`, `BACKUP_REGION`,
+  `BACKUP_BUCKET`, `BACKUP_ACCESS_KEY`, `BACKUP_SECRET_KEY`,
+  `BACKUP_SIGNING_KEY_FILE=/etc/setjoin/backup-signing-key`, and
+  `RUST_BACKUP_ENGINE_ENABLED=true`, alongside `storage.env` and the runtime DB
+  credentials). Place non-secret shared recovery-store metadata (`BACKUP_ENDPOINT`,
+  `BACKUP_REGION`, `BACKUP_BUCKET`, and optional `RECOVERY_PROTECTED_KEY_ID`
+  matching `setjoind.env`) in `/etc/setjoin/oci/recovery-store.env` (`0644` or
+  `0640 root:setjoin`), loaded by both `migrate` and `backup`. The separate
+  private `owner/db-credentials.env` contains the direct DB_OWNER_DSN and is
+  mounted read-only only during migration. Provide root-only recovery files
+  named `access`, `secret`, `hmac` and `encryption` under
+  `/etc/setjoin/oci/recovery` for `migrate`. Keep `/etc/setjoin/oci/backup`
+  separate for the `backup` profile service (which runs as `setjoin:setjoin` to
+  match the `0600` `/run/setjoin/control.sock` owned by `setjoin` inside
+  `runtime`):
   - `/etc/setjoin/oci/backup/backup.env`: host-private env file containing the
     direct read-only `setjoin_worker` `DB_BACKUP_DSN`, `MAILCTL_SERVER` (default
-    `http://127.0.0.1:8090`), and optional `MAILCTL_TOKEN` / `MAILCTL_API_KEY`.
+    `http://127.0.0.1:8090`, or the deployment's non-default gateway URL; no
+    competing Compose `environment` entry overrides it), and optional
+    `MAILCTL_TOKEN` / `MAILCTL_API_KEY`.
   - `/etc/setjoin/oci/backup/mailctl/config.yaml`: `0600` `setjoin:setjoin`
     operator `mailctl` config, mounted read-only at `/var/lib/setjoin/.mailctl`.
   - `/etc/setjoin/oci/backup/recovery/{access,secret,hmac,encryption}`: `0600`
@@ -55,7 +70,7 @@ this topology. Provide a matching service UID and writable search directory.
 docker compose -f deploy/oci/compose.yml --profile backup run --rm backup \
   backup create --pre-upgrade --json --reason "create pre-upgrade recovery point"
 docker compose -f deploy/oci/compose.yml --profile backup run --rm backup \
-  backup verify "$RECOVERY_SET_ID" --json
+  backup verify --json "$RECOVERY_SET_ID"
 docker compose -f deploy/oci/compose.yml --profile backup run --rm backup \
   backup record-restore-proof --file /run/proofs/restore-proof.json --json
 ```
