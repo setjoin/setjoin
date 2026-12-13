@@ -172,70 +172,27 @@ fn event(channel: &str, payload: impl serde::Serialize) -> Value {
     json!({"channel":channel,"payload":payload})
 }
 
-async fn receipts(owner: &Client) -> Result<Value, BoxError> {
-    Ok(json!(super::rows(owner,"SELECT to_jsonb(r)::text FROM rust_operation_receipts r WHERE family='F08' ORDER BY operation_id").await?))
-}
-
-async fn verify_receipts(
-    window: &admin::Window<'_>,
-    before: &Value,
-    effects: &mut Effects,
-    operation: Option<&str>,
-) -> Result<(), BoxError> {
-    let current = receipts(window.db).await?;
-    let old = before.as_array().ok_or("prior receipts")?;
-    let mut retained = vec![];
-    let mut added = vec![];
-    for row in current.as_array().ok_or("command receipts")? {
-        if old.iter().any(|r| r["operation_id"] == row["operation_id"]) {
-            retained.push(row);
-            continue;
-        }
-        let id = row["operation_id"].as_str().ok_or("operation ID")?;
-        if id == "00000000-0000-0000-0000-000000000000"
-            || operation.is_some_and(|op| id.replace('-', "") != op)
-        {
-            return Err("receipt does not identify the committed operation".into());
-        }
-        window.timestamp(&row["committed_at"]).await?;
-        added.push(row["command"].as_str().ok_or("receipt command")?);
-    }
-    check::same("prior receipts", before, &json!(retained))?;
-    added.sort();
-    effects.commands.sort();
-    if added != effects.commands {
-        return Err(format!("expected receipts {:?}, found {added:?}", effects.commands).into());
-    }
-    Ok(())
-}
-
 type CommitTask = tokio::task::JoinHandle<std::io::Result<CommitCut>>;
 async fn check_commit(
     reply: &admin::Reply,
     wire: &mut Option<CommitTask>,
     fault: Option<&str>,
-) -> Result<Option<String>, BoxError> {
+) -> Result<(), BoxError> {
+    if reply.headers.contains_key("x-operation-id") {
+        return Err("ordinary update returned an operation ID".into());
+    }
     let Some(cut) = wire.take() else {
-        return Ok(None);
+        return Ok(());
     };
     let actual = tokio::time::timeout(Duration::from_secs(10), cut).await???;
     if matches!(actual, CommitCut::AfterCommit) != (fault == Some("commit-after")) {
         return Err("commit cut on the wrong side of the transaction".into());
     }
-    let op = reply
-        .headers
-        .get("x-operation-id")
-        .ok_or("unknown result requires operation ID")?
-        .to_str()?;
-    if op.len() != 32 || !op.bytes().all(|v| v.is_ascii_hexdigit()) {
-        return Err("invalid operation ID".into());
-    }
     reply.with_headers(
         503,
         &check::problem(503, "", "operation outcome unknown"),
-        &[("x-operation-id", op)],
-    )?;
-    Ok(Some(op.to_owned()))
+        &[],
+    )
 }
 
 struct Harness {
@@ -382,7 +339,7 @@ impl Route<'_> {
     ) -> Result<(), BoxError> {
         let (db, owner, a, b) = (self.db, self.owner, self.actor, self.other);
         let (action, label, fault) = (self.action, self.label, self.fault);
-        let prior = receipts(owner).await?;
+        let prior = common::operation_receipts(owner).await?;
         let mut before = snapshot(owner, action, a, b).await?;
         let prior_intents = before.get("work_intents").cloned();
         let mut channels = Vec::<String>::new();
@@ -416,7 +373,7 @@ impl Route<'_> {
         } else {
             send.await?
         };
-        let operation = check_commit(&reply, &mut gateway.commit_wire, fault).await?;
+        check_commit(&reply, &mut gateway.commit_wire, fault).await?;
         let persisted = if let Some(wizard) = wizard.as_deref_mut() {
             wizard.settle(started).await?
         } else {
@@ -464,13 +421,13 @@ impl Route<'_> {
         }
         if let (Some(wizard), Some(state)) = (wizard, persisted) {
             wizard
-                .persisted(&state, &observed, &mut before, &after, &mut effects)
+                .persisted(&state, &observed, &mut before, &after)
                 .await?;
         }
         check::same("database", &before, &after)?;
         observed.verify(&effects.audit, &effects.alerts)?;
         check::same("notifications", &json!(effects.notify), &json!(seen))?;
-        verify_receipts(&observed, &prior, &mut effects, operation.as_deref()).await?;
+        assert_eq!(common::operation_receipts(observed.db).await?, prior);
         if fault.is_some() {
             // Listener::drain deletes only this attempt's new outbox rows.
             // Require every preexisting row to survive delivery unchanged.
@@ -573,20 +530,11 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F08'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
 
-    // Use local DB fixtures to abort exactly the last write, or prevent the
+    // Use local DB fixtures to abort the work insertion or prevent the
     // work notification from becoming durable. Never replace a reducer.
     let failure = match fault {
-        Some("statement-failure") => Some(("rust_operation_receipts", "NEW.family='F08'")),
+        Some("statement-failure") => Some(("work_items", "NEW.kind='updates.push_notify'")),
         Some("no-notify") => Some((
             "notify_intents",
             "NEW.channel='work' AND NEW.payload='updates.push_notify'",
@@ -703,7 +651,6 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
     for statement in &case.cleanup {
         owner.batch_execute(statement).await?;
     }
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F08' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
     owner
         .execute(
             "DELETE FROM admin_role_assignments WHERE user_id=$1",

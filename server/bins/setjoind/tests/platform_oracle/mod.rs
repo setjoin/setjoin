@@ -173,15 +173,6 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
         .query_one("SELECT coalesce(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F08'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
     let result = async {
         if is_config {
             owner
@@ -359,7 +350,7 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
                 } else {
                     None
                 };
-                let prior = commands(&owner).await?;
+                let prior = common::operation_receipts(&owner).await?;
                 let reply = admin::Reply::read(send(body.clone()).await?).await?;
                 let window = svc.collect().await?;
                 let mut notify = vec![];
@@ -418,17 +409,7 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
                     &state.json(),
                     &system::State::load(&owner).await?.json(),
                 )?;
-                let now = commands(&owner).await?;
-                let mut added: Vec<_> = now
-                    .iter()
-                    .filter(|(k, _)| !prior.contains_key(*k))
-                    .map(|(_, name)| name.as_str())
-                    .collect();
-                added.sort();
-                expected.commands.sort();
-                if added != expected.commands || now.len() != prior.len() + added.len() {
-                    return Err(format!("expected {:?}, received {added:?}", expected.commands).into());
-                }
+                assert_eq!(common::operation_receipts(&owner).await?, prior);
             }
             let metrics = common::send(
                 address,
@@ -471,7 +452,6 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
     if !old_runs.is_empty() {
         owner.execute("INSERT INTO backup_runs SELECT * FROM jsonb_populate_recordset(NULL::backup_runs,$1::text::jsonb)",&[&json!(old_runs).to_string()]).await?;
     }
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F08' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
     owner
         .execute(
             "DELETE FROM admin_role_assignments WHERE user_id=$1",
@@ -493,29 +473,14 @@ struct Effects {
     audit: Vec<Value>,
     alerts: Vec<Value>,
     notify: Vec<Value>,
-    commands: Vec<&'static str>,
 }
 
 impl Effects {
     fn denied(&mut self, path: &str, permission: &str) {
         self.audit.push(admin::denied(path, permission));
-        self.commands.push("console.denied");
     }
 }
 
-pub(super) async fn commands(
-    owner: &Client,
-) -> Result<std::collections::BTreeMap<String, String>, BoxError> {
-    Ok(owner
-        .query(
-            "SELECT operation_id::text,command FROM rust_operation_receipts WHERE family='F08'",
-            &[],
-        )
-        .await?
-        .into_iter()
-        .map(|r| (r.get(0), r.get(1)))
-        .collect())
-}
 pub mod jobs_storage;
 
 fn request_data(action: &str, label: &str) -> b::Wire {

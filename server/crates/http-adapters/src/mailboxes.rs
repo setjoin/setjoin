@@ -405,38 +405,11 @@ pub fn unknown_outcome(c: &RequestContext, id: &str) -> Response<Body> {
     setjoin_http_wire::response::unknown_outcome(c.identity.proto, id)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The permission proof admits only worker SQL, with projection before
+/// COMMIT. A worker-scoped write does not itself constitute a mail effect.
 pub async fn worker_write_contract<T, P>(
     worker: &WorkerPool,
-    proof: &setjoin_authz::principals::AdminPermissionProof,
-    command_name: &'static str,
-    contract: &'static setjoin_pg::SqlContract,
-    values: &[&(dyn setjoin_pg::ToSql + Sync)],
-    operation: [u8; 16],
-    project: P,
-) -> CommandOutcome<T, StatementFailure>
-where
-    P: FnOnce(&[setjoin_pg::Row]) -> Result<T, StatementFailure>,
-{
-    worker_write_contract_family(
-        worker,
-        proof,
-        setjoin_mailboxes::FAMILY,
-        command_name,
-        contract,
-        values,
-        operation,
-        project,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn worker_write_contract_family<T, P>(
-    worker: &WorkerPool,
     _proof: &setjoin_authz::principals::AdminPermissionProof,
-    family: &'static str,
-    command_name: &'static str,
     contract: &'static setjoin_pg::SqlContract,
     values: &[&(dyn setjoin_pg::ToSql + Sync)],
     operation: [u8; 16],
@@ -450,39 +423,12 @@ where
         Ok(tx) => tx,
         Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
     };
-    let op_hex = setjoin_pg::operation_hex(op);
-    let body: Result<T, StatementFailure> = async {
-        let rows = tx.query_contract(contract, values).await?;
-        let value = project(&rows)?;
-        tx.execute(
-            "INSERT INTO public.rust_operation_receipts(operation_id, family, command) \
-             VALUES ($1::text::uuid, $2, $3)",
-            &[
-                (&op_hex, setjoin_pg::Type::TEXT),
-                (&family, setjoin_pg::Type::TEXT),
-                (&command_name, setjoin_pg::Type::TEXT),
-            ],
-        )
-        .await?;
-        Ok(value)
-    }
-    .await;
+    let body = tx
+        .query_contract(contract, values)
+        .await
+        .and_then(|rows| project(&rows));
     match body {
-        Ok(value) => match tx.commit().await {
-            Ok(()) => CommandOutcome::Committed(value),
-            Err(e) => {
-                if let Some(code) = e.sqlstate.as_deref() {
-                    if setjoin_pg::commit_failure_observation(Some(code))
-                        == setjoin_contracts::command::CommitObservation::RolledBack
-                    {
-                        return CommandOutcome::RolledBack(Rejection::CommitRefused(
-                            code.to_owned(),
-                        ));
-                    }
-                }
-                CommandOutcome::Unknown { operation: op }
-            }
-        },
+        Ok(value) => tx.commit_outcome(op, value).await,
         Err(e) => {
             let _ = tx.rollback().await;
             CommandOutcome::RolledBack(Rejection::Body(e))
@@ -702,7 +648,6 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
                     match worker_write_contract(
                         &worker,
                         &proof,
-                        "mailbox.create",
                         &setjoin_mailboxes::sql::MAILBOX_CREATE,
                         &[&body.user_id, &email, &display, &quota, &scope],
                         operation,
@@ -741,7 +686,6 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
                     match worker_write_contract(
                         &worker,
                         &proof,
-                        "mailbox.update",
                         &setjoin_mailboxes::sql::MAILBOX_UPDATE,
                         &[
                             &mailbox,
@@ -791,7 +735,6 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
                     match worker_write_contract(
                         &worker,
                         &proof,
-                        "mailbox.delete",
                         &setjoin_mailboxes::sql::MAILBOX_DELETE,
                         &[&mailbox, &scope],
                         operation,
@@ -840,7 +783,6 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
                     match worker_write_contract(
                         &worker,
                         &proof,
-                        "folder.create",
                         &setjoin_mailboxes::sql::FOLDER_CREATE,
                         &[&mailbox, &scope, &body.parent_id, &body.name],
                         operation,
@@ -871,7 +813,6 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
                         worker_write_contract(
                             &worker,
                             &proof,
-                            "folder.update",
                             &setjoin_mailboxes::sql::FOLDER_UPDATE,
                             &[&mailbox, &scope, &folder, &body.name],
                             operation,
@@ -882,7 +823,6 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
                         worker_write_contract(
                             &worker,
                             &proof,
-                            "folder.delete",
                             &setjoin_mailboxes::sql::FOLDER_DELETE,
                             &[&mailbox, &scope, &folder],
                             operation,

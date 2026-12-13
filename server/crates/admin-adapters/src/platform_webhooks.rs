@@ -35,11 +35,9 @@ impl PlatformWebhooksWorkerPort for GatewayWebhooksWorker {
                 return Err(());
             };
             let sealed = sealed.to_vec();
-            Ok(crate::mailboxes::worker_write_contract_family(
+            Ok(crate::mailboxes::worker_write_contract(
                 worker_exec,
                 admin,
-                setjoin_platform::FAMILY,
-                "webhook_create",
                 &platform_sql::WEBHOOKS_CREATE,
                 &[&owner, &url, &sealed, &key_id, &types_json, &scope],
                 operation,
@@ -60,11 +58,9 @@ impl PlatformWebhooksWorkerPort for GatewayWebhooksWorker {
             let Some(worker_exec) = self.0.as_ref() else {
                 return Err(());
             };
-            Ok(crate::mailboxes::worker_write_contract_family(
+            Ok(crate::mailboxes::worker_write_contract(
                 worker_exec,
                 admin,
-                setjoin_platform::FAMILY,
-                "webhook_delete",
                 &platform_sql::WEBHOOKS_DELETE,
                 &[&sub_id, &owner],
                 operation,
@@ -93,11 +89,9 @@ impl PlatformWebhooksWorkerPort for GatewayWebhooksWorker {
                 return Err(());
             };
             let sealed_new = sealed_new.to_vec();
-            Ok(crate::mailboxes::worker_write_contract_family(
+            Ok(crate::mailboxes::worker_write_contract(
                 worker_exec,
                 admin,
-                setjoin_platform::FAMILY,
-                "webhook_rotate_secret",
                 &platform_sql::WEBHOOKS_ROTATE_UPDATE,
                 &[
                     &sub_id,

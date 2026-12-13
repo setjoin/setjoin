@@ -1,7 +1,7 @@
 //! Verify the public auth administrator routes with the native listener and
 //! real administrative audit writes. All fixtures are local to this database.
+use super::admin_token;
 use super::terms::{expand, whole_window};
-use super::{admin_token, commands};
 use crate::common::admin_cases as admin;
 use crate::common::{self, BoxError};
 use hyper::{Request, Response};
@@ -168,15 +168,6 @@ pub async fn run(label: &str) -> Result<(), BoxError> {
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts: Vec<String> = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F08'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect();
 
     let result = async {
         let patient = std::time::Duration::from_secs(30);
@@ -234,7 +225,7 @@ pub async fn run(label: &str) -> Result<(), BoxError> {
         let server = tokio::spawn(gateway.serve(listener));
 
         let outcome = async {
-            let before = commands(&owner).await?;
+            let before = common::operation_receipts(&owner).await?;
             let started = admin::Window::open(&db, &owner).await?;
             if let Some(spend) = case.burst {
                 whole_window(900).await?;
@@ -318,17 +309,7 @@ pub async fn run(label: &str) -> Result<(), BoxError> {
                 _ => return Err("unknown auth-admin assertion".into()),
             }
             observed.verify(&audits, &[])?;
-            let after = commands(&owner).await?;
-            let added: Vec<_> = after
-                .iter()
-                .filter(|(id, _)| !before.contains_key(*id))
-                .map(|(_, v)| v.as_str())
-                .collect();
-            if added != vec!["console.denied"; audits.len()]
-                || before.iter().any(|(id, cmd)| after.get(id) != Some(cmd))
-            {
-                return Err("unexpected administrative receipts".into());
-            }
+            assert_eq!(common::operation_receipts(&owner).await?, before);
             let metrics = common::send(
                 address,
                 Request::get("/_gateway/metrics").body(common::full(""))?,
@@ -346,12 +327,6 @@ pub async fn run(label: &str) -> Result<(), BoxError> {
     }
     .await;
 
-    owner
-        .execute(
-            "DELETE FROM rust_operation_receipts WHERE family='F08' AND operation_id::text<>ALL($1)",
-            &[&receipts],
-        )
-        .await?;
     owner
         .execute(
             "DELETE FROM admin_role_assignments WHERE user_id=$1",

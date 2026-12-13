@@ -353,11 +353,9 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
                         return full(400, "no fields to update");
                     }
                     let disabling = req.enabled == Some(false);
-                    match crate::mailboxes::worker_write_contract_family(
+                    match crate::mailboxes::worker_write_contract(
                         &worker,
                         &admin_proof,
-                        setjoin_admin_identity::FAMILY,
-                        "user.update",
                         &setjoin_admin_identity::sql::USER_UPDATE,
                         &[
                             &actor_id,
@@ -421,11 +419,9 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
                         }
                         Ok(false) => {}
                     }
-                    match crate::mailboxes::worker_write_contract_family(
+                    match crate::mailboxes::worker_write_contract(
                         &worker,
                         &admin_proof,
-                        setjoin_admin_identity::FAMILY,
-                        "user.delete",
                         &setjoin_admin_identity::sql::USER_DELETE,
                         &[&actor_id, &target, &scope],
                         operation,
@@ -846,11 +842,9 @@ async fn import(
             fail(&mut failed, row, &email, "database error");
             continue;
         };
-        match crate::mailboxes::worker_write_contract_family(
+        match crate::mailboxes::worker_write_contract(
             worker,
             admin,
-            setjoin_admin_identity::FAMILY,
-            "user.import.row",
             &setjoin_admin_identity::sql::USER_IMPORT_ROW,
             &[
                 &canonical,

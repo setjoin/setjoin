@@ -31,12 +31,6 @@ impl Kind {
             Kind::Ad => "AD sync config",
         }
     }
-    pub fn command(self) -> &'static str {
-        match self {
-            Kind::Ldap => "ldap_config_set",
-            Kind::Ad => "ad_config_set",
-        }
-    }
 }
 
 /// Go `validatePrefixedStringConfig(req, "ldap_sync_")`.
@@ -64,7 +58,6 @@ pub struct PreparedConfig {
     pub texts: Vec<String>,
     pub flags: Vec<bool>,
     pub description: &'static str,
-    pub command: &'static str,
 }
 
 /// Seal secrets (or verify preserved redacted secrets via `AdminReadTx`) and prepare
@@ -111,7 +104,6 @@ pub async fn prepare_config(
         texts,
         flags,
         description: kind.description(),
-        command: kind.command(),
     })
 }
 

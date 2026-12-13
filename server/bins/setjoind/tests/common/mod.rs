@@ -36,6 +36,20 @@ use tokio::net::TcpListener;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+/// Compare the complete set in an isolated test database. Filtering on legacy
+/// family labels would miss an ordinary write under a new label.
+pub async fn operation_receipts(owner: &tokio_postgres::Client) -> Result<Vec<String>, BoxError> {
+    owner
+        .query(
+            "SELECT to_jsonb(r)::text FROM public.rust_operation_receipts r ORDER BY operation_id",
+            &[],
+        )
+        .await?
+        .into_iter()
+        .map(|row| row.try_get(0).map_err(Into::into))
+        .collect()
+}
+
 /// Scope a reversible read failure to one request against the private lane database.
 /// Restore the schema before the caller checks the response and the database state.
 pub async fn with_read_fixture<T>(

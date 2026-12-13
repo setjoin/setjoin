@@ -299,7 +299,6 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                     &admin,
                     &db::sql::EXPORT_AUTHORIZE,
                     &[&actor_id, &case, &ids, &original_json, &ip],
-                    "export.authorize",
                     operation,
                 )
                 .await
@@ -333,7 +332,7 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                             .unwrap_or(("500", "export audit could not be persisted"));
                         problem(code.parse().unwrap_or(500), message, &c, &id)
                     }
-                    CommandOutcome::Unknown { .. } => unknown(operation, &c, &id),
+                    CommandOutcome::Unknown { .. } => unknown(&c, &id),
                     CommandOutcome::RolledBack(_) => {
                         problem(500, "export audit could not be persisted", &c, &id)
                     }
@@ -367,7 +366,6 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                     &admin,
                     &db::sql::SEARCH_START,
                     &[&actor_id, &name, &query, &case],
-                    "search.start",
                     operation,
                 )
                 .await
@@ -388,7 +386,7 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                             id,
                         )
                     }
-                    CommandOutcome::Unknown { .. } => unknown(operation, &c, &id),
+                    CommandOutcome::Unknown { .. } => unknown(&c, &id),
                     CommandOutcome::RolledBack(_) => {
                         problem(500, "failed to create search", &c, &id)
                     }
@@ -418,11 +416,6 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                     &admin,
                     &db::sql::MESSAGE_HOLD,
                     &[&actor_id, &ids, &hold, &ip],
-                    if hold {
-                        "message.hold"
-                    } else {
-                        "message.release"
-                    },
                     operation,
                 )
                 .await
@@ -458,7 +451,7 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                             id,
                         )
                     }
-                    CommandOutcome::Unknown { .. } => unknown(operation, &c, &id),
+                    CommandOutcome::Unknown { .. } => unknown(&c, &id),
                     CommandOutcome::RolledBack(_) => problem(500, "database error", &c, &id),
                 }
             } else if create {
@@ -482,7 +475,7 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                     CommandOutcome::Committed(n) => {
                         json_response(201, format!("{{\"id\":{n}}}\n"), &c, id)
                     }
-                    CommandOutcome::Unknown { .. } => unknown(operation, &c, &id),
+                    CommandOutcome::Unknown { .. } => unknown(&c, &id),
                     CommandOutcome::RolledBack(_) => problem(500, "database error", &c, &id),
                 }
             } else if close {
@@ -507,7 +500,7 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                     CommandOutcome::Committed(false) => {
                         problem(404, "case not found or already closed", &c, &id)
                     }
-                    CommandOutcome::Unknown { .. } => unknown(operation, &c, &id),
+                    CommandOutcome::Unknown { .. } => unknown(&c, &id),
                     CommandOutcome::RolledBack(_) => problem(500, "database error", &c, &id),
                 }
             } else if associate {
@@ -538,7 +531,7 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                         &c,
                         &id,
                     ),
-                    CommandOutcome::Unknown { .. } => unknown(operation, &c, &id),
+                    CommandOutcome::Unknown { .. } => unknown(&c, &id),
                     CommandOutcome::RolledBack(_) => problem(500, "database error", &c, &id),
                 }
             } else if delete {
@@ -550,7 +543,7 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                     CommandOutcome::Committed(false) => {
                         problem(409, "case not found or has associated searches", &c, &id)
                     }
-                    CommandOutcome::Unknown { .. } => unknown(operation, &c, &id),
+                    CommandOutcome::Unknown { .. } => unknown(&c, &id),
                     CommandOutcome::RolledBack(_) => problem(500, "database error", &c, &id),
                 }
             } else if update {
@@ -577,7 +570,7 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                 {
                     CommandOutcome::Committed(true) => empty(&c, id),
                     CommandOutcome::Committed(false) => problem(404, "case not found", &c, &id),
-                    CommandOutcome::Unknown { .. } => unknown(operation, &c, &id),
+                    CommandOutcome::Unknown { .. } => unknown(&c, &id),
                     CommandOutcome::RolledBack(_) => problem(500, "database error", &c, &id),
                 }
             } else if list {
@@ -603,17 +596,15 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
     }
 }
 /// Execute an RBAC-proved cross-tenant `SqlScope::WorkerBypass` compliance command
-/// returning a single text value on `WorkerPool` (`BYPASSRLS`) with a durable
-/// `rust_operation_receipts` row.
+/// returning a single text value before COMMIT.
 async fn worker_text_command(
     worker: &WorkerPool,
-    _admin: &setjoin_authz::principals::AdminPermissionProof,
+    admin: &setjoin_authz::principals::AdminPermissionProof,
     contract: &'static setjoin_pg::SqlContract,
     values: &[&(dyn setjoin_pg::ToSql + Sync)],
-    cmd: &'static str,
     operation: [u8; 16],
 ) -> CommandOutcome<String, setjoin_pg::StatementFailure> {
-    worker_contract_command(worker, _admin, contract, values, cmd, operation, |rows| {
+    crate::mailboxes::worker_write_contract(worker, admin, contract, values, operation, |rows| {
         rows.first()
             .and_then(|r| r.try_get::<_, String>(0).ok())
             .ok_or_else(|| setjoin_pg::StatementFailure {
@@ -626,17 +617,15 @@ async fn worker_text_command(
 }
 
 /// Execute an RBAC-proved cross-tenant `SqlScope::WorkerBypass` compliance command
-/// returning a single `i64` value on `WorkerPool` (`BYPASSRLS`) with a durable
-/// `rust_operation_receipts` row.
+/// returning a single `i64` value before COMMIT.
 async fn worker_i64_command(
     worker: &WorkerPool,
-    _admin: &setjoin_authz::principals::AdminPermissionProof,
+    admin: &setjoin_authz::principals::AdminPermissionProof,
     contract: &'static setjoin_pg::SqlContract,
     values: &[&(dyn setjoin_pg::ToSql + Sync)],
-    cmd: &'static str,
     operation: [u8; 16],
 ) -> CommandOutcome<i64, setjoin_pg::StatementFailure> {
-    worker_contract_command(worker, _admin, contract, values, cmd, operation, |rows| {
+    crate::mailboxes::worker_write_contract(worker, admin, contract, values, operation, |rows| {
         rows.first()
             .and_then(|r| r.try_get::<_, i64>(0).ok())
             .ok_or_else(|| setjoin_pg::StatementFailure {
@@ -646,58 +635,6 @@ async fn worker_i64_command(
             })
     })
     .await
-}
-
-async fn worker_contract_command<T, P>(
-    worker: &WorkerPool,
-    _admin: &setjoin_authz::principals::AdminPermissionProof,
-    contract: &'static setjoin_pg::SqlContract,
-    values: &[&(dyn setjoin_pg::ToSql + Sync)],
-    cmd: &'static str,
-    operation: [u8; 16],
-    project: P,
-) -> CommandOutcome<T, setjoin_pg::StatementFailure>
-where
-    P: FnOnce(Vec<setjoin_pg::Row>) -> Result<T, setjoin_pg::StatementFailure>,
-{
-    let op = setjoin_contracts::ids::OperationId(operation);
-    let mut tx = match worker.begin_read_write().await {
-        Ok(tx) => tx,
-        Err(e) => return CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e)),
-    };
-    let op_hex = setjoin_pg::operation_hex(op);
-    let body: Result<T, setjoin_pg::StatementFailure> = async {
-        let rows = tx.query_contract(contract, values).await?;
-        let out = project(rows)?;
-        tx.execute(
-            "INSERT INTO public.rust_operation_receipts(operation_id, family, command) \
-             VALUES ($1::text::uuid, $2, $3)",
-            &[
-                (&op_hex, setjoin_pg::Type::TEXT),
-                (&db::FAMILY, setjoin_pg::Type::TEXT),
-                (&cmd, setjoin_pg::Type::TEXT),
-            ],
-        )
-        .await?;
-        Ok(out)
-    }
-    .await;
-    match body {
-        Ok(value) => match tx.commit().await {
-            Ok(()) => CommandOutcome::Committed(value),
-            Err(e) => {
-                if e.sqlstate.is_none() {
-                    CommandOutcome::Unknown { operation: op }
-                } else {
-                    CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e))
-                }
-            }
-        },
-        Err(e) => {
-            let _ = tx.rollback().await;
-            CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e))
-        }
-    }
 }
 
 pub fn problem(status: u16, detail: &str, c: &RequestContext, id: &str) -> Response<Body> {
@@ -738,13 +675,8 @@ pub(crate) fn json_response(
     *r.status_mut() = hyper::StatusCode::from_u16(status).expect("status");
     r
 }
-pub(crate) fn unknown(operation: [u8; 16], c: &RequestContext, id: &str) -> Response<Body> {
-    let mut r = problem(503, "operation outcome unknown", c, id);
-    r.headers_mut().insert(
-        "x-operation-id",
-        crate::jmap::reply::hex(&operation).parse().expect("hex"),
-    );
-    r
+pub(crate) fn unknown(c: &RequestContext, id: &str) -> Response<Body> {
+    problem(503, "operation outcome unknown", c, id)
 }
 
 fn case_id(r: &Request<Body>) -> Option<i64> {

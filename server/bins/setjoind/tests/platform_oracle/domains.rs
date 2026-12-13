@@ -1,7 +1,7 @@
 //! Live domain contracts. Seed above concurrent sequence offsets and
 //! exercise the original IDs directly, including padded route parameters.
 use super::terms::Case;
-use super::{terms::RequestCheck, Effects};
+use super::terms::RequestCheck;
 use crate::common::BoxError;
 use serde_json::{json, Value};
 
@@ -281,7 +281,7 @@ fn domain(row: &Value) -> Value {
 }
 
 impl RequestCheck<'_> {
-    pub(super) async fn domains(&self, state: &mut Value, e: &mut Effects) -> Result<(), BoxError> {
+    pub(super) async fn domains(&self, state: &mut Value) -> Result<(), BoxError> {
         let Self {
             reply,
             actor,
@@ -359,17 +359,9 @@ impl RequestCheck<'_> {
                 return error(400, "invalid JSON")
             }
             "missing" | "zero" | "negative" | "zero-id" | "negative-id" => {
-                if action != "domains-get" {
-                    e.commands.push(if delete {
-                        "domain_delete"
-                    } else {
-                        "domain_update"
-                    });
-                }
                 return error(404, "domain not found");
             }
             "repeat" if delete && self.again => {
-                e.commands.push("domain_delete");
                 return error(404, "domain not found");
             }
             "primary" if action == "domains-update" => return error(409, "domain already exists"),
@@ -396,7 +388,6 @@ impl RequestCheck<'_> {
         if delete {
             reply.empty(204)?;
             rows.retain(|v| v["id"] != id && v["domain_id"] != id);
-            e.commands.push("domain_delete");
             return Ok(());
         }
         if action == "domains-get" {
@@ -414,14 +405,12 @@ impl RequestCheck<'_> {
         let now = self.window.timestamp(&saved["updated_at"]).await?;
         if create {
             reply.expect(201, &json!({"id":id}))?;
-            e.commands.push("domain_create");
             rows.push(json!({"id":id,"is_primary":false,"is_local":false,"catch_all_mailbox_id":null,"dkim_key_expires_at":null,
       "dkim_private_key_enc":null,"dkim_selector":null,"dmarc_pct":100,"dmarc_policy":"none","dmarc_rua":null,"dmarc_ruf":null,
       "max_message_bytes":52428800,"mta_sts_policy":"none","quota_bytes":null,"sandbox_action":"quarantine",
       "sandbox_enabled":false,"sandbox_file_types":"*","spf_record":null,"created_at":now}));
         } else {
             reply.empty(204)?;
-            e.commands.push("domain_update");
         }
         let expected = rows
             .iter_mut()

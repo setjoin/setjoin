@@ -276,7 +276,6 @@ impl RequestCheck<'_> {
                 row["ip"] = json!("127.0.0.1");
                 row["notes"] = json!("apps.manage");
                 e.audit.push(row);
-                e.commands.push("reason_missing");
                 return self.fail(400, "reason_required");
             }
             "unknown-app" | "unknown-app-bad-body" | "unknown-app-bad-operation" => {
@@ -351,7 +350,6 @@ impl RequestCheck<'_> {
             audit["notes"] = json!("recover it");
             audit["after_state"] = json!({"generation":3,"operationId":OP,"recoveredState":state});
             e.audit.push(audit);
-            e.commands.push("office_app_operation_recover_request");
             (OP, state, 3)
         } else {
             let saved = &self.after[0];
@@ -363,7 +361,6 @@ impl RequestCheck<'_> {
             if self.again {
                 return Ok(());
             }
-            e.commands.push("office_app_operation_request");
             let input: Value = serde_json::from_str(&self.case.body)?;
             let mut request = input["request"].clone();
             request["providerId"] = json!("collabora");

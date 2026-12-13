@@ -416,11 +416,9 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     let Some(worker_exec) = worker.as_ref() else {
                         return full(500, "database error");
                     };
-                    match crate::mailboxes::worker_write_contract_family(
+                    match crate::mailboxes::worker_write_contract(
                         worker_exec,
                         &admin_proof,
-                        setjoin_admin_identity::FAMILY,
-                        "department.create",
                         &setjoin_admin_identity::sql::DEPARTMENT_CREATE,
                         &[&actor_id, &name, &body.parent_id, &ldap_ou, &grant_domain],
                         operation,
@@ -450,11 +448,9 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     let Some(worker_exec) = worker.as_ref() else {
                         return full(500, "database error");
                     };
-                    match crate::mailboxes::worker_write_contract_family(
+                    match crate::mailboxes::worker_write_contract(
                         worker_exec,
                         &admin_proof,
-                        setjoin_admin_identity::FAMILY,
-                        "department.update",
                         &setjoin_admin_identity::sql::DEPARTMENT_UPDATE,
                         &[
                             &actor_id,
@@ -483,11 +479,9 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     let Some(worker_exec) = worker.as_ref() else {
                         return full(500, "database error");
                     };
-                    match crate::mailboxes::worker_write_contract_family(
+                    match crate::mailboxes::worker_write_contract(
                         worker_exec,
                         &admin_proof,
-                        setjoin_admin_identity::FAMILY,
-                        "department.delete",
                         &setjoin_admin_identity::sql::DEPARTMENT_DELETE,
                         &[&actor_id, &department, &grant_domain],
                         operation,
@@ -511,11 +505,9 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     let Some(worker_exec) = worker.as_ref() else {
                         return full(500, "database error");
                     };
-                    match crate::mailboxes::worker_write_contract_family(
+                    match crate::mailboxes::worker_write_contract(
                         worker_exec,
                         &admin_proof,
-                        setjoin_admin_identity::FAMILY,
-                        "department.assign_user",
                         &setjoin_admin_identity::sql::DEPARTMENT_ASSIGN_USER,
                         &[&actor_id, &body.user_id, &dept, &grant_domain],
                         operation,

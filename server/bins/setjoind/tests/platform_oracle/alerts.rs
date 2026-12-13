@@ -305,7 +305,6 @@ impl RequestCheck<'_> {
                 return self.fail(400, &format!("config key not writable via alerts API: {k}"));
             }
             self.reply.empty(204)?;
-            e.commands.push("alert_config_set");
             for (key, raw) in fields {
                 let value: String = self
                     .window
@@ -329,8 +328,6 @@ impl RequestCheck<'_> {
             let name = serde_json::from_str::<Value>(&self.case.body)?["checkName"].take();
             let ack = action == "alerts-ack";
             self.reply.empty(204)?;
-            e.commands
-                .push(if ack { "alert_ack" } else { "alert_unsuppress" });
             if let Some(row) = rows.iter_mut().find(|r| r["check_name"] == name) {
                 let saved = latest
                     .iter()

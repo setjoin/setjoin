@@ -75,63 +75,33 @@ impl MailSecurityWorkerPort for GatewayMailSecurityWorkerPort<'_> {
         operation: [u8; 16],
     ) -> DomainFuture<'a, CommandOutcome<bool, StatementFailure>> {
         Box::pin(async move {
-            let (cmd, contract) = action.contract();
-            let op = setjoin_contracts::ids::OperationId(operation);
-            let mut tx = match self.worker.begin_read_write().await {
-                Ok(tx) => tx,
-                Err(e) => return CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e)),
+            let actor = admin.actor().get();
+            let queue: &[&(dyn setjoin_pg::ToSql + Sync)] = &[&target];
+            let scoped: &[&(dyn setjoin_pg::ToSql + Sync)] = &[&actor, &target];
+            let args = if matches!(action, Moderation::Queue { .. }) {
+                queue
+            } else {
+                scoped
             };
-            let op_hex = setjoin_pg::operation_hex(op);
-            let body: Result<bool, StatementFailure> = async {
-                let rows = match action {
-                    Moderation::Queue { .. } => tx.query_contract(contract, &[&target]).await?,
-                    _ => {
-                        tx.query_contract(contract, &[&admin.actor().get(), &target])
-                            .await?
+            crate::mailboxes::worker_write_contract(
+                &self.worker,
+                admin,
+                action.contract(),
+                args,
+                operation,
+                |rows| {
+                    match rows {
+                        [row] => row.try_get::<_, bool>(0).ok(),
+                        _ => None,
                     }
-                };
-                let ok: bool = rows
-                    .first()
-                    .and_then(|r| r.try_get(0).ok())
                     .ok_or_else(|| StatementFailure {
                         sqlstate: None,
                         hint: None,
                         message: "invalid mail security result".into(),
-                    })?;
-                tx.execute(
-                    "INSERT INTO public.rust_operation_receipts(operation_id, family, command) \
-                     VALUES ($1::text::uuid, $2, $3)",
-                    &[
-                        (&op_hex, setjoin_pg::Type::TEXT),
-                        (&setjoin_mail_security::FAMILY, setjoin_pg::Type::TEXT),
-                        (&cmd, setjoin_pg::Type::TEXT),
-                    ],
-                )
-                .await?;
-                Ok(ok)
-            }
-            .await;
-            match body {
-                Ok(ok) => match tx.commit().await {
-                    Ok(()) => CommandOutcome::Committed(ok),
-                    Err(e) => {
-                        if let Some(code) = e.sqlstate.as_deref() {
-                            if setjoin_pg::commit_failure_observation(Some(code))
-                                == setjoin_contracts::command::CommitObservation::RolledBack
-                            {
-                                return CommandOutcome::RolledBack(
-                                    setjoin_pg::Rejection::CommitRefused(e.message),
-                                );
-                            }
-                        }
-                        CommandOutcome::Unknown { operation: op }
-                    }
+                    })
                 },
-                Err(e) => {
-                    let _ = tx.rollback().await;
-                    CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e))
-                }
-            }
+            )
+            .await
         })
     }
 

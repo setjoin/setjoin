@@ -183,7 +183,6 @@ impl RequestCheck<'_> {
             audit["notes"] = json!("");
             audit["ip"] = json!("127.0.0.1");
             e.audit.push(audit);
-            e.commands.push("federation_peers_list");
             return self.reply.expect(200, &json!(peers));
         }
         let delete = self.action == "federation-delete";
@@ -239,7 +238,6 @@ impl RequestCheck<'_> {
             let mut audit = event("federation.peer_delete");
             audit["after_state"] =
                 json!({"domain":domain,"reapedInboxRows":0,"reapedOutboxRows":if reap{2}else{0}});
-            e.commands.push("federation_peer_delete");
             (audit, domain.to_string())
         } else {
             let input: Value = serde_json::from_str(&self.case.body)?;
@@ -271,7 +269,6 @@ impl RequestCheck<'_> {
             }
             let mut audit = event("federation.peer_set");
             audit["after_state"] = json!({"domain":domain,"enabled":enabled,"scope":input["scope"],"anchorFingerprint":format!("{:x}",Sha256::digest(anchor.as_bytes()))});
-            e.commands.push("federation_peer_set");
             (audit, domain)
         };
         audit["notes"] = json!(domain);

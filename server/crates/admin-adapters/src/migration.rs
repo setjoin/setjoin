@@ -397,7 +397,6 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                     match worker_write_contract(
                         worker_pool_exec,
                         &proof,
-                        "migration.job.delete",
                         &setjoin_mailboxes::sql::MIGRATION_JOB_DELETE,
                         &[&job],
                         operation,
@@ -458,7 +457,6 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                     match worker_write_contract(
                         worker_pool_exec,
                         &proof,
-                        "migration.source.delete",
                         &setjoin_mailboxes::sql::MIGRATION_CONFIG_DELETE,
                         &[&key],
                         operation,
@@ -907,7 +905,6 @@ async fn save(
     match worker_write_contract(
         worker,
         proof,
-        "migration.source.save",
         &setjoin_mailboxes::sql::MIGRATION_CONFIG_UPSERT,
         &[&key, &value, &sealed],
         operation,
@@ -1050,7 +1047,6 @@ async fn start(
         match worker_write_contract(
             &runner.worker,
             proof,
-            "migration.job.start",
             &setjoin_mailboxes::sql::MIGRATION_INSERT_JOB,
             &[&target_user, &body.source_type, &sealed_slice, &mailbox],
             op,

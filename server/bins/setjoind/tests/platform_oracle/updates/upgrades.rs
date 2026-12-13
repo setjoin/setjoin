@@ -50,7 +50,6 @@ impl Attempt<'_> {
                 row["ip"] = json!("127.0.0.1");
                 row["notes"] = json!("system.upgrade");
                 effects.audit.push(row);
-                effects.commands.push("reason_missing");
                 invalid("reason_required")
             }
             (_, "zero" | "word" | "huge" | "padded") => invalid("invalid upgrade intent id"),
@@ -203,7 +202,6 @@ impl Attempt<'_> {
         // The reducer returns the prior result without auditing on an
         // identical retry. The admin transaction rolls back that no-op.
         if !self.repeat {
-            effects.commands.push("upgrade_recovery_set_record");
             let recorded = self
                 .window
                 .timestamp(&self.after["upgrade_recovery_sets"][0]["recorded_at"])
@@ -264,7 +262,6 @@ impl Attempt<'_> {
                 .push(proof);
         }
         // This reducer records both attempts, while the proof itself stays unique.
-        effects.commands.push("upgrade_restore_proof_record");
         let result = json!({"proofId":PROOF_ID,"recoverySetId":SET_ID,"targetId":"target-1","provedAt":proved});
         let mut row = admin::audit(
             self.actor.user,

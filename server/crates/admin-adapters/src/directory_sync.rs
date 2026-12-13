@@ -714,59 +714,42 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
 
 async fn save_prepared_config(
     worker: &WorkerPool,
-    _admin: &setjoin_authz::principals::AdminPermissionProof,
+    admin: &setjoin_authz::principals::AdminPermissionProof,
     prepared: &setjoin_directory_sync::ldap::admin::PreparedConfig,
     operation: [u8; 16],
 ) -> CommandOutcome<(), setjoin_pg::StatementFailure> {
-    let op = setjoin_contracts::ids::OperationId(operation);
     if prepared.keys.is_empty() {
         return CommandOutcome::Committed(());
     }
-    let mut tx = match worker.begin_read_write().await {
-        Ok(tx) => tx,
-        Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
-    };
-    let op_hex = setjoin_pg::operation_hex(op);
-    let body: Result<(), setjoin_pg::StatementFailure> = async {
-        tx.query_contract(
-            &setjoin_directory_sync::sql::CONFIG_UPSERT_BATCH_ENCRYPTED,
-            &[
-                &prepared.keys,
-                &prepared.texts,
-                &prepared.flags,
-                &prepared.description,
-            ],
-        )
-        .await?;
-        tx.execute(
-            "INSERT INTO public.rust_operation_receipts(operation_id, family, command) \
-             VALUES ($1::text::uuid, $2, $3)",
-            &[
-                (&op_hex, setjoin_pg::Type::TEXT),
-                (&setjoin_directory_sync::FAMILY, setjoin_pg::Type::TEXT),
-                (&prepared.command, setjoin_pg::Type::TEXT),
-            ],
-        )
-        .await?;
-        Ok(())
-    }
-    .await;
-    match body {
-        Ok(()) => match tx.commit().await {
-            Ok(()) => CommandOutcome::Committed(()),
-            Err(e) => {
-                if e.sqlstate.is_none() {
-                    CommandOutcome::Unknown { operation: op }
-                } else {
-                    CommandOutcome::RolledBack(Rejection::Statement(e))
-                }
+    crate::mailboxes::worker_write_contract(
+        worker,
+        admin,
+        &setjoin_directory_sync::sql::CONFIG_UPSERT_BATCH_ENCRYPTED,
+        &[
+            &prepared.keys,
+            &prepared.texts,
+            &prepared.flags,
+            &prepared.description,
+        ],
+        operation,
+        |rows| match rows {
+            [row]
+                if row
+                    .try_get::<_, i64>(0)
+                    .ok()
+                    .and_then(|n| usize::try_from(n).ok())
+                    == Some(prepared.keys.len()) =>
+            {
+                Ok(())
             }
+            _ => Err(setjoin_pg::StatementFailure {
+                sqlstate: None,
+                hint: None,
+                message: "unexpected directory configuration update count".into(),
+            }),
         },
-        Err(e) => {
-            let _ = tx.rollback().await;
-            CommandOutcome::RolledBack(Rejection::Statement(e))
-        }
-    }
+    )
+    .await
 }
 
 fn code(error: &Rejection<setjoin_pg::StatementFailure>) -> Option<&str> {

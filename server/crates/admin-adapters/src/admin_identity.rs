@@ -407,11 +407,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                             let Some(worker_exec) = worker.as_ref() else {
                                 return db();
                             };
-                            match crate::mailboxes::worker_write_contract_family(
+                            match crate::mailboxes::worker_write_contract(
                                 worker_exec,
                                 &admin_proof,
-                                setjoin_admin_identity::FAMILY,
-                                "user.alias.add",
                                 &setjoin_admin_identity::sql::USER_ALIAS_ADD,
                                 &[&mailbox, &user, &scope, &email, &enforce_domain],
                                 operation,
@@ -455,11 +453,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                             let Some(worker_exec) = worker.as_ref() else {
                                 return db();
                             };
-                            match crate::mailboxes::worker_write_contract_family(
+                            match crate::mailboxes::worker_write_contract(
                                 worker_exec,
                                 &admin_proof,
-                                setjoin_admin_identity::FAMILY,
-                                "user.quota.set",
                                 &setjoin_admin_identity::sql::USER_QUOTA_SET,
                                 &[&user, &scope, &bytes, &day],
                                 operation,
@@ -484,11 +480,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                     let Some(worker_exec) = worker.as_ref() else {
                         return db();
                     };
-                    match crate::mailboxes::worker_write_contract_family(
+                    match crate::mailboxes::worker_write_contract(
                         worker_exec,
                         &admin_proof,
-                        setjoin_admin_identity::FAMILY,
-                        "user.alias.remove",
                         &setjoin_admin_identity::sql::USER_ALIAS_REMOVE,
                         &[&alias, &user, &scope],
                         operation,
@@ -575,11 +569,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                     let Some(worker_exec) = worker.as_ref() else {
                         return internal();
                     };
-                    match crate::mailboxes::worker_write_contract_family(
+                    match crate::mailboxes::worker_write_contract(
                         worker_exec,
                         &admin_proof,
-                        setjoin_admin_identity::FAMILY,
-                        "user.app_access.set",
                         &setjoin_admin_identity::sql::USER_APP_ACCESS_SET,
                         &[&user, &app, &body.enabled, &actor_id, &scope],
                         operation,

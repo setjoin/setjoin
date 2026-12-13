@@ -301,7 +301,6 @@ impl<S: ObjectStore> Importer<'_, S> {
         match worker_write_contract(
             self.worker,
             self.proof,
-            "mailbox.import_message",
             &setjoin_mailboxes::sql::IMPORT_MESSAGE,
             &[
                 &self.mailbox,

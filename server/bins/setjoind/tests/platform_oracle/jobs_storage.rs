@@ -1,6 +1,6 @@
 //! Native HTTP, worker, database and object-store checks for jobs and storage.
 //! Every request runs in a dedicated clone. Verify each retry independently.
-use super::{admin_token, commands, Effects, SERIAL};
+use super::{admin_token, Effects, SERIAL};
 use crate::common::admin_cases as admin;
 use crate::common::{self, BoxError};
 use hyper::{Request, Response};
@@ -460,15 +460,6 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F08'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
     let migration_target = if matches!(
         action,
         "storage-migration-start" | "storage-migration-cancel"
@@ -781,7 +772,7 @@ let adapter=PlatformJobsRoute { tx_factory: crate::common::tx_factory_with(&exec
             };
 
             for turn in 0..=usize::from(label == "repeat") {
-                let prior = commands(&owner).await?;
+                let prior = common::operation_receipts(&owner).await?;
                 let before = effects(&owner).await?;
                 let started = admin::Window::open(&db, &owner).await?;
                 let response = common::send(address, build()?).await;
@@ -878,21 +869,11 @@ let adapter=PlatformJobsRoute { tx_factory: crate::common::tx_factory_with(&exec
                 ) {
                     test.history().await?;
                 } else {
-                    test.storage(&mut state, &mut expected).await?;
+                    test.storage(&mut state).await?;
                 }
                 check::same(case.table, &state, &after)?;
                 observed.verify(&expected.audit, &expected.alerts)?;
-                let now = commands(&owner).await?;
-                let mut added: Vec<_> = now
-                    .iter()
-                    .filter(|(id, _)| !prior.contains_key(*id))
-                    .map(|(_, cmd)| cmd.as_str())
-                    .collect();
-                added.sort();
-                expected.commands.sort();
-                if expected.commands != added || prior.iter().any(|(id, cmd)| now.get(id) != Some(cmd)) {
-                    return Err(format!("wanted receipts {:?}, got {added:?}", expected.commands).into());
-                }
+                assert_eq!(common::operation_receipts(&owner).await?, prior);
                 test.io()?;
                 if action == "storage-migration-cancel" && label == "scoped" {
                     source_release.notify_waiters();
@@ -932,7 +913,6 @@ let adapter=PlatformJobsRoute { tx_factory: crate::common::tx_factory_with(&exec
     for statement in &case.cleanup {
         owner.batch_execute(statement).await?;
     }
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F08' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
     owner
         .execute(
             "DELETE FROM admin_role_assignments WHERE user_id=$1",
@@ -1220,7 +1200,6 @@ impl JobCheck<'_> {
             .iter_mut()
             .find(|v| v["id"] == id);
         if action == "jobs-journal-retry" {
-            e.commands.push("jobs.journal_retry");
             if self.repeat || matches!(label, "not-dead" | "missing") {
                 return self.error(404, "row not found or not dead-lettered");
             }
@@ -1234,8 +1213,6 @@ impl JobCheck<'_> {
             if self.repeat || matches!(label, "not-error" | "queued" | "missing") {
                 return self.error(409, "job not found or not in error state");
             }
-            // The reducer rolls no-op retries back without a receipt.
-            e.commands.push("jobs.bulk_role_retry");
             let row = row.ok_or("bulk job")?;
             if row["status"] != "error" {
                 return Err("expected failed job".into());
@@ -1334,7 +1311,7 @@ impl JobCheck<'_> {
         self.reply.expect(200, &wanted)
     }
 
-    async fn storage(&self, state: &mut Value, e: &mut Effects) -> Result<(), BoxError> {
+    async fn storage(&self, state: &mut Value) -> Result<(), BoxError> {
         let label = self.label;
         match self.action {
             "storage-status" => self.status(),
@@ -1344,7 +1321,6 @@ impl JobCheck<'_> {
                 }
                 let id = 9600 + i64::from(self.repeat);
                 self.reply.expect(202, &json!({"id":id}))?;
-                e.commands.push("storage.scan_start");
                 // The preview keeps b live. A fresh unreferenced c has a 48-hour GC grace period.
                 let aged = label == "aged";
                 let mut report = if matches!(label, "list-error" | "cursor-error" | "bad-key") {
@@ -1384,15 +1360,10 @@ impl JobCheck<'_> {
                     _ => {}
                 }
                 let imports = usize::from(label != "null-details" && !self.repeat);
-                if label != "null-details" {
-                    e.commands.push("storage.reactivate_blob_v2");
-                    if imports > 0 {
-                        e.commands.push("storage.reimport_blob");
-                        let sha = "a".repeat(64);
-                        state[0]["blobs"] = json!([{"ref":format!("mailblobs/{sha}"),"sha":sha,"size":4,"type":"text/plain"}]);
-                    }
+                if imports > 0 {
+                    let sha = "a".repeat(64);
+                    state[0]["blobs"] = json!([{"ref":format!("mailblobs/{sha}"),"sha":sha,"size":4,"type":"text/plain"}]);
                 }
-                e.commands.push("storage.reconcile_count");
                 state[0]["scans"][0]["reimported"] = json!(imports);
                 self.reply.expect(200, &json!({"reimported":imports}))
             }
@@ -1417,7 +1388,6 @@ impl JobCheck<'_> {
                 let id = 9700 + i64::from(self.repeat);
                 self.reply
                     .expect(202, &json!({"id":id,"status":"started"}))?;
-                e.commands.push("storage.migration_start");
                 // The legacy location and a hash mismatch both fail after admission.
                 let failed = matches!(label, "success" | "corrupt-source");
                 state

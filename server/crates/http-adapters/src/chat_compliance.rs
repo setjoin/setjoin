@@ -203,11 +203,9 @@ impl<K: KeySource + 'static> Intercept for ChatComplianceRoute<K> {
                 let ip = ip.clone();
                 let admin = &admin;
                 async move {
-                    crate::mailboxes::worker_write_contract_family(
+                    crate::mailboxes::worker_write_contract(
                         &worker,
                         admin,
-                        setjoin_compliance::FAMILY,
-                        "chat.oversight",
                         &setjoin_compliance::sql::CHAT_COMMAND,
                         &[&actor_id, &signed_non_admin, &action, &data_str, &ip],
                         nonce,
@@ -532,9 +530,7 @@ fn command(
                 id,
             )
         }
-        setjoin_pg::CommandOutcome::Unknown { operation, .. } => {
-            crate::compliance::unknown(operation.0, c, &id)
-        }
+        setjoin_pg::CommandOutcome::Unknown { .. } => crate::compliance::unknown(c, &id),
         setjoin_pg::CommandOutcome::RolledBack(error) => rejected(&error, path, c, id),
     }
 }

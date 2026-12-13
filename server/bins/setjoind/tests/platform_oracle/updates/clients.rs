@@ -249,7 +249,7 @@ impl Attempt<'_> {
                     .reply
                     .problem(&check::problem(500, "", "database error"));
             }
-            // check_commit already required a 503 and the operation ID.
+            // check_commit already required 503 without an operation ID.
             Some("commit-before") => return Ok(()),
             Some("commit-after") => {}
             None => self.reply.empty(204)?,
@@ -278,7 +278,6 @@ impl Attempt<'_> {
                 "id":wake["id"],"channel":"work","payload":"updates.push_notify",
                 "created_at":self.window.timestamp(&wake["created_at"]).await?
             }));
-        effects.commands.push("update_push");
         effects.notify.push(event("update_available", count));
         effects.notify.push(event("work", "updates.push_notify"));
         Ok(())

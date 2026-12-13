@@ -174,7 +174,6 @@ impl State {
                 effects
                     .notify
                     .push(json!({"channel":"backup_run","payload":run.to_string()}));
-                effects.commands.push("backup_enqueue");
                 reply.expect(202, &json!({"run_id":run,"status":"enqueued"}))
             }
             "config-list" | "config-export" => {
@@ -236,7 +235,6 @@ impl State {
                     effects,
                 )
                 .await?;
-                effects.commands.push("config_set");
                 reply.empty(204)
             }
             "config-import" => {
@@ -296,9 +294,6 @@ impl State {
                     "oversize" => return problem(413, "config payload too large"),
                     _ => return problem(400, "invalid JSON"),
                 };
-                effects
-                    .commands
-                    .extend(std::iter::repeat_n("config_import_item", imported));
                 reply.expect(200, &json!({"imported":imported,"skipped":skipped}))
             }
             _ => Err(format!("unknown action {action}").into()),

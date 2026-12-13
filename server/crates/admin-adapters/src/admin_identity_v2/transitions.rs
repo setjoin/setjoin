@@ -335,11 +335,9 @@ async fn authorized(
     };
     let actor_id = call.actor.user_id();
     let done = if matches!(op, Op::Execute | Op::Rollback) {
-        crate::mailboxes::worker_write_contract_family(
+        crate::mailboxes::worker_write_contract(
             call.worker,
             call.admin,
-            setjoin_admin_identity::FAMILY,
-            op.name(),
             op.contract(),
             &[
                 &actor_id,
@@ -355,11 +353,9 @@ async fn authorized(
         )
         .await
     } else {
-        crate::mailboxes::worker_write_contract_family(
+        crate::mailboxes::worker_write_contract(
             call.worker,
             call.admin,
-            setjoin_admin_identity::FAMILY,
-            op.name(),
             op.contract(),
             &[&actor_id, &transition, &digest, &elevation, &reason, &key],
             call.operation,
@@ -446,11 +442,9 @@ async fn generation(
     let actor_id = call.actor.user_id();
     let done = match &effect {
         Some(effect) => {
-            crate::mailboxes::worker_write_contract_family(
+            crate::mailboxes::worker_write_contract(
                 call.worker,
                 call.admin,
-                setjoin_admin_identity::FAMILY,
-                op.name(),
                 op.contract(),
                 &[&actor_id, &transition, &expected, effect, &reason, &key],
                 call.operation,
@@ -459,11 +453,9 @@ async fn generation(
             .await
         }
         None => {
-            crate::mailboxes::worker_write_contract_family(
+            crate::mailboxes::worker_write_contract(
                 call.worker,
                 call.admin,
-                setjoin_admin_identity::FAMILY,
-                op.name(),
                 op.contract(),
                 &[&actor_id, &transition, &expected, &reason, &key],
                 call.operation,
@@ -502,11 +494,9 @@ async fn issue(r: &mut Request<Body>, transition: &str, call: &Call<'_>) -> Resp
         Err(e) => return e,
     };
     let actor_id = call.actor.user_id();
-    let done = crate::mailboxes::worker_write_contract_family(
+    let done = crate::mailboxes::worker_write_contract(
         call.worker,
         call.admin,
-        setjoin_admin_identity::FAMILY,
-        Op::ChallengeIssue.name(),
         Op::ChallengeIssue.contract(),
         &[&actor_id, &transition, &digest, &key],
         call.operation,
@@ -576,11 +566,9 @@ async fn complete(r: &mut Request<Body>, transition: &str, call: &Call<'_>) -> R
     };
     let actor_id = call.actor.user_id();
     let acr = call.auth.acr().to_owned();
-    let done = crate::mailboxes::worker_write_contract_family(
+    let done = crate::mailboxes::worker_write_contract(
         call.worker,
         call.admin,
-        setjoin_admin_identity::FAMILY,
-        Op::ChallengeComplete.name(),
         Op::ChallengeComplete.contract(),
         &[
             &actor_id,
@@ -669,11 +657,9 @@ async fn preview(r: &mut Request<Body>, call: &Call<'_>) -> Response<Body> {
     let actor_id = call.actor.user_id();
     let done = match target {
         Some(target_link) => {
-            crate::mailboxes::worker_write_contract_family(
+            crate::mailboxes::worker_write_contract(
                 call.worker,
                 call.admin,
-                setjoin_admin_identity::FAMILY,
-                "idv2.transition.preview",
                 &setjoin_admin_identity::sql::IDV2_TRANSITION_REBIND_PREVIEW,
                 &[&actor_id, &user, &target_link, &reason, &key],
                 call.operation,
@@ -682,11 +668,9 @@ async fn preview(r: &mut Request<Body>, call: &Call<'_>) -> Response<Body> {
             .await
         }
         None => {
-            crate::mailboxes::worker_write_contract_family(
+            crate::mailboxes::worker_write_contract(
                 call.worker,
                 call.admin,
-                setjoin_admin_identity::FAMILY,
-                "idv2.transition.preview",
                 &setjoin_admin_identity::sql::IDV2_TRANSITION_PREVIEW,
                 &[&actor_id, &user, &reason, &key],
                 call.operation,

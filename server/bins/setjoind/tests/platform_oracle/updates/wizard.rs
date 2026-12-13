@@ -156,7 +156,7 @@ impl<'a> Wizard<'a> {
             return Ok(());
         }
         let peer = self.peer.ok_or("missing cancel peer")?;
-        let prior = receipts(owner).await?;
+        let prior = common::operation_receipts(owner).await?;
         let window = admin::Window::open(db, owner).await?;
         let started = jiff::Timestamp::now();
         self.probe("start")
@@ -176,7 +176,8 @@ impl<'a> Wizard<'a> {
         status.expect(200, &self.state)?;
         let observed = window.collect().await?;
         observed.verify(&[], &[])?;
-        verify_receipts(&observed, &prior, &mut Effects::default(), None).await
+        assert_eq!(common::operation_receipts(observed.db).await?, prior);
+        Ok(())
     }
 
     /// Wait before taking the durable snapshot. The final step is persisted
@@ -258,7 +259,7 @@ impl<'a> Wizard<'a> {
         }
         let peer = self.peer.ok_or("missing scoped cancel peer")?;
         let mut before = snapshot(owner, self.action, a, b).await?;
-        let prior = receipts(owner).await?;
+        let prior = common::operation_receipts(owner).await?;
         let window = admin::Window::open(db, owner).await?;
         self.probe("cancel").await?.empty(204)?;
         let cancelled = projection(peer, "cancelled", &self.state["started_at"])?;
@@ -266,12 +267,12 @@ impl<'a> Wizard<'a> {
         peer.check_trace(0, true)?;
         let after = snapshot(owner, self.action, a, b).await?;
         let observed = window.collect().await?;
-        let mut effects = Effects::default();
-        self.persisted(&cancelled, &observed, &mut before, &after, &mut effects)
+        self.persisted(&cancelled, &observed, &mut before, &after)
             .await?;
         check::same("authorized cancellation", &before, &after)?;
         observed.verify(&[], &[])?;
-        verify_receipts(&observed, &prior, &mut effects, None).await
+        assert_eq!(common::operation_receipts(observed.db).await?, prior);
+        Ok(())
     }
 
     pub(super) async fn persisted(
@@ -280,7 +281,6 @@ impl<'a> Wizard<'a> {
         window: &admin::Window<'_>,
         before: &mut Value,
         after: &Value,
-        effects: &mut Effects,
     ) -> Result<(), BoxError> {
         let rows = before[STEPS]
             .as_array_mut()
@@ -312,7 +312,6 @@ impl<'a> Wizard<'a> {
                 "output":"","error":step["error"].as_str().unwrap_or_default(),
                 "started_at":started,"completed_at":completed
             }));
-            effects.commands.push("deployment_step_upsert");
         }
         rows.sort_by(|a, b| a["step_name"].as_str().cmp(&b["step_name"].as_str()));
         if self.action == "deploy-cancel" {
@@ -332,7 +331,6 @@ impl<'a> Wizard<'a> {
                 "id":true,"actor_user_id":self.user,"fenced_at":fenced,
                 "detail":"deployment cancelled with unconfirmed remote command termination"
             }]);
-            effects.commands.push("deploy_fence_set");
         }
         Ok(())
     }

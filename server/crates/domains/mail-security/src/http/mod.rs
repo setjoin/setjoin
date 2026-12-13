@@ -37,20 +37,16 @@ pub enum Moderation {
 }
 
 impl Moderation {
-    pub fn contract(&self) -> (&'static str, &'static SqlContract) {
+    pub fn contract(&self) -> &'static SqlContract {
         use crate::spam::Switch;
         match self {
-            Self::Queue { bounce: true } => ("queue.bounce", &mailsec_sql::QUEUE_BOUNCE),
-            Self::Queue { bounce: false } => ("queue.retry", &mailsec_sql::QUEUE_RETRY),
-            Self::Quarantine { reject: true } => {
-                ("quarantine.reject", &mailsec_sql::QUARANTINE_ADMIN_REJECT)
-            }
-            Self::Quarantine { reject: false } => {
-                ("quarantine.release", &mailsec_sql::QUARANTINE_ADMIN_RELEASE)
-            }
-            Self::Spam(Switch::Reset) => ("spam.model.reset", &mailsec_sql::SPAM_MODEL_RESET),
-            Self::Spam(Switch::Disable) => ("spam.model.disable", &mailsec_sql::SPAM_MODEL_DISABLE),
-            Self::Spam(Switch::Enable) => ("spam.model.enable", &mailsec_sql::SPAM_MODEL_ENABLE),
+            Self::Queue { bounce: true } => &mailsec_sql::QUEUE_BOUNCE,
+            Self::Queue { bounce: false } => &mailsec_sql::QUEUE_RETRY,
+            Self::Quarantine { reject: true } => &mailsec_sql::QUARANTINE_ADMIN_REJECT,
+            Self::Quarantine { reject: false } => &mailsec_sql::QUARANTINE_ADMIN_RELEASE,
+            Self::Spam(Switch::Reset) => &mailsec_sql::SPAM_MODEL_RESET,
+            Self::Spam(Switch::Disable) => &mailsec_sql::SPAM_MODEL_DISABLE,
+            Self::Spam(Switch::Enable) => &mailsec_sql::SPAM_MODEL_ENABLE,
         }
     }
 }

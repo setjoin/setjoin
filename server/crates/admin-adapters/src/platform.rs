@@ -299,11 +299,9 @@ impl PlatformInfraPort for GatewayPlatformInfra {
             let Some(worker) = self.worker.as_ref() else {
                 return Err(());
             };
-            Ok(crate::mailboxes::worker_write_contract_family(
+            Ok(crate::mailboxes::worker_write_contract(
                 worker,
                 admin,
-                setjoin_platform::FAMILY,
-                "welcome_email_test_send",
                 &setjoin_platform::sql::WELCOME_TEST_SEND,
                 &[&actor_id, &subject, &body_text, &body_html],
                 operation,

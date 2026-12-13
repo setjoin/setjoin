@@ -822,11 +822,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                     let rendered = wr::render_group_mappings(&list);
                     let permissions: Vec<String> =
                         authority.permissions().iter().cloned().collect();
-                    return match crate::mailboxes::worker_write_contract_family(
+                    return match crate::mailboxes::worker_write_contract(
                         &worker,
                         &admin_proof,
-                        setjoin_admin_identity::FAMILY,
-                        "idv2.group_mappings.put",
                         &setjoin_admin_identity::sql::IDV2_GROUP_MAPPINGS_PUT,
                         &[&user, &provider_type, &provider_id, &rendered, &permissions],
                         operation,
@@ -1450,11 +1448,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                     } else {
                         ""
                     };
-                    return match crate::mailboxes::worker_write_contract_family(
+                    return match crate::mailboxes::worker_write_contract(
                         &worker,
                         &admin_proof,
-                        setjoin_admin_identity::FAMILY,
-                        "idv2.conflict.decide",
                         &setjoin_admin_identity::sql::IDV2_CONFLICT_DECIDE,
                         &[
                             &user,

@@ -1,6 +1,6 @@
 //! Platform administration through the native host. Each request checks
 //! its HTTP contract, state, audit, receipts, notifications and object writes.
-use super::{commands, Effects, SERIAL};
+use super::{Effects, SERIAL};
 use crate::common::admin_cases as admin;
 use crate::common::{self, BoxError};
 use hyper::Request;
@@ -360,15 +360,6 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F08'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
     let result = async {
         let uploads: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(vec![]));
         let seen = uploads.clone();
@@ -470,7 +461,7 @@ let response = async {
 
             for turn in 0..=usize::from(label == "repeat") {
                 let before = effects(&owner).await?;
-                let prior = commands(&owner).await?;
+                let prior = common::operation_receipts(&owner).await?;
                 let started = admin::Window::open(&db, &owner).await?;
                 let reply = admin::Reply::read(common::send(address, build()?).await).await?;
                 let window = started.collect().await?;
@@ -514,12 +505,12 @@ let response = async {
                 } else {
                     match group {
                         Group::Terms => check.terms(&mut state, &mut expected).await?,
-                        Group::Domains => check.domains(&mut state, &mut expected).await?,
+                        Group::Domains => check.domains(&mut state).await?,
                         Group::Apps => check.apps(&mut state, &mut expected).await?,
                         Group::Alerts => check.alerts(&mut state, &mut expected).await?,
                         Group::Branding => {
                             check
-                                .branding(&mut state, &mut expected, &mut wanted_uploads)
+                                .branding(&mut state, &mut wanted_uploads)
                                 .await?
                         }
                         Group::Dns => check.dns(&state).await?,
@@ -535,17 +526,7 @@ let response = async {
                 check::same("object writes", &json!(wanted_uploads), &json!(events))?;
                 window.verify(&expected.audit, &expected.alerts)?;
                 check::same("notifications", &json!(expected.notify), &json!(notify))?;
-                let now = commands(&owner).await?;
-                let mut added: Vec<_> = now
-                    .iter()
-                    .filter(|(k, _)| !prior.contains_key(*k))
-                    .map(|(_, v)| v.as_str())
-                    .collect();
-                added.sort();
-                expected.commands.sort();
-                if added != expected.commands || prior.iter().any(|(k, v)| now.get(k) != Some(v)) {
-                    return Err(format!("expected {:?}, got {added:?}", expected.commands).into());
-                }
+                assert_eq!(common::operation_receipts(&owner).await?, prior);
             }
             let metrics = common::send(
                 address,
@@ -569,7 +550,6 @@ let response = async {
     for statement in &case.cleanup {
         owner.batch_execute(statement).await?;
     }
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F08' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
     owner
         .execute(
             "DELETE FROM admin_role_assignments WHERE user_id=$1",
@@ -771,10 +751,10 @@ impl RequestCheck<'_> {
         if matches!(label, "missing" | "zero-id" | "negative-id") || delete && self.again {
             return self.fail(404, "terms_of_use not found");
         }
-        let (event, command) = match action {
-            "terms-create" => ("tou.create", "tou_create"),
-            "terms-update" => ("tou.update", "tou_update"),
-            "terms-delete" => ("tou.delete", "tou_delete"),
+        let event = match action {
+            "terms-create" => "tou.create",
+            "terms-update" => "tou.update",
+            "terms-delete" => "tou.delete",
             _ => return Err("unknown policy operation".into()),
         };
         let mut audit = admin::audit(actor.a_user, event, "terms_of_use", id);
@@ -815,7 +795,6 @@ impl RequestCheck<'_> {
                     .ok_or("policy missing")? = document;
             }
         }
-        e.commands.push(command);
         e.audit.push(audit);
         Ok(())
     }

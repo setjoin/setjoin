@@ -28,11 +28,9 @@ impl PlatformUpdatesWorkerPort for GatewayUpdatesWorker {
                 return Err(());
             };
             let device_ids = device_ids.to_vec();
-            Ok(crate::mailboxes::worker_write_contract_family(
+            Ok(crate::mailboxes::worker_write_contract(
                 worker_exec,
                 admin,
-                setjoin_platform::FAMILY,
-                "update_push",
                 &setjoin_platform::sql::UPDATES_PUSH_NOTIFY,
                 &[&actor_id, &device_ids, &version, &message, &count_str],
                 operation,

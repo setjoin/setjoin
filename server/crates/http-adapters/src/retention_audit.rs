@@ -214,7 +214,7 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                             crate::compliance::json_response(200, body, &c, id)
                         }
                         setjoin_pg::CommandOutcome::Unknown { .. } => {
-                            crate::compliance::unknown(op, &c, &id)
+                            crate::compliance::unknown(&c, &id)
                         }
                         setjoin_pg::CommandOutcome::RolledBack(_) => {
                             crate::compliance::problem(500, "purge failed", &c, &id)
@@ -410,7 +410,7 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                             )
                         }
                         setjoin_pg::CommandOutcome::Unknown { .. } => {
-                            crate::compliance::unknown(op, &c, &id)
+                            crate::compliance::unknown(&c, &id)
                         }
                         _ => crate::compliance::problem(500, "database error", &c, &id),
                     };
@@ -460,7 +460,7 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                             setjoin_http_wire::response::no_content(c.identity.proto, &id)
                         }
                         setjoin_pg::CommandOutcome::Unknown { .. } => {
-                            crate::compliance::unknown(op, &c, &id)
+                            crate::compliance::unknown(&c, &id)
                         }
                         setjoin_pg::CommandOutcome::RolledBack(_) => {
                             request_problem(500, "database error", &r, &c, &id)
@@ -499,7 +499,7 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                         crate::compliance::json_response(200, body, &c, id)
                     }
                     setjoin_pg::CommandOutcome::Unknown { .. } => {
-                        crate::compliance::unknown(op, &c, &id)
+                        crate::compliance::unknown(&c, &id)
                     }
                     setjoin_pg::CommandOutcome::RolledBack(_) => {
                         request_problem(500, "database error", &r, &c, &id)
@@ -532,7 +532,7 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                         request_problem(404, "policy not found", &r, &c, &id)
                     }
                     setjoin_pg::CommandOutcome::Unknown { .. } => {
-                        crate::compliance::unknown(op, &c, &id)
+                        crate::compliance::unknown(&c, &id)
                     }
                     setjoin_pg::CommandOutcome::RolledBack(_) => {
                         request_problem(500, "database error", &r, &c, &id)
@@ -593,7 +593,7 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                         request_problem(404, "policy not found", &r, &c, &id)
                     }
                     setjoin_pg::CommandOutcome::Unknown { .. } => {
-                        crate::compliance::unknown(op, &c, &id)
+                        crate::compliance::unknown(&c, &id)
                     }
                     setjoin_pg::CommandOutcome::RolledBack(_) => {
                         request_problem(500, "database error", &r, &c, &id)
@@ -651,7 +651,7 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                         crate::compliance::json_response(201, format!("{{\"id\":{n}}}\n"), &c, id)
                     }
                     setjoin_pg::CommandOutcome::Unknown { .. } => {
-                        crate::compliance::unknown(op, &c, &id)
+                        crate::compliance::unknown(&c, &id)
                     }
                     setjoin_pg::CommandOutcome::RolledBack(_) => {
                         request_problem(500, "database error", &r, &c, &id)

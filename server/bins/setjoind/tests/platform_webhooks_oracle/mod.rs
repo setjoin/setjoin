@@ -1,5 +1,5 @@
 //! Each request uses an isolated clone. Check the live subscription and delivery
-//! projections, command receipts, and encrypted fixture round trips without logging values.
+//! projections, receipt isolation, and encrypted fixture round trips without logging values.
 use crate::common::admin_cases as admin;
 use crate::common::{self, BoxError};
 use hyper::Request;
@@ -604,15 +604,6 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F08'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
     let patient = std::time::Duration::from_secs(30);
     let exec = setjoin_pg::AppPool::from_dsn_with(
         db.app.as_deref().unwrap_or(&db.dsn),
@@ -730,12 +721,11 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
         let mut previous = None;
         for turn in 0..=usize::from(label == "repeat") {
             let mut expected = snapshot(&owner, &previous, &None).await?;
-            let before = crate::platform_oracle::commands(&owner).await?;
+            let before = common::operation_receipts(&owner).await?;
             let window = admin::Window::open(&db, &owner).await?;
             let response = send(body.clone()).await?;
             let answer = admin::Reply::read(response).await?;
             let observed = window.collect().await?;
-            let mut command = None;
             let mut audit = Vec::new();
             let mut returned = None;
             let fail = |code, detail: &str| answer.problem(&check::problem(code, "", detail));
@@ -749,7 +739,6 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
                         "system.config|system.upgrade|backup.read|mail.offline_policy"
                     };
                     audit.push(admin::denied(&concrete, perm));
-                    command = Some("console.denied");
                 }
                 (_, "ignored-query") => fail(400, "invalid URL encoding")?,
                 (_, "bad-id") => fail(400, "invalid webhook id")?,
@@ -800,7 +789,6 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
                             "prev_secret_enc":{"cell":"null","key":null}
                         }));
                     returned = Some(generated);
-                    command = Some("webhook_create");
                 }
                 (
                     "create",
@@ -810,7 +798,6 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
                 ) => fail(400, "url and eventTypes required")?,
                 ("delete", _) => {
                     let id = id.ok_or("delete id")?;
-                    command = Some("webhook_delete");
                     if turn > 0 || matches!(label, "missing" | "other-owner") {
                         fail(404, "not found")?;
                     } else {
@@ -855,7 +842,6 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
                         json!({"cell":"sealed","key":"v1","opens_to":if turn==0{"<seed:old>"}else{"<previous>"}})
                     };
                     returned = Some(generated);
-                    command = Some("webhook_rotate_secret");
                 }
                 _ => return Err("unexpected webhook case".into()),
             }
@@ -863,17 +849,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
             check::same("subscription effects", &expected, &after)?;
             previous = returned;
             observed.verify(&audit, &[])?;
-            let now = crate::platform_oracle::commands(&owner).await?;
-            let added: Vec<_> = now
-                .iter()
-                .filter(|(id, _)| !before.contains_key(*id))
-                .map(|(_, cmd)| cmd.as_str())
-                .collect();
-            if added != command.into_iter().collect::<Vec<_>>()
-                || before.iter().any(|(id, cmd)| now.get(id) != Some(cmd))
-            {
-                return Err(format!("expected receipt {command:?}, got {added:?}").into());
-            }
+            assert_eq!(common::operation_receipts(&owner).await?, before);
         }
         let metrics = common::send(
             address,
@@ -898,7 +874,6 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
             &[],
         )
         .await?;
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F08' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
     owner
         .execute(
             "DELETE FROM admin_role_assignments WHERE user_id=$1",

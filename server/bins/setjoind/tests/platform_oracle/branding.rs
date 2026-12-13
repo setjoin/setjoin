@@ -1,6 +1,6 @@
 //! Branding persistence and object writes observed over loopback HTTP.
 use super::terms::Case;
-use super::{terms::RequestCheck, Effects};
+use super::terms::RequestCheck;
 use crate::common::BoxError;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -221,7 +221,6 @@ impl RequestCheck<'_> {
     pub(super) async fn branding(
         &self,
         state: &mut Value,
-        e: &mut Effects,
         uploads: &mut Vec<Value>,
     ) -> Result<(), BoxError> {
         let rows = state.as_array_mut().ok_or("brand rows")?;
@@ -281,7 +280,6 @@ impl RequestCheck<'_> {
         }
         self.reply.expect(200, &json!({"status":"ok"}))?;
         for (key, value, description) in changes {
-            e.commands.push("branding_set");
             let saved = self
                 .after
                 .as_array()

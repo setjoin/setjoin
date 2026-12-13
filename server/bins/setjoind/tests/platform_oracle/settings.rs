@@ -224,7 +224,6 @@ async fn feature_write(
     match action {
         "features-set" => {
             let enabled = label != "off";
-            e.commands.push("admin_switch_update");
             let before = snap.toggles.get(key).cloned().unwrap_or_default();
             let updated = win
                 .timestamp(&now.toggles.get(key).ok_or("missing feature")?["updated_at"])
@@ -248,7 +247,6 @@ async fn feature_write(
             reply.empty(204)
         }
         "features-delete" => {
-            e.commands.push("feature_toggle_delete_unknown");
             if let Some(before) = snap.toggles.remove(key) {
                 e.audit.push(audit(
                     a,
@@ -268,7 +266,6 @@ async fn feature_write(
             } else {
                 "observe"
             };
-            e.commands.push("feature_toggle_registry_mode_set");
             let after = json!({"mode":mode,"registry_digest":COMPILED_REGISTRY_DIGEST});
             e.audit.push(audit(
                 a,
@@ -311,9 +308,7 @@ async fn sod(
             "request body must be JSON with an 'enabled' boolean",
         ));
     }
-    if action == "sod-set" && label != "enable-violations" {
-        e.commands.push("sod_mode_set");
-    }
+    if action == "sod-set" && label != "enable-violations" {}
     if action == "sod-get" || label == "enable-violations" {
         let clean = matches!(label, "clean" | "on");
         if before.violations.is_empty() != clean {
@@ -511,7 +506,6 @@ pub(super) async fn verify_group(
                 &Value::Null,
                 reason,
             ));
-            e.commands.push("reason_missing");
             problem(400, "reason_required")
         }
         ("admin-health", _) => health(label, reply),
@@ -541,7 +535,6 @@ pub(super) async fn verify_group(
             problem(400, "unknown locale \"fr\" (allowed: en, zh, de)")
         }
         ("welcome-put", _) => {
-            e.commands.push("welcome_email_set");
             let new = if label == "localized" {
                 json!({"enabled":true,"default_locale":"en","locales":{"en":{"subject":"Hi {{DisplayName}} <&>","body_text":"Text\u{2028} é","body_html":"<p>x</p>"},"zh":{"subject":"你好","body_text":"文本","body_html":""}}})
             } else {
@@ -557,7 +550,6 @@ pub(super) async fn verify_group(
             problem(400, "subject and plain-text body are required")
         }
         ("welcome-test", _) => {
-            e.commands.push("welcome_email_test_send");
             welcome_message(a, label, win, &mut snap, &now).await?;
             reply.empty(202)
         }
@@ -580,7 +572,6 @@ pub(super) async fn verify_group(
         ("jit-put", "zero") => detailed(400, "defaultMaxDurationMinutes must be positive"),
         ("jit-put", "overflow") => detailed(400, "invalid JSON"),
         ("jit-put", _) => {
-            e.commands.push("jit_defaults_set");
             state
                 .put(
                     win,
@@ -613,12 +604,8 @@ pub(super) async fn verify_group(
         }
         ("auth-update", "overflow") => problem(400, "invalid JSON"),
         ("auth-update", "empty" | "null-fields") => problem(400, "no fields to update"),
-        ("auth-update", "missing-slug") => {
-            e.commands.push("auth_method_update");
-            problem(404, "auth method not found")
-        }
+        ("auth-update", "missing-slug") => problem(404, "auth method not found"),
         ("auth-update", _) => {
-            e.commands.push("auth_method_update");
             let row = snap.auth.get_mut("saml").ok_or("SAML method")?;
             match label {
                 "priority" => row["priority"] = json!(35),
