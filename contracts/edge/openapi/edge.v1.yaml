@@ -13688,6 +13688,7 @@ components:
         reason:
           type: string
       description: Request to enable or disable feature.agent_access organization-wide.
+      additionalProperties: false
     Agent.AdminAgentFeatureSetResponse:
       type: object
       required:
@@ -13769,6 +13770,7 @@ components:
         reason:
           type: string
       description: Optional justification for admin emergency revocation of a user AgentGrant.
+      additionalProperties: false
     Agent.AdminAgentGrantRevokeResponse:
       type: object
       required:
@@ -13870,6 +13872,7 @@ components:
         reason:
           type: string
       description: Request to revoke an OAuth 2.1 client and optionally cascade-revoke its active grants.
+      additionalProperties: false
     Agent.AdminAgentOAuthClientRevokeResponse:
       type: object
       required:
@@ -13908,6 +13911,7 @@ components:
         reason:
           type: string
       description: Request to add or update an admin-allowlisted OAuth 2.1 client.
+      additionalProperties: false
     Agent.AdminAgentOrgPolicy:
       type: object
       required:
@@ -14023,6 +14027,7 @@ components:
         reason:
           type: string
       description: Request to update org-wide Agent Access scopes, CIMD policy, TTL caps, and retention.
+      additionalProperties: false
     Agent.AdminAgentPolicySetResponse:
       type: object
       required:

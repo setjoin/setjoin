@@ -61,6 +61,25 @@ mod tests {
     }
 
     #[test]
+    fn agent_admin_requests_require_unique_known_fields() -> Result<(), serde_json::Error> {
+        fn check<T: serde::de::DeserializeOwned>(valid: &str) -> Result<(), serde_json::Error> {
+            serde_json::from_str::<T>(valid)?;
+            for suffix in [r#","extra":1}"#, r#","reason":"second"}"#] {
+                let invalid = format!("{}{suffix}", valid.trim_end_matches('}'));
+                assert!(serde_json::from_str::<T>(&invalid).is_err(), "{invalid}");
+            }
+            Ok(())
+        }
+        check::<AdminAgentFeatureSetRequest>(r#"{"enabled":true,"reason":"review"}"#)?;
+        check::<AdminAgentPolicySetRequest>(r#"{"maxScopes":[],"reason":"review"}"#)?;
+        check::<AdminAgentOAuthClientUpsertRequest>(
+            r#"{"clientId":"a","clientName":"A","redirectUris":[],"reason":"review"}"#,
+        )?;
+        check::<AdminAgentOAuthClientRevokeRequest>(r#"{"clientId":"a","reason":"review"}"#)?;
+        check::<AdminAgentGrantRevokeRequest>(r#"{"reason":"review"}"#)
+    }
+
+    #[test]
     fn ready_status_enforces_exact_ok_literal() -> Result<(), serde_json::Error> {
         let ok: ReadyStatus = serde_json::from_str(r#"{"status":"ok"}"#)?;
         assert_eq!(ok.status, ReadyVerdict::Ok);

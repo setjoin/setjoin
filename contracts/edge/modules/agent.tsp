@@ -1376,6 +1376,7 @@ model AdminAgentOverviewResponse {
 }
 
 @doc("Request to enable or disable feature.agent_access organization-wide.")
+@extension("additionalProperties", false)
 model AdminAgentFeatureSetRequest {
   enabled: boolean;
   reason?: string;
@@ -1388,6 +1389,7 @@ model AdminAgentFeatureSetResponse {
 }
 
 @doc("Request to update org-wide Agent Access scopes, CIMD policy, TTL caps, and retention.")
+@extension("additionalProperties", false)
 model AdminAgentPolicySetRequest {
   maxScopes: string[];
   allowedClientIds?: string[];
@@ -1409,6 +1411,7 @@ model AdminAgentPolicySetResponse {
 }
 
 @doc("Request to add or update an admin-allowlisted OAuth 2.1 client.")
+@extension("additionalProperties", false)
 model AdminAgentOAuthClientUpsertRequest {
   clientId: string;
   clientName: string;
@@ -1423,6 +1426,7 @@ model AdminAgentOAuthClientResponse {
 }
 
 @doc("Request to revoke an OAuth 2.1 client and optionally cascade-revoke its active grants.")
+@extension("additionalProperties", false)
 model AdminAgentOAuthClientRevokeRequest {
   clientId: string;
   revokeActiveGrants?: boolean;
@@ -1464,6 +1468,7 @@ model AdminAgentGrantsResponse {
 }
 
 @doc("Optional justification for admin emergency revocation of a user AgentGrant.")
+@extension("additionalProperties", false)
 model AdminAgentGrantRevokeRequest {
   reason?: string;
 }
