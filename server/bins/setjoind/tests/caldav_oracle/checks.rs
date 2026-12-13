@@ -80,14 +80,13 @@ impl Call<'_> {
             );
         }
         if self.fault == Some("reject-item") {
-            // The statement commits a per-item refusal alongside its receipt.
-            // No event, counter or notification can change.
-            changes.commands.push(match (self.route, self.label) {
-                ("put", "success") => "caldav-put-create",
-                ("put", "update") => "caldav-put-update",
-                ("delete", "success") => "caldav-delete",
-                _ => return Err("unexpected rejection case".into()),
-            });
+            // A per-item refusal must leave the resource, counter and notifications unchanged.
+            if !matches!(
+                (self.route, self.label),
+                ("put", "success" | "update") | ("delete", "success")
+            ) {
+                return Err("unexpected rejection case".into());
+            }
             return reply.json(
                 REQUEST_ID,
                 500,
@@ -96,16 +95,14 @@ impl Call<'_> {
             );
         }
         if matches!(self.fault, Some("commit-before" | "commit-after")) {
-            let op = reply
-                .headers
-                .get("x-operation-id")
-                .ok_or("missing operation id")?
-                .to_str()?;
+            if reply.headers.contains_key("x-operation-id") {
+                return Err("DAV mutation published a receipt handle".into());
+            }
             reply.json(
                 REQUEST_ID,
                 503,
                 &check::problem(503, "", "operation outcome unknown"),
-                &[("x-operation-id", op)],
+                &[],
             )?;
             if self.fault == Some("commit-after") {
                 self.put(s, changes)?;

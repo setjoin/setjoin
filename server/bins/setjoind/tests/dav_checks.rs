@@ -1,5 +1,5 @@
 //! Ordered DAV properties, HTTP representation and transaction checks.
-use crate::calendar_mail_checks::{audit_id, audits, notices, Receipts, Reply, Window};
+use crate::calendar_mail_checks::{audit_id, audits, notices, Reply, Window};
 use crate::common::BoxError;
 use crate::dav_live::REQUEST_ID;
 use quick_xml::{events::Event, Reader};
@@ -323,7 +323,6 @@ pub fn forbidden(reply: &Reply, path: &str) -> Result<(), BoxError> {
 
 #[derive(Default)]
 pub struct Delta {
-    pub commands: Vec<&'static str>,
     pub events: Vec<Value>,
     pub bells: Vec<String>,
     pub audit: Vec<Value>,
@@ -339,22 +338,41 @@ impl Delta {
 
 pub struct Watch {
     audit: i64,
-    writes: Receipts,
+    writes: Vec<String>,
     own: Listener,
     other: Listener,
     sync: Listener,
 }
 
-pub async fn receipts(c: &Client) -> Result<Vec<String>, BoxError> {
-    Ok(c.query(
-        "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F17'",
-        &[],
-    )
-    .await?
-    .iter()
-    .map(|r| r.get(0))
-    .collect())
+/// Open a separate, authenticated read after the transaction barrier.
+pub async fn fresh_actor(
+    app: &str,
+    user: i64,
+) -> Result<
+    (
+        setjoin_authz::principals::TxFactory,
+        setjoin_authz::principals::UserPrincipal,
+    ),
+    BoxError,
+> {
+    let fresh = crate::common::patient_exec(app, 1)?;
+    let factory = crate::common::tx_factory(&fresh, None);
+    let keys = std::sync::Arc::new(crate::common::recovery_keys());
+    let mut headers = hyper::HeaderMap::new();
+    headers.insert(
+        "authorization",
+        format!("Bearer {}", crate::common::recovery_token(user)).parse()?,
+    );
+    let auth = setjoin_authz::authorize_user_request(&fresh, &keys, "mailserver", &headers, "http")
+        .await
+        .ok_or("fresh DAV authority unavailable")?;
+    let principal = factory
+        .mint_user_from_authorized(&auth, "127.0.0.1")
+        .await
+        .map_err(|_| "fresh DAV principal unavailable")?;
+    Ok((factory, principal))
 }
+
 impl Watch {
     pub async fn start(
         c: &Client,
@@ -365,7 +383,7 @@ impl Watch {
     ) -> Result<Self, BoxError> {
         Ok(Self {
             audit: audit_id(c).await?,
-            writes: Receipts::start(c, "F17").await?,
+            writes: crate::common::operation_receipts(c).await?,
             own: db.listen(&format!("{channel}:{owner}")).await?,
             other: db.listen(&format!("{channel}:{peer}")).await?,
             sync: db.listen("sync").await?,
@@ -377,7 +395,7 @@ impl Watch {
         window: &Window,
         want: Delta,
     ) -> Result<(), BoxError> {
-        self.writes.check(c, window, &want.commands).await?;
+        assert_eq!(crate::common::operation_receipts(c).await?, self.writes);
         audits(c, self.audit, window, want.audit).await?;
         notices(c, &mut self.own, want.events).await?;
         notices(c, &mut self.other, vec![]).await?;

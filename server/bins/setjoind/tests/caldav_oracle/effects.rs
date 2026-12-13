@@ -98,10 +98,8 @@ impl Call<'_> {
             event["updated_at"] = self.window.stamp(&saved["updated_at"])?;
             increment(&mut event["jmap_state"])?;
             self.changed(state, delta, id, "event_updated")?;
-            delta.commands.push("caldav-put-update");
             return Ok((204, format!("\"{tag}\"")));
         }
-        delta.commands.push("caldav-put-create");
         let new = row(&self.after["events"], "recurrence_override", &Value::Null)?;
         let id = new_id(new, 9942700)?;
         let tag = etag(new)?;
@@ -156,11 +154,9 @@ impl Call<'_> {
             exception["rrule"] = Value::Null;
             event["updated_at"] = self.window.stamp(&new["updated_at"])?;
             event["exdate"] = json!([instant]);
-            delta.commands.push("caldav-put-occurrence");
             self.changed(state, delta, ex_id, "event_updated")?;
             if self.label == "recurring" {
                 event["exdate"] = json!([instant, "2100-01-04T10:00:00+00:00"]);
-                delta.commands.push("caldav-put-occurrence");
                 self.changed(state, delta, id, "event_destroyed")?;
             }
             items(&mut state["events"])?.extend([event, exception]);
@@ -179,7 +175,6 @@ impl Call<'_> {
         let event = row(&state["events"], "uid", &json!(uid))?;
         let id = event["id"].as_i64().ok_or("missing event ID")?;
         items(&mut state["events"])?.retain(|e| e["id"] != id);
-        delta.commands.push("caldav-delete");
         self.changed(state, delta, id, "event_destroyed")
     }
 
@@ -216,7 +211,6 @@ impl Call<'_> {
                 j["state_seq"].as_i64(),
             )
         });
-        delta.commands.push("caldav-mkcalendar");
         delta
             .events
             .push(json!({"event":"calendar_created","event_id":null,"calendar_id":id}));

@@ -1,7 +1,7 @@
 //! CardDAV cases run against both fixture accounts and their live database.
 use crate::calendar_mail_checks::{clock, Reply, Window};
 use crate::common::{self, BoxError};
-use crate::dav_checks::{receipts, Delta, Watch};
+use crate::dav_checks::{fresh_actor, Delta, Watch};
 use crate::dav_live::{self, RequestData};
 use hyper::Request;
 use setjoin_conformance::{check, fixture, harness::Db};
@@ -137,7 +137,6 @@ pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Resul
     let mut photo_owner = None;
     let mut department = None;
     let mut guest_user = None;
-    let receipt_ids = receipts(&owner).await?;
     let mut restore = vec![];
     let result = async {
         owner.batch_execute(&format!("UPDATE feature_toggles SET enabled=true WHERE key IN ('feature.carddav','feature.gal_carddav'); DELETE FROM addressbooks WHERE mailbox_id IN ({},{}); INSERT INTO addressbooks(id,mailbox_id,name,description) VALUES({BOOK},{},'CAL5 Owner','Personal & shared'),({OTHER},{},'CAL5 Other','Foreign'); SELECT setval(pg_get_serial_sequence('addressbooks','id'),greatest(995000,(SELECT last_value FROM addressbooks_id_seq)))",a.mailbox,b.mailbox,a.mailbox,b.mailbox)).await?;
@@ -403,70 +402,40 @@ pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Resul
             driver.exchange(&request, "get", "peer", None).await?;
         }
         if let Some(cut) = cut {
-            let text = reply
-                .headers
-                .get("x-operation-id")
-                .ok_or("missing operation ID")?
-                .to_str()?;
-            if text.len() != 32 {
-                return Err("invalid operation ID".into());
-            }
-            let mut raw = [0; 16];
-            for (i, b) in raw.iter_mut().enumerate() {
-                *b = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16)?;
-            }
-            let operation = setjoin_contracts::ids::OperationId(raw);
             let (_, task) = commit_wire.take().ok_or("cut proxy missing")?;
             if tokio::time::timeout(std::time::Duration::from_secs(30), task).await??? != cut {
                 return Err("wrong COMMIT barrier".into());
             }
-            let fresh = common::patient_exec(app, 1)?;
-            let fresh_tx = crate::common::tx_factory(&fresh, None);
-            let keys = std::sync::Arc::new(common::recovery_keys());
-            use setjoin_calendar::carddav::OutcomeKind;
-            let kind = match route {
-                "put" => OutcomeKind::Create,
-                "put-update" => OutcomeKind::Update,
-                "delete" => OutcomeKind::Delete,
-                _ => OutcomeKind::GalSync,
-            };
-            for (user, expected) in [
-                (a.user, cut == common::commit::CommitCut::AfterCommit),
-                (b.user, false),
-            ] {
-                let mut h = hyper::HeaderMap::new();
-                h.insert(
-                    "authorization",
-                    format!("Bearer {}", common::recovery_token(user)).parse()?,
-                );
-                let proof =
-                    setjoin_authz::authorize_user_request(&fresh, &keys, "mailserver", &h, "http")
-                        .await
-                        .ok_or("fresh recovery authority unavailable")?;
-                let principal = fresh_tx
-                    .mint_user_from_authorized(&proof, "127.0.0.1")
-                    .await
-                    .map_err(|_| "fresh recovery principal unavailable")?;
-                let found = setjoin_calendar::carddav::lookup_operation(
-                    &fresh_tx, &principal, operation, kind,
-                )
-                .await
-                .map_err(|_| "recovery lookup unavailable")?;
-                if found != expected {
-                    return Err("actor-bound outcome mismatch".into());
+            let committed = cut == common::commit::CommitCut::AfterCommit;
+            for account in [&a,&b] {
+                let (factory,principal) = fresh_actor(app,account.user).await?;
+                if route == "gal-sync" {
+                    // Repeating the sync would change the visibility journal.
+                    // Verify its exact contents under each fresh mailbox identity.
+                    let mailbox = setjoin_calendar::carddav::primary_mailbox(&factory,&principal)
+                        .await.map_err(|e| e.message)?.ok_or("missing primary mailbox")?;
+                    assert_eq!(mailbox,account.mailbox);
+                    let visible: Vec<i64> = owner.query_one(
+                        "SELECT ARRAY(SELECT user_id FROM gal_visibility_journal WHERE mailbox_id=$1 ORDER BY user_id)",
+                        &[&mailbox],
+                    ).await?.get(0);
+                    let mut expected = if committed && account.user==a.user { vec![a.user,b.user] } else { vec![] };
+                    expected.sort_unstable();
+                    assert_eq!(visible, expected);
+                    continue;
                 }
-                let wrong = if route == "put" {
-                    OutcomeKind::Delete
-                } else {
-                    OutcomeKind::Create
+                let contact = setjoin_calendar::carddav::get_contact(&factory,&principal,BOOK,"cal5-write")
+                    .await.map_err(|e|e.message)?;
+                let expected = match (route, committed, account.user==a.user) {
+                    ("put" | "put-update", true, true) => Some("CAL5 write"),
+                    ("put-update" | "delete", false, true) => Some("CAL5 café, planning"),
+                    _ => None,
                 };
-                if setjoin_calendar::carddav::lookup_operation(
-                    &fresh_tx, &principal, operation, wrong,
-                )
-                .await
-                .map_err(|_| "wrong-kind lookup unavailable")?
-                {
-                    return Err("receipt command boundary bypassed".into());
+                assert_eq!(contact.as_ref().map(|c|c.row.display_name.as_str()), expected);
+                if let Some(contact) = contact {
+                    assert_eq!(contact.book,BOOK);
+                    assert!(!contact.etag.is_empty());
+                    assert_eq!(contact.etag == "cal5-etag",!committed);
                 }
             }
         }
@@ -491,7 +460,6 @@ pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Resul
         eprintln!("CardDAV {route}/{label} failed before cleanup: {error}");
         owner.batch_execute("ROLLBACK").await?;
     }
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F17' AND operation_id::text<>ALL($1)",&[&receipt_ids]).await?;
     owner
         .execute(
             "DELETE FROM notify_intents WHERE channel='sync' AND payload IN ($1,$2)",

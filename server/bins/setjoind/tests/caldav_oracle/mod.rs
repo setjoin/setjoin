@@ -1,7 +1,7 @@
 //! CalDAV sessions, typed business results and live PostgreSQL effects.
 use crate::calendar_mail_checks::{clock, Reply, Window};
 use crate::common::{self, BoxError};
-use crate::dav_checks::{receipts, Delta, Watch};
+use crate::dav_checks::{fresh_actor, Delta, Watch};
 use crate::dav_live::{self, RequestData};
 use hyper::Request;
 use setjoin_conformance::{check, fixture, harness::Db};
@@ -141,7 +141,6 @@ pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Resul
         .query_one("SELECT level FROM audit_policy WHERE id=1", &[])
         .await?
         .get(0);
-    let receipt_ids = receipts(&owner).await?;
     let mut s = inputs::spec(route, label);
     let mut restore = Vec::new();
     let result = async {
@@ -346,55 +345,23 @@ pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Resul
             driver.exchange(&request, "get", "peer", None).await?;
         }
         if let Some(cut) = cut {
-            let text = reply
-                .headers
-                .get("x-operation-id")
-                .ok_or("missing operation ID")?
-                .to_str()?;
-            if text.len() != 32 {
-                return Err("bad operation ID".into());
-            }
-            let mut bytes = [0; 16];
-            for (i, byte) in bytes.iter_mut().enumerate() {
-                *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16)?;
-            }
-            let op = setjoin_contracts::ids::OperationId(bytes);
             let (_, task) = commit_wire.take().ok_or("missing cut proxy")?;
             let observed =
                 tokio::time::timeout(std::time::Duration::from_secs(30), task).await???;
             if observed != cut {
                 return Err("wrong COMMIT barrier".into());
             }
-            let fresh = common::patient_exec(app, 1)?;
-            let fresh_tx = crate::common::tx_factory(&fresh, None);
-            let keys = Arc::new(common::recovery_keys());
-            for (user, expected) in [
-                (a.user, cut == common::commit::CommitCut::AfterCommit),
-                (b.user, false),
-            ] {
-                let mut h = hyper::HeaderMap::new();
-                h.insert(
-                    "authorization",
-                    format!("Bearer {}", common::recovery_token(user)).parse()?,
-                );
-                let auth =
-                    setjoin_authz::authorize_user_request(&fresh, &keys, "mailserver", &h, "http")
-                        .await
-                        .ok_or("fresh lookup authority unavailable")?;
-                let principal = fresh_tx
-                    .mint_user_from_authorized(&auth, "127.0.0.1")
-                    .await
-                    .map_err(|_| "fresh lookup principal unavailable")?;
-                let found = setjoin_calendar::dav::lookup_operation(
-                    &fresh_tx,
-                    &principal,
-                    op,
-                    setjoin_calendar::dav::Operation::Create,
-                )
-                .await
-                .map_err(|_| "outcome lookup unavailable")?;
-                if found != expected {
-                    return Err("actor-bound COMMIT outcome mismatch".into());
+            for user in [a.user, b.user] {
+                let (factory,principal) = fresh_actor(app,user).await?;
+                let event = setjoin_calendar::dav::event(&factory,&principal,CAL,"cal4-write")
+                    .await.map_err(|e| e.message)?;
+                let present = user == a.user && cut == common::commit::CommitCut::AfterCommit;
+                assert_eq!(event.is_some(),present,"calendar visibility after COMMIT barrier");
+                if let Some(event) = event {
+                    assert_eq!(event["uid"],"cal4-write");
+                    assert_eq!(event["calendar_id"],CAL);
+                    assert_eq!(event["title"],"CAL4 write");
+                    assert!(event["etag"].as_str().is_some_and(|v| !v.is_empty()));
                 }
             }
         }
@@ -449,7 +416,6 @@ pub async fn run(route: &str, label: &str, fault: Option<&'static str>) -> Resul
         }
         Ok::<_, BoxError>(())
     }.await;
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F17' AND operation_id::text<>ALL($1)",&[&receipt_ids]).await?;
     owner
         .execute(
             "DELETE FROM notify_intents WHERE channel='sync' AND payload IN ($1,$2)",

@@ -82,14 +82,6 @@ impl Call<'_> {
         let updating =
             self.route == "put-update" || self.label == "repeat" || self.label == "if-match-good";
         let create = !delete && !updating;
-        let command = if delete {
-            "carddav-delete"
-        } else if create {
-            "carddav-put-create"
-        } else {
-            "carddav-put-update"
-        };
-        delta.commands.push(command);
         let client = self.label.starts_with("client-");
         let uid = match self.label {
             "client-v3" => "cal5-client-v3",

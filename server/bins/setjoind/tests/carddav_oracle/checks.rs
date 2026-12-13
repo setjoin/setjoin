@@ -70,20 +70,18 @@ impl Call<'_> {
             return forbidden(reply, path);
         }
         if matches!(self.fault, Some("commit-before" | "commit-after")) {
-            let op = reply
-                .headers
-                .get("x-operation-id")
-                .ok_or("missing operation id")?
-                .to_str()?;
+            if reply.headers.contains_key("x-operation-id") {
+                return Err("DAV mutation published a receipt handle".into());
+            }
             reply.json(
                 REQUEST_ID,
                 503,
                 &check::problem(503, "", "operation outcome unknown"),
-                &[("x-operation-id", op)],
+                &[],
             )?;
             if self.fault == Some("commit-after") {
                 if self.route == "gal-sync" {
-                    self.sync_directory(s, changes)?;
+                    self.sync_directory(s)?;
                 } else {
                     self.write(s, changes)?;
                 }
@@ -104,12 +102,9 @@ impl Call<'_> {
             return empty(reply, 500, &[]);
         }
         if matches!(self.label, "unaccounted" | "bad-accounting") {
-            changes.commands.push(match self.route {
-                "put" => "carddav-put-create",
-                "put-update" => "carddav-put-update",
-                "delete" => "carddav-delete",
-                _ => return Err("unexpected accounting case".into()),
-            });
+            if !matches!(self.route, "put" | "put-update" | "delete") {
+                return Err("unexpected accounting case".into());
+            }
             return empty(reply, 500, &[]);
         }
         match (self.route, self.label) {
@@ -203,12 +198,9 @@ impl Call<'_> {
                 };
                 multistatus(reply, NS, changed, Some(format!("{SYNC}{seq}")))
             }
-            ("gal-sync", "count-mismatch" | "never-visible" | "future") => {
-                changes.commands.push("carddav-gal-sync");
-                invalid_sync(reply)
-            }
+            ("gal-sync", "count-mismatch" | "never-visible" | "future") => invalid_sync(reply),
             ("gal-sync", _) => {
-                let changes = self.sync_directory(s, changes)?;
+                let changes = self.sync_directory(s)?;
                 let count = if matches!(self.label, "removed" | "cross-tenant") {
                     1
                 } else {
@@ -251,8 +243,7 @@ impl Call<'_> {
         multistatus(reply, NS, responses, None)
     }
 
-    fn sync_directory(&self, s: &mut Value, delta: &mut Delta) -> Result<Vec<Value>, BoxError> {
-        delta.commands.push("carddav-gal-sync");
+    fn sync_directory(&self, s: &mut Value) -> Result<Vec<Value>, BoxError> {
         let mut resources = vec![];
         if self.label == "removed" {
             resources.push(removed(&format!("/carddav/gal/u{}.vcf", self.b.user)));
