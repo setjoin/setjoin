@@ -47,7 +47,7 @@ describe('consoleForPath', () => {
 		expect(consoleForPath('/inbox')).toBeNull();
 	});
 
-	it('maps the nested static server-update runbook through the client-updates prefix', () => {
+	it('maps the read-only server version page through the client-updates prefix', () => {
 		expect(consoleForPath('/admin/updates/server')).toBe('system');
 	});
 });

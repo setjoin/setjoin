@@ -226,8 +226,9 @@ describe('consoles', () => {
 		expect(true).toBe(true);
 	});
 
-	it('does not advertise the retired server-update mutation surface in navigation', () => {
+	it('keeps System and client fleet navigation without a duplicate version entry', () => {
 		const paths = CONSOLES.flatMap((console) => console.items.map((item) => item.path));
+		expect(paths).toEqual(expect.arrayContaining(['/admin/system', '/admin/updates']));
 		expect(paths).not.toContain('/admin/updates/server');
 	});
 

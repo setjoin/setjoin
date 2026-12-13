@@ -101,7 +101,7 @@ export const CAPABILITIES: CapabilityCap[] = [
   },
   {
     perm: "system.upgrade",
-    label: "System upgrade & deploy",
+    label: "HA deployment and operator upgrades",
     console: "system",
     page: "System",
   },

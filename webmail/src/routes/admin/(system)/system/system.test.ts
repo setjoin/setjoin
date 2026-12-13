@@ -6,7 +6,7 @@ import { toasts, clearToasts } from '$lib/components/ui';
 import { setLocale } from '$lib/i18n';
 
 const mocks = vi.hoisted(() => ({ fetch: vi.fn(), download: vi.fn() }));
-vi.mock('$lib/admin/client', () => ({ adminFetch: mocks.fetch }));
+vi.mock('$lib/admin/transport', () => ({ adminFetch: mocks.fetch }));
 vi.mock('$lib/utils/downloadBlob', () => ({ downloadBlob: mocks.download }));
 import Page from './+page.svelte';
 
@@ -32,7 +32,7 @@ describe('admin system operations', () => {
 			if (path === '/admin/system/config/import?format=export') return response({ imported: 2, skipped: 1 });
 			if (path === '/admin/system/health') return response({ database: 'ok', database_detail: 'ready', storage: 'error', storage_detail: 'offline', queue: { pending: 3 }, quarantine: 2 });
 			if (path === '/admin/system/backup/list') return response({ items: [{ id: 5, createdAt: '2026-07-03T12:00:00Z', sizeBytes: 1048576, status: 'complete', resultPath: '/backups/db.sql' }] });
-			if (path === '/admin/system/version') return response({ version: '1.2.3', gitHash: 'abc', go: 'go1.25', platform: 'linux', uptime: 172800 });
+			if (path === '/admin/system/version') return response({ version: '1.2.3', stagedVersion: '1.3.0', advisory: { status: 'stale', latestVersion: null, publishedAt: null, expiresAt: null } });
 			if (path === '/admin/system/schema-version') return response({ current: 149, expected: 150, up_to_date: false });
 			if (path === '/admin/system/config?prefix=listen.addr') return response([
 				{ key: 'listen.addr.extra', value: 'unrelated' },
@@ -50,7 +50,7 @@ describe('admin system operations', () => {
 		await waitFor(() => expect(screen.getByText('ready')).toBeInTheDocument());
 		expect(screen.getByText('offline')).toBeInTheDocument();
 		expect(screen.getByText('3 pending')).toBeInTheDocument();
-		expect(screen.getByText(/v1\.2\.3/)).toBeInTheDocument();
+		expect(await screen.findByText('1.2.3')).toBeInTheDocument();
 		expect(screen.getByText(/Schema: 149\/150 1 pending/)).toBeInTheDocument();
 		expect(screen.getByText('complete')).toBeInTheDocument();
 		expect(screen.getByAltText('Logo preview')).toHaveAttribute('src', '/logo.png');
@@ -91,19 +91,20 @@ describe('admin system operations', () => {
 		expect(screen.queryByLabelText('Brand name')).not.toBeInTheDocument();
 	});
 
-	it('persists branding, links to transactional updates, and keeps destructive backup confirmation', async () => {
+	it('persists branding, shows staged version guidance, and keeps destructive backup confirmation', async () => {
 		await renderAsUser(Page, {}, { isAdmin: true }); allowAll();
 		await waitFor(() => expect(screen.getByLabelText('Brand name')).toHaveValue('Acme'));
 		await fireEvent.input(screen.getByLabelText('Brand name'), { target: { value: 'New Brand' } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Save Branding' }));
 		await waitFor(() => expect(mocks.fetch).toHaveBeenCalledWith('/admin/branding', expect.objectContaining({ method: 'POST', body: expect.any(FormData) })));
 
-		expect(screen.getByText('Transactional update planning and durable progress are available here. Host execution remains fail-closed until the installation passes its recovery and runtime gates.')).toBeInTheDocument();
-		expect(screen.getByRole('link', { name: 'Open server updates' })).toHaveAttribute('href', '/admin/updates/server');
+		expect(screen.getByText('Advisory expired')).toBeInTheDocument();
+		expect(screen.getByText('1.3.0')).toBeInTheDocument();
+		expect(screen.getByText(/setjoinctl upgrade/)).toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: 'Analyze' })).not.toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: 'Apply Upgrade' })).not.toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: 'Rollback' })).not.toBeInTheDocument();
-		expect(mocks.fetch).not.toHaveBeenCalledWith(expect.stringMatching(/\/admin\/system\/upgrade\/(check|apply|rollback)/), expect.anything());
+		expect(mocks.fetch.mock.calls.some(([path]) => path.startsWith('/admin/system/upgrade'))).toBe(false);
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Del' }));
 		const deleteDialog = await screen.findByRole('dialog');
@@ -242,7 +243,7 @@ describe('admin system operations', () => {
 			if (path === '/admin/system/config/import?format=export') return response({ imported: 2, skipped: 1 });
 			if (path === '/admin/system/health') throw Object.assign(new Error('Request failed (503)'), { status: 503, requestId: 'req-sys-503' });
 			if (path === '/admin/system/backup/list') return response({ items: [] });
-			if (path === '/admin/system/version') return response({ version: '1.0', gitHash: 'abc', go: 'rust', platform: 'linux', uptime: 86400 });
+			if (path === '/admin/system/version') return response({ version: '1.2.3', stagedVersion: '1.3.0', advisory: { status: 'stale', latestVersion: null, publishedAt: null, expiresAt: null } });
 			if (path.includes('listen.addr')) throw Object.assign(new Error('Request failed (404)'), { status: 404 });
 			if (path.includes('http.mode')) return response([]);
 			return response({});

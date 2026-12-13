@@ -125,6 +125,65 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 		vi.unstubAllGlobals();
 	});
 
+	it.each(['member', 'guest'] as const)('%s reconnect recovers a silent write before subsequent wakeups', async (mode) => {
+		vi.useFakeTimers();
+		const backoff = { baseDelayMs: 100, random: () => 1 };
+		const transport = new WebmailWakeupTransport({
+			mode,
+			wsHub: createWebSocketHub({ backoff }),
+			guestHub: createGuestEventSourceHub({ backoff }),
+		});
+		const coord = new SyncCoordinator({ transport });
+		const store = new ChatStore();
+		const history: ChatMessage[] = [];
+		const delivered: number[] = [];
+		const guest = mode === 'guest';
+		const open = (index: number) => {
+			if (guest) FakeEventSource.instances[index].emit('open', null);
+			else FakeWebSocket.instances[index].open();
+		};
+		const wake = (index: number) => {
+			const event = { scopeKind: 'channel', scopeId: '50', seq: history.length };
+			if (guest) FakeEventSource.instances[index].emit('sync_wakeup', JSON.stringify(event));
+			else FakeWebSocket.instances[index].onmessage?.({ data: JSON.stringify({ '@type': 'SyncWakeup', event }) });
+		};
+		try {
+			store.replayScopes.register(coord, 50, {
+				refreshConversations: false,
+				sinceMessages: async (_, cursor) => {
+					const messages = history.filter(row => row.seq > cursor);
+					delivered.push(...messages.map(row => row.seq));
+					return { messages, cursor: history.length };
+				},
+			});
+			open(0);
+			history.push(makeChatMsg(1, 1));
+			wake(0);
+			await coord.flush();
+			expect(store.getReplayCursor(50)).toBe(1);
+
+			if (guest) FakeEventSource.instances[0].emit('error', null);
+			else FakeWebSocket.instances[0].close();
+			history.push(makeChatMsg(2, 2));
+			vi.advanceTimersByTime(100);
+			open(1);
+			await coord.flush();
+			expect(store.getReplayCursor(50)).toBe(2);
+
+			history.push(makeChatMsg(3, 3));
+			wake(1);
+			wake(1);
+			await coord.flush();
+			expect(delivered).toEqual([1, 2, 3]);
+			expect(store.messagesByChannel[50].map(row => row.messageId)).toEqual([1, 2, 3]);
+			expect(store.getReplayCursor(50)).toBe(3);
+		} finally {
+			store.replayScopes.clear();
+			coord.dispose();
+			vi.useRealTimers();
+		}
+	});
+
 	it('member WebSocket hub attaches/detaches scopes, re-sends on reconnect, and disconnect() clears atTypeHandlers & scopes', async () => {
 		vi.useFakeTimers();
 		try {

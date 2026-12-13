@@ -114,10 +114,11 @@ describe('admin transport ownership boundaries', () => {
 			/^export(?:\s+type)?\s+\{([^}]+)\}\s+from/gm
 		)].flatMap((match) => match[1].split(',').map((name) => name.trim()));
 		const publicExports = [...directExports, ...compatibilityExports];
-		// #777 removes the four MailRecovery DTOs and six adminMailRecovery
-		// functions from the 419 exports at #833. Keep the inventory exact.
-		expect(publicExports).toHaveLength(409);
-		expect(new Set(publicExports).size).toBe(409);
+		// #778 replaces seven updater types and seven actions with one typed read.
+		expect(publicExports).toHaveLength(397);
+		expect(new Set(publicExports).size).toBe(397);
+		expect(publicExports).toEqual(expect.arrayContaining(['SystemVersion', 'adminSystemVersion']));
+		expect(publicExports.filter(name => /^(?:admin)?Upgrade/.test(name))).toEqual([]);
 		expect(publicExports.filter(name => /^(?:admin)?MailRecovery/.test(name))).toEqual([]);
 		expect(compatibilityExports).toEqual([
 			'adminFetch',

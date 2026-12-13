@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   adminHealth,
+  adminSystemVersion,
   adminOfficeGet,
   adminOfficeConfigureProvider,
   adminOfficeQualifyProvider,
@@ -65,13 +66,6 @@ import {
   adminIdentityTransitionRollbackPreview,
   adminIdentityTransitionRollback,
   adminIdentityTransitionReport,
-  adminUpgradeConsole,
-  adminUpgradePreview,
-  adminUpgradeChallenge,
-  adminUpgradeCompleteChallenge,
-  adminUpgradeRequest,
-  adminUpgradeIntent,
-  adminUpgradeCancel,
   chatChannelAuditCsvUrl,
   getM365ConnectUrl,
   type GroupMapping,
@@ -79,8 +73,6 @@ import {
   type IdentitySourceDocument,
   type IdentityTransitionDetail,
   type IdentityTransitionPreview,
-  type UpgradeIntent,
-  type UpgradePreview,
 } from "./client";
 
 describe("admin client", () => {
@@ -805,125 +797,21 @@ describe("admin client", () => {
     });
   });
 
-  it("transactional upgrade clients bind bounded routes, audit headers, decimal IDs, and failures", async () => {
-    const preview: UpgradePreview = {
-      preview: {
-        releaseId: "release-180",
-        targetVersion: "180",
-        channel: "enterprise",
-        manifestDigest: "a".repeat(64),
-        recoverySetId: "11111111-1111-4111-8111-111111111111",
-        recoverySetDigest: "b".repeat(64),
-        recoverySetExpiresAt: "2026-08-02T00:00:00Z",
-        approvalRequired: true,
-      },
-      previewDigest: "c".repeat(64),
-      expiresAt: "2026-08-01T13:00:00Z",
+  it("reads server version and nullable advisory metadata without caching", async () => {
+    const payload = {
+      version: "2027.1.0",
+      stagedVersion: null,
+      advisory: { status: "unknown", latestVersion: null, publishedAt: null, expiresAt: null },
     };
-    const intent: UpgradeIntent = {
-      intentId: "9007199254740993",
-      releaseId: "release-180",
-      manifestDigest: "a".repeat(64),
-      recoverySetId: preview.preview.recoverySetId,
-      recoverySetDigest: preview.preview.recoverySetDigest,
-      state: "scheduled",
-      stateGeneration: "7",
-      reason: "approved production upgrade",
-      scheduleAt: "2026-08-02T01:00:00Z",
-      expiresAt: "2026-08-02T02:00:00Z",
-      result: null,
-      events: [],
-    };
-    const mockFetch = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({ intentId: intent.intentId, state: intent.state }),
-      text: async () => "",
-    });
-    vi.stubGlobal("fetch", mockFetch);
-    await adminUpgradeConsole();
-    await adminUpgradePreview(
-      preview.preview.releaseId,
-      intent.reason,
-      intent.scheduleAt,
+    const request = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => payload });
+    vi.stubGlobal("fetch", request);
+    await expect(adminSystemVersion()).resolves.toEqual(payload);
+    expect(request).toHaveBeenCalledExactlyOnceWith(
+      "/api/admin/system/version",
+      expect.objectContaining({ method: "GET", cache: "no-store" }),
     );
-    await adminUpgradeChallenge(
-      preview,
-      intent.reason,
-      intent.scheduleAt,
-      "44444444-4444-4444-8444-444444444444",
-    );
-    await adminUpgradeCompleteChallenge("55555555-5555-4555-8555-555555555555");
-    await adminUpgradeRequest(
-      preview,
-      intent.reason,
-      intent.scheduleAt,
-      "66666666-6666-4666-8666-666666666666",
-      "77777777-7777-4777-8777-777777777777",
-    );
-    await adminUpgradeIntent(intent.intentId);
-    await adminUpgradeCancel(intent, "cancel approved upgrade safely");
-    expect(mockFetch.mock.calls.map((call) => call[0])).toEqual([
-      "/api/admin/system/upgrades",
-      "/api/admin/system/upgrades/preview",
-      "/api/admin/system/upgrades/challenges",
-      "/api/admin/system/upgrades/challenges/complete",
-      "/api/admin/system/upgrades/intents",
-      "/api/admin/system/upgrades/intents/9007199254740993",
-      "/api/admin/system/upgrades/intents/9007199254740993/cancel",
-    ]);
-    expect(mockFetch.mock.calls[2][1]).toEqual(
-      expect.objectContaining({
-        headers: expect.objectContaining({
-          "X-Audit-Reason": intent.reason,
-          "Idempotency-Key": "44444444-4444-4444-8444-444444444444",
-        }),
-      }),
-    );
-    expect(JSON.parse(mockFetch.mock.calls[6][1].body)).toEqual({
-      expectedGeneration: "7",
-      reason: "cancel approved upgrade safely",
-    });
-    await expect(adminUpgradeIntent("01")).rejects.toThrow(
-      "invalid upgrade intent id",
-    );
-
-    const failures: Array<() => Promise<unknown>> = [
-      () => adminUpgradeConsole(),
-      () => adminUpgradePreview(preview.preview.releaseId, intent.reason, null),
-      () =>
-        adminUpgradeChallenge(
-          preview,
-          intent.reason,
-          null,
-          "44444444-4444-4444-8444-444444444444",
-        ),
-      () =>
-        adminUpgradeCompleteChallenge("55555555-5555-4555-8555-555555555555"),
-      () =>
-        adminUpgradeRequest(
-          preview,
-          intent.reason,
-          null,
-          "66666666-6666-4666-8666-666666666666",
-          "77777777-7777-4777-8777-777777777777",
-        ),
-      () => adminUpgradeIntent(intent.intentId),
-      () => adminUpgradeCancel(intent, "cancel approved upgrade safely"),
-    ];
-    for (const failure of failures) {
-      vi.stubGlobal(
-        "fetch",
-        vi
-          .fn()
-          .mockResolvedValue({
-            ok: false,
-            status: 400,
-            text: async () => "upgrade denied",
-          }),
-      );
-      await expect(failure()).rejects.toThrow("Request failed (400)");
-    }
+    request.mockResolvedValueOnce(new Response("denied", { status: 400 }));
+    await expect(adminSystemVersion()).rejects.toThrow();
   });
 
   it("identity v2 clients cover create, lifecycle, decision, and rollback variants", async () => {

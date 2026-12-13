@@ -118,6 +118,10 @@ The serial `admin-switches.spec.ts` toggles the seeded Drive switch through the 
 
 ## Browser coverage details
 
+- `server-version.spec.ts` checks both System and the read-only server deep link on the PR static build, including nullable metadata, staged guidance, and the absence of server upgrade controls and requests.
+- `restart-continuity.spec.ts` runs the built Chat UI in an unchanged document. A disposable loopback listener serves the SPA, channel history and guest SSE. Playwright routes member JMAP WebSockets. Each case drops the first stream, commits a silent change, requires cursor catch-up before any new wakeup, then verifies ordered rows after duplicate wakeups. This simulates a restart. Real process and socket ownership checks belong to the deployment rehearsal.
+
+
 The contact photo journey checks both a confirmed edit and a rejected edit after concurrent deletion. The draft must remain visible on rejection. Forced-colors checks cover thread headers, composer fields and reveal buttons, and Drive folder rows and controls under keyboard focus.
 
 - The CA phase registers a fresh desktop for the dedicated device member. The test administrator enrolls and approves that device through the console API, then revokes it in teardown. The member sends one authenticated Core/echo. Plain-browser rejection, report-only success and the visible banner remain separate checks. This exercises the server contract using a test client. Packaged native client qualification is separate.
