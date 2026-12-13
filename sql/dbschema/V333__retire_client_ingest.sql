@@ -414,6 +414,19 @@ BEGIN
 END;
 $$;
 
+-- A fresh installation runs migrations before reducer loading. Only this
+-- ownership transfer may need a temporary worker grant in that case.
+DO $worker_schema$
+BEGIN
+    IF NOT has_schema_privilege('setjoin_worker','public','CREATE') THEN
+        GRANT CREATE ON SCHEMA public TO setjoin_worker;
+        PERFORM set_config('setjoin.v333_create_grant','yes',true);
+    ELSE
+        PERFORM set_config('setjoin.v333_create_grant','no',true);
+    END IF;
+END;
+$worker_schema$;
+
 -- Source: sql/reducers/mailbox_core_retention_blockers.sql
 -- Mailbox Lifecycle & Retention authority: mailbox_core_retention_blockers.
 
@@ -450,6 +463,14 @@ ALTER FUNCTION mailbox_core_retention_blockers(bigint) OWNER TO setjoin_worker;
 
 REVOKE ALL ON FUNCTION public.mailbox_core_retention_blockers(bigint) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.mailbox_core_retention_blockers(bigint) TO setjoin_app;
+
+DO $worker_schema$
+BEGIN
+    IF current_setting('setjoin.v333_create_grant')='yes' THEN
+        REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+    END IF;
+END;
+$worker_schema$;
 
 DROP FUNCTION IF EXISTS public.continuity_admin_status(bigint, integer) RESTRICT;
 DROP FUNCTION IF EXISTS public.continuity_client_witness_record(bigint, text, uuid, bigint, bigint, timestamp with time zone, uuid) RESTRICT;
