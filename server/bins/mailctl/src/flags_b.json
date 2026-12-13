@@ -102,32 +102,6 @@
     "help": "",
     "override_error": "invalid purge-execute flags"
   },
-  "upgrade watch": {
-    "flags": {
-      "interval": "Duration",
-      "timeout": "Duration"
-    },
-    "mode": "continue",
-    "help": "Usage of upgrade watch:\n  -interval duration\n    \tpoll interval (default 2s)\n  -timeout duration\n    \tmaximum watch duration (default 10m0s)\n",
-    "override_error": "invalid watch interval or timeout"
-  },
-  "upgrade cancel": {
-    "flags": {
-      "generation": "String",
-      "reason": "String"
-    },
-    "mode": "continue",
-    "help": "Usage of upgrade cancel:\n  -generation string\n    \texpected decimal state generation\n  -reason string\n    \taudited cancellation reason\n",
-    "override_error": "invalid cancel arguments"
-  },
-  "upgrade diagnostics": {
-    "flags": {
-      "output": "String"
-    },
-    "mode": "continue",
-    "help": "Usage of upgrade diagnostics:\n  -output string\n    \tnew local JSON evidence file\n",
-    "override_error": "--output is required"
-  },
   "ca create": {
     "flags": {
       "name": "String",

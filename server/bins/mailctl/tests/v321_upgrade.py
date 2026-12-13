@@ -163,7 +163,7 @@ class Rehearsal:
 
     def apply(self, failure=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("DB_", "MAILCTL_"))}
-        env["DB_DIRECT_OWNER_DSN"] = self.dsns[OWNER]
+        env["DB_OWNER_DSN"] = self.dsns[OWNER]
         result = subprocess.run(
             [str(self.binary), "schema", "apply", "--yes"], env=env,
             capture_output=True, text=True, timeout=60,

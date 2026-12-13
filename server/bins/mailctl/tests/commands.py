@@ -31,8 +31,7 @@ ROOT_COMMANDS = {
     "entitlement",
     "exchange-a0",
     "exchange",
-    "upgrade",
-    "auto-update",
+    "package",
     "system",
     "dane",
     "tls",
@@ -61,7 +60,6 @@ ACTIONS = {
     "webhook": "list create delete rotate-secret deliveries events",
     "config": "get list",
     "migration": "list status cancel",
-    "auto-update": "status enable disable",
     "system": "status restart stop",
     "spam": "status reset",
     "storage": "status migrate verify",
@@ -134,6 +132,25 @@ def verify_option(got, command, option):
 
 def verify(case, got):
     args = case["args"]
+    if args and args[0] in ("upgrade", "auto-update"):
+        return check(
+            got,
+            code=1,
+            err=f"Unknown command: {args[0]}\nRun 'mailctl help' for available commands.\n",
+        )
+    if case["name"] == "package-verify-help":
+        return check(got, err=HELP["package verify"])
+    errors = {
+        "package-unknown": "expected package verify",
+        "package-verify-empty": "usage: mailctl package verify [--package DIR] --json",
+        "schema-package-needs-yes": "package apply requires --yes",
+        "schema-handoff-empty": "missing package directory",
+        "schema-handoff-needs-yes": "--handoff requires --yes",
+        "schema-package-empty": "missing package directory",
+        "backup-proof-needs-file": "backup record-restore-proof requires --file FILE",
+    }
+    if case["name"] in errors:
+        return check(got, code=1, err=f"Error: {errors[case['name']]}\n")
     if not args or args[0] == "unknown":
         first = (
             "Unknown command: unknown" if args else "Usage: mailctl <command> [args...]"
@@ -144,7 +161,10 @@ def verify(case, got):
     if args[0] in {"help", "-h", "--help"}:
         return verify_root(got)
     if args[0] == "version" and "--help" not in args:
-        return check(got, out="mailctl v1.0.0\n")
+        import tomllib
+
+        manifest = tomllib.loads((DOCS.parents[2] / "Cargo.toml").read_text())
+        return check(got, out=f"mailctl {manifest['workspace']['package']['version']}\n")
     if args[0] not in ("login", "logout") and (
         len(args) < 2 or args[1] in {"--help", "help", "-h"}
     ):

@@ -111,7 +111,7 @@ def verify_offline(case, got):
         return failed(got, reason, prefix=reason + "\n" + text)
     if command == "backup":
         if op == "create":
-            return failed(got, "--pre-upgrade is required")
+            return failed(got, "direct DB_BACKUP_DSN is required")
         if op == "run":
             return check(got, calls=[admin("POST", "system/backup")])
         assert op == "list" and "--json" in tail

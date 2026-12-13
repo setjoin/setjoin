@@ -78,12 +78,21 @@ blobs, keys and configuration. Rehearse on an isolated target.
 `Recovery point created` records creation. `Restore proven` requires the rehearsal evidence.
 `Platform snapshot` records an operator attestation.
 
-Recovery sets use a camelCase envelope with a signed field order. Components
-include the database, restore list, blob inventory and configuration. Verify
-all stored bytes and referenced blobs. Publish the authenticated manifest last.
-Eligibility binds the installation, timeline, requested locator and maximum
-24-hour freshness. The CLI owns the exported snapshot, API workflow and private
-key acquisition. This crate owns formats and object verification.
+`recovery::verify_for_context(store, keys, expected, now)` returns a
+`VerifiedSet` only after authenticating the ordered v1 HMAC envelope at
+`recovery-sets/<uuid>/manifest.json`. Publish that object last. Bind the
+canonical UUID, installation, timeline, source release, schema, protected
+key identity and fingerprint, and any registered manifest digest. Check
+the dump, restore list, feature digest, counts and representative IDs,
+protected configuration, immutable inventory and every blob's bytes.
+The CLI owns the exported snapshot, key acquisition, registration and
+comparison with PostgreSQL timestamps. Verification needs no database.
+
+Require `createdAt <= now < expiresAt <= createdAt + 24h` and elapsed age
+strictly below 24 hours. Reject invalid clocks and any future creation.
+Callers recheck freshness after I/O and before using the result. The
+standalone CLI and locked schema job share this verifier. Unit tests in
+`src/recovery/tests.rs` cover the time boundaries and content substitutions.
 `recovery.py` restores the exported dump and tests separately generated recovery
 sets without database credentials or PostgreSQL executables on the verification
 path. Verify that no refusal registers evidence.

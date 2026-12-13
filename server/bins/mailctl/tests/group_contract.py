@@ -345,52 +345,6 @@ def audit(t):
     raise Refusal(f"audit chain integrity check failed: {len(failures)} broken row(s)")
 
 
-def upgrade(t):
-    op = t.action
-    path = "system/upgrades"
-    if op == "status":
-        return t.render(t.request("GET", path))
-    if op == "history":
-        history = t.request("GET", path)["history"]
-        return (
-            pretty(ordered(history))
-            if t.json
-            else "".join(
-                "{createdAt}  {intentId}  {releaseId}  {state}\n".format(**r)
-                for r in history
-            )
-        )
-    path += "/intents/" + t.args[0]
-    if op == "watch":
-        first = t.request("GET", path)
-        assert first["state"] == "queued"
-        final = t.request("GET", path)
-        assert final["state"] == "verified"
-        return "".join(
-            pretty(ordered(r)) if t.json else "{updatedAt}  {state}\n".format(**r)
-            for r in [first, final]
-        )
-    if op == "cancel":
-        reason = t.flag("reason")
-        data = t.request(
-            "POST",
-            path + "/cancel",
-            {"expectedGeneration": t.flag("generation"), "reason": reason},
-            headers={"x-audit-reason": reason},
-        )
-        return t.render(data)
-    assert op == "diagnostics"
-    data = t.request("GET", path + "/diagnostics")
-    output = t.flag("output")
-    key = output.removeprefix("$HOME/")
-    if t.files[key] is not None:
-        raise Refusal(
-            f"write diagnostics output: publish new private artifact: link $HOME/.mailctl-private-artifact-$TEMP {output}: file exists"
-        )
-    t.files[key] = pretty(ordered(data))
-    return f"Sanitized diagnostics written to {output}\n"
-
-
 def mailbox(t):
     op = t.action
     if op in ("retained", "parity", "preview"):

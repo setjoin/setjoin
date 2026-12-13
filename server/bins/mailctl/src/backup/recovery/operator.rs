@@ -1,0 +1,255 @@
+use super::*;
+use crate::package;
+use jiff::Timestamp;
+
+pub(super) fn socket(f: &flags::Flags) -> String {
+    let path = field(f, "unix-socket", "SETJOIN_CONTROL_SOCKET");
+    if path.is_empty() {
+        "/run/setjoin/control.sock".into()
+    } else {
+        path
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(super) struct Context {
+    pub installation_id: String,
+    pub timeline_id: String,
+    pub schema_version: i32,
+    pub source_release_id: String,
+    pub counts: Counts,
+    pub representative_ids: Vec<String>,
+}
+
+pub(super) enum Operator<'a> {
+    Socket(Api),
+    Legacy(&'a Api, package::Active),
+}
+impl<'a> Operator<'a> {
+    pub fn new(api: &'a Api, socket: &str) -> Result<Self, Failure> {
+        api.require_operator_token()?;
+        if let Some(source) = package::legacy_source()? {
+            Ok(Self::Legacy(api, source))
+        } else {
+            Ok(Self::Socket(api.operator(socket)?))
+        }
+    }
+    pub fn legacy(&self) -> bool {
+        matches!(self, Self::Legacy(..))
+    }
+    pub fn context(&self) -> Result<Context, Failure> {
+        let v = match self {
+            Self::Socket(api) => {
+                api.with_headers("GET", "/operator/backup/context", None, true, &[], 64 << 10)?
+            }
+            Self::Legacy(api, active) => {
+                let mut v = api.with_headers(
+                    "GET",
+                    "/admin/system/upgrades/recovery-context",
+                    None,
+                    true,
+                    &[],
+                    64 << 10,
+                )?;
+                let version =
+                    api.with_headers("GET", "/admin/system/version", None, true, &[], 16 << 10)?;
+                let source = version["version"]
+                    .as_str()
+                    .ok_or("missing legacy release")?;
+                let id = source.strip_prefix('v').unwrap_or(source);
+                if v["schemaVersion"] != active.schema || id != active.version {
+                    return Err("legacy source mismatch".into());
+                }
+                v["sourceReleaseId"] = id.into();
+                v
+            }
+        };
+        let ctx: Context = serde_json::from_value(v).map_err(|_| "invalid recovery context")?;
+        if !format::uuid(&ctx.installation_id)
+            || !format::uuid(&ctx.timeline_id)
+            || !stable(&ctx.source_release_id)
+            || ctx.schema_version <= 0
+            || (ctx.schema_version < 336) != self.legacy()
+        {
+            return Err("invalid recovery context".into());
+        }
+        Ok(ctx)
+    }
+    pub fn register(&self, e: &Envelope, reason: &str, verify: bool) -> Result<(), Failure> {
+        let m = &e.manifest;
+        let path = format!("/operator/backup/recovery-sets/{}", m.recovery_set_id);
+        let (api, post) = match self {
+            Self::Socket(api) => {
+                if verify {
+                    match api.with_headers("GET", &path, None, true, &[], 128 << 10) {
+                        Ok(row) => {
+                            return registered(&row, e).map_err(|s| Failure::from(s).exit(2))
+                        }
+                        Err(err) if err.status == 404 => (), // publication interrupted before registration
+                        Err(err) => return Err(err),
+                    }
+                }
+                (api, "/operator/backup/recovery-sets")
+            }
+            Self::Legacy(api, _) => (*api, "/admin/system/upgrades/recovery-sets"),
+        };
+        let body = json!({"recoverySetId":m.recovery_set_id,"timelineId":m.timeline_id,"sourceReleaseId":m.source_release_id,"schemaVersion":m.schema_version,"manifestDigest":e.manifest_sha256,"checks":checks(),"createdAt":m.created_at,"expiresAt":m.expires_at,"reason":reason});
+        let ack = api.with_headers(
+            "POST",
+            post,
+            Some(body),
+            true,
+            &[("X-Audit-Reason", reason.into())],
+            64 << 10,
+        )?;
+        if ack["recoverySetId"] != m.recovery_set_id
+            || ack["manifestDigest"] != e.manifest_sha256
+            || ack["status"] != "verified"
+            || !ack["replayed"].is_boolean()
+            || !same_time(&ack["expiresAt"], &m.expires_at)
+        {
+            return Err("recovery registration acknowledgement mismatch".into());
+        }
+        if !self.legacy() {
+            let row = api.with_headers("GET", &path, None, true, &[], 128 << 10)?;
+            registered(&row, e).map_err(|s| Failure::from(s).exit(2))?;
+        }
+        Ok(())
+    }
+}
+fn checks() -> Value {
+    json!({"database":true,"databaseRestoreList":true,"blobs":true,"configuration":true,"protectedKey":true,"featureToggles":true,"hmac":true})
+}
+fn same_time(v: &Value, raw: &str) -> bool {
+    let Some(stored) = v
+        .as_str()
+        .filter(|s| setjoin_contracts::rfc3339::parse_strict(s).is_some())
+        .and_then(|s| s.parse::<Timestamp>().ok())
+    else {
+        return false;
+    };
+    // PostgreSQL rounds sub-microsecond v1 stamps on timestamptz input.
+    format::instant(raw).is_ok_and(|t| {
+        let us = t.as_microsecond();
+        let nanos = t.subsec_nanosecond() % 1000;
+        let round_up = nanos > 500 || (nanos == 500 && us % 2 != 0);
+        stored.subsec_nanosecond() % 1000 == 0
+            && stored.as_microsecond() == us + i64::from(round_up)
+    })
+}
+pub(crate) fn registered(row: &Value, e: &Envelope) -> Result<(), String> {
+    let m = &e.manifest;
+    if row["status"] != "verified"
+        || row["fresh"] != true
+        || row["checks"] != checks()
+        || row["recoverySetId"] != m.recovery_set_id
+        || row["installationId"] != m.installation_id
+        || row["timelineId"] != m.timeline_id
+        || row["schemaVersion"] != m.schema_version
+        || row["sourceReleaseId"] != m.source_release_id
+        || row["manifestDigest"] != e.manifest_sha256
+        || !same_time(&row["createdAt"], &m.created_at)
+        || !same_time(&row["expiresAt"], &m.expires_at)
+    {
+        return Err("registered recovery evidence is missing, stale or inconsistent".into());
+    }
+    format::check_fresh(m, Timestamp::now())
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Proof {
+    proof_id: String,
+    recovery_set_id: String,
+    target_id: String,
+    checks: Value,
+    proved_at: String,
+    reason: String,
+}
+pub(crate) fn restore_proof(api: &Api, options: &Options, args: &[String]) -> Result<(), Failure> {
+    let f = flags::parse(
+        "backup record-restore-proof",
+        args,
+        &["file", "unix-socket"],
+        &["json"],
+        false,
+    );
+    if f.get("file").is_empty() || !f.positional.is_empty() {
+        return Err("backup record-restore-proof requires --file FILE".into());
+    }
+    let proof: Proof = crate::offline::strict(&crate::offline::bounded(f.get("file"), 64 << 10)?)?;
+    if !format::uuid(&proof.proof_id)
+        || !format::uuid(&proof.recovery_set_id)
+        || !stable(&proof.target_id)
+        || !(8..=1024).contains(&proof.reason.trim().chars().count())
+        || proof.reason.chars().any(char::is_control)
+        || format::instant(&proof.proved_at)? > Timestamp::now()
+        || [
+            "isolated",
+            "schema",
+            "login",
+            "mail",
+            "blob",
+            "protectedConfig",
+            "productionEndpointsAbsent",
+        ]
+        .iter()
+        .any(|k| proof.checks[*k] != true)
+    {
+        return Err("invalid isolated restore evidence".into());
+    }
+    let op = Operator::new(api, &socket(&f))?;
+    let context = op.context()?;
+    if context
+        .installation_id
+        .eq_ignore_ascii_case(&proof.target_id)
+    {
+        return Err("restore target must be isolated".into());
+    }
+    let (client, path) = match &op {
+        Operator::Socket(client) => (client, "/operator/backup/restore-proofs"),
+        Operator::Legacy(client, _) => (*client, "/admin/system/upgrades/restore-proofs"),
+    };
+    let ack = client.with_headers(
+        "POST",
+        path,
+        Some(json!(proof)),
+        true,
+        &[("X-Audit-Reason", proof.reason.clone())],
+        64 << 10,
+    )?;
+    if ack["proofId"] != proof.proof_id
+        || ack["recoverySetId"] != proof.recovery_set_id
+        || ack["targetId"] != proof.target_id
+        || !same_time(&ack["provedAt"], &proof.proved_at)
+    {
+        return Err("restore proof acknowledgement mismatch".into());
+    }
+    Options {
+        json: options.json || f.boolean("json"),
+        quiet: options.quiet,
+        yes: options.yes,
+    }
+    .output(&ack);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn registration_compares_postgres_instants() {
+        let stored = json!("2027-01-02T01:00:00.123456+01:00");
+        for raw in [
+            "2027-01-02T00:00:00.123456Z",
+            "2027-01-02T00:00:00.123455999Z",
+            "2027-01-02T00:00:00.123456500Z",
+        ] {
+            assert!(same_time(&stored, raw), "{raw}");
+        }
+        assert!(!same_time(&stored, "2027-01-02T00:00:00.123457Z"));
+        assert!(!same_time(&stored, "2027-01-02T00:00:00.123456501Z"));
+        assert!(!same_time(&Value::Null, "2027-01-02T00:00:00Z"));
+    }
+}

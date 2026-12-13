@@ -2,9 +2,8 @@
 
 use setjoin_pg::operator::{LockedSchema, OperatorConnection};
 use setjoin_pg::rls_preflight::{
-    dsn_username, extract_dsn_password, inspect_rls_posture_operator,
-    redact_dsn, rewrite_dsn_credentials,
-    DsnRoleSummary, EnforcementMode, PostureContext, RlsPreflightReport,
+    dsn_username, extract_dsn_password, inspect_rls_posture_operator, redact_dsn,
+    rewrite_dsn_credentials, DsnRoleSummary, EnforcementMode, PostureContext, RlsPreflightReport,
 };
 use std::collections::BTreeMap;
 use std::ffi::CString;
@@ -28,7 +27,13 @@ fn random_hex_24() -> Result<String, String> {
 }
 
 pub async fn preflight(args: &[String]) -> Result<i32, String> {
-    let fs = crate::flags::parse("schema preflight", args, &[], &["json"], false);
+    let fs = crate::flags::parse("schema preflight", args, &["package"], &["json"], false);
+    if !fs.positional.is_empty() {
+        return Err("schema preflight accepts flags only".into());
+    }
+    if fs.set("package") {
+        return super::migration::execute(&fs, false).await;
+    }
     let has_owner_dsn =
         env_nonempty("DB_DIRECT_OWNER_DSN").is_some() || env_nonempty("DB_OWNER_DSN").is_some();
     let dsn_roles = DsnRoleSummary::from_dsns(
@@ -458,9 +463,9 @@ pub fn validate_deploy004_namespace(config_dir: &Path) -> Result<(), String> {
     }
 
     if let Ok(meta) = std::fs::symlink_metadata(&cred_file) {
-        if !meta.is_file() {
+        if !meta.is_file() || meta.nlink() != 1 {
             return Err(format!(
-                "DEPLOY-004 violation: {} is not a regular file",
+                "DEPLOY-004 violation: {} must be a regular single-link credential file",
                 cred_file.display()
             ));
         }
@@ -552,7 +557,7 @@ fn unquote_systemd_env_value(raw: &str) -> String {
     }
 }
 
-fn read_env_map_nofollow(path: &Path) -> Result<BTreeMap<String, String>, String> {
+pub(super) fn read_env_map_nofollow(path: &Path) -> Result<BTreeMap<String, String>, String> {
     let Some((content, _)) = read_string_nofollow(path)? else {
         return Ok(BTreeMap::new());
     };
@@ -563,7 +568,12 @@ fn read_env_map_nofollow(path: &Path) -> Result<BTreeMap<String, String>, String
             continue;
         }
         if let Some((k, v)) = trimmed.split_once('=') {
-            map.insert(k.trim().to_owned(), unquote_systemd_env_value(v));
+            if map
+                .insert(k.trim().to_owned(), unquote_systemd_env_value(v))
+                .is_some()
+            {
+                return Err("duplicate entry in credential configuration".into());
+            }
         }
     }
     Ok(map)

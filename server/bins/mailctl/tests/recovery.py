@@ -6,9 +6,12 @@ import hashlib
 import hmac
 import http.server
 import json
+import os
+import socketserver
 import subprocess
 import tempfile
 import threading
+import urllib.parse
 import uuid
 from pathlib import Path
 
@@ -29,6 +32,8 @@ from backup_support import (
     sql,
 )
 from cli_contract import admin, ordered, pretty
+from cli_contract import api as private_request
+from direct_checks import CATALOG, SCHEMA_LATEST
 
 INSTALL = "00000000-0000-4000-8000-000000000001"
 TIMELINE = "00000000-0000-4000-8000-000000000002"
@@ -43,6 +48,10 @@ class API:
     def __enter__(self):
         service = self
         self.requests = []
+        self.record = None
+        self.status = 200
+        self.tmp = tempfile.TemporaryDirectory(prefix="mctl-operator-")
+        self.socket = str(Path(self.tmp.name) / "api.sock")
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -65,30 +74,65 @@ class API:
                         },
                     }
                 )
-                if self.path.endswith("/recovery-context"):
+                private = self.path.startswith("/operator/")
+                assert private == (self.server is service.operator)
+                status = 200
+                if self.path == "/operator/backup/context":
+                    status = service.status
                     v = {
                         "installationId": INSTALL,
                         "timelineId": TIMELINE,
-                        "schemaVersion": 275,
+                        "schemaVersion": SCHEMA_LATEST,
+                        "sourceReleaseId": "2026.8.1",
+                        "counts": {
+                            "users": 1, "mailboxes": 1, "blobs": 1, "blobBytes": len(BLOB)
+                        },
+                        "representativeIds": ["blob:" + HASH, "user:7", "mailbox:17"],
                     }
                 elif self.path.endswith("/backup/list"):
                     v = [{"id": 17, "status": "completed", "manifest_timestamp": STAMP}]
                 elif self.path.endswith("/backup"):
                     v = {"run_id": 17}
-                elif self.path.endswith("/version"):
-                    v = {"version": "v2.4.0"}
-                elif self.path.endswith("/recovery-sets"):
-                    v = {"recorded": True}
+                elif self.path == "/operator/backup/recovery-sets":
+                    assert service.record is None and self.command == "POST"
+                    service.record = json.loads(body)
+                    v = {
+                        k: service.record[k]
+                        for k in ("recoverySetId", "manifestDigest", "expiresAt")
+                    }
+                    v.update(status="verified", replayed=False)
+                elif self.path.startswith("/operator/backup/recovery-sets/"):
+                    if service.record is None:
+                        status = 404
+                        v = {"detail": "recovery set missing"}
+                    else:
+                        v = service.record.copy()
+                        v.pop("reason")
+                        v.update(
+                            installationId=INSTALL,
+                            status="verified",
+                            fresh=True,
+                            restoreProof=None,
+                        )
+                elif self.path == "/operator/backup/restore-proofs":
+                    v = json.loads(body)
+                    v.pop("checks")
+                    v.pop("reason")
                 else:
                     raise AssertionError(self.path)
                 data = json.dumps(v).encode()
-                self.send_response(200)
+                self.send_response(status)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
 
             do_GET = do_POST = respond
 
+        self.operator = socketserver.UnixStreamServer(self.socket, Handler)
+        self.peer = threading.Thread(
+            target=lambda: self.operator.serve_forever(poll_interval=0.01)
+        )
+        self.peer.start()
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(
             target=lambda: self.server.serve_forever(poll_interval=0.01)
@@ -101,6 +145,10 @@ class API:
         self.server.shutdown()
         self.server.server_close()
         self.thread.join()
+        self.operator.shutdown()
+        self.operator.server_close()
+        self.peer.join()
+        self.tmp.cleanup()
 
 
 def seed(dsn, s3):
@@ -112,11 +160,16 @@ def seed(dsn, s3):
     CREATE OR REPLACE FUNCTION public.blob_live_catalog() RETURNS TABLE(sha256 text, minio_ref text, size_bytes bigint) LANGUAGE sql AS $$SELECT sha256, 'blobs/'||sha256, size_bytes FROM public.blobs$$;
     CREATE TABLE system_config(key text primary key,value jsonb,encrypted boolean);
     CREATE TABLE feature_toggles(key text primary key,enabled boolean);
-    CREATE TABLE upgrade_control_state(singleton boolean,installation_id uuid,timeline_id uuid);
+    CREATE TABLE installation_identity(singleton boolean,installation_id uuid,timeline_id uuid);
     CREATE TABLE schema_migrations(version int);
     INSERT INTO users VALUES(7); INSERT INTO mailboxes VALUES(17,7);
     INSERT INTO blobs VALUES('{HASH}',{len(BLOB)});
-    INSERT INTO upgrade_control_state VALUES(true,'{INSTALL}','{TIMELINE}');INSERT INTO schema_migrations VALUES(275);
+    INSERT INTO installation_identity VALUES(true,'{INSTALL}','{TIMELINE}');INSERT INTO schema_migrations VALUES
+    {",".join(f"({version})" for version, _ in CATALOG)};
+    CREATE FUNCTION installation_identity_read() RETURNS TABLE(installation_id uuid,timeline_id uuid)
+    LANGUAGE sql AS $$SELECT installation_id,timeline_id FROM installation_identity WHERE singleton$$;
+    GRANT USAGE ON SCHEMA public TO setjoin_worker;
+    GRANT SELECT ON ALL TABLES IN SCHEMA public TO setjoin_worker;
     INSERT INTO feature_toggles VALUES('feature.fixture',true),('feature.second',false);
     INSERT INTO system_config VALUES('fixture.secret','\"synthetic ciphertext\"',true),('fixture.escaped','[\"<node>\",\"&\"]',false);""",
     )
@@ -172,8 +225,8 @@ def sealed_manifest(
         "recoverySetId": set_id,
         "installationId": installation,
         "timelineId": timeline,
-        "sourceReleaseId": "2.4.0",
-        "schemaVersion": 275,
+        "sourceReleaseId": "2026.8.1",
+        "schemaVersion": SCHEMA_LATEST,
         "createdAt": created,
         "expiresAt": expires,
         "database": artifact(f"recovery-sets/{set_id}/database.dump"),
@@ -205,6 +258,11 @@ def invoke(binary, root, api, s3, *, dsn=None, protected=PROTECTED):
     creating = dsn is not None
     env = env_for(dsn or "", root) | {"MAILCTL_SERVER": api.url, "MAILCTL_TOKEN": TOKEN}
     if creating:
+        worker = os.environ.get("DB_BACKUP_DSN") or os.environ["DB_WORKER_DSN"]
+        src, dst = [urllib.parse.urlsplit(clean_dsn(url)) for url in (dsn, worker)]
+        assert (src.hostname, src.port, src.path) == (dst.hostname, dst.port, dst.path)
+        assert dst.username == "setjoin_worker"
+        env["DB_BACKUP_DSN"] = worker
         audit = audit_pg_tools(root, env)
     else:
         # Recovery eligibility is an object operation. An attempt to execute
@@ -218,7 +276,9 @@ def invoke(binary, root, api, s3, *, dsn=None, protected=PROTECTED):
             binary,
             "backup",
             "create" if creating else "verify",
-            "--pre-upgrade",
+            *([] if creating else ["--pre-upgrade"]),
+            "--unix-socket",
+            api.socket,
             "--json",
             "--bucket",
             "fixture",
@@ -243,7 +303,7 @@ def invoke(binary, root, api, s3, *, dsn=None, protected=PROTECTED):
     )
     if creating:
         assert result.returncode == 0, result.stderr
-        assert_private_children(audit, dsn, "pg_dump")
+        assert_private_children(audit, worker, "pg_dump")
     return result
 
 
@@ -257,16 +317,19 @@ def validate_output(result, api, envelope, *, creating=False, error=None):
             headers={"x-audit-reason": REASON} if write else None,
         )
 
-    expected = [request("upgrades/recovery-context")]
+    base = "/operator/backup/"
+    expected = [private_request("GET", base + "context", token=TOKEN)]
     if creating:
         expected.extend(
-            [request("backup", write=True), request("backup/list"), request("version")]
+            [request("backup", write=True), request("backup/list")]
         )
     if error is not None:
         assert result.returncode == 2 and not result.stdout, (
             "invalid recovery set accepted"
         )
-        assert result.stderr == "Error: " + error + "\n", result.stderr
+        assert result.stderr == (
+            "mailctl backup create && setjoinctl upgrade\nError: " + error + "\n"
+        ), result.stderr
     else:
         assert result.returncode == 0 and not result.stderr, result.stderr
         m = envelope["manifest"]
@@ -275,14 +338,26 @@ def validate_output(result, api, envelope, *, creating=False, error=None):
         registration = {
             **summary,
             "timelineId": TIMELINE,
-            "sourceReleaseId": "2.4.0",
-            "schemaVersion": 275,
+            "sourceReleaseId": "2026.8.1",
+            "schemaVersion": SCHEMA_LATEST,
             "checks": dict.fromkeys(CHECK_NAMES, True),
             "reason": REASON,
         }
-        expected.append(
-            request("upgrades/recovery-sets", write=True, data=ordered(registration))
+        read = private_request(
+            "GET", base + "recovery-sets/" + m["recoverySetId"], token=TOKEN
         )
+        if not creating:
+            expected.append(read)  # missing registration after publication
+        expected.append(
+            private_request(
+                "POST",
+                base + "recovery-sets",
+                ordered(registration),
+                token=TOKEN,
+                headers={"x-audit-reason": REASON},
+            )
+        )
+        expected.append(read)
         summary["status"] = "verified"
         if not creating:
             summary["fresh"] = True
@@ -314,7 +389,7 @@ def validate_objects(
     if not metadata_only:
         expected += components
         if not bad_component:
-            expected += [("GET", BLOBS), *reads("blobs/" + HASH)]
+            expected += reads("blobs/" + HASH)
     if creating:
         expected.append(("PUT", manifest))
     assert [op for op in s3.requests if not op[1].endswith("/")] == [
@@ -448,7 +523,7 @@ def verify(binary, gateway, standalone, variant, error):
             protected=b"X" * 32 if variant == "verify-protected" else PROTECTED,
         )
         assert s3.objects == before, "verification must not modify backup objects"
-        if error and variant != "verify-protected":
+        if error:
             error = "pre-upgrade recovery set is not eligible: " + error
         validate_output(result, api, envelope, error=error)
         validate_objects(
@@ -457,6 +532,7 @@ def verify(binary, gateway, standalone, variant, error):
             metadata_only=variant
             in {
                 "verify-hmac",
+                "verify-protected",
                 "verify-timeline",
                 "verify-expired",
                 "verify-installation",
@@ -464,13 +540,82 @@ def verify(binary, gateway, standalone, variant, error):
             },
             bad_component=variant == "verify-component",
         )
+        if variant == "verify":
+            api.requests.clear()
+            api.record["manifestDigest"] = "0" * 64
+            rejected = invoke(binary, Path(tmp), api, s3)
+            assert rejected.returncode == 2 and not rejected.stdout
+            assert [r["method"] for r in api.requests] == ["GET", "GET"]
+            for status in (302, 403):
+                api.requests.clear()
+                api.status = status
+                denied = invoke(binary, Path(tmp), api, s3)
+                assert denied.returncode != 0 and not denied.stdout
+                assert api.requests == [
+                    private_request("GET", "/operator/backup/context", token=TOKEN)
+                ]
     print("PASS " + variant, flush=True)
+
+
+def record_proof(binary):
+    with tempfile.TemporaryDirectory(prefix="mctl-proof-") as tmp, API() as api:
+        path = Path(tmp) / "proof.json"
+        proof = {
+            "proofId": OTHER_ID,
+            "recoverySetId": SET_ID,
+            "targetId": "isolated-rehearsal",
+            "checks": dict.fromkeys(
+                [
+                    "isolated", "schema", "login", "mail", "blob",
+                    "protectedConfig", "productionEndpointsAbsent",
+                ],
+                True,
+            ),
+            "provedAt": "2026-08-25T00:00:00Z",
+            "reason": "independent restore rehearsal",
+        }
+
+        def submit():
+            path.write_text(json.dumps(proof))
+            return subprocess.run(
+                [binary, "backup", "record-restore-proof", "--json", "--file", str(path)],
+                env={
+                    "MAILCTL_TOKEN": TOKEN,
+                    "SETJOIN_CONTROL_SOCKET": api.socket,
+                    "HOME": tmp,
+                    "PATH": tmp,
+                },
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+
+        result = submit()
+        assert result.returncode == 0 and not result.stderr, result.stderr
+        assert json.loads(result.stdout) == {
+            k: v for k, v in proof.items() if k not in ("reason", "checks")
+        }
+        assert api.requests == [
+            private_request("GET", "/operator/backup/context", token=TOKEN),
+            private_request(
+                "POST",
+                "/operator/backup/restore-proofs",
+                ordered(proof),
+                token=TOKEN,
+                headers={"x-audit-reason": proof["reason"]},
+            ),
+        ]
+        api.requests.clear()
+        proof["checks"]["isolated"] = False
+        assert submit().returncode == 1 and not api.requests
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
     binary = str(parser.parse_args().binary.resolve())
+    record_proof(binary)
     with exclusive_database() as dsn:
         gateway, standalone = create(binary, dsn)
         for variant, error in {

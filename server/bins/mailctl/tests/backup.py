@@ -599,6 +599,22 @@ def run_case(name, binary, dsn):
             f"max_locks_per_transaction >= 256 (got {locks}); "
             "raise this PostgreSQL setting and restart the disposable server"
         )
+    if name == "backup-db":
+        # Backup-db retains its separate authority. Application snapshots must
+        # never borrow it, even when every historical DSN is configured.
+        with tempfile.TemporaryDirectory(prefix="mctl-worker-") as tmp:
+            env = env_for(dsn, Path(tmp))
+            for alias in ([], ["--pre-upgrade"]):
+                result = subprocess.run(
+                    [binary, "backup", "create", *alias, "--json"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=10,
+                    env=env,
+                )
+                assert result.returncode == 1 and not result.stdout
+                assert result.stderr == "Error: direct DB_BACKUP_DSN is required\n"
     CASES[name](binary, dsn)
     print("PASS backup " + name, flush=True)
 

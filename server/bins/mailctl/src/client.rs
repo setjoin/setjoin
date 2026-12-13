@@ -77,6 +77,29 @@ pub struct Api {
 }
 
 impl Api {
+    pub(super) fn require_operator_token(&self) -> Result<(), Failure> {
+        if self.token.is_empty() {
+            return Err("authenticated operator token required".into());
+        }
+        Ok(())
+    }
+    pub(super) fn operator(&self, socket: &str) -> Result<Self, Failure> {
+        if !std::path::Path::new(socket).is_absolute() {
+            return Err("--unix-socket must be an absolute path".into());
+        }
+        let http = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(30))
+            .unix_socket(std::path::Path::new(socket))
+            .build()
+            .map_err(|_| "cannot create private operator client")?;
+        Ok(Self {
+            server: "http://localhost".into(),
+            token: self.token.clone(),
+            http,
+        })
+    }
     pub(super) fn override_server(mut self, server: &str) -> Self {
         if !server.is_empty() {
             self.server = server.to_owned();
@@ -233,6 +256,12 @@ impl Api {
             request = request.body(body.to_string());
         }
         let response = request.send().map_err(|e| format!("http: {e}"))?;
+        if path.starts_with("/operator/backup/")
+            && response.status().as_u16() < 400
+            && response.status() != reqwest::StatusCode::OK
+        {
+            return Err("unexpected private operator HTTP status".into());
+        }
         decode_response(response, decode, limit)
     }
 }
@@ -294,6 +323,7 @@ fn api_path(path: &str) -> String {
         "/scim",
         "/rtc",
         "/setup",
+        "/operator/backup",
         "/approvals/email",
         "/link-protect",
         "/admin/migration/m365",

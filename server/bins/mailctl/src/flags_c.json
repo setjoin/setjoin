@@ -179,13 +179,10 @@
   "backup create": {
     "flags": {
       "pre-upgrade": "Bool",
-      "dsn": "String",
       "provider": "String",
       "endpoint": "String",
       "region": "String",
       "bucket": "String",
-      "access-key": "String",
-      "secret-key": "String",
       "access-key-file": "String",
       "secret-key-file": "String",
       "recovery-key-file": "String",
@@ -193,22 +190,20 @@
       "protected-key-id": "String",
       "reason": "String",
       "timeout": "Duration",
-      "json": "Bool"
+      "json": "Bool",
+      "unix-socket": "String"
     },
     "mode": "continue",
-    "help": "Usage of backup create:\n  -access-key string\n    \tS3 access key\n  -access-key-file string\n    \t0600 file containing the S3 access key\n  -bucket string\n    \tbackup bucket\n  -dsn string\n    \tdirect owner PostgreSQL DSN\n  -endpoint string\n    \tS3 endpoint\n  -json\n    \tJSON output\n  -pre-upgrade\n    \tcreate or verify a transactional-upgrade recovery set\n  -protected-key-file string\n    \t0600 file containing the protected-configuration recovery key\n  -protected-key-id string\n    \tnon-secret protected-key identifier (default \"db-encryption-key\")\n  -provider string\n    \tS3 provider\n  -reason string\n    \taudit reason (default \"create pre-upgrade application recovery point\")\n  -recovery-key-file string\n    \t0600 file containing the recovery-set HMAC key\n  -region string\n    \tS3 region\n  -secret-key string\n    \tS3 secret key\n  -secret-key-file string\n    \t0600 file containing the S3 secret key\n  -timeout duration\n    \tbackup completion timeout (default 10m0s)\n",
+    "help": "Usage of backup create:\n  -access-key-file string\n    \t0600 file containing the S3 access key\n  -bucket string\n    \tbackup bucket\n  -endpoint string\n    \tS3 endpoint\n  -json\n    \tJSON output\n  -pre-upgrade\n    \tcompatibility alias for application recovery\n  -protected-key-file string\n    \t0600 file containing the protected-configuration recovery key\n  -protected-key-id string\n    \tnon-secret protected-key identifier (default \"db-encryption-key\")\n  -provider string\n    \tS3 provider\n  -reason string\n    \taudit reason (default \"create pre-upgrade application recovery point\")\n  -recovery-key-file string\n    \t0600 file containing the recovery-set HMAC key\n  -region string\n    \tS3 region\n  -secret-key-file string\n    \t0600 file containing the S3 secret key\n  -timeout duration\n    \tbackup completion timeout (default 10m0s)\n  -unix-socket string\n    \tprivate operator socket\n",
     "override_error": null
   },
   "backup verify": {
     "flags": {
       "pre-upgrade": "Bool",
-      "dsn": "String",
       "provider": "String",
       "endpoint": "String",
       "region": "String",
       "bucket": "String",
-      "access-key": "String",
-      "secret-key": "String",
       "access-key-file": "String",
       "secret-key-file": "String",
       "recovery-key-file": "String",
@@ -216,10 +211,20 @@
       "protected-key-id": "String",
       "reason": "String",
       "timeout": "Duration",
-      "json": "Bool"
+      "json": "Bool",
+      "unix-socket": "String"
     },
     "mode": "continue",
-    "help": "Usage of backup verify:\n  -access-key string\n    \tS3 access key\n  -access-key-file string\n    \t0600 file containing the S3 access key\n  -bucket string\n    \tbackup bucket\n  -dsn string\n    \tdirect owner PostgreSQL DSN\n  -endpoint string\n    \tS3 endpoint\n  -json\n    \tJSON output\n  -pre-upgrade\n    \tcreate or verify a transactional-upgrade recovery set\n  -protected-key-file string\n    \t0600 file containing the protected-configuration recovery key\n  -protected-key-id string\n    \tnon-secret protected-key identifier (default \"db-encryption-key\")\n  -provider string\n    \tS3 provider\n  -reason string\n    \taudit reason (default \"create pre-upgrade application recovery point\")\n  -recovery-key-file string\n    \t0600 file containing the recovery-set HMAC key\n  -region string\n    \tS3 region\n  -secret-key string\n    \tS3 secret key\n  -secret-key-file string\n    \t0600 file containing the S3 secret key\n  -timeout duration\n    \tbackup completion timeout (default 10m0s)\n",
+    "help": "Usage of backup verify:\n  -access-key-file string\n    \t0600 file containing the S3 access key\n  -bucket string\n    \tbackup bucket\n  -endpoint string\n    \tS3 endpoint\n  -json\n    \tJSON output\n  -pre-upgrade\n    \tcompatibility alias for application recovery\n  -protected-key-file string\n    \t0600 file containing the protected-configuration recovery key\n  -protected-key-id string\n    \tnon-secret protected-key identifier (default \"db-encryption-key\")\n  -provider string\n    \tS3 provider\n  -reason string\n    \taudit reason (default \"create pre-upgrade application recovery point\")\n  -recovery-key-file string\n    \t0600 file containing the recovery-set HMAC key\n  -region string\n    \tS3 region\n  -secret-key-file string\n    \t0600 file containing the S3 secret key\n  -timeout duration\n    \tbackup completion timeout (default 10m0s)\n  -unix-socket string\n    \tprivate operator socket\n",
     "override_error": null
+  },
+  "backup record-restore-proof": {
+    "mode": "exit",
+    "flags": {
+      "file": "String",
+      "json": "Bool",
+      "unix-socket": "String"
+    },
+    "help": "Usage of backup record-restore-proof:\n  -file string\n    \tisolated restore evidence JSON\n  -json\n    \tJSON output\n  -unix-socket string\n    \tprivate operator socket\n"
   }
 }

@@ -12,6 +12,7 @@ mod identity_checks;
 mod identity_source_doc;
 mod models;
 mod offline;
+mod package;
 mod part_b;
 mod users;
 mod wire_b;
@@ -41,8 +42,17 @@ pub fn run(args: Vec<String>) -> i32 {
         println!("Usage: mailctl {usage}\n\nFlags (all subcommands): --json, --quiet, --yes/-y");
         return 0;
     }
+    if cmd == "package" {
+        return match package::run(action, &args[2..]) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                1
+            }
+        };
+    }
     if cmd == "version" {
-        println!("mailctl v1.0.0");
+        println!("mailctl {}", setjoin_schema::BUILD_VERSION);
         return 0;
     }
     if matches!(
@@ -92,6 +102,9 @@ pub fn run(args: Vec<String>) -> i32 {
         return match backup::api(&api, &options, action, rest) {
             Ok(()) => 0,
             Err(e) => {
+                if action == "verify" {
+                    eprintln!("{}", backup::recovery::REMEDY);
+                }
                 eprintln!("Error: {e}");
                 e.code
             }
@@ -450,45 +463,6 @@ fn execute(
         }
         return Ok(());
     }
-    if cmd == "auto-update" && action == "status" {
-        let v = api.call("GET", "/admin/system/auto-update", None, true)?;
-        if options.json {
-            options.output(&v);
-        } else {
-            for (label, key) in [
-                ("Enabled:       ", "enabled"),
-                ("Channel:       ", "channel"),
-                ("Interval:      ", "check_interval"),
-                ("Auto-apply:    ", "auto_apply_safe"),
-            ] {
-                println!("{label}{}", display_value(&v[key]));
-            }
-        }
-        return Ok(());
-    }
-    if cmd == "auto-update" && action == "enable" {
-        api.call("PUT", "/admin/system/auto-update", Some(serde_json::json!({"enabled":true,"channel":"stable","check_interval":"daily","auto_apply_safe":false,"notify_admin":true,"require_confirm_breaking":true})), false)?;
-        if options.json {
-            options.output(&serde_json::json!({"enabled":true}));
-        } else {
-            println!("Auto-update enabled");
-        }
-        return Ok(());
-    }
-    if cmd == "auto-update" && action == "disable" {
-        api.call(
-            "PUT",
-            "/admin/system/auto-update",
-            Some(serde_json::json!({"enabled":false})),
-            false,
-        )?;
-        if options.json {
-            options.output(&serde_json::json!({"enabled":false}));
-        } else {
-            println!("Auto-update disabled");
-        }
-        return Ok(());
-    }
     if cmd == "tls" && action == "set" {
         let fs = flags::parse(
             "tls set",
@@ -708,7 +682,6 @@ fn execute(
         "webhook" => "list, create, delete, rotate-secret, deliveries, events",
         "config" => "get, list",
         "migration" => "list, status, cancel",
-        "auto-update" => "status, enable, disable",
         "system" => "status, restart, stop",
         "spam" => "status, reset",
         "storage" => "status, migrate, verify",
