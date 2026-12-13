@@ -33,9 +33,12 @@ SELECT is(jmap_contact_get(:m,ARRAY[:card]) #> '{list,0,avatar}', 'null'::jsonb,
 SELECT is(jmap_contact_get(:m,ARRAY[:card]) #> '{list,0,categories}', '["Team"]'::jsonb, 'clearing preserves categories');
 SELECT is(jmap_contact_set_destroy(:m,ARRAY[:card]) -> 'destroyed', jsonb_build_array(:card), 'destroy own card');
 
-RESET ROLE;
+-- Dedup must write a caller-visible receipt through the constrained role.
+SELECT set_config('app.current_user_id', :v::text, true);
+SELECT set_config('app.current_mailbox_id', :n::text, true);
 SELECT is(blob_upload_account(:v, :'photo', 'blobs/'||:'photo', 83, 'image/png', 60, 0) ->> 'result',
   'dedup', 'uploading identical bytes incurs no new charge');
+SET LOCAL ROLE setjoin_worker;
 SELECT is(blob_has_live_reference(:'photo'), false, 'charge and dedup records alone do not pin a blob');
 SET LOCAL ROLE setjoin_app;
 SELECT set_config('app.current_user_id', :v::text, true);
@@ -43,8 +46,8 @@ SELECT set_config('app.current_mailbox_id', :n::text, true);
 SELECT ok(jmap_contact_set_create(:n, jsonb_build_object('d',jsonb_build_object(
   'displayName','Same bytes','avatar',:'photo'))) #>> '{created,d,id}' IS NOT NULL,
   'a second verified upload is usable by its uploader');
-SELECT is((SELECT count(*) FROM blob_dedup_uploads WHERE blob_sha256 = :'photo'), 1::bigint,
-  'uploader sees one deduplicated upload');
+SELECT is(ARRAY(SELECT user_id FROM blob_dedup_uploads WHERE blob_sha256 = :'photo'),
+  ARRAY[:v::bigint], 'uploader sees one deduplicated upload with their own user ID');
 SELECT is((SELECT charged_bytes FROM blob_user_usage WHERE user_id = :v), 94::bigint,
   'dedup leaves the second user charged only for their first upload');
 SELECT set_config('app.current_user_id', :u::text, true);
@@ -57,7 +60,9 @@ SELECT is((SELECT count(*) FROM blob_dedup_uploads), 0::bigint, 'no scope yields
 RESET ROLE;
 SELECT ok((SELECT relrowsecurity AND relforcerowsecurity FROM pg_class
   WHERE oid = 'public.blob_dedup_uploads'::regclass), 'upload ownership has forced row security');
+SET LOCAL ROLE setjoin_worker;
 SELECT is(blob_has_live_reference(:'photo'), true, 'a saved contact pins the photo');
+RESET ROLE;
 SELECT ok(EXISTS (SELECT 1 FROM pg_constraint
   WHERE conrelid = 'public.blob_dedup_uploads'::regclass
     AND confrelid = 'public.blobs'::regclass AND confdeltype = 'c'),

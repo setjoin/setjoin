@@ -21,9 +21,10 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
 
-VALID_DOMAIN_CRATES: Tuple[str, ...] = (
+from sql_schema import SchemaExtractionError, extract_schema_state
+
+VALID_DOMAIN_CRATES: tuple[str, ...] = (
     "admin-identity",
     "agent",
     "approvals",
@@ -48,18 +49,18 @@ VALID_DOMAIN_CRATES: Tuple[str, ...] = (
     "static",
     "user-settings",
 )
-VALID_OWNERS: Set[str] = set(VALID_DOMAIN_CRATES) | {"foundation"}
-VALID_SECURITY_CLASSES: Set[str] = {
+VALID_OWNERS: set[str] = set(VALID_DOMAIN_CRATES) | {"foundation"}
+VALID_SECURITY_CLASSES: set[str] = {
     "mailbox_scoped",
     "user_scoped",
     "org_global",
     "system_only",
 }
-SCOPED_SECURITY_CLASSES: Set[str] = {"mailbox_scoped", "user_scoped"}
-VALID_CONTRACT_MODES: Set[str] = {"read_only", "legacy_write_migration_pending"}
+SCOPED_SECURITY_CLASSES: set[str] = {"mailbox_scoped", "user_scoped"}
+VALID_CONTRACT_MODES: set[str] = {"read_only", "legacy_write_migration_pending"}
 
 # General tenant-ownership predicate tokens accepted for R1-R3 predicate checks.
-BASE_SCOPE_TOKENS: Set[str] = {
+BASE_SCOPE_TOKENS: set[str] = {
     "mailbox_id",
     "user_id",
     "account_id",
@@ -126,20 +127,11 @@ _SQL_CLAUSE_STOP = {
 }
 
 
-class SchemaExtractionError(Exception):
-    """Fail-closed error during SQL migration schema / RLS extraction."""
-
-
-def migration_sort_key(path: Path) -> Tuple[int, str]:
-    m = re.match(r"^V0*([0-9]+)", path.name)
-    return (int(m.group(1)) if m else 0, path.name)
-
-
 def _is_ident_char(ch: str) -> bool:
     return ch.isalnum() or ch == "_"
 
 
-def _match_rust_char(src: str, idx: int) -> Optional[int]:
+def _match_rust_char(src: str, idx: int) -> int | None:
     """Return end index if src[idx:] starts a Rust char or byte-char literal."""
     ch = src[idx]
     if ch == "b":
@@ -153,7 +145,7 @@ def _match_rust_char(src: str, idx: int) -> Optional[int]:
     return m.end() if m is not None else None
 
 
-def _match_rust_raw_string(src: str, idx: int) -> Optional[Tuple[int, int, str]]:
+def _match_rust_raw_string(src: str, idx: int) -> tuple[int, int, str] | None:
     """Return (content_start, end_idx, content) if src[idx:] starts a raw string."""
     if idx > 0 and _is_ident_char(src[idx - 1]):
         return None
@@ -182,21 +174,19 @@ def _skip_rust_normal_string(src: str, idx: int) -> int:
     return n
 
 
-def strip_sql_comments(sql: str, strip_inside_dollar: bool = True) -> str:
+def strip_sql_comments(sql: str) -> str:
     """Strip -- line comments and nested /* ... */ block comments.
 
-    Preserves single-quoted string literals ('...') and double-quoted identifiers.
-    When strip_inside_dollar is True, comments inside dollar-quoted bodies
-    ($tag$...$tag$) are also stripped because DO $$ ... $$ bodies contain PL/pgSQL
-    source (matching scripts/guards/check-rls-coverage.sh D-1 r3 semantics).
+    Preserve literals, quoted names and dollar strings in Rust query text.
+    Migration replay in sql_schema.py separately interprets DO blocks.
     """
-    out: List[str] = []
+    out: list[str] = []
     i = 0
     n = len(sql)
     comment_depth = 0
     in_sq = False
     in_dq = False
-    dollar_tag: Optional[str] = None
+    dollar_tag: str | None = None
 
     while i < n:
         c = sql[i]
@@ -245,23 +235,6 @@ def strip_sql_comments(sql: str, strip_inside_dollar: bool = True) -> str:
                 i += len(dollar_tag)
                 dollar_tag = None
                 continue
-            if strip_inside_dollar:
-                if two == "--":
-                    j = sql.find("\n", i)
-                    if j == -1:
-                        break
-                    out.append("\n")
-                    i = j + 1
-                    continue
-                if two == "/*":
-                    comment_depth = 1
-                    i += 2
-                    continue
-                if c == "'":
-                    in_sq = True
-                    out.append(c)
-                    i += 1
-                    continue
             out.append(c)
             i += 1
             continue
@@ -300,441 +273,9 @@ def strip_sql_comments(sql: str, strip_inside_dollar: bool = True) -> str:
     return "".join(out)
 
 
-def _blank_preserving_newlines(text: str) -> str:
-    return re.sub(r"[^\n]", " ", text)
-
-
-def _mask_single_quoted_strings(sql: str) -> str:
-    """Replace contents of single-quoted SQL literals with spaces (same offsets)."""
-    out: List[str] = []
-    i = 0
-    n = len(sql)
-    while i < n:
-        c = sql[i]
-        if c == '"':
-            out.append(c)
-            i += 1
-            while i < n:
-                ch = sql[i]
-                out.append(ch)
-                i += 1
-                if ch == '"':
-                    if i < n and sql[i] == '"':
-                        out.append('"')
-                        i += 1
-                        continue
-                    break
-            continue
-        if c == "'":
-            out.append("'")
-            i += 1
-            while i < n:
-                ch = sql[i]
-                if ch == "'":
-                    if i + 1 < n and sql[i + 1] == "'":
-                        out.append("  ")
-                        i += 2
-                        continue
-                    out.append("'")
-                    i += 1
-                    break
-                out.append("\n" if ch == "\n" else " ")
-                i += 1
-            continue
-        out.append(c)
-        i += 1
-    return "".join(out)
-
-
-def _split_top_level_commas(text: str) -> List[str]:
-    parts: List[str] = []
-    buf: List[str] = []
-    depth = 0
-    in_dq = False
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if in_dq:
-            buf.append(ch)
-            if ch == '"':
-                if i + 1 < n and text[i + 1] == '"':
-                    buf.append('"')
-                    i += 2
-                    continue
-                in_dq = False
-            i += 1
-            continue
-        if ch == '"':
-            in_dq = True
-            buf.append(ch)
-        elif ch == "(":
-            depth += 1
-            buf.append(ch)
-        elif ch == ")" and depth > 0:
-            depth -= 1
-            buf.append(ch)
-        elif ch == "," and depth == 0:
-            parts.append("".join(buf))
-            buf = []
-        else:
-            buf.append(ch)
-        i += 1
-    parts.append("".join(buf))
-    return parts
-
-
-def _parse_foreach_rls_blocks(
-    clean_sql: str,
-    filename: str,
-) -> Tuple[str, List[Tuple[int, str, str, object, object]]]:
-    """Extract FOREACH dynamic RLS blocks and mask non-FOREACH string literals.
-
-    Returns (masked_sql_preserving_offsets, foreach_events).
-    """
-    foreach_hdr_re = re.compile(
-        r"\bforeach\s+([a-z_][a-z0-9_]*)\s+in\s+array\s+array\[([^\]]*)\]\s+loop\b",
-        re.IGNORECASE,
-    )
-    end_loop_re = re.compile(r"\bend\s+loop\b", re.IGNORECASE)
-    exec_fmt_re = re.compile(r"\bexecute\s+format\s*\(", re.IGNORECASE)
-    sq_lit_re = re.compile(r"'([^']*)'")
-    direct_in_loop_re = re.compile(
-        r"\balter\s+table\s+(?:only\s+)?(?:public\.)?[a-z_][a-z0-9_]*\s+[a-z]",
-        re.IGNORECASE,
-    )
-    rls_phrase_re = re.compile(r"\brow\s+level\s+security\b", re.IGNORECASE)
-
-    # First locate valid FOREACH spans outside single-quoted string literals.
-    masked_all = _mask_single_quoted_strings(clean_sql)
-    foreach_spans: List[Tuple[int, int, str, str, str]] = []
-    pos = 0
-    while True:
-        fm = foreach_hdr_re.search(masked_all, pos)
-        if fm is None:
-            break
-        em = end_loop_re.search(masked_all, fm.end())
-        if em is None:
-            raise SchemaExtractionError(
-                f"UNSUPPORTED RLS syntax in {filename}: FOREACH block without END LOOP"
-            )
-        var = fm.group(1).lower()
-        # Use unmasked clean_sql for ARRAY[...] and body so literals stay readable.
-        raw_hdr = clean_sql[fm.start() : fm.end()]
-        arr_m = re.search(r"array\[([^\]]*)\]", raw_hdr, re.IGNORECASE)
-        arr_text = arr_m.group(1) if arr_m else ""
-        body = clean_sql[fm.end() : em.start()]
-        foreach_spans.append((fm.start(), em.end(), var, arr_text, body))
-        pos = em.end()
-
-    events: List[Tuple[int, str, str, object, object]] = []
-    out_chars = list(masked_all)
-
-    for start, end, var, arr_text, body in foreach_spans:
-        if direct_in_loop_re.search(_mask_single_quoted_strings(body)):
-            raise SchemaExtractionError(
-                f"UNSUPPORTED RLS syntax in {filename}: "
-                "direct ALTER TABLE inside FOREACH block"
-            )
-
-        ops: List[str] = []
-        resid_parts: List[str] = []
-        bpos = 0
-        while True:
-            ef = exec_fmt_re.search(body, bpos)
-            if ef is None:
-                resid_parts.append(body[bpos:])
-                break
-            resid_parts.append(body[bpos : ef.start()])
-            after_idx = ef.end()
-            after_call = body[after_idx:]
-            stripped = after_call.lstrip()
-            lm = sq_lit_re.match(stripped)
-            if lm is None:
-                raise SchemaExtractionError(
-                    f"UNSUPPORTED RLS syntax in {filename}: "
-                    "EXECUTE format without literal format string"
-                )
-            lead_ws = len(after_call) - len(stripped)
-            fmt_raw = lm.group(1)
-            fmt_norm = re.sub(r"\s+", " ", fmt_raw.strip().lower())
-            after_lit_idx = after_idx + lead_ws + lm.end()
-            if "row level security" not in fmt_norm:
-                bpos = after_lit_idx
-                continue
-            fmt_m = re.match(
-                r"^alter table (?:only )?(?:public\.)?%i "
-                r"(no force|force|enable|disable) row level security$",
-                fmt_norm,
-            )
-            if fmt_m is None:
-                raise SchemaExtractionError(
-                    f"UNSUPPORTED RLS syntax in {filename}: "
-                    f'unrecognized dynamic RLS format "{fmt_raw}"'
-                )
-            close_paren = body.find(")", after_lit_idx)
-            if close_paren == -1:
-                raise SchemaExtractionError(
-                    f"UNSUPPORTED RLS syntax in {filename}: "
-                    "EXECUTE format without closing ')'"
-                )
-            arg_raw = body[after_lit_idx:close_paren]
-            arg = arg_raw.strip().lstrip(",").strip().lower()
-            if arg != var:
-                raise SchemaExtractionError(
-                    f"UNSUPPORTED RLS syntax in {filename}: "
-                    f'format argument "{arg}" != FOREACH variable "{var}"'
-                )
-            ops.append(fmt_m.group(1))
-            bpos = close_paren + 1
-
-        resid_masked = _mask_single_quoted_strings("".join(resid_parts))
-        if rls_phrase_re.search(resid_masked):
-            raise SchemaExtractionError(
-                f"UNSUPPORTED RLS syntax in {filename} (FOREACH block body): "
-                "unrecognized ROW LEVEL SECURITY statement inside FOREACH block"
-            )
-
-        if ops:
-            raw_elems = re.findall(r"'([^']+)'", arr_text)
-            if not raw_elems:
-                raise SchemaExtractionError(
-                    f"UNSUPPORTED RLS syntax in {filename}: "
-                    "empty ARRAY in RLS FOREACH block"
-                )
-            table_names: List[str] = []
-            for elem in raw_elems:
-                tname = elem.lower()
-                if not re.match(r"^[a-z_][a-z0-9_]*$", tname):
-                    raise SchemaExtractionError(
-                        f"UNSUPPORTED RLS syntax in {filename}: "
-                        f"non-identifier table literal '{elem}' in ARRAY"
-                    )
-                table_names.append(tname)
-            events.append((start, "rls_foreach", "public", table_names, ops))
-
-        # Blank out consumed FOREACH span while preserving line offsets.
-        blanked = _blank_preserving_newlines(masked_all[start:end])
-        out_chars[start:end] = list(blanked)
-
-    return "".join(out_chars), events
-
-
-def _extract_direct_rls_events(
-    masked_sql: str,
-    filename: str,
-) -> List[Tuple[int, str, str, object, object]]:
-    """Extract direct (including comma-separated multi-action) ALTER TABLE RLS events.
-
-    Fails closed if ANY unconsumed ROW LEVEL SECURITY phrase remains in masked_sql.
-    """
-    rls_phrase_re = re.compile(r"\brow\s+level\s+security\b", re.IGNORECASE)
-    alter_stmt_re = re.compile(
-        r"\balter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?([^;]+);",
-        re.IGNORECASE,
-    )
-    target_re = re.compile(
-        r"^(?:public\.)?([a-z_][a-z0-9_]*)\s+(.+)$", re.IGNORECASE | re.DOTALL
-    )
-    action_re = re.compile(
-        r"^(no\s+force|force|enable|disable)\s+row\s+level\s+security$",
-        re.IGNORECASE,
-    )
-
-    events: List[Tuple[int, str, str, object, object]] = []
-    out_chars = list(masked_sql)
-
-    for m in alter_stmt_re.finditer(masked_sql):
-        body = m.group(1)
-        if not rls_phrase_re.search(body):
-            continue
-        tm = target_re.match(body.strip())
-        if tm is None:
-            raise SchemaExtractionError(
-                f"UNSUPPORTED RLS syntax in {filename}: "
-                "unrecognized target in ALTER TABLE ... ROW LEVEL SECURITY"
-            )
-        tname = tm.group(1).lower()
-        actions_tail = tm.group(2).strip()
-        ops: List[str] = []
-        for clause in _split_top_level_commas(actions_tail):
-            c_norm = re.sub(r"\s+", " ", clause.strip())
-            if not rls_phrase_re.search(c_norm):
-                continue
-            am = action_re.match(c_norm)
-            if am is None:
-                raise SchemaExtractionError(
-                    f"UNSUPPORTED RLS syntax in {filename}: "
-                    f'unrecognized RLS clause "{c_norm}" on {tname}'
-                )
-            ops.append(re.sub(r"\s+", " ", am.group(1).lower()))
-        if not ops:
-            raise SchemaExtractionError(
-                f"UNSUPPORTED RLS syntax in {filename}: "
-                f"failed to parse RLS action on {tname}"
-            )
-        events.append((m.start(), "rls_direct", "public", tname, ops))
-        blanked = _blank_preserving_newlines(masked_sql[m.start() : m.end()])
-        out_chars[m.start() : m.end()] = list(blanked)
-
-    residual = "".join(out_chars)
-    if rls_phrase_re.search(residual):
-        raise SchemaExtractionError(
-            f"UNSUPPORTED RLS syntax in {filename}: "
-            "unconsumed ROW LEVEL SECURITY statement survived extraction"
-        )
-    return events
-
-
-def extract_schema_state(
-    schema_dir: Path,
-) -> Tuple[Set[str], Set[str], Set[str], Set[str]]:
-    """Replay V*.sql in numeric version order.
-
-    Returns (logical_tables, partitions, rls_enabled, rls_forced).
-    """
-    migs = sorted(schema_dir.glob("V*.sql"), key=migration_sort_key)
-    if not migs:
-        raise SchemaExtractionError(f"No V*.sql migrations found under {schema_dir}")
-
-    tables: Set[str] = set()
-    partitions: Set[str] = set()
-    rls_enabled: Set[str] = set()
-    rls_forced: Set[str] = set()
-
-    create_re = re.compile(
-        r"\bCREATE\s+(?:(GLOBAL|LOCAL)\s+)?(?:(TEMP|TEMPORARY)\s+)?(?:UNLOGGED\s+)?"
-        r"TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
-        r"(?:([a-zA-Z_][a-zA-Z0-9_]*)\s*\.\s*)?(\"?[a-zA-Z_][a-zA-Z0-9_]*\"?)\s*"
-        r"(PARTITION\s+OF\b|\(|AS\b)",
-        re.IGNORECASE,
-    )
-    drop_re = re.compile(r"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([^;]+)", re.IGNORECASE)
-    rename_re = re.compile(
-        r"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?"
-        r"(?:([a-zA-Z_][a-zA-Z0-9_]*)\s*\.\s*)?(\"?[a-zA-Z_][a-zA-Z0-9_]*\"?)\s+"
-        r"RENAME\s+TO\s+(\"?[a-zA-Z_][a-zA-Z0-9_]*\"?)",
-        re.IGNORECASE,
-    )
-    attach_re = re.compile(
-        r"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?"
-        r"(?:([a-zA-Z_][a-zA-Z0-9_]*)\s*\.\s*)?(\"?[a-zA-Z_][a-zA-Z0-9_]*\"?)\s+"
-        r"ATTACH\s+PARTITION\s+"
-        r"(?:([a-zA-Z_][a-zA-Z0-9_]*)\s*\.\s*)?(\"?[a-zA-Z_][a-zA-Z0-9_]*\"?)",
-        re.IGNORECASE,
-    )
-
-    def apply_rls_ops(tname: str, ops: List[str]) -> None:
-        for op in ops:
-            if op == "enable":
-                rls_enabled.add(tname)
-            elif op == "disable":
-                rls_enabled.discard(tname)
-            elif op == "force":
-                rls_forced.add(tname)
-            elif op == "no force":
-                rls_forced.discard(tname)
-
-    for mig in migs:
-        raw = mig.read_text(encoding="utf-8", errors="replace")
-        clean = strip_sql_comments(raw, strip_inside_dollar=True)
-        masked, foreach_events = _parse_foreach_rls_blocks(clean, mig.name)
-        direct_rls_events = _extract_direct_rls_events(masked, mig.name)
-
-        events: List[Tuple[int, str, str, object, object]] = []
-        events.extend(foreach_events)
-        events.extend(direct_rls_events)
-
-        for m in create_re.finditer(masked):
-            if m.group(2):  # TEMP / TEMPORARY
-                continue
-            schema = (m.group(3) or "public").lower()
-            tname = m.group(4).strip('"').lower()
-            is_part = m.group(5).upper().startswith("PARTITION")
-            events.append((m.start(), "create", schema, tname, is_part))
-
-        for m in drop_re.finditer(masked):
-            part = re.sub(
-                r"\b(?:CASCADE|RESTRICT)\b.*$", "", m.group(1), flags=re.IGNORECASE
-            ).strip()
-            for item in part.split(","):
-                item = item.strip()
-                tm = re.match(
-                    r"^(?:([a-zA-Z_][a-zA-Z0-9_]*)\s*\.\s*)?"
-                    r"(\"?[a-zA-Z_][a-zA-Z0-9_]*\"?)$",
-                    item,
-                )
-                if tm:
-                    schema = (tm.group(1) or "public").lower()
-                    tname = tm.group(2).strip('"').lower()
-                    events.append((m.start(), "drop", schema, tname, None))
-
-        for m in rename_re.finditer(masked):
-            schema = (m.group(1) or "public").lower()
-            old = m.group(2).strip('"').lower()
-            new = m.group(3).strip('"').lower()
-            events.append((m.start(), "rename", schema, old, new))
-
-        for m in attach_re.finditer(masked):
-            schema = (m.group(1) or "public").lower()
-            child = m.group(4).strip('"').lower()
-            parent = m.group(2).strip('"').lower()
-            events.append((m.start(), "attach", schema, child, parent))
-
-        events.sort(key=lambda e: e[0])
-        for _, kind, schema, target, extra in events:
-            if schema != "public":
-                continue
-            if kind == "create":
-                tname = str(target)
-                if extra:
-                    partitions.add(tname)
-                    tables.discard(tname)
-                elif tname not in partitions:
-                    tables.add(tname)
-            elif kind == "drop":
-                tname = str(target)
-                tables.discard(tname)
-                partitions.discard(tname)
-                rls_enabled.discard(tname)
-                rls_forced.discard(tname)
-            elif kind == "rename":
-                old_name = str(target)
-                new_name = str(extra)
-                if old_name in tables:
-                    tables.discard(old_name)
-                    tables.add(new_name)
-                if old_name in partitions:
-                    partitions.discard(old_name)
-                    partitions.add(new_name)
-                if old_name in rls_enabled:
-                    rls_enabled.discard(old_name)
-                    rls_enabled.add(new_name)
-                if old_name in rls_forced:
-                    rls_forced.discard(old_name)
-                    rls_forced.add(new_name)
-            elif kind == "attach":
-                tname = str(target)
-                partitions.add(tname)
-                tables.discard(tname)
-            elif kind == "rls_direct":
-                apply_rls_ops(str(target), list(extra))  # type: ignore[arg-type]
-            elif kind == "rls_foreach":
-                for tname in target:  # type: ignore[union-attr]
-                    apply_rls_ops(tname, list(extra))  # type: ignore[arg-type]
-
-    if not tables:
-        raise SchemaExtractionError(
-            f"Zero logical tables extracted from {schema_dir} "
-            "— refusing to run fail-open"
-        )
-
-    return tables, partitions, rls_enabled, rls_forced
-
-
 def strip_rust_comments_and_tests(src: str) -> str:
     """Strip // and nested /* */ comments and #[cfg(test)] items, preserving lines."""
-    out: List[str] = []
+    out: list[str] = []
     i = 0
     n = len(src)
     while i < n:
@@ -783,7 +324,7 @@ def strip_rust_comments_and_tests(src: str) -> str:
         i += 1
 
     code = "".join(out)
-    res: List[str] = []
+    res: list[str] = []
     i = 0
     n = len(code)
     cfg_re = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
@@ -867,14 +408,14 @@ def strip_rust_comments_and_tests(src: str) -> str:
     return "".join(res)
 
 
-def _read_normal_string(code: str, idx: int) -> Tuple[str, int, int]:
+def _read_normal_string(code: str, idx: int) -> tuple[str, int, int]:
     """Read a double-quoted Rust string starting at idx.
 
     Returns (decoded_text, next_idx, newlines_consumed).
     """
     n = len(code)
     j = idx + 1
-    buf: List[str] = []
+    buf: list[str] = []
     newlines = 0
     while j < n:
         ch = code[j]
@@ -910,9 +451,9 @@ def _read_normal_string(code: str, idx: int) -> Tuple[str, int, int]:
     return "".join(buf), j, newlines
 
 
-def extract_rust_string_literals(code: str) -> List[Tuple[int, str]]:
+def extract_rust_string_literals(code: str) -> list[tuple[int, str]]:
     """Extract (start_line, content) for Rust string literals and literal concat!."""
-    lits: List[Tuple[int, str]] = []
+    lits: list[tuple[int, str]] = []
     i = 0
     n = len(code)
     line = 1
@@ -930,7 +471,7 @@ def extract_rust_string_literals(code: str) -> List[Tuple[int, str]]:
             if cm:
                 start_line = line
                 j = i + len(cm.group(0))
-                parts: List[str] = []
+                parts: list[str] = []
                 add_lines = 0
                 ok = True
                 while j < n:
@@ -997,10 +538,10 @@ def _ident_from_match(m: re.Match, g1: int = 1, g2: int = 2) -> str:
 def _parse_from_item_list(
     sql: str,
     start_idx: int,
-    logical_tables: Set[str],
-) -> Set[str]:
+    logical_tables: set[str],
+) -> set[str]:
     """Parse comma-separated table references after FROM or DELETE ... USING."""
-    found: Set[str] = set()
+    found: set[str] = set()
     n = len(sql)
     i = start_idx
     ident_re = re.compile(
@@ -1084,8 +625,8 @@ def _parse_from_item_list(
 
 def extract_sql_table_refs(
     slit: str,
-    logical_tables: Set[str],
-) -> Tuple[List[str], List[str], List[str]]:
+    logical_tables: set[str],
+) -> tuple[list[str], list[str], list[str]]:
     """Extract (reads, writes, upd_del_targets) matching canonical logical_tables."""
     write_re = re.compile(
         r"\b(?:INTO|UPDATE(?:\s+ONLY)?|DELETE\s+FROM(?:\s+ONLY)?|"
@@ -1107,20 +648,20 @@ def extract_sql_table_refs(
     )
     from_or_using_re = re.compile(r"\b(?:FROM|USING)\s+", re.IGNORECASE)
 
-    writes_set: Set[str] = set()
+    writes_set: set[str] = set()
     for m in write_re.finditer(slit):
         t = _ident_from_match(m)
         if t in logical_tables:
             writes_set.add(t)
 
-    upd_del_set: Set[str] = set()
+    upd_del_set: set[str] = set()
     for m in upd_del_re.finditer(slit):
         t = _ident_from_match(m)
         if t in logical_tables:
             upd_del_set.add(t)
 
     slit_no_del = delete_from_re.sub("DELETE_TARGET ", slit)
-    reads_set: Set[str] = set()
+    reads_set: set[str] = set()
     for m in join_re.finditer(slit_no_del):
         t = _ident_from_match(m)
         if t in logical_tables:
@@ -1145,7 +686,7 @@ def extract_predicate_context(sql: str) -> str:
         flags=re.IGNORECASE,
     )
     capturing = False
-    preds: List[str] = []
+    preds: list[str] = []
     for tok in toks:
         u = re.sub(r"\s+", " ", tok.strip().upper())
         if u in ("WHERE", "ON", "HAVING", "USING"):
@@ -1182,7 +723,7 @@ def extract_where_context(sql: str) -> str:
         flags=re.IGNORECASE,
     )
     capturing = False
-    preds: List[str] = []
+    preds: list[str] = []
     for tok in toks:
         u = re.sub(r"\s+", " ", tok.strip().upper())
         if u == "WHERE":
@@ -1209,7 +750,7 @@ def extract_where_context(sql: str) -> str:
     return " ".join(preds)
 
 
-def scope_tokens_for_table(entry: dict) -> Set[str]:
+def scope_tokens_for_table(entry: dict) -> set[str]:
     """Return allowed ownership predicate tokens for a scoped table.
 
     Only permits bare `id` when rls_scope_column is literally `"id"` (e.g. users,
@@ -1228,7 +769,7 @@ def scope_tokens_for_table(entry: dict) -> Set[str]:
     return toks
 
 
-def has_scope_token(pred_text: str, allowed_tokens: Set[str]) -> bool:
+def has_scope_token(pred_text: str, allowed_tokens: set[str]) -> bool:
     if not pred_text.strip():
         return False
     low = pred_text.lower()
@@ -1249,12 +790,12 @@ def has_scope_token(pred_text: str, allowed_tokens: Set[str]) -> bool:
 
 def validate_manifest_and_schema(
     manifest: dict,
-    logical_tables: Set[str],
-    rls_enabled: Set[str],
-    rls_forced: Set[str],
-) -> List[str]:
+    logical_tables: set[str],
+    rls_enabled: set[str],
+    rls_forced: set[str],
+) -> list[str]:
     """Check 2: Completeness, schema validity, FORCE RLS enforcement, and ratchets."""
-    errors: List[str] = []
+    errors: list[str] = []
 
     if manifest.get("schema_version") != 1:
         ver = manifest.get("schema_version")
@@ -1287,7 +828,7 @@ def validate_manifest_and_schema(
         errors.append(
             "INVALID_MANIFEST: legacy_rls_pending_tables must be a list of table names"
         )
-        frozen_pending: Set[str] = set()
+        frozen_pending: set[str] = set()
     else:
         frozen_pending = set(frozen_pending_list)
         if len(frozen_pending) != len(frozen_pending_list):
@@ -1314,7 +855,7 @@ def validate_manifest_and_schema(
                         f"INVALID_ALLOWLIST: entry #{idx} missing non-empty '{req}'"
                     )
 
-    pending_declared: Set[str] = set()
+    pending_declared: set[str] = set()
     legacy_write_count = 0
 
     for t in sorted(manifest_tables):
@@ -1403,7 +944,7 @@ def validate_manifest_and_schema(
         if not isinstance(contracts, list):
             errors.append(f"INVALID_CONTRACTS: {t} read_contracts must be an array")
         else:
-            seen_consumers: Set[str] = set()
+            seen_consumers: set[str] = set()
             for c in contracts:
                 if not isinstance(c, dict):
                     errors.append(
@@ -1472,19 +1013,19 @@ def _check_sql_snippet(
     rel_path: str,
     line_no: int,
     lit: str,
-    logical_tables: Set[str],
-    tables_map: Dict[str, dict],
-    contract_lookup: Dict[Tuple[str, str], str],
-    allowlist_pairs: Set[Tuple[str, str]],
-    errors: List[str],
-    stats: Dict[str, int],
+    logical_tables: set[str],
+    tables_map: dict[str, dict],
+    contract_lookup: dict[tuple[str, str], str],
+    allowlist_pairs: set[tuple[str, str]],
+    errors: list[str],
+    stats: dict[str, int],
 ) -> None:
     sql_marker_re = re.compile(
         r"\b(SELECT|INSERT|UPDATE|DELETE|TRUNCATE|WITH)\b", re.IGNORECASE
     )
     if not sql_marker_re.search(lit):
         return
-    slit = strip_sql_comments(lit, strip_inside_dollar=False)
+    slit = strip_sql_comments(lit)
     reads, writes, upd_del_raw = extract_sql_table_refs(slit, logical_tables)
     if not writes and not reads:
         return
@@ -1557,12 +1098,12 @@ def _check_sql_snippet(
 
 def check_rust_domains(
     manifest: dict,
-    logical_tables: Set[str],
+    logical_tables: set[str],
     domains_dir: Path,
     repo_root: Path,
-) -> Tuple[List[str], Dict[str, int]]:
+) -> tuple[list[str], dict[str, int]]:
     """Checks 3 & 4: Cross-domain SQL access and R1-R3 predicate enforcement."""
-    errors: List[str] = []
+    errors: list[str] = []
     stats = {
         "files_scanned": 0,
         "sql_literals": 0,
@@ -1573,8 +1114,8 @@ def check_rust_domains(
     if not domains_dir.exists():
         return errors, stats
 
-    tables_map: Dict[str, dict] = manifest.get("tables", {})
-    contract_lookup: Dict[Tuple[str, str], str] = {}
+    tables_map: dict[str, dict] = manifest.get("tables", {})
+    contract_lookup: dict[tuple[str, str], str] = {}
     for t, entry in tables_map.items():
         if not isinstance(entry, dict):
             continue
@@ -1586,7 +1127,7 @@ def check_rust_domains(
             ):
                 contract_lookup[(c["consumer"], t)] = c["mode"]
 
-    allowlist_pairs: Set[Tuple[str, str]] = set()
+    allowlist_pairs: set[tuple[str, str]] = set()
     for item in manifest.get("r1_r3_allowlist", []):
         if (
             isinstance(item, dict)
@@ -1659,7 +1200,7 @@ def check_rust_domains(
     return errors, stats
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     _ = argv
     repo_root = Path(__file__).resolve().parents[2]
     default_manifest = str(repo_root / "config/table-ownership-manifest.json")
@@ -1694,7 +1235,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 1
 
-    errors: List[str] = []
+    errors: list[str] = []
     errors.extend(
         validate_manifest_and_schema(manifest, logical_tables, rls_enabled, rls_forced)
     )
