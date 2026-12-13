@@ -31,7 +31,6 @@ impl World {
 
 #[derive(Default)]
 pub(super) struct Changes {
-    pub receipt: Option<&'static str>,
     pub events: Vec<Value>,
     pub bells: Vec<String>,
     pub kick: Option<(i64, i64, String)>,
@@ -94,12 +93,8 @@ impl Call<'_> {
         let other = self.case == "cross-tenant";
         let body = match self.route {
             "pages-list" => w.pages(s, other)?,
-            "pages-put" => {
-                changes.receipt = Some("booking_page_upsert");
-                self.upsert_page(s)?
-            }
+            "pages-put" => self.upsert_page(s)?,
             "pages-delete" => {
-                changes.receipt = Some("booking_page_delete");
                 remove(&mut s["pages"], w.page_off)?;
                 json!({"deleted":w.page_off.to_string()})
             }
@@ -122,7 +117,6 @@ impl Call<'_> {
             "subs-delete" => {
                 remove(&mut s["subs"], w.sub_a)?;
                 remove(&mut s["calendars"], 953001)?;
-                changes.receipt = Some("subscription_delete");
                 // Unsubscribe uses the user command. journal_op and
                 // journal_resync skip a delta without mailbox scope. Check
                 // that both entity counters and the full journal stay fixed.
@@ -331,7 +325,6 @@ impl Call<'_> {
         }));
         self.journal(s, who.mailbox, "Calendar", json!(calendar), "created")?;
         changes.kick = Some((id, calendar, feed.to_owned()));
-        changes.receipt = Some("subscription_create");
         Ok(json!({"id":id,"calendarId":calendar.to_string(),"status":"pending","url":feed}))
     }
 

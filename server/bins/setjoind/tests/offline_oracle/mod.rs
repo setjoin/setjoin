@@ -1,6 +1,6 @@
 //! Offline administration and personal device state, including database faults and lost commits.
 use crate::calendar_mail_checks::{
-    audit_id, audits, clock, notices, scoped, unknown, Receipts, Reply, Window,
+    audit_id, audits, clock, notices, scoped, unknown, Reply, Window,
 };
 use crate::common::{self, BoxError};
 use hyper::Request;
@@ -141,15 +141,6 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F07'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
     let private = label == "read-error" && action == "size";
     let schema = format!("offline_read_{}", fx.a.user);
     let mut worker_dsn = db.worker_dsn().to_owned();
@@ -270,7 +261,7 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
             let mut policy_events = db.listen("caps:offline").await?;
             let mut access_events = db.listen(&format!("tag:{}", fx.a.mailbox)).await?;
             let mut other_events = db.listen(&format!("tag:{}", fx.b.mailbox)).await?;
-            let writes = Receipts::start(&owner, "F07").await?;
+            let writes = crate::common::operation_receipts(&owner).await?;
             let start = clock(&owner).await?;
             let reply = Reply::read(send(&p, actor).await?).await;
             let window = Window(start, clock(&owner).await?);
@@ -283,14 +274,7 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
                 if actual != cut {
                     return Err("wrong commit boundary".into());
                 }
-                unknown(
-                    &owner,
-                    &reply,
-                    REQUEST_ID,
-                    "F07",
-                    cut == commit_wire::CommitCut::AfterCommit,
-                )
-                .await?;
+                unknown(&reply, REQUEST_ID)?;
             }
             let after = snapshot(&owner, &fx).await?;
             let call = expected::Call {
@@ -313,9 +297,7 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
             };
             notices(&owner, selected, changes.own).await?;
             notices(&owner, other, vec![]).await?;
-            writes
-                .check(&owner, &window, changes.receipt.as_slice())
-                .await?;
+            assert_eq!(crate::common::operation_receipts(&owner).await?,writes);
         }
         let metrics = common::send(
             address,
@@ -339,9 +321,6 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
     if let Some(original) = restore {
         owner.batch_execute(&original).await?;
     }
-    owner
-        .execute("DELETE FROM rust_operation_receipts WHERE family='F07' AND operation_id::text<>ALL($1)", &[&receipts])
-        .await?;
     fx.remove(&owner).await?;
     owner
         .batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;"))

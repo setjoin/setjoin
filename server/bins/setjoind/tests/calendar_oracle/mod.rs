@@ -527,15 +527,7 @@ async fn run_inner(route: &str, label: &str, fault: Option<&str>) -> Result<(), 
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F17'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
+    let receipts = crate::common::operation_receipts(&owner).await?;
     let saved = fault_plant(&owner, fault).await?;
     let kicks = Arc::new(Kicks::default());
     let result = async {
@@ -551,14 +543,12 @@ async fn run_inner(route: &str, label: &str, fault: Option<&str>) -> Result<(), 
             queue: Some(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4)?),
             keys: Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),
-            store: Some(Arc::new(
-                setjoin_worker_adapters::blob_store::S3Store::new(
-                    &format!("http://{s3}"),
-                    "mailblobs",
-                    "test-access",
-                    "test-secret",
-                )?,
-            )),
+            store: Some(Arc::new(setjoin_worker_adapters::blob_store::S3Store::new(
+                &format!("http://{s3}"),
+                "mailblobs",
+                "test-access",
+                "test-secret",
+            )?)),
             public_base: "https://mail.test".into(),
             kick: Some(Arc::new(SharedKicks(kicks.clone()))),
         };
@@ -600,7 +590,6 @@ async fn run_inner(route: &str, label: &str, fault: Option<&str>) -> Result<(), 
                 )
             }
         };
-        let mut commands = Vec::new();
         let mut expected_kicks = Vec::new();
         let mut expected = w.snapshot(&owner).await?;
         for attempt in 0..=usize::from(spec.first) {
@@ -645,11 +634,6 @@ async fn run_inner(route: &str, label: &str, fault: Option<&str>) -> Result<(), 
                     after: &after,
                 };
                 call.verify(&reply, &mut expected, &mut changes)?;
-            } else if route == "subs-delete"
-                && matches!(case, "missing" | "cross-tenant" | "repeat")
-            {
-                // A scoped delete that matched no row still committed.
-                changes.receipt = Some("subscription_delete");
             }
             mail::verify(&owner, &captures, mark, &w, &window, mail_count, &expected).await?;
             check::same("calendar", &expected, &after)?;
@@ -657,11 +641,7 @@ async fn run_inner(route: &str, label: &str, fault: Option<&str>) -> Result<(), 
             if expected_kicks != *kicks.0.lock().unwrap() {
                 return Err("wrong first-fetch subscription jobs".into());
             }
-            commands.extend(changes.receipt);
-            let written=owner.query("SELECT command FROM rust_operation_receipts WHERE family='F17' AND operation_id::text<>ALL($1) ORDER BY committed_at",&[&receipts]).await?.into_iter().map(|r|r.get::<_,String>(0)).collect::<Vec<_>>();
-            if written != commands {
-                return Err("unexpected calendar receipt commands".into());
-            }
+            assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
             audits(&owner, audit_start, &window, vec![]).await?;
             notices(&owner, &mut calendar, changes.events).await?;
             notices(&owner, &mut other_calendar, vec![]).await?;
@@ -704,7 +684,6 @@ async fn run_inner(route: &str, label: &str, fault: Option<&str>) -> Result<(), 
                 .await?;
         }
     }
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F17' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
     owner
         .batch_execute(&format!(
             "DELETE FROM outbound_queue WHERE id>{queue_before};\

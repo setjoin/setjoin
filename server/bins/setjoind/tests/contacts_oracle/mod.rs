@@ -1,7 +1,5 @@
 //! Calendar contacts. Check both address books and every client-visible delta after each request.
-use crate::calendar_mail_checks::{
-    audit_id, clock, increment, row, scoped, Receipts, Reply, Window,
-};
+use crate::calendar_mail_checks::{audit_id, clock, increment, row, scoped, Reply, Window};
 use crate::common::{self, BoxError};
 use hyper::Request;
 use serde_json::{json, Value};
@@ -802,15 +800,6 @@ async fn run_inner(route: &str, label: &str) -> Result<(), BoxError> {
         }
         _ => {}
     }
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F17'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
     let audit_start: i64 = owner
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
@@ -878,7 +867,7 @@ async fn run_inner(route: &str, label: &str) -> Result<(), BoxError> {
             let mut expected = snapshot(&owner, &[a.mailbox, b.mailbox]).await?;
             let mut notices_a = db.listen(&format!("contact:{}", a.mailbox)).await?;
             let mut notices_b = db.listen(&format!("contact:{}", b.mailbox)).await?;
-            let writes = Receipts::start(&owner, "F17").await?;
+            let writes = crate::common::operation_receipts(&owner).await?;
             let mut bells = db.listen("sync").await?;
             let start = clock(&owner).await?;
             let reply = Reply::read(send().await?).await;
@@ -912,7 +901,7 @@ async fn run_inner(route: &str, label: &str) -> Result<(), BoxError> {
                 }
             }
             check::same("contact state", &expected, &after)?;
-            writes.check(&owner, &window, &[]).await?;
+            assert_eq!(crate::common::operation_receipts(&owner).await?,writes);
             if bells.drain(&owner).await? != wakes {
                 return Err("unexpected contact sync wakeups".into());
             }
@@ -960,7 +949,6 @@ async fn run_inner(route: &str, label: &str) -> Result<(), BoxError> {
             ],
         )
         .await?;
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F17' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
     for account in [&a, &b] {
         common::remove_blob_account(&owner, account).await?;
     }

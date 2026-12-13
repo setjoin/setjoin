@@ -22,7 +22,6 @@ pub(super) struct Changes {
     pub audit: Vec<Value>,
     pub sync: Vec<String>,
     pub rules: Vec<Value>,
-    pub receipt: Option<&'static str>,
     pub sweep: Option<String>,
 }
 
@@ -62,17 +61,9 @@ impl Problem {
         v
     }
     fn check(&self, reply: &Reply, path: &str) -> Result<(), BoxError> {
-        let mut extra = vec![("content-language", "en")];
-        if self.1 == "operation-outcome-unknown" {
-            let op = reply
-                .headers
-                .get("x-operation-id")
-                .ok_or("missing operation id")?
-                .to_str()?;
-            if op.len() != 32 || !op.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err("invalid operation id".into());
-            }
-            extra.push(("x-operation-id", op));
+        let extra = [("content-language", "en")];
+        if reply.headers.contains_key("x-operation-id") {
+            return Err("rule operation exposed a receipt handle".into());
         }
         reply.json(REQUEST_ID, self.0, &self.value(path), &extra)
     }
@@ -150,18 +141,10 @@ impl Call<'_> {
                 "mail.pipeline".into()
             };
             changes.audit.push(denied(&path, &perm));
-            changes.receipt = Some("console.denied");
             Problem(403, "forbidden", "Forbidden").check(reply, &path)?;
             return Ok(changes);
         }
         if let Some(error) = self.rejected() {
-            if error.0 == 404 && matches!(self.action, "personal-update" | "personal-delete") {
-                changes.receipt = Some(if self.action == "personal-update" {
-                    "personal.update"
-                } else {
-                    "personal.delete"
-                });
-            }
             error.check(reply, &path)?;
             return Ok(changes);
         }
@@ -173,16 +156,7 @@ impl Call<'_> {
                 "operation outcome unknown",
             )
             .check(reply, &path)?;
-            let op = reply
-                .headers
-                .get("x-operation-id")
-                .ok_or("missing operation id")?
-                .to_str()?;
-            let exists:bool=c.query_one("SELECT EXISTS(SELECT 1 FROM rust_operation_receipts WHERE family='F09' AND operation_id=$1::text::uuid)",&[&op]).await?.get(0);
-            if exists != (self.fault == Some("commit-after")) {
-                return Err("wrong commit receipt disposition".into());
-            }
-            if !exists {
+            if self.fault == Some("commit-before") {
                 return Ok(changes);
             }
         }
@@ -366,18 +340,15 @@ impl Call<'_> {
         let mut response = Value::Null;
         let mut old = Value::Null;
         let mut new = Value::Null;
-        let (name, receipt) = match (personal, creating, deleting) {
-            (true, true, _) => ("rule.create", "personal.create"),
-            (true, _, true) => ("rule.delete", "personal.delete"),
-            (true, _, _) => ("rule.update", "personal.update"),
-            (false, true, _) if from_template => {
-                ("rule_config_template_create", "admin.from-template")
-            }
-            (false, true, _) => ("rule_config_create", "admin.create"),
-            (false, _, true) => ("rule_config_delete", "admin.delete"),
-            _ => ("rule_config_update", "admin.update"),
+        let name = match (personal, creating, deleting) {
+            (true, true, _) => "rule.create",
+            (true, _, true) => "rule.delete",
+            (true, _, _) => "rule.update",
+            (false, true, _) if from_template => "rule_config_template_create",
+            (false, true, _) => "rule_config_create",
+            (false, _, true) => "rule_config_delete",
+            _ => "rule_config_update",
         };
-        changes.receipt = Some(receipt);
         if creating {
             let created = window.stamp(&row(&after["rules"], "id", &json!(id))?["created_at"])?;
             let mut stored = json!({"id":id,"mailbox_id":self.owner.mailbox,"enabled":true,"priority":0,"run_on":"server",
@@ -463,7 +434,7 @@ impl Call<'_> {
         let mut old = Value::Null;
         let mut new = Value::Null;
         let mut response = Value::Null;
-        let (name, command) = match self.action {
+        let name = match self.action {
             "template-create" => {
                 let ts =
                     window.stamp(&row(&after["templates"], "id", &json!(id))?["created_at"])?;
@@ -472,7 +443,7 @@ impl Call<'_> {
                 new = json!({"name":v["name"],"category":v["category"]});
                 rows(&mut s["templates"])?.push(v);
                 response = json!({"id":id});
-                ("rule_template_create", "template.create")
+                "rule_template_create"
             }
             "template-update" => {
                 let t = row_mut(&mut s["templates"], "id", &json!(id))?;
@@ -488,13 +459,13 @@ impl Call<'_> {
                 t["updated_at"] =
                     window.stamp(&row(&after["templates"], "id", &json!(id))?["updated_at"])?;
                 new = template_projection(t);
-                ("rule_template_update", "template.update")
+                "rule_template_update"
             }
             "template-delete" => {
                 old = json!({"name":row(&s["templates"],"id",&json!(id))?["name"]});
                 rows(&mut s["templates"])?.retain(|r| r["id"] != id);
                 rows(&mut s["visibility"])?.retain(|r| r["template_id"] != id);
-                ("rule_template_delete", "template.delete")
+                "rule_template_delete"
             }
             "template-visibility-set" => {
                 let user = &body["userId"];
@@ -506,11 +477,10 @@ impl Call<'_> {
                     visibility.sort_by_key(|r| (r["template_id"].as_i64(), r["user_id"].as_i64()));
                 }
                 new = json!({"user_id":user,"hidden":hidden});
-                ("rule_template_visibility_set", "template.visibility")
+                "rule_template_visibility_set"
             }
             _ => return Err("unknown template operation".into()),
         };
-        changes.receipt = Some(command);
         changes
             .audit
             .push(audit(self.owner.user, name, "rule_template", id, old, new));
@@ -533,7 +503,6 @@ impl Call<'_> {
         changes: &mut Changes,
     ) -> Result<String, BoxError> {
         let mb = self.owner.mailbox;
-        changes.receipt = Some("personal.apply");
         if self.attempt != 0 {
             return Ok(row(&s["sweeps"], "mailbox_id", &json!(mb))?["id"]
                 .as_str()

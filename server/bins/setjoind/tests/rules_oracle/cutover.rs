@@ -195,6 +195,7 @@ pub async fn run() -> Result<(), BoxError> {
         return Ok(());
     };
     let owner = db.connect().await?;
+    let receipts = crate::common::operation_receipts(&owner).await?;
     let started: String = owner
         .query_one("SELECT clock_timestamp()::text", &[])
         .await?
@@ -501,7 +502,7 @@ pub async fn run() -> Result<(), BoxError> {
             account.user, scoped.user, started
         ))
         .await?;
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F09' AND committed_at >= $1::text::timestamptz", &[&started]).await?;
+    assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
     for account in [&account, &scoped] {
         fixture::remove(&owner, account).await?;
     }

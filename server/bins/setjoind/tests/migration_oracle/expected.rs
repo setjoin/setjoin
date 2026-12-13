@@ -20,7 +20,6 @@ pub(super) struct Call<'a> {
 pub(super) struct Changes {
     pub audit: Vec<Value>,
     pub notifications: Vec<Value>,
-    pub receipt: Option<&'static str>,
 }
 
 fn problem(reply: &Reply, status: u16, detail: &str) -> Result<(), BoxError> {
@@ -49,14 +48,12 @@ impl Call<'_> {
             };
             problem(reply, 403, "Forbidden")?;
             changes.audit.push(denied(&self.p.path, &reason));
-            changes.receipt = Some("console.denied");
             return Ok(changes);
         }
         match self.action {
             "jobs" | "job-get" => self.jobs(reply, &expected["jobs"])?,
             "job-delete" if self.label == "invalid" => problem(reply, 400, "invalid job id")?,
             "job-delete" => {
-                changes.receipt = Some("migration.job.delete");
                 if self.label == "missing" || self.attempt != 0 {
                     problem(reply, 404, "job not found")?;
                 } else {
@@ -78,7 +75,6 @@ impl Call<'_> {
                 problem(reply, 404, "unknown source type")?
             }
             "source-delete" => {
-                changes.receipt = Some("migration.source.delete");
                 reply.api(REQUEST_ID, 204, None, &[])?;
                 let key = match self.label {
                     "ews" | "missing" => "ews.global",
@@ -102,7 +98,6 @@ impl Call<'_> {
                     problem(reply, 400, &detail)?;
                 } else {
                     reply.api(REQUEST_ID, 204, None, &[])?;
-                    changes.receipt = Some("migration.source.save");
                     changes.notifications.push(self.save(
                         &mut expected["config"],
                         &actual["config"],
@@ -117,7 +112,6 @@ impl Call<'_> {
                         return Err("wrong consent failure".into());
                     }
                 } else {
-                    changes.receipt = Some("migration.m365.consent");
                     self.redirect(reply, &mut expected["consent"], &actual["consent"], window)?;
                 }
             }

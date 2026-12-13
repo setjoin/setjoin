@@ -139,7 +139,6 @@ fn read(action: &str, label: &str, fx: &Fx, initial: &Value) -> Result<Value, Bo
 
 #[derive(Default)]
 pub(super) struct Changes {
-    pub receipt: Option<&'static str>,
     pub audit: Vec<Value>,
     pub global: Vec<Value>,
     pub own: Vec<Value>,
@@ -198,7 +197,6 @@ impl Call<'_> {
                     _ => "mail.offline_policy",
                 };
                 changes.audit.push(denied(&p.path, permission));
-                changes.receipt = Some("console.denied");
             }
             return Ok(changes);
         }
@@ -220,7 +218,6 @@ impl Call<'_> {
         if label == "commit-before" {
             return Ok(changes);
         }
-        changes.receipt = Some("offline.command");
         let bell = json!({"type":"capsChanged"});
         let ok = || json!({"status":"ok"});
         let (status, response) = match action {
@@ -286,9 +283,7 @@ impl Call<'_> {
             "ack" => {
                 // Missing and foreign device IDs get the same public response,
                 // but the BZ101 rollback leaves no receipt or state change.
-                if matches!(label, "missing" | "negative-id" | "foreign") {
-                    changes.receipt = None;
-                } else {
+                if !matches!(label, "missing" | "negative-id" | "foreign") {
                     let (actor, id, device) = if label == "peer-ack" {
                         (fx.b.user, 986002, 985011)
                     } else {

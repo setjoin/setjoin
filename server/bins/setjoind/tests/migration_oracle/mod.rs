@@ -62,15 +62,7 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F05'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
+    let receipts = crate::common::operation_receipts(&owner).await?;
     let result = async {
         seeded?;
         let patient = std::time::Duration::from_secs(30);
@@ -125,7 +117,6 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
                 Ok::<_, BoxError>(common::send(address, request.body(common::full(body))?).await)
             }
         };
-        let mut commands = Vec::new();
         for attempt in 0..=usize::from(p.repeat) {
             let mut expected = snapshot(&owner, &fx).await?;
             let last = audit_id(&owner).await?;
@@ -143,13 +134,7 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
             };
             let changes = call.verify(&reply, &mut expected, &after, &window)?;
             check::same("migration state", &expected, &after)?;
-            commands.extend(changes.receipt);
-            let written=owner.query(
-                "SELECT command FROM rust_operation_receipts WHERE family='F05' AND operation_id::text<>ALL($1) ORDER BY committed_at",
-                &[&receipts]).await?.into_iter().map(|r|r.get::<_,String>(0)).collect::<Vec<_>>();
-            if commands != written {
-                return Err("unexpected migration receipts".into());
-            }
+            assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
             audits(&owner, last, &window, changes.audit).await?;
             notices(&owner, &mut events, changes.notifications).await?;
         }
@@ -168,9 +153,6 @@ pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
     }
     .await;
     // Cleanup runs on every path and touches only this case's rows.
-    owner
-        .execute("DELETE FROM rust_operation_receipts WHERE family='F05' AND operation_id::text<>ALL($1)", &[&receipts])
-        .await?;
     fx.remove(&owner).await?;
     owner
         .batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;"))

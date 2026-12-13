@@ -104,53 +104,6 @@ pub fn increment(value: &mut Value) -> Result<i64, BoxError> {
     Ok(n)
 }
 
-/// Compare command publication per request. A repeat may have its own
-/// receipt, while an acknowledged no-op can roll back without one.
-pub struct Receipts {
-    family: &'static str,
-    initial: Vec<String>,
-}
-impl Receipts {
-    pub async fn start(c: &Client, family: &'static str) -> Result<Self, BoxError> {
-        let initial = c
-            .query(
-                "SELECT operation_id::text FROM rust_operation_receipts WHERE family=$1",
-                &[&family],
-            )
-            .await?
-            .iter()
-            .map(|r| r.get(0))
-            .collect();
-        Ok(Self { family, initial })
-    }
-    pub async fn check(self, c: &Client, window: &Window, wanted: &[&str]) -> Result<(), BoxError> {
-        let rows = c
-            .query(
-                "SELECT command,to_jsonb(committed_at)#>>'{}'
-                 FROM rust_operation_receipts
-                 WHERE family=$1 AND operation_id::text<>ALL($2)
-                 ORDER BY committed_at",
-                &[&self.family, &self.initial],
-            )
-            .await?;
-        let commands = rows
-            .iter()
-            .map(|r| r.get::<_, String>(0))
-            .collect::<Vec<_>>();
-        if commands != wanted {
-            return Err(format!(
-                "{} receipts expected {wanted:?}, got {commands:?}",
-                self.family
-            )
-            .into());
-        }
-        for row in rows {
-            window.stamp(&json!(row.get::<_, String>(1)))?;
-        }
-        Ok(())
-    }
-}
-
 pub async fn audit_id(c: &Client) -> Result<i64, BoxError> {
     Ok(
         c.query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
@@ -220,41 +173,17 @@ pub async fn notices(
     Ok(())
 }
 
-/// Verify an uncertain COMMIT over the proxy, including the receipt keyed by the
-/// operation that the caller can look up. Never retry a write to find its outcome.
-pub async fn unknown(
-    c: &Client,
-    reply: &Reply,
-    id: &str,
-    family: &str,
-    committed: bool,
-) -> Result<(), BoxError> {
-    let op = reply
-        .headers
-        .get("x-operation-id")
-        .ok_or("lost commit has no operation id")?
-        .to_str()?;
-    if op.len() != 32 || !op.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err("invalid operation id".into());
+/// Never retry a write to find its outcome. Check durable state independently.
+pub fn unknown(reply: &Reply, id: &str) -> Result<(), BoxError> {
+    if reply.headers.contains_key("x-operation-id") {
+        return Err("ordinary write published a receipt handle".into());
     }
     reply.json(
         id,
         503,
         &check::problem(503, "", "operation outcome unknown"),
-        &[("x-operation-id", op)],
-    )?;
-    let exists: bool = c
-        .query_one(
-            "SELECT EXISTS(SELECT 1 FROM rust_operation_receipts
-             WHERE family=$1 AND operation_id=$2::text::uuid)",
-            &[&family, &op],
-        )
-        .await?
-        .get(0);
-    if exists != committed {
-        return Err("wrong operation receipt disposition".into());
-    }
-    Ok(())
+        &[],
+    )
 }
 
 pub async fn jsonb(c: &Client, want: &Value) -> Result<String, BoxError> {

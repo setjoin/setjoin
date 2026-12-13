@@ -74,15 +74,7 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
         .query_one("SELECT coalesce(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F09'",
-            &[],
-        )
-        .await?
-        .into_iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>();
+    let receipts = crate::common::operation_receipts(&owner).await?;
     let mut template_stash: Option<templates::Stash> = None;
     let mut undo = Vec::<String>::new();
     let result = async {
@@ -239,7 +231,6 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
                 .body(common::full(bytes));
             async move { Ok::<_, BoxError>(Reply::read(common::send(address, request?).await).await) }
         };
-        let mut commands = Vec::new();
         for attempt in 0..=i64::from(label == "repeat" || label.ends_with("-repeat")) {
             let mut expected = snapshot(&owner, &a, &b, template_stash.is_some()).await?;
             let last = audit_id(&owner).await?;
@@ -311,11 +302,7 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
                     &snapshot(&owner, &a, &b, template_stash.is_some()).await?,
                 )?;
             }
-            commands.extend(changes.receipt);
-            let written=owner.query("SELECT command FROM rust_operation_receipts WHERE family='F09' AND operation_id::text<>ALL($1) ORDER BY committed_at",&[&receipts]).await?.into_iter().map(|r|r.get::<_,String>(0)).collect::<Vec<_>>();
-            if commands != written {
-                return Err("unexpected rule receipts".into());
-            }
+            assert_eq!(crate::common::operation_receipts(&owner).await?, receipts);
             audits(&owner, last, &window, changes.audit).await?;
             notices(&owner, &mut rules_changed, changes.rules).await?;
             notices(&owner, &mut config, vec![]).await?;
@@ -373,12 +360,6 @@ pub async fn run(action: &str, label: &str, fault: Option<&str>) -> Result<(), B
         .execute(
             "DELETE FROM admin_role_groups WHERE name=$1",
             &[&format!("rules1-role-{}", a.user)],
-        )
-        .await?;
-    owner
-        .execute(
-            "DELETE FROM rust_operation_receipts WHERE family='F09' AND operation_id::text<>ALL($1)",
-            &[&receipts],
         )
         .await?;
     owner

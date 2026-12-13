@@ -25,7 +25,6 @@ pub(super) struct Changes {
     pub created: Vec<Value>,
     pub decided: Vec<Value>,
     pub lifecycle: Vec<Value>,
-    pub receipt: Option<&'static str>,
 }
 
 pub(super) fn items(v: &Value) -> Result<&[Value], BoxError> {
@@ -71,7 +70,6 @@ impl Call<'_> {
             };
             reply.json(REQUEST_ID, 403, &check::problem(403, "", "Forbidden"), &[])?;
             changes.audits.push(denied(&self.p.path, perm));
-            changes.receipt = Some("console.denied");
         } else if plan::is_lifecycle(self.action) {
             self.lifecycle(c, reply, expected, after, window, &mut changes)
                 .await?;
@@ -82,44 +80,29 @@ impl Call<'_> {
                 &check::problem(status, &self.p.path, detail),
                 &[("content-language", "en")],
             )?;
-            changes.receipt = match (self.action, self.label) {
-                ("update", "foreign" | "missing") => Some("mailbox.update"),
-                ("delete", "missing-global") => Some("mailbox.delete"),
-                _ => None,
-            };
         } else {
-            changes.receipt = match self.action {
+            match self.action {
                 "list" | "get" | "folders" => {
                     let body = self.read(expected)?;
                     reply.json(REQUEST_ID, 200, &body, &[])?;
-                    None
                 }
                 "create" => {
                     self.create(reply, expected, after, window)?;
-                    Some("mailbox.create")
                 }
                 "update" => {
                     reply.api(REQUEST_ID, 204, None, &[])?;
                     self.update(expected, after, window)?;
-                    Some("mailbox.update")
                 }
                 "delete" => {
                     reply.api(REQUEST_ID, 204, None, &[])?;
                     remove_mailbox(expected, self.fx.s)?;
-                    Some("mailbox.delete")
                 }
                 "folder-create" => {
                     self.folder_create(reply, expected, after)?;
-                    Some("folder.create")
                 }
                 "folder-update" | "folder-delete" => {
                     reply.api(REQUEST_ID, 204, None, &[])?;
                     self.folder_edit(expected)?;
-                    Some(if self.action == "folder-update" {
-                        "folder.update"
-                    } else {
-                        "folder.delete"
-                    })
                 }
                 _ => return Err("unknown mailbox operation".into()),
             };

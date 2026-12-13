@@ -121,17 +121,8 @@ impl Call<'_> {
             });
             return reply.json(REQUEST_ID, status, &problem, &[("content-language", "en")]);
         }
-        changes.receipt = match self.action {
-            "transition" => Some("mailbox.lifecycle.transition"),
-            "purge" => Some("mailbox.purge.schedule"),
-            "approval" => Some("mailbox.purge.approval"),
-            "execute" => Some("mailbox.purge.execute"),
-            "cancel" => Some("mailbox.purge.cancel"),
-            _ => None,
-        };
         let body = if self.attempt != 0 {
             // A repeated command reads its result without another audited commit.
-            changes.receipt = None;
             let mut prior = row(&s["operations"], "operation_id", &json!(KEY))?["result"].clone();
             prior["replayed"] = json!(true);
             prior
@@ -189,7 +180,7 @@ struct Event {
     payload: Value,
 }
 
-/// Each operation has a single receipt, an outbox event, and the specified
+/// Each operation has a stored result, an outbox event, and the specified
 /// pending jobs. All defaults and the operation clock are part of the check.
 struct Write<'a> {
     c: &'a Client,
@@ -476,7 +467,7 @@ impl Call<'_> {
         let subject = format!("Purge retained mailbox {}", w.id);
         let payload = json!({"mailboxId":w.id.to_string(),"generation":w.before["generation"].to_string(),"previewDigest":digest});
         rows(&mut s["approvals"])?.push(json!({
-            "id":approval,"consumer_type":"mailbox.purge","requester_user_id":w.actor,"subject":subject,"payload":payload,
+            "id":approval,"revision":1,"consumer_type":"mailbox.purge","requester_user_id":w.actor,"subject":subject,"payload":payload,
             "status":"pending","policy_id":null,"approver_kind":"user","approver_ref":self.fx.appr,"decided_by_user_id":null,
             "decided_at":null,"decision_comment":null,"created_at":w.now,"expires_at":shifted(&w.now,2)?,"domain_id":self.fx.a.domain,
         }));
@@ -527,6 +518,7 @@ impl Call<'_> {
         };
         let approval = row_mut(&mut s["approvals"], "id", &id)?;
         approval["status"] = json!(decision);
+        crate::calendar_mail_checks::increment(&mut approval["revision"])?;
         approval["decided_by_user_id"] = json!(actor);
         approval["decided_at"] =
             window.stamp(&row(&after["approvals"], "id", &id)?["decided_at"])?;
@@ -567,6 +559,7 @@ impl Call<'_> {
         purge["state"] = json!("cancelled");
         let approval = row_mut(&mut s["approvals"], "id", &json!(self.fx.approval))?;
         approval["status"] = json!("cancelled");
+        crate::calendar_mail_checks::increment(&mut approval["revision"])?;
         approval["decided_at"] = l["updated_at"].clone();
         let mut result = json!({"purgeRequestId":self.fx.purge,"mailboxId":w.id.to_string(),
             "state":"cancelled","generation":l["generation"].to_string()});

@@ -1,6 +1,6 @@
 //! Real mailbox imports and exports with an isolated S3 peer and PostgreSQL.
 use crate::calendar_mail_checks::{
-    audit_id, audits, clock, denied, notices, scoped, Receipts, Reply, Window,
+    audit_id, audits, clock, denied, notices, scoped, Reply, Window,
 };
 mod export;
 mod import;
@@ -143,18 +143,8 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
-    let receipts: Vec<String> = owner
-        .query(
-            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F05'",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| r.get(0))
-        .collect();
     let s3 = fake_s3::DriveS3::start().await;
     let result = exercise(&db, &owner, &fx, &p, &s3, action, label).await;
-    owner.execute("DELETE FROM rust_operation_receipts WHERE family='F05' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
     fx.remove(&owner).await?;
     owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;")).await?;
     result
@@ -302,8 +292,7 @@ async fn exercise(
     for attempt in 0..=usize::from(p.repeat) {
         let mut expected = snapshot(owner, fx).await?;
         let last = audit_id(owner).await?;
-        let writes = Receipts::start(owner, "F05").await?;
-        let mut commands = vec![];
+        let writes = crate::common::operation_receipts(owner).await?;
         let start = clock(owner).await?;
         let change = match label {
             "folder-unavailable" => Some((
@@ -339,7 +328,6 @@ async fn exercise(
                     "users.create"
                 };
                 audit.push(denied(&p.pattern.replace("{id}", &id_text), permission));
-                commands.push("console.denied");
             }
             if !log.is_empty() {
                 return Err("unexpected storage calls on refusal".into());
@@ -348,11 +336,6 @@ async fn exercise(
             export::check_export(&reply, p, label, &log, &window)?;
         } else {
             let result = import::expected(p, label)?;
-            commands.extend(std::iter::repeat_n(
-                "mailbox.import_message",
-                result.imported,
-            ));
-            commands.push("mailbox.import_audit");
             let wanted = json!({"failed":result.failed,"imported":result.imported});
             reply.json(REQUEST_ID, 200, &wanted, &[])?;
             keys.extend(result.storage(&log, attempt > 0)?);
@@ -373,7 +356,7 @@ async fn exercise(
         }
         check::same("mailbox I/O state", &expected, &after)?;
         check::same("stored object keys", &json!(keys), &json!(s3.keys()))?;
-        writes.check(owner, &window, &commands).await?;
+        assert_eq!(crate::common::operation_receipts(owner).await?, writes);
         audits(owner, last, &window, audit).await?;
         notices(owner, &mut alerts, vec![]).await?;
         for (mailbox, listener) in &mut tagged {
