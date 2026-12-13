@@ -91,8 +91,8 @@ pub fn body(
 /// Compact JSON while preserving string contents, key order and numeric spelling.
 pub use setjoin_http_wire::input::compact_json;
 
-/// Go's `json.Marshal` of a `map[string]json.RawMessage`: keys sorted bytewise
-/// and escaped as Go escapes strings, each raw value compacted.
+/// Encode sorted keys as UTF-8 JSON and compact each raw value without
+/// rewriting string contents or numeric literals.
 pub fn marshal_sorted(
     object: &std::collections::BTreeMap<String, Box<serde_json::value::RawValue>>,
 ) -> Option<String> {

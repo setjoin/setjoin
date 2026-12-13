@@ -9,12 +9,21 @@ ordered batch execution, created IDs, result references and wire errors.
 Both HTTP and WebSocket requests require a nonempty `using` array and an
 explicit `methodCalls` array. A missing, null or misnamed call list yields
 `notRequest`. An empty list runs no methods. Each capability, method name
-and call ID must be a string. Preserve raw method arguments and ignore
-unknown extension properties after validating the complete JSON document.
-Both transports share one batch validator and executor with a maximum of 32
-calls. Both check each call's 2 MB limit and declared capability in request
-order before any method can commit. A violation rejects the entire request.
-Method errors, including invalid result references and unknown methods, stay
+and call ID must be a string. Check every entry in `using` against the
+[session capabilities](src/http/discovery.rs), including unused entries
+and requests with no calls. An unsupported entry yields `unknownCapability`.
+Preserve raw method arguments and ignore unknown extension properties
+after validating the complete JSON document.
+
+The [core capability](src/http/discovery.rs) advertises `maxSizeRequest`
+(10,000,000 bytes), `maxCallsInRequest` (32) and Setjoin's local
+`maxSizeMethodArguments` (2,000,000 bytes per raw argument value).
+Both transports enforce the same limits. Check each call's size and
+declared capability in request order before any method can commit.
+An exceeded limit rejects the entire request with
+`urn:ietf:params:jmap:error:limit` and a `limit` property naming it.
+An unregistered method has no required capability. Its `unknownMethod`
+error and other method errors, such as invalid result references, stay
 in the ordered response and preserve earlier successful changes.
 
 Request identity comes from verified admission. The domain compares
@@ -158,8 +167,11 @@ before bounded S3 verification and Ed25519 receipt signing. Resolve the
 primary or delegated mailbox separately. The global continuity row has
 no tenant owner. Recovery requires a valid operator signing key.
 
-Attachment transfer writes no rows. Bind actor, device and platform on the
-lookup. Use the policy reducer's exact JSONB text for the generation digest
+Attachment transfer accepts one JSON object of at most 4,096 bytes with
+exactly the string fields `accountId` and `sha256`. Reject repeated keys
+after JSON escape decoding before issuing any token. Attachment transfer
+writes no rows. Bind actor, device and platform on the lookup. Use the
+policy reducer's exact JSONB text for the generation digest
 and the same attachment scope as download. `http::transfer::Signer` mints
 a fresh UUID with a 300-second lifetime. Tests check the existing public
 vector, identity and device binding, freshness and expiry on repeated requests.
@@ -290,7 +302,11 @@ prelocks the user, then the mailbox, before locking draft messages.
 Validate the full UTF-8 JSON document, including raw arguments and extension
 values. Match declared keys exactly. Reject repeated keys and malformed
 escapes. Undeclared method extensions cannot override a declared field.
-Keep JMAP request URNs, per-method errors and WebSocket RequestError formats.
+RFC 8620 §3.6.1 distinguishes `notJSON` for invalid I-JSON from
+`notRequest` for a valid document with invalid envelope or tuple types.
+Report each WebSocket request error as a `RequestError`. Preserve the
+outer request ID even if a malformed tuple precedes it or the ID is an
+empty string. Omit `requestId` when no ID was supplied (RFC 8887 §§4.3.3–4).
 The REST focus mutation requires a `focused` boolean. Email submission
 rejects ambiguous signing or encryption intent as `invalidProperties`.
 [Persisted request digests](../../contracts/DOX.md#uuid-identifiers-760)

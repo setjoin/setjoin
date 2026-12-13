@@ -30,6 +30,13 @@ pub fn problem(kind: &str, status: u16, detail: &str) -> Value {
     value
 }
 
+/// RFC 8620 §3.6.1 requires the name of the specific request limit.
+pub fn limit(name: &str, detail: &str) -> Value {
+    let mut value = problem("limit", 400, detail);
+    value["limit"] = json!(name);
+    value
+}
+
 /// The reply must contain exactly the expected tuples, including caller-chosen
 /// IDs, in request order. A frame also carries the outer correlation ID.
 pub fn answer(

@@ -15,33 +15,32 @@ surface (web, iOS, Android, third-party) speaks it.
 
 ## Framework
 
-`gateway/internal/handlers/jmap.go` has the wire dispatcher:
+The [Rust JMAP dispatcher](../../server/crates/domains/jmap/src/http/mod.rs)
+validates the entire batch before any method can run. HTTP and
+[WebSocket](../../server/crates/domains/jmap/src/http/ws_request.rs)
+requests share this validator and executor.
 
-- `POST /jmap` — main API. Parses `{using, methodCalls[]}`, iterates each
-  `[method, args, callId]`, dispatches through `h.methods[name]`, returns
-  `{sessionState, methodResponses[]}`.
+- `POST /jmap` — supply `using` and `methodCalls`. Each invocation is a
+  `[method, args, callId]` tuple. The server returns `sessionState` and
+  ordered `methodResponses`.
 - `GET /.well-known/jmap` — Session object (capabilities, accounts,
   URLs, session state).
 - `POST /jmap/upload/{accountId}` — blob upload to SeaweedFS.
 - `GET /jmap/download/{accountId}/{blobId}/{name}` — blob download from SeaweedFS.
 
-### Protocol compliance (May 2026)
+### Protocol compliance
 
-- **RFC 7807 Problem Details:** Request-level errors return `application/problem+json`
-  with `urn:ietf:params:jmap:error:{type}` for `notJSON`, `notRequest`, `requestTooLarge`,
-  `unknownCapability` (RFC 8620 §3.6.1)
-- **ResultReference:** `#argName` back-references resolved by a real RFC 8620 §3.7
-  evaluator (`jmap/resultref.go`) before method dispatch. Each `#argName` value is a
+- [Request errors](#errors) follow RFC 8620 §3.6.1 on both transports.
+- The RFC 8620 §3.7 [evaluator](../../server/crates/domains/jmap/src/http/ws_request.rs)
+  resolves `#argName` back-references before method dispatch. Each `#argName` value is a
   `ResultReference{resultOf,name,path}`: the evaluator finds the first prior response
   whose call id == `resultOf`, checks its name == `name`, then applies `path` as a
   JSON Pointer (RFC 6901, plus the §3.7 `*` array-map-and-flatten extension) to that
   response's args, substituting the result under `argName`. A malformed reference, a
   missing/errored/name-mismatched predecessor, or a non-resolving path rejects THAT
   method with `invalidResultReference`; `foo`+`#foo` in one object → `invalidArguments`.
-  The batch continues to the next method (per-method independence). Wired identically
-  into BOTH the HTTP batch (`POST /jmap`) and the WebSocket transport
-  (`/jmap/ws`, via the exported `JMAPHandler.ResolveReferences`). Enables method
-  chaining (e.g. `Email/query` `/ids/*` → `Email/get`).
+  The batch continues to the next method. Both transports can chain
+  methods, for example by passing `/ids/*` from `Email/query` to `Email/get`.
 - **createdIds:** `/set` results accumulated into the response `createdIds` map (RFC
   §5.3) for same-request reference; this is independent of §3.7 result references.
 - **URL templates:** `downloadUrl` includes `{type}` variable; `eventSourceUrl` includes
@@ -53,9 +52,8 @@ surface (web, iOS, Android, third-party) speaks it.
 - **Identity/get + Identity/changes:** Queries `users` table for display_name, first_name,
   last_name, avatar; changes tracked via `users.updated_at`
 
-Methods are registered via `h.RegisterMethod(name, fn)`.
-`methodFunc` signature: `(ctx, *auth.Claims, args json.RawMessage) → (respName, respArgs)`.
-Return `"error"` + a `jmapError` to fail a single call without failing the batch.
+Each registered method requires its capability in `using`. An unregistered
+method returns `unknownMethod` in its own response slot.
 
 ## Account model
 
@@ -185,10 +183,11 @@ which queries `mailboxes.user_id` + `mailbox_delegates` in one shot.
 
 ## Errors
 
-Method-level errors return method name `"error"` and args `{"type": "<slug>"}`.
-Request-level errors (before method dispatch) return RFC 7807 Problem Details
-JSON with `Content-Type: application/problem+json` and type URIs like
-`urn:ietf:params:jmap:error:notJSON`.
+Method-level errors return `["error", problem, callId]` in the ordered
+response. Request-level errors reject the entire batch before dispatch.
+HTTP returns RFC 7807 Problem Details with `Content-Type: application/problem+json`.
+WebSocket returns `@type` set to `RequestError` and echoes a supplied `id`
+as `requestId`. Both use the `urn:ietf:params:jmap:error:` type prefix.
 
 **Method-level error slugs (RFC 8620 §3.6):**
 - `unknownMethod` — method not registered
@@ -197,20 +196,30 @@ JSON with `Content-Type: application/problem+json` and type URIs like
 - `serverFail` — database or other internal error
 - `notFound` — requested resource (e.g., mailbox ID) not found
 
-**Request-level error types (RFC 8620 §3.6.1):**
-- `notJSON` — invalid JSON in request body (HTTP 400)
-- `notRequest` — empty `using` array per Errata 6606 (HTTP 400)
-- `requestTooLarge` — `maxCallsInRequest` exceeded (HTTP 400)
-- `unknownCapability` — capability not declared in `using` (HTTP 400)
+**Request-level errors (RFC 8620 §3.6.1, HTTP 400)**
 
-Request-level errors return `application/problem+json`:
+- `notJSON` — invalid I-JSON, including repeated decoded keys.
+- `notRequest` — a valid JSON document with the wrong structure, such as
+  an empty `using` array or a missing `methodCalls` array.
+- `unknownCapability` — an unsupported entry anywhere in `using`, or a
+  required capability missing from `using`.
+- `limit` — the `limit` property names the exceeded
+  [Session limit](protocols/jmap.md), including Setjoin's local
+  `maxSizeMethodArguments` limit.
+
+For example, sending 33 calls over HTTP produces this problem.
+
 ```json
 {
-  "type": "urn:ietf:params:jmap:error:notJSON",
+  "type": "urn:ietf:params:jmap:error:limit",
   "status": 400,
-  "detail": "invalid JSON in request body"
+  "limit": "maxCallsInRequest",
+  "detail": "maxCallsInRequest of 32 exceeded (33 calls)"
 }
 ```
+
+**Method errors from individual calls**
+
 - `invalidArguments` — arg parsing/validation failed
 - `accountNotFound` — account id unknown to this user
 - `accountNotSupportedByMethod` — e.g. calling Email/set on a calendar account

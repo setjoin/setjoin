@@ -8,6 +8,9 @@ The [HTTP batch](../../../bins/setjoind/tests/jmap_batch_delegate.rs) and
 [WebSocket](../../../bins/setjoind/tests/jmap_push_lifetime/calls.rs) cases
 cover missing, null, misnamed and explicitly empty method lists. Both
 listeners enforce [one batch contract](../../../crates/domains/jmap/DOX.md#http-push-and-synchronization-685).
+Check unsupported entries in `using` with an empty batch and with a valid
+`Email/set` first. On rejection, verify that both mailboxes keep the same
+messages, state, journal, receipts and audit rows and send no tag notifications.
 
 Keep all peers on the local test host. The executable tests serve the public
 [test JWKS](test-jwks.json) on loopback.

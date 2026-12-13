@@ -60,7 +60,11 @@ impl Step<'_> {
                 }
                 Ok(())
             }
-            "jmap-attachment-token-invalid" => {
+            "jmap-attachment-token-invalid"
+            | "jmap-attachment-token-duplicate-account"
+            | "jmap-attachment-token-duplicate-hash"
+            | "jmap-attachment-token-escaped-duplicate-account"
+            | "jmap-attachment-token-escaped-duplicate-hash" => {
                 reply.problem(status, "invalid attachment transfer request")
             }
             "jmap-attachment-token-browser" => {

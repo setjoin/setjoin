@@ -67,6 +67,27 @@ fn jmap_uses_its_protocol_projection() {
 }
 
 #[test]
+fn jmap_limit_names_the_applied_request_limit() {
+    for name in [
+        "maxCallsInRequest",
+        "maxSizeRequest",
+        "maxSizeMethodArguments",
+    ] {
+        let value = json!({"type":"urn:ietf:params:jmap:error:limit","status":400,"limit":name});
+        check(400, value.to_string().as_bytes()).unwrap();
+    }
+    for invalid in [
+        json!({"type":"urn:ietf:params:jmap:error:limit","status":400}),
+        json!({"type":"urn:ietf:params:jmap:error:limit","status":400,"limit":false}),
+        json!({"type":"urn:ietf:params:jmap:error:limit","status":400,"limit":"unadvertised"}),
+        json!({"type":"urn:ietf:params:jmap:error:limit","status":400,"limit":"maxSizeRequest","other":null}),
+        json!({"type":"urn:ietf:params:jmap:error:notRequest","status":400,"limit":"maxCallsInRequest"}),
+    ] {
+        assert!(check(400, invalid.to_string().as_bytes()).is_err());
+    }
+}
+
+#[test]
 fn runtime_remediation_and_binding_are_typed() {
     let mut body = json!({"type":"about:blank","title":"access_blocked","instance":"","detail":"d","remediation":"accept","status":403,"remediation_tou_id":1});
     check(403, format!("{body}\n").as_bytes()).unwrap();

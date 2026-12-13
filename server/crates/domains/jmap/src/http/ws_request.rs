@@ -49,7 +49,7 @@ impl<'de> serde::Deserialize<'de> for RawScope {
 #[derive(Default)]
 pub struct Envelope {
     pub kind: String,
-    pub id: String,
+    pub id: Option<String>,
     pub using: Vec<String>,
     pub calls: Option<Vec<Call>>,
     pub scopes: Option<Vec<RawScope>>,
@@ -76,23 +76,12 @@ impl<'de> serde::Deserialize<'de> for Envelope {
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
                 f.write_str("WebSocket envelope")
             }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Envelope, E> {
-                Ok(Envelope::default())
-            }
             fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<Envelope, M::Error> {
                 let mut env = Envelope::default();
                 while let Some(key) = m.next_key::<String>()? {
                     match key.as_str() {
-                        "@type" => {
-                            if let Some(v) = m.next_value::<Option<String>>()? {
-                                env.kind = v
-                            }
-                        }
-                        "id" => {
-                            if let Some(v) = m.next_value::<Option<String>>()? {
-                                env.id = v
-                            }
-                        }
+                        "@type" => env.kind = m.next_value()?,
+                        "id" => env.id = Some(m.next_value()?),
                         "using" => {
                             env.using = m.next_value::<Option<Vec<String>>>()?.unwrap_or_default();
                         }
@@ -112,7 +101,7 @@ impl<'de> serde::Deserialize<'de> for Envelope {
                             m.next_value::<Option<i64>>()?;
                         }
                         "createdIds" => {
-                            m.next_value::<Option<BTreeMap<String, String>>>()?;
+                            m.next_value::<BTreeMap<String, String>>()?;
                         }
                         "changed" => {
                             m.next_value::<Option<BTreeMap<String,Option<BTreeMap<String,Option<String>>>>>>()?;
@@ -125,15 +114,29 @@ impl<'de> serde::Deserialize<'de> for Envelope {
                         }
                     }
                 }
+                if env.kind.is_empty() {
+                    return Err(serde::de::Error::missing_field("@type"));
+                }
                 Ok(env)
             }
         }
-        d.deserialize_any(Fields)
+        d.deserialize_map(Fields)
     }
 }
 
-pub fn decode(data: &[u8]) -> Option<Envelope> {
-    setjoin_http_wire::input::parse_json(data).ok()
+pub fn decode(data: &[u8]) -> Result<Envelope, String> {
+    super::decode_request(data).map_err(|error| {
+        // A malformed method tuple may come before the id. Read only the
+        // correlation field on error, never a partial batch (RFC 8887 §4.3.4).
+        #[derive(serde::Deserialize)]
+        struct Correlation {
+            id: String,
+        }
+        let id = serde_json::from_slice::<setjoin_http_wire::input::Object<Correlation>>(data)
+            .ok()
+            .map(|object| object.0.id);
+        error.websocket(id.as_deref())
+    })
 }
 
 pub const CORE: &str = "urn:ietf:params:jmap:core";
@@ -144,28 +147,27 @@ pub async fn execute(
     identity: &setjoin_authz::push::PushIdentity,
     env: &Envelope,
 ) -> String {
+    let id = env.id.as_deref();
     let batch = match super::Batch::validate(&env.using, env.calls.as_deref()) {
         Ok(batch) => batch,
-        Err((kind, detail)) => return request_error(&env.id, kind, &detail),
+        Err(error) => return error.websocket(id),
     };
     let Some(authorized) = commands.admission.command_authorization(identity).await else {
-        return request_error_status(&env.id, "serverFail", 500, "internal error");
+        return request_error_status(id, "serverFail", 500, "internal error");
     };
     let session = authorized.session_state().encode();
     let (_, outcome) = commands
         .execute_batch_verified(&authorized, "", batch, false)
         .await;
     match outcome {
-        super::BatchOutcome::Problem {
-            status,
-            kind,
-            detail,
-        } => request_error_status(&env.id, kind, status, &detail),
-        super::BatchOutcome::Response(responses) => response(&session, &responses, &env.id),
+        super::BatchOutcome::ServerFail => {
+            request_error_status(id, "serverFail", 500, "internal error")
+        }
+        super::BatchOutcome::Response(responses) => response(&session, &responses, id),
     }
 }
 
-pub fn response(session: &str, calls: &[Call], id: &str) -> String {
+pub fn response(session: &str, calls: &[Call], id: Option<&str>) -> String {
     let mut out = format!(
         "{{\"@type\":\"Response\",\"sessionState\":{}",
         setjoin_http_wire::json_string(session)
@@ -193,7 +195,7 @@ pub fn response(session: &str, calls: &[Call], id: &str) -> String {
                 .expect("created IDs JSON"),
         );
     }
-    if !id.is_empty() {
+    if let Some(id) = id {
         out.push_str(&format!(
             ",\"requestId\":{}",
             setjoin_http_wire::json_string(id)
@@ -203,13 +205,13 @@ pub fn response(session: &str, calls: &[Call], id: &str) -> String {
     out
 }
 
-pub fn request_error(id: &str, kind: &str, detail: &str) -> String {
+pub fn request_error(id: Option<&str>, kind: &str, detail: &str) -> String {
     request_error_status(id, kind, 400, detail)
 }
 
-pub fn request_error_status(id: &str, kind: &str, status: u16, detail: &str) -> String {
+pub fn request_error_status(id: Option<&str>, kind: &str, status: u16, detail: &str) -> String {
     let mut out = "{\"@type\":\"RequestError\"".to_owned();
-    if !id.is_empty() {
+    if let Some(id) = id {
         out.push_str(&format!(
             ",\"requestId\":{}",
             setjoin_http_wire::json_string(id)
@@ -477,7 +479,7 @@ pub(super) fn server_fail() -> String {
         .into()
 }
 
-// Frozen Go registerMethods metadata; unknown names retain core.
+/// A capability belongs only to a registered method.
 pub(super) fn metadata(name: &str) -> Option<&'static str> {
     Some(match name {
         "Core/echo" => "urn:ietf:params:jmap:core",
@@ -592,9 +594,6 @@ pub(super) fn metadata(name: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
-pub(super) fn capability(name: &str) -> &'static str {
-    metadata(name).unwrap_or(CORE)
-}
 pub(super) fn registered(name: &str) -> bool {
     metadata(name).is_some()
 }
@@ -615,10 +614,10 @@ mod family_tests {
             args: RawValue::from_string("null".into()).expect("null"),
             id: "c".into(),
         };
-        assert_eq!(capability(&call.name), CORE);
+        assert_eq!(metadata(&call.name), Some(CORE));
         assert!(registered(&call.name));
         assert_eq!(
-            request_error_status("r1", "serverFail", 500, "internal error"),
+            request_error_status(Some("r1"), "serverFail", 500, "internal error"),
             r#"{"@type":"RequestError","requestId":"r1","type":"urn:ietf:params:jmap:error:serverFail","status":500,"detail":"internal error"}"#
         );
     }

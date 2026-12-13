@@ -57,6 +57,7 @@ impl Step<'_> {
         };
         capabilities["urn:ietf:params:jmap:core"] = json!({"maxSizeUpload":50*1024*1024,"maxConcurrentUpload":4,
             "maxSizeRequest":10_000_000,"maxConcurrentRequests":4,"maxCallsInRequest":32,
+            "maxSizeMethodArguments":2_000_000,
             "maxObjectsInGet":256,"maxObjectsInSet":128,"collationAlgorithms":["i;unicode-casemap"]});
         capabilities[BLOB] = json!({"maxSizeBlobSet":50*1024*1024,"supportedTypeNames":["application/octet-stream"]});
         capabilities[VENDOR] = json!({"appsStrictEntitlements":true,"snoozeUntilOnEmailSet":true,"sendAtOnEmailSubmissionSet":true,
