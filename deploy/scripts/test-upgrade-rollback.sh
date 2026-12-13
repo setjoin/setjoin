@@ -36,7 +36,7 @@ operator rollback
 expect_prior
 
 : >"$A"
-for cmd in migrate-to-setjoind rollback-to-split-units refresh-gateway-env "$I/current/setjoind"; do
+for cmd in status evidence activate-previous migrate-to-setjoind rollback-to-split-units refresh-gateway-env "$I/current/setjoind"; do
   refuse "$cmd"
 done
 for bad in "$U/setjoin.service" "$U/setjoin-gateway.service" "$I/current/setjoin-server" "$I/setjoin-auth"; do
@@ -55,21 +55,16 @@ for bad in 'Type=simple' 'EnvironmentFile=/etc/setjoin/config.env' 'ExecStart=/o
   refuse refresh-setjoind-env
   mv "$FX/hold" "$U/setjoind.service"
 done
-for file in events.jsonl snapshot.json; do
-  : >"$S/journal/$file"
+for path in "$I/.package-pending" "$I/.package-maintenance"; do
+  touch "$path"
+  for op in refresh-setjoind-env recover rollback; do refuse "$op"; done
+  rm "$path"
+done
+(
+  exec 7>>"$S/install.lock"
+  flock -n 7
   refuse refresh-setjoind-env
-  [ ! -s "$S/journal/$file" ]
-  rm "$S/journal/$file"
-done
-JOURNAL_STATE=activating refuse refresh-setjoind-env
-RECONCILE=true refuse refresh-setjoind-env
-for path in "$S/journal/executor.lock" "$S/install.lock"; do
-  (
-    exec 7>>"$path"
-    flock -n 7
-    refuse refresh-setjoind-env
-  )
-done
+)
 chmod 0644 "$C/db-credentials.d/db-credentials.env"
 refuse refresh-setjoind-env
 chmod 0600 "$C/db-credentials.d/db-credentials.env"

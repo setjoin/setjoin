@@ -788,7 +788,7 @@ render_storage_env() {
 
 # render_smtp_env OUTFILE CONFIG_ENV DB_CRED_FILE — SMTP's own allow-listed
 # environment (#501), loaded by the gateway unit beside federation.env. Literal
-# assignments only, never sourced: no owner/direct-owner DSN, no updater or
+# assignments only, never sourced: no owner/direct-owner DSN, no operator or
 # unrelated credential ever reaches the internet-facing SMTP listeners. The
 # worker DSN comes from the split credential file (or a pre-split config.env).
 render_smtp_env() {
@@ -1141,49 +1141,6 @@ After=setjoin-federation.socket
 [Install]
 Also=setjoin-federation.socket
 FED
-  fi
-}
-
-# render_updater_unit TEMPLATE OUTFILE — renders the root-owned transactional
-# updater. execution.json defaults disabled, preserving observer-only startup.
-# Credential values remain in root-owned 0600 files below a 0700 directory;
-# argv contains only their fixed paths, never secret material. Direct paths
-# work on both a normal host and systemd inside the supported deployment
-# rehearsal container, where LoadCredential can be silently unavailable.
-render_updater_unit() {
-  local template="$1" outfile="$2"
-  [ -n "${UPDATER_DATA_DIR:-}" ] || { echo "render_updater_unit: UPDATER_DATA_DIR is required" >&2; return 1; }
-  [ -n "${UPDATER_DSN_FILE:-}" ] || { echo "render_updater_unit: UPDATER_DSN_FILE is required" >&2; return 1; }
-	[ -n "${INSTALL_DIR:-}" ] || { echo "render_updater_unit: INSTALL_DIR is required" >&2; return 1; }
-	[ -n "${UPDATER_EXECUTION_CONFIG:-}" ] || { echo "render_updater_unit: UPDATER_EXECUTION_CONFIG is required" >&2; return 1; }
-	[ -n "${UPDATER_OWNER_DSN_FILE:-}" ] || { echo "render_updater_unit: UPDATER_OWNER_DSN_FILE is required" >&2; return 1; }
-	[ -n "${UPDATER_RECOVERY_ACCESS_FILE:-}" ] || { echo "render_updater_unit: UPDATER_RECOVERY_ACCESS_FILE is required" >&2; return 1; }
-	[ -n "${UPDATER_RECOVERY_SECRET_FILE:-}" ] || { echo "render_updater_unit: UPDATER_RECOVERY_SECRET_FILE is required" >&2; return 1; }
-	[ -n "${UPDATER_RECOVERY_HMAC_FILE:-}" ] || { echo "render_updater_unit: UPDATER_RECOVERY_HMAC_FILE is required" >&2; return 1; }
-	[ -n "${UPDATER_PROBE_CREDENTIAL_FILE:-}" ] || { echo "render_updater_unit: UPDATER_PROBE_CREDENTIAL_FILE is required" >&2; return 1; }
-	[ -n "${UPDATER_APP_WORKER_DSN_FILE:-}" ] || { echo "render_updater_unit: UPDATER_APP_WORKER_DSN_FILE is required" >&2; return 1; }
-	[ -n "${OFFICE_APP_MANIFEST:-}" ] || { echo "render_updater_unit: OFFICE_APP_MANIFEST is required" >&2; return 1; }
-	[ -n "${OFFICE_APP_STATE_DIR:-}" ] || { echo "render_updater_unit: OFFICE_APP_STATE_DIR is required" >&2; return 1; }
-
-  sed \
-    -e "s#{{UPDATER_DATA_DIR}}#${UPDATER_DATA_DIR}#g" \
-    -e "s#{{UPDATER_DSN_FILE}}#${UPDATER_DSN_FILE}#g" \
-		-e "s#{{INSTALL_DIR}}#${INSTALL_DIR}#g" \
-		-e "s#{{UPDATER_EXECUTION_CONFIG}}#${UPDATER_EXECUTION_CONFIG}#g" \
-		-e "s#{{UPDATER_OWNER_DSN_FILE}}#${UPDATER_OWNER_DSN_FILE}#g" \
-		-e "s#{{UPDATER_RECOVERY_ACCESS_FILE}}#${UPDATER_RECOVERY_ACCESS_FILE}#g" \
-		-e "s#{{UPDATER_RECOVERY_SECRET_FILE}}#${UPDATER_RECOVERY_SECRET_FILE}#g" \
-		-e "s#{{UPDATER_RECOVERY_HMAC_FILE}}#${UPDATER_RECOVERY_HMAC_FILE}#g" \
-		-e "s#{{UPDATER_PROBE_CREDENTIAL_FILE}}#${UPDATER_PROBE_CREDENTIAL_FILE}#g" \
-		-e "s#{{UPDATER_APP_WORKER_DSN_FILE}}#${UPDATER_APP_WORKER_DSN_FILE}#g" \
-		-e "s#{{OFFICE_APP_MANIFEST}}#${OFFICE_APP_MANIFEST}#g" \
-		-e "s#{{OFFICE_APP_STATE_DIR}}#${OFFICE_APP_STATE_DIR}#g" \
-    "$template" > "$outfile"
-
-  if grep -q '{{' "$outfile"; then
-    rm -f "$outfile"
-    echo "render_updater_unit: unresolved {{...}} placeholder(s) remain in $outfile — template/render drift, refusing to write a broken config" >&2
-    return 1
   fi
 }
 

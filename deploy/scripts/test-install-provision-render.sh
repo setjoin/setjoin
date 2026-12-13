@@ -408,11 +408,9 @@ arm_dsn_split_posture() {
   fi
   # Release N+1 (#547): single-DSN permissive mode is retired — install.sh must
   # refuse --permissive-dsn / PERMISSIVE_DSN=1, carry no permissive credential
-  # heredoc or updater fallback, and refuse preflight exit code 2.
+  # heredoc, and refuse preflight exit code 2.
   forbid_in "$target" 'retired permissive credential heredoc must not exist' \
     'permissive-dsn posture: no constrained roles'
-  forbid_in "$target" 'retired permissive updater worker credential fallback must not exist' \
-    "printf '%s\\n' \"\$DB_DSN\" > \"\$UPDATER_APP_WORKER_DSN_FILE\""
   forbid_in "$target" 'preflight exit 2 advisory branch must not exist' \
     '_preflight_rc" -eq 2'
   require_in "$target" '--permissive-dsn refused with die' \
@@ -423,27 +421,18 @@ arm_dsn_split_posture() {
 
 # arm_wp2_write_posture <install-sh> — WP-2 write-hygiene pins.
 arm_wp2_write_posture() {
-  local target="$1" write
-  # Every inventory-row secret write into the updater tree must sit inside a
-  # creation-time ( umask 077 … ) subshell — the 0644 creation race is closed,
-  # not laundered by the later chmod batch.
-  for write in \
-    '"$DB_DIRECT_OWNER_DSN" > "$UPDATER_OWNER_DSN_FILE"' \
-    'openssl rand -hex 32 > "$UPDATER_RECOVERY_HMAC_FILE"' \
-    '> "$UPDATER_DSN_FILE"' \
-    '> "$UPDATER_APP_WORKER_DSN_FILE"'; do
-    if ! grep -B2 -F -- "$write" "$target" | grep -Fq '( umask 077'; then
-      echo "install provision render: secret write outside the creation-time umask-077 pattern: $write" >&2
-      exit 1
-    fi
-  done
+  local target="$1"
+  forbid_in "$target" 'retired credentials' 'UPDATER_'
+  require_in "$target" 'umask-077 for backup key' '( umask 077; openssl rand -hex 32 > "$BACKUP_SIGNING_KEY_FILE" )'
+  require_in "$target" 'dedicated administrator handoff' 'DB_USER=setjoin_owner'
+  require_in "$target" 'pristine bootstrap' 'pg_try_advisory_lock(21322,21840)'
   # ALTER ROLE passwords are stdin-fed only: no argv form anywhere (the
   # /proc/<pid>/cmdline leak class), and the stdin heredoc form exists for
   # all three roles with ON_ERROR_STOP preserved.
   forbid_in "$target" 'ALTER ROLE must never travel in psql -c argv' '-c "ALTER ROLE'
   forbid_in "$target" 'ALTER ROLE must never travel in psql --set argv' '--set" "ALTER ROLE'
-  require_in "$target" 'stdin-fed role SQL present' 'psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -v ON_ERROR_STOP=1 >/dev/null <<SQL'
-  for role in setjoin_app setjoin_worker setjoin_updater; do
+  require_in "$target" 'stdin-fed role SQL present' 'admin=(psql -Xw -v ON_ERROR_STOP=1'
+  for role in setjoin_app setjoin_worker setjoin_owner; do
     require_in "$target" "$role password set via stdin SQL" "ALTER ROLE $role WITH LOGIN PASSWORD"
   done
 }
@@ -453,7 +442,7 @@ arm_wp2_write_posture() {
 # HEAD; this keeps it true).
 arm_redaction() {
   local target="$1" upgrade_target="$2"
-  local forbid_re='\$(\{)?(APPROVAL_LINK_SECRET|JWT_SECRET|DB_ENCRYPTION_KEY|AUDIT_HMAC_KEY|INTERNAL_API_KEY|S3_SECRET_KEY|LIVEKIT_API_SECRET|VALKEY_PASSWORD|ASR_TOKEN|APP_PW|WORKER_PW|UPDATER_PW|DB_WORKER_DSN|DB_OWNER_DSN|DB_DIRECT_OWNER_DSN|RUNTIME_WORKER_DSN|RUNTIME_DB_DSN|RUNTIME_DIRECT_DSN|DEF_DBDSN|DEF_DIRECT)(\})?\b'
+  local forbid_re='\$(\{)?(APPROVAL_LINK_SECRET|JWT_SECRET|DB_ENCRYPTION_KEY|AUDIT_HMAC_KEY|INTERNAL_API_KEY|S3_SECRET_KEY|LIVEKIT_API_SECRET|VALKEY_PASSWORD|ASR_TOKEN|APP_PW|WORKER_PW|OWNER_PW|DB_WORKER_DSN|DB_OWNER_DSN|DB_DIRECT_OWNER_DSN|RUNTIME_WORKER_DSN|RUNTIME_DB_DSN|RUNTIME_DIRECT_DSN|DEF_DBDSN|DEF_DIRECT)(\})?\b'
   local script out
   for script in "$target" "$upgrade_target"; do
     {
@@ -673,17 +662,6 @@ CONFIG_ENV="\$MG/config.env"
 SETJOIND_AUTH_ENV="\$MG/setjoind-auth.env"
 SETJOIND_ENV="\$MG/setjoind.env"
 DB_CREDENTIALS_FILE="\$MG/cred.d/db-credentials.env"
-UPDATER_DATA_DIR="\$MG/updater-data"
-UPDATER_DSN_FILE="\$MG/updater-dsn"
-UPDATER_EXECUTION_CONFIG="\$MG/execution.json"
-UPDATER_OWNER_DSN_FILE="\$MG/owner-dsn"
-UPDATER_RECOVERY_ACCESS_FILE="\$MG/recovery-access"
-UPDATER_RECOVERY_SECRET_FILE="\$MG/recovery-secret"
-UPDATER_RECOVERY_HMAC_FILE="\$MG/recovery-hmac"
-UPDATER_PROBE_CREDENTIAL_FILE="\$MG/probe.json"
-UPDATER_APP_WORKER_DSN_FILE="\$MG/app-worker-dsn"
-OFFICE_APP_MANIFEST="\$MG/office-manifest.json"
-OFFICE_APP_STATE_DIR="\$MG/office-state"
 MEET_ENABLED=true
 CONTAINER_BIN="/bin/echo"
 mkdir -p "\$FX/units"
@@ -724,7 +702,7 @@ prepare_credential_migration "\$MG" "\$MG/cred.d" "\$DB_CREDENTIALS_FILE" "\$CON
   || { echo "migration returned non-zero on the old-layout fixture" >&2; exit 1; }
 cred="\$MG/cred.d/db-credentials.env"
 # The REAL renderer ran: every base unit exists at the sandboxed destination.
-for u in setjoin-valkey setjoin-sfu setjoin-egress setjoind setjoin-updater; do
+for u in setjoin-valkey setjoin-sfu setjoin-egress setjoind; do
   fn_assert "real render_runtime_units produced \$u.service" test -f "\$FX/units/\$u.service"
 done
 # The rendered server unit never loads broad config.env or db-credentials.env.
@@ -797,12 +775,6 @@ renderer_rejects_unassigned_auth_env() {
   CONFIG_ENV="\$mg2/config.env"
   SETJOIND_AUTH_ENV=""
   DB_CREDENTIALS_FILE="\$mg2/cred.d/db-credentials.env"
-  UPDATER_DATA_DIR="\$mg2/ud"; UPDATER_DSN_FILE="\$mg2/dsn"
-  UPDATER_EXECUTION_CONFIG="\$mg2/exec"; UPDATER_OWNER_DSN_FILE="\$mg2/odsn"
-  UPDATER_RECOVERY_ACCESS_FILE="\$mg2/ra"; UPDATER_RECOVERY_SECRET_FILE="\$mg2/rs"
-  UPDATER_RECOVERY_HMAC_FILE="\$mg2/rh"; UPDATER_PROBE_CREDENTIAL_FILE="\$mg2/pc"
-  UPDATER_APP_WORKER_DSN_FILE="\$mg2/aw"; OFFICE_APP_MANIFEST="\$mg2/m.json"
-  OFFICE_APP_STATE_DIR="\$mg2/os"
   MEET_ENABLED=true
 CONTAINER_BIN="/bin/echo"
   printf 'DB_OWNER_DSN=postgres://mail:ownerpw@h/db\n' > "\$CONFIG_ENV"

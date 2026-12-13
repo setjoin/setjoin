@@ -90,7 +90,7 @@ if [ -f "$readiness" ]; then
   grep -Fq 'PROVISION_ENVS="${PROVISION_ENVS:-a b c}"' "$readiness" ||
     report "readiness lost its three-stack default provisioning set"
   grep -Fq 'for env in $PROVISION_ENVS' "$readiness" ||
-    report "readiness cannot run the bounded A/B updater rehearsal subset"
+    report "readiness cannot run the bounded A/B recovery rehearsal subset"
   grep -Fq '_setjoin-im._tcp IN SRV 0 0 7443 ' "$readiness" ||
     report "readiness DNS does not publish the production Federation port 7443"
   if grep -Fq '_setjoin-im._tcp IN SRV 0 0 443 ' "$readiness"; then
@@ -136,11 +136,11 @@ if [ -f "$UPGRADE_SCRIPT" ]; then
   bash -n "$UPGRADE_SCRIPT" || report "upgrade.sh is not valid Bash"
   for contract in \
     'refresh-setjoind-env' 'verify_setjoind_readiness' 'check_setjoind_layout' \
-    'check_journal' 'validate_receipt' 'restore_tls_cache_meta' 'schema preflight' \
-    'systemctl start setjoind.service' 'flock -n 9'; do
+    'refuse_pending_package' 'validate_receipt' 'restore_tls_cache_meta' 'schema preflight' \
+    'systemctl start setjoind.service' 'lock_installation'; do
     grep -Fq "$contract" "$UPGRADE_SCRIPT" || report "upgrade.sh is missing $contract"
   done
-  if grep -Eq 'setjoin-(server|auth|gateway)|\.prev\b|refresh-gateway-env|migrate-to-setjoind|rollback-to-split-units' "$UPGRADE_SCRIPT"; then
+  if grep -Eq 'setjoin-(server|auth|gateway)|\.prev\b|refresh-gateway-env|migrate-to-setjoind|rollback-to-split-units|activate-previous|setjoin-recovery' "$UPGRADE_SCRIPT"; then
     report "upgrade.sh retains an obsolete deployment path"
   fi
 else

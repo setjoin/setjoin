@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # One authoritative process. Optional sidecars start first when installed.
-readonly -a SETJOIN_REQUIRED_START_ORDER=( 'setjoind' 'setjoin-updater' )
+readonly -a SETJOIN_REQUIRED_START_ORDER=( 'setjoind' )
 readonly -a SETJOIN_OPTIONAL_START_ORDER=( 'setjoin-valkey' 'setjoin-sfu' 'setjoin-egress' 'setjoin-funasr' 'setjoin-asr-bot' )
-readonly -a SETJOIN_STOP_ORDER=( 'setjoin-updater' 'setjoind' 'setjoin-asr-bot' 'setjoin-funasr' 'setjoin-egress' 'setjoin-sfu' 'setjoin-valkey' )
+readonly -a SETJOIN_STOP_ORDER=( 'setjoind' 'setjoin-asr-bot' 'setjoin-funasr' 'setjoin-egress' 'setjoin-sfu' 'setjoin-valkey' )
 readonly -a SETJOIN_ALL_UNITS=( "${SETJOIN_OPTIONAL_START_ORDER[@]}" "${SETJOIN_REQUIRED_START_ORDER[@]}" )
 readonly -a SETJOIN_DEFAULT_ENABLE=( "${SETJOIN_REQUIRED_START_ORDER[@]}" )
 readonly -a SETJOIN_SOCKETS=( setjoind.socket setjoin-https.socket setjoin-imap.socket setjoin-imaps.socket setjoin-smtp.socket setjoin-smtps.socket setjoin-submission.socket setjoin-federation.socket )
@@ -13,7 +13,6 @@ declare -Ar SETJOIN_UNIT_TEMPLATE=(
   ['setjoin-funasr']='setjoin-funasr.service.template'
   ['setjoin-asr-bot']='setjoin-asr-bot.service.template'
   ['setjoind']='setjoind.service.template'
-  ['setjoin-updater']='setjoin-updater.service.template'
 )
 declare -Ar SETJOIN_UNIT_DESTINATION=(
   ['setjoin-valkey']='/etc/systemd/system/setjoin-valkey.service'
@@ -22,7 +21,6 @@ declare -Ar SETJOIN_UNIT_DESTINATION=(
   ['setjoin-funasr']='/etc/systemd/system/setjoin-funasr.service'
   ['setjoin-asr-bot']='/etc/systemd/system/setjoin-asr-bot.service'
   ['setjoind']='/etc/systemd/system/setjoind.service'
-  ['setjoin-updater']='/etc/systemd/system/setjoin-updater.service'
 )
 declare -Ar SETJOIN_UNIT_RENDERER=(
   ['setjoin-valkey']='render_valkey_unit'
@@ -31,7 +29,6 @@ declare -Ar SETJOIN_UNIT_RENDERER=(
   ['setjoin-funasr']='render_funasr_unit'
   ['setjoin-asr-bot']='render_asrbot_unit'
   ['setjoind']='render_setjoind_unit'
-  ['setjoin-updater']='render_updater_unit'
 )
 declare -Ar SETJOIN_UNIT_FEATURE=(
   ['setjoin-valkey']='meet'
@@ -40,7 +37,6 @@ declare -Ar SETJOIN_UNIT_FEATURE=(
   ['setjoin-funasr']='captions'
   ['setjoin-asr-bot']='captions'
   ['setjoind']=''
-  ['setjoin-updater']=''
 )
 declare -Ar SETJOIN_UNIT_REQUIRED=(
   ['setjoin-valkey']='false'
@@ -49,7 +45,6 @@ declare -Ar SETJOIN_UNIT_REQUIRED=(
   ['setjoin-funasr']='false'
   ['setjoin-asr-bot']='false'
   ['setjoind']='true'
-  ['setjoin-updater']='true'
 )
 readonly -a SETJOIN_RENDITION_ARTIFACTS=( 'lo-bundled-font-pack:font_pack:darwin/arm64' 'pdfium:renderer:darwin/arm64' )
 declare -Ar SETJOIN_RENDITION_ARTIFACT_KIND=(
@@ -255,4 +250,25 @@ for name in sockets:
 if sorted(pins) != sorted(expected):
     sys.exit("service listener configuration does not match registered sockets")
 PY
+}
+
+# Every host mutation takes this lock before inspecting a generation or
+# entering the mailctl owner session. Only the installer calls nested helpers.
+lock_installation() {
+  local lock=/run/lock/setjoin-install.lock
+  if [ "${INSTALL_DIR:-/opt/setjoin}" != /opt/setjoin ]; then
+    lock="${SETJOIN_INSTALL_LOCK:-$lock}"
+  fi
+  exec 8>>"$lock"
+  flock -n 8 || { echo 'another Setjoin lifecycle operation is in progress' >&2; exit 1; }
+}
+
+refuse_pending_package() {
+  local path
+  for path in "$1/.package-pending" "$1/.package-maintenance"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then
+      echo 'package transition pending. Run setjoinctl status and setjoinctl upgrade.' >&2
+      exit 1
+    fi
+  done
 }

@@ -7,7 +7,7 @@
 #
 # Builds or consumes the matching unified release, migrates the schema with the
 # owner credential, then installs a single socket-activated setjoind.service.
-# The updater observer is gated. Meet sidecars are opt-in (MEET_ENABLED=true).
+# Meet sidecars are opt-in (MEET_ENABLED=true).
 # Federation and captions must be provisioned before enabling their product gates.
 # Usage:
 #   sudo bash install.sh                 # interactive, idempotent
@@ -40,10 +40,6 @@ source "$ROOT/deploy/scripts/lib-livekit.sh"
 # shellcheck source=lib-s3-identity.sh
 source "$ROOT/deploy/scripts/lib-s3-identity.sh"
 
-# Release trust roots for adopting a managed `current` (#507).
-# shellcheck source=lib-release-roots.sh
-source "$ROOT/deploy/scripts/lib-release-roots.sh"
-
 # The compiled unit catalog (pure readonly definitions — safe to source early).
 # It lives here, not in the systemd step, because the privileged-DSN migration
 # below re-renders the units via render_runtime_units BEFORE the systemd step
@@ -75,21 +71,6 @@ BACKUP_SIGNING_KEY_FILE="$CONFIG_DIR/backup-signing-key"
 INSTALL_DIR="${INSTALL_DIR:-/opt/setjoin}"
 RUNTIME_DIR="$INSTALL_DIR/current"
 DATA_DIR="${DATA_DIR:-/var/lib/setjoin}"
-UPDATER_DATA_DIR="${UPDATER_DATA_DIR:-/var/lib/setjoin-updater}"
-UPDATER_CONFIG_DIR="${UPDATER_CONFIG_DIR:-/etc/setjoin-updater}"
-UPDATER_DSN_FILE="$UPDATER_CONFIG_DIR/updater-dsn"
-UPDATER_OWNER_DSN_FILE="$UPDATER_CONFIG_DIR/owner-dsn"
-UPDATER_EXECUTION_CONFIG="$UPDATER_CONFIG_DIR/execution.json"
-UPDATER_RECOVERY_ACCESS_FILE="$UPDATER_CONFIG_DIR/recovery-access-key"
-UPDATER_RECOVERY_SECRET_FILE="$UPDATER_CONFIG_DIR/recovery-secret-key"
-UPDATER_RECOVERY_HMAC_FILE="$UPDATER_CONFIG_DIR/recovery-hmac-key"
-UPDATER_PROBE_CREDENTIAL_FILE="$UPDATER_CONFIG_DIR/probe-credential.json"
-UPDATER_APP_WORKER_DSN_FILE="$UPDATER_CONFIG_DIR/app-worker-dsn"
-OFFICE_APP_MANIFEST="$CONFIG_DIR/office-managed-app-v1.json"
-# Lives under UPDATER_DATA_DIR, not DATA_DIR: the updater unit runs as an
-# unprivileged root (empty capability bounding set), so it cannot traverse the
-# setjoin-owned 0700 DATA_DIR tree; its own tree is chowned root:root below.
-OFFICE_APP_STATE_DIR="$UPDATER_DATA_DIR/appmarket/collabora-code"
 CERT_DIR="$CONFIG_DIR/tls"
 
 say()  { printf '==> %s\n' "$1"; }
@@ -287,7 +268,7 @@ ensure_db_credentials_namespace() {
 #     - credential file exists AND keys still in config.env → partial state:
 #       refuse loud with the named repair (returns 1; caller dies);
 #     - no keys in config.env → nothing to do (fresh or already split);
-#     - otherwise: timestamped 0600 backup of config.env INSIDE the
+#     - otherwise: for installed sites, a timestamped 0600 backup INSIDE the
 #       root-controlled credential directory, credential file written from the
 #       SAME values (never regenerated — rotation stays gen_or_keep and
 #       --force-asked), the three lines stripped from config.env (other bytes
@@ -317,9 +298,13 @@ migrate_privileged_dsn_split() {
   mkdir -p "$cred_dir" || return 1
   chgrp "$5" "$cred_dir" || return 1
   chmod 0750 "$cred_dir" || return 1
-  backup="$cred_dir/config.env.pre-dsn-split.$(date -u +%Y%m%dT%H%M%SZ)"
-  ( umask 077; cat "$config_env" > "$backup" )
-  chmod 0600 "$backup"
+  # Only an installed configuration needs a rollback copy. Never archive
+  # the temporary administrator supplied for a pristine bootstrap.
+  if [ -L "$INSTALL_DIR/current" ]; then
+    backup="$cred_dir/config.env.pre-dsn-split.$(date -u +%Y%m%dT%H%M%SZ)"
+    ( umask 077; cat "$config_env" > "$backup" )
+    chmod 0600 "$backup"
+  fi
   tmp="$(mktemp "${TMPDIR:-/tmp}/setjoin-dsn-split.XXXXXX")"
   {
     printf '# setjoin privileged DB credential tier — migrated verbatim from %s by deploy/scripts/install.sh.\n' "$config_env"
@@ -341,7 +326,7 @@ migrate_privileged_dsn_split() {
     "$rerender" migration || return 1
   fi
   if command -v info >/dev/null 2>&1; then
-    info "Migrated privileged DB tiers to $cred_file (0600); config.env backed up to $backup."
+    info "Migrated privileged DB tiers to $cred_file (0600)."
   fi
   return 0
 }
@@ -455,18 +440,35 @@ for tool in psql openssl curl python3 flock systemctl; do
   command -v "$tool" >/dev/null 2>&1 || die "'$tool' not found — install it first (see docs/guides/SINGLE_NODE_SETUP.md prereqs)."
 done
 
-# Validation precedes credential migration, config rendering and database writes.
+# Serialize before looking at the installed service, credentials or ledger.
+lock_installation
+refuse_pending_package "$INSTALL_DIR"
+[ ! -e "$INSTALL_DIR/.refresh-pending" ] && [ ! -L "$INSTALL_DIR/.refresh-pending" ] ||
+  die "finish interrupted refresh with upgrade.sh recover"
+[ ! -e /etc/systemd/system/setjoin-updater.service ] && [ ! -L /etc/systemd/system/setjoin-updater.service ] ||
+  die "use the verified package hook to reconcile the legacy installation first"
+# shellcheck source=package-postinstall.sh
+source "$ROOT/deploy/scripts/package-postinstall.sh"
+WEB_BUILD="$ROOT/webmail/build"
+MAILCTL="$ROOT/server/mailctl"
+ASRBOT="$ROOT/server/asrbotd"
+PACKAGE_RELEASE=""
+if [ -e "$ROOT/release.json" ] || [ -L "$ROOT/release.json" ]; then
+  [ "$INSTALL_DIR" = /opt/setjoin ] && [ "$DATA_DIR" = /var/lib/setjoin ] || die "package requires standard paths"
+  install -d -o root -g root -m 0755 "$INSTALL_DIR" "$INSTALL_DIR/releases"
+  PACKAGE_RELEASE="$(package_locked bootstrap "$ROOT")"
+  ROOT="$PACKAGE_RELEASE"
+  WEB_BUILD="$PACKAGE_RELEASE/webmail"
+  MAILCTL="$PACKAGE_RELEASE/mailctl"
+  ASRBOT="$PACKAGE_RELEASE/asrbotd"
+fi
 check_setjoind_layout /etc/systemd/system "$INSTALL_DIR" || die "refusing incompatible service or release layout"
 check_setjoind_layout "$ROOT/deploy" "$ROOT/server" || die "refusing obsolete server inputs"
 if [ -e /etc/systemd/system/setjoind.service ] || [ -e /etc/systemd/system/setjoind.socket ]; then
   check_setjoind_registration /etc/systemd/system "$INSTALL_DIR/current" || die "invalid setjoind registration"
 fi
 check_no_retired_acme_config "$CONFIG_ENV" || die "retired built-in ACME configuration detected"
-check_setjoind_webmail "$ROOT/webmail/build" || die "build webmail before installing"
-command -v systemctl >/dev/null || die "systemd is required for socket activation"
-exec 9>/run/lock/setjoin-install.lock
-flock -n 9 || die "another install or refresh is running"
-[ ! -e "$INSTALL_DIR/.refresh-pending" ] || die "finish interrupted refresh with upgrade.sh recover"
+check_setjoind_webmail "$WEB_BUILD" || die "build webmail before installing"
 
 # Source an existing config so re-runs preserve settings/secrets.
 if [ -f "$CONFIG_ENV" ]; then
@@ -503,10 +505,8 @@ fi
 say "Core settings"
 DEF_HOSTNAME="$(get_env HOSTNAME)"; DEF_HOSTNAME="${DEF_HOSTNAME:-mail.example.com}"
 DEF_LISTEN="$(get_env LISTEN_ADDR)"; DEF_LISTEN="${DEF_LISTEN:-:443}"
-# The DSN prompted here is the OWNER/ADMIN credential: it creates the database,
-# loads the schema + reducers, and is persisted as DB_OWNER_DSN in the
-# privileged credential file (NOT config.env — DEPLOY-004 split; the same
-# migration above carries pre-split values over) as the DDL/partition identity.
+# A fresh installation uses a temporary administrator only to bootstrap a
+# dedicated database. Persist the direct setjoin_owner login for later DDL.
 # The RUNTIME always connects as the constrained setjoin_app /
 # setjoin_worker roles derived below (native-RLS fail-closed credential shape;
 # docs/guides/NATIVE_RLS_FLIP_RUNBOOK.md).
@@ -551,15 +551,6 @@ ask DB_DSN        "Owner/admin DB DSN (schema owner; loads + migrates the schema
 ask DB_DIRECT_DSN "Direct owner DB DSN (non-pooled; LISTEN/NOTIFY host)" "$DEF_DIRECT" "$DEF_DIRECT_RECOVERED"
 ask S3_ENDPOINT   "S3 / SeaweedFS endpoint"       "$DEF_S3"
 
-# Until the constrained runtime DSNs are derived below, DB_DIRECT_DSN is the
-# operator-supplied direct owner connection. Keep an explicit shell identity
-# for every later owner-only consumer. In particular, the root-owned updater
-# credential renderer runs before config.env is rewritten and must not depend
-# on a variable that exists only as text inside DSN_BLOCK.
-DB_DIRECT_OWNER_DSN="$DB_DIRECT_DSN"
-
-
-
 ADMIN_EMAIL="$(get_env SETJOIN_ADMIN_EMAIL)"
 if [ -z "$ADMIN_EMAIL" ]; then
   ask ADMIN_EMAIL "Initial admin email" "admin@${HOSTNAME#mail.}"
@@ -595,7 +586,7 @@ dsn_password() {
 # (for example, a local environment that manages credentials externally).
 OWNER_DB_PASSWORD="$(dsn_password "$DB_DIRECT_DSN")"
 if [ -n "$OWNER_DB_PASSWORD" ]; then
-  export PGPASSWORD="$OWNER_DB_PASSWORD"
+  PGPASSWORD="$OWNER_DB_PASSWORD"
 fi
 # Re-run idempotency: reuse the app/worker passwords already persisted in the
 # existing DSNs (app-role DB_DSN in config.env; the privileged worker tier in
@@ -617,35 +608,40 @@ RUNTIME_DB_DSN="postgres://setjoin_app:${APP_PW}@${_ph}${_pq}"
 RUNTIME_WORKER_DSN="postgres://setjoin_worker:${WORKER_PW}@${_ph}${_pq}"
 RUNTIME_DIRECT_DSN="postgres://setjoin_app:${APP_PW}@${DB_HOST}:${DB_PORT}/${DB_NAME}${_dq}"
 
+[[ "$DB_NAME" =~ ^[a-zA-Z_][a-zA-Z_0-9]*$ ]] || die "invalid database name"
+if [ ! -L "$INSTALL_DIR/current" ]; then
+  [ "$DB_USER" != setjoin_owner ] || die "initial setup requires a temporary bootstrap administrator"
+  [[ "$APP_PW" =~ ^[A-Za-z0-9._~-]+$ && "$WORKER_PW" =~ ^[A-Za-z0-9._~-]+$ ]] ||
+    die "initial role passwords require URL-safe unreserved characters"
+  OWNER_PW=$(openssl rand -hex 24)
+  DB_DIRECT_DSN="postgres://setjoin_owner:${OWNER_PW}@${DB_HOST}:${DB_PORT}/${DB_NAME}${_dq}"
+  DB_DSN="$DB_DIRECT_DSN"
+else
+  [ "$DB_USER" = setjoin_owner ] || die "reinstall requires the dedicated direct owner login"
+fi
+# Keep the bootstrap administrator out of all child environments except psql.
+export -n DB_DSN DB_DIRECT_DSN
 # ── 2. Build binaries if missing ─────────────────────────────────────────────
 say "Binaries"
 # Use the Rust artifact's canonical path. Release archives provide these
 # executables directly under server/.
-if [ ! -x "$ROOT/server/mailctl" ]; then
+if [ -z "$PACKAGE_RELEASE" ] && [ ! -x "$ROOT/server/mailctl" ]; then
   command -v cargo >/dev/null 2>&1 || die "Rust mailctl missing and 'cargo' not found — use a release archive or install the Rust toolchain."
   ( cd "$ROOT/server" && cargo build --release --locked -p setjoin-mailctl )
   install -m 0755 "${CARGO_TARGET_DIR:-$ROOT/server/target}/release/mailctl" "$ROOT/server/mailctl"
 fi
-# One native updater/recovery process.
-UPDATER_SOURCE="$ROOT/server/setjoin-updater"
-if [ ! -x "$UPDATER_SOURCE" ]; then
-  command -v cargo >/dev/null 2>&1 || die "Rust updater/recovery missing — use a release archive or install cargo."
-  ( cd "$ROOT/server" && cargo build --release --locked -p setjoin-updater )
-  install -m 0755 "${CARGO_TARGET_DIR:-$ROOT/server/target}/release/setjoin-updater" "$UPDATER_SOURCE"
-fi
-# Refuse before schema/runtime changes. Final install repeats this under both locks.
-"$UPDATER_SOURCE" check-swap --state-dir "$UPDATER_DATA_DIR/journal" --dsn-file "$UPDATER_DSN_FILE" \
-  || die "updater swap refused: finish or recover the in-progress update with the installed updater first."
 SETJOIND_SOURCE="$ROOT/server/setjoind"
-if [ ! -x "$SETJOIND_SOURCE" ]; then
+if [ -n "$PACKAGE_RELEASE" ]; then
+  SETJOIND_SOURCE="$PACKAGE_RELEASE/setjoind"
+elif [ ! -x "$SETJOIND_SOURCE" ]; then
   command -v cargo >/dev/null 2>&1 || die "setjoind missing: use a release archive or install cargo"
   ( cd "$ROOT/server" && cargo build --release --locked -p setjoind )
   install -m 0755 "${CARGO_TARGET_DIR:-$ROOT/server/target}/release/setjoind" "$SETJOIND_SOURCE"
 fi
 if [ -L "$INSTALL_DIR/current" ]; then
   cmp -s "$RUNTIME_DIR/setjoind" "$SETJOIND_SOURCE" &&
-    cmp -s "$RUNTIME_DIR/mailctl" "$ROOT/server/mailctl" &&
-    diff -qr "$RUNTIME_DIR/webmail" "$ROOT/webmail/build" >/dev/null ||
+    cmp -s "$RUNTIME_DIR/mailctl" "$MAILCTL" &&
+    diff -qr "$RUNTIME_DIR/webmail" "$WEB_BUILD" >/dev/null ||
     die "reinstall requires the active release. Use a verified whole-release upgrade to replace it."
 fi
 if [ "$MEET_ENABLED" = true ]; then
@@ -707,7 +703,8 @@ if [ "$MEET_CAPTIONS_ENABLED" = "true" ]; then
   esac
   # The Rust captions bot (#356; pure Rust, no libopus): staged by the release archive at
   # server/asrbotd, built from a source checkout otherwise.
-  if [ ! -x "$ROOT/server/asrbotd" ]; then
+  if [ ! -x "$ASRBOT" ]; then
+    [ -z "$PACKAGE_RELEASE" ] || die "package does not include captions"
     command -v cargo >/dev/null 2>&1 || die "MEET_CAPTIONS_ENABLED=true but $ROOT/server/asrbotd is missing and 'cargo' not found — use a release archive or install the Rust toolchain."
     info "Building asrbotd (cargo build --release)…"
     ( cd "$ROOT/server" && CARGO_TARGET_DIR="$ROOT/server/target" cargo build --release --locked -p setjoin-asrbot )
@@ -806,13 +803,14 @@ chmod 600 "$BACKUP_SIGNING_KEY_FILE"
 # here only after the entry migration has already carried any pre-split values
 # over; the rebuild uses the recovered passwords, so the file's values are
 # byte-stable across re-runs and --force never rotates them silently.
-if [ -L "$DB_CRED_DIR" ] || [ -L "$DB_CRED_FILE" ]; then
-  die "$DB_CRED_DIR or $DB_CRED_FILE is a symlink — refusing to write through it."
-fi
-[ -n "${RUNTIME_WORKER_DSN:-}" ] || die "RUNTIME_WORKER_DSN missing — refusing to render the privileged DB credential file."
-( umask 077
-  install -d -o root -g setjoin -m 0750 "$DB_CRED_DIR"
-  cat > "$DB_CRED_FILE" <<ENV
+persist_db_credentials() {
+  if [ -L "$DB_CRED_DIR" ] || [ -L "$DB_CRED_FILE" ]; then
+    die "$DB_CRED_DIR or $DB_CRED_FILE is a symlink — refusing to write through it."
+  fi
+  [ -n "${RUNTIME_WORKER_DSN:-}" ] || die "RUNTIME_WORKER_DSN missing — refusing to render the privileged DB credential file."
+  ( umask 077
+    install -d -o root -g setjoin -m 0750 "$DB_CRED_DIR"
+    cat > "$DB_CRED_FILE" <<ENV
 # setjoin privileged DB credential tier — generated $(date -u +%Y-%m-%dT%H:%M:%SZ) by deploy/scripts/install.sh.
 # Mode 0600 root:root below the root-owned $DB_CRED_DIR — NEVER merged back
 # into config.env. Renderers copy only the worker DSN into the runtime
@@ -822,10 +820,11 @@ DB_WORKER_DSN=$RUNTIME_WORKER_DSN
 DB_OWNER_DSN=$DB_DSN
 DB_DIRECT_OWNER_DSN=$DB_DIRECT_DSN
 ENV
-)
-chmod 600 "$DB_CRED_FILE"
-chmod 0750 "$DB_CRED_DIR"
-info "Privileged DB tiers written to $DB_CRED_FILE (0600 root:root) — config.env no longer carries them."
+  )
+  chmod 600 "$DB_CRED_FILE"
+  chmod 0750 "$DB_CRED_DIR"
+  info "Privileged DB tiers written to $DB_CRED_FILE (0600 root:root) — config.env no longer carries them."
+}
 
 # S3 admin identity — INSTALL-TIME GENERATION (med-deploy-s3-credentials-b1r2-001,
 # D-MAILSERVER-DEPLOY-001). The SAME S3_ACCESS_KEY/S3_SECRET_KEY generated above
@@ -1137,47 +1136,28 @@ fi
 
 # ── 5. Database: create + load baseline + forward migrations + reducers ──────
 say "Database ($DB_NAME on $DB_HOST:$DB_PORT as $DB_USER)"
-export PGCONNECT_TIMEOUT=5
+export PGCONNECT_TIMEOUT=5 PGPASSWORD
 psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -tAc 'SELECT 1' >/dev/null 2>&1 \
   || die "cannot reach Postgres at $DB_HOST:$DB_PORT as $DB_USER. Start it and create the role first. (Stock Debian/Ubuntu pg_hba.conf uses scram-sha-256 on 127.0.0.1 — a passwordless role/DSN cannot authenticate; see SINGLE_NODE_SETUP.md step 2 for the password or loopback-trust options.)"
 
 # Wave 1.9 (#547): fail-closed CVE-2026-14666 PostgreSQL version floor preflight
 # (requires >= 17.11 or >= 18.6; refuses < 17.11 and 18.0-18.5).
-PG_VER_NUM="$(psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -tAc 'SHOW server_version_num' 2>/dev/null | tr -d '[:space:]' || true)"
-if [ -n "$PG_VER_NUM" ] && [ "$PG_VER_NUM" -eq "$PG_VER_NUM" ] 2>/dev/null; then
+PG_VER_NUM="$(psql -X -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres -tAc 'SHOW server_version_num')"
+[[ "$PG_VER_NUM" =~ ^[0-9]+$ ]] || die "cannot determine PostgreSQL version"
+if [ -n "$PG_VER_NUM" ]; then
   if ! { { [ "$PG_VER_NUM" -ge 170011 ] && [ "$PG_VER_NUM" -lt 180000 ]; } || [ "$PG_VER_NUM" -ge 180006 ]; }; then
     die "PostgreSQL server_version_num=$PG_VER_NUM is vulnerable to CVE-2026-14666 (RLS + prepared statements); upgrade PostgreSQL to >= 17.11 or >= 18.6 before installing."
   fi
 fi
 
-if psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -lqt | cut -d'|' -f1 | grep -qw "$DB_NAME"; then
-  info "Database '$DB_NAME' already exists — preserving it."
-else
-  info "Creating database '$DB_NAME'."
-  psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres \
-    -c "CREATE DATABASE $DB_NAME OWNER $DB_USER TEMPLATE template0;"
-fi
-
-# Native-RLS roles (setjoin_app/worker/owner) — cluster-global, idempotent,
-# and referenced by forward migrations (e.g. V017 GRANTs), so they must exist
-# BEFORE the migration loop; re-run again after load so the per-DB GRANTs land
-# on the created tables (mirrors scripts/load-test-schema.sh's two calls).
-# Missing pre-pass = fresh install dies at V017 "role setjoin_app does not
-# exist" (found by the G1 fresh-container install smoke, 2026-07-04).
-info "Provisioning native-RLS roles (scripts/provision-roles.sql, idempotent)."
-( cd "$ROOT/scripts" && psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" \
-    -v ON_ERROR_STOP=1 -f provision-roles.sql >/dev/null )
-
-# Load V001 baseline only if the schema is not already at version ≥ 1.
-# `|| true` is load-bearing: on a FRESH database schema_migrations doesn't
-# exist yet, psql exits 1, and under `set -euo pipefail` a failed command
-# substitution in an assignment would kill the installer silently right here
-# (found by the G1 fresh-container install smoke, 2026-07-04). Empty → 0 below.
-SCHEMA_VER="$(psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -tAc \
-  "SELECT COALESCE(MAX(version),0) FROM schema_migrations" 2>/dev/null | tr -d '[:space:]' || true)"
-if [ "${SCHEMA_VER:-0}" -ge 1 ] 2>/dev/null; then
-  info "Schema already loaded (schema_migrations MAX = $SCHEMA_VER) — skipping baseline."
-else
+if [ ! -L "$INSTALL_DIR/current" ]; then
+  admin=(psql -Xw -v ON_ERROR_STOP=1 -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER")
+  exists="$("${admin[@]}" -d postgres -tAc "SELECT count(*) FROM pg_database WHERE datname='$DB_NAME'")"
+  if [ "$exists" = 0 ]; then
+    "${admin[@]}" -d postgres -c "CREATE DATABASE \"$DB_NAME\" TEMPLATE template0"
+  fi
+  [ "$("${admin[@]}" -d "$DB_NAME" -tAc "SELECT count(*) FROM pg_roles WHERE rolname IN ('setjoin_owner','setjoin_app','setjoin_worker')")" = 0 ] ||
+    die "fresh installation requires a dedicated cluster without existing Setjoin roles"
   # pgtap preflight: V001__baseline.sql does CREATE EXTENSION pgtap (frozen
   # baseline — guarded by check-schema-determinism.sh, so the fix lives HERE,
   # not in the SQL). Fail loud and actionable BEFORE the baseline load, and
@@ -1198,130 +1178,149 @@ else
       die "the 'pgtap' extension is not available on the PostgreSQL server (needed by V001__baseline.sql). Install the pgTAP package for PostgreSQL $PG_MAJOR (Debian/Ubuntu: postgresql-$PG_MAJOR-pgtap; RHEL: pgtap_$PG_MAJOR; or from source: https://pgtap.org), then re-run."
     fi
   fi
-  info "Loading V001__baseline.sql"
-  ( cd "$ROOT/sql/dbschema" && \
-    psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -v ON_ERROR_STOP=1 -f V001__baseline.sql >/dev/null )
+  # Preserve the newly generated owner before the first role DDL. A failed
+  # connection, role check or extension check leaves the preseed usable.
+  persist_db_credentials
+  # Bootstrap is deliberately non-resumable. A failed or partial load needs
+  # operator reconciliation. A missing ledger never selects a migration path.
+  info "Loading V001__baseline.sql and the pristine installation catalog"
+  (
+    cd "$ROOT/sql/dbschema"
+    export LC_ALL=C
+    cat <<'SQL'
+DO $fresh$
+BEGIN
+    IF NOT pg_try_advisory_lock(21322,21840)
+       OR EXISTS (SELECT FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname NOT IN ('public','information_schema'))
+       OR EXISTS (SELECT FROM pg_class WHERE relnamespace='public'::regnamespace)
+       OR EXISTS (SELECT FROM pg_proc WHERE pronamespace='public'::regnamespace)
+       OR EXISTS (SELECT FROM pg_type WHERE typnamespace='public'::regnamespace)
+       OR EXISTS (SELECT FROM pg_extension WHERE extname <> 'plpgsql')
+    THEN RAISE EXCEPTION 'bootstrap requires a pristine, dedicated database'; END IF;
+END
+$fresh$;
+\i ../../scripts/provision-roles.sql
+SQL
+    cat <<SQL
+ALTER ROLE setjoin_owner WITH LOGIN PASSWORD '$OWNER_PW';
+ALTER ROLE setjoin_app WITH LOGIN PASSWORD '$APP_PW';
+ALTER ROLE setjoin_worker WITH LOGIN PASSWORD '$WORKER_PW';
+ALTER DATABASE "$DB_NAME" OWNER TO setjoin_owner;
+SQL
+    # Historical migrations contain psql directives and their own framing.
+    # Only the pristine load uses this path. V333+ require caller framing.
+    for sql in V[0-9]*__*.sql; do
+      [[ "$sql" =~ ^V([0-9]+)__[A-Za-z0-9_]+\.sql$ ]] || exit 1
+      number=$((10#${BASH_REMATCH[1]}))
+      if ((number >= 333)); then echo 'BEGIN;'; fi
+      printf '\\i %s\nRESET ALL;\n' "$sql"
+      if [ -n "$PACKAGE_RELEASE" ] && ((number >= 178)); then
+        table=upgrade_schema_migration_evidence
+        if ((number >= 336)); then table=schema_migration_evidence; fi
+        release="${PACKAGE_RELEASE##*/}"
+        hash=$(sha256sum "$sql")
+        printf "INSERT INTO public.%s(schema_version,release_id,manifest_digest,migration_id,migration_sha256) VALUES (%d,'%s','%s','%s','%s');\n" \
+          "$table" "$number" "${release%-*}" "${release##*-}" "$sql" "${hash%% *}"
+      fi
+      if ((number >= 333)); then echo 'COMMIT;'; fi
+    done
+    cat <<'SQL'
+\i ../../scripts/provision-roles.sql
+DO $bootstrap$
+DECLARE
+    object record;
+BEGIN
+    IF EXISTS (SELECT FROM public.users)
+       OR NOT EXISTS (SELECT FROM pg_database WHERE datname=current_database()
+          AND datdba='setjoin_owner'::regrole)
+    THEN RAISE EXCEPTION 'bootstrap must be a fresh owner database';
+    END IF;
+    FOR object IN
+        SELECT c.oid::regclass AS name,
+          CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW'
+              WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END AS kind
+        FROM pg_catalog.pg_class c
+        WHERE c.relnamespace='public'::regnamespace
+          AND c.relowner=current_user::regrole
+          AND c.relkind IN ('p','r','v','m','S')
+          AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid='pg_class'::regclass
+               AND d.objid=c.oid AND (d.deptype='e' OR (c.relkind='S' AND d.deptype IN ('a','i'))))
+    LOOP
+        EXECUTE format('ALTER %s %s OWNER TO setjoin_owner', object.kind, object.name);
+    END LOOP;
+    FOR object IN
+        SELECT p.oid::regprocedure AS name FROM pg_catalog.pg_proc p
+        WHERE p.pronamespace='public'::regnamespace
+          AND p.proowner=current_user::regrole
+          AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid='pg_proc'::regclass
+               AND d.objid=p.oid AND d.deptype='e')
+    LOOP
+        EXECUTE format('ALTER ROUTINE %s OWNER TO setjoin_owner', object.name);
+    END LOOP;
+    FOR object IN
+        SELECT t.oid::regtype AS name FROM pg_catalog.pg_type t
+        WHERE t.typnamespace='public'::regnamespace AND t.typowner=current_user::regrole
+          AND (t.typtype IN ('e','d','r') OR t.typrelid IN (SELECT oid FROM pg_class WHERE relkind='c'))
+          AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid='pg_type'::regclass
+               AND d.objid=t.oid AND d.deptype='e')
+    LOOP
+        EXECUTE format('ALTER TYPE %s OWNER TO setjoin_owner', object.name);
+    END LOOP;
+END
+$bootstrap$;
+SQL
+  ) | (cd "$ROOT/sql/dbschema" && "${admin[@]}" -d "$DB_NAME" -q >/dev/null)
+  DB_USER=setjoin_owner
+  export PGPASSWORD="$OWNER_PW"
+  unset OWNER_PW OWNER_DB_PASSWORD DEF_DBDSN DEF_DIRECT
 fi
 
-# Bring both fresh and existing databases to the schema embedded in this build
-# BEFORE loading current reducers. Keeping this outside the baseline branch is
-# load-bearing: a re-run against an older installed schema (for example V149)
-# otherwise tried to create V177-era reducer functions before their tables
-# existed. mailctl applies only pending migrations, one transaction each, using
-# the owner DSN; it is the same migration authority as upgrade.sh.
-info "Applying pending schema migrations with the matching mailctl."
-DB_DIRECT_OWNER_DSN="$DB_DIRECT_DSN" DB_OWNER_DSN="$DB_DSN" \
-  "$ROOT/server/mailctl" schema apply --yes \
-  || die "schema migration failed — database remains at its last committed version; fix the named migration and re-run."
+# The CLI checks the exact embedded ledger and repairs grants before reload.
+# Reinstalls never run an unsigned migration against an older database.
+export DB_DIRECT_OWNER_DSN="$DB_DIRECT_DSN" DB_OWNER_DSN="$DB_DIRECT_DSN"
+if [ -n "$PACKAGE_RELEASE" ]; then
+  "$MAILCTL" schema apply --yes
+else
+  "$ROOT/server/mailctl" schema apply --yes
+fi
+unset DB_DIRECT_OWNER_DSN DB_OWNER_DSN
 
 # One call: the loader iterates to a fixed point internally, so forward refs
 # resolve without a second invocation. (The old double-run also happened to
 # resolve a mailserver→authserver cross-set forward ref; none exist, and one
 # would now fail loudly here instead — the loud failure is the intent.)
 info "Loading PL/pgSQL reducers (fixed-point iteration resolves forward refs)."
-DB_NAME="$DB_NAME" DB_HOST="$DB_HOST" DB_PORT="$DB_PORT" DB_USER="$DB_USER" \
-  bash "$ROOT/scripts/reload-reducers.sh" >/dev/null 2>&1 \
-  || die "reducer load failed — run 'DB_NAME=$DB_NAME bash scripts/reload-reducers.sh' to see the named failure."
-
-# Post-load pass: the per-DB GRANTs in provision-roles.sql need the tables to
-# exist (the pre-pass above only guaranteed the roles for the migration loop).
-( cd "$ROOT/scripts" && psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" \
-    -v ON_ERROR_STOP=1 -f provision-roles.sql >/dev/null )
+(
+  # Give the worker CREATE only for each reducer ownership handoff. Restore
+  # its original privilege in the same transaction, even on a failed pass.
+  psql() {
+    command psql -X -1 -c "SELECT set_config('setjoin.had_create',has_schema_privilege('setjoin_worker','public','CREATE')::text,true)" \
+      -c 'GRANT CREATE ON SCHEMA public TO setjoin_worker' "$@" \
+      -c "DO \$\$ BEGIN IF NOT current_setting('setjoin.had_create')::boolean THEN REVOKE CREATE ON SCHEMA public FROM setjoin_worker; END IF; END \$\$"
+  }
+  export -f psql
+  REDUCERS_ROOT="$ROOT" DB_NAME="$DB_NAME" DB_HOST="$DB_HOST" DB_PORT="$DB_PORT" DB_USER="$DB_USER" \
+    bash "$ROOT/scripts/reload-reducers.sh" >/dev/null
+) || die "reducer load failed"
 
 # Wave 1.9 (#547): verify/repair ARCH-018 scope-helper ownership and run
 # fail-closed native-RLS + CVE-2026-14666 preflight via the matching mailctl binary.
 info "Verifying native-RLS roles, grants, and ARCH-018 scope helpers via mailctl."
-DB_DIRECT_OWNER_DSN="$DB_DIRECT_DSN" DB_OWNER_DSN="$DB_DSN" \
-  "$ROOT/server/mailctl" schema provision-roles --yes >/dev/null \
+DB_DIRECT_OWNER_DSN="$DB_DIRECT_DSN" DB_OWNER_DSN="$DB_DIRECT_DSN" \
+  "$MAILCTL" schema provision-roles --yes >/dev/null \
   || die "mailctl schema provision-roles failed — inspect role/grant posture and re-run."
 _preflight_rc=0
-_preflight_owner_dsn="$DB_DSN"
+_preflight_owner_dsn="$DB_DIRECT_DSN"
 DB_DIRECT_OWNER_DSN="$DB_DIRECT_DSN" DB_OWNER_DSN="$_preflight_owner_dsn" \
   DB_DSN="$RUNTIME_DB_DSN" DB_WORKER_DSN="$RUNTIME_WORKER_DSN" \
-  "$ROOT/server/mailctl" schema preflight || _preflight_rc=$?
+  "$MAILCTL" schema preflight || _preflight_rc=$?
 unset _preflight_owner_dsn
 if [ "$_preflight_rc" -ne 0 ]; then
   die "mailctl schema preflight failed (exit $_preflight_rc) — refusing to continue."
 fi
 
-# Give the constrained runtime roles their LOGIN passwords (provision-roles.sql
-# creates them password-less; re-asserted every run, same as the e2e harness).
-# Passwords are hex-only, so no SQL-quoting hazard. stdin-fed SQL: a password
-# in psql argv is visible to any local user via /proc/<pid>/cmdline for the
-# process's whole lifetime — the exact leak class this script fixed for
-# valkey-cli via REDISCLI_AUTH (B3 Task 18 finding 4). -v/--set would be argv
-# too; stdin only. -v ON_ERROR_STOP=1 semantics preserved.
-info "Setting runtime-role passwords (setjoin_app / setjoin_worker)."
-psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -v ON_ERROR_STOP=1 >/dev/null <<SQL
-ALTER ROLE setjoin_app WITH LOGIN PASSWORD '$APP_PW';
-ALTER ROLE setjoin_worker WITH LOGIN PASSWORD '$WORKER_PW';
-SQL
-
-# The root-owned updater gets its own NOBYPASSRLS credential. It is never
-# written to config.env. The updater receives only
-# its fixed root-only credential-file path. Re-runs preserve the password.
-UPDATER_PW=""
-mkdir -p "$UPDATER_CONFIG_DIR"
-chown root:root "$UPDATER_CONFIG_DIR"
-chmod 0700 "$UPDATER_CONFIG_DIR"
-if [ -f "$UPDATER_DSN_FILE" ]; then
-  UPDATER_PW="$(dsn_password "$(tr -d '\r\n' < "$UPDATER_DSN_FILE")")"
-fi
-[ -n "$UPDATER_PW" ] || { UPDATER_PW="$(openssl rand -hex 24)"; info "setjoin_updater password: generated"; }
-info "Setting transactional-updater role password."
-# stdin-fed SQL (never argv — see the setjoin_app/worker note above).
-psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -v ON_ERROR_STOP=1 >/dev/null <<SQL
-ALTER ROLE setjoin_updater WITH LOGIN PASSWORD '$UPDATER_PW';
-SQL
-_upq=""; case "$DB_DSN" in *\?*) _upq="?${DB_DSN#*\?}";; esac
-_uphost="${DB_DSN#postgres://}"; _uphost="${_uphost#postgresql://}"; _uphost="${_uphost%%\?*}"
-case "$_uphost" in *@*) _uphost="${_uphost#*@}";; esac
-( umask 077
-  printf '%s\n' "postgres://setjoin_updater:${UPDATER_PW}@${_uphost}${_upq}" > "$UPDATER_DSN_FILE"
-)
-chmod 0600 "$UPDATER_DSN_FILE"
-# The updater's managed-app worker credential always carries the constrained
-# BYPASSRLS worker DSN (single-DSN permissive mode retired in Release N+1 #547).
-( umask 077
-  printf '%s\n' "$RUNTIME_WORKER_DSN" > "$UPDATER_APP_WORKER_DSN_FILE"
-)
-chmod 0600 "$UPDATER_APP_WORKER_DSN_FILE"
-
-# The mutation catalog is doubly gated. A fresh install always writes an
-# explicit disabled non-secret config, while the owner/recovery/probe secrets
-# live in distinct root-owned 0600 files below a 0700 directory. The unit
-# receives only their fixed paths; no credential value enters argv or env.
-# Re-runs preserve operator-populated recovery/probe credentials and an
-# explicitly enabled config; they do refresh the owner DSN alongside the
-# installer's authoritative migration connection.
-# Creation-time umask hygiene (same rule class as every sibling write): a plain
-# `>` under root's default umask exists briefly 0644 before the batch chmod
-# below — the 0700 updater directory limits exposure, but creation-time privacy
-# is free and removes the race entirely.
-( umask 077
-  printf '%s\n' "$DB_DIRECT_OWNER_DSN" > "$UPDATER_OWNER_DSN_FILE"
-)
-if [ ! -e "$UPDATER_EXECUTION_CONFIG" ]; then
-  printf '%s\n' '{"version":1,"enabled":false}' > "$UPDATER_EXECUTION_CONFIG"
-fi
-if [ ! -e "$UPDATER_RECOVERY_ACCESS_FILE" ]; then
-  printf '%s\n' 'unconfigured' > "$UPDATER_RECOVERY_ACCESS_FILE"
-fi
-if [ ! -e "$UPDATER_RECOVERY_SECRET_FILE" ]; then
-  printf '%s\n' 'unconfigured' > "$UPDATER_RECOVERY_SECRET_FILE"
-fi
-if [ ! -e "$UPDATER_RECOVERY_HMAC_FILE" ]; then
-  # A real openssl secret: created under the private umask like its siblings.
-  ( umask 077
-    openssl rand -hex 32 > "$UPDATER_RECOVERY_HMAC_FILE"
-  )
-fi
-if [ ! -e "$UPDATER_PROBE_CREDENTIAL_FILE" ]; then
-  printf '%s\n' '{"disabled":true}' > "$UPDATER_PROBE_CREDENTIAL_FILE"
-fi
-chmod 0600 "$UPDATER_OWNER_DSN_FILE" "$UPDATER_EXECUTION_CONFIG" \
-  "$UPDATER_RECOVERY_ACCESS_FILE" "$UPDATER_RECOVERY_SECRET_FILE" \
-  "$UPDATER_RECOVERY_HMAC_FILE" "$UPDATER_PROBE_CREDENTIAL_FILE"
+if [ -L "$INSTALL_DIR/current" ]; then persist_db_credentials; fi
+unset PGPASSWORD
 
 # Dedicated Ed25519 continuity key. It is deliberately separate from JWT,
 # release, entitlement, organization, and recovery-set keys. Re-runs preserve
@@ -1354,41 +1353,47 @@ say "Config + install"
 # Meet may be disabled. The service must traverse this root even when no
 # sidecar staged a binary here and the caller has a private umask.
 install -d -o root -g root -m 0755 "$INSTALL_DIR"
-mkdir -p "$DATA_DIR/backups" "$DATA_DIR/updates" \
-  "$UPDATER_DATA_DIR/journal" "$UPDATER_DATA_DIR/releases" "$OFFICE_APP_STATE_DIR" /usr/libexec
-
-install_rust_updater() {
-  local staged_unit
-  staged_unit="$(mktemp "$UPDATER_DATA_DIR/.updater-unit.XXXXXXXX")"
-  if ! render_updater_unit "$ROOT/deploy/setjoin-updater.service.template" "$staged_unit" ||
-     ! "$UPDATER_SOURCE" install --binary "$UPDATER_SOURCE" \
-       --state-dir "$UPDATER_DATA_DIR/journal" --dsn-file "$UPDATER_DSN_FILE" \
-       --unit-source "$staged_unit"; then
-    rm -f -- "$staged_unit"
-    return 1
-  fi
-  rm -f -- "$staged_unit"
-}
-install_rust_updater || die "Rust updater installation refused; existing update/journal must be inactive and reconciled."
-install -o root -g root -m 0644 "$ROOT/config/office-managed-app-v1.json" "$OFFICE_APP_MANIFEST"
+install -d -o root -g root -m 0755 "$DATA_DIR" "$INSTALL_DIR/releases"
+install -d -o setjoin -g setjoin -m 0700 "$DATA_DIR/backups" "$DATA_DIR/updates"
 install -d -o root -g root -m 0755 /usr/local/sbin /usr/local/lib/setjoin
 install -o root -g root -m 0755 \
   "$ROOT/deploy/scripts/setjoin-lifecycle.sh" /usr/local/sbin/setjoinctl
 install -o root -g root -m 0644 \
   "$ROOT/deploy/generated/unit-catalog.sh" /usr/local/lib/setjoin/unit-catalog.sh
-install -m 0755 "$ROOT/server/mailctl" "$INSTALL_DIR/mailctl"
-install -o root -g root -m 0755 "$SETJOIND_SOURCE" "$INSTALL_DIR/setjoind"
+install -o root -g root -m 0755 "$ROOT/deploy/scripts/package-postinstall.sh" /usr/local/lib/setjoin/package-postinstall.sh
 if [ "$MEET_CAPTIONS_ENABLED" = "true" ]; then
   mkdir -p "$INSTALL_DIR/bin"
-  install -m 0755 "$ROOT/server/asrbotd" "$INSTALL_DIR/bin/asrbotd"
+  install -m 0755 "$ASRBOT" "$INSTALL_DIR/bin/asrbotd"
 fi
 if [ ! -L "$INSTALL_DIR/current" ]; then
-  [ ! -L "$INSTALL_DIR/webmail" ] || die "webmail staging path must not be a symlink"
-  if [ -e "$INSTALL_DIR/webmail" ]; then
-    diff -qr "$INSTALL_DIR/webmail" "$ROOT/webmail/build" >/dev/null || die "webmail staging directory contains a different build"
+  if [ -z "$PACKAGE_RELEASE" ]; then
+    # Development builds have no signed release metadata. They require an
+    # explicit signed legacySources match before any package transition.
+    (
+      generation=$(mktemp -d "$INSTALL_DIR/releases/.bootstrap.XXXXXXXX")
+      trap 'rm -rf -- "$generation"' EXIT
+      install -m 0755 "$ROOT/server/mailctl" "$generation/mailctl"
+      install -o root -g root -m 0755 "$SETJOIND_SOURCE" "$generation/setjoind"
+      cp -R "$WEB_BUILD" "$generation/webmail"
+      ! find "$generation" -type l -print -quit | grep -q . || die "symlink in development build"
+      chown -R root:root "$generation"
+      chmod -R u=rwX,go=rX "$generation"
+      id=$(cd "$generation" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
+      dest="$INSTALL_DIR/releases/bootstrap-${id%% *}"
+      sync -f "$generation"
+      mv -T "$generation" "$dest"
+      ln -s "releases/${dest##*/}" "$INSTALL_DIR/current"
+      sync -f "$INSTALL_DIR"
+    )
   else
-    cp -R "$ROOT/webmail/build" "$INSTALL_DIR/webmail"
+    ln -s "releases/${PACKAGE_RELEASE##*/}" "$INSTALL_DIR/current"
+    sync -f "$INSTALL_DIR"
   fi
+fi
+
+if [ ! -e /usr/local/bin/mailctl ] && [ ! -L /usr/local/bin/mailctl ]; then
+  install -d -o root -g root -m 0755 /usr/local/bin
+  ln -s "$RUNTIME_DIR/mailctl" /usr/local/bin/mailctl
 fi
 
 # ASR block for config.env: ASR_URL is written ONLY when the (optional)
@@ -1631,18 +1636,8 @@ umask "$_INSTALL_UMASK"
 # managed sidecar credentials (for example SeaweedFS S3 identities); a blanket
 # recursive chown silently breaks their deliberately narrow container-readable
 # group and only surfaces after that sidecar restarts.
-# Keep the immutable releases/current/previous namespace root-controlled. Only
-# the legacy flat cohort (used as adoption input), sidecar binaries, webmail,
-# and mutable data belong to the runtime account. The install namespace is
-# root-owned because the capability-empty updater must atomically replace its
-# fixed current/previous symlinks while setjoind must never be able to do so.
-chown root:root "$INSTALL_DIR"
-chown setjoin:setjoin "$DATA_DIR"
-chown -R setjoin:setjoin "$DATA_DIR"
+# State metadata is root-owned. Only dedicated data subdirectories are writable.
 install -d -o setjoin -g setjoin -m 0750 /run/setjoin
-for managed_path in mailctl setjoind webmail bin; do
-  [ ! -e "$INSTALL_DIR/$managed_path" ] || chown -R root:root "$INSTALL_DIR/$managed_path"
-done
 # CONFIG_DIR itself is the root-controlled ANCESTOR of the privileged DB
 # credential namespace (it defaults to /etc/setjoin — r3 binding). The
 # historical runtime-account ownership of this directory is deliberately GONE:
@@ -1666,10 +1661,7 @@ chown setjoin:setjoin "$BACKUP_SIGNING_KEY_FILE"
 if [ "$MEET_ENABLED" = true ]; then
   chown setjoin:setjoin "$LIVEKIT_YAML" "$VALKEY_CONF"
 fi
-# The privileged credential namespace: directory 0750 root:setjoin (traverse/
-# list for the runtime group, no write — mirroring the updater credential
-# tree's root-only reasoning), file 0600 root:root (systemd parses
-# EnvironmentFile= manager-side; install.sh/upgrade.sh read as root).
+# Only root may change schema credentials or their parent directory.
 chown root:root "$DB_CRED_DIR" "$DB_CRED_FILE"
 chgrp setjoin "$DB_CRED_DIR"
 chmod 0750 "$DB_CRED_DIR"
@@ -1685,38 +1677,10 @@ done
 # on hosts where something else has been tampering with /etc/setjoin.
 verify_db_credentials_namespace "$CONFIG_DIR" "$DB_CRED_DIR" "$DB_CRED_FILE" root root setjoin \
   || die "privileged-credential namespace failed its final posture check — refusing to complete the install (reason above)."
-# The gateway account must not be able to replace the updater executable,
-# journal, release store, or updater DB credential.
-chown -R root:root "$UPDATER_DATA_DIR"
-chmod 0700 "$UPDATER_DATA_DIR" "$UPDATER_DATA_DIR/journal"
-chmod 0755 "$UPDATER_DATA_DIR/releases"
-chown root:root /usr/libexec/setjoin-updater /usr/libexec/setjoin-recovery \
-  "$UPDATER_DSN_FILE" "$UPDATER_OWNER_DSN_FILE" "$UPDATER_EXECUTION_CONFIG" \
-  "$UPDATER_RECOVERY_ACCESS_FILE" "$UPDATER_RECOVERY_SECRET_FILE" \
-  "$UPDATER_RECOVERY_HMAC_FILE" "$UPDATER_PROBE_CREDENTIAL_FILE" \
-  "$UPDATER_APP_WORKER_DSN_FILE" "$OFFICE_APP_MANIFEST"
-chmod 0755 /usr/libexec/setjoin-updater /usr/libexec/setjoin-recovery
-chmod 0600 "$UPDATER_DSN_FILE" "$UPDATER_OWNER_DSN_FILE" "$UPDATER_EXECUTION_CONFIG" \
-  "$UPDATER_RECOVERY_ACCESS_FILE" "$UPDATER_RECOVERY_SECRET_FILE" \
-  "$UPDATER_RECOVERY_HMAC_FILE" "$UPDATER_PROBE_CREDENTIAL_FILE" \
-  "$UPDATER_APP_WORKER_DSN_FILE"
-chmod 0644 "$OFFICE_APP_MANIFEST"
-# Capture a complete first release before the service units move to `current`.
-# The compiled command is idempotent and stores only a digest of config.env,
-# never its secrets. Incomplete flat installs fail closed instead of gaining a
-# false rollback claim.
-# An existing managed `current` must verify against the vendor release trust roots
-# (#507); install them first, on first install and on upgrade.
-install_release_roots "$ROOT/server/release-roots.json" "$CONFIG_DIR/release-roots.json" "$INSTALL_DIR"
-/usr/libexec/setjoin-updater adopt-current-layout \
-  --trust-roots "$CONFIG_DIR/release-roots.json" \
-  --install-root "$INSTALL_DIR" \
-  --config-file "$CONFIG_ENV" >/dev/null \
-  || die "failed to adopt setjoind, mailctl and webmail as one immutable release"
 check_setjoind_layout /etc/systemd/system "$INSTALL_DIR" || die "incomplete active release"
 [ -x "$RUNTIME_DIR/setjoind" ] || die "no active setjoind"
 # Repair installations created by the short-lived U2 preview whose restrictive
-# config umask made this root 0700. Release cohorts remain immutable 0555; only
+# config umask made this root 0700. Release cohorts stay root-controlled and
 # the namespace root is traversable by the setjoin runtime account.
 chmod 0755 "$INSTALL_DIR/releases"
 info "Immutable runtime layout ready at $RUNTIME_DIR."
@@ -1751,7 +1715,12 @@ if command -v systemctl >/dev/null 2>&1; then
     if [ -f "/etc/systemd/system/$_service.service" ]; then systemctl enable "$_service"; fi
   done
   systemctl enable "${SETJOIN_DEFAULT_ENABLE[@]}"
-  INSTALL_DIR="$INSTALL_DIR" /usr/local/sbin/setjoinctl restart
+  # The installer already holds the host lock. Do not recursively flock.
+  (
+    SYSTEMCTL_BIN=systemctl SYSTEMD_DIR=/etc/systemd/system
+    source /usr/local/sbin/setjoinctl
+    start_or_restart_unlocked restart
+  )
 if [ "$MEET_ENABLED" = true ]; then
   # A mis-keyed/dead SFU must fail the INSTALL, not the first meeting (spike
   # §6.8) — checked before the gateway's own health check further down.
@@ -1787,22 +1756,6 @@ if [ "$MEET_ENABLED" = true ]; then
   [ "$egress_ok" = "1" ] || die "setjoin-egress container is not running — check: journalctl -u setjoin-egress -n 50 && $CONTAINER_BIN ps -a"
   info "Meet Egress container healthy ($CONTAINER_BIN ps: setjoin-egress running)."
 fi
-  # A transient `systemctl restart` success is not evidence that the no-listener
-  # updater observer survived startup. Require one stable PID across a bounded
-  # interval; this catches credential/path and sandbox failures before install
-  # can report success.
-  updater_ok=0
-  for _ in $(seq 1 10); do
-    updater_pid="$(systemctl show setjoin-updater -p MainPID --value 2>/dev/null || true)"
-    if [[ "$updater_pid" =~ ^[1-9][0-9]*$ ]] && systemctl is-active --quiet setjoin-updater; then
-      sleep 1
-      [ "$(systemctl show setjoin-updater -p MainPID --value 2>/dev/null || true)" = "$updater_pid" ] &&
-        systemctl is-active --quiet setjoin-updater && { updater_ok=1; break; }
-    fi
-    sleep 1
-  done
-  [ "$updater_ok" = "1" ] || die "setjoin-updater observer did not remain active — check: journalctl -u setjoin-updater -n 50"
-  info "Transactional updater observer healthy (stable no-listener systemd process)."
   # Meet B3 (Task 16): a mis-keyed/dead ASR sidecar pair must fail the
   # INSTALL, not the first captioned meeting (the spike §6.8 posture,
   # extended to the third sidecar pair).
@@ -1826,6 +1779,7 @@ fi
     info "Captions bot healthy at http://127.0.0.1:7890/healthz (loopback-only)."
   fi
   verify_setjoind_readiness "$CONFIG_ENV" "$GATEWAY_LISTEN" || die "setjoind readiness or JWKS failed"
+  if [ -n "$PACKAGE_RELEASE" ]; then package_locked installed "$PACKAGE_RELEASE"; fi
   info "Unified HTTP and auth ready."
 else
   die "systemd is required for socket activation"
@@ -1856,7 +1810,7 @@ if [ -n "${ADMIN_PASSWORD:-}" ]; then
   bootstrap_output="$(printf '%s\n' "$ADMIN_PASSWORD" | \
       DB_DIRECT_OWNER_DSN="$DB_DIRECT_DSN" DB_OWNER_DSN="$DB_DSN" \
       CRYPTO_PROFILE="${CRYPTO_PROFILE:-standard}" \
-      "$ROOT/server/mailctl" bootstrap-admin --email "$ADMIN_EMAIL" --password-stdin 2>&1)" && bootstrap_status=0 || bootstrap_status=$?
+      "$MAILCTL" bootstrap-admin --email "$ADMIN_EMAIL" --password-stdin 2>&1)" && bootstrap_status=0 || bootstrap_status=$?
   if [ "$bootstrap_status" -eq 0 ]; then
     info "Admin $ADMIN_EMAIL created through the local database authority."
   elif printf '%s' "$bootstrap_output" | grep -Fq 'bootstrap refused: setup already completed'; then

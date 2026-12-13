@@ -139,6 +139,12 @@ declare -A NON_KOANF_ALLOW=(
 # configuration. Keep the exception narrow and self-verifying: each symbol is
 # accepted only while its canonical implementation source still contains it.
 declare -A DOCUMENTED_SYMBOL_SOURCE=(
+  [AUTO_RESTART_ON_UPGRADE]="$ROOT/deploy/scripts/package-postinstall.sh"
+  [DB_BACKUP_DSN]="$ROOT/server/bins/mailctl/src/backup/recovery.rs"
+  [RECOVERY_SET_HMAC_KEY_FILE]="$ROOT/server/bins/mailctl/src/backup/recovery.rs"
+  [DB_ENCRYPTION_KEY_FILE]="$ROOT/server/bins/mailctl/src/backup/recovery.rs"
+  [BACKUP_ACCESS_KEY_FILE]="$ROOT/server/bins/mailctl/src/backup/recovery.rs"
+  [BACKUP_SECRET_KEY_FILE]="$ROOT/server/bins/mailctl/src/backup/recovery.rs"
   [TEST_DB_DSN]="$ROOT/scripts/verify-all.sh"
   [REWIND_ATTEMPT]="$ROOT/scripts/deploy/transactional-upgrade-rehearsal.sh"
   [RUN_PREFIX]="$ROOT/scripts/deploy/unified-deployment-readiness.sh"

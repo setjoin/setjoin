@@ -1,6 +1,6 @@
 # deploy — deployment templates and scripts (DOX child)
 
-Owns systemd unit/socket/path templates, single-node installer (`scripts/install.sh`), upgrader (`scripts/upgrade.sh`), lifecycle controller (`scripts/setjoin-lifecycle.sh` → `/usr/local/sbin/setjoinctl`), sidecar templates (LiveKit SFU, Valkey, Egress, FunASR, ASR bot), HAProxy/PgBouncer/Pgpool templates, and monitoring dashboards (`grafana/`, `zabbix/`).
+Owns systemd unit/socket/path templates, single-node installer (`scripts/install.sh`), configuration recovery (`scripts/upgrade.sh`), package hook (`scripts/package-postinstall.sh`), lifecycle controller (`scripts/setjoin-lifecycle.sh` → `/usr/local/sbin/setjoinctl`), sidecar templates (LiveKit SFU, Valkey, Egress, FunASR, ASR bot), HAProxy/PgBouncer/Pgpool templates, and monitoring dashboards (`grafana/`, `zabbix/`).
 
 Root `AGENTS.md` rules apply unchanged. Preserve credential-separated allowlist env files (`setjoind.env`, `setjoind-auth.env`, `federation.env`, `storage.env`, `smtp.env`, `tls.env`) for `setjoind --subsystems=all`. Keep broad config and schema credentials out of the server. Install and refresh validate and preserve the independent `APPROVAL_LINK_SECRET` in the private auth projection. Preserve migration-before-reducer ordering (`mailctl schema apply --yes` before reducer reload), and rollback to a complete prior unified release or configuration. The primary HTTP socket is `setjoind.socket`. Optional listener names and descriptors are fixed by the catalog.
 
@@ -11,7 +11,7 @@ Root `AGENTS.md` rules apply unchanged. Preserve credential-separated allowlist 
 - [Rust operator CLI and backup transfer (#355)](DOX.md#rust-operator-cli-and-backup-transfer-355)
 - [Native federation deployment (#347)](DOX.md#native-federation-deployment-347)
 - [Native HTTPS deployment (#413)](DOX.md#native-https-deployment-413)
-- [Native updater/recovery installation (#359)](DOX.md#native-updaterrecovery-installation-359)
+- [Package activation and maintenance recovery (#778)](DOX.md#package-activation-778)
 - [Native SMTP deployment (#501 / #526)](DOX.md#native-smtp-deployment-501--526)
 - [Native IMAP deployment (#202)](DOX.md#native-imap-deployment-202)
 - [Mirror-agnostic image registry & release mirrors (#147)](DOX.md#mirror-agnostic-image-registry--release-mirrors-147)
@@ -19,7 +19,8 @@ Root `AGENTS.md` rules apply unchanged. Preserve credential-separated allowlist 
 ## Verification
 
 - `bash scripts/guards/check-deploy-doc-currency.sh` (and `--self-test`)
-- `bash scripts/guards/check-upgrade-contracts.sh`
+- `bash scripts/guards/check-upgrade-contracts.sh` and `--self-test`
+- `bash deploy/scripts/test-package-upgrade.sh`
 - `bash scripts/guards/check-installer-migration-order.sh`
 - `bash deploy/scripts/test-livekit-render.sh`
 - `python3 scripts/deploy/test-systemd-render.py`
