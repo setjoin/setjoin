@@ -8,8 +8,7 @@ import { getNative, isNative } from '$lib/native';
 import { emailChanges, emailGetWithState, emailQuery, JmapMethodError } from '$lib/jmap/client';
 import type { JmapSession } from '$lib/types/jmap';
 import type { SyncCoordinator } from '$lib/sync/core/coordinator';
-import { createAttachmentPrefetchAdapter, fetchAttachmentRange } from '$lib/sync/webmail/adapters/attachmentPrefetch';
-import { createRecoveryCaptureAdapter } from '$lib/sync/webmail/adapters/recoveryCapture';
+import { createAttachmentPrefetchAdapter } from '$lib/sync/webmail/adapters/attachmentPrefetch';
 import { createOfflineMailSyncAdapter } from '$lib/sync/webmail/adapters/offlineMail';
 import { createDurableJobPersistence, durableJobPersistenceAvailable } from './jobStore';
 import { getStore } from './store';
@@ -56,7 +55,6 @@ export function registerOfflineMail(coordinator: SyncCoordinator, session: JmapS
 		},
 		onFailure(error) { offline.setSyncError(error instanceof Error ? error.message : String(error)); },
 		onMessagesCommitted(hasAttachments) {
-			if (recovery) coordinator.trigger(recovery.scope, { consumerId: recovery.consumerId });
 			if (hasAttachments && prefetch) coordinator.trigger(prefetch.scope, { consumerId: prefetch.consumerId });
 		},
 		mayMaintain: () => active() && policy.allowed && offline.capsAllowed,
@@ -75,8 +73,8 @@ export function registerOfflineMail(coordinator: SyncCoordinator, session: JmapS
 		},
 	});
 	const db = native.db;
-	const prefetch = native.recoveryBlob && createAttachmentPrefetchAdapter({
-		accountId, vault: native.recoveryBlob, mayPrefetch: () => mayRun('attachment'),
+	const prefetch = native.capabilities.includes('attachmentCache') && native.attachmentTransfer && native.attachmentCache && createAttachmentPrefetchAdapter({
+		accountId, cache: native.attachmentCache, mayPrefetch: () => mayRun('attachment'),
 		async nextMessage(offset, assertActive) {
 			await store.init(assertActive);
 			assertActive();
@@ -90,18 +88,10 @@ export function registerOfflineMail(coordinator: SyncCoordinator, session: JmapS
 			const { list } = await emailGetWithState([id], ['id', 'attachments'], signal, readOptions);
 			return list[0]?.attachments ?? [];
 		},
-		fetchRange: (sha, size, start, length, signal) => fetchAttachmentRange(accountId, sha, size, start, length, signal),
 	});
-	const recovery = native.recoveryBlob && createRecoveryCaptureAdapter({
-		accountId, db, vault: native.recoveryBlob, init: check => store.init(check),
-		mayRun: async hasAttachments => await mayRun('metadata') && (!hasAttachments || await mayRun('attachment')),
-		cutoff: () => Date.now() - policy.maxOfflineDays * 86_400_000,
-	});
-	const unregisterRecovery = recovery && coordinator.register(recovery);
-	const unregisterPrefetch = prefetch && coordinator.register(prefetch);
+	const unregisterPrefetch = prefetch ? coordinator.register(prefetch) : undefined;
 	const unregister = coordinator.register(adapter);
 	const trigger = () => {
-		if (recovery) coordinator.trigger(recovery.scope, { consumerId: recovery.consumerId });
 		coordinator.trigger(adapter.scope, { consumerId: adapter.consumerId });
 		if (prefetch) coordinator.trigger(prefetch.scope, { consumerId: prefetch.consumerId });
 	};
@@ -121,7 +111,6 @@ export function registerOfflineMail(coordinator: SyncCoordinator, session: JmapS
 		e5ui.setCacheActive(false);
 		valid = false;
 		unregisterPrefetch?.();
-		unregisterRecovery?.();
 		unregister();
 		if (manualRefresh === refresh) manualRefresh = undefined;
 		window.removeEventListener('focus', trigger);

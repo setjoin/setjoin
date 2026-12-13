@@ -13,7 +13,7 @@ import type { NativeBinding } from '../native';
 /**
  * Statement allowlist: the WebView may only run SQL whose leading keyword is in
  * this set. Blocks arbitrary cross-app SQL, ATTACH, and PRAGMA key probing.
- * CREATE is allowed so TS migrations can apply the per-app schema on first open;
+ * Unmanaged stores can initialize their own schema. Native denies DDL on mail.
  * BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE enable the transactional outbox.
  */
 const ALLOWED_STATEMENTS = new Set([
@@ -77,15 +77,13 @@ export function makeDbHandlers(native: NativeBinding, userDataDir: string): Hand
 			checkStmtAllowed(String(sql));
 			return native.dbExec(String(appKey), String(sql), JSON.stringify(params ?? []));
 		},
-		// Authorized schema-init seam (med-offcore-sqlguard-001 r3): the ONLY
-		// channel a multi-statement batch may traverse. No TS keyword gate here
-		// by design: a TS-side copy of the batch vocabulary would be the
-		// divergent per-shell allowlist the r2 contract rejected, while the
-		// native validator is strictly stronger — it validates EVERY statement
-		// against the batch allowlist before anything runs, and the one-shot
-		// gate refuses any replay on an initialized store connection.
-		db_exec_schema_init: (appKey: unknown, sql: unknown) =>
-			native.dbExecSchemaInit(String(appKey), String(sql)),
+		// Only unmanaged stores have a one-shot initialization path.
+		// Native independently enforces this and validates each statement.
+		db_exec_schema_init: (appKey: unknown, sql: unknown) => {
+			const key = String(appKey);
+			if (key === 'mail') throw new Error('mail schema is managed by native migrations');
+			return native.dbExecSchemaInit(key, String(sql));
+		},
 		// E4-I authorized atomic job batch + bundled-migration migration entry.
 		// Same no-TS-keyword-gate discipline as db_exec_schema_init: the webmail
 		// pre-admits through $lib/offline/nativeBatch (its own fail-closed TS
@@ -100,8 +98,11 @@ export function makeDbHandlers(native: NativeBinding, userDataDir: string): Hand
 				JSON.stringify(statements ?? []),
 				JSON.stringify(budget ?? {}),
 			),
-		db_migrate_store: (appKey: unknown, targetVersion: unknown) =>
-			native.dbMigrateStore(String(appKey), Number(targetVersion)),
+		db_migrate_store: (appKey: unknown, targetVersion: unknown) => {
+			const version = Number(targetVersion);
+			if (!Number.isSafeInteger(version)) throw new Error('invalid schema version');
+			return native.dbMigrateStore(String(appKey), version);
+		},
 		db_query: (appKey: unknown, sql: unknown, params: unknown) => {
 			checkStmtAllowed(String(sql));
 			return native.dbQuery(String(appKey), String(sql), JSON.stringify(params ?? []));

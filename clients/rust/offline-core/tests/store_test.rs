@@ -2,12 +2,15 @@ use guard_core::GuardCore;
 use offline_core::OfflineCore;
 use std::sync::Arc;
 
-fn core(dir: &tempfile::TempDir, pass: &str) -> Arc<OfflineCore> {
+fn vault(dir: &tempfile::TempDir, pass: &str) -> Arc<GuardCore> {
     use sha2::{Digest, Sha256};
     let vault = dir.path().join("guard.db").to_string_lossy().to_string();
     let key: [u8; 32] = Sha256::digest(pass.as_bytes()).into();
-    let guard = GuardCore::new_with_key(vault, key).expect("vault open");
-    OfflineCore::new(guard)
+    GuardCore::new_with_key(vault, key).expect("vault open")
+}
+
+fn core(dir: &tempfile::TempDir, pass: &str) -> Arc<OfflineCore> {
+    OfflineCore::new(vault(dir, pass))
 }
 
 // The miniature fixture DDL, split into its statements. Under the r2 contract
@@ -368,13 +371,11 @@ fn test_stmt_allowlist_rejects_pragma_and_attach() {
             .is_err(),
         "PRAGMA must be rejected by OfflineCore::query"
     );
-    // r4: the U6 upgrade was restructured onto the authorized batch path, so
-    // the QUERY gate stays PRAGMA-free — the old init probe payload must still
-    // be refused (no gate widening was needed or made).
+    // The old PRAGMA table probe remains forbidden on the query path.
     assert!(
         c.query(
             "mail".into(),
-            "PRAGMA table_info(recovery_artifacts)".into(),
+            "PRAGMA table_info(messages)".into(),
             "[]".into()
         )
         .is_err(),
@@ -394,37 +395,15 @@ fn test_stmt_allowlist_rejects_pragma_and_attach() {
 
 // ── Real-schema compatibility (med-offcore-sqlguard-001 r2 finding b, r3) ────
 //
-// The MAIL_SCHEMA fixture above is a MINIATURE, not the application schema.
-// The REAL mail DDL lives in the webmail migration manifest —
-// webmail/src/lib/offline/migrations.ts, whose bundled
-// MAIL_MIGRATION_MANIFEST owns the versioned statements (E4-I moved it out of
-// store-native.ts's single MAIL_SCHEMA block; store-native.ts's init() applies
-// the same statements through applyMailMigrations) — and it is read here
-// READ-ONLY (include_str!): the test breaks loudly at compile time if the
-// schema source moves or its constant is renamed, so the fixture and the real
-// schema can never silently diverge.
-// Coverage required by the review:
-//   1. the authorized one-shot init path accepts the REAL statements
-//      verbatim (structural split + per-statement batch allowlist + SQLite
-//      parse), the created tables/indexes/FTS are usable, and a replay is
-//      refused by the one-shot gate;
-//   2. ordinary exec REJECTS the real multi-statement payload.
-// r3: both tests drive the APPLICATION surface — `OfflineCore::open_store` →
-// `OfflineCore::exec_schema_init`, the exact method the N-API bridge
-// exports (`db_exec_schema_init`) delegates to — on a real keyed store, not
-// the inner `store::exec_schema_init` on a bare connection. Application
-// initialization therefore works verbatim against the real mail DDL on the
-// path the shipped shells actually call.
+// Check that the complete Webmail mirror matches the native catalog, then
+// exercise the generic one-shot and single-statement SQL gates with that
+// nontrivial DDL as a fixture. Only a trusted generic caller can initialize
+// this way. The managed mail shell uses the bundled migration path below.
 
-const MIGRATIONS_TS: &str =
-    include_str!("../../../../webmail/src/lib/offline/migrations.ts");
+const MIGRATIONS_TS: &str = include_str!("../../../../webmail/src/lib/offline/migrations.ts");
 
-/// Extract every schema statement of the bundled migration manifest from the
-/// TS source, verbatim, in manifest order (v1 base, then v2 optional work).
-/// Between the manifest declaration and the U6 replay constant, every backtick
-/// template literal is exactly one schema statement (ids/appKey are
-/// single-quoted, versions are numbers), so collecting them reconstructs the
-/// manifest's statement lists without re-parsing TS.
+/// Between the manifest and its serializer, each template literal is one
+/// verbatim statement in the v1 base, v2 queues or v3 cache.
 fn real_schema_statements() -> Vec<String> {
     const START: &str = "export const MAIL_MIGRATION_MANIFEST";
     const END: &str = "/** Stable, deterministic JSON";
@@ -454,11 +433,7 @@ fn real_schema_statements() -> Vec<String> {
     out
 }
 
-/// Extract the real application schema batch from the TS source, verbatim —
-/// composed exactly as the TS one-shot legacy path composes it for a fresh
-/// store (migrations.ts `legacySchemaInitSql`): every manifest statement,
-/// each terminated with `;`, separated by newlines (trailing `;\n` so an
-/// appended upgrade statement stays a separate statement).
+/// Compose a test batch from the TS schema mirror.
 fn real_mail_schema() -> String {
     let mut batch = String::new();
     for statement in real_schema_statements() {
@@ -468,12 +443,7 @@ fn real_mail_schema() -> String {
     batch
 }
 
-/// Extract the init detection's sqlite_master probe SQL from the TS source,
-/// verbatim: the E4-I detection (migrations.ts `detectMailSchemaVersion`) is a
-/// plain allowlisted SELECT over the store's own schema metadata — reading the
-/// three tables whose presence and DDL determine the schema generation (it
-/// replaced the PRAGMA table_info read that every shell gate rejected —
-/// med-offcore-sqlguard-001 r4).
+/// The diagnostic probe is a single SELECT over schema metadata.
 fn real_init_probe_sql() -> String {
     const MARKER: &str = "SELECT name, sql FROM sqlite_master";
     let mid = MIGRATIONS_TS
@@ -490,17 +460,21 @@ fn real_init_probe_sql() -> String {
 }
 
 #[test]
-fn real_mail_schema_applies_verbatim_through_authorized_init_path() {
+fn generic_store_executes_the_exact_schema_mirror_once() {
     let schema = real_mail_schema();
+    let native = offline_core::migrations::MAIL_MANIFEST_STEPS
+        .iter()
+        .flat_map(|step| step.statements.iter().copied())
+        .collect::<Vec<_>>();
+    assert_eq!(real_schema_statements(), native);
     assert!(
         schema.contains("CREATE TABLE IF NOT EXISTS messages")
-            && schema.contains("CREATE TABLE IF NOT EXISTS recovery_uploads")
+            && schema.contains("CREATE TABLE IF NOT EXISTS oc_attachment_chunks")
             && schema.contains("CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5"),
         "extraction must yield the real application DDL, not the miniature fixture"
     );
 
-    // Application path: open a real keyed store, then init through the SAME
-    // OfflineCore method the N-API bridge exports.
+    // Use a real keyed file for the generic one-shot gate.
     let dir = tempfile::tempdir().unwrap();
     let c = core(&dir, "real-schema");
     let path = dir
@@ -526,14 +500,14 @@ fn real_mail_schema_applies_verbatim_through_authorized_init_path() {
             "mail".into(),
             "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN \
              ('messages','message_tags','bodies','mailboxes','sync_issues','meta_mail',\
-             'action_queue','recovery_artifacts','recovery_artifact_items',\
-             'recovery_uploads','messages_fts','optional_jobs','attachment_transfers')"
+             'action_queue','oc_attachments','oc_attachment_chunks','oc_attachment_writes',\
+             'oc_attachment_parts','messages_fts','optional_jobs','attachment_transfers')"
                 .into(),
             "[]".into(),
         )
         .unwrap();
     assert!(
-        tables.contains("\"n\":13"),
+        tables.contains("\"n\":14"),
         "all real tables (+ fts virtual table, + v2 optional-work tables) created: {tables}"
     );
     let indexes = c
@@ -545,8 +519,8 @@ fn real_mail_schema_applies_verbatim_through_authorized_init_path() {
         )
         .unwrap();
     assert!(
-        indexes.contains("\"n\":9"),
-        "all named real indexes created (received/thread, tag, queue status, recovery x2, optional-work x3): {indexes}"
+        indexes.contains("\"n\":7"),
+        "all named real indexes created (received/thread, tag, queue status, optional-work x3): {indexes}"
     );
 
     // The created schema is actually usable: CRUD + FTS via ordinary
@@ -588,13 +562,9 @@ fn real_mail_schema_applies_verbatim_through_authorized_init_path() {
     );
 }
 
-/// r4: the FULL application initialization sequence — probe → authorized
-/// batch — through the exported OfflineCore paths, on a fresh store, then
-/// across a real reopen (new connection = fresh one-shot gate). No PRAGMA is
-/// issued anywhere: the old `PRAGMA table_info` read was rejected by every
-/// shell gate and made real init fail (med-offcore-sqlguard-001 r4).
+/// Exercise the generic DDL gate across independent keyed connections.
 #[test]
-fn real_init_full_sequence_fresh_store_and_reopen() {
+fn generic_schema_probe_and_one_shot_gate_survive_reopen() {
     let schema = real_mail_schema();
     let probe = real_init_probe_sql();
 
@@ -605,8 +575,7 @@ fn real_init_full_sequence_fresh_store_and_reopen() {
         .to_string_lossy()
         .to_string();
 
-    // First launch: a fresh store. The probe sees NO recovery_artifacts row,
-    // so the authorized batch is the plain schema (no U6 upgrade appended).
+    // The initial diagnostic query must see an empty application catalog.
     {
         let c = core(&dir, "real-init");
         c.open_store("mail".into(), path.clone(), "standard".into())
@@ -619,7 +588,7 @@ fn real_init_full_sequence_fresh_store_and_reopen() {
         assert_eq!(
             probe_rows.trim(),
             "[]",
-            "fresh store: no recovery_artifacts row yet: {probe_rows}"
+            "fresh store: no mail schema yet: {probe_rows}"
         );
 
         c.exec_schema_init("mail".into(), schema.clone())
@@ -630,8 +599,8 @@ fn real_init_full_sequence_fresh_store_and_reopen() {
             .query("mail".into(), probe.clone(), "[]".into())
             .expect("post-init probe");
         assert!(
-            probe_rows.contains("eligibility"),
-            "stored DDL names eligibility: {probe_rows}"
+            probe_rows.contains("oc_attachment_chunks"),
+            "stored DDL names oc_attachment_chunks: {probe_rows}"
         );
 
         // Seed one row so the reopen arm can prove persistence.
@@ -645,7 +614,7 @@ fn real_init_full_sequence_fresh_store_and_reopen() {
 
     // Reopen: a NEW OfflineCore re-derives the same store key from the same
     // vault/passphrase, opens the SAME file on a fresh native connection, so
-    // the one-shot gate is fresh — exactly the real reopen sequence.
+    // the one-shot gate is fresh.
     let c = core(&dir, "real-init");
     c.open_store("mail".into(), path.clone(), "standard".into())
         .expect("reopen the same keyed store after restart");
@@ -655,8 +624,8 @@ fn real_init_full_sequence_fresh_store_and_reopen() {
         .query("mail".into(), probe, "[]".into())
         .expect("probe on reopen");
     assert!(
-        probe_rows.contains("eligibility"),
-        "stored DDL keeps eligibility: {probe_rows}"
+        probe_rows.contains("oc_attachment_chunks"),
+        "stored DDL keeps oc_attachment_chunks: {probe_rows}"
     );
     c.exec_schema_init("mail".into(), schema)
         .expect("idempotent re-init through the authorized path on the fresh connection");
@@ -699,8 +668,8 @@ fn real_mail_schema_is_rejected_by_ordinary_exec() {
             "mail".into(),
             "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN \
              ('messages','message_tags','bodies','mailboxes','sync_issues','meta_mail',\
-             'action_queue','recovery_artifacts','recovery_artifact_items',\
-             'recovery_uploads','messages_fts')"
+             'action_queue','oc_attachments','oc_attachment_chunks','oc_attachment_writes',\
+             'oc_attachment_parts','messages_fts')"
                 .into(),
             "[]".into(),
         )
@@ -709,4 +678,31 @@ fn real_mail_schema_is_rejected_by_ordinary_exec() {
         tables.contains("\"n\":0"),
         "ordinary exec must not apply any real DDL: {tables}"
     );
+}
+
+// ARCH-042 #777 removes raw MIME re-ingestion while retaining cached mail.
+#[test]
+fn fresh_mail_store_and_restart_have_no_mime_capture_tables() {
+    let dir = tempfile::tempdir().expect("temporary store");
+    let path = dir.path().join("mail.db").to_string_lossy().to_string();
+    for launch in 0..2 {
+        let c = OfflineCore::for_shell(vault(&dir, "mail-test"));
+        c.open_store("mail".into(), path.clone(), "standard".into())
+            .expect("open");
+        assert_eq!(c.migrate_store("mail".into(), 3).expect("v3"), 3);
+        if launch == 0 {
+            c.exec(
+                "mail".into(),
+                "INSERT INTO messages(id) VALUES ('saved')".into(),
+                "[]".into(),
+            )
+            .expect("save");
+        }
+        let retained = c
+            .query("mail".into(), "SELECT id FROM messages".into(), "[]".into())
+            .expect("cached mail");
+        assert_eq!(retained, r#"[{"id":"saved"}]"#);
+        let retired = c.query("mail".into(), "SELECT name FROM sqlite_master WHERE name GLOB '*recovery*' OR name GLOB 'oc_blob_*'".into(), "[]".into()).expect("inventory");
+        assert_eq!(retired, "[]");
+    }
 }

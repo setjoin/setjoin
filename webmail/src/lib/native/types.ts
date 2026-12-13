@@ -1,7 +1,7 @@
 import type { NativeMailRead, NativeMailReply } from './mailRead';
 import type { AttachmentRange } from '../offline/attachmentRange';
 
-export const BRIDGE_VERSION = 1;
+export const BRIDGE_VERSION = 2;
 
 /**
  * Version of the `window.setjoinNative.vault.*` sub-shape, independent of
@@ -25,7 +25,7 @@ export const NATIVE_CAPABILITIES = [
   "deviceProof",
   "driveMirror",
   "drive",
-  "recoveryBlob",
+  "attachmentCache",
 ] as const;
 export type NativeCapability = (typeof NATIVE_CAPABILITIES)[number];
 
@@ -239,16 +239,9 @@ export interface OfflineDbBridge {
   /** Execute a mutating SQL statement (allowlisted keywords; params as JSON array). Returns rows changed. */
   exec(appKey: NativeDbAppKey, sql: string, params?: unknown[]): Promise<number>;
   /**
-   * Authorized schema-initialization seam (med-offcore-sqlguard-001 r3): the
-   * ONLY way a multi-statement batch (e.g. MAIL_SCHEMA) may execute. Ordinary
-   * `exec` refuses multi-statement payloads unconditionally; a batch sent here
-   * is validated statement-by-statement inside offline-core (PRAGMA/ATTACH/
-   * DETACH/VACUUM, reads and transaction control are never batch-valid) and
-   * the path is ONE-SHOT per open store connection — a replayed batch is
-   * refused. Optional while shells adopt the shared r3 export
-   * (`db_exec_schema_init` in native_impl.rs): `init()` must fail closed with
-   * a clear error when a shell has not wired it yet, never fall back to
-   * sending the batch through `exec`.
+   * One-shot schema initialization for unmanaged stores. Native validates
+   * every statement in the batch before execution. Managed mail refuses
+   * this method and uses the bundled native migration exclusively.
    */
   execSchemaInit?(appKey: NativeDbAppKey, sql: string): Promise<number>;
   /**
@@ -270,15 +263,10 @@ export interface OfflineDbBridge {
     budget: NativeBatchBudget,
   ): Promise<number>;
   /**
-   * E4-I versioned store migration entry. Accepts only a target version
-   * present in the bundled, trusted per-app migration manifest
-   * (`$lib/offline/migrations`); the manifest itself is loaded native-side
-   * through the installer/application-update trust path — never from a
-   * WebView request, arbitrary URL, filesystem path or runtime register
-   * call. Under the same per-store serialization it checks the current
-   * version, refuses unknown/ahead/downgrade/digest-mismatch targets, and
-   * commits each declared transactional migration plus its version
-   * atomically. Jobs cannot interleave migration.
+   * Require the current bundled native schema. Mail must acknowledge v3.
+   * Under the same per-store lock, native validates the on-disk shape and
+   * performs the upgrade with its marker in one transaction. A refused
+   * upgrade cannot fall back to renderer SQL.
    */
   migrateStore?(appKey: NativeDbAppKey, targetVersion: number): Promise<{ version: number }>;
   /** Run a SELECT and return typed results. The native bridge JSON-parses before resolving. */
@@ -291,29 +279,14 @@ export interface OfflineDbBridge {
   wipe(appKey: NativeDbAppKey): Promise<void>;
 }
 
-/** Generic bounded content-addressed byte plane for disaster-recovery cache data. */
-export interface RecoveryBlobBridge {
-  writeBegin(
-    sha256: string,
-    size: number,
-  ): Promise<{ handle: string; nextOffset: number }>;
-  writeChunk(
-    handle: string,
-    offset: number,
-    bytes: Uint8Array,
-  ): Promise<number>;
-  writeCommit(handle: string): Promise<string>;
-  writeAbort(handle: string): Promise<void>;
-  readOpen(sha256: string): Promise<{ handle: string; size: number }>;
-  readChunk(
-    handle: string,
-    offset: number,
-    length: number,
-  ): Promise<Uint8Array>;
-  readClose(handle: string): Promise<void>;
-  ref(sha256: string): Promise<number>;
-  unref(sha256: string): Promise<number>;
+/** One staged server-authorized range. The renderer receives a request ID
+ * and acknowledged offset, never handles to read or supply cached bytes. */
+export interface AttachmentCacheBridge {
+  offset(sha256: string, size: number): Promise<number | null>;
+  stage(id: string, origin: string, range: AttachmentRange, proof?: string): Promise<void>;
+  commit(id: string): Promise<number>;
 }
+
 /** Main pins both requests to the enrolled gateway and keeps its session cookie private. */
 export interface AttachmentTransferBridge {
   context(): Promise<{ origin: string; ath: string }>;
@@ -342,8 +315,7 @@ export interface SetjoinNativeBridge {
   notify(payload: NotifyPayload): Promise<void>;
   openExternal(url: string): Promise<void>;
   db?: OfflineDbBridge;
-  /** Present only on native shells that ship encrypted, resumable recovery bytes. */
-  recoveryBlob?: RecoveryBlobBridge;
+  attachmentCache?: AttachmentCacheBridge;
   attachmentTransfer?: AttachmentTransferBridge;
   /** Drive P2's FolderMirror control surface — advertised ONLY by the
    *  Electron desktop shell. See `DriveMirrorBridge`'s doc comment for the auth story. */

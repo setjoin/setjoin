@@ -1,6 +1,6 @@
 # Webmail — AGENTS.md (DOX child)
 
-Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway own authority. Preserve accessibility, focus-stack ownership, and async loading/error/success/duplicate-submit behavior (`ListSkeleton`, `ErrorFallback`, `AdminUnavailableState`, lazy capability-gated rail badges, zero native `alert`/`confirm`/`prompt`, `useUnsavedGuard`, identity-fenced 401 draft recovery).
+Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway own authority. Native mail storage requires bridge v2 with managed migration. Attachment prefetch commits through the enrolled gateway and native cache. Preserve accessibility, focus-stack ownership, and async loading/error/success/duplicate-submit behavior (`ListSkeleton`, `ErrorFallback`, `AdminUnavailableState`, lazy capability-gated rail badges, zero native `alert`/`confirm`/`prompt`, `useUnsavedGuard`, identity-fenced 401 draft recovery).
 
 ## Navigation Triggers
 

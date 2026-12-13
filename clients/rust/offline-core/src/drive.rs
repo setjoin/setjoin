@@ -148,11 +148,7 @@ fn http_agent() -> Result<&'static ureq::Agent, OfflineError> {
             }
         })
         .as_ref()
-        .map_err(|msg| {
-            OfflineError::Tls(format!(
-                "drive transport unavailable: {msg}"
-            ))
-        })
+        .map_err(|msg| OfflineError::Tls(format!("drive transport unavailable: {msg}")))
 }
 
 fn map_ureq(e: ureq::Error) -> OfflineError {

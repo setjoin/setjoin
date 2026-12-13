@@ -20,7 +20,7 @@ it('registers the native primary account, applies only admitted work, and releas
 	const sqlite = new DatabaseSync(':memory:');
 	for (const step of MAIL_MIGRATION_MANIFEST.steps) for (const sql of step.statements) sqlite.exec(sql);
 	const db = {
-		isOpen: async () => true, migrateStore: async () => ({version: 2}),
+		isOpen: async () => true, migrateStore: async () => ({version: 3}),
 		query: async (_key: string, sql: string, params: SQLInputValue[] = []) => sqlite.prepare(sql).all(...params),
 		transactionBatch: async (_key: string, statements: NativeBatchStatement[]) => {
 			sqlite.exec('BEGIN');
@@ -33,7 +33,16 @@ it('registers the native primary account, applies only admitted work, and releas
 		},
 	};
 	let cost = 'metered';
-	vi.stubGlobal('setjoinNative', { version: 1, capabilities: ['mailDb'], db, recoveryBlob: {},
+	const hash = 'a'.repeat(64);
+	const stage = vi.fn(async (_id: string) => undefined);
+	const commit = vi.fn(async () => 2);
+	const offset = vi.fn(async () => commit.mock.calls.length ? null : 0);
+	const context = vi.fn(async () => ({origin: 'https://enrolled.example', ath: 'fixture-digest'}));
+	const wire = vi.fn();
+	vi.stubGlobal('fetch', wire);
+	vi.stubGlobal('location', new URL('file:///application/webmail/index.html'));
+	vi.stubGlobal('setjoinNative', { version: 2, capabilities: ['mailDb','attachmentCache'], db,
+		attachmentTransfer: { context, cancel: vi.fn() }, attachmentCache: { stage, commit, offset },
 		networkCost: async () => cost });
 	const session = {primaryAccounts: {'urn:ietf:params:jmap:mail': '42'}, accounts: {'1': {}, '42': {}},
 		effectiveCapabilities: { offline: {
@@ -49,7 +58,7 @@ it('registers the native primary account, applies only admitted work, and releas
 		newState: '32', hasMoreChanges: false, created: [], updated: [], destroyed: [],
 	});
 	const get = vi.spyOn(jmap, 'emailGetWithState').mockImplementation(async ids => ({
-		state: '31', list: ids?.length ? [{ id: 'e1', threadId: 't1', keywords: {}, mailboxIds: {}, hasAttachment: true,
+		state: '31', list: ids?.length ? [{ id: 'e1', threadId: 't1', keywords: {}, mailboxIds: {}, hasAttachment: true, attachments: [{ blobId: hash, size: 2 }],
 			receivedAt: new Date().toISOString(), subject: 'from scoped page' } as Email] : [],
 	}));
 	const query = vi.spyOn(jmap, 'emailQuery').mockResolvedValue({ ids: ['e1'] });
@@ -82,6 +91,7 @@ it('registers the native primary account, applies only admitted work, and releas
 		expect(await refreshOfflineMail()).toBe(false);
 		await coordinator.flush();
 		expect(changes).toHaveBeenCalledTimes(1);
+		expect(stage).not.toHaveBeenCalled();
 
 		// A device-bound settings acknowledgement re-registers the same mailbox
 		// with automatic metadata and attachment discovery independently enabled.
@@ -99,9 +109,22 @@ it('registers the native primary account, applies only admitted work, and releas
 			await coordinator.flush();
 			expect(query).toHaveBeenCalledTimes(2);
 			expect(get).toHaveBeenCalledWith(['e1'], ['id', 'attachments'], expect.any(AbortSignal), {accountId: '42', errorPolicy: 'throw'});
+			expect(stage).toHaveBeenCalledExactlyOnceWith(expect.any(String), 'https://enrolled.example',
+				{ accountId: '42', sha: hash, size: 2, start: 0, length: 2 }, undefined);
+			expect(commit).toHaveBeenCalledExactlyOnceWith(stage.mock.calls[0][0]);
+			expect(wire).not.toHaveBeenCalled();
 			changes.mockRejectedValueOnce(new Error('temporarily unavailable'));
 			expect(await refreshOfflineMail()).toBe(false);
 			expect(offline.syncError).toBe('temporarily unavailable');
 		} finally { unregister?.(); }
+
+		// A current shell without the optional cache must still unregister
+		// metadata sync on logout and release all attached scopes.
+		vi.stubGlobal('setjoinNative', { version: 2, capabilities: ['mailDb'], db });
+		const metadataOnly = registerOfflineMail(coordinator, updated);
+		expect(metadataOnly).toBeTypeOf('function');
+		metadataOnly?.();
+		expect(coordinator.getAttachedScopes()).toEqual([]);
+		expect(await refreshOfflineMail()).toBe(false);
 	} finally { coordinator.dispose(); sqlite.close(); }
 });

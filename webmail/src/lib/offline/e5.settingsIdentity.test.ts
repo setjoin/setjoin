@@ -114,7 +114,7 @@ function sessionWith(snapshot: E5AcknowledgeSnapshot) {
 /** Bridge whose secure store provisions device_id 4242 (the CA-2 identity). */
 function bridgeWithDeviceId(deviceId: string | null): void {
 	(window as unknown as { setjoinNative: unknown }).setjoinNative = {
-		version: 1,
+		version: 2,
 		capabilities: ['secureStore'],
 		secureStore: {
 			get: async (key: string) => (key === 'device_id' ? deviceId : null),
@@ -130,7 +130,7 @@ function bridgeWithDeviceId(deviceId: string | null): void {
 function bridgeWithDeferredDeviceReads(): Array<(deviceId: string | null) => void> {
 	const resolvers: Array<(deviceId: string | null) => void> = [];
 	(window as unknown as { setjoinNative: unknown }).setjoinNative = {
-		version: 1,
+		version: 2,
 		capabilities: ['secureStore'],
 		secureStore: {
 			get: (key: string) =>

@@ -1,4 +1,4 @@
-import { emailQuery, emailGet, getAccountId } from "$lib/jmap/client";
+import { emailQuery, emailGet } from "$lib/jmap/client";
 import { withSyncOwnership } from "./leader";
 import { getStore, type StoredMessage, type OfflineStore } from "./store";
 import { resolveId } from "./reconcile";
@@ -60,21 +60,6 @@ export function toStored(e: Email): StoredMessage {
     version: serverVersion(e),
     dirtyFields: [],
   };
-}
-
-async function captureOptedInRecovery(
-  ids: string[],
-  accountId: string,
-): Promise<void> {
-  const native =
-    typeof window === "undefined" ? undefined : window.setjoinNative;
-  if (!native?.db || !native.recoveryBlob || ids.length === 0) return;
-  const { captureRecoveryMessages, recoveryOptedIn } =
-    await import("./recovery");
-  if (!(await recoveryOptedIn(native.db))) return;
-  for (let offset = 0; offset < ids.length; offset += 64) {
-    await captureRecoveryMessages(ids.slice(offset, offset + 64), accountId);
-  }
 }
 
 // F2 write-barrier: the set of message ids with an un-acked op in the outbound
@@ -166,16 +151,6 @@ export async function syncWindow(opts: {
     offline.setSyncPhase(firstRun ? "provisioning" : "syncing");
     try {
       await store.init();
-      const continuityAccount = await getAccountId();
-      if (continuityAccount) {
-        try {
-          const { observeContinuity } = await import("./continuity");
-          await observeContinuity(continuityAccount);
-        } catch {
-          // Receipts remain independently gated and OFF by default. A continuity
-          // endpoint/key issue must never block ordinary offline mail sync.
-        }
-      }
       const cutoff = cutoffMillis(opts.window, opts.now);
       const filter: Record<string, unknown> = {};
       if (cutoff !== null) filter.after = new Date(cutoff).toISOString();
@@ -203,13 +178,6 @@ export async function syncWindow(opts: {
         // re-anchors from the server's current Email state on its next call instead
         // of comparing a windowed cursor to a delta token and silently skipping merges.
         await store.setMeta("emailState", "");
-        if (continuityAccount) {
-          // Recovery capture is opt-in and best-effort. It owns a separate
-          // encrypted byte plane and must never fail ordinary offline sync.
-          void captureOptedInRecovery(ids, continuityAccount).catch(
-            () => undefined,
-          );
-        }
       }
       const evicted =
         cutoff === null ? 0 : await store.deleteOutOfWindow(cutoff);

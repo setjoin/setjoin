@@ -1,30 +1,9 @@
 /**
- * E4-I versioned TS-owned mail store migrations.
- *
- * Replaces the single best-effort `MAIL_SCHEMA` block with a finite, versioned,
- * bundled migration manifest inside the existing SQLCipher-encrypted native
- * `mail` store. Authority: the native transaction freeze
- * (retired-docs:verification/2026-09-08-connectivity-native-transaction-freeze.md) and
- * the connectivity plan's E4-I unit.
- *
- * Registered migrations, not caller registration: this manifest is a trusted
- * bundled constant compiled into the application artifact. Ordinary job
- * callers cannot register/replace migrations, supply migration SQL or grant
- * themselves DDL rights — there is no runtime `register` entry, and the only
- * execution paths are the native `migrateStore` manifest loader (which loads
- * its own verified bundled copy through the installer/application-update trust
- * path) or the pre-existing authorized one-shot `execSchemaInit` seam.
- *
- * Schema history (versioned from the first release that carries version rows):
- * - v1: the shipped base schema (identical statement text to the historical
- *   `MAIL_SCHEMA`, including the `recovery_artifacts.eligibility` column).
- * - v2: the connectivity optional-work tables (`optional_jobs` and
- *   `attachment_transfers`). Content-minimal: no bearer token, subject,
- *   sender, filename, body or network-location history, per plan §4.
- *
- * Pre-versioning dev stores (created before `schema_version` existed) are
- * detected by their `sqlite_master` DDL exactly as the historical U6 probe
- * did; they replay the eligibility upgrade inside the same authorized batch.
+ * Bundled mail schema mirrored by offline-core/migrations.rs. The base and
+ * queue groups describe retained v1 and v2 objects. Fresh installs create
+ * only these objects and the v3 attachment cache. Older encrypted files
+ * require native inspection and an atomic cutover before they can be opened.
+ * No migration SQL is accepted from the renderer.
  */
 
 import type { NativeDbAppKey, OfflineDbBridge } from '$lib/native/types';
@@ -32,7 +11,7 @@ import type { NativeDbAppKey, OfflineDbBridge } from '$lib/native/types';
 /** Version of the manifest envelope itself (not the schema version). */
 export const MAIL_MANIFEST_VERSION = 1 as const;
 /** Current mail schema version produced by this manifest. */
-export const MAIL_SCHEMA_VERSION = 2 as const;
+export const MAIL_SCHEMA_VERSION = 3 as const;
 
 export interface MailMigrationStep {
 	/** Stable step identity used in audits and refusal causes. */
@@ -120,47 +99,6 @@ export const MAIL_MIGRATION_MANIFEST: MailMigrationManifest = {
   created_at INTEGER NOT NULL DEFAULT 0
 )`,
 				`CREATE INDEX IF NOT EXISTS idx_action_queue_status ON action_queue(status, created_at)`,
-				`CREATE TABLE IF NOT EXISTS recovery_artifacts (
-  artifact_identity TEXT PRIMARY KEY,
-  message_id TEXT NOT NULL,
-  account_id TEXT NOT NULL,
-  mailbox_id TEXT NOT NULL,
-  installation_id TEXT NOT NULL,
-  raw_sha256 TEXT NOT NULL,
-  raw_size INTEGER NOT NULL,
-  received_at INTEGER NOT NULL,
-  timeline_generation TEXT NOT NULL,
-  boot_epoch TEXT NOT NULL,
-  state_watermark TEXT NOT NULL,
-  receipt TEXT NOT NULL,
-  eligibility TEXT NOT NULL DEFAULT 'received',
-  verified_at INTEGER NOT NULL,
-  retained_until INTEGER,
-  status TEXT NOT NULL DEFAULT 'covered'
-)`,
-				`CREATE UNIQUE INDEX IF NOT EXISTS idx_recovery_artifacts_message ON recovery_artifacts(account_id, message_id, raw_sha256)`,
-				`CREATE INDEX IF NOT EXISTS idx_recovery_artifacts_received ON recovery_artifacts(received_at DESC)`,
-				`CREATE TABLE IF NOT EXISTS recovery_artifact_items (
-  artifact_identity TEXT NOT NULL,
-  item_id TEXT NOT NULL,
-  sha256 TEXT NOT NULL,
-  size INTEGER NOT NULL,
-  role TEXT NOT NULL,
-  PRIMARY KEY (artifact_identity, item_id),
-  FOREIGN KEY (artifact_identity) REFERENCES recovery_artifacts(artifact_identity) ON DELETE CASCADE
-)`,
-				`CREATE TABLE IF NOT EXISTS recovery_uploads (
-  artifact_identity TEXT NOT NULL,
-  incident_id TEXT NOT NULL,
-  session_id TEXT NOT NULL,
-  idempotency_key TEXT NOT NULL,
-  device_id TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending',
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY (artifact_identity, incident_id),
-  UNIQUE (session_id),
-  FOREIGN KEY (artifact_identity) REFERENCES recovery_artifacts(artifact_identity) ON DELETE CASCADE
-)`,
 				`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   id UNINDEXED, subject, body, addrs, tokenize = 'unicode61'
 )`,
@@ -205,6 +143,27 @@ export const MAIL_MIGRATION_MANIFEST: MailMigrationManifest = {
   checkpoint_version INTEGER NOT NULL DEFAULT 1
 )`,
 				`CREATE INDEX IF NOT EXISTS idx_attachment_transfers_account ON attachment_transfers(account_id, state)`,
+			],
+		},
+		{
+			id: 'mail-v3-attachments',
+			targetVersion: 3,
+			statements: [
+				`CREATE TABLE IF NOT EXISTS oc_attachments (
+  sha256 TEXT PRIMARY KEY, size INTEGER NOT NULL, created_at INTEGER NOT NULL
+)`,
+				`CREATE TABLE IF NOT EXISTS oc_attachment_chunks (
+  sha256 TEXT NOT NULL, offset INTEGER NOT NULL, bytes BLOB NOT NULL,
+  PRIMARY KEY(sha256,offset)
+)`,
+				`CREATE TABLE IF NOT EXISTS oc_attachment_writes (
+  sha256 TEXT PRIMARY KEY, size INTEGER NOT NULL,
+  next_offset INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+)`,
+				`CREATE TABLE IF NOT EXISTS oc_attachment_parts (
+  sha256 TEXT NOT NULL, offset INTEGER NOT NULL, bytes BLOB NOT NULL,
+  PRIMARY KEY(sha256,offset)
+)`,
 			],
 		},
 	],
@@ -272,110 +231,47 @@ export function planMigration(
 			return { kind: 'refused', reason: 'digest-mismatch' };
 		}
 	}
-	if (!Number.isSafeInteger(targetVersion)) return { kind: 'refused', reason: 'unknown-version' };
-	if (targetVersion > manifest.schemaVersion) return { kind: 'refused', reason: 'ahead-version' };
-	if (targetVersion < current.version) return { kind: 'refused', reason: 'downgrade' };
-	if (targetVersion > MAIL_SCHEMA_VERSION) return { kind: 'refused', reason: 'unknown-version' };
-
-	const steps: MailMigrationStep[] = [];
-	if (current.version < 1) {
-		const v1 = manifest.steps.find((step) => step.targetVersion === 1);
-		if (!v1) return { kind: 'refused', reason: 'unknown-version' };
-		steps.push(v1);
+	if (!Number.isSafeInteger(targetVersion) || targetVersion < 1 ||
+		!Number.isSafeInteger(current.version) || current.version < 0) {
+		return { kind: 'refused', reason: 'unknown-version' };
 	}
-	if (current.version < 2 && targetVersion >= 2) {
-		const v2 = manifest.steps.find((step) => step.targetVersion === 2);
-		if (!v2) return { kind: 'refused', reason: 'unknown-version' };
-		steps.push(v2);
+	if (targetVersion > MAIL_SCHEMA_VERSION || current.version > MAIL_SCHEMA_VERSION) {
+		return { kind: 'refused', reason: 'ahead-version' };
 	}
-	return { kind: 'ok', steps };
+	if (targetVersion < MAIL_SCHEMA_VERSION) return { kind: 'refused', reason: 'downgrade' };
+	return { kind: 'ok', steps: MAIL_MIGRATION_MANIFEST.steps.filter(step => step.targetVersion > current.version) };
 }
 
-/**
- * Detect the schema generation from the store's own `sqlite_master` DDL —
- * the same source the historical U6 probe used after PRAGMA reads were
- * rejected by shell gates. Fresh stores have no rows; versioned stores are
- * recognized by their newest migration's artifacts.
- *
- * E4-I Astra correction: v2 is reported ONLY when BOTH optional-work tables
- * exist. Detecting v2 from either table alone hid partially-migrated stores
- * (an interrupted v2 step) from recovery — the migration then replays and
- * completes instead of missing a table forever.
- */
+/** Diagnostic shape probe. Native code additionally checks the complete DDL
+ * and marker inside the upgrade transaction. This probe cannot authorize DDL. */
 export async function detectMailSchemaVersion(db: OfflineDbBridge): Promise<DetectedSchema> {
 	const rows = await db.query<{ name: string; sql: string | null }>(
 		'mail',
-		"SELECT name, sql FROM sqlite_master WHERE type IN ('table') AND name IN ('recovery_artifacts','optional_jobs','attachment_transfers')",
+		"SELECT name, sql FROM sqlite_master WHERE type='table' AND name IN ('messages','recovery_artifacts','optional_jobs','attachment_transfers','oc_attachments','oc_attachment_chunks','oc_attachment_writes','oc_attachment_parts')",
 	);
-	const names = new Set(rows.map((row) => row.name));
-	if (names.has('optional_jobs') && names.has('attachment_transfers')) {
-		return { version: MAIL_SCHEMA_VERSION };
+	const names = new Set(rows.map(row => row.name));
+	const v2 = names.has('optional_jobs') && names.has('attachment_transfers');
+	const cache = ['oc_attachments','oc_attachment_chunks','oc_attachment_writes','oc_attachment_parts'];
+	if (cache.some(name => names.has(name))) {
+		if (!v2 || !names.has('messages') || names.has('recovery_artifacts') || !cache.every(name => names.has(name))) {
+			throw new Error('incomplete mail schema');
+		}
+		const marker = await db.query<{ value: string }>('mail','SELECT value FROM meta_mail WHERE key=?',['schema_version']);
+		if (marker.length !== 1 || marker[0].value !== '3') throw new Error('unknown mail schema version');
+		return { version: 3 };
 	}
-	if (names.has('recovery_artifacts')) {
-		// A store at v1 (or an interrupted v2 with one optional table) replays
-		// the v2 step; every statement is idempotent IF NOT EXISTS.
-		return { version: 1 };
-	}
+	if (names.has('recovery_artifacts')) return { version: v2 ? 2 : 1 };
+	if (names.size) throw new Error('unknown mail schema');
 	return { version: 0 };
 }
 
-/**
- * Compose the one-shot authorized `execSchemaInit` SQL for shells without the
- * E4-I native entries. Idempotent statements make replays safe; a mid-batch
- * failure leaves earlier CREATEs applied and the gate unconsumed (retry stays
- * possible) exactly as the historical seam behaved.
- */
-export function legacySchemaInitSql(detected: DetectedSchema): string {
-	const plan = planMigration(detected, MAIL_SCHEMA_VERSION);
-	if (plan.kind === 'refused') {
-		throw new Error(`mail migrations: refused ${plan.reason} during legacy composition`);
+/** The host verifies and migrates before publishing an open connection. Ask
+ * for this exact version too, so a mismatched binding cannot silently proceed. */
+export async function applyMailMigrations(db: OfflineDbBridge) {
+	if (typeof db.migrateStore !== 'function') {
+		throw new Error('offline store init: authorized native migrateStore is required');
 	}
-	const statements: string[] = [];
-	for (const step of plan.steps) statements.push(...step.statements);
-	return statements.map((statement) => `${statement};`).join('\n');
-}
-
-export interface MigrationApplyResult {
-	version: number;
-	via: 'migrateStore' | 'execSchemaInit' | 'current';
-}
-
-/** True only when the bridge exposes the E4-I native migration entry. */
-export function nativeMigrationAvailable(db: OfflineDbBridge): boolean {
-	return typeof db.migrateStore === 'function';
-}
-
-/**
- * Apply the mail migrations through an authorized path ONLY:
- * native `migrateStore` (bundled manifest, installer/application-update trust
- * path), else the pre-existing one-shot `execSchemaInit` seam. DDL never
- * travels through `transactionBatch` — the frozen N66 batch contract
- * prohibits DDL there, and a conforming batch-only bridge would reject
- * initialization. A store already at the current version re-opens without
- * consuming the one-shot seam (no empty batch is ever issued); shells
- * without any authorized seam fail closed before any statement is issued.
- */
-export async function applyMailMigrations(db: OfflineDbBridge): Promise<MigrationApplyResult> {
-	const detected = await detectMailSchemaVersion(db);
-	if (typeof db.migrateStore === 'function') {
-		const result = await db.migrateStore('mail', MAIL_SCHEMA_VERSION);
-		return { version: result.version, via: 'migrateStore' };
-	}
-	if (detected.version >= MAIL_SCHEMA_VERSION) {
-		// E4-I Astra correction: an already-current store re-opens cleanly.
-		// Issuing the empty composed batch consumed the one-shot seam (and is
-		// rejected by the native entry), breaking every later reopen.
-		return { version: detected.version, via: 'current' };
-	}
-	if (typeof db.execSchemaInit !== 'function') {
-		throw new Error(
-			'offline store init: this shell does not expose the authorized schema-init seam ' +
-				'(db.execSchemaInit) nor the E4-I native migration entry (migrateStore); the ' +
-				'versioned mail migrations cannot run through ordinary exec (refused by the ' +
-				'sql guard) and never through transactionBatch, whose frozen contract ' +
-				'prohibits DDL.',
-		);
-	}
-	await db.execSchemaInit('mail', legacySchemaInitSql(detected));
-	return { version: MAIL_SCHEMA_VERSION, via: 'execSchemaInit' };
+	const result = await db.migrateStore('mail', MAIL_SCHEMA_VERSION);
+	if (result.version !== MAIL_SCHEMA_VERSION) throw new Error('unexpected native mail schema version');
+	return { version: result.version, via: 'migrateStore' as const };
 }
