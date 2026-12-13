@@ -163,11 +163,32 @@ async fn password_login_issues_a_verifiable_pair_for_the_proven_user() {
     .with_threat_gate(&db.dsn)
     .await
     .unwrap();
-    let resp = server
+    let rejected = server
         .handle(
             Request::post("/auth/login")
                 .body(body(
                     json!({"email":email,"password":"Password1!","uid":999999}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(rejected.status(), 400);
+    assert_eq!(
+        rejected.headers()["content-type"],
+        "application/problem+json"
+    );
+    let error = rejected.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&error).unwrap(),
+        json!({"type":"about:blank","title":"Bad Request","status":400,
+               "detail":"invalid JSON","instance":"/auth/login"})
+    );
+
+    let resp = server
+        .handle(
+            Request::post("/auth/login")
+                .body(body(
+                    json!({"email":email,"password":"Password1!"}).to_string(),
                 ))
                 .unwrap(),
         )

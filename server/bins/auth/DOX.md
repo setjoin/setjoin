@@ -31,9 +31,12 @@ A split HTTP node uses `AUTHSERVER_URL` and public verification keys. The
 
 Login accepts one complete UTF-8 JSON object. Require `email` and `password`,
 match option names exactly, and reject duplicates, unknown fields, invalid
-types and trailing bytes. OIDC parses form and query parameters together,
-rejecting duplicate names and malformed percent-encoded UTF-8 in browser,
-callback and token requests. Preserve OAuth error, cache and challenge headers.
+types and trailing bytes. A supplied `uid` returns 400. Refresh accepts only
+`refresh_token`, with the same decoder for request admission and rotation.
+A supplied `email` returns 400 and leaves the refresh family intact.
+OIDC browser, callback and token requests reject duplicate decoded parameter
+names and malformed percent-encoded UTF-8. Preserve OAuth error, cache and
+challenge headers.
 WebAuthn and OIDC failures omit PostgreSQL diagnostics. Credential proof
 alone supplies identity. Force-password-change returns a five-minute restricted
 JWT and no session. Ordinary login commits the refresh family first, then Go's
@@ -65,8 +68,9 @@ error, the whole request forwards before effects.
 The DB test common fixture installs the recorded synthetic Go key under the
 family advisory lock before listeners load, including fresh-schema runs. It
 never changes runtime key custody or the immutable recorded public key.
-Duplicate JSON map fields merge as in Go (null resets); an empty later
-`dpop_jwk` map cannot erase an earlier key during native #352 binding.
+Login rejects repeated `dpop_jwk` members and repeated keys inside the object.
+OIDC test loaders use a private temporary copy for each load. Their public
+output cannot overwrite the independent public fixture used for assertions.
 
 #333 token-slice wire recordings start in `tests/conformance/identity-token`;
 `token_oracle` exercises the front door and checks the observed identity requests.
@@ -145,14 +149,15 @@ and checks them against the returned secret before masking random ciphertext.
 
 `GET /device/policy` and `POST /device/checkin` (#341) are ON through the
 `rust-auth` upstream and take no JWT. Frozen `RequireDeviceHMAC` order: device_id
-(query `%d` scan, or one JSON value in a 64KiB body prefix) else 400; proof
+(query `%d` scan, or one complete JSON object within 64 KiB) else 400; proof
 headers, then a body that is
 read and, when empty, provably empty, then `DeviceResolver::verify_request`
 (HMAC over id:ts:method:URI:body-SHA256:nonce, ±5 min, revoked rows excluded,
 JWT-secret EK01 codec, nonce committed in its own statement) else 401 with
 one `device proof refused route= device_id= reason=` warn line (never proof
 material); then the handler (valid-proof HEAD → Go's JSON 405; decode error →
-400 after the nonce). Owner-approved security fix: more than 100 events → 400
+400 after the nonce). Check-in events are named JSON objects. Positional
+arrays cannot substitute for event records. More than 100 valid events → 400
 before any proof work. Policy reads `mdm_effective_policy`; check-in runs
 `rust_device_checkin` in one acknowledged receipt-free protocol transaction
 (`run_protocol_tx`, #473: no late commit, no `rust_operation_receipts` row,
@@ -465,6 +470,9 @@ mixed gateway namespace are ON in the bundled inventory. GET/HEAD gateway link
 aliases retain Go's 405 because auth registers POST only. Completed RP shapes
 have no return-to-Go switch. Login-time CA/device-trust prerequisites retain their
 existing #405/#351 owners before token exchange or any write (device proof is native, #350).
+`GET /auth/oidc/providers` lists public provider names with `no-store`.
+Login, callback, link and link completion parse the entire query before
+issuing a redirect or spending a link grant. A malformed query returns 400.
 The [RP contract](../../crates/domains/identity/RP.md) owns the guarded HTTPS,
 sealed assertion, profile/JIT/mapping, normalized fence and link semantics.
 
@@ -484,9 +492,10 @@ existing SP material. Invalid material warns and disables the registry, as Go;
 invalid registrations fail closed independently. `DB_ENCRYPTION_KEY` is bound
 as a pgcrypto parameter for this deployment-configuration read; an unscoped
 read cannot rely on a transaction-local GUC. The external IdP transport passed
-to `load_with_rp_http` also supplies SAML metadata HTTPS I/O. Signed Redirect and
-POST login use the [SAML profile](../../crates/domains/identity/SAML.md) and
-[immutable HTTP corpus](../../tests/conformance/identity-saml/README.md).
+to `load_with_rp_http` also supplies SAML metadata HTTPS I/O. The registry
+loads metadata at startup and reconciles it after subscribing to changes.
+The `saml_acs` tests verify both fetches and refused destinations separately.
+Signed Redirect and POST login use the [SAML profile](../../crates/domains/identity/SAML.md).
 
 `GET/HEAD /auth/identity-links` and `POST /auth/saml/{idp}/link` (#341) are
 native. List ownership comes from the verified session; query/body user IDs are
@@ -498,9 +507,10 @@ HTTP corpus validates ciphertext contents against the committed row before
 normalizing randomness. `rust_identity_saml.pg` covers the SQL transaction.
 
 Shared unlink (#341): `DELETE /auth/identity-links/{id}` uses fresh token-owned
-authority and the canonical reducer/receipt transaction. COMMIT ambiguity
-publishes no success. Detailed contracts and oracle evidence are in the identity
-SAML profile above.
+authority and accepts one complete JSON object with a nonempty `reason`
+string and no other fields. The 16 KiB limit includes trailing whitespace.
+Only the canonical reducer and its receipt transaction can detach a link.
+An ambiguous commit publishes no success.
 
 SSO revocation (#394, following #359): auth starts the SAML and OIDC RP
 `config_changed` listeners for their loaded registries before serving requests,

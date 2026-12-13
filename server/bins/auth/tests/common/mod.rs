@@ -1,9 +1,10 @@
 //! Use the same synthetic signing key for every fresh test account.
 //! Caller holds the family owner-connection advisory lock for the whole case.
 pub mod dpop;
+pub mod factors;
 pub mod http;
 pub mod listener;
-pub mod factors;
+pub mod oidc;
 pub use setjoin_conformance::identity::signing_key;
 
 #[allow(dead_code)]

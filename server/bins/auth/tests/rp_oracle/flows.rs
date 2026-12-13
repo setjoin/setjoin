@@ -261,6 +261,38 @@ pub(crate) async fn login_flow(env:&Env)->Result<Flow,Err>{
     Ok(values)
 }
 
+#[tokio::test]
+async fn providers_are_public_on_both_listeners() {
+    both("providers", json!({}), async |env, _| {
+        let watch = Watch::public(env).await?;
+        let path = "/auth/oidc/providers";
+        let headers = [("cookie", "access_token=unused")];
+        let (status, fields, raw) =
+            request(env.gw.addr, "GET", path, String::new(), &headers).await?;
+        assert_eq!(status, 200);
+        assert_eq!(fields["cache-control"], "no-store");
+        assert_eq!(fields["content-type"], "application/json");
+        let length = raw.len();
+        let body: Value = serde_json::from_str(&raw)?;
+        let entries = body["providers"].as_array().ok_or("missing providers")?;
+        assert_eq!(entries.len(), 2);
+        assert!(entries.contains(&json!({"name":"idfed2"})));
+        assert!(entries
+            .iter()
+            .all(|p| p.as_object().is_some_and(|o| o.len() == 1)
+                && p["name"].as_str().is_some_and(|name| !name.is_empty())));
+        let (status, fields, raw) =
+            request(env.gw.addr, "HEAD", path, String::new(), &headers).await?;
+        assert_eq!(status, 200);
+        assert_eq!(fields["cache-control"], "no-store");
+        assert_eq!(fields["content-length"], length.to_string());
+        assert!(raw.is_empty());
+        watch.unchanged(env).await
+    })
+    .await
+    .unwrap();
+}
+
 pub(crate) async fn login(kind:&str)->Result<(),Err>{
     both(kind,json!({}),async|env,kind|{
         let watch=Watch::public(env).await?;

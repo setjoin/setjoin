@@ -78,9 +78,13 @@ COMMIT acknowledgement allows publication of the encrypted root-path flow and
 signed AuthnRequest. An unknown outcome returns 503/operation ID with neither
 cookie nor redirect. The OIDC callback still rejects a SAML-kind flow; the ACS completes it with
 `open_saml` and `rust_identity_saml_link_finish`.
+The same-site `GET /auth/saml/{idp}/link/complete` rejects repeated
+query names and malformed UTF-8 before consuming a held assertion.
 
 Shared unlink requires fresh AAL2 and CSRF admission before decoding the target
-and the first JSON value (16KiB, Go field folding and trailing-value behavior).
+and a complete JSON object with exactly one nonempty `reason` string.
+The 16 KiB limit covers every byte. Unknown fields, duplicate keys, extra
+values and oversized requests return 400 before the reducer runs.
 `identity_links::unlink` uses the verified session owner on the user-scoped
 app credential; the `SECURITY DEFINER` canonical reducer requires the verified
 actor and owns all effects. Its private receipt commits

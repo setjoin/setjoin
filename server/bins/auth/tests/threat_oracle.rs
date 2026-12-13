@@ -2717,7 +2717,7 @@ async fn native_read_and_preflight_routes_leave_policy_state_unchanged() -> Resu
     let n=native_open("GOFREE349B-public",true,&[]).await?;
     let from=ip(167);
     let ips=[from.to_string()];
-    let cfg=oidc_test_cfg(&n.db,Preset::Off)?;
+    let (cfg, _op_dir) = oidc_test_cfg(&n.db, Preset::Off)?;
     let signing=p256::ecdsa::SigningKey::from_slice(&URL_SAFE_NO_PAD.decode(&cfg.vapid_private_key)?)?;
     let key=URL_SAFE_NO_PAD.encode(signing.verifying_key().to_sec1_point(false).as_bytes());
     let server=serve(native_server(&n.db,cfg).await?).await?;
@@ -2759,17 +2759,14 @@ async fn native_read_and_preflight_routes_leave_policy_state_unchanged() -> Resu
     result.and(native_close(n,&ips).await)
 }
 
-fn oidc_test_cfg(db: &Db, preset: Preset) -> Result<Config, Err> {
+fn oidc_test_cfg(db: &Db, preset: Preset) -> Result<(Config, tempfile::TempDir), Err> {
     let mut cfg = rust_config(db, preset)?;
     cfg.db_encryption_key = ENC.into();
     cfg.vapid_private_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE".into();
-    let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/conformance/identity-oidc");
     cfg.oidc_enabled = true;
     cfg.oidc_hostname = "auth.idfed1.test".into();
-    cfg.oidc_private_key = corpus.join("op-private.pem").to_str().unwrap().into();
-    cfg.oidc_public_key = corpus.join("op-public.pem").to_str().unwrap().into();
-    Ok(cfg)
+    let op_dir = crate::common::oidc::configure(&mut cfg);
+    Ok((cfg, op_dir))
 }
 
 #[tokio::test]
@@ -2779,7 +2776,7 @@ async fn native_349b_missing_gate_refuses_every_newly_admitted_route() {
         .await
         .unwrap();
     let result = async {
-        let cfg = oidc_test_cfg(&n.db, Preset::Off)?;
+        let (cfg, _op_dir) = oidc_test_cfg(&n.db, Preset::Off)?;
         let exec = setjoin_pg::AppPool::from_dsn(n.db.app_dsn(), 4)
             .map_err(|e| e.0)?;
         let server = AuthServer::load(exec, cfg).await?;
@@ -2863,8 +2860,7 @@ async fn native_349b_with_user_id_and_unwrapped_rate_limit_parity() {
     let result = async {
         clear_state(&n.c, &ips, &n.fx.email).await?;
         purge_349b_user_rows(&n.c, n.fx.a.user).await?;
-        let cfg =
-            oidc_test_cfg(&n.db, Preset::Threat)?;
+        let (cfg, _op_dir) = oidc_test_cfg(&n.db, Preset::Threat)?;
         let server = serve(native_server(&n.db, cfg).await?).await?;
 
         let secret = fixture_secret();
@@ -3153,8 +3149,7 @@ async fn native_349b_ip_block_rate_limit_and_preflight_forward_on_new_routes() {
     let ips: Vec<String> = (156u8..=166).map(|o| format!("127.0.0.{o}")).collect();
     let result = async {
         clear_state(&n.c, &ips, &n.fx.email).await?;
-        let cfg =
-            oidc_test_cfg(&n.db, Preset::Threat)?;
+        let (cfg, _op_dir) = oidc_test_cfg(&n.db, Preset::Threat)?;
         let server = serve(native_server(&n.db, cfg).await?).await?;
 
         // A. IP block across newly admitted routes.

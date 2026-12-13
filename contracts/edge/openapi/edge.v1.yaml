@@ -11713,6 +11713,90 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Auth.MfaReauthRequest'
+  /auth/oidc/link/complete:
+    get:
+      operationId: AuthApi_completeOidcLink
+      description: Finish an OIDC link in the same browser session that initiated it.
+      parameters:
+        - name: provider
+          in: query
+          required: true
+          schema:
+            type: string
+          explode: false
+        - name: token
+          in: query
+          required: true
+          schema:
+            type: string
+          explode: false
+      responses:
+        '303':
+          description: Redirection
+          headers:
+            Location:
+              required: true
+              schema:
+                type: string
+          content:
+            text/html:
+              schema:
+                type: string
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '422':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          headers:
+            X-Operation-ID:
+              required: false
+              schema:
+                type: string
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Auth
   /auth/oidc/op/complete:
     post:
       operationId: AuthApi_completeOidcAuthorization
@@ -11776,6 +11860,32 @@ paths:
           application/x-www-form-urlencoded:
             schema:
               $ref: '#/components/schemas/Auth.OidcCompletionForm'
+  /auth/oidc/providers:
+    get:
+      operationId: AuthApi_listOidcProviders
+      description: List the configured OIDC provider names for the sign-in screen.
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Auth.OidcProviderList'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Auth
   /auth/password-policy:
     get:
       operationId: AuthApi_getPasswordPolicy
@@ -11895,6 +12005,89 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Auth.AuthRefreshRequest'
+  /auth/saml/{idp}/link/complete:
+    get:
+      operationId: AuthApi_completeSamlLink
+      description: Finish a SAML link in the same browser session that initiated it.
+      parameters:
+        - name: idp
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: token
+          in: query
+          required: true
+          schema:
+            type: string
+          explode: false
+      responses:
+        '303':
+          description: Redirection
+          headers:
+            Location:
+              required: true
+              schema:
+                type: string
+          content:
+            text/html:
+              schema:
+                type: string
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '422':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          headers:
+            X-Operation-ID:
+              required: false
+              schema:
+                type: string
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Auth
   /auth/totp/confirm:
     post:
       operationId: AuthApi_confirmTotp
@@ -15993,6 +16186,22 @@ components:
         csrf:
           type: string
           description: Token from the confirmation form, bound to this request and browser session.
+    Auth.OidcProvider:
+      type: object
+      required:
+        - name
+      properties:
+        name:
+          type: string
+    Auth.OidcProviderList:
+      type: object
+      required:
+        - providers
+      properties:
+        providers:
+          type: array
+          items:
+            $ref: '#/components/schemas/Auth.OidcProvider'
     Auth.PasskeyCredential:
       type: object
       required:

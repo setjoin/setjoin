@@ -8,7 +8,8 @@
 	import { logger } from '$lib/logger';
 	import { onMount, onDestroy } from 'svelte';
 	import { t } from '$lib/i18n';
-	import { httpRequest, typedFetch } from '$lib/http';
+	import { typedFetch } from '$lib/http';
+	import { createEdgeClient } from '$lib/edge/client';
 	import { parseOIDCOPContinuation } from '$lib/auth/oidcContinue';
 
 	// D-I.3: show a flash when redirected here after secure-account
@@ -109,14 +110,12 @@
 
 		// #331: discover configured OIDC providers so each SSO button targets ?provider=<name>.
 		try {
-			const pr = await httpRequest('/auth/oidc/providers', { loginRedirect: null });
-			if (pr.ok) {
-				const pd = await pr.json() as { providers?: Array<{ name?: unknown }> };
-				if (Array.isArray(pd.providers)) {
-					oidcProviders = pd.providers
-						.filter((p): p is { name: string } => typeof p?.name === 'string' && p.name.trim().length > 0)
-						.map((p) => ({ name: p.name }));
-				}
+			const discoveryClient = createEdgeClient({ loginRedirect: null });
+			const { data } = await discoveryClient.GET('/auth/oidc/providers');
+			if (Array.isArray(data?.providers)) {
+				oidcProviders = data.providers
+					.filter((p) => typeof p?.name === 'string' && p.name.trim().length > 0)
+					.map((p) => ({ name: p.name }));
 			}
 		} catch { /* fail-open — omit OIDC buttons when unavailable */ }
 	});

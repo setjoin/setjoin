@@ -4479,6 +4479,16 @@ pub struct OidcCompletionForm {
     pub csrf: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OidcProvider {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OidcProviderList {
+    pub providers: Vec<OidcProvider>,
+}
+
 /// Generic acknowledgement payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OkStatus {
@@ -5882,10 +5892,13 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("POST", "/auth/mfa/possession/webauthn/begin"),
     ("POST", "/auth/mfa/possession/webauthn/finish"),
     ("POST", "/auth/mfa/reauth"),
+    ("GET", "/auth/oidc/link/complete"),
     ("POST", "/auth/oidc/op/complete"),
+    ("GET", "/auth/oidc/providers"),
     ("GET", "/auth/password-policy"),
     ("POST", "/auth/push/status"),
     ("POST", "/auth/refresh"),
+    ("GET", "/auth/saml/{idp}/link/complete"),
     ("POST", "/auth/totp/confirm"),
     ("POST", "/auth/totp/enroll/confirm"),
     ("POST", "/auth/totp/enroll/setup"),

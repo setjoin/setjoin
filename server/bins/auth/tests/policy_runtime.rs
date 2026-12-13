@@ -204,7 +204,6 @@ async fn ca_listener_with_listen_hub_receives_ca_and_group_notifications() {
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
     use std::net::SocketAddr;
-    use std::path::Path;
     use std::sync::Mutex;
 
     const OIDC_ISSUER: &str = "https://idp.calistener.test";
@@ -218,14 +217,8 @@ async fn ca_listener_with_listen_hub_receives_ca_and_group_notifications() {
     }
     impl FakeOidcHttp {
         fn new() -> Self {
-            let op = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../tests/conformance/identity-oidc");
             Self {
-                key: setjoin_identity::oidc::SigningKey::load(
-                    op.join("op-private.pem").to_str().unwrap(),
-                    op.join("op-public.pem").to_str().unwrap(),
-                )
-                .unwrap(),
+                key: crate::common::oidc::signing_key().unwrap(),
                 codes: Mutex::new(BTreeMap::new()),
             }
         }

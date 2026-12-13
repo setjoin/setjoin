@@ -82,8 +82,7 @@ impl Env {
         cfg.worker_dsn=Some(db.worker_dsn().to_owned());
         cfg.oidc_enabled = true;
         cfg.oidc_hostname = "auth.idfed1.test".into();
-        cfg.oidc_private_key = corpus().join("op-private.pem").to_str().unwrap().into();
-        cfg.oidc_public_key = corpus().join("op-public.pem").to_str().unwrap().into();
+        let _op_dir = crate::common::oidc::configure(&mut cfg);
         let pool=setjoin_pg::AppPool::from_dsn(db.app_dsn(),4).map_err(|e|e.0)?;
         let auth=auth_server(Arc::new(AuthServer::load(pool,cfg).await?.with_threat_gate(db.worker_dsn()).await?)).await;
         let gw=gateway(auth.addr,public).await;

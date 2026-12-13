@@ -155,8 +155,7 @@ impl AuthServer {
     }
 
     /// Divergence `threat-username-handler-decode` (F1): the lockout/spray username
-    /// is exactly what the route's handler decodes (Go's first-value decode, trailing
-    /// data tolerated), never a separate whole-body Unmarshal. Divergence
+    /// is exactly what the route's handler decodes from a complete document. Divergence
     /// `refresh-username-verified-token` (F2): refresh keys only the verified token.
     fn threat_username(&self, route: Route, raw: &[u8]) -> String {
         match route {
@@ -170,10 +169,7 @@ impl AuthServer {
     /// The `email` claim of a refresh token that verifies (signature, issuer,
     /// `typ=refresh`), as the refresh handler checks it; "" otherwise.
     fn refresh_username(&self, raw: &[u8]) -> String {
-        let token = ingress::fields(raw, &["refresh_token"])
-            .ok()
-            .and_then(|f| f.get("refresh_token").cloned())
-            .unwrap_or_default();
+        let token = ingress::refresh_token(raw).unwrap_or_default();
         if token.is_empty() {
             return String::new();
         }
