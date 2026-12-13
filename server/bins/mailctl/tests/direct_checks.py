@@ -191,12 +191,12 @@ def verify(case, got):
     name = case["name"]
     effects = got["database_effects"].copy()
     applied = name in {"schema-apply", "schema-yes"}
-    assert effects.pop("schema_added") == ([SCHEMA_LATEST] if applied else []), (
-        "migration count or version"
-    )
-    assert effects.pop("schema_removed") == [], "lost migration"
-    if "files" in case:
-        assert effects.pop("host_unchanged"), "input files or modes changed"
+    if effects.pop("schema_added") != ([SCHEMA_LATEST] if applied else []):
+        raise AssertionError("migration count or version")
+    if effects.pop("schema_removed") != []:
+        raise AssertionError("lost migration")
+    if "files" in case and not effects.pop("host_unchanged"):
+        raise AssertionError("input files or modes changed")
     command = case["args"][0]
     tables = (
         effects.pop("tables")

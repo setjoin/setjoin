@@ -132,7 +132,8 @@ def created(requested, tables, effects):
     operator = only("users")
     user = positive(operator["id"])
     # Password verification already ran against the saved row in the fixture.
-    assert operator.pop("password_hash")
+    if not operator.pop("password_hash"):
+        raise AssertionError("administrator password hash missing")
     principal = {
         "email": email,
         "enabled": True,
