@@ -542,7 +542,7 @@ async fn step(
             )
             .await
             .map_err(|err| anyhow!("RLS preflight failed: {err}"))?;
-            let rls_errors = rls_report.fail_closed_errors(true);
+            let rls_errors = rls_report.fail_closed_errors();
             ensure!(
                 rls_errors.is_empty(),
                 "RLS preflight failed (Release N+1 fail-closed): {}",

@@ -70,3 +70,77 @@ fn a_malformed_version_identifies_the_offending_file() -> io::Result<()> {
     assert!(error.to_string().contains("Vbroken__entry.sql"));
     Ok(())
 }
+
+#[test]
+fn migration_cannot_end_the_callers_transaction() -> io::Result<()> {
+    let root = source_tree()?;
+    let path = root.path().join("sql/dbschema/V002__transaction.sql");
+    fs::write(path, "SELECT 1; /* nested /* COMMIT; */ comment */ COMMIT; SELECT 2;")?;
+    let error = generator::migration_source(root.path()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("V002__transaction.sql"));
+    Ok(())
+}
+
+#[test]
+fn removes_exactly_one_outer_pair_and_keeps_body_bytes() {
+    let body = "\r\n/* BEGIN /* without END */; */\r\n\
+        DO $fn$ BEGIN PERFORM 'COMMIT;'; END $fn$;\r\n\
+        SELECT 'BEGIN; 結束', \"COMMIT\"; -- ROLLBACK;\n";
+    let wrapped = format!("/* 前言 */ BeGiN /* x */;{body}cOmMiT; -- trailer");
+    let (start, end) = generator::migration::execution_range(&wrapped).unwrap();
+    assert_eq!(&wrapped[start..end], body);
+    assert_eq!(generator::migration::execution_range(body), Ok((0, body.len())));
+}
+
+#[test]
+fn rejects_unbalanced_framing_and_nontransactional_work() {
+    for sql in [
+        "BEGIN; SELECT 1;",
+        "SELECT 1; COMMIT;",
+        "BEGIN; BEGIN; SELECT 1; COMMIT; COMMIT;",
+        "BEGIN; SELECT 1; COMMIT; SELECT 2;",
+        "SELECT 1; END TRANSACTION;",
+        "START TRANSACTION; SELECT 1; END;",
+        "ROLLBACK WORK;",
+        "SAVEPOINT x;",
+        "ABORT;",
+        "PREPARE TRANSACTION 'x';",
+        "BEGIN; COMMIT;",
+        "ALTER SYSTEM SET search_path = public;",
+        "VACUUM;",
+        "CREATE INDEX CONCURRENTLY ix ON t(c);",
+        "CREATE DATABASE x;",
+        "DROP TABLESPACE t;",
+        "ALTER TYPE t ADD VALUE 'x';",
+        "CALL worker();",
+        "SELECT $$unterminated",
+    ] {
+        assert!(generator::migration::execution_range(sql).is_err(), "{sql}");
+    }
+}
+
+#[test]
+fn historical_ledger_gaps_are_not_migrations() {
+    use setjoin_schema::{compare_ledger, migration_body, MIGRATIONS};
+    let mut versions: Vec<i32> = (1..=334).filter(|v| !matches!(v, 136 | 228 | 230 | 231)).collect();
+    let prefix = compare_ledger(&versions[..135]).unwrap();
+    assert_eq!(prefix.current, 135);
+    assert!(prefix.pending[0].starts_with("V137__"));
+    assert!(compare_ledger(&[]).is_err());
+    assert!(compare_ledger(&[1, 2, 2]).is_err());
+    assert!(compare_ledger(&[1, 3, 2]).is_err());
+    assert!(compare_ledger(&[1, 999999]).is_err());
+    assert!(compare_ledger(&versions).is_ok());
+    versions.insert(135, 136);
+    assert!(compare_ledger(&versions).is_err());
+    assert!(migration_body(1).is_none());
+    assert!(migration_body(136).is_none());
+    for &(version, name, sql) in &MIGRATIONS[1..] {
+        let body = migration_body(version).unwrap();
+        assert!(!body.is_empty() && sql.contains(body), "{name}");
+        if matches!(version, 48 | 286..=289 | 297..=301 | 303..=306 | 321..=332) {
+            assert_ne!(body.len(), sql.len(), "{name}");
+        }
+    }
+}

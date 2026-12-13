@@ -6476,6 +6476,7 @@ dependencies = [
 name = "setjoin-schema"
 version = "0.0.0"
 dependencies = [
+ "sqlparser",
  "tempfile",
 ]
 

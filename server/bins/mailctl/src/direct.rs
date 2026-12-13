@@ -1,5 +1,5 @@
 //! Local operator CLI: database authorities and process behavior.
-use setjoin_pg::operator::OperatorConnection;
+use setjoin_pg::operator::{LockedSchema, OperatorConnection};
 use std::collections::BTreeMap;
 mod bootstrap;
 mod push;
@@ -32,6 +32,33 @@ async fn database(owner: bool) -> Result<OperatorConnection, String> {
         else { "DB_DSN environment variable is required" }.to_owned()
     })?;
     OperatorConnection::connect(&dsn).await
+}
+
+/// A split credential store may also carry a pooled owner endpoint. Only
+/// the explicit direct owner tier is eligible when both are configured.
+fn owner_input() -> Result<(String, String), String> {
+    let direct = env("DB_DIRECT_OWNER_DSN");
+    let pooled = env("DB_OWNER_DSN");
+    let selected = if direct.is_empty() { &pooled } else { &direct };
+    if selected.is_empty() {
+        return Err("schema changes require a direct DB_OWNER_DSN or DB_DIRECT_OWNER_DSN".into());
+    }
+    let database = setjoin_pg::operator::schema_database(selected)?;
+    if !pooled.is_empty() && !direct.is_empty() && setjoin_pg::operator::schema_database(&pooled)? != database {
+        return Err("DB_DIRECT_OWNER_DSN and DB_OWNER_DSN target different databases".into());
+    }
+    Ok((selected.clone(), database))
+}
+
+pub(crate) async fn lock_owner() -> Result<LockedSchema, String> {
+    let (dsn, database) = owner_input()?;
+    for (key, role) in [("DB_DSN", "setjoin_app"), ("DB_WORKER_DSN", "setjoin_worker")] {
+        let value = env(key);
+        if !value.is_empty() && setjoin_pg::rls_preflight::dsn_username(&value).as_deref() != Some(role) {
+            return Err(format!("{key} must use the separate {role} role"));
+        }
+    }
+    OperatorConnection::connect(&dsn).await?.lock_schema(&database).await
 }
 
 pub fn run(cmd: &str, action: &str, args: &[String]) -> i32 {
@@ -77,30 +104,20 @@ async fn execute(cmd: &str, action: &str, args: &[String]) -> Result<i32, String
         ("search", _) => search::execute(action, args).await,
         ("schema", "apply") => {
             let fs = crate::flags::parse("schema apply", args, &[], &["yes", "y"], false);
-            let mut db = database(true).await?;
-            let current: i32 = match db
-                .query(
-                    "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-                    &[],
-                )
-                .await
-            {
-                Ok(rows) => rows[0].get(0),
-                Err(e) if e.ends_with("(SQLSTATE 42P01)") => 0,
-                Err(e) => return Err(format!("reading schema version: {e}")),
-            };
-            let expected = MIGRATIONS.last().unwrap().0;
-            if current == 0 {
-                return Err("database has no baseline (schema version 0) — load it first:\n  prod: deploy/scripts/install.sh\n  dev:  bash scripts/load-test-schema.sh\nthen re-run 'mailctl schema apply' for the forward migrations".into());
+            if !fs.positional.is_empty() {
+                return Err("schema apply does not accept positional arguments".into());
             }
-            let pending: Vec<_> = MIGRATIONS.iter().filter(|m| m.0 > current).collect();
+            let mut db = lock_owner().await?;
+            let state = db.ledger().await?;
+            let (current, expected, pending) = (state.current, state.expected, state.pending);
             if pending.is_empty() {
+                db.provision_and_verify().await?;
                 println!("database schema is up to date (version {current})");
                 return Ok(0);
             }
             println!(
                 "pending (current={current} → target={expected}): {}",
-                pending.iter().map(|m| m.1).collect::<Vec<_>>().join(", ")
+                pending.join(", ")
             );
             let opts = crate::Options {
                 json: false,
@@ -112,44 +129,27 @@ async fn execute(cmd: &str, action: &str, args: &[String]) -> Result<i32, String
                 pending.len()
             ))
             .map_err(|_| "aborted")?;
-            for (.., name, sql) in pending {
-                db.apply_migration(name, sql).await?;
+            for &(version, name, _) in &MIGRATIONS[MIGRATIONS.len() - pending.len()..] {
+                db.apply_batch(&[version], None, |_| Ok(())).await?;
                 println!("  applied {name}");
             }
-            // Wave 1.7 (#545): owner-safe post-migration role/grant & ARCH-018 scope-helper pass.
-            setjoin_pg::rls_preflight::provision_roles_and_verify_operator(&mut db, None).await?;
+            db.provision_and_verify().await?;
             println!("database schema is now at version {expected}");
             Ok(0)
         }
         ("schema", "check") => {
             let fs = crate::flags::parse("schema check", args, &[], &["json"], false);
             let db = database(true).await?;
-            let current: i32 = match db
-                .query(
-                    "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-                    &[],
-                )
-                .await
-            {
-                Ok(rows) => rows[0].get(0),
-                Err(e) if e.ends_with("(SQLSTATE 42P01)") => 0,
-                Err(e) => return Err(format!("reading schema version: {e}")),
-            };
-            let expected = MIGRATIONS.last().unwrap().0;
-            let pending: Vec<_> = MIGRATIONS
-                .iter()
-                .filter(|m| m.0 > current)
-                .map(|m| m.1)
-                .collect();
+            let setjoin_schema::SchemaState { current, expected, pending } = db.schema_status().await?;
             let advisory = rls::advisory_check(&db).await;
             if fs.boolean("json") {
                 println!(
                     "{}",
-                    serde_json::json!({"current":current,"expected":expected,"pending":pending,"up_to_date":current>=expected})
+                    serde_json::json!({"current":current,"expected":expected,"pending":pending,"up_to_date":current==expected})
                 );
             } else {
                 println!("database schema version: current={current} expected={expected}");
-                if current >= expected {
+                if current == expected {
                     println!("up to date");
                 } else {
                     println!(
@@ -159,7 +159,7 @@ async fn execute(cmd: &str, action: &str, args: &[String]) -> Result<i32, String
                     );
                 }
                 if let Some(report) = advisory {
-                    let failures = report.fail_closed_errors(false);
+                    let failures = report.fail_closed_errors();
                     if !failures.is_empty() {
                         eprintln!(
                             "ERROR: native-RLS preflight reported {} failure(s) (server will refuse to start) — run 'mailctl schema preflight' for details",
@@ -168,7 +168,7 @@ async fn execute(cmd: &str, action: &str, args: &[String]) -> Result<i32, String
                     }
                 }
             }
-            Ok(if current >= expected { 0 } else { 1 })
+            Ok(if current == expected { 0 } else { 1 })
         }
         ("schema", "preflight") => rls::preflight(args).await,
         ("schema", "provision-roles") => rls::provision_roles(args).await,
