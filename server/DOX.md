@@ -338,6 +338,10 @@ Manual dispatch accepts `shards` (1–12, default 8), `jobs` (default 4)
 and `filter`. A nonempty nextest filter requests one diagnostic job.
 Only a full dispatch can supply a passing full-lane result.
 
+Hosted workspace tests use [pinned live DAV clients](tests/conformance/DOX.md#live-dav-clients).
+Install them inside the lane container before requesting either DAV session.
+The hosted runner discards the Python environment with the test job.
+
 1. The build creates an instrumented `cargo nextest archive` and an unfiltered
    test list. [Shard planning](../scripts/ci/lane-shard-plan.py) assigns
    each binary and test selector to one shard. CI checks the
