@@ -21,7 +21,7 @@ function nativeBridge(deviceId: number | undefined, wipe = vi.fn().mockResolvedV
 	window.setjoinNative = {
 		// version: BRIDGE_VERSION — the native facade asserts the whole-bridge
 		// version contract, so the fixture declares the compiled-against version.
-		version: 1, capabilities: ['mailDb', 'secureStore'],
+		version: 2, capabilities: ['mailDb', 'secureStore'],
 		secureStore: {
 			get: async (k: string) => (k === 'device_id' && deviceId != null ? String(deviceId) : null),
 			set: async () => {}, remove: async () => {},

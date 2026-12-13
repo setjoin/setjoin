@@ -24,7 +24,7 @@ use setjoin_admin_adapters::{
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_http_adapters::TrustedProxies;
 use setjoin_pg::AppPool;
-use setjoin_worker_adapters::recovery_worker::ObjectStore;
+use setjoin_worker_adapters::blob_store::ObjectStore;
 use setjoind::{Config, Gateway, RouteTable};
 use std::future::Future;
 use std::pin::Pin;

@@ -60,7 +60,6 @@ export default defineConfig({
 		{
 			name: 'admin-chromium',
 			testMatch: [
-				'mail-recovery.visual.spec.ts',
 				'feature-registry.visual.spec.ts',
 				'transactional-updater.visual.spec.ts',
 				'design-system-patterns.spec.ts',

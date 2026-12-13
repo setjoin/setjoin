@@ -9,7 +9,7 @@ use hyper::Request;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{json, Value};
 use setjoin_conformance::{check, fixture, harness::Db};
-use setjoin_worker_adapters::recovery_worker::S3Store;
+use setjoin_worker_adapters::blob_store::S3Store;
 use sha2::{Digest, Sha256};
 use std::{ffi::OsString, sync::Arc};
 use tokio_postgres::Client;

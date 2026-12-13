@@ -38,8 +38,6 @@ ContactGroup/expand	urn:ietf:params:jmap:contacts	contacts	personal
 ContactGroup/get	urn:ietf:params:jmap:contacts	contacts	personal
 ContactGroup/query	urn:ietf:params:jmap:contacts	contacts	personal
 ContactGroup/set	urn:ietf:params:jmap:contacts	contacts	personal
-Continuity/get	urn:ietf:params:jmap:mail		read
-Continuity/present	urn:ietf:params:jmap:mail		read
 Core/echo	urn:ietf:params:jmap:core		personal
 Email/bundles	urn:ietf:params:jmap:mail		read
 Email/changes	urn:ietf:params:jmap:mail		read
@@ -50,7 +48,6 @@ Email/nudges	urn:ietf:params:jmap:mail		read
 Email/purge	urn:ietf:params:jmap:mail		mutate
 Email/query	urn:ietf:params:jmap:mail		read
 Email/recover	urn:ietf:params:jmap:mail		mutate
-Email/recoveryReceipt	urn:ietf:params:jmap:mail		read
 Email/set	urn:ietf:params:jmap:mail		mutate
 EmailSubmission/cancel	urn:ietf:params:jmap:submission		submit
 EmailSubmission/get	urn:ietf:params:jmap:submission		submit

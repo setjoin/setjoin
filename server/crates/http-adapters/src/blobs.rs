@@ -10,7 +10,7 @@ use setjoin_authz::{
 use setjoin_blobs::http::blobs::{matches_blob_route, serve_blob, upload_blob, BlobHttpStore};
 use setjoin_pg::{AppPool, CommandOutcome, StatementFailure, Type, WorkerPool};
 
-use crate::{recovery_worker::S3Store, Body, BoxFuture, Intercept, RequestContext};
+use crate::{blob_store::S3Store, Body, BoxFuture, Intercept, RequestContext};
 
 pub struct BlobCommands<K: KeySource> {
     pub exec: AppPool,
@@ -30,6 +30,23 @@ impl<K: KeySource + 'static> Intercept for BlobRoute<K> {
 
     fn matches(&self, req: &Request<Body>) -> bool {
         matches_blob_route(req.method(), req.uri().path())
+    }
+
+    fn admits_member(&self, headers: hyper::HeaderMap, _scheme: &'static str) -> BoxFuture<bool> {
+        let commands = self.0.clone();
+        Box::pin(async move {
+            setjoin_authz::admit(
+                &commands.exec,
+                &commands.keys,
+                &commands.issuer,
+                &headers,
+                "GET",
+                "/api/blobs",
+                setjoin_authz::Scope::Member,
+            )
+            .await
+            .is_ok()
+        })
     }
 
     fn handle(&self, req: Request<Body>, ctx: RequestContext) -> BoxFuture<Response<Body>> {

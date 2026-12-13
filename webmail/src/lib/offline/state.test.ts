@@ -4,7 +4,7 @@ describe('offline state', () => {
 	let offline: typeof import('./state.svelte').offline;
 	beforeEach(async () => {
 		vi.resetModules();
-		(window as never as { setjoinNative: { db: object } }).setjoinNative = { db: {} };
+		(window as unknown as { setjoinNative: object }).setjoinNative = { version: 2, capabilities: ['mailDb'], db: {} };
 		offline = (await import('./state.svelte')).offline;
 		offline.featureEnabled = false;
 		offline.capsAllowed = false;

@@ -11,7 +11,7 @@ use setjoin_http_adapters::{
     blobs::{BlobCommands, BlobRoute},
     jmap::jwks::Jwks,
 };
-use setjoin_worker_adapters::recovery_worker::S3Store;
+use setjoin_worker_adapters::blob_store::S3Store;
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},

@@ -106,12 +106,6 @@ export const CAPABILITIES: CapabilityCap[] = [
     page: "System",
   },
   {
-    perm: "system.recovery",
-    label: "Client-assisted mail recovery",
-    console: "access",
-    page: "Recovery",
-  },
-  {
     perm: "backup.write",
     label: "Backups",
     console: "system",

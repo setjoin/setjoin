@@ -1170,26 +1170,12 @@ AUDITED_READ_INFRA_FILES = {
 }
 
 # Closed contract-ID allowlist for `SqlScope::MailboxAuditedRead`: only the
-# reviewed audited-read / continuity-receipt contracts reachable from
-# `ReadCapability` may carry this scope. Adding any new contract requires
-# explicit review of its side effects.
-AUDITED_READ_ALLOWED_CONTRACT_IDS = {
-    "jmap.email_get",
-    "jmap.http_blob_recovery_context",
-    "jmap.http_blob_recovery_receipt_contexts",
-    "jmap.family.continuity_context_issue",
-    "jmap.family.continuity_client_witness_record",
-}
+# reviewed audited reads reachable from `ReadCapability` may carry this scope.
+# Adding any new contract requires explicit review of its side effects.
+AUDITED_READ_ALLOWED_CONTRACT_IDS = {"jmap.email_get"}
 
-# Only audited-read / continuity-receipt reducers whose side effects are
-# strictly read-auditing or continuity-context/witness recording may be invoked
-# under `SqlScope::MailboxAuditedRead` (which is reachable from `ReadCapability`).
-AUDITED_READ_ALLOWED_FNS = {
-    "jmap_email_get",
-    "continuity_recovery_receipt_context",
-    "continuity_context_issue",
-    "continuity_client_witness_record",
-}
+# Only read auditing may have side effects under SqlScope::MailboxAuditedRead.
+AUDITED_READ_ALLOWED_FNS = {"jmap_email_get"}
 
 FORBIDDEN_AUDITED_READ_DML_RE = re.compile(
     r"\b(?:UPDATE|DELETE|TRUNCATE|DROP|ALTER|CREATE|GRANT|REVOKE|MERGE)\b",

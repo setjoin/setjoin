@@ -1,8 +1,6 @@
-//! F08 updates, deploy wizard, air-gapped bundles, recovery admin, and server upgrades (#684).
+//! F08 updates, deploy wizard, air-gapped bundles, and server upgrades (#684).
 use super::{
-    airgap, deploy, language,
-    recovery_admin::{self, Kind as RecoveryKind, RecoveryAdminStore},
-    render, segment_path, unknown_outcome,
+    airgap, deploy, language, render, segment_path, unknown_outcome,
     upgrades::{self, Kind},
     Body, BoxFuture, RequestContext,
 };
@@ -43,7 +41,6 @@ pub enum Action {
     UpdatesDevices,
     UpdatesPush,
     Upgrade(Kind),
-    Recovery(RecoveryKind),
     Appcast,
     AirgapFile,
     AirgapUpload,
@@ -55,7 +52,7 @@ pub enum Action {
 pub fn action(method: &Method, path: &str) -> Option<Action> {
     let reads = matches!(*method, Method::GET | Method::HEAD);
     let (post, put) = (*method == Method::POST, *method == Method::PUT);
-    let table: [(bool, &str, Action); 24] = [
+    let table: [(bool, &str, Action); 17] = [
         (post, "/api/admin/deploy/start", Action::DeployStart),
         (post, "/api/admin/deploy/cancel", Action::DeployCancel),
         (reads, "/api/admin/deploy/status", Action::DeployStatus),
@@ -102,41 +99,6 @@ pub fn action(method: &Method, path: &str) -> Option<Action> {
             "/api/admin/system/upgrade/status",
             Action::UpgradeHistory,
         ),
-        (
-            reads,
-            "/api/admin/system/recovery/incidents",
-            Action::Recovery(RecoveryKind::List),
-        ),
-        (
-            reads,
-            "/api/admin/system/recovery/signals",
-            Action::Recovery(RecoveryKind::Signals),
-        ),
-        (
-            reads,
-            "/api/admin/system/recovery/incidents/{id}/artifacts",
-            Action::Recovery(RecoveryKind::Artifacts),
-        ),
-        (
-            post,
-            "/api/admin/system/recovery/incidents/{id}/approve",
-            Action::Recovery(RecoveryKind::Approve),
-        ),
-        (
-            post,
-            "/api/admin/system/recovery/incidents/{id}/close",
-            Action::Recovery(RecoveryKind::Close),
-        ),
-        (
-            post,
-            "/api/admin/system/recovery/artifacts/{id}/accept",
-            Action::Recovery(RecoveryKind::Accept),
-        ),
-        (
-            post,
-            "/api/admin/system/recovery/incidents",
-            Action::Recovery(RecoveryKind::Open),
-        ),
         (reads, "/api/admin/updates/summary", Action::UpdatesSummary),
         (reads, "/api/admin/updates/devices", Action::UpdatesDevices),
         (post, "/api/admin/updates/push", Action::UpdatesPush),
@@ -159,7 +121,6 @@ pub fn action(method: &Method, path: &str) -> Option<Action> {
 pub fn gate(what: Action) -> &'static [&'static str] {
     match what {
         Action::Appcast | Action::AirgapFile => &[],
-        Action::Recovery(_) => &["system.recovery"],
         Action::AutoUpdatePut | Action::MaintenancePut => &crate::SYSTEM_CONFIG,
         Action::UpgradeCheck
         | Action::UpgradeApply
@@ -204,7 +165,6 @@ pub async fn handle_authorized(
     c: RequestContext<'_>,
     factory: &TxFactory,
     worker: &dyn PlatformUpdatesWorkerPort,
-    recovery: Option<&dyn RecoveryAdminStore>,
     airgap_store: Option<Arc<AirgapStore>>,
     deploy_wizard: Option<Arc<Wizard>>,
     user_principal: &UserPrincipal,
@@ -269,27 +229,6 @@ pub async fn handle_authorized(
             return airgap::plain(404, "404 page not found", &c, id);
         };
         return airgap::upload(store, &mut r, &c, id).await;
-    }
-    if let Action::Recovery(kind) = what {
-        if matches!(
-            kind,
-            RecoveryKind::Approve | RecoveryKind::Close | RecoveryKind::Open | RecoveryKind::Accept
-        ) && crate::upgrades::reason_required(factory, admin, "system").await
-            && r.headers()
-                .get("x-audit-reason")
-                .is_none_or(|v| v.as_bytes().is_empty())
-        {
-            crate::upgrades::missing_reason(
-                factory,
-                user_principal,
-                &ip,
-                "system.recovery",
-                operation,
-            )
-            .await;
-            return status_problem(400, "reason_required", c.scheme, id);
-        }
-        return recovery_admin::serve(kind, recovery, &mut r, auth, &c, operation, id).await;
     }
     if let Action::Upgrade(kind) = what {
         if upgrades::reason_wrapped(kind)
@@ -374,8 +313,7 @@ pub async fn handle_authorized(
         | Action::DeployStatus
         | Action::DeployStart
         | Action::DeployCancel
-        | Action::Upgrade(_)
-        | Action::Recovery(_) => unreachable!("served above"),
+        | Action::Upgrade(_) => unreachable!("served above"),
         Action::AutoUpdateGet
         | Action::AutoUpdatePut
         | Action::MaintenanceGet

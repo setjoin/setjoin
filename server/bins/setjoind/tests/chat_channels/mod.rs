@@ -215,7 +215,7 @@ fn gateway(app_dsn: &str, case: &str, blobs: Option<SocketAddr>) -> Result<Gatew
     let exec = common::patient_exec(app_dsn, 1)?.with_audit_keys("22".repeat(32), String::new());
     let tx_factory = common::tx_factory(&exec, None);
     let unfurl = if let Some(endpoint) = blobs {
-        let store = setjoin_worker_adapters::recovery_worker::S3Store::new(
+        let store = setjoin_worker_adapters::blob_store::S3Store::new(
             &format!("http://{endpoint}"),
             "mailblobs",
             "test-access",

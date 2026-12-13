@@ -1,6 +1,6 @@
 //! Exchange active-store deletion: frozen Go's immediate then one-minute drain.
 //! Already-authorized work is global and runs even with the feature toggle off.
-use crate::recovery_worker::{ObjectStore, S3Store};
+use crate::blob_store::{ObjectStore, S3Store};
 use serde::{Deserialize, Serialize};
 use setjoin_mailboxes::exchange_artifact::{ReceiptSigner, ReceiptSubject};
 use setjoin_pg::{Type, WorkerPool};

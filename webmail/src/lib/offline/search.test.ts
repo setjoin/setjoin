@@ -25,7 +25,7 @@ describe('offline FTS body search', () => {
 	let store: typeof import('./store');
 	beforeEach(async () => {
 		vi.resetModules();
-		(window as never as { setjoinNative: { db: ReturnType<typeof fakeDb> } }).setjoinNative = { db: fakeDb() };
+		(window as unknown as { setjoinNative: object }).setjoinNative = { version: 2, capabilities: ['mailDb'], db: fakeDb() };
 		store = await import('./store');
 		search = await import('./search');
 		const s = store.getStore()!;

@@ -908,8 +908,8 @@ use setjoin_admin_adapters::{
 };
 
 use setjoin_worker_adapters::{
-    admin_job_workers, blob_cleanup, booking_worker, cron_catalog, directory_sync_workers,
-    dmarc_report, drive_workers, guest_worker, health_alerts, mail_workers, mdm_notify,
-    meet_worker, notify_drain, push_drain, recovery_worker, secevents, smtp_events, smtp_outbound,
+    admin_job_workers, blob_cleanup, blob_store, booking_worker, cron_catalog,
+    directory_sync_workers, dmarc_report, drive_workers, guest_worker, health_alerts, mail_workers,
+    mdm_notify, meet_worker, notify_drain, push_drain, secevents, smtp_events, smtp_outbound,
     spam_trainer, supervisor, switch_observer, tls_rpt, user_risk_worker, webhook,
 };

@@ -5,7 +5,7 @@ use crate::fake_s3;
 use fake_s3::DriveS3;
 use setjoin_conformance::harness::Db;
 use setjoin_pg::WorkerPool;
-use setjoin_worker_adapters::{blob_cleanup::BlobCleanup, recovery_worker::S3Store};
+use setjoin_worker_adapters::{blob_cleanup::BlobCleanup, blob_store::S3Store};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio_postgres::Client;

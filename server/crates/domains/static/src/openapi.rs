@@ -1,10 +1,8 @@
 //! `mailserver/api` (package `apispec`): the embedded OpenAPI documents.
 //!
-//! The public YAML/JSON and the full JSON are what Go derives at startup from
-//! `openapi.yaml` (visibility filter, `yaml.Marshal`, `json.Marshal`); they are
-//! committed as generated assets recorded from the frozen Go binary, because
-//! Go's emitter output cannot be reproduced byte for byte by another YAML
-//! library. The full YAML is the Go source file itself.
+//! These snapshots retain the original Go visibility and serialization rules.
+//! Apply endpoint and schema retirements to both formats and both audiences.
+//! ARCH-042 §2 removed the client-assisted mail ingestion API.
 
 pub const PUBLIC_YAML: &[u8] = include_bytes!("../assets/openapi.public.yaml");
 pub const PUBLIC_JSON: &[u8] = include_bytes!("../assets/openapi.public.json");
@@ -12,10 +10,8 @@ pub const FULL_JSON: &[u8] = include_bytes!("../assets/openapi.full.json");
 pub const FULL_YAML: &[u8] = include_bytes!("../assets/openapi.full.yaml");
 pub const REDOC_JS: &[u8] = include_bytes!("../../../../../api/redoc.standalone.js");
 pub const LOGO_SVG: &[u8] = include_bytes!("../../../../../api/logo.svg");
-pub const FONT_REGULAR: &[u8] =
-    include_bytes!("../../../../../api/ibm-plex-sans-400.woff2");
-pub const FONT_MEDIUM: &[u8] =
-    include_bytes!("../../../../../api/ibm-plex-sans-500.woff2");
+pub const FONT_REGULAR: &[u8] = include_bytes!("../../../../../api/ibm-plex-sans-400.woff2");
+pub const FONT_MEDIUM: &[u8] = include_bytes!("../../../../../api/ibm-plex-sans-500.woff2");
 
 /// `apispec.redocHTML`.
 pub const DOCS_HTML: &str = include_str!("redoc.html");

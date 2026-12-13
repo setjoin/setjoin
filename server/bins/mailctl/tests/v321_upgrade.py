@@ -61,18 +61,34 @@ def assert_source_parity():
         322: "d62ca5a8ab5fe4709418f1721780587e0161247ea1c653abd7824225052053e7",
     }.items():
         require(hashlib.sha256(MIGRATIONS[version].read_bytes()).hexdigest() == digest, version)
-    marker = re.compile(rb"^-- Source: (sql/reducers/\w+\.sql)(?: \((\w+)\))?\n", re.M)
+    marker = re.compile(
+        rb"^-- Source: (sql/reducers/\w+\.sql)(?: \((\w+(?:, \w+)*)\))?\n", re.M
+    )
+    # These historical file markers delivered only selected definitions.
+    partial = {
+        328: (b"blob_upload_account", b"blob_uploaded_by"),
+        330: (b"drive_file_put_version",),
+        331: (b"rust_guest_invite_prepare", b"rust_guest_invite"),
+        332: (b"drive_file_put_version",),
+    }
+    counts = {321: 16, 322: 20, 323: 12, 324: 6, 327: 1, 328: 2, 329: 1,
+              330: 1, 331: 1, 332: 1, 333: 4}
     latest = {}
     for version in range(321, HEAD + 1):
         migration = MIGRATIONS[version].read_bytes()
         blocks = list(marker.finditer(migration))
-        if version in (321, 322, 323, 324):
-            require(len(blocks) == {321: 16, 322: 20, 323: 12, 324: 6}[version], version)
+        if version in counts:
+            require(len(blocks) == counts[version], version)
             require(len({m.groups() for m in blocks}) == len(blocks), version)
-        for match in blocks:
-            latest[match.groups()] = (migration, match.end())
+        for index, match in enumerate(blocks):
+            path, names = match.groups()
+            end = blocks[index + 1].start() if index + 1 < len(blocks) else len(migration)
+            block = migration[match.end():end]
+            selected = names.split(b", ") if names else partial.get(version, (None,))
+            for name in selected:
+                latest[path, name] = (block, len(selected) > 1)
 
-    for (path, name), (migration, offset) in latest.items():
+    for (path, name), (block, multiple) in latest.items():
         source = (SQL.parent / path.decode()).read_bytes()
         if name:
             definition = re.search(
@@ -81,7 +97,10 @@ def assert_source_parity():
             )
             require(definition is not None, (path, name))
             source = definition.group()
-        require(migration[offset:].startswith(source), (path, name))
+        if multiple:
+            require(block.count(source) == 1, (path, name))
+        else:
+            require(block.startswith(source), (path, name))
 
 
 class Rehearsal:
@@ -122,7 +141,9 @@ class Rehearsal:
         return self.psql("-c", statement, role=role)
 
     def replay(self, version, failure=None):
-        self.psql("-f", str(MIGRATIONS[version]), failure=failure)
+        # V333 starts with LOCK and relies on the caller's transaction.
+        flags = ["--single-transaction"] if version >= 333 else []
+        self.psql(*flags, "-f", str(MIGRATIONS[version]), failure=failure)
 
     def apply(self, failure=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("DB_", "MAILCTL_"))}
@@ -588,7 +609,19 @@ class Rehearsal:
         self.v319_tampered_replay()
         self.v320_tampered_replay()
         for version in sorted(MIGRATIONS):
-            self.replay(version)
+            if version == 328:
+                # This transaction creates a new table unconditionally.
+                oid = self.sql("SELECT 'public.blob_dedup_uploads'::regclass::oid")
+                self.replay(version, '42P07: relation "blob_dedup_uploads" already exists')
+                require(self.sql("SELECT 'public.blob_dedup_uploads'::regclass::oid") == oid)
+                require(self.ledger() == applied)
+            elif version == 333:
+                self.psql("-f", str(MIGRATIONS[version]),
+                          failure="25P01: LOCK TABLE can only be used in transaction blocks")
+                require(self.ledger() == applied)
+                self.replay(version)
+            else:
+                self.replay(version)
         replay_out = self.apply()
         require(replay_out == f"database schema is up to date (version {HEAD})", replay_out)
         require(self.ledger() == applied)

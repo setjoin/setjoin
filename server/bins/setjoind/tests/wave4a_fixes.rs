@@ -16,7 +16,7 @@ use setjoin_http_adapters::{
     TrustedProxies,
 };
 use setjoin_pg::AppPool;
-use setjoin_worker_adapters::recovery_worker::S3Store;
+use setjoin_worker_adapters::blob_store::S3Store;
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
 

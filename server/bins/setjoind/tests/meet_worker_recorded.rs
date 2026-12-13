@@ -4,7 +4,7 @@ use common::BoxError;
 use futures_util::FutureExt;
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_http_adapters::meet_livekit::LiveKit;
-use setjoin_worker_adapters::{meet_worker::MeetReconcile, recovery_worker::S3Store};
+use setjoin_worker_adapters::{blob_store::S3Store, meet_worker::MeetReconcile};
 use std::sync::Arc;
 
 #[path = "meet_worker/events.rs"]

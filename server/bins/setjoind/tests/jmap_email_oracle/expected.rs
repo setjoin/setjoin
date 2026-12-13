@@ -88,11 +88,9 @@ impl Step<'_> {
             "Email/set" => self.email_set(e)?,
             "Email/get" | "Email/changes" | "Email/query" => self.email_read(e)?,
             "Email/recover" | "Email/purge" => self.recovery(e, method)?,
-            "Email/bundles"
-            | "Email/deletedQuery"
-            | "Email/nudges"
-            | "Email/nudgeDismiss"
-            | "Email/recoveryReceipt" => self.views(e)?,
+            "Email/bundles" | "Email/deletedQuery" | "Email/nudges" | "Email/nudgeDismiss" => {
+                self.views(e)?
+            }
             _ => return Err(format!("missing mail case {}", self.spec.case).into()),
         };
         let created = value["created"]

@@ -55,14 +55,12 @@ async fn run(remote_auth: bool, invalid_auth: bool) -> Result<(), common::BoxErr
                 exec,
                 keys: Arc::new(common::recovery_keys()),
                 issuer: "mailserver".into(),
-                store: Some(Arc::new(
-                    setjoin_worker_adapters::recovery_worker::S3Store::new(
-                        &format!("http://{s3}"),
-                        "mailblobs",
-                        "test-access",
-                        "test-secret",
-                    )?,
-                )),
+                store: Some(Arc::new(setjoin_worker_adapters::blob_store::S3Store::new(
+                    &format!("http://{s3}"),
+                    "mailblobs",
+                    "test-access",
+                    "test-secret",
+                )?)),
             }
         };
         let table = RouteTable::default().with(setjoin_http_adapters::f15::F15Route::new(config));

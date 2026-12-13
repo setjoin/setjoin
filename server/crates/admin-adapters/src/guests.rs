@@ -9,7 +9,7 @@ pub struct GuestsRoute<K: KeySource + 'static> {
     pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
-    pub delivery: Option<Arc<dyn crate::recovery_worker::ObjectStore>>,
+    pub delivery: Option<Arc<dyn crate::blob_store::ObjectStore>>,
     pub lifecycle: Option<Arc<crate::guest_worker::GuestLifecycle>>,
     pub tx_factory: setjoin_authz::principals::TxFactory,
 }

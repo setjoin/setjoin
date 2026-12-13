@@ -10,7 +10,7 @@ afterEach(() => {
 
 function fakeBridge(): SetjoinNativeBridge {
 	return {
-		version: 1,
+		version: 2,
 		capabilities: [
 			'push',
 			'biometric',

@@ -1,7 +1,6 @@
 import type { Session } from "electron";
 import {
 	isNativeMailReadPath,
-	isRecoverySourcePath,
 	type NativeMailRead,
 	type NativeMailReply,
 } from "../../../../../webmail/src/lib/native/mailRead.js";
@@ -11,9 +10,6 @@ const MAIL_METHODS = new Set([
 	"Email/query",
 	"Email/get",
 	"Email/changes",
-	"Email/recoveryReceipt",
-	"Continuity/get",
-	"Continuity/present",
 ]);
 const RESPONSE_HEADERS = [
 	"content-type",
@@ -41,23 +37,6 @@ function checkedJmapBody(raw: string | undefined): string {
 		throw new Error("unsupported native mail method");
 	}
 	return JSON.stringify({ using, methodCalls });
-}
-
-function rangeLength(range: string | null): number {
-	const match = /^bytes=(\d+)-(\d+)$/.exec(range ?? "");
-	if (!match) throw new Error("recovery request needs one bounded byte range");
-	const start = Number(match[1]),
-		end = Number(match[2]);
-	const length = end - start + 1;
-	if (
-		!Number.isSafeInteger(start) ||
-		!Number.isSafeInteger(end) ||
-		length < 1 ||
-		length > DEFAULT_SYNC_BUDGET_BYTES
-	) {
-		throw new Error("invalid recovery byte range");
-	}
-	return length;
 }
 
 async function readBounded(response: Response, limit: number): Promise<Uint8Array<ArrayBuffer>> {
@@ -106,17 +85,6 @@ export async function readNativeMail(
 		if (!publicProfile && value) headers.set(name, value);
 	}
 	if (post) headers.set("Content-Type", "application/json");
-	const binary = isRecoverySourcePath(path);
-	const range = incoming.get("Range") ?? "";
-	const length = binary ? rangeLength(range) : DEFAULT_SYNC_BUDGET_BYTES;
-	if (binary) {
-		headers.set("Range", range);
-		const etag = incoming.get("If-Match");
-		if (etag) {
-			if (!/^"[!#-~]{1,250}"$/.test(etag)) throw new Error("invalid recovery validator");
-			headers.set("If-Match", etag);
-		}
-	}
 	const response = await session.fetch(origin + path, {
 		method,
 		headers,
@@ -126,15 +94,11 @@ export async function readNativeMail(
 		cache: "no-store",
 		credentials: publicProfile ? "omit" : "include",
 	});
-	if (binary && response.ok && response.status !== 206) {
-		await response.body?.cancel();
-		throw new Error("recovery range not honored");
-	}
 	const selected: Record<string, string> = {};
 	for (const name of RESPONSE_HEADERS) {
 		const value = response.headers.get(name);
 		if (value !== null) selected[name] = value;
 	}
-	const bytes = await readBounded(response, response.ok ? length : DEFAULT_SYNC_BUDGET_BYTES);
+	const bytes = await readBounded(response, DEFAULT_SYNC_BUDGET_BYTES);
 	return { status: response.status, headers: selected, bytes };
 }

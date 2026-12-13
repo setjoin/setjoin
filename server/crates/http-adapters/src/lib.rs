@@ -60,9 +60,6 @@ pub mod metrics;
 pub mod office;
 pub mod office_provider;
 pub mod proxy;
-pub mod recovery;
-pub mod recovery_begin;
-pub mod recovery_finalize;
 pub mod retention_audit;
 pub mod rtc;
 pub mod search_facade;
@@ -73,4 +70,4 @@ pub mod surface;
 pub mod telemetry;
 pub mod translate;
 
-use setjoin_worker_adapters::{blob_gc, recovery_worker};
+use setjoin_worker_adapters::{blob_gc, blob_store};

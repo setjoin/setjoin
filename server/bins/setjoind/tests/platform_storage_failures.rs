@@ -13,7 +13,7 @@ use setjoin_conformance::{fixture, harness::Db};
 use setjoin_contracts::ids::OperationId;
 use setjoin_http_adapters::TrustedProxies;
 use setjoin_pg::{OperationLookup, ReceiptCommand};
-use setjoin_worker_adapters::recovery_worker::S3Store;
+use setjoin_worker_adapters::blob_store::S3Store;
 use setjoind::{Config, Gateway, RouteTable};
 use std::{
     net::SocketAddr,

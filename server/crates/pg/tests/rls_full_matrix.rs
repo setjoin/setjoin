@@ -1,10 +1,10 @@
-//! Live PostgreSQL 196-table `setjoin_app` (`NOBYPASSRLS`) `FORCE RLS` proof matrix
+//! Live PostgreSQL 189-table `setjoin_app` (`NOBYPASSRLS`) `FORCE RLS` proof matrix
 //! for Wave 1.8e (#546e, completing Wave 1 #536).
 //!
 //! Reads `config/table-ownership-manifest.json` directly from the repository root at
 //! runtime, asserts zero pending RLS cutover tables and zero pending legacy cross-domain
 //! writes, verifies `relrowsecurity AND relforcerowsecurity` on every single scoped table
-//! (68 `mailbox_scoped` + 128 `user_scoped` = 196 tables), asserts exact 1:1 probe
+//! (61 `mailbox_scoped` + 128 `user_scoped` = 189 tables), asserts exact 1:1 probe
 //! coverage with zero uncovered manifest tables, and proves under real `setjoin_app`
 //! (`rolsuper = false`, `rolbypassrls = false`) with strictly divergent tenant IDs
 //! (`user_id != mailbox_id`, `DATABASE_SECURITY.md:169-171`):
@@ -326,7 +326,7 @@ impl<'a> JsonParser<'a> {
 }
 
 // ---------------------------------------------------------------------------
-// 196-table RLS probe specification
+// 189-table RLS probe specification
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -344,7 +344,7 @@ enum GucMode {
     /// `(USER_A, MAILBOX_B)` sees Tenant A's row.
     UserOnly,
     /// Policy requires BOTH `app.current_mailbox_id = MAILBOX_A` AND `app.current_user_id = USER_A`
-    /// (`mail_recovery_quarantine_artifacts`, `mail_recovery_upload_sessions`):
+    /// (e.g. `migration_checkpoints` and `migration_source_instances`):
     /// BOTH swapped pairs `(USER_A, MAILBOX_B)` and `(USER_B, MAILBOX_A)` MUST deny.
     BothRequired,
     /// Policy keys on `user_id = current_user_id OR mailbox_id = current_mailbox_id`
@@ -374,7 +374,7 @@ struct TableProbe {
 // H1 = 'a1...' (64 hex chars), H2 = 'b2...' (64 hex chars)
 // UUIDs: 91000100-0000-4000-8000-0000000000XX
 
-/// Non-scoped parent fixture rows required by foreign keys of the 196 scoped tables.
+/// Non-scoped parent fixture rows required by foreign keys of the 189 scoped tables.
 const NON_SCOPED_PARENT_SETUP_BEFORE_USERS: &str = r#"
 INSERT INTO domains (id, name) VALUES (900001, 'rls-matrix-546e.test') ON CONFLICT (id) DO NOTHING;
 INSERT INTO blobs (sha256, minio_ref, size_bytes) VALUES
@@ -428,10 +428,6 @@ INSERT INTO distribution_groups (id, mailbox_id) VALUES
 INSERT INTO user_identity_links (id, user_id, source_id, external_subject, purposes, link_method) VALUES
   (900060, 910001, 900040, 'sub-rls-546e-a', ARRAY['authenticate'], 'operator')
   ON CONFLICT (id) DO NOTHING;
-INSERT INTO mail_recovery_incidents (id, installation_id, minimum_timeline, maximum_timeline, reason, opened_by, step_up_binding, expires_at, idempotency_key) VALUES
-  ('91000100-0000-4000-8000-000000000001'::uuid, '91000100-0000-4000-8000-000000000000'::uuid, 1, 10, 'rls matrix test incident 1', 910001, decode('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','hex'), now() + interval '1 day', '91000100-0000-4000-8000-000000000011'::uuid),
-  ('91000100-0000-4000-8000-000000000002'::uuid, '91000100-0000-4000-8000-000000000000'::uuid, 1, 10, 'rls matrix test incident 2', 910001, decode('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','hex'), now() + interval '1 day', '91000100-0000-4000-8000-000000000012'::uuid)
-  ON CONFLICT (id) DO NOTHING;
 "#;
 
 const NON_SCOPED_OUTBOX_SETUP: &str = r#"
@@ -442,7 +438,7 @@ INSERT INTO mail_work_outbox (id, event_id, consumer_kind, dedupe_key, payload) 
 "#;
 
 /// Ordered topologically by FK dependencies so every parent row is seeded before children.
-/// Exact 1:1 coverage with all 196 scoped tables (68 mailbox_scoped + 128 user_scoped) in
+/// Exact 1:1 coverage with all 189 scoped tables (61 mailbox_scoped + 128 user_scoped) in
 /// `config/table-ownership-manifest.json` is strictly asserted at runtime!
 const PROBES: &[TableProbe] = &[
     // --- 1. Root identity & mailbox tables ---
@@ -671,15 +667,6 @@ const PROBES: &[TableProbe] = &[
         where_a: "id = 930016",
         update_set: "outcome = outcome",
         insert_a_sql: "INSERT INTO delivery_attempts (id, message_pk, received_at, mailbox_id, recipient_email, attempt_number, outcome) OVERRIDING SYSTEM VALUE VALUES (939016, 930003, '2026-06-15T12:00:00Z'::timestamptz, 920001, 'rcpt2@rls-matrix-546e.test', 1, 'accepted')",
-    },
-    TableProbe {
-        table: "continuity_client_witnesses",
-        class: ManifestClass::MailboxScoped,
-        guc_mode: GucMode::MailboxOnly,
-        seed_sql: "INSERT INTO continuity_client_witnesses (id, mailbox_id, token_sha256, installation_id, timeline_generation, state_watermark, issued_at, boot_epoch, signal_class) OVERRIDING SYSTEM VALUE VALUES (930017, 920001, decode('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','hex'), '91000100-0000-4000-8000-000000000000'::uuid, 1, 1, now(), '91000100-0000-4000-8000-000000000000'::uuid, 'none')",
-        where_a: "id = 930017",
-        update_set: "state_watermark = state_watermark",
-        insert_a_sql: "INSERT INTO continuity_client_witnesses (id, mailbox_id, token_sha256, installation_id, timeline_generation, state_watermark, issued_at, boot_epoch, signal_class) OVERRIDING SYSTEM VALUE VALUES (939017, 920001, decode('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','hex'), '91000100-0000-4000-8000-000000000000'::uuid, 1, 1, now(), '91000100-0000-4000-8000-000000000000'::uuid, 'none')",
     },
     TableProbe {
         table: "jmap_changes_journal",
@@ -944,60 +931,6 @@ const PROBES: &[TableProbe] = &[
         where_a: "draft_session_id = '91000100-0000-4000-8000-000000000030'::uuid AND revision = 1",
         update_set: "content_digest = content_digest",
         insert_a_sql: "INSERT INTO mail_draft_revisions (draft_session_id, revision, message_id, received_at, content_digest, attachment_digest) VALUES ('91000100-0000-4000-8000-000000000030'::uuid, 2, 930003, '2026-06-15T12:00:00Z'::timestamptz, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')",
-    },
-    TableProbe {
-        table: "mail_recovery_incident_accounts",
-        class: ManifestClass::MailboxScoped,
-        guc_mode: GucMode::MailboxOnly,
-        seed_sql: "INSERT INTO mail_recovery_incident_accounts (incident_id, mailbox_id, affected_user_id, evidence_token_sha256) VALUES ('91000100-0000-4000-8000-000000000001'::uuid, 920001, 910001, decode('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','hex'))",
-        where_a: "incident_id = '91000100-0000-4000-8000-000000000001'::uuid AND mailbox_id = 920001",
-        update_set: "evidence_token_sha256 = evidence_token_sha256",
-        insert_a_sql: "INSERT INTO mail_recovery_incident_accounts (incident_id, mailbox_id, affected_user_id, evidence_token_sha256) VALUES ('91000100-0000-4000-8000-000000000002'::uuid, 920001, 910001, decode('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','hex'))",
-    },
-    TableProbe {
-        table: "mail_recovery_upload_sessions",
-        class: ManifestClass::MailboxScoped,
-        guc_mode: GucMode::BothRequired,
-        seed_sql: "INSERT INTO mail_recovery_upload_sessions (id, incident_id, mailbox_id, uploading_user_id, device_id, artifact_identity, lineage_sha256, raw_mime_sha256, eligibility, declared_size, total_declared_size, receipt, consented_at, expires_at, idempotency_key) VALUES ('91000100-0000-4000-8000-000000000032'::uuid, '91000100-0000-4000-8000-000000000001'::uuid, 920001, 910001, '91000100-0000-4000-8000-000000000039'::uuid, decode('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','hex'), decode('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','hex'), decode('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','hex'), 'received', 64, 64, '{}'::jsonb, now(), now() + interval '1 hour', '91000100-0000-4000-8000-000000000033'::uuid)",
-        where_a: "id = '91000100-0000-4000-8000-000000000032'::uuid",
-        update_set: "status = status",
-        insert_a_sql: "INSERT INTO mail_recovery_upload_sessions (id, incident_id, mailbox_id, uploading_user_id, device_id, artifact_identity, lineage_sha256, raw_mime_sha256, eligibility, declared_size, total_declared_size, receipt, consented_at, expires_at, idempotency_key) VALUES ('91000100-0000-4000-8000-000000000034'::uuid, '91000100-0000-4000-8000-000000000001'::uuid, 920001, 910001, '91000100-0000-4000-8000-000000000039'::uuid, decode('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','hex'), decode('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','hex'), decode('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','hex'), 'received', 64, 64, '{}'::jsonb, now(), now() + interval '1 hour', '91000100-0000-4000-8000-000000000035'::uuid)",
-    },
-    TableProbe {
-        table: "mail_recovery_upload_items",
-        class: ManifestClass::MailboxScoped,
-        guc_mode: GucMode::DefaultDeny,
-        seed_sql: "INSERT INTO mail_recovery_upload_items (session_id, item_id, role, sha256, declared_size) VALUES ('91000100-0000-4000-8000-000000000032'::uuid, 'item-a1', 'raw', decode('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','hex'), 64)",
-        where_a: "session_id = '91000100-0000-4000-8000-000000000032'::uuid AND item_id = 'item-a1'",
-        update_set: "status = status",
-        insert_a_sql: "INSERT INTO mail_recovery_upload_items (session_id, item_id, role, sha256, declared_size) VALUES ('91000100-0000-4000-8000-000000000032'::uuid, 'item-a2', 'attachment', decode('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','hex'), 64)",
-    },
-    TableProbe {
-        table: "mail_recovery_upload_chunks",
-        class: ManifestClass::MailboxScoped,
-        guc_mode: GucMode::DefaultDeny,
-        seed_sql: "INSERT INTO mail_recovery_upload_chunks (session_id, item_id, start_offset, size_bytes, sha256, object_key) VALUES ('91000100-0000-4000-8000-000000000032'::uuid, 'item-a1', 0, 64, decode('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','hex'), 'recovery-quarantine/91000100-0000-4000-8000-000000000001/91000100-0000-4000-8000-000000000032/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')",
-        where_a: "session_id = '91000100-0000-4000-8000-000000000032'::uuid AND item_id = 'item-a1' AND start_offset = 0",
-        update_set: "size_bytes = size_bytes",
-        insert_a_sql: "INSERT INTO mail_recovery_upload_chunks (session_id, item_id, start_offset, size_bytes, sha256, object_key) VALUES ('91000100-0000-4000-8000-000000000032'::uuid, 'item-a1', 64, 64, decode('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','hex'), 'recovery-quarantine/91000100-0000-4000-8000-000000000001/91000100-0000-4000-8000-000000000032/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/64-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')",
-    },
-    TableProbe {
-        table: "mail_recovery_quarantine_artifacts",
-        class: ManifestClass::MailboxScoped,
-        guc_mode: GucMode::BothRequired,
-        seed_sql: "INSERT INTO mail_recovery_quarantine_artifacts (id, session_id, incident_id, mailbox_id, uploading_user_id, device_id, artifact_identity, lineage_sha256, raw_mime_sha256, raw_mime_size, raw_ref, receipt, signed_timeline, signed_boot_epoch, parsed_headers, blob_inventory, malware_status) VALUES ('91000100-0000-4000-8000-000000000036'::uuid, '91000100-0000-4000-8000-000000000032'::uuid, '91000100-0000-4000-8000-000000000001'::uuid, 920001, 910001, '91000100-0000-4000-8000-000000000039'::uuid, decode('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','hex'), decode('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','hex'), decode('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','hex'), 64, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '{}'::jsonb, 1, '91000100-0000-4000-8000-000000000000'::uuid, '{}'::jsonb, '[]'::jsonb, 'clean')",
-        where_a: "id = '91000100-0000-4000-8000-000000000036'::uuid",
-        update_set: "status = status",
-        insert_a_sql: "INSERT INTO mail_recovery_quarantine_artifacts (id, session_id, incident_id, mailbox_id, uploading_user_id, device_id, artifact_identity, lineage_sha256, raw_mime_sha256, raw_mime_size, raw_ref, receipt, signed_timeline, signed_boot_epoch, parsed_headers, blob_inventory, malware_status) VALUES ('91000100-0000-4000-8000-000000000037'::uuid, '91000100-0000-4000-8000-000000000032'::uuid, '91000100-0000-4000-8000-000000000001'::uuid, 920001, 910001, '91000100-0000-4000-8000-000000000039'::uuid, decode('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','hex'), decode('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','hex'), decode('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','hex'), 64, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', '{}'::jsonb, 1, '91000100-0000-4000-8000-000000000000'::uuid, '{}'::jsonb, '[]'::jsonb, 'clean')",
-    },
-    TableProbe {
-        table: "mail_recovery_ledger",
-        class: ManifestClass::MailboxScoped,
-        guc_mode: GucMode::DefaultDeny,
-        seed_sql: "INSERT INTO mail_recovery_ledger (artifact_identity, incident_id, mailbox_id, quarantine_id, outcome) VALUES (decode('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','hex'), '91000100-0000-4000-8000-000000000001'::uuid, 920001, '91000100-0000-4000-8000-000000000036'::uuid, 'accepted')",
-        where_a: "artifact_identity = decode('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','hex')",
-        update_set: "outcome = outcome",
-        insert_a_sql: "INSERT INTO mail_recovery_ledger (artifact_identity, incident_id, mailbox_id, quarantine_id, outcome) VALUES (decode('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','hex'), '91000100-0000-4000-8000-000000000001'::uuid, 920001, '91000100-0000-4000-8000-000000000036'::uuid, 'accepted')",
     },
     TableProbe {
         table: "mail_thread_comments",
@@ -2711,7 +2644,6 @@ async fn cleanup_fixtures(owner: &Client) {
     }
     for stmt in [
         "DELETE FROM public.mail_work_outbox WHERE id IN (900070, 900071)",
-        "DELETE FROM public.mail_recovery_incidents WHERE id IN ('91000100-0000-4000-8000-000000000001'::uuid, '91000100-0000-4000-8000-000000000002'::uuid)",
         "DELETE FROM public.user_identity_links WHERE id = 900060",
         "DELETE FROM public.distribution_groups WHERE id = 900050",
         "DELETE FROM public.imap_membership_uid_ledger WHERE tag_id IN (SELECT id FROM public.tags WHERE mailbox_id IN (920001, 920002))",
@@ -2745,11 +2677,11 @@ async fn cleanup_fixtures(owner: &Client) {
 }
 
 // ---------------------------------------------------------------------------
-// Manifest verification + 196-table live `setjoin_app` proof test
+// Manifest verification + 189-table live `setjoin_app` proof test
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn rls_full_matrix_196_scoped_tables_under_setjoin_app() {
+async fn rls_full_matrix_189_scoped_tables_under_setjoin_app() {
     assert_ne!(
         USER_A, MAILBOX_A,
         "Tenant A user_id must diverge from mailbox_id"
@@ -2825,11 +2757,11 @@ async fn rls_full_matrix_196_scoped_tables_under_setjoin_app() {
             _ => {}
         }
     }
-    assert_eq!(mailbox_count, 68, "expected 68 mailbox_scoped tables");
+    assert_eq!(mailbox_count, 61, "expected 61 mailbox_scoped tables");
     assert_eq!(user_count, 128, "expected 128 user_scoped tables");
-    assert_eq!(manifest_scoped.len(), 196, "expected 196 scoped tables");
+    assert_eq!(manifest_scoped.len(), 189, "expected 189 scoped tables");
 
-    // 2. Assert exact 1:1 coverage between manifest's 196 scoped tables and PROBES.
+    // 2. Assert exact 1:1 coverage between manifest's 189 scoped tables and PROBES.
     let mut probe_set: BTreeSet<String> = BTreeSet::new();
     for p in PROBES {
         assert!(
@@ -2852,12 +2784,12 @@ async fn rls_full_matrix_196_scoped_tables_under_setjoin_app() {
         uncovered.is_empty(),
         "uncovered scoped tables in manifest (add live matrix probes): {uncovered:?}"
     );
-    assert_eq!(PROBES.len(), 196);
+    assert_eq!(PROBES.len(), 189);
 
     // 3. Connect to PostgreSQL (skip only when REQUIRE_DB unset and no DSN).
     let Some(owner_str) = owner_dsn() else {
         skip_or_fail(
-            "rls_full_matrix_196_scoped_tables_under_setjoin_app",
+            "rls_full_matrix_189_scoped_tables_under_setjoin_app",
             "no-dsn",
         );
         return;
@@ -2866,7 +2798,7 @@ async fn rls_full_matrix_196_scoped_tables_under_setjoin_app() {
         Ok(c) => c,
         Err(e) => {
             skip_or_fail(
-                "rls_full_matrix_196_scoped_tables_under_setjoin_app",
+                "rls_full_matrix_189_scoped_tables_under_setjoin_app",
                 &format!("owner-connect-failed: {e}"),
             );
             return;
@@ -2902,7 +2834,7 @@ async fn rls_full_matrix_196_scoped_tables_under_setjoin_app() {
         Ok(c) => c,
         Err(e) => {
             skip_or_fail(
-                "rls_full_matrix_196_scoped_tables_under_setjoin_app",
+                "rls_full_matrix_189_scoped_tables_under_setjoin_app",
                 &format!("app-connect-failed: {e}"),
             );
             return;
@@ -2914,7 +2846,7 @@ async fn rls_full_matrix_196_scoped_tables_under_setjoin_app() {
         Ok(c) => c,
         Err(e) => {
             skip_or_fail(
-                "rls_full_matrix_196_scoped_tables_under_setjoin_app",
+                "rls_full_matrix_189_scoped_tables_under_setjoin_app",
                 &format!("app-unset-connect-failed: {e}"),
             );
             return;
@@ -2950,8 +2882,8 @@ async fn rls_full_matrix_196_scoped_tables_under_setjoin_app() {
     assert!(!rolsuper, "setjoin_app must have rolsuper = false");
     assert!(!rolbypassrls, "setjoin_app must have rolbypassrls = false");
 
-    // 5. Verify `pg_class` has ALL 196 scoped tables with ENABLE + FORCE ROW LEVEL SECURITY
-    //    and zero USING(true)/WITH CHECK(true) policies across all 196 tables.
+    // 5. Verify `pg_class` has ALL 189 scoped tables with ENABLE + FORCE ROW LEVEL SECURITY
+    //    and zero USING(true)/WITH CHECK(true) policies across all 189 tables.
     let scoped_names: Vec<String> = manifest_scoped.keys().cloned().collect();
     let rls_rows = owner
         .query(
@@ -2965,8 +2897,8 @@ async fn rls_full_matrix_196_scoped_tables_under_setjoin_app() {
         .expect("query pg_class RLS posture");
     assert_eq!(
         rls_rows.len(),
-        196,
-        "all 196 scoped tables must exist in pg_class"
+        189,
+        "all 189 scoped tables must exist in pg_class"
     );
     for row in &rls_rows {
         let relname: String = row.get(0);
@@ -2999,13 +2931,13 @@ async fn rls_full_matrix_196_scoped_tables_under_setjoin_app() {
         .collect();
     assert!(
         open_pols.is_empty(),
-        "zero USING(true)/WITH CHECK(true) RLS policies allowed across all 196 scoped tables; found: {open_pols:?}"
+        "zero USING(true)/WITH CHECK(true) RLS policies allowed across all 189 scoped tables; found: {open_pols:?}"
     );
 
-    // 6. Clean any leftover fixtures from an interrupted prior run, then seed all 196 tables.
+    // 6. Clean any leftover fixtures from an interrupted prior run, then seed all 189 tables.
     cleanup_fixtures(&owner).await;
 
-    let matrix_result = std::panic::AssertUnwindSafe(run_live_196_matrix(&owner, &app, &app_unset));
+    let matrix_result = std::panic::AssertUnwindSafe(run_live_189_matrix(&owner, &app, &app_unset));
     let outcome = futures_util::FutureExt::catch_unwind(matrix_result).await;
 
     // 7. Roll back any open transactions on `app` / `app_unset` before owner teardown so held
@@ -3019,14 +2951,14 @@ async fn rls_full_matrix_196_scoped_tables_under_setjoin_app() {
     }
 }
 
-async fn run_live_196_matrix(owner: &Client, app: &Client, app_unset: &Client) {
+async fn run_live_189_matrix(owner: &Client, app: &Client, app_unset: &Client) {
     // Seed non-scoped parent rows before users.
     owner
         .batch_execute(NON_SCOPED_PARENT_SETUP_BEFORE_USERS)
         .await
         .expect("seed non-scoped parents before users");
 
-    // Seed all 196 scoped tables in topological FK order, inserting mid-graph non-scoped parents
+    // Seed all 189 scoped tables in topological FK order, inserting mid-graph non-scoped parents
     // right after `mailboxes` and `mail_thread_work_events`.
     for probe in PROBES {
         owner
@@ -3052,7 +2984,7 @@ async fn run_live_196_matrix(owner: &Client, app: &Client, app_unset: &Client) {
         }
     }
 
-    // Probe every single one of the 196 scoped tables under `setjoin_app` (`NOBYPASSRLS`).
+    // Probe every single one of the 189 scoped tables under `setjoin_app` (`NOBYPASSRLS`).
     let mut verified_count = 0usize;
     for probe in PROBES {
         // Precondition: owner sees Tenant A's seeded row.
@@ -3324,9 +3256,9 @@ async fn run_live_196_matrix(owner: &Client, app: &Client, app_unset: &Client) {
 
         verified_count += 1;
     }
-    assert_eq!(verified_count, 196, "must verify all 196 scoped tables");
+    assert_eq!(verified_count, 189, "must verify all 189 scoped tables");
 
-    // Verify `app_unset` still has truly NULL GUCs after all 196 table probes.
+    // Verify `app_unset` still has truly NULL GUCs after all 189 table probes.
     let still_unset: bool = app_unset
         .query_one(
             "SELECT current_setting('app.current_user_id', true) IS NULL \
@@ -3338,7 +3270,7 @@ async fn run_live_196_matrix(owner: &Client, app: &Client, app_unset: &Client) {
         .get(0);
     assert!(
         still_unset,
-        "app_unset connection must still have NULL GUCs after probing all 196 tables"
+        "app_unset connection must still have NULL GUCs after probing all 189 tables"
     );
 
     // (6) `INSERT ... ON CONFLICT DO NOTHING / DO UPDATE` anti-oracle proof (ARCH-018:51).

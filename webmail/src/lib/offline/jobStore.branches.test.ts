@@ -41,7 +41,7 @@ import {
 	parsePersistedTransferCheckpoint,
 	type OptionalJobRecord,
 } from './jobStore';
-import { legacySchemaInitSql } from './migrations';
+import { MAIL_MIGRATION_MANIFEST } from './migrations';
 
 function baseJob(overrides: Partial<OptionalJobRecord> = {}): OptionalJobRecord {
 	return {
@@ -77,7 +77,7 @@ function createSqliteBridge(options: { withSchemaInit?: boolean } = {}): Offline
 	if (options.withSchemaInit) {
 		// Strip the FTS5 virtual table (job/transfer oracles never touch it and
 		// node builds may omit the module).
-		const sql = legacySchemaInitSql({ version: 0 });
+		const sql = MAIL_MIGRATION_MANIFEST.steps.flatMap(step => step.statements).join(';\n');
 		db.exec(sql.split(';\n').filter((statement) => !statement.includes('USING fts5')).join(';\n'));
 	}
 	const bridge = {

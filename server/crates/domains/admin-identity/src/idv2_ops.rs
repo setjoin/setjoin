@@ -17,7 +17,7 @@ fn failed(detail: &str) -> Refusal {
 }
 
 /// Go's `sensitiveList`: `SensitivePermissions` sorted.
-pub const SENSITIVE: [&str; 34] = [
+pub const SENSITIVE: [&str; 33] = [
     "access.policy_write",
     "approvals.manage",
     "apps.manage",
@@ -47,7 +47,6 @@ pub const SENSITIVE: [&str; 34] = [
     "security.write",
     "sharing.manage",
     "system.config",
-    "system.recovery",
     "system.upgrade",
     "users.delete",
     "users.impersonate",

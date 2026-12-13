@@ -1,7 +1,7 @@
 //! Worker stores, protocol-independent delivery jobs and their lease supervisor.
 //! The host supplies verified worker credentials and owns the lifecycle.
 
-pub use setjoin_blobs::retention as blob_retention;
+pub use setjoin_blobs::{retention as blob_retention, store as blob_store};
 pub use setjoin_meet::livekit as meet_livekit;
 pub mod admin_job_workers;
 pub mod blob_cleanup;
@@ -20,7 +20,6 @@ pub mod mdm_notify;
 pub mod meet_worker;
 pub mod notify_drain;
 pub mod push_drain;
-pub mod recovery_worker;
 pub mod secevents;
 pub mod smtp_events;
 pub mod smtp_outbound;

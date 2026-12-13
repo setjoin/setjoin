@@ -12,6 +12,9 @@ New mail-work webhooks preserve integer mailbox IDs and generations through dura
 
 Admin jobs claim queued work with the worker credential. A running bulk role or address policy job can belong to a peer. Never reset those rows at startup. Identity diagnostics store a compact manifest and sanitized evidence in a ZIP with a digest and an audit record. The [admin job tests](../../bins/setjoind/tests/admin_job_workers_recorded.rs) check durable rows, queue recovery, notices, artifacts and LiveKit effects.
 
+The `blob_store` module re-exports [shared S3 storage](../domains/blobs/DOX.md).
+Keep object deletion under the active GC worker and its schedule lease.
+
 Scheduled maintenance uses the [cron catalog](src/cron_catalog.rs) and
 [task specifications](src/workers.rs). Only monthly partition creation needs
 the schema owner. Request and worker processes run without the owner login.

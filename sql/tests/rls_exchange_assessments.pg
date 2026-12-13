@@ -1,0 +1,153 @@
+-- V217. Assessment state is worker-only, including for the creating user.
+-- Exercise actual grants against a single populated project and run.
+BEGIN;
+SELECT plan(45);
+SELECT mk_account('exchange-creator') AS a, mk_account('exchange-outsider') AS b,
+       gen_random_uuid() AS upload, repeat('8',64) AS hash \gset
+SELECT user_id AS u, domain_id AS domain FROM mailboxes WHERE id = :a \gset
+SELECT user_id AS v FROM mailboxes WHERE id = :b \gset
+
+SET LOCAL ROLE setjoin_worker;
+INSERT INTO exchange_assessment_projects(domain_id, name, created_by)
+VALUES (:domain, 'Private assessment', :u) RETURNING id AS project \gset
+INSERT INTO exchange_assessment_runs(project_id, support_cell_id, support_cell_digest,
+  registry_version, registry_digest, catalog_version, collector_version, created_by)
+SELECT :project, 'fixture', :'hash', registry_version, source_digest, 1, 'fixture', :u
+FROM exchange_registry_snapshots WHERE registry_version = 1 RETURNING id AS run \gset
+INSERT INTO exchange_assessment_leases(run_id, lease_owner, fencing_token, expires_at)
+VALUES (:run, 'collector', 1, now() + interval '1 hour');
+INSERT INTO exchange_assessment_probe_results(run_id, root_id, probe_id, capability_id,
+  stable_instance_id, terminal_state, observed_at)
+VALUES (:run, 'root', 'probe', 'mail', 'instance', 'collected', now());
+INSERT INTO exchange_assessment_artifacts(run_id, kind, object_key, sha256, crypto_profile, key_id)
+VALUES (:run, 'receipt', 'fixture/receipt', :'hash', 'standard', 'fixture') RETURNING id AS artifact \gset
+INSERT INTO exchange_assessment_evidence(run_id, capability_id, tier, artifact_id, support_cell_digest,
+  case_ids, captured_at, expires_at)
+VALUES (:run, 'mail', 'T1', :artifact, :'hash', ARRAY['case'], now(), now() + interval '1 day');
+INSERT INTO exchange_assessment_decisions(run_id, capability_id, outcome_mapping, decision, actor_id)
+VALUES (:run, 'mail', 'native', 'accepted', :u);
+INSERT INTO exchange_assessment_publications(run_id, projection_digest, receipt_artifact_id, published_by)
+VALUES (:run, :'hash', :artifact, :u);
+INSERT INTO exchange_assessment_tombstones(artifact_digest, run_id, disposition, requested_by, receipt_id)
+VALUES (repeat('9',64), :run, 'active_store_deleted', :u, 'fixture-receipt');
+INSERT INTO exchange_assessment_attestations(run_id, kind, subject_digest, statement, actor_id)
+VALUES (:run, 'handling', :'hash', '{}', :u);
+INSERT INTO exchange_assessment_claim_snapshots(run_id, run_generation, registry_digest,
+  support_cell_digest, projection, projection_digest, resolved_by)
+SELECT id, generation, registry_digest, support_cell_digest, '{}', :'hash', :u
+FROM exchange_assessment_runs WHERE id = :run;
+-- The signature column is required. This test exercises row visibility only.
+INSERT INTO exchange_assessment_receipts(run_id, kind, subject_digest, receipt, signature_algorithm,
+  signing_key_id, signature, created_by)
+VALUES (:run, 'import', :'hash', '{}', 'ed25519', 'fixture', repeat('x',64)::bytea, :u);
+INSERT INTO exchange_assessment_uploads(id, run_id, origin_digest, schema_version, registry_digest,
+  support_cell_digest, expected_size, idempotency_key, created_by)
+SELECT :'upload', id, :'hash', 1, registry_digest, support_cell_digest, 10, gen_random_uuid(), :u
+FROM exchange_assessment_runs WHERE id = :run;
+INSERT INTO exchange_assessment_upload_chunks(upload_id, sequence, size_bytes, sha256, object_key)
+VALUES (:'upload', 0, 10, :'hash', 'fixture/chunk');
+INSERT INTO exchange_assessment_deletion_requests(project_id, run_id, scope, reason, requested_by)
+VALUES (:project, :run, 'run', 'test retention', :u);
+
+-- Query each relation directly so a hidden parent cannot mask child access.
+SELECT is((SELECT count(*) FROM exchange_assessment_projects WHERE id = :project),
+  1::bigint, 'worker reads assessment projects');
+SELECT is((SELECT count(*) FROM exchange_assessment_runs WHERE id = :run),
+  1::bigint, 'worker reads assessment runs');
+SELECT is((SELECT count(*) FROM exchange_assessment_leases WHERE run_id = :run),
+  1::bigint, 'worker reads assessment leases');
+SELECT is((SELECT count(*) FROM exchange_assessment_probe_results WHERE run_id = :run),
+  1::bigint, 'worker reads assessment probe_results');
+SELECT is((SELECT count(*) FROM exchange_assessment_artifacts WHERE run_id = :run),
+  1::bigint, 'worker reads assessment artifacts');
+SELECT is((SELECT count(*) FROM exchange_assessment_evidence WHERE run_id = :run),
+  1::bigint, 'worker reads assessment evidence');
+SELECT is((SELECT count(*) FROM exchange_assessment_decisions WHERE run_id = :run),
+  1::bigint, 'worker reads assessment decisions');
+SELECT is((SELECT count(*) FROM exchange_assessment_publications WHERE run_id = :run),
+  1::bigint, 'worker reads assessment publications');
+SELECT is((SELECT count(*) FROM exchange_assessment_tombstones WHERE run_id = :run),
+  1::bigint, 'worker reads assessment tombstones');
+SELECT is((SELECT count(*) FROM exchange_assessment_attestations WHERE run_id = :run),
+  1::bigint, 'worker reads assessment attestations');
+SELECT is((SELECT count(*) FROM exchange_assessment_claim_snapshots WHERE run_id = :run),
+  1::bigint, 'worker reads assessment claim_snapshots');
+SELECT is((SELECT count(*) FROM exchange_assessment_receipts WHERE run_id = :run),
+  1::bigint, 'worker reads assessment receipts');
+SELECT is((SELECT count(*) FROM exchange_assessment_uploads WHERE run_id = :run),
+  1::bigint, 'worker reads assessment uploads');
+SELECT is((SELECT count(*) FROM exchange_assessment_upload_chunks WHERE upload_id = :'upload'),
+  1::bigint, 'worker reads assessment upload_chunks');
+SELECT is((SELECT count(*) FROM exchange_assessment_deletion_requests WHERE run_id = :run),
+  1::bigint, 'worker reads assessment deletion_requests');
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :u::text, true);
+SELECT set_config('app.current_mailbox_id', :a::text, true);
+SELECT is((SELECT count(*) FROM exchange_assessment_projects WHERE id = :project),
+  0::bigint, 'creator cannot read assessment projects');
+SELECT is((SELECT count(*) FROM exchange_assessment_runs WHERE id = :run),
+  0::bigint, 'creator cannot read assessment runs');
+SELECT is((SELECT count(*) FROM exchange_assessment_leases WHERE run_id = :run),
+  0::bigint, 'creator cannot read assessment leases');
+SELECT is((SELECT count(*) FROM exchange_assessment_probe_results WHERE run_id = :run),
+  0::bigint, 'creator cannot read assessment probe_results');
+SELECT is((SELECT count(*) FROM exchange_assessment_artifacts WHERE run_id = :run),
+  0::bigint, 'creator cannot read assessment artifacts');
+SELECT is((SELECT count(*) FROM exchange_assessment_evidence WHERE run_id = :run),
+  0::bigint, 'creator cannot read assessment evidence');
+SELECT is((SELECT count(*) FROM exchange_assessment_decisions WHERE run_id = :run),
+  0::bigint, 'creator cannot read assessment decisions');
+SELECT is((SELECT count(*) FROM exchange_assessment_publications WHERE run_id = :run),
+  0::bigint, 'creator cannot read assessment publications');
+SELECT is((SELECT count(*) FROM exchange_assessment_tombstones WHERE run_id = :run),
+  0::bigint, 'creator cannot read assessment tombstones');
+SELECT is((SELECT count(*) FROM exchange_assessment_attestations WHERE run_id = :run),
+  0::bigint, 'creator cannot read assessment attestations');
+SELECT is((SELECT count(*) FROM exchange_assessment_claim_snapshots WHERE run_id = :run),
+  0::bigint, 'creator cannot read assessment claim_snapshots');
+SELECT is((SELECT count(*) FROM exchange_assessment_receipts WHERE run_id = :run),
+  0::bigint, 'creator cannot read assessment receipts');
+SELECT is((SELECT count(*) FROM exchange_assessment_uploads WHERE run_id = :run),
+  0::bigint, 'creator cannot read assessment uploads');
+SELECT is((SELECT count(*) FROM exchange_assessment_upload_chunks WHERE upload_id = :'upload'),
+  0::bigint, 'creator cannot read assessment upload_chunks');
+SELECT is((SELECT count(*) FROM exchange_assessment_deletion_requests WHERE run_id = :run),
+  0::bigint, 'creator cannot read assessment deletion_requests');
+
+SELECT set_config('app.current_user_id', :v::text, true);
+SELECT set_config('app.current_mailbox_id', :b::text, true);
+SELECT is((SELECT count(*) FROM exchange_assessment_projects WHERE id = :project),
+  0::bigint, 'outsider cannot read assessment projects');
+SELECT is((SELECT count(*) FROM exchange_assessment_runs WHERE id = :run),
+  0::bigint, 'outsider cannot read assessment runs');
+SELECT is((SELECT count(*) FROM exchange_assessment_leases WHERE run_id = :run),
+  0::bigint, 'outsider cannot read assessment leases');
+SELECT is((SELECT count(*) FROM exchange_assessment_probe_results WHERE run_id = :run),
+  0::bigint, 'outsider cannot read assessment probe_results');
+SELECT is((SELECT count(*) FROM exchange_assessment_artifacts WHERE run_id = :run),
+  0::bigint, 'outsider cannot read assessment artifacts');
+SELECT is((SELECT count(*) FROM exchange_assessment_evidence WHERE run_id = :run),
+  0::bigint, 'outsider cannot read assessment evidence');
+SELECT is((SELECT count(*) FROM exchange_assessment_decisions WHERE run_id = :run),
+  0::bigint, 'outsider cannot read assessment decisions');
+SELECT is((SELECT count(*) FROM exchange_assessment_publications WHERE run_id = :run),
+  0::bigint, 'outsider cannot read assessment publications');
+SELECT is((SELECT count(*) FROM exchange_assessment_tombstones WHERE run_id = :run),
+  0::bigint, 'outsider cannot read assessment tombstones');
+SELECT is((SELECT count(*) FROM exchange_assessment_attestations WHERE run_id = :run),
+  0::bigint, 'outsider cannot read assessment attestations');
+SELECT is((SELECT count(*) FROM exchange_assessment_claim_snapshots WHERE run_id = :run),
+  0::bigint, 'outsider cannot read assessment claim_snapshots');
+SELECT is((SELECT count(*) FROM exchange_assessment_receipts WHERE run_id = :run),
+  0::bigint, 'outsider cannot read assessment receipts');
+SELECT is((SELECT count(*) FROM exchange_assessment_uploads WHERE run_id = :run),
+  0::bigint, 'outsider cannot read assessment uploads');
+SELECT is((SELECT count(*) FROM exchange_assessment_upload_chunks WHERE upload_id = :'upload'),
+  0::bigint, 'outsider cannot read assessment upload_chunks');
+SELECT is((SELECT count(*) FROM exchange_assessment_deletion_requests WHERE run_id = :run),
+  0::bigint, 'outsider cannot read assessment deletion_requests');
+
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

@@ -41,10 +41,6 @@ pub fn matches(method: &Method, path: &str) -> bool {
             && path.starts_with("/jmap/download/")
             && path[15..].split('/').count() == 3
             && !path[15..].split('/').any(str::is_empty))
-        || (matches!(*method, Method::GET | Method::HEAD)
-            && path.starts_with("/jmap/recovery-raw/")
-            && path[19..].split('/').count() == 2
-            && !path[19..].split('/').any(str::is_empty))
 }
 impl JmapCommands {
     pub(super) async fn try_http(
@@ -91,18 +87,6 @@ impl JmapCommands {
         }
         if req.uri().path().starts_with("/jmap/download/") {
             return self.download(&req, ctx, &auth, &authorized, &id).await;
-        }
-        if req.uri().path().starts_with("/jmap/recovery-raw/") {
-            let mut response = self.recovery_raw(&req, ctx, &auth, &authorized, &id).await;
-            let cache = if response.status().is_success() {
-                "private, no-store"
-            } else {
-                "no-store"
-            };
-            if let Ok(v) = cache.parse() {
-                response.headers_mut().insert("cache-control", v);
-            }
-            return response;
         }
         if actor.mailbox_id() == 0 {
             return self.admission.gate_problem(
@@ -310,20 +294,6 @@ pub(super) fn problem(
     );
     r
 }
-pub(super) fn envelope(
-    auth: &JmapScope,
-    operation: [u8; 16],
-    digest: [u8; 32],
-) -> setjoin_contracts::command::CommandEnvelope<()> {
-    setjoin_contracts::command::CommandEnvelope {
-        operation: setjoin_contracts::ids::OperationId(operation),
-        authority: auth.authority(),
-        binding: setjoin_db::lifecycle::accepted_contract(),
-        payload_digest: setjoin_contracts::ids::Digest(digest),
-        command: (),
-    }
-}
-
 pub(super) fn user_envelope(
     user: &setjoin_authz::principals::UserPrincipal,
     operation: [u8; 16],
@@ -392,7 +362,6 @@ const CONSOLES: [(&str, &[&str]); 5] = [
             "chat.ediscovery",
             "drive.view",
             "federation.manage",
-            "system.recovery",
         ],
     ),
 ];
@@ -499,7 +468,7 @@ mod tests {
         assert!(!matches(&Method::POST, "/jmap/upload/acc1/extra"));
         assert!(matches(&Method::GET, "/jmap/download/acc1/blob1/name.txt"));
         assert!(!matches(&Method::GET, "/jmap/download/acc1//name.txt"));
-        assert!(matches(&Method::GET, "/jmap/recovery-raw/acc1/blob1"));
+        assert!(!matches(&Method::GET, "/jmap/recovery-raw/acc1/blob1"));
         assert!(!matches(&Method::POST, "/jmap/recovery-raw/acc1/blob1"));
     }
 }

@@ -170,6 +170,11 @@ publication contracts. Validate the UUIDv4 header-only import key.
 
 ## Database backups and restore (#355)
 
+Unsynchronized rollback of a hypervisor database VM snapshot is unsupported.
+Use `mailctl backup` and `mailctl restore`, or use PostgreSQL WAL/PITR with
+coordinated blobs, configuration and keys. Verify the result on an isolated
+target. See the [evidence definitions](../../crates/backup/DOX.md#application-recovery).
+
 `backup-db` preserves owner-first DSN precedence, refuses argv secrets,
 separates URL/keyword conninfo passwords and sets only the child's PGPASSWORD.
 It validates a complete custom-format dump, uploads canonical and archival copies
@@ -251,7 +256,11 @@ conversion that retains the personal exception must fail, even with a global
 pipeline grant. Check all six V324 reducer blocks. The final ledger must
 reach the highest contiguous migration and remain unchanged on replay.
 Digests pin V321 and V322 history. Each current reducer is compared
-byte-for-byte with its latest `-- Source:` block in the forward migrations.
+byte-for-byte with its latest `-- Source:` block in the forward migrations,
+including each function in a partial-file delivery. A direct replay of V328
+must refuse to recreate the existing table and preserve its OID and the
+ledger. V333 must reject an unwrapped replay. Use one transaction so its
+opening lock protects all disposition checks.
 
 Bootstrap teardown uses the bounded fixture reset from `tests/backup_support.py`.
 Each generated drop runs in its own psql autocommit to release locks before

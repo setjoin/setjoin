@@ -36,6 +36,19 @@ for name in "${required[@]}"; do
   bash -n "$file" || report "$name is not valid Bash"
 done
 
+# A recreated database has no default grants, even on a provisioned cluster.
+if ! awk '
+  /^load_b_database_schema\(\) \{/ { inside = 1; next }
+  inside && /^}/ { inside = 0 }
+  inside && /^  provision_b_database_grants$/ { first = first ? first : NR; last = NR }
+  inside && /for mig in sql\/dbschema/ { create = NR }
+  inside && /bash scripts\/reload-reducers.sh/ { reload = NR }
+  /^  load_b_database_schema$/ { run = NR }
+  END { exit !(first && first < create && create < reload && reload < last && last < run) }
+' "$DEPLOYMENT_SCRIPTS_DIR/unified-deployment-d2.sh"; then
+  report "D2 requires the database grant pass before and after schema load"
+fi
+
 # A heredoc or piped script reaches `bash -s` only when docker exec keeps
 # stdin open. Without -i, bash exits successfully without running the body.
 while IFS=: read -r file line content; do

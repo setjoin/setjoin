@@ -16,7 +16,8 @@ fn ensure_exclusive_lock() {
     }
 }
 
-fn run_backup(with_recovery: bool) {
+#[test]
+fn backup_worker_publication_retention_and_replication() {
     let _serial = serial();
     ensure_exclusive_lock();
     let mut command = std::process::Command::new("python3");
@@ -26,18 +27,10 @@ fn run_backup(with_recovery: bool) {
             "/../mailctl/tests/backup_worker.py"
         ))
         .arg(env!("CARGO_BIN_EXE_setjoind"));
-    if with_recovery {
-        command.arg("--with-mail-recovery");
-    }
     let status = command
         .status()
         .expect("backup worker tests require Python, PostgreSQL tools and OpenSSL");
     assert!(status.success(), "backup worker checks failed");
-}
-
-#[test]
-fn backup_worker_publication_retention_and_replication() {
-    run_backup(false);
 }
 
 #[test]
@@ -62,9 +55,4 @@ fn backup_effects_require_db_dsn() {
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("DB_DSN is required for backup-engine")
     );
-}
-
-#[test]
-fn backup_commits_while_recovery_cleanup_is_enabled() {
-    run_backup(true);
 }

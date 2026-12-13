@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::args::{self, Kind};
 use super::seam::{self, WorkerRead};
-use super::{always, Answer, Cx, Gate, Method, MethodError, Reply};
+use super::{Answer, Cx, Gate, Method, MethodError, Reply};
 
 const CAPABILITY: &str = "urn:ietf:params:jmap:calendars";
 const APP: &str = "calendar";
@@ -19,7 +19,6 @@ pub(super) const METHODS: &[Method] = &[Method {
     account: true,
     mutator: false,
     state: false,
-    ready: always,
     run: delegate_list,
 }];
 

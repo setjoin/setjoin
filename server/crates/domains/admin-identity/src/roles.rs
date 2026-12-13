@@ -30,7 +30,6 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "backup.write",
     "system.config",
     "system.upgrade",
-    "system.recovery",
     "identity.write",
     "users.create",
     "users.suspend",
@@ -171,7 +170,6 @@ const CONSOLES: [(&str, &[&str]); 5] = [
             "chat.ediscovery",
             "drive.view",
             "federation.manage",
-            "system.recovery",
         ],
     ),
 ];

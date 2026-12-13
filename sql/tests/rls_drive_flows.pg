@@ -1,0 +1,95 @@
+-- V114 and ARCH-018. Prove both halves of the app flow without fixture grants.
+BEGIN;
+SELECT plan(28);
+SELECT mk_account('drive-creator') AS a, mk_account('drive-outsider') AS b,
+       repeat('d7', 32) AS sha \gset
+SELECT user_id AS u FROM mailboxes WHERE id = :a \gset
+SELECT user_id AS v FROM mailboxes WHERE id = :b \gset
+SELECT ok(:a <> :u AND :b <> :v AND :u <> :v
+  AND NOT drive_has_admin_perm(:u, 'drive.manage')
+  AND NOT drive_has_admin_perm(:v, 'drive.view'), 'separate non-admin principals');
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :u::text, true);
+SELECT set_config('app.current_mailbox_id', :a::text, true);
+SELECT drive_space_create(:u, 'Private files', 'regular') AS space \gset
+SELECT is((SELECT owner_user_id FROM drive_spaces WHERE id = :space),
+  :u::bigint, 'creator reads the new private space');
+SELECT is((SELECT role FROM drive_space_members WHERE space_id = :space AND user_id = :u),
+  'manager', 'creator reads the seeded manager membership');
+SELECT drive_node_create(:u, :space, NULL, 'file', 'report.txt', 'text/plain') AS node \gset
+SELECT is((SELECT name FROM drive_nodes WHERE id = :node AND space_id = :space),
+  'report.txt', 'creator reads the new file node');
+
+-- The app invokes a worker-owned register function. Both the claim and the
+-- associated chunk must be visible to this user before the save consumes it.
+SELECT drive_chunk_register(:u, :space, :'sha', 10);
+SELECT is((SELECT size_bytes FROM drive_chunks WHERE scope_key = 'g' AND sha256 = :'sha'),
+  10, 'uploader reads the registered chunk');
+SELECT is((SELECT user_id FROM drive_upload_claims WHERE scope_key = 'g' AND sha256 = :'sha'),
+  :u::bigint, 'uploader reads the new claim');
+SELECT set_config('app.current_user_id', :v::text, true);
+SELECT set_config('app.current_mailbox_id', :b::text, true);
+SELECT is((SELECT count(*) FROM drive_upload_claims WHERE scope_key = 'g' AND sha256 = :'sha'),
+  0::bigint, 'outsider cannot read the live claim');
+SELECT is((SELECT count(*) FROM drive_chunks WHERE scope_key = 'g' AND sha256 = :'sha'),
+  0::bigint, 'outsider cannot read the claimed chunk');
+
+SELECT set_config('app.current_user_id', :u::text, true);
+SELECT set_config('app.current_mailbox_id', :a::text, true);
+SELECT (drive_file_put_version(:u, :node, :'sha', 10, 'text/plain', NULL,
+  jsonb_build_array(jsonb_build_object('sha256', :'sha', 'size', 10)),
+  NULL, 'desktop', NULL) ->> 'versionId')::bigint AS version \gset
+SELECT is((SELECT head_version_id FROM drive_files WHERE node_id = :node AND space_id = :space),
+  :version::bigint, 'creator reads the advanced file head');
+SELECT is((SELECT content_sha256 FROM drive_file_versions WHERE id = :version AND file_node_id = :node),
+  :'sha', 'creator reads the saved version digest');
+SELECT is((SELECT chunk_sha256 FROM drive_version_chunks WHERE version_id = :version AND ordinal = 0),
+  :'sha', 'creator reads the first manifest entry');
+SELECT is((SELECT count(*) FROM drive_upload_claims WHERE scope_key = 'g' AND sha256 = :'sha'),
+  0::bigint, 'version save consumes the upload claim');
+SELECT is((SELECT ref_count FROM drive_chunks WHERE scope_key = 'g' AND sha256 = :'sha'),
+  1::bigint, 'readable version retains the chunk after claim consumption');
+SELECT is((SELECT op FROM drive_changes WHERE space_id = :space AND node_id = :node ORDER BY seq DESC LIMIT 1),
+  'create', 'creator reads the file creation change');
+SELECT is((SELECT user_id FROM drive_audit_log
+           WHERE space_id = :space AND action = 'version.create' AND target_id = :version),
+  :u::bigint, 'creator reads the version audit attribution');
+SELECT drive_watch_set(:u, :node, ARRAY['update']);
+SELECT is((SELECT ops FROM drive_watches WHERE node_id = :node AND user_id = :u),
+  ARRAY['update'], 'creator reads the new watch');
+
+SELECT set_config('app.current_user_id', :v::text, true);
+SELECT set_config('app.current_mailbox_id', :b::text, true);
+SELECT is((SELECT count(*) FROM drive_spaces WHERE id = :space),
+  0::bigint, 'outsider cannot read the private space');
+SELECT is((SELECT count(*) FROM drive_space_members WHERE space_id = :space),
+  0::bigint, 'outsider cannot read the manager membership');
+SELECT is((SELECT count(*) FROM drive_nodes WHERE id = :node),
+  0::bigint, 'outsider cannot read the file node');
+SELECT is((SELECT count(*) FROM drive_files WHERE node_id = :node),
+  0::bigint, 'outsider cannot read the file head');
+SELECT is((SELECT count(*) FROM drive_file_versions WHERE id = :version),
+  0::bigint, 'outsider cannot read the saved version');
+SELECT is((SELECT count(*) FROM drive_version_chunks WHERE version_id = :version),
+  0::bigint, 'outsider cannot read the private manifest');
+SELECT is((SELECT count(*) FROM drive_chunks WHERE scope_key = 'g' AND sha256 = :'sha'),
+  0::bigint, 'outsider cannot read the version chunk');
+SELECT is((SELECT count(*) FROM drive_changes WHERE space_id = :space),
+  0::bigint, 'outsider cannot read the private changes');
+SELECT is((SELECT count(*) FROM drive_audit_log WHERE space_id = :space),
+  0::bigint, 'outsider cannot read the audit trail');
+SELECT is((SELECT count(*) FROM drive_watches WHERE node_id = :node),
+  0::bigint, 'outsider cannot read the watch');
+
+-- Trigger the real zero-reference queue after checking the live manifest.
+SET LOCAL ROLE setjoin_worker;
+DELETE FROM drive_version_chunks WHERE version_id = :version AND chunk_sha256 = :'sha';
+SELECT is((SELECT count(*) FROM drive_chunk_gc_queue WHERE scope_key = 'g' AND sha256 = :'sha'),
+  1::bigint, 'worker confirms the zero-reference chunk is queued');
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT count(*) FROM drive_chunk_gc_queue WHERE scope_key = 'g' AND sha256 = :'sha'),
+  0::bigint, 'outsider cannot read the queued chunk');
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

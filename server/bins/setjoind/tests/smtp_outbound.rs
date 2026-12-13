@@ -78,7 +78,7 @@ async fn stored_raw_blobs_use_native_s3_and_relay_opaque_bytes() {
         let cases = outbound_oracle::cases(corpus, count);
         let factory = |address| -> std::sync::Arc<dyn setjoin_smtp::outbound::RawSource> {
             std::sync::Arc::new(setjoin_worker_adapters::smtp_outbound::BlobSource(
-                setjoin_worker_adapters::recovery_worker::S3Store::new(
+                setjoin_worker_adapters::blob_store::S3Store::new(
                     &format!("http://{address}"),
                     "mail",
                     "smtp3-access",
@@ -269,7 +269,7 @@ async fn preparation(corpus: &str, count: usize) {
     let cases = outbound_oracle::cases(corpus, count);
     let factory = |address| -> std::sync::Arc<dyn setjoin_smtp::outbound::RawSource> {
         std::sync::Arc::new(setjoin_worker_adapters::smtp_outbound::BlobSource(
-            setjoin_worker_adapters::recovery_worker::S3Store::new(
+            setjoin_worker_adapters::blob_store::S3Store::new(
                 &format!("http://{address}"),
                 "mail",
                 "smtp3-access",

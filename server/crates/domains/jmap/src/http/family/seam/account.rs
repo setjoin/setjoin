@@ -62,7 +62,7 @@ mod db {
     use tokio_postgres::Client;
 
     use super::*;
-    use crate::http::family::{always, Gate, Method, Reply};
+    use crate::http::family::{Gate, Method, Reply};
 
     fn run_none<'a>(_: &'a Cx<'a>) -> Reply<'a> {
         Box::pin(async { Err(MethodError::server_fail()) })
@@ -77,7 +77,6 @@ mod db {
             account: true,
             mutator: false,
             state: false,
-            ready: always,
             run: run_none,
         }
     }
@@ -344,7 +343,7 @@ mod offline {
     use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
 
     use super::*;
-    use crate::http::family::{always, Gate, Method, Reply};
+    use crate::http::family::{Gate, Method, Reply};
 
     fn run_none<'a>(_: &'a Cx<'a>) -> Reply<'a> {
         Box::pin(async { Err(MethodError::server_fail()) })
@@ -358,7 +357,6 @@ mod offline {
         account: true,
         mutator: false,
         state: false,
-        ready: always,
         run: run_none,
     };
 

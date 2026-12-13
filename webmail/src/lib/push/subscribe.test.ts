@@ -18,7 +18,7 @@ afterEach(async () => {
 
 function nativeShell(overrides: Partial<SetjoinNativeBridge> = {}, ua = 'ArkWeb/OpenHarmony') {
 	window.setjoinNative = {
-		version: 1,
+		version: 2,
 		capabilities: ['push'],
 		pushRegister: vi.fn().mockResolvedValue('os-push-token'),
 		pushDevicePublicKey: vi.fn().mockResolvedValue('04deadbeef'),

@@ -1,5 +1,5 @@
 //! Thin gateway adapter for F08 storage runtime (#459) over `setjoin_platform::storage_runtime`.
-use crate::recovery_worker::{ObjectStore as _, S3Store};
+use crate::blob_store::{ObjectStore as _, S3Store};
 use futures_util::TryStreamExt;
 use serde_json::Value;
 use setjoin_pg::WorkerPool;

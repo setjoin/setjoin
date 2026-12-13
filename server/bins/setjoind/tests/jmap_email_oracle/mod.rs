@@ -87,14 +87,6 @@ pub async fn run(db: &Db, case: &str, cut: Option<CommitCut>) -> Result<(), BoxE
     let spec = spec(case);
     let owner = db.connect().await?;
     let mut saved = Vec::new();
-    let continuity = if spec.route.contains("/jmap/recovery-raw") {
-        Some(owner.query_typed("SELECT jsonb_build_object('continuity_last_wall_clock',continuity_last_wall_clock,'continuity_last_boot_epoch',continuity_last_boot_epoch,'continuity_last_boot_at',continuity_last_boot_at)::text FROM upgrade_control_state WHERE singleton",&[]).await?[0].get::<_,String>(0))
-    } else {
-        None
-    };
-    if continuity.is_some() {
-        owner.batch_execute("UPDATE upgrade_control_state SET continuity_last_wall_clock=NULL,continuity_last_boot_epoch=NULL,continuity_last_boot_at=NULL WHERE singleton").await?;
-    }
     let config_keys = vec![
         "brand_name",
         "brand_logo_url",
@@ -177,10 +169,6 @@ pub async fn run(db: &Db, case: &str, cut: Option<CommitCut>) -> Result<(), BoxE
     let mut cleanup = Vec::new();
     if let Some(definition) = definition {
         owner.batch_execute(&definition).await?;
-    }
-
-    if let Some(saved) = continuity {
-        owner.query_typed("UPDATE upgrade_control_state SET continuity_last_wall_clock=($1::text::jsonb->>'continuity_last_wall_clock')::timestamptz,continuity_last_boot_epoch=($1::text::jsonb->>'continuity_last_boot_epoch')::uuid,continuity_last_boot_at=($1::text::jsonb->>'continuity_last_boot_at')::timestamptz WHERE singleton", &[(&saved,Type::TEXT)]).await?;
     }
 
     owner
@@ -349,38 +337,24 @@ async fn execute(
             store.put(cases::LARGE_BLOB, &cases::large_bytes());
         }
     }
-    if let Some(store) = storage
-        .as_ref()
-        .filter(|_| spec.route.contains("/jmap/recovery-raw"))
-    {
-        store.put(
-            "raw-inbox-only",
-            b"From: oracle@example.test\r\nSubject: Recovery\r\n\r\nJMAP2 raw body\r\n",
-        );
-    }
     let mut services = setjoin_http_adapters::jmap::JmapServices::new(
         common::patient_worker(worker, 4)?,
         "mail.test".into(),
         52428800,
     );
     if let Some(storage) = &storage {
-        services.store = Some(Arc::new(
-            setjoin_worker_adapters::recovery_worker::S3Store::new(
-                &format!("http://{}", storage.addr),
-                "mailblobs",
-                "test-access",
-                "test-secret",
-            )?,
-        ));
+        services.store = Some(Arc::new(setjoin_worker_adapters::blob_store::S3Store::new(
+            &format!("http://{}", storage.addr),
+            "mailblobs",
+            "test-access",
+            "test-secret",
+        )?));
     }
     services.attachment_signer = Some(Arc::new(
         setjoin_http_adapters::jmap::transfer::Signer::from_master(
             b"blobs1-test-jwt-secret-for-recording",
         )?,
     ));
-    if spec.route.contains("/jmap/recovery-raw") {
-        services.continuity_boot = Some("bba31885-d8f1-4c47-8753-56bf86e59807".into());
-    }
     if spec.case == "jmap-upload-over-quota" {
         services.quota = 1;
     }

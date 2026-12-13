@@ -9,6 +9,21 @@ unique match and `same` to compare the full result. Subscribe before sending,
 check the audit window and notifications after each call, and release the
 fixture on failure. See the [admin user cases](../../bins/setjoind/tests/admin_identity.rs).
 
+## Live DAV clients
+
+Both [CalDAV](caldav/README.md) and [CardDAV](carddav/README.md) run against the
+real gateway. Hosted workspace jobs use the [wheel lock](../../../scripts/ci/dav-clients.txt)
+in an ephemeral Python 3.12 environment. Local runs can point
+`SETJOIN_DAV_PYTHON` at a compatible interpreter. The client uses isolated
+mode, so installing only on `PYTHONPATH` cannot supply these libraries.
+
+Refresh the lock on Linux amd64 by downloading binary wheels for the pinned
+caldav, aiohttp and vdirsyncer versions into an empty directory with Python
+3.12 and `pip download --only-binary=:all:`. Record the exact version and
+SHA-256 of every resolved wheel. Verify a clean installation with
+`--require-hashes`, then run both binaries in full. A missing package fails
+the run before any client requests and cannot count as a skipped test.
+
 ## Suite declarations and child processes
 
 CI compares each suite's declared test modules with the groups in the

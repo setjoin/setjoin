@@ -16,7 +16,9 @@ function fakeNative(over: Partial<NativeBinding> = {}): NativeBinding {
 		dbExec: vi.fn(() => 1),
 		dbExecSchemaInit: vi.fn(() => 0),
 		dbTransactionBatch: vi.fn(() => 2),
-		dbMigrateStore: vi.fn(() => '{"version":2}'),
+		attachmentCacheOffset: () => 0,
+		attachmentCacheAppend: () => 0,
+		dbMigrateStore: vi.fn(() => '{"version":3}'),
 		dbQuery: vi.fn(() => '[]'),
 		dbWipe: vi.fn(),
 		driveImportFile: vi.fn(async () => '{"contentSha256":"","size":0,"chunks":[]}'),
@@ -112,8 +114,8 @@ describe('db handlers', () => {
 		const native = fakeNative();
 		const h = makeDbHandlers(native, '/data');
 		const batch = 'CREATE TABLE a(x); CREATE TABLE b(y);';
-		expect(h.db_exec_schema_init('mail', batch)).toBe(0);
-		expect(native.dbExecSchemaInit).toHaveBeenCalledWith('mail', batch);
+		expect(h.db_exec_schema_init('drive', batch)).toBe(0);
+		expect(native.dbExecSchemaInit).toHaveBeenCalledWith('drive', batch);
 		// Args are coerced to strings (the WebView sends raw values).
 		h.db_exec_schema_init(123, batch);
 		expect(native.dbExecSchemaInit).toHaveBeenLastCalledWith('123', batch);
@@ -121,7 +123,7 @@ describe('db handlers', () => {
 		(native.dbExecSchemaInit as ReturnType<typeof vi.fn>).mockImplementation(() => {
 			throw new Error('multi-statement batch rejected');
 		});
-		expect(() => h.db_exec_schema_init('mail', batch)).toThrow(/multi-statement/);
+		expect(() => h.db_exec_schema_init('drive', batch)).toThrow(/multi-statement/);
 	});
 
 	it('db_transaction_batch forwards statements/budget as JSON (per-statement authority is native)', () => {
@@ -153,11 +155,25 @@ describe('db handlers', () => {
 		);
 	});
 
+	it('refuses direct mail schema setup before handing anything to a mismatched native module', () => {
+		const native = fakeNative();
+		const h = makeDbHandlers(native, '/data');
+		expect(() => h.db_exec_schema_init('mail', 'CREATE TABLE test(id)')).toThrow(/managed/);
+		expect(native.dbExecSchemaInit).not.toHaveBeenCalled();
+	});
+
+	it.each([3.5, Infinity, NaN])('refuses an inexact schema version %s before N-API integer conversion', version => {
+		const native = fakeNative();
+		const h = makeDbHandlers(native, '/data');
+		expect(() => h.db_migrate_store('mail', version)).toThrow(/version/);
+		expect(native.dbMigrateStore).not.toHaveBeenCalled();
+	});
+
 	it('db_migrate_store forwards the target version and returns the version JSON', () => {
 		const native = fakeNative();
 		const h = makeDbHandlers(native, '/data');
-		expect(h.db_migrate_store('mail', 2)).toBe('{"version":2}');
-		expect(native.dbMigrateStore).toHaveBeenCalledWith('mail', 2);
+		expect(h.db_migrate_store('mail', 3)).toBe('{"version":3}');
+		expect(native.dbMigrateStore).toHaveBeenCalledWith('mail', 3);
 		// Version is coerced to a number (the WebView sends raw values); native
 		// refusals (foreign app, ahead/downgrade) propagate.
 		h.db_migrate_store('2', '1');

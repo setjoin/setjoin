@@ -242,10 +242,6 @@ name = "suite_misc"
 path = "tests/suite_misc.rs"
 
 [[test]]
-name = "suite_recovery"
-path = "tests/suite_recovery.rs"
-
-[[test]]
 name = "suite_serial_drain"
 path = "tests/suite_serial_drain.rs"
 

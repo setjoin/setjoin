@@ -11,7 +11,7 @@
 //! `WorkerSupervisor::boot` before `READY=1`.
 
 use crate::blob_gc::{BlobGcWorker, DEFAULT_TICK_BUDGET};
-use crate::recovery_worker::{ObjectStore, S3Store};
+use crate::blob_store::{ObjectStore, S3Store};
 use crate::supervisor::schedule::ScheduledLease;
 use setjoin_pg::WorkerPool;
 use std::{future::Future, sync::Arc};

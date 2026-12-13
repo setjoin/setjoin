@@ -5,7 +5,7 @@ pub struct CoreRoute<K: KeySource + 'static> {
     pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
-    pub store: Option<Arc<crate::recovery_worker::S3Store>>,
+    pub store: Option<Arc<crate::blob_store::S3Store>>,
     pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 impl<K: KeySource + 'static> Intercept for CoreRoute<K> {
@@ -205,7 +205,7 @@ impl<K: KeySource + 'static> Intercept for CoreRoute<K> {
                             )
                         }
                     };
-                    use crate::recovery_worker::ObjectStore;
+                    use crate::blob_store::ObjectStore;
                     use sha2::{Digest, Sha256};
                     let digest = format!("{:x}", Sha256::digest(&bytes));
                     if digest != sha {
@@ -821,7 +821,7 @@ fn bounded_drive_body(
     max_bytes: usize,
 ) -> Result<String, (u16, &'static str)> {
     loop {
-        let body = crate::recovery::json_line(&page);
+        let body = setjoin_http_wire::json_line(&page);
         if body.len() <= max_bytes {
             return Ok(body);
         }
@@ -851,7 +851,7 @@ fn result(
     match out {
         setjoin_pg::CommandOutcome::Committed(v) => {
             let mut r = if json_body {
-                crate::jmap::reply::response(crate::recovery::json_line(&v), c.identity.proto, id)
+                crate::jmap::reply::response(setjoin_http_wire::json_line(&v), c.identity.proto, id)
             } else {
                 empty(status, c, id)
             };
@@ -1035,7 +1035,7 @@ async fn chunk_body(r: &mut Request<Body>) -> Result<Vec<u8>, u16> {
 fn preview_response(
     r: &Request<Body>,
     p: &Value,
-    store: Arc<crate::recovery_worker::S3Store>,
+    store: Arc<crate::blob_store::S3Store>,
     c: &RequestContext,
     id: String,
 ) -> Response<Body> {
@@ -1244,7 +1244,7 @@ mod drive_page_tests {
     #[test]
     fn clipped_drive_change_page_resumes_at_the_last_emitted_sequence() {
         let prefix = json!({"newState":"9","changed":[{"seq":"9","op":"rename"}],"hasMore":true});
-        let bytes = crate::recovery::json_line(&prefix).len();
+        let bytes = setjoin_http_wire::json_line(&prefix).len();
         let mut result = prefix.clone();
         result["newState"] = json!("13");
         result["hasMore"] = json!(false);
@@ -1260,7 +1260,7 @@ mod drive_page_tests {
     #[test]
     fn clipped_drive_tree_keeps_head_and_refuses_an_indivisible_row() {
         let prefix = json!({"head":"14","nodes":[{"name":"<設計>"}],"hasMore":true});
-        let bytes = crate::recovery::json_line(&prefix).len();
+        let bytes = setjoin_http_wire::json_line(&prefix).len();
         let mut result = prefix.clone();
         result["nodes"]
             .as_array_mut()
@@ -1279,7 +1279,12 @@ mod drive_page_tests {
 
     #[test]
     fn drive_page_budget_validates_limit_and_byte_bounds() {
-        let mk = |uri: &str| super::Request::builder().uri(uri).body(crate::Body::default()).unwrap();
+        let mk = |uri: &str| {
+            super::Request::builder()
+                .uri(uri)
+                .body(crate::Body::default())
+                .unwrap()
+        };
         assert!(super::drive_page_budget(&mk("/api/drive/changes"))
             .unwrap()
             .is_none());
