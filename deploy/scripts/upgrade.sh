@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Refresh only the service configuration of an immutable unified installation.
-# The signed updater owns binary, schema and webmail changes.
+# Binary changes belong to the package hook and setjoinctl upgrade.
 set -euo pipefail
 umask 077
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -14,8 +14,6 @@ CONFIG_ENV="$CONFIG_DIR/config.env"
 DB_CRED_FILE="${SETJOIN_CONFIG_DIR:-/etc/setjoin}/db-credentials.d/db-credentials.env"
 SETJOIND_ENV="$CONFIG_DIR/setjoind.env"
 SETJOIND_AUTH_ENV="$CONFIG_DIR/setjoind-auth.env"
-UPDATER_STATE_DIR="${UPDATER_STATE_DIR:-/var/lib/setjoin-updater/journal}"
-RECOVERY="${SETJOIN_RECOVERY_BIN:-/usr/libexec/setjoin-recovery}"
 PENDING="$INSTALL_DIR/.refresh-pending"
 PREVIOUS="$INSTALL_DIR/.refresh-previous"
 UNITS=(setjoind.service "${SETJOIN_SOCKETS[@]}")
@@ -204,23 +202,6 @@ preflight() {
     [ -n "$dsn" ] && [ -n "$app" ] && [ -n "$worker" ] || die 'incomplete database credential tiers'
     DB_DIRECT_OWNER_DSN="$dsn" DB_OWNER_DSN="$dsn" DB_DSN="$app" DB_WORKER_DSN="$worker" \
         "$RUNTIME_DIR/mailctl" schema preflight
-}
-
-check_journal() {
-    local path
-    [ -d "$UPDATER_STATE_DIR" ] && [ ! -L "$UPDATER_STATE_DIR" ] || die 'updater journal unavailable'
-    [ ! -L "$UPDATER_STATE_DIR/executor.lock" ] || die 'invalid updater lock'
-    exec 9>>"$UPDATER_STATE_DIR/executor.lock"
-    flock -n 9 || die 'signed update in progress'
-    for path in events.jsonl snapshot.json last-terminal.json; do
-        [ ! -e "$UPDATER_STATE_DIR/$path" ] && [ ! -L "$UPDATER_STATE_DIR/$path" ] || die "foreign journal $path"
-    done
-    "$RECOVERY" --install-root "$INSTALL_DIR" --state-dir "$UPDATER_STATE_DIR" status --json |
-      python3 -c 'import json,sys
-s = json.load(sys.stdin)
-if (s.get("recovery_required") is not False or s.get("database_reconciliation_required") is not False or
-    s.get("intent_state","") not in ("", "verified", "failed", "rolled_back", "cancelled", "expired")):
-    sys.exit("updater work is outstanding or unreconciled")'
 }
 
 check_units() {
@@ -439,18 +420,14 @@ finish() {
 }
 
 case "${1:-}" in
-    status|evidence|activate-previous)
-        if [ "$1" = activate-previous ] && [ -e "$PENDING" ]; then die 'run upgrade.sh recover first'; fi
-        exec "$RECOVERY" --install-root "$INSTALL_DIR" --state-dir "$UPDATER_STATE_DIR" "$@";;
     recover|rollback|refresh-setjoind-env) [ "$#" = 1 ] || exit 2;;
-    *) echo "Usage: $0 refresh-setjoind-env | rollback | recover | status | evidence | activate-previous --reason TEXT" >&2; exit 2;;
+    *) echo "Usage: $0 refresh-setjoind-env | rollback | recover" >&2; exit 2;;
 esac
-exec 8>>"${SETJOIN_INSTALL_LOCK:-/run/lock/setjoin-install.lock}"
-flock -n 8 || die 'another install or refresh is running'
+lock_installation
+refuse_pending_package "$INSTALL_DIR"
 check_setjoind_layout "$SYSTEMD_DIR" "$INSTALL_DIR"
 [ -L "$RUNTIME_DIR" ] || die 'immutable current release required'
 [ ! -L "$PENDING" ] && [ ! -L "$PREVIOUS" ] || die 'invalid refresh receipt path'
-check_journal
 if [ "$1" != recover ]; then
     [ ! -e "$PENDING" ] || die 'run upgrade.sh recover first'
     check_units "$SYSTEMD_DIR"

@@ -125,7 +125,9 @@ build the webmail bundle — do that here.
 
 ### 2. Provision PostgreSQL
 
-Install PostgreSQL 18+, start it, and create the login role the DSN will use:
+Use a dedicated pristine cluster with no existing Setjoin roles. Install
+PostgreSQL 18.6 or later and create a temporary bootstrap administrator.
+Keep its password out of command arguments. Retire that access after setup.
 
 ```bash
 sudo -u postgres createuser -s mail        # superuser role 'mail' (matches the default DSN)
@@ -184,9 +186,7 @@ sudo bash deploy/scripts/install.sh
 ```
 
 It prompts for the **core settings** — hostname/mail domain, HTTPS listen
-address, the **owner/admin DB DSN** (the schema-owner credential from step 2;
-it loads and migrates the schema and stays in the private database credential file
-— the *runtime* connects as the constrained roles, see step 7), S3 endpoint,
+address, the temporary bootstrap database connection from step 2, S3 endpoint,
 and the **initial admin email + password**. In `NONINTERACTIVE=1` mode it
 takes the defaults / existing `config.env` values. Steps 5–10 below are what
 it then does.
@@ -221,20 +221,22 @@ A self-signed cert for your hostname is written to
 
 ### 7. Load the schema + constrained runtime roles
 
-The installer verifies the `pgtap` extension is available (auto-installing
-`postgresql-<ver>-pgtap` on apt systems, failing loud otherwise), creates the
-`mailserver` database, provisions the cluster-global native-RLS roles
-(`scripts/provision-roles.sql`, idempotent — forward migrations GRANT to
-`setjoin_app` and fail without them), loads
-`sql/dbschema/V001__baseline.sql` (the collapsed combined schema +
-seed data) only when the database is uninitialized, then uses the matching,
-just-built `mailctl schema apply --yes` over the owner DSN to apply only pending
-forward migrations. It loads current reducers only after the schema is current,
-using `scripts/reload-reducers.sh` **once** (the loader iterates to a fixed
-point internally, so forward references resolve without a second pass) and
-re-runs the role script so its per-table GRANTs land. If the
-schema is already at version ≥ 1 it skips the baseline so a re-run never wipes
-data. All loading runs as the **owner** DSN you entered.
+The installer checks pgTAP availability and creates the dedicated database
+if needed. Fresh setup requires a dedicated cluster with no existing
+Setjoin roles. It checks for a pristine database under lock, provisions three
+roles, loads V001 and the complete initial migration catalog, then transfers
+application objects to the dedicated DDL owner. It preserves extension
+members and worker-owned definers. The matching `mailctl schema apply --yes`
+verifies the schema and repairs grants before the fixed-point reducer reload.
+An interrupted fresh load requires reconciliation. Never treat a missing
+ledger as permission to initialize an existing site.
+
+For a signed installation, authenticate the delivery and provision trusted
+release roots independently before running the installer from the payload.
+The installer links `/usr/local/bin/mailctl` to the active CLI if that path
+is unused. Check existing operator-managed commands before running a backup.
+A source build requires explicit legacy qualification for later admission
+to the [package path](UPGRADE.md).
 
 The installer provisions three database identities. The application DSNs
 live in `config.env`. Worker and schema-owner DSNs live in
@@ -245,7 +247,7 @@ the projections needed by the service. See [native RLS](NATIVE_RLS_FLIP_RUNBOOK.
   FORCE'd RLS),
 - `DB_WORKER_DSN` → `setjoin_worker` (cross-tenant background jobs,
   `BYPASSRLS`),
-- `DB_OWNER_DSN` (+ `DB_DIRECT_OWNER_DSN`) → the owner credential you entered
+- `DB_OWNER_DSN` (+ `DB_DIRECT_OWNER_DSN`) → the dedicated direct `setjoin_owner` login
   for migrations and partition DDL. Never load the owner file into a runtime unit.
 
 **Fail-closed baseline (Release N+1 `#547`):** Single-DSN permissive mode is
@@ -279,10 +281,10 @@ credential. The password is read from standard input (or a root-readable 0600
 secret file for unattended installation), never placed in a process argument
 or sent to a public HTTP endpoint. `ensure_default_admin` serializes bootstrap
 with a transaction advisory lock and atomically refuses once any user exists.
-If you skip the installer password prompt, SSH to the server and run:
+If you skip the password prompt, use the protected owner profile locally and run
 
 ```bash
-sudo -u setjoin /opt/setjoin/mailctl bootstrap-admin --email admin@example.com
+/opt/setjoin/current/mailctl bootstrap-admin --email admin@example.com
 ```
 
 The browser at `https://<host>/setup` only reports status and these local
@@ -324,8 +326,9 @@ with a non-live/dummy credential.
 ```bash
 setjoinctl status                       # every installed Setjoin unit
 setjoinctl restart                      # dependency-safe stop/start order
-setjoinctl stop                         # updater first, then public/core services
-setjoinctl start                        # dependencies before auth/gateway/updater
+setjoinctl stop                         # optional sockets before HTTP and the service
+setjoinctl start                        # dependencies before setjoind
+setjoinctl upgrade                      # complete a staged package
 journalctl -u setjoind.service -f     # HTTP, login, protocol and worker logs
 journalctl -u setjoin-sfu -f            # Meet SFU logs (LiveKit)
 journalctl -u setjoin-valkey -f         # Meet bus logs (Valkey — SFU<->Egress)
@@ -333,17 +336,15 @@ journalctl -u setjoin-egress -f         # Meet Egress logs (recording, in-contai
 ```
 
 `setjoinctl` operates a compiled-in service allowlist; it accepts no unit or
-path from the caller. If transactional execution is enabled, `stop`, `restart`,
-and `uninstall` fail until the operator has verified that no upgrade is active
-and supplies `--allow-updater-stop`. A reversible service uninstall is:
+path from the caller. Resolve any incomplete package transition before
+changing service registrations. To uninstall while preserving data, run
 
 ```bash
 setjoinctl uninstall --confirm-preserve-data
 ```
 
 This disables and removes only Setjoin's systemd unit registrations. It
-deliberately preserves `/etc/setjoin`, `/etc/setjoin-updater`,
-`/var/lib/setjoin`, `/var/lib/setjoin-updater`, `/opt/setjoin`, PostgreSQL, and
+deliberately preserves `/etc/setjoin`, `/var/lib/setjoin`, `/opt/setjoin`, PostgreSQL, and
 object storage. There is no automated purge-data option: export and verify a
 recovery set before handling customer data as a separate, explicit operation.
 

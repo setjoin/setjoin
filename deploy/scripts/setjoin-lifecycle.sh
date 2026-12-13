@@ -3,17 +3,22 @@
 # It deliberately has no caller-supplied unit or path arguments.
 set -euo pipefail
 
+if [[ ${BASH_SOURCE[0]} == /usr/local/sbin/setjoinctl && ${BASH_SOURCE[0]} == "$0" ]]; then
+  unset INSTALL_DIR SYSTEMCTL_BIN SYSTEMD_DIR SETJOIN_UNIT_CATALOG SETJOIN_INSTALL_LOCK SETJOINCTL_ALLOW_NON_ROOT
+fi
 INSTALL_DIR="${INSTALL_DIR:-/opt/setjoin}"
 SYSTEMCTL_BIN="${SYSTEMCTL_BIN:-systemctl}"
 SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
-UPDATER_EXECUTION_CONFIG="${UPDATER_EXECUTION_CONFIG:-/etc/setjoin-updater/execution.json}"
-CATALOG_SH="${SETJOIN_UNIT_CATALOG:-/usr/local/lib/setjoin/unit-catalog.sh}"
-[ -r "$CATALOG_SH" ] || {
-  printf 'setjoinctl: fixed unit catalog is missing: %s\n' "$CATALOG_SH" >&2
-  exit 1
-}
-# shellcheck source=../generated/unit-catalog.sh
-source "$CATALOG_SH"
+# When sourced by install.sh the caller has loaded the catalog and holds the lock.
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  CATALOG_SH="${SETJOIN_UNIT_CATALOG:-/usr/local/lib/setjoin/unit-catalog.sh}"
+  [ -r "$CATALOG_SH" ] || {
+    printf 'setjoinctl: fixed unit catalog is missing: %s\n' "$CATALOG_SH" >&2
+    exit 1
+  }
+  # shellcheck source=../generated/unit-catalog.sh
+  source "$CATALOG_SH"
+fi
 
 die() {
   printf 'setjoinctl: %s\n' "$*" >&2
@@ -22,10 +27,7 @@ die() {
 
 usage() {
   cat <<'EOF'
-Usage: setjoinctl <start|stop|restart|status|uninstall> [options]
-
-Options for stop, restart, and uninstall:
-  --allow-updater-stop      confirm that no upgrade is active before stopping
+Usage: setjoinctl <start|stop|restart|status|upgrade|uninstall> [options]
 
 Required for uninstall:
   --confirm-preserve-data   remove only Setjoin systemd unit registrations;
@@ -65,31 +67,12 @@ require_base_units() {
   check_setjoind_registration "$SYSTEMD_DIR" "$runtime" || die "invalid setjoind registration"
 }
 
-updater_execution_enabled() {
-  [ -f "$UPDATER_EXECUTION_CONFIG" ] &&
-    grep -Eq '"enabled"[[:space:]]*:[[:space:]]*true([[:space:],}]|$)' "$UPDATER_EXECUTION_CONFIG"
-}
-
-require_updater_stop_confirmation() {
-  local confirmed="$1"
-  if updater_execution_enabled && [ "$confirmed" != "1" ]; then
-    die "transactional upgrade execution is enabled; verify no upgrade is active, then retry with --allow-updater-stop"
-  fi
-}
-
-start_or_restart() {
+start_or_restart_unlocked() {
   local verb="$1" unit
   require_base_units "$INSTALL_DIR"
-  if [ "$verb" = restart ]; then
-    "$SYSTEMCTL_BIN" stop setjoin-updater
-  fi
   for unit in "${SETJOIN_ALL_UNITS[@]}"; do
     if unit_installed "$unit"; then
-      if [ "$unit" = setjoin-updater ]; then
-        "$SYSTEMCTL_BIN" start "$unit"
-      else
-        "$SYSTEMCTL_BIN" "$verb" "$unit"
-      fi
+      "$SYSTEMCTL_BIN" "$verb" "$unit"
     fi
   done
 }
@@ -113,6 +96,10 @@ stop_all() {
 
 status_all() {
   local unit failed=0
+  if [ -e "$INSTALL_DIR/.package-pending" ] || [ -L "$INSTALL_DIR/.package-pending" ] ||
+     [ -e "$INSTALL_DIR/.package-maintenance" ] || [ -L "$INSTALL_DIR/.package-maintenance" ]; then
+    package_operation status || failed=1
+  fi
   require_base_units ""
   for unit in "${SETJOIN_ALL_UNITS[@]}"; do
     if unit_installed "$unit"; then
@@ -134,68 +121,46 @@ uninstall_units() {
   "$SYSTEMCTL_BIN" daemon-reload
   cat <<'EOF'
 Setjoin service registrations were removed.
-Preserved: /etc/setjoin, /etc/setjoin-updater, /var/lib/setjoin,
-/var/lib/setjoin-updater, /opt/setjoin, PostgreSQL, and object storage.
+Preserved: /etc/setjoin, /var/lib/setjoin, /opt/setjoin, PostgreSQL and object storage.
 Data purge is intentionally not implemented by this command.
 EOF
 }
 
-main() {
-  [ "$#" -ge 1 ] || {
-    usage >&2
-    exit 2
-  }
-  local command="$1" allow_updater_stop=0 confirm_preserve_data=0
-  shift
-  while [ "$#" -gt 0 ]; do
-    case "$1" in
-      --allow-updater-stop) allow_updater_stop=1 ;;
-      --confirm-preserve-data) confirm_preserve_data=1 ;;
-      -h | --help)
-        usage
-        exit 0
-        ;;
-      *)
-        usage >&2
-        die "unsupported option: $1"
-        ;;
-    esac
-    shift
-  done
+package_operation() {
+  # shellcheck source=package-postinstall.sh
+  source "$(dirname "$CATALOG_SH")/package-postinstall.sh"
+  package_locked "$1"
+}
 
-  require_root
+main() {
+  local command="${1:-}"
   case "$command" in
-    start)
-      [ "$allow_updater_stop" = "0" ] && [ "$confirm_preserve_data" = "0" ] ||
-        die "start accepts no options"
-      start_or_restart start
-      ;;
-    stop)
-      [ "$confirm_preserve_data" = "0" ] || die "--confirm-preserve-data is only valid with uninstall"
-      require_updater_stop_confirmation "$allow_updater_stop"
-      stop_all
-      ;;
-    restart)
-      [ "$confirm_preserve_data" = "0" ] || die "--confirm-preserve-data is only valid with uninstall"
-      require_updater_stop_confirmation "$allow_updater_stop"
-      start_or_restart restart
-      ;;
-    status)
-      [ "$allow_updater_stop" = "0" ] && [ "$confirm_preserve_data" = "0" ] ||
-        die "status accepts no options"
-      status_all
-      ;;
+    start|stop|restart|status|upgrade) [ "$#" = 1 ] || die "$command accepts no arguments" ;;
     uninstall)
-      [ "$confirm_preserve_data" = "1" ] ||
-        die "uninstall requires --confirm-preserve-data"
-      require_updater_stop_confirmation "$allow_updater_stop"
-      uninstall_units
+      [ "$#" = 2 ] && [ "$2" = --confirm-preserve-data ] || die 'uninstall requires --confirm-preserve-data'
       ;;
-    *)
-      usage >&2
-      exit 2
+    *) usage >&2; exit 2 ;;
+  esac
+  require_root
+  if [ "$command" = status ]; then
+    status_all
+    return
+  fi
+  lock_installation
+  if [ "$command" = upgrade ]; then
+    package_operation manual
+    return
+  fi
+  refuse_pending_package "$INSTALL_DIR"
+  case "$command" in
+    start|restart) start_or_restart_unlocked "$command" ;;
+    stop) stop_all ;;
+    uninstall)
+      [ ! -e "$INSTALL_DIR/.refresh-pending" ] && [ ! -L "$INSTALL_DIR/.refresh-pending" ] ||
+        die "finish the interrupted configuration refresh with upgrade.sh recover"
+      uninstall_units
       ;;
   esac
 }
 
-main "$@"
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi

@@ -156,6 +156,15 @@ sync timestamps, and phase checkpoints are durable below:
 test-results/deployment-readiness/${RUN_PREFIX}/
 ```
 
+### Package activation
+
+Use disposable systemd guests for [package handoff](../../deploy/DOX.md#disposable-guest-verification).
+Record each delivery digest, schema, PID and listener identity. Exercise
+automatic, deferred and manual activation under traffic. Check opt-out with
+`--staged` and repeat around `setjoinctl upgrade` without that flag. For a
+major or destructive boundary verify missing proof blocks before the drain.
+Keep OCI, offline delivery and browser reconnect results distinct.
+
 ### Application recovery
 
 D2 recreates the disposable target database. Reapply database-local grants

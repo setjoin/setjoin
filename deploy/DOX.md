@@ -1,6 +1,6 @@
 # deploy — module DOX
 
-Owns systemd unit/socket/path templates, single-node installer and upgrader scripts
+Owns systemd unit/socket/path templates, single-node installer and package and configuration scripts
 (`deploy/scripts/`), lifecycle controller (`setjoinctl`), sidecar templates,
 HAProxy/PgBouncer/Pgpool templates, and Grafana/Zabbix monitoring assets.
 Server runtime and protocol behavioral contracts live in [`server/DOX.md`](../server/DOX.md).
@@ -57,7 +57,7 @@ PID 1 passes only the projections below to the service.
 `CONFIG_PATH` names the private nonempty auth projection. The restricted
 service must be able to stat it, including traversal of its parents. The
 service manager reads the values. Never pass `db-credentials.env`, owner
-DSNs, updater credentials or broad operator configuration to the server.
+DSNs, recovery credentials or broad operator configuration to the server.
 `DB_DSN` and `DB_DIRECT_DSN` identify the constrained app, and
 `DB_WORKER_DSN` identifies the cross-tenant worker. The schema owner is
 reserved for explicit operator and migration work.
@@ -68,12 +68,15 @@ exports that password only to its child `psql` calls. The fresh-install smoke
 must exercise this password-bearing DSN path; do not mask it with a temporary
 `pg_hba.conf` trust rule.
 
-Both fresh installs and idempotent re-runs use the matching, just-built
-`mailctl schema apply --yes` over the owner DSN before loading current reducers.
-This order is mandatory for upgrades from an older schema: reducers may name
-tables created by pending migrations. The installer builds and installs that
-same `mailctl`; `scripts/guards/check-installer-migration-order.sh` guards the artifact
-set and migration-before-reducer order.
+Fresh provisioning uses a temporary administrator on a dedicated cluster.
+Under the host and schema locks, check the pristine database before loading
+V001 and the complete initial catalog. Transfer only bootstrap-owned public
+objects, excluding extension members and worker definers. Refuse partial
+bootstrap or an existing Setjoin role inventory on that path. The direct
+`setjoin_owner` login performs `mailctl schema apply --yes` before fixed-point
+reducer reload and verifies grants and RLS before publishing units. Worker
+CREATE for reducer ownership transfer is transaction-local. Retain the
+matching CLI in the release. Reinstalls require the same generation.
 
 The default single-node install keeps Meet and captions off. Enable Meet with
 `MEET_ENABLED=true`. Valkey is loopback-only on 6390 with persistence disabled.
@@ -109,15 +112,11 @@ different narrow group and otherwise fail only after the sidecar restarts.
 
 The installer installs `scripts/setjoin-lifecycle.sh` as
 `/usr/local/sbin/setjoinctl`. Start and restart require matching units, a complete
-current release and no pending refresh. Stop remains available during
-recovery. Start dependencies before the server and the
-updater last. Restart stops the updater, restarts installed dependencies
-and the server while retaining systemd sockets, then starts the updater.
-Stop and uninstall close the optional sockets and HTTP socket before stopping
-the service. Confirm stopping an execution-enabled updater with
-`--allow-updater-stop`. `uninstall --confirm-preserve-data` removes exactly
-the catalog registrations. Config, data, PostgreSQL, object storage, recovery
-sets and release trees stay in place.
+current release and no pending refresh. Stop remains available during configuration recovery.
+Start dependencies before the server. Ordinary restart retains sockets.
+Stop and uninstall close optional sockets before HTTP and the server.
+`uninstall --confirm-preserve-data` removes catalog registrations while
+preserving configuration, databases, objects, backups and releases.
 
 ### Socket identity during package upgrades (#778)
 
@@ -140,13 +139,11 @@ pre-package installation without these settings. Use
 
 ## Rust operator CLI and backup transfer (#355)
 
-Package from a committed checkout using
-`scripts/deploy/package-server-release.sh <arch> <setjoind> <mailctl> <asrbotd> <setjoin-updater> <webmail-build> <output>`.
-The supported Linux ELF architectures are amd64, arm64 and loong64. The
-packager validates inputs, archives the committed templates, adds matching
-binaries and webmail, and publishes the finished archive atomically. Use the
-operator's verified release roots for managed adoption. Keep backup signing
-material private. `mailctl` owns local bootstrap and schema operations.
+Use `scripts/deploy/package-server-release.sh` and the
+[signed package contract](../docs/ref/TRANSACTIONAL_RELEASE.md). Keep operator
+recovery credentials and client update keys separate from package trust.
+The matching CLI owns package verification, recovery verification and schema
+planning on amd64, arm64 and loong64.
 
 ## Native federation deployment (#347)
 
@@ -177,18 +174,42 @@ including the empty value when disabled. Project effective retention, legal
 hold, hostname and internal domains. Preserve explicit operator settings on
 refresh and require matching WORM and storage values before activation.
 
-## Native updater/recovery installation (#359)
+## Package activation (#778)
 
-The native updater remains an observer by default. Its execution rail is
-independently gated. `install` and `check-swap` refuse outstanding work and
-foreign journals. Managed adoption requires trusted roots, signed bytes and
-matching installed evidence. First adoption records a complete self-hashed
-generation. See the [updater contract](../server/bins/updater/DOX.md#installer-handover-and-release-inputs-359).
+Install `scripts/setjoin-lifecycle.sh` as `/usr/local/sbin/setjoinctl` and
+`generated/unit-catalog.sh` and `scripts/package-postinstall.sh` under
+`/usr/local/lib/setjoin/`. Authenticate the delivery before running any
+candidate code. Use the explicit installer for a new host. The private
+Debian/RPM hook takes one fixed package path under `/usr/lib/setjoin/packages/`.
+Only `setjoinctl upgrade` consumes the independently staged target manually.
+The installer, hook, refresh and lifecycle mutations take a nonblocking
+`/run/lock/setjoin-install.lock` once before state inspection or DB access.
+The installer calls the internal start helper under that lock.
+
+The root-owned data file `/etc/setjoin/upgrade.env` accepts only
+`AUTO_RESTART_ON_UPGRADE=true` (default) or `AUTO_RESTART_ON_UPGRADE=false`.
+False defers all owner and service work. Verification and rehashing precede
+durable publication of `releases/<version>-<manifestSha256>` by rename.
+Keep all six projections and sidecars. Store a private phase receipt in
+`/opt/setjoin/.package-pending` and publish only non-secret version metadata
+in root-owned `/var/lib/setjoin/release-status.json` (0644). The service can
+write only its dedicated state subdirectories.
+
+During activation the matching CLI holds a single owner session. Require
+the exact bounded handoff and the [socket checks](#socket-identity-during-package-upgrades-778).
+Only a verified fresh recovery set permits maintenance. Persist a conditional
+systemd interlock, drain and stop before DDL, restore the same listeners
+after the switch and verify process identity, health, readiness and keys.
+A first legacy adoption also checks and archives predecessor reconciliation
+evidence before retirement. Follow the [operator runbook](../docs/guides/UPGRADE.md)
+and [phase recovery guide](../docs/guides/UPGRADE_RECOVERY.md).
+
+### Configuration recovery
 
 After changing configuration, run `./deploy/scripts/upgrade.sh refresh-setjoind-env`
 from the matching extracted release.
-The command holds the install and executor locks, verifies current layout,
-updater state and schema preflight, and renders the complete generation
+The command holds the host lock, rejects pending packages, checks the current
+layout and schema preflight, and renders the complete generation
 privately. Install, start, restart and refresh require nonempty Webmail
 metadata from the same build. Reinstall may recreate an absent service and
 socket set after uninstall or interrupted adoption. An orphaned listener
@@ -211,8 +232,7 @@ adoption. Reinstall preserves that key. Install and refresh apply the
 [boot rules](../server/crates/boot/DOX.md#host-configuration) before publication.
 The key must contain 64 lowercase hex digits, decode to a nonzero value and
 differ from both the case-insensitive JWT hex and the raw JWT secret bytes.
-For signed binary recovery use
-`status`, `evidence` and `activate-previous --reason TEXT`.
+
 
 ## Native SMTP deployment (#501 / #526)
 

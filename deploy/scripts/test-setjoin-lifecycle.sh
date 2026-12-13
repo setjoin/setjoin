@@ -18,7 +18,7 @@ esac
 EOF
 chmod 0755 "$tmp/bin/systemctl"
 
-base=(setjoin-valkey setjoin-sfu setjoin-egress setjoind setjoin-updater)
+base=(setjoin-valkey setjoin-sfu setjoin-egress setjoind)
 optional=(setjoin-funasr setjoin-asr-bot)
 for unit in "${base[@]}" "${optional[@]}"; do
   : > "$tmp/systemd/$unit.service"
@@ -58,21 +58,34 @@ EOF
   if [ "$fd" = http ]; then cp "$tmp/systemd"/setjoind.{service,socket} "$tmp/etc/"; fi
   port=$((port + 1))
 done
-printf '{"version":1,"enabled":false}\n' > "$tmp/etc/execution.json"
 
+cp "$ROOT/deploy/generated/unit-catalog.sh" "$tmp/unit-catalog.sh"
+cat > "$tmp/package-postinstall.sh" <<'SH'
+package_locked() {
+  case "$1" in
+    status) echo "package: blocked draining"; return 1 ;;
+    manual)
+      # The dispatcher already owns the host lock on entry.
+      if flock -n "$SETJOIN_INSTALL_LOCK" true; then return 1; fi
+      echo manual
+      ;;
+    *) return 2 ;;
+  esac
+}
+SH
 run_lifecycle() {
   SETJOINCTL_ALLOW_NON_ROOT=1 \
     SETJOINCTL_TEST_LOG="$log" \
     SYSTEMCTL_BIN="$tmp/bin/systemctl" \
     INSTALL_DIR="$root" \
     SYSTEMD_DIR="$tmp/systemd" \
-    SETJOIN_UNIT_CATALOG="$ROOT/deploy/generated/unit-catalog.sh" \
-    UPDATER_EXECUTION_CONFIG="$tmp/etc/execution.json" \
+    SETJOIN_UNIT_CATALOG="$tmp/unit-catalog.sh" \
+    SETJOIN_INSTALL_LOCK="$tmp/install.lock" \
     bash "$SCRIPT" "$@"
 }
 
 run_lifecycle start
-expected_start=$'start setjoin-valkey\nstart setjoin-sfu\nstart setjoin-egress\nstart setjoin-funasr\nstart setjoin-asr-bot\nstart setjoind\nstart setjoin-updater'
+expected_start=$'start setjoin-valkey\nstart setjoin-sfu\nstart setjoin-egress\nstart setjoin-funasr\nstart setjoin-asr-bot\nstart setjoind'
 [ "$(cat "$log")" = "$expected_start" ] || {
   echo "unexpected start order" >&2; cat "$log" >&2; exit 1;
 }
@@ -89,7 +102,7 @@ expected_start=$'start setjoin-valkey\nstart setjoin-sfu\nstart setjoin-egress\n
 
 : > "$log"
 run_lifecycle restart
-expected_restart=$'stop setjoin-updater\nrestart setjoin-valkey\nrestart setjoin-sfu\nrestart setjoin-egress\nrestart setjoin-funasr\nrestart setjoin-asr-bot\nrestart setjoind\nstart setjoin-updater'
+expected_restart=$'restart setjoin-valkey\nrestart setjoin-sfu\nrestart setjoin-egress\nrestart setjoin-funasr\nrestart setjoin-asr-bot\nrestart setjoind'
 [ "$(cat "$log")" = "$expected_restart" ] || {
   echo "unexpected restart order" >&2; cat "$log" >&2; exit 1;
 }
@@ -103,6 +116,7 @@ reject_start() {
 }
 mkdir "$root/.refresh-pending"
 reject_start 'pending refresh'
+if run_lifecycle uninstall --confirm-preserve-data >/dev/null 2>&1; then exit 1; fi
 run_lifecycle stop
 test -s "$log"
 rmdir "$root/.refresh-pending"
@@ -166,7 +180,7 @@ echo FileDescriptorName=auth >> "$tmp/systemd/setjoind.socket"
 if run_lifecycle start >/dev/null 2>&1; then echo "accepted duplicate socket FD" >&2; exit 1; fi
 test ! -s "$log"
 mv "$tmp/prior" "$tmp/systemd/setjoind.socket"
-for missing in setjoind.service setjoin-updater.service setjoind.socket; do
+for missing in setjoind.service setjoind.socket; do
   : > "$log"
   mv "$tmp/systemd/$missing" "$tmp/$missing"
   if run_lifecycle restart >/dev/null 2>&1; then echo "accepted missing $missing" >&2; exit 1; fi
@@ -174,16 +188,29 @@ for missing in setjoind.service setjoin-updater.service setjoind.socket; do
   mv "$tmp/$missing" "$tmp/systemd/$missing"
 done
 
-printf '{"version":1,"enabled":true}\n' > "$tmp/etc/execution.json"
-if run_lifecycle stop >/dev/null 2>&1; then
-  echo "enabled updater execution allowed an unconfirmed stop" >&2
-  exit 1
-fi
-run_lifecycle stop --allow-updater-stop >/dev/null
+for args in 'stop --allow-updater-stop' 'upgrade --package' 'upgrade setjoind' 'restart --confirm-preserve-data'; do
+  read -ra argv <<< "$args"
+  if run_lifecycle "${argv[@]}" >/dev/null 2>&1; then echo "accepted $args" >&2; exit 1; fi
+done
+(
+  exec 7>>"$tmp/install.lock"
+  flock -n 7
+  for verb in start restart stop upgrade; do
+    if run_lifecycle "$verb" >"$tmp/locked" 2>&1; then exit 1; fi
+    grep -q 'in progress' "$tmp/locked"
+  done
+)
+touch "$root/.package-pending"
+reject_start 'unresolved package'
+if run_lifecycle status >"$tmp/status"; then exit 1; fi
+grep -Fxq 'package: blocked draining' "$tmp/status"
+[ "$(run_lifecycle upgrade)" = manual ]
+if run_lifecycle uninstall --confirm-preserve-data >/dev/null 2>&1; then exit 1; fi
+rm "$root/.package-pending"
 
 # A stopped front door must not be reactivated by its still-listening socket.
 : > "$log"
-run_lifecycle stop --allow-updater-stop >/dev/null
+run_lifecycle stop >/dev/null
 for socket in setjoin-smtp.socket setjoin-smtps.socket setjoin-submission.socket setjoin-https.socket setjoin-imap.socket setjoin-imaps.socket; do
   grep -qx "stop $socket" "$log" || { echo "stop retained $socket" >&2; exit 1; }
   [ "$(grep -n "^stop $socket$" "$log" | cut -d: -f1)" -lt "$(grep -n '^stop setjoind$' "$log" | cut -d: -f1)" ] || exit 1
@@ -197,14 +224,14 @@ grep -qx 'stop setjoind.socket' "$log" || {
   echo "front-door socket stopped after its service" >&2; exit 1;
 }
 
-if run_lifecycle uninstall --allow-updater-stop >/dev/null 2>&1; then
+if run_lifecycle uninstall >/dev/null 2>&1; then
   echo "uninstall without preserve-data confirmation succeeded" >&2
   exit 1
 fi
 preserved="$tmp/data/mail-object"
 : > "$preserved"
 : > "$tmp/systemd/setjoin-valkey.socket"
-run_lifecycle uninstall --allow-updater-stop --confirm-preserve-data >/dev/null
+run_lifecycle uninstall --confirm-preserve-data >/dev/null
 test -f "$tmp/systemd/setjoin-valkey.socket"
 [ -f "$preserved" ] || { echo "uninstall removed preserved data" >&2; exit 1; }
 [ ! -e "$tmp/systemd/setjoin-federation.socket" ] || { echo "uninstall retained federation socket" >&2; exit 1; }
@@ -223,10 +250,9 @@ if run_lifecycle start >/dev/null 2>&1; then
   exit 1
 fi
 
-# Without Meet, only the server and observer are required.
+# Without Meet, only the server is required.
 cp "$tmp/etc"/setjoind.{service,socket} "$tmp/systemd/"
-: > "$tmp/systemd/setjoin-updater.service"
 : > "$log"
 run_lifecycle start
-[ "$(cat "$log")" = $'start setjoind\nstart setjoin-updater' ] || exit 1
+[ "$(cat "$log")" = $'start setjoind' ] || exit 1
 echo "setjoin lifecycle: PASS"

@@ -18,7 +18,7 @@ DB_DSN=postgres://setjoin_app@127.0.0.1/db
 DB_DIRECT_DSN=postgres://setjoin_app@127.0.0.1:5432/db
 DB_OWNER_DSN=must-not-leak-owner
 DB_DIRECT_OWNER_DSN=must-not-leak-direct-owner
-UPDATER_DB_DSN=must-not-leak-updater
+DB_BACKUP_DSN=must-not-leak-backup
 JWT_SECRET=smtp6-link-canary
 JWT_LINK_PROTECT_TOKEN_VERSION=3
 JWT_LINK_PROTECT_TOKEN_PREVIOUS_SECRET=smtp6-previous-canary
@@ -61,7 +61,7 @@ grep -qx 'DB_DSN=postgres://setjoin_app@127.0.0.1/db' "$SMTP_ENV"
 grep -qx 'DB_WORKER_DSN=postgres://setjoin_worker@127.0.0.1/db' "$SMTP_ENV"
 grep -qx 'SMTP_PER_USER_MAX_CONNS=7' "$SMTP_ENV"
 grep -qx 'S3_BUCKET=mailblobs' "$SMTP_ENV"
-if grep -Eq 'OWNER|UPDATER|must-not-leak|JWT_SECRET|smtp6-link-canary|smtp6-previous-canary' "$SMTP_ENV"; then echo 'forbidden key in smtp.env' >&2; exit 1; fi
+if grep -Eq 'OWNER|DB_BACKUP_DSN|must-not-leak|JWT_SECRET|smtp6-link-canary|smtp6-previous-canary' "$SMTP_ENV"; then echo 'forbidden key in smtp.env' >&2; exit 1; fi
 # Only the pre-derived link-protect keys (Go tokenKeyN) are rendered, never the master secret.
 want_key="$(printf 'link-protect-v3: link-protect token hmac key' | python3 -c 'import hmac,hashlib,sys;print(hmac.new(b"smtp6-link-canary",sys.stdin.buffer.read(),hashlib.sha256).hexdigest())')"
 want_prev="$(printf 'link-protect-v2: link-protect token hmac key' | python3 -c 'import hmac,hashlib,sys;print(hmac.new(b"smtp6-previous-canary",sys.stdin.buffer.read(),hashlib.sha256).hexdigest())')"

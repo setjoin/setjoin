@@ -16,14 +16,13 @@ mkdir -p "$tmp/server/crates/boot/src" \
   "$tmp/server/crates/pg/src" \
   "$tmp/server/bins/auth/src" \
   "$tmp/server/bins/setjoind/src" \
-  "$tmp/server/bins/mailctl/src/direct" \
-  "$tmp/server/bins/updater/src"
+  "$tmp/server/bins/mailctl/src/direct"
 cp "$ROOT/server/crates/boot/src/lib.rs" "$tmp/server/crates/boot/src/lib.rs"
 cp "$ROOT/server/crates/pg/src/rls_preflight.rs" "$tmp/server/crates/pg/src/rls_preflight.rs"
 cp "$ROOT/server/bins/auth/src/lib.rs" "$tmp/server/bins/auth/src/lib.rs"
 cp "$ROOT/server/bins/setjoind/src/"{main,lib}.rs "$tmp/server/bins/setjoind/src/"
 cp "$ROOT/server/bins/mailctl/src/direct/rls.rs" "$tmp/server/bins/mailctl/src/direct/rls.rs"
-cp "$ROOT/server/bins/updater/src/run.rs" "$tmp/server/bins/updater/src/run.rs"
+cp "$ROOT/server/bins/mailctl/src/direct/migration.rs" "$tmp/server/bins/mailctl/src/direct/migration.rs"
 cp "$ROOT/deploy/scripts/install.sh" "$tmp/install.sh"
 cp "$ROOT/deploy/scripts/upgrade.sh" "$tmp/upgrade.sh"
 cp "$ROOT/scripts/ci/server-rust-parallel-lane.sh" "$tmp/parallel-lane.sh"
@@ -64,6 +63,13 @@ awk '/pub fn bare\(\) -> Self/,/^[[:space:]]*\}/ { gsub(/FailClosedReleaseNPlus1
 expect_fire "BootPosture::bare() WarnReleaseN" "BootPosture::bare() in rls_preflight.rs uses WarnReleaseN"
 mv "$tmp/rls_preflight.orig" "$tmp/server/crates/pg/src/rls_preflight.rs"
 
+# Package apply and owner provisioning are both production entrypoints.
+for module in rls migration; do
+  printf 'let _ = EnforcementMode::WarnReleaseN;\n' >>"$tmp/server/bins/mailctl/src/direct/$module.rs"
+  expect_fire "mailctl $module" "production entrypoint references WarnReleaseN"
+  cp "$ROOT/server/bins/mailctl/src/direct/$module.rs" "$tmp/server/bins/mailctl/src/direct/$module.rs"
+done
+
 # Mutant 3: install.sh exit-2 advisory branch planted.
 cp "$tmp/install.sh" "$tmp/install.orig"
 printf 'if [ "$_preflight_rc" -eq 2 ]; then info warn; fi\n' >>"$tmp/install.sh"
@@ -92,4 +98,4 @@ mv "$tmp/parallel-lane.orig" "$tmp/parallel-lane.sh"
 
 # Real repository HEAD must pass.
 bash "$GUARD" >/dev/null
-printf 'check-rls-fail-closed selftest: PASS (all 8 planted mutants caught + HEAD clean).\n'
+printf 'check-rls-fail-closed selftest: PASS (all 10 planted mutants caught + HEAD clean).\n'

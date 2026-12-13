@@ -198,8 +198,10 @@ run_backup() {
   (
     cd "$ROOT/server"
     REQUIRE_DB=1 cargo test --locked -p setjoin-backup
-    REQUIRE_DB=1 cargo test --locked -p setjoin-mailctl --test suite_serial_mailctl -- --test-threads=1
+    REQUIRE_DB=1 cargo test --locked -p setjoin-mailctl --test suite_misc --test direct_db --test suite_serial_mailctl -- --test-threads=1
   )
+  bash "$ROOT/scripts/guards/check-upgrade-contracts.sh" --self-test
+  bash "$ROOT/scripts/guards/check-rls-fail-closed-selftest.sh"
   bash "$ROOT/scripts/guards/check-upgrade-contracts.sh"
   bash "$ROOT/scripts/guards/check-agent-context-budget.sh"
 }

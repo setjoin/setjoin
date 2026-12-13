@@ -6,7 +6,7 @@ SMTP_INBOUND_ADDR=:9025
 JWT_LINK_PROTECT_TOKEN_VERSION=2
 JWT_LINK_PROTECT_TOKEN_PREVIOUS_SECRET=previous-fixture
 SMTP_SUBMISSION_ADDR=:9587
-UPDATER_DSN=must-not-reach
+DB_BACKUP_DSN=must-not-reach
 JWT_PRIVATE_KEY=must-not-reach
 EOF
 # A bad signing key must fail staging before any projection is published.
@@ -40,7 +40,7 @@ if grep -Eq '^Requires=.*(smtp|submission)|^EnvironmentFile=.*(config.env|db-cre
 grep -Fxq "EnvironmentFile=-$C/smtp.env" "$U/setjoind.service"
 grep -Fxq 'DB_WORKER_DSN="fixture/worker?x=1"' "$C/smtp.env"
 grep -Fxq "DB_DSN='fixture/app?x=1'" "$C/smtp.env"
-if grep -Eq 'OWNER|UPDATER|JWT_PRIVATE_KEY|JWT_SECRET|must-not-reach|fixture-jwt' "$C/smtp.env"; then exit 1; fi
+if grep -Eq 'OWNER|DB_BACKUP_DSN|JWT_PRIVATE_KEY|JWT_SECRET|must-not-reach|fixture-jwt' "$C/smtp.env"; then exit 1; fi
 grep -Eqx 'SMTP_LINK_PROTECT_KEY=[0-9a-f]{64}' "$C/smtp.env"
 [ "$(stat -c %a "$C/smtp.env")" = 640 ]
 printf 'SMTP_INBOUND_ADDR=\nSMTP_SUBMISSION_ADDR=\n' >> "$C/config.env"

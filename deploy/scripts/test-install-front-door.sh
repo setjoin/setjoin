@@ -28,14 +28,14 @@ require_text() { # require_text <desc> <pattern> <file>
 
 source "$ROOT/deploy/generated/unit-catalog.sh"
 source "$ROOT/deploy/scripts/lib-livekit.sh"
-for unit in setjoin-valkey setjoin-sfu setjoin-egress setjoin-funasr setjoin-asr-bot setjoind setjoin-updater; do
+for unit in setjoin-valkey setjoin-sfu setjoin-egress setjoin-funasr setjoin-asr-bot setjoind; do
   [ "${SETJOIN_UNIT_DESTINATION[$unit]:-}" = "/etc/systemd/system/$unit.service" ] ||
     fail "unit $unit lost its name or destination"
 done
-[ "${#SETJOIN_ALL_UNITS[@]}" = 7 ] || fail "unexpected service count"
-[ "${SETJOIN_DEFAULT_ENABLE[*]}" = "setjoind setjoin-updater" ] || fail "default install must be sidecar free"
-[ "${SETJOIN_REQUIRED_START_ORDER[*]}" = "setjoind setjoin-updater" ] || fail "incorrect dependency order"
-[ "${SETJOIN_STOP_ORDER[0]} ${SETJOIN_STOP_ORDER[1]}" = "setjoin-updater setjoind" ] || fail "stop updater before the core"
+[ "${#SETJOIN_ALL_UNITS[@]}" = 6 ] || fail "unexpected service count"
+[ "${SETJOIN_DEFAULT_ENABLE[*]}" = "setjoind" ] || fail "default install must be sidecar free"
+[ "${SETJOIN_REQUIRED_START_ORDER[*]}" = "setjoind" ] || fail "incorrect dependency order"
+[ "${SETJOIN_STOP_ORDER[0]}" = "setjoind" ] || fail "stop the core before dependencies"
 
 # Exercise the installer's own generation and config line, starting without a file.
 (
@@ -88,7 +88,7 @@ SETJOIN_SETUP_TOKEN=setup-key
 WEBAUTHN_RP_ID=mail.test
 LIVEKIT_API_SECRET=must-not-leak
 DB_DIRECT_OWNER_DSN=must-not-leak
-UPDATER_DSN=must-not-leak
+DB_BACKUP_DSN=must-not-leak
 ENV
 printf '%s\n' DB_OWNER_DSN=must-not-leak DB_WORKER_DSN=postgres://worker@example/db >"$tmp/credentials"
 grep '^APPROVAL_LINK_SECRET=' "$tmp/link.env" >>"$tmp/config.env"
@@ -125,17 +125,6 @@ CONFIG_ENV='$FX/etc/config.env'
 SETJOIND_AUTH_ENV='$FX/etc/setjoind-auth.env'
 SETJOIND_ENV='$FX/etc/setjoind.env'
 DB_CREDENTIALS_FILE='$FX/etc/db-credentials.d/db-credentials.env'
-UPDATER_DATA_DIR='$FX/updater'
-UPDATER_DSN_FILE='$FX/u/dsn'
-UPDATER_EXECUTION_CONFIG='$FX/u/execution.json'
-UPDATER_OWNER_DSN_FILE='$FX/u/owner'
-UPDATER_RECOVERY_ACCESS_FILE='$FX/u/ra'
-UPDATER_RECOVERY_SECRET_FILE='$FX/u/rs'
-UPDATER_RECOVERY_HMAC_FILE='$FX/u/rh'
-UPDATER_PROBE_CREDENTIAL_FILE='$FX/u/probe'
-UPDATER_APP_WORKER_DSN_FILE='$FX/u/aw'
-OFFICE_APP_MANIFEST='$FX/u/office.json'
-OFFICE_APP_STATE_DIR='$FX/u/office'
 CONTAINER_BIN=/bin/echo
 mkdir -p '$FX/etc'
 cp '$tmp/config.env' '$FX/etc/config.env'
@@ -201,18 +190,17 @@ done
 
 require_text 'runtime settings' 'render_setjoind_env "$SETJOIND_ENV"' "$INSTALL"
 require_text 'private settings' 'render_setjoind_auth_env "$SETJOIND_AUTH_ENV" "$CONFIG_ENV" "$DB_CRED_FILE"' "$INSTALL"
-require_text 'server adopted' 'install -o root -g root -m 0755 "$SETJOIND_SOURCE" "$INSTALL_DIR/setjoind"' "$INSTALL"
+require_text 'server adopted' 'install -o root -g root -m 0755 "$SETJOIND_SOURCE" "$generation/setjoind"' "$INSTALL"
 if grep -Eq 'curl .*-X POST.*auth/login' "$INSTALL"; then fail "installer probes with credentials"; fi
 require_text 'installer checks readiness' 'verify_setjoind_readiness' "$INSTALL"
 require_text 'installer enables the default set' 'systemctl enable "${SETJOIN_DEFAULT_ENABLE[@]}"' "$INSTALL"
-require_text 'installer starts through setjoinctl' '/usr/local/sbin/setjoinctl restart' "$INSTALL"
+require_text 'installer starts through setjoinctl' 'start_or_restart_unlocked restart' "$INSTALL"
 mkdir -p "$tmp/bin"
 cat >"$tmp/bin/systemctl" <<'MOCK'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$FRONT_DOOR_LOG"
 MOCK
 chmod 0755 "$tmp/bin/systemctl"
-printf '{"version":1,"enabled":false}\n' >"$tmp/execution.json"
 mkdir -p "$FX/opt/releases/test/webmail"
 ln -s releases/test "$FX/opt/current"
 touch "$FX/opt/current/setjoind" "$FX/opt/current/mailctl"
@@ -223,7 +211,7 @@ echo '{"schemaVersion":1,"buildId":"suite","assets":[]}' >"$FX/opt/current/webma
 echo '{"version":"suite"}' >"$FX/opt/current/webmail/_app/version.json"
 INSTALL_DIR="$FX/opt" SETJOINCTL_ALLOW_NON_ROOT=1 FRONT_DOOR_LOG="$tmp/systemctl.log" SYSTEMCTL_BIN="$tmp/bin/systemctl" \
   SYSTEMD_DIR="$FX/units" SETJOIN_UNIT_CATALOG="$ROOT/deploy/generated/unit-catalog.sh" \
-  UPDATER_EXECUTION_CONFIG="$tmp/execution.json" \
+  SETJOIN_INSTALL_LOCK="$tmp/install.lock" \
   bash "$ROOT/deploy/scripts/setjoin-lifecycle.sh" restart >/dev/null
 grep -qx 'restart setjoind' "$tmp/systemctl.log" || fail "restart did not preserve socket handover"
 if grep -q '\.socket$' "$tmp/systemctl.log"; then fail "restart interrupted sockets"; fi

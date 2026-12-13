@@ -38,7 +38,7 @@ mailctl backup create --pre-upgrade \
 ```
 
 Copy only the returned recovery-set UUID and the required secrets through the
-approved secret-transfer path. On the isolated operator host, authenticate all
+approved secret-transfer path. On the source operator host with the private control socket, authenticate all
 DB/list/blob/config objects before touching the target:
 
 ```bash
@@ -57,7 +57,7 @@ present or same-sized object is not sufficient.
 
 1. Record the source and target PostgreSQL system identifiers using
    `SELECT system_identifier FROM pg_control_system();`; they must differ.
-2. Provision the standard Setjoin owner, worker, updater, and app roles on the
+2. Provision the standard Setjoin owner, worker and app roles on the
    target, then restore the manifest-bound custom dump with `pg_restore`.
 3. Restore configuration with its encrypted marker preserved and make the
    protected configuration key available only to the isolated services.
@@ -80,9 +80,10 @@ All checks are mandatory and must refer to the same recovery-set UUID:
 - readiness is green while production endpoints remain unreachable/absent.
 
 Record only booleans, opaque IDs, counts, timestamps, and digests. Never attach
-addresses, MIME, configuration values, tokens, DSNs, or raw logs. The source
-Admin Updates screen records the proof through the bounded
-`POST /api/admin/system/upgrades/restore-proofs` API after all checks pass.
+addresses, MIME, configuration values, tokens, DSNs, or raw logs. After all checks pass, use the authenticated source operator socket to
+record the isolated target evidence with
+`mailctl backup record-restore-proof --file proof.json --json`. Keep the
+proof ID, recovery-set ID and distinct target ID with the rehearsal record.
 
 ## Destroy or retain explicitly
 
@@ -92,12 +93,7 @@ requires retention, record its owner, expiry, network isolation, and deletion
 ticket. A restore proof older than 90 days is shown as stale-warning evidence;
 it is not silently treated as a current rehearsal.
 
-The repository contract smoke is `bash scripts/guards/check-upgrade-contracts.sh`. The
-reusable disposable runtime entry is `scripts/deploy/transactional-updater-rehearsal.sh`
-after provisioning one or more named nodes with
-`scripts/deploy/unified-deployment-readiness.sh`; `PROVISION_ENVS="a b"` selects the
-minimal two-node source/isolated-target topology and `RESUME_INSTALL=1` is the
-guarded retry path for an interrupted disposable install. The 2026-08-01 Ubuntu
-run completed every check above under recovery set
-`740e89ee-41b1-4862-9128-18f1ebd941bc`; its sanitized durable record is
-`docs/verification/2026-08-01-transactional-updater-u3-u4-local.md`.
+Run `bash scripts/guards/check-upgrade-contracts.sh` for the local lifecycle
+checks. Provision a separate disposable target for the real restore using
+[unified deployment readiness](UNIFIED_DEPLOYMENT_READINESS.md). Keep
+historical rehearsal records separate from signed package acceptance.

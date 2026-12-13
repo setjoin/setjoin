@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Private systemctl, preflight, journal and HTTP peers for operator tests.
+# Private systemctl, preflight and HTTP peers for operator tests.
 # Every invocation starts from a complete prior unified installation.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -12,7 +12,7 @@ B="$FX/bin"
 S="$FX/state"
 A="$FX/actions"
 export FX A S
-mkdir -p "$U" "$C/db-credentials.d" "$I/releases/a/webmail" "$B" "$S/journal"
+mkdir -p "$U" "$C/db-credentials.d" "$I/releases/a/webmail" "$B" "$S"
 ln -s releases/a "$I/current"
 printf '<html>previous</html>\n' >"$I/current/webmail/index.html"
 mkdir -p "$I/current/webmail/_app"
@@ -29,11 +29,6 @@ set -eu
 [ "$DB_WORKER_DSN" = 'fixture/worker?x=1' ]
 echo preflight >> "$A"
 exit "${PREFLIGHT_RC:-0}"
-SH
-cat >"$B/recovery" <<'SH'
-#!/usr/bin/env bash
-[ "${*: -2}" = 'status --json' ] || exit 65
-printf '{"intent_state":"%s","recovery_required":false,"database_reconciliation_required":%s}\n' "${JOURNAL_STATE:-verified}" "${RECONCILE:-false}"
 SH
 cat >"$B/chown" <<'SH'
 #!/usr/bin/env bash
@@ -145,7 +140,6 @@ done
 : >"$A"
 operator() {
   env PATH="$B:$PATH" INSTALL_DIR="$I" SETJOIN_CONFIG_DIR="$C" SYSTEMD_DIR="$U" \
-    UPDATER_STATE_DIR="$S/journal" SETJOIN_RECOVERY_BIN="$B/recovery" \
     SETJOIN_INSTALL_LOCK="$S/install.lock" \
     bash "${UPGRADE_SCRIPT:-$ROOT/deploy/scripts/upgrade.sh}" "$@"
 }
