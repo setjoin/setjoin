@@ -6475,6 +6475,9 @@ dependencies = [
 [[package]]
 name = "setjoin-schema"
 version = "0.0.0"
+dependencies = [
+ "tempfile",
+]
 
 [[package]]
 name = "setjoin-search"

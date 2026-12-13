@@ -831,7 +831,7 @@ pub const SWITCHES: [SwitchMetadata; 97] = [
     },
 ];
 
-pub const DEFINITIONS: [(&'static str, bool); 97] = [
+pub const DEFINITIONS: [(&str, bool); 97] = [
     ("approval.group_moderation", false),
     ("approval.guest_invite", false),
     ("approval.mail_external", false),
